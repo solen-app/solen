@@ -15,7 +15,7 @@ fn label(walked: Walked) -> &'static str {
     match walked {
         Walked::Identify => "认出地址",
         Walked::Resolve => "解析网页",
-        Walked::Install => "装组件",
+        Walked::Install => "安装 yt-dlp",
         Walked::Metadata => "取种子信息",
         Walked::PageQueue => "等网页",
         Walked::Page => "找视频流",
@@ -25,8 +25,7 @@ fn label(walked: Walked) -> &'static str {
             Ask::Files => "选文件",
             Ask::Stream => "选一条流",
             Ask::Confirm => "确认",
-            Ask::Plugin => "选插件",
-            Ask::Components => "同意装组件",
+            Ask::Components => "确认安装",
             Ask::Page(PageAsk::Challenge) => "人机验证",
             Ask::Page(PageAsk::Login) => "登录",
             Ask::Page(PageAsk::Play) => "点播放",
@@ -98,6 +97,23 @@ pub fn running(row: &Row, stages: impl IntoIterator<Item = (&'static str, Step)>
                 .map(|(text, step)| (SharedString::from(text), step)),
         )
         .collect()
+}
+
+/// 停下等用户做 `ask`：走过的都已走，停在这一步（警告色），后面是这种任务还要走的各步 `after`。
+pub fn waiting(row: &Row, ask: Ask, after: &[&'static str]) -> Vec<Item> {
+    let stop = label(Walked::Ask(ask));
+    let mut items: Vec<Item> = walked(row)
+        .into_iter()
+        .filter(|text| *text != stop)
+        .map(|text| (text.into(), Step::Done))
+        .collect();
+    items.push((format!("{stop} · 等你").into(), Step::Stopped));
+    items.extend(
+        after
+            .iter()
+            .map(|text| (SharedString::from(*text), Step::Waiting)),
+    );
+    items
 }
 
 /// 一串先后的步，第 `at` 步正在走：之前的已走，之后的还没到。

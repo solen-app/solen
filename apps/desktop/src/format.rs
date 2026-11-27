@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::widgets::Step;
 use hs_dlx_app::FailureKind;
 use hs_dlx_app::ytdlp::{InstallProgress, Stage};
-use hs_m3u8_core::VariantInfo;
+use hs_m3u8_core::{Probe, VariantInfo};
 
 /// 在运行的任务数 `running` 与合计速度 `speed`（字节每秒）：「2 个进行中 · ↓ 18.4 MB/s」；没有在运行的任务时为 None。
 pub fn activity(running: usize, speed: f64) -> Option<String> {
@@ -266,6 +266,42 @@ pub fn ratio(uploaded: u64, wanted: u64) -> String {
         "—".to_owned()
     } else {
         format!("{:.2}", uploaded as f64 / wanted as f64)
+    }
+}
+
+/// 探测结果的说明（不含主机）：时长（直播不写）、几档清晰度、几条另外的音轨、是否直播。
+pub fn describe(probe: &Probe) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !probe.live {
+        parts.push(clock(probe_duration(probe)));
+    }
+    match &probe.master {
+        Some(master) => {
+            parts.push(format!("{} 档清晰度", master.variants.len()));
+            let audio = master.audio.iter().filter(|audio| audio.separate).count();
+            if audio > 0 {
+                parts.push(format!("{audio} 条音轨"));
+            }
+        }
+        None => parts.push("单一清晰度".to_owned()),
+    }
+    if probe.live {
+        parts.push("直播".to_owned());
+    }
+    parts
+}
+
+/// 第 0 条轨（所选变体或来源本身）的时长；直播为当前窗口的。
+pub fn probe_duration(probe: &Probe) -> Duration {
+    probe.tracks.first().map_or(Duration::ZERO, |t| t.duration)
+}
+
+/// 输出种类的写法。
+pub fn output(kind: hs_dlx_app::OutputKind) -> &'static str {
+    match kind {
+        hs_dlx_app::OutputKind::Mp4 => "MP4",
+        hs_dlx_app::OutputKind::Hls => "本地 HLS",
+        hs_dlx_app::OutputKind::Both => "两者",
     }
 }
 

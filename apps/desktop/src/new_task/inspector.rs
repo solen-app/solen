@@ -9,7 +9,7 @@ use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
 use hs_dlx_app::{Failure, FailureKind, MetadataProgress, OutputKind};
 use hs_m3u8_core::{FileInfo, Probe};
 
-use super::{NewTask, NewTaskEvent, PageCheck, Probing, Route, TorrentChoice, duration_of};
+use super::{NewTask, NewTaskEvent, PageCheck, Probing, Route, TorrentChoice};
 
 /// 磁力链接取种子信息多久还没有节点时提示去检测网络。
 const NO_PEERS_HINT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -484,7 +484,7 @@ impl NewTask {
         cx: &mut Context<Self>,
     ) -> Div {
         let master = probe.master.as_ref();
-        let duration = duration_of(probe);
+        let duration = crate::format::probe_duration(probe);
         // （下标、名字、选项上写的、选中）
         let audio_options: Vec<(usize, String, String, bool)> = master
             .map(|m| {
@@ -547,8 +547,8 @@ impl NewTask {
         }
         let outputs = [OutputKind::Mp4, OutputKind::Hls, OutputKind::Both].map(|kind| {
             widgets::chip(
-                output_label(kind),
-                output_label(kind),
+                crate::format::output(kind),
+                crate::format::output(kind),
                 self.output == kind,
                 Toward::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -582,7 +582,7 @@ impl NewTask {
                 .filter(|_| !probe.live)
                 .map(|bw| format::size_bound(bw, duration)),
             audio_label,
-            Some(output_label(self.output).to_owned()),
+            Some(crate::format::output(self.output).to_owned()),
         ]
         .into_iter()
         .flatten()
@@ -607,15 +607,6 @@ impl NewTask {
             foot.push(self.cancel(Kind::Text, cx));
         }
         ui::inspector(title, host, body, foot)
-    }
-}
-
-/// 输出选项上写的名字。
-fn output_label(kind: OutputKind) -> &'static str {
-    match kind {
-        OutputKind::Mp4 => "MP4",
-        OutputKind::Hls => "本地 HLS",
-        OutputKind::Both => "两者",
     }
 }
 

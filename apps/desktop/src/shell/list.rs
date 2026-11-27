@@ -658,7 +658,7 @@ fn step_text(step: &Step) -> String {
     match step {
         Step::Identifying => "正在认地址".to_owned(),
         Step::Resolving { .. } => "正在解析网页".to_owned(),
-        Step::Installing(_) => "正在装解析组件".to_owned(),
+        Step::Installing(_) => "正在安装 yt-dlp".to_owned(),
         Step::Metadata(progress) => format!("取种子信息 · {} 个节点", progress.peers),
         Step::PageQueued { ahead: 0, .. } => "排队等网页".to_owned(),
         Step::PageQueued { ahead, .. } => format!("排队等网页 · 前面 {ahead} 个"),
@@ -688,13 +688,12 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         (Ask::Stream, Some(Offer::Streams(streams))) => {
             format!("找到 {} 条视频流", streams.len())
         }
-        (Ask::Stream, _) => "等你选视频流".to_owned(),
+        (Ask::Stream, _) => "等你选一条视频流".to_owned(),
         (Ask::Confirm, _) => "开始前确认".to_owned(),
-        (Ask::Page(PageAsk::Challenge), _) => "网站要验证是不是真人".to_owned(),
-        (Ask::Page(PageAsk::Login), _) => "网站要登录".to_owned(),
-        (Ask::Page(PageAsk::Play), _) => "网页里没找到视频，要你点播放".to_owned(),
-        (Ask::Plugin, _) => "几个插件都认这个网址".to_owned(),
-        (Ask::Components, _) => "要先装解析组件".to_owned(),
+        (Ask::Page(PageAsk::Challenge), _) => "网站要求人机验证".to_owned(),
+        (Ask::Page(PageAsk::Login), _) => "网站要求登录".to_owned(),
+        (Ask::Page(PageAsk::Play), _) => "网页中未找到视频，需要点击播放".to_owned(),
+        (Ask::Components, _) => "需要安装 yt-dlp".to_owned(),
     }
 }
 
@@ -705,11 +704,10 @@ fn ask_label(ask: Ask) -> &'static str {
         Ask::Files => "选文件",
         Ask::Stream => "选一条",
         Ask::Confirm => "确认",
-        Ask::Page(PageAsk::Challenge) => "去验证",
-        Ask::Page(PageAsk::Login) => "去登录",
-        Ask::Page(PageAsk::Play) => "去点播放",
-        Ask::Plugin => "选插件",
-        Ask::Components => "装组件",
+        Ask::Page(PageAsk::Challenge) => "验证",
+        Ask::Page(PageAsk::Login) => "登录",
+        Ask::Page(PageAsk::Play) => "播放",
+        Ask::Components => "安装插件",
     }
 }
 
@@ -987,8 +985,8 @@ mod tests {
 
         let waiting = row(2, Status::Waiting(Ask::Page(PageAsk::Challenge)), 0);
         let seen = look(&waiting, now, 0, (0, 2));
-        assert_eq!(seen.detail, "a.example · 网站要验证是不是真人");
-        assert_eq!(seen.right, Right::Ask("去验证"));
+        assert_eq!(seen.detail, "a.example · 网站要求人机验证");
+        assert_eq!(seen.right, Right::Ask("验证"));
 
         let forbidden = row(
             3,

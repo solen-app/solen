@@ -14,7 +14,7 @@ use self::figure::{FIGURE_HEIGHT, FIGURE_WIDTH, KEYS_HEIGHT};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
@@ -29,7 +29,6 @@ use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
 use hs_m3u8_core::{FileInfo, Probe, Resource, Source, Url};
 
 use crate::dial;
-use crate::format;
 use crate::headers::HeadersEditor;
 use crate::route::Route;
 use crate::tasks::Tasks;
@@ -851,31 +850,4 @@ impl Render for NewTask {
             .child(ui::stage(FIGURE_WIDTH, figure, self.keys_hint()))
             .child(inspector)
     }
-}
-
-/// 探测结果的说明（不含主机）：时长（直播不写）、几档清晰度、几条另外的音轨、是否直播。
-pub fn describe(probe: &Probe) -> Vec<String> {
-    let mut parts = Vec::new();
-    if !probe.live {
-        parts.push(format::clock(duration_of(probe)));
-    }
-    match &probe.master {
-        Some(master) => {
-            parts.push(format!("{} 档清晰度", master.variants.len()));
-            let audio = master.audio.iter().filter(|audio| audio.separate).count();
-            if audio > 0 {
-                parts.push(format!("{audio} 条音轨"));
-            }
-        }
-        None => parts.push("单一清晰度".to_owned()),
-    }
-    if probe.live {
-        parts.push("直播".to_owned());
-    }
-    parts
-}
-
-/// 第 0 条轨（所选变体或来源本身）的时长；直播为当前窗口的。
-fn duration_of(probe: &Probe) -> Duration {
-    probe.tracks.first().map_or(Duration::ZERO, |t| t.duration)
 }

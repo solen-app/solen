@@ -2,6 +2,7 @@
 //! 在它下面）。设置页、新建页与嗅探页占列表右边。提示在列表一栏的底部。任务的状态在 [`crate::tasks`] 里，这里管这个
 //! 窗口自己的状态与事件；粘贴、新建、对任务的操作、退出时的询问与各块的画法在子模块里。
 
+mod choosing;
 mod column;
 mod creating;
 mod list;
@@ -18,6 +19,7 @@ mod title_bar;
 
 pub use self::quit::Leave;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -143,6 +145,8 @@ pub struct Shell {
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
+    /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
+    picks: HashMap<TaskId, crate::stage::Picks>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -178,6 +182,7 @@ impl Shell {
         });
         let changed = cx.observe(&tasks, |this: &mut Self, _, cx| {
             this.drop_used_clipboard(cx);
+            this.drop_stale_picks(cx);
             this.sync_standby(cx);
             cx.notify();
         });
@@ -229,6 +234,7 @@ impl Shell {
             confirm_discard: None,
             editing_headers: None,
             diagnosis: None,
+            picks: HashMap::new(),
             _subscriptions: vec![typed, picked, activated, changed, focus_lost, updated],
         };
         shell.refresh_clipboard(cx);
@@ -329,7 +335,7 @@ impl Shell {
             home: self.home.as_deref(),
             pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
         };
-        crate::stage::scene(row, &around)
+        crate::stage::scene(row, &around, self.picks.get(&row.task.id))
     }
 
     /// 选中的一行。

@@ -27,7 +27,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         None => ("准备中", None),
         Some(Step::Identifying) => ("认地址", None),
         Some(Step::Resolving { .. }) => ("解析网页", None),
-        Some(Step::Installing(progress)) => ("装解析组件", Some(format::web_install(progress))),
+        Some(Step::Installing(progress)) => ("安装 yt-dlp", Some(format::web_install(progress))),
         Some(Step::Metadata(progress)) => {
             ("取种子信息", Some(format!("{} 个节点", progress.peers)))
         }
@@ -73,6 +73,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         stats,
         notes,
         diagnose: false,
+        disc: super::DiscAt::STAGE,
+        choosing: None,
         acts,
     }
 }

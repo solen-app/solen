@@ -51,7 +51,7 @@ pub enum Walked {
     Identify,
     /// 插件或 yt-dlp 解析网页
     Resolve,
-    /// 装解析组件
+    /// 安装 yt-dlp
     Install,
     /// 磁力链接取种子信息
     Metadata,

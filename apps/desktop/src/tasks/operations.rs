@@ -500,6 +500,26 @@ impl Tasks {
         cx.notify();
     }
 
+    /// 交上用户对停下等用户的任务 `id` 的选择（见 [`hs_dlx_app::Handle::choose`]）：任务回到准备中接着走。没成时提示
+    /// 原因（任务照旧等用户），返回 false。
+    pub fn choose(
+        &mut self,
+        id: TaskId,
+        answer: hs_dlx_app::Answer,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let chosen = match self.service.choose(id, answer) {
+            Ok(_) => true,
+            Err(error) => {
+                let title = self.title(id);
+                self.add_notice(format!("「{title}」没能开始：{error}"));
+                false
+            }
+        };
+        cx.notify();
+        chosen
+    }
+
     /// 停止做种；记不进存储时提示原因（做种照旧）。
     pub fn stop_seeding(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if let Err(error) = self.service.stop_seeding(id) {

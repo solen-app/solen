@@ -7,7 +7,7 @@ use gpui_kit::{
     AnyElement, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
 };
 use hs_dlx_app::{Action, FailureKind, Plan, Situation};
-use hs_dlx_app::{Status, TorrentPhase};
+use hs_dlx_app::{Ask, Status, TorrentPhase};
 use hs_dlx_scene::Mode;
 
 use super::look::{Look, look};
@@ -338,18 +338,23 @@ impl Shell {
             ))
         };
         match &row.task.status {
-            // 还没定下、停下等用户或失败了的任务：这一页选不了画质、文件与流，也开不了网页，交给新建页
-            Status::Waiting(_) | Status::Failed(_) if row.task.spec.pending().is_some() => Foot {
-                primary: Some(
-                    Button::new("in-new-task", "在新建页里处理", Kind::Primary)
-                        .size(Size::Large)
-                        .w_full()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.handle_in_new_task(id, window, cx)
-                        })),
-                ),
-                rest: vec![discard(cx).flex_1()],
-            },
+            // 还没定下、停在网页上等用户或失败了的任务：这一页开不了网页、也不能重新准备，交给新建页（选画质、文件、流、
+            // 确认与安装插件在舞台上）
+            Status::Waiting(Ask::Page(_)) | Status::Failed(_)
+                if row.task.spec.pending().is_some() =>
+            {
+                Foot {
+                    primary: Some(
+                        Button::new("in-new-task", "在新建页里处理", Kind::Primary)
+                            .size(Size::Large)
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.handle_in_new_task(id, window, cx)
+                            })),
+                    ),
+                    rest: vec![discard(cx).flex_1()],
+                }
+            }
             Status::DiscardUnfinished | Status::Preparing | Status::Waiting(_) => Foot {
                 primary: None,
                 rest: vec![discard(cx).flex_1()],

@@ -27,6 +27,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             stats: vec![stats::saved_to(row, around)],
             notes: Vec::new(),
             diagnose: false,
+            disc: super::DiscAt::STAGE,
+            choosing: None,
             acts: running_acts(),
         };
     };
@@ -140,6 +142,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         stats,
         notes,
         diagnose: true,
+        disc: super::DiscAt::STAGE,
+        choosing: None,
         acts: running_acts(),
     }
 }

@@ -5,7 +5,7 @@ use gpui_kit::{
     AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use hs_dlx_app::web::{AudioCodec, Choice, Container, VideoCodec, no_choice_reason};
+use hs_dlx_app::web::{Choice, no_choice_reason};
 use hs_dlx_app::ytdlp::{ExtractError, Live};
 use hs_dlx_app::{Failure, FailureKind, Resolved, WebState};
 use hs_dlx_scene::Mode;
@@ -320,7 +320,7 @@ impl NewTask {
                     .cursor_pointer()
                     .when_selected(selected)
                     .on_click(cx.listener(move |this, _, _, cx| this.select_choice(index, cx)))
-                    .child(div().child(label(option)))
+                    .child(div().child(crate::stage::web_label(option)))
                     .child(
                         div()
                             .text_color(theme::ink_3())
@@ -348,7 +348,11 @@ impl NewTask {
             Button::new("start", headline, Kind::Primary)
                 .size(Size::Large)
                 .w_full()
-                .detail(format!("{} · {}", self.title, label(choice.choice())))
+                .detail(format!(
+                    "{} · {}",
+                    self.title,
+                    crate::stage::web_label(choice.choice())
+                ))
                 .disabled(self.creating)
                 .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
                 .into_any_element(),
@@ -376,7 +380,7 @@ pub(super) fn web_dial(choice: &WebChoice) -> Div {
             format::bytes(size.bytes)
         )
     });
-    let line = format!("{}{size}", codecs(option));
+    let line = format!("{}{size}", crate::stage::codecs(option));
     dial::dial(
         Mode::Choosing,
         dial::figure(move |bounds, window, _| {
@@ -384,61 +388,6 @@ pub(super) fn web_dial(choice: &WebChoice) -> Div {
         }),
         dial::readout("网页视频", theme::accent(), dial::Big::Phrase(big), line),
     )
-}
-
-/// 画质的写法：`1080p60 · H.264 · MP4`、`音频 · AAC · M4A`。
-fn label(option: &Choice) -> String {
-    let resolution = match (option.video.is_some(), option.height) {
-        (false, _) => "音频".to_owned(),
-        (true, Some(height)) => {
-            let fps = option
-                .fps
-                .filter(|fps| *fps > 30.5)
-                .map_or_else(String::new, |fps| format!("{}", fps.round()));
-            format!("{height}p{fps}")
-        }
-        (true, None) => "原画".to_owned(),
-    };
-    let hdr = option
-        .dynamic_range
-        .as_ref()
-        .map_or_else(String::new, |range| format!(" {range}"));
-    format!("{resolution}{hdr} · {}", codecs(option))
-}
-
-/// 编码与容器：`H.264 + AAC · MP4`。
-fn codecs(option: &Choice) -> String {
-    let video = option.video_codec.as_ref().map(|codec| match codec {
-        VideoCodec::H264 => "H.264".to_owned(),
-        VideoCodec::Hevc => "HEVC".to_owned(),
-        VideoCodec::Vp9 => "VP9".to_owned(),
-        VideoCodec::Av1 => "AV1".to_owned(),
-        VideoCodec::Other(name) => name.clone(),
-        VideoCodec::Unknown => "视频".to_owned(),
-    });
-    let audio = option.audio_codec.as_ref().map(|codec| match codec {
-        AudioCodec::Aac => "AAC".to_owned(),
-        AudioCodec::Opus => "Opus".to_owned(),
-        AudioCodec::Mp3 => "MP3".to_owned(),
-        AudioCodec::Ac3 => "AC-3".to_owned(),
-        AudioCodec::Eac3 => "E-AC-3".to_owned(),
-        AudioCodec::Flac => "FLAC".to_owned(),
-        AudioCodec::Alac => "ALAC".to_owned(),
-        AudioCodec::Vorbis => "Vorbis".to_owned(),
-        AudioCodec::Other(name) => name.clone(),
-        AudioCodec::Unknown => "音频".to_owned(),
-    });
-    let streams = [video, audio]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" + ");
-    let container = match option.container {
-        Container::Mp4 => "MP4".to_owned(),
-        Container::Matroska => "MKV".to_owned(),
-        Container::Original => option.ext.to_uppercase(),
-    };
-    format!("{streams} · {container}")
 }
 
 /// 选中的行的底色。

@@ -11,7 +11,7 @@ use hs_dlx_app::{Failure, WebState};
 use hs_dlx_scene::Mode;
 use hs_m3u8_core::{FileInfo, Probe, VariantInfo};
 
-use super::{NewTask, PageCheck, Probing, TorrentChoice, duration_of};
+use super::{NewTask, PageCheck, Probing, TorrentChoice};
 use crate::backdrop::{self, Disc};
 use crate::ring::{self, Ticks};
 use crate::widgets;
@@ -326,7 +326,7 @@ impl NewTask {
 
     /// 探测完成时的同心环：圆心写选中一档的清晰度与大小上限，只有一档时写时长与片数。
     fn ready_figure(&self, probe: &Probe) -> Figure {
-        let duration = duration_of(probe);
+        let duration = format::probe_duration(probe);
         let Some(master) = &probe.master else {
             // 来源本身是媒体播放列表：只有一档，没有可选的。直播的时长与片数是当前窗口的，不写
             let segments = probe.tracks.first().map_or(0, |t| t.segments);

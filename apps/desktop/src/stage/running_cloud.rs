@@ -129,6 +129,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         stats: cells,
         notes,
         diagnose: false,
+        disc: super::DiscAt::STAGE,
+        choosing: None,
         acts: running_acts(),
     }
 }

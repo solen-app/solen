@@ -820,7 +820,7 @@ fn rebuild_with_pending(tx: &Transaction<'_>) -> Result<(), Error> {
             web_plugin TEXT CHECK (web_plugin != ''),
             folder TEXT,
             ask TEXT CHECK (ask IN ('quality', 'files', 'stream', 'confirm', 'page-challenge', 'page-login',
-                                    'page-play', 'plugin', 'components')),
+                                    'page-play', 'components')),
             pending_torrent BLOB,
             work_dir TEXT,
             status TEXT NOT NULL CHECK (status IN ('preparing', 'waiting', 'running', 'paused', 'failed', 'done',

@@ -356,8 +356,6 @@ pub enum Ask {
     Confirm,
     /// 要用户在网页里动手
     Page(PageAsk),
-    /// 几个插件都认这个网址，选一个
-    Plugin,
     /// 解析要用的组件没装好，等用户同意安装
     Components,
 }
@@ -384,7 +382,6 @@ impl Ask {
             Ask::Page(PageAsk::Challenge) => "page-challenge",
             Ask::Page(PageAsk::Login) => "page-login",
             Ask::Page(PageAsk::Play) => "page-play",
-            Ask::Plugin => "plugin",
             Ask::Components => "components",
         }
     }
@@ -399,7 +396,6 @@ impl Ask {
             "page-challenge" => Ask::Page(PageAsk::Challenge),
             "page-login" => Ask::Page(PageAsk::Login),
             "page-play" => Ask::Page(PageAsk::Play),
-            "plugin" => Ask::Plugin,
             "components" => Ask::Components,
             _ => return None,
         })
@@ -407,7 +403,7 @@ impl Ask {
 
     /// 全部取值：存储的测试逐个写入读回。
     #[cfg(test)]
-    pub(crate) const EVERY: [Ask; 9] = [
+    pub(crate) const EVERY: [Ask; 8] = [
         Ask::Quality,
         Ask::Files,
         Ask::Stream,
@@ -415,7 +411,6 @@ impl Ask {
         Ask::Page(PageAsk::Challenge),
         Ask::Page(PageAsk::Login),
         Ask::Page(PageAsk::Play),
-        Ask::Plugin,
         Ask::Components,
     ];
 }

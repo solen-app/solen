@@ -11,8 +11,8 @@ use hs_dlx_app::title_of;
 use hs_m3u8_core::Url;
 
 use super::{MAX_FOUND, SUGGEST_AFTER, SniffEvent, SniffView};
+use crate::format::describe;
 use crate::links::http_url;
-use crate::new_task::describe;
 use crate::ui;
 use crate::widgets::{self, Button, Kind, Stat, Step};
 use crate::{dial, format, ring, theme};
