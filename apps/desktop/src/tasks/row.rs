@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hs_dlx_app::{
-    CloudFile, CloudProgress, Finished, Kind, OutputSpec, SavedTorrent, Stage as Preparation,
-    Status, Task, TaskSpec, TorrentProgress, WebProgress,
+    Ask, CloudFile, CloudProgress, Finished, Kind, OutputSpec, SavedTorrent, Stage as Preparation,
+    Status, Step, Task, TaskSpec, TorrentProgress, WebProgress,
 };
 use hs_m3u8_core::{FileCount, FileProgress, Progress, Saved, Stage};
 
@@ -44,6 +44,46 @@ pub struct Present {
     pub shown: Option<PathBuf>,
 }
 
+/// 准备时走过的一步：舞台的步骤条按它写这条任务实际走的分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walked {
+    /// 认地址
+    Identify,
+    /// 插件或 yt-dlp 解析网页
+    Resolve,
+    /// 装解析组件
+    Install,
+    /// 磁力链接取种子信息
+    Metadata,
+    /// 排队等内置网页的名额
+    PageQueue,
+    /// 在内置网页里找流
+    Page,
+    /// 探测找到的流
+    Probe,
+    /// 停下等用户
+    Ask(Ask),
+}
+
+impl Walked {
+    /// 准备到的一步是哪一种；开始下载前的收尾（取名、建任务目录）不算一步。
+    fn of(stage: &Preparation) -> Option<Walked> {
+        Some(match stage {
+            Preparation::Working(step) => match step {
+                Step::Identifying => Walked::Identify,
+                Step::Resolving { .. } => Walked::Resolve,
+                Step::Installing(_) => Walked::Install,
+                Step::Metadata(_) => Walked::Metadata,
+                Step::PageQueued { .. } => Walked::PageQueue,
+                Step::Page { .. } => Walked::Page,
+                Step::Probing => Walked::Probe,
+                Step::Starting => return None,
+            },
+            Preparation::Asking(offer) => Walked::Ask(offer.ask()),
+        })
+    }
+}
+
 pub struct Row {
     pub task: Task,
     /// HLS 任务这次运行最近的进度；继续时清掉
@@ -80,6 +120,8 @@ pub struct Row {
     /// 还没定下的任务准备到哪一步、停下等用户时的可选项（服务的 `Stage` 事件）；不在准备中与等用户、或等用户而可选项
     /// 已不在（重开应用后、网页被关掉）时为 None
     pub preparation: Option<Preparation>,
+    /// 这次打开应用以来准备时走过的各步，按第一次走到的先后，不重复（暂停后从头准备、选了画质回到准备中时不再记一遍）
+    pub trail: Vec<Walked>,
     /// 进入现在这个状态的先后（[`crate::tasks::Tasks`] 里递增的序号，大的晚）：等用户处理的一组按它排
     pub since: u64,
 }
@@ -126,8 +168,19 @@ impl Row {
             timeline: Timeline::default(),
             recorded_before_writing: Duration::ZERO,
             preparation: None,
+            trail: Vec::new(),
             since,
         }
+    }
+
+    /// 换上服务报来的准备进展（[`hs_dlx_app::Event::Stage`]），走到的一步记进 [`Row::trail`]。
+    pub fn set_preparation(&mut self, stage: Option<Preparation>) {
+        if let Some(walked) = stage.as_ref().and_then(Walked::of)
+            && !self.trail.contains(&walked)
+        {
+            self.trail.push(walked);
+        }
+        self.preparation = stage;
     }
 
     /// 换上服务报来的任务（[`hs_dlx_app::Event::Changed`]），显示的文件名随之更新。
@@ -159,6 +212,14 @@ impl Row {
     /// 能停止并写出：在运行的直播录制（还在准备的也算：会话定下之前停止即结束，写出已录的）。点播停止不起作用，要暂停。
     pub fn stoppable(&self) -> bool {
         self.task.status == Status::Running && self.recording()
+    }
+
+    /// 文件任务中断后能接着下：探测时服务器说了支持按范围取。别的任务为 false。
+    pub fn resumable(&self) -> bool {
+        self.task
+            .spec
+            .file()
+            .is_some_and(|file| file.expected.accepts_ranges)
     }
 
     /// 作废读到的任务目录内容（任务停下时：内容变了），之后发起的读才算数。
@@ -421,6 +482,22 @@ pub(super) fn file_name(spec: &TaskSpec) -> String {
 /// 主要输出（[`TaskSpec::outputs`] 的首项）；还没定下内容的根的云离线任务没有。
 pub fn main_output(spec: &TaskSpec) -> Option<&Path> {
     spec.outputs().first().copied()
+}
+
+/// 输出所在的目录：占着输出路径的东西就在里面；还没定下内容的根的云离线任务为它的保存目录，还没定下的任务为建任务
+/// 时给的保存目录。
+pub fn folder(spec: &TaskSpec) -> PathBuf {
+    match (main_output(spec), &spec.kind) {
+        (Some(output), _) => output
+            .parent()
+            .expect("存储读回任务时已校验输出路径是以文件名结尾的绝对路径")
+            .to_path_buf(),
+        (None, Kind::Cloud(cloud)) => cloud.folder.clone(),
+        (None, Kind::Pending(pending)) => pending.folder.clone(),
+        (None, Kind::Hls(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Web(_)) => {
+            unreachable!("定下了的任务除云离线外都有输出")
+        }
+    }
 }
 
 /// 存成了什么：HLS 为输出的种类，文件任务为「文件」，BT 任务为「BT」，云离线任务为「PikPak 云离线」，网页视频为

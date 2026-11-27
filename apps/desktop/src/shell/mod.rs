@@ -11,6 +11,7 @@ mod notices;
 mod operations;
 mod paste;
 mod quit;
+mod skeleton;
 mod standby;
 mod task_view;
 mod title_bar;
@@ -64,19 +65,25 @@ const COLUMN_TOP: f32 = 8.;
 const COLUMN_MIN: f32 = 420.;
 const COLUMN_MAX: f32 = 592.;
 
-/// 窗口的最小宽：放得下收到最窄的列表一栏与右边最宽的一个视图。
-pub const MIN_WIDTH: f32 =
-    COLUMN_LEFT + COLUMN_MIN + COLUMN_GAP + max(new_task::MIN_WIDTH, task_view::MIN_WIDTH) + PAD;
-/// 窗口的最小高：放得下顶栏、最高的一个视图与下边距。
-pub const MIN_HEIGHT: f32 = TITLE_HEIGHT + max(task_view::MIN_HEIGHT, new_task::MIN_HEIGHT) + PAD;
+/// 列表一栏右边的视图（新建页、旧任务页、设置页）连同两边的间距的最小宽。
+const VIEW_ROOM: f32 = COLUMN_GAP + max(new_task::MIN_WIDTH, task_view::MIN_WIDTH) + PAD;
+/// 列表一栏右边的舞台连同两边的间距的最小宽。
+const STAGE_ROOM: f32 = skeleton::STAGE_GAP + skeleton::STAGE_MIN_WIDTH + skeleton::STAGE_RIGHT;
 
-/// 列表一栏的宽：窗口宽 `width` 的 41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下它的最小宽 `right` 时先收
-/// 这一栏。
-fn column_width(width: f32, right: f32) -> f32 {
-    let room = width - COLUMN_LEFT - COLUMN_GAP - PAD - right;
+/// 窗口的最小宽：放得下收到最窄的列表一栏与右边最宽的一个视图或舞台。
+pub const MIN_WIDTH: f32 = COLUMN_LEFT + COLUMN_MIN + max(VIEW_ROOM, STAGE_ROOM);
+/// 窗口的最小高：放得下顶栏、最高的一个视图与下边距，与舞台。
+pub const MIN_HEIGHT: f32 = max(
+    TITLE_HEIGHT + max(task_view::MIN_HEIGHT, new_task::MIN_HEIGHT) + PAD,
+    skeleton::STAGE_MIN_HEIGHT,
+);
+
+/// 列表一栏的宽：窗口宽 `width` 的 41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下要的宽 `room`（右边的
+/// 视图或舞台连同两边的间距）时先收这一栏。
+fn column_width(width: f32, room: f32) -> f32 {
     (width * 0.41)
         .clamp(COLUMN_MIN, COLUMN_MAX)
-        .min(room)
+        .min(width - COLUMN_LEFT - room)
         .max(COLUMN_MIN)
 }
 
@@ -134,8 +141,8 @@ pub struct Shell {
     confirm_discard: Option<TaskId>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
-    /// BT 任务的诊断（见 task_view 的诊断一节）
-    diagnosis: Option<task_view::Diagnosis>,
+    /// BT 任务的诊断（见 skeleton 的诊断一节）
+    diagnosis: Option<skeleton::Diagnosis>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -306,6 +313,23 @@ impl Shell {
     /// 选中的任务：没有任务时为 None。
     fn selected(&self, cx: &gpui_kit::App) -> Option<TaskId> {
         self.list.read(cx).selected()
+    }
+
+    /// 选中任务的舞台要填的（主体是任务页、设置没开着时）；没有选中的任务、或它此刻的状态还是旧任务页画的时为
+    /// None。
+    fn scene(&self, now: Instant, cx: &gpui_kit::App) -> Option<crate::stage::Scene> {
+        if !matches!(self.page, Page::Task) || self.settings.is_some() {
+            return None;
+        }
+        let tasks = self.tasks.read(cx);
+        let row = self.selected_row(tasks, cx)?;
+        let around = crate::stage::Around {
+            now,
+            unix: crate::clock::unix_now(),
+            home: self.home.as_deref(),
+            pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
+        };
+        crate::stage::scene(row, &around)
     }
 
     /// 选中的一行。
@@ -521,17 +545,26 @@ fn clipboard_link(text: &str) -> Option<Url> {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let width = f32::from(window.viewport_size().width);
-        let right = match (&self.settings, &self.page) {
-            (None, Page::NewTask { .. }) => new_task::MIN_WIDTH,
-            _ => task_view::MIN_WIDTH,
-        };
-        let column = column_width(width, right);
+        let size = window.viewport_size();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
         let standby = self.standby(cx);
+        let scene = if standby { None } else { self.scene(now, cx) };
+        let room = match (&self.settings, &self.page, &scene) {
+            (None, Page::NewTask { .. }, _) => COLUMN_GAP + new_task::MIN_WIDTH + PAD,
+            (_, _, Some(_)) => STAGE_ROOM,
+            _ => COLUMN_GAP + task_view::MIN_WIDTH + PAD,
+        };
+        let column = column_width(width, room);
+        let stage = scene.and_then(|scene| {
+            let row = self.selected_row(self.tasks.read(cx), cx)?;
+            let layout = skeleton::layout(width, height, COLUMN_LEFT, column);
+            Some(self.render_stage(row, scene, layout, cx))
+        });
         let body = if standby {
             self.render_standby(window, cx).into_any_element()
         } else {
-            self.render_body(column, now, cx).into_any_element()
+            self.render_body(column, stage.is_some(), now, cx)
+                .into_any_element()
         };
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
@@ -549,6 +582,7 @@ impl Render for Shell {
             .child(backdrop::layer())
             .child(self.render_header(tasks, now, cx))
             .child(body)
+            .children(stage)
             .child(self.render_notices(tasks, column, cx))
     }
 }
@@ -573,14 +607,15 @@ mod tests {
 
     #[test]
     fn the_column_follows_the_window_width() {
-        let right = task_view::MIN_WIDTH;
-        let least = COLUMN_LEFT + COLUMN_MIN + COLUMN_GAP + right + PAD;
-        assert_eq!(column_width(2000., right), COLUMN_MAX);
-        assert_eq!(column_width(least, right), COLUMN_MIN);
-        assert_eq!(column_width(least - 100., right), COLUMN_MIN);
+        // 右边要 800 宽（比舞台与各视图都宽，41% 收得到）
+        let room = 800.;
+        let least = COLUMN_LEFT + COLUMN_MIN + room;
+        assert_eq!(column_width(2000., room), COLUMN_MAX);
+        assert_eq!(column_width(least, room), COLUMN_MIN);
+        assert_eq!(column_width(least - 100., room), COLUMN_MIN);
         // 41% 比右边放得下的宽：收到右边刚好放得下
         let width = least + 50.;
         assert!(width * 0.41 > COLUMN_MIN + 50.);
-        assert!((column_width(width, right) - (COLUMN_MIN + 50.)).abs() < 0.01);
+        assert!((column_width(width, room) - (COLUMN_MIN + 50.)).abs() < 0.01);
     }
 }

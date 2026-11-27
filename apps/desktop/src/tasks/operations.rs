@@ -491,6 +491,15 @@ impl Tasks {
         cx.notify();
     }
 
+    /// 把还没定下的磁力任务交给 PikPak 云离线（整包离线，存到建任务时给的保存目录）；没成时提示原因（任务照旧准备）。
+    pub fn offload(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.offload(id, hs_dlx_app::CloudProvider::PikPak) {
+            let title = self.title(id);
+            self.add_notice(format!("「{title}」没能交给 PikPak 云离线：{error}"));
+        }
+        cx.notify();
+    }
+
     /// 停止做种；记不进存储时提示原因（做种照旧）。
     pub fn stop_seeding(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if let Err(error) = self.service.stop_seeding(id) {

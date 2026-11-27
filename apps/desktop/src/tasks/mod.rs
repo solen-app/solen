@@ -22,7 +22,9 @@ pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
 #[cfg(test)]
 pub use self::row::sample;
-pub use self::row::{Amount, Disk, FileAmount, Output, Row, finished_text, main_output, saved_as};
+pub use self::row::{
+    Amount, Disk, FileAmount, Output, Row, Walked, finished_text, folder, saved_as,
+};
 use crate::signals::Level;
 use crate::wait::within;
 
@@ -161,12 +163,16 @@ impl Tasks {
                 }
             }
         });
-        // 速度按时间窗算，没有新进度时也要随时间降下来：有任务在运行时每秒通知一次
+        // 速度按时间窗算，没有新进度时也要随时间降下来；准备中的写着准备了多久：有任务在运行或准备中时每秒通知一次
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
-                    if this.rows.iter().any(|r| r.task.status == Status::Running) {
+                    if this
+                        .rows
+                        .iter()
+                        .any(|r| matches!(r.task.status, Status::Running | Status::Preparing))
+                    {
                         cx.notify();
                     }
                 });
@@ -307,7 +313,7 @@ impl Tasks {
             Event::Changed { task } => self.changed(*task),
             Event::Stage { id, stage } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.preparation = stage.map(|stage| *stage);
+                    row.set_preparation(stage.map(|stage| *stage));
                 }
             }
             Event::Removed { id } => self.rows.retain(|row| row.task.id != id),

@@ -2,9 +2,7 @@
 
 use gpui_kit::Hsla;
 use hs_dlx_app::web::Container;
-use hs_dlx_app::{
-    CloudPhase, CloudProgress, Failure, FailureKind, Status, TorrentPhase, WebProgress,
-};
+use hs_dlx_app::{Failure, FailureKind, Status, TorrentPhase};
 use hs_m3u8_core::Stage;
 
 use crate::ring::Ticks;
@@ -58,11 +56,7 @@ pub fn look(row: &Row) -> Look {
             "放弃没做完",
             "任务目录可能已删了一部分，再放弃一次即可",
         ),
-        Status::Running if torrent => running_torrent(row),
-        Status::Running if cloud => running_cloud(row),
-        Status::Running if row.task.spec.web().is_some() => running_web(row),
-        Status::Running if row.task.spec.hls().is_none() => running_file(row),
-        Status::Running => running(row, Amount::of(row).unwrap_or_default()),
+        Status::Running => live(row, Amount::of(row).unwrap_or_default()),
         Status::Preparing | Status::Waiting(_) => pending(row, None),
         Status::Paused | Status::Failed(_) if row.task.spec.pending().is_some() => {
             pending(row, Some(&row.task.status))
@@ -233,16 +227,9 @@ fn kept(row: &Row, paused: bool) -> Kept {
 }
 
 /// 文件任务能不能续传：新建前认出服务器支持范围请求（这时总大小必已知道）。不能时已下的不沿用，中断后从头下。
-fn resumable(row: &Row) -> bool {
-    row.task
-        .spec
-        .file()
-        .is_some_and(|file| file.expected.accepts_ranges)
-}
-
-/// 停着的文件任务的 [`Kept`]：按任务目录里已落盘的字节数。不能续传时（[`resumable`]）写明继续时从头下。
+/// 停着的文件任务的 [`Kept`]：按任务目录里已落盘的字节数。不能续传时（[`Row::resumable`]）写明继续时从头下。
 fn kept_file(row: &Row, paused: bool) -> Kept {
-    let resumable = resumable(row);
+    let resumable = row.resumable();
     // 不能续传时已下的不算数，不按它显示比例
     let amount = FileAmount::of(row).filter(|_| resumable);
     let fraction = amount.as_ref().and_then(FileAmount::fraction);
@@ -330,294 +317,6 @@ fn kept_cloud(row: &Row, paused: bool) -> Kept {
         fraction: fraction.unwrap_or(0.0),
         big: fraction.map_or_else(|| "‖".to_owned(), percent),
         line,
-    }
-}
-
-/// 在跑的云离线任务：网盘在下时按网盘报的百分比，用暗一档的颜色（与之后本机取回的百分比分开）；网盘被暂停时为警告色。
-/// 之后列出文件、按字节取回（多个文件时写第几个）、按 GCID 校验。
-fn running_cloud(row: &Row) -> Look {
-    let look = |state: &str, color: Hsla, fraction: f32, big: String, line: String| Look {
-        state: state.to_owned(),
-        color,
-        ticks: Ticks {
-            color,
-            ..Ticks::of(FILE_TICKS, lit(Some(fraction)), true)
-        },
-        big,
-        line,
-        hint: None,
-        fraction,
-    };
-    let preparing = |line: &str| Look {
-        state: "准备中".to_owned(),
-        color: theme::accent(),
-        ticks: Ticks::of(0, 0, true),
-        big: "—".to_owned(),
-        line: line.to_owned(),
-        hint: None,
-        fraction: 0.0,
-    };
-    let which = |index: usize, count: usize| {
-        if count > 1 {
-            format!("第 {} / {count} 个文件 · ", index + 1)
-        } else {
-            String::new()
-        }
-    };
-    let amount = FileAmount::of(row);
-    let fraction = amount
-        .as_ref()
-        .and_then(FileAmount::fraction)
-        .unwrap_or(0.0);
-    let taken = |a: &FileAmount| {
-        format!(
-            "{} / {}",
-            format::bytes(a.bytes),
-            format::bytes(a.total.unwrap_or(0))
-        )
-    };
-    match (row.cloud_progress.as_ref(), amount.as_ref()) {
-        (None, _) => preparing("连接 PikPak"),
-        (Some(CloudProgress::Remote { phase, percent: p }), _) => {
-            let share = f32::from(*p) / 100.0;
-            let (state, color, line) = match phase {
-                CloudPhase::Paused => (
-                    "云端暂停",
-                    theme::warn(),
-                    "在网页或 App 里被暂停了，恢复后才接着下",
-                ),
-                CloudPhase::Queued => (
-                    "云端排队",
-                    theme::alpha(theme::accent(), 0.6),
-                    "PikPak 收下了，在排队",
-                ),
-                CloudPhase::Running => (
-                    "云端下载",
-                    theme::alpha(theme::accent(), 0.6),
-                    "PikPak 在下，下完后取回本机",
-                ),
-            };
-            look(state, color, share, percent(share), line.to_owned())
-        }
-        (Some(CloudProgress::Listing), _) => preparing("PikPak 下完了，列出文件"),
-        (Some(CloudProgress::Skipped { output, .. }), _) => {
-            preparing(&format!("网盘上删了 {}，跳过", output.display()))
-        }
-        (
-            Some(CloudProgress::Fetching {
-                index, count, file, ..
-            }),
-            Some(a),
-        ) => {
-            let mut seen = look(
-                "取回中",
-                theme::accent(),
-                fraction,
-                percent(fraction),
-                format!("{}{}", which(*index, *count), taken(a)),
-            );
-            seen.ticks.retrying = !file.retrying.is_empty();
-            seen
-        }
-        (Some(CloudProgress::Verifying { index, count, .. }), Some(a)) => look(
-            "校验中",
-            theme::accent(),
-            fraction,
-            percent(fraction),
-            format!("{}按 GCID 校验 · {}", which(*index, *count), taken(a)),
-        ),
-        (Some(CloudProgress::Fetching { .. } | CloudProgress::Verifying { .. }), None) => {
-            unreachable!("取回与校验的进度总能算出字节数")
-        }
-    }
-}
-
-/// 在下的 BT 任务：校验时按校验了的比例；下载时刻度按已下的字节比例，连着节点而凑不齐全部内容时标「资源不足」；下完
-/// 了正在存进度、从会话里移除。
-fn running_torrent(row: &Row) -> Look {
-    let look = |state: &str, color: Hsla, fraction: f32, big: String, line: String| Look {
-        state: state.to_owned(),
-        color,
-        ticks: Ticks::of(FILE_TICKS, lit(Some(fraction)), true),
-        big,
-        line,
-        hint: None,
-        fraction,
-    };
-    let Some(progress) = row.torrent_progress.as_ref() else {
-        return Look {
-            state: "准备中".to_owned(),
-            color: theme::accent(),
-            ticks: Ticks::of(0, 0, true),
-            big: "—".to_owned(),
-            line: String::new(),
-            hint: None,
-            fraction: 0.0,
-        };
-    };
-    match progress.phase {
-        TorrentPhase::Checking { progress: share } => look(
-            "校验中",
-            theme::accent(),
-            share,
-            percent(share),
-            "校验磁盘上已有的文件".to_owned(),
-        ),
-        // 做种的进度只在任务完成之后（见 seeding_look）
-        TorrentPhase::Finishing | TorrentPhase::Seeding => look(
-            "收尾",
-            theme::accent(),
-            1.0,
-            "100%".to_owned(),
-            String::new(),
-        ),
-        TorrentPhase::Downloading => {
-            let fraction = if progress.wanted > 0 {
-                (progress.done as f64 / progress.wanted as f64).min(1.0) as f32
-            } else {
-                0.0
-            };
-            let amount = format!(
-                "{} / {}",
-                format::bytes(progress.done),
-                format::bytes(progress.wanted)
-            );
-            if progress.peers == 0 {
-                // 私有种子只经 tracker 找节点：它报错时多半一直连不上，原因在信号里
-                let why = if progress.tracker_error.is_some() {
-                    "tracker 报错"
-                } else {
-                    "还没连上节点"
-                };
-                return look(
-                    "找节点",
-                    theme::accent(),
-                    fraction,
-                    percent(fraction),
-                    format!("{amount} · {why}"),
-                );
-            }
-            if progress.scarce {
-                let share = progress.reachable as f32 / progress.pieces as f32;
-                return look(
-                    "资源不足",
-                    theme::warn(),
-                    fraction,
-                    percent(fraction),
-                    format!("{amount} · 在线的节点只凑得齐 {}", percent(share)),
-                );
-            }
-            look(
-                "下载中",
-                theme::accent(),
-                fraction,
-                percent(fraction),
-                format!("{amount} · {} 个节点", progress.peers),
-            )
-        }
-    }
-}
-
-/// 在下的文件任务：刻度按已下的字节比例；不知道总大小时只写已下多少。
-fn running_file(row: &Row) -> Look {
-    let progress = row.file_progress.as_ref();
-    let stage = progress.map_or(Stage::Preparing, |p| p.stage);
-    let amount = FileAmount::of(row);
-    let fraction = amount.as_ref().and_then(FileAmount::fraction);
-    let lit = fraction.map_or(0, |f| (f * FILE_TICKS as f32) as usize);
-    if stage == Stage::Writing {
-        return Look {
-            state: "装上文件".to_owned(),
-            color: theme::accent(),
-            ticks: Ticks::of(FILE_TICKS, FILE_TICKS, false),
-            big: "100%".to_owned(),
-            line: "不联网".to_owned(),
-            hint: None,
-            fraction: 1.0,
-        };
-    }
-    let Some(amount) = amount.filter(|_| progress.is_some_and(|p| p.limit > 0)) else {
-        return Look {
-            state: "准备中".to_owned(),
-            color: theme::accent(),
-            ticks: Ticks::of(0, 0, true),
-            big: "—".to_owned(),
-            line: "连接服务器".to_owned(),
-            hint: None,
-            fraction: 0.0,
-        };
-    };
-    let mut ticks = Ticks::of(FILE_TICKS, lit, true);
-    ticks.retrying = progress.is_some_and(|p| !p.retrying.is_empty());
-    let (big, mut line) = match amount.total {
-        Some(total) => (
-            percent(fraction.unwrap_or(0.0)),
-            format!("{} / {}", format::bytes(amount.bytes), format::bytes(total)),
-        ),
-        None => (format::bytes(amount.bytes), "服务器没给出大小".to_owned()),
-    };
-    if !resumable(row) {
-        line.push_str(" · 中断后要从头下");
-    }
-    Look {
-        state: "下载中".to_owned(),
-        color: theme::accent(),
-        ticks,
-        big,
-        line,
-        hint: None,
-        fraction: fraction.unwrap_or(0.0),
-    }
-}
-
-/// 在下的网页视频任务：解析、等网站允许开始时为准备中；下载与合并时刻度按字节的比例。
-fn running_web(row: &Row) -> Look {
-    let preparing = |line: String| Look {
-        state: "准备中".to_owned(),
-        color: theme::accent(),
-        ticks: Ticks::of(0, 0, true),
-        big: "—".to_owned(),
-        line,
-        hint: None,
-        fraction: 0.0,
-    };
-    let (state, which) = match row.web_progress.as_ref() {
-        None | Some(WebProgress::Resolving) => return preparing("解析网页".to_owned()),
-        Some(WebProgress::Waiting { until }) => {
-            let at = crate::clock::local(*until, "%H:%M:%S").unwrap_or_default();
-            return preparing(format!("网站要求等到 {at} 才能开始下"));
-        }
-        Some(WebProgress::Fetching { part, parts, .. }) => (
-            "下载中",
-            match (*parts, *part) {
-                (1, _) => String::new(),
-                (_, 0) => "视频 · ".to_owned(),
-                _ => "音频 · ".to_owned(),
-            },
-        ),
-        Some(WebProgress::Merging { .. }) => ("合并中", "不联网 · ".to_owned()),
-    };
-    let amount = FileAmount::of(row).unwrap_or(FileAmount {
-        bytes: 0,
-        total: None,
-    });
-    let fraction = amount.fraction();
-    let line = match amount.total {
-        Some(total) => format!(
-            "{which}{} / {}",
-            format::bytes(amount.bytes),
-            format::bytes(total)
-        ),
-        None => format!("{which}{}", format::bytes(amount.bytes)),
-    };
-    Look {
-        state: state.to_owned(),
-        color: theme::accent(),
-        ticks: Ticks::of(FILE_TICKS, lit(fraction), true),
-        big: fraction.map_or_else(|| format::bytes(amount.bytes), percent),
-        line,
-        hint: None,
-        fraction: fraction.unwrap_or(0.0),
     }
 }
 
@@ -716,7 +415,8 @@ fn done_look(row: &Row) -> Look {
     }
 }
 
-fn running(row: &Row, amount: Amount) -> Look {
+/// 在运行的直播录制与只写出已录的（别的在运行的任务由舞台画，见 [`crate::stage::scene`]）。
+fn live(row: &Row, amount: Amount) -> Look {
     let stage = row.progress.as_ref().map_or(Stage::Preparing, |p| p.stage);
     if stage == Stage::Writing {
         let writing = row.writing();
@@ -771,31 +471,7 @@ fn running(row: &Row, amount: Amount) -> Look {
             fraction: 1.0,
         };
     }
-    if amount.total == 0 {
-        return Look {
-            state: "准备中".to_owned(),
-            color: theme::accent(),
-            ticks: Ticks::of(0, 0, true),
-            big: "—".to_owned(),
-            line: "拉取播放列表".to_owned(),
-            hint: None,
-            fraction: 0.0,
-        };
-    }
-    let mut ticks = Ticks::of(amount.total, amount.done, true);
-    ticks.retrying = row
-        .progress
-        .as_ref()
-        .is_some_and(|p| !p.retrying.is_empty());
-    Look {
-        state: "下载中".to_owned(),
-        color: theme::accent(),
-        ticks,
-        big: percent(amount.fraction()),
-        line: format!("{} / {} 片", amount.done, amount.total),
-        hint: None,
-        fraction: amount.fraction(),
-    }
+    unreachable!("在下的点播由舞台画，旧任务页只画直播录制与只写出已录的")
 }
 
 #[cfg(test)]
@@ -803,7 +479,7 @@ mod tests {
     use std::time::Duration;
 
     use hs_dlx_app::{Failure, FailureKind, Finished, Status};
-    use hs_m3u8_core::{FileCount, Progress, SegmentCounts, Stage, Writing};
+    use hs_m3u8_core::Progress;
 
     use super::look;
     use crate::tasks::Disk;
@@ -854,33 +530,6 @@ mod tests {
     }
 
     /// 写出时整圈都已完成，按写出的文件比例点亮白色；百分比向下取整。
-    #[test]
-    fn writing_lights_the_written_share() {
-        let mut writing = row(Status::Running, false, None);
-        writing.progress = Some(Progress {
-            stage: Stage::Writing,
-            segments: SegmentCounts {
-                done: 160,
-                total: 160,
-                ..SegmentCounts::default()
-            },
-            writing: Some(Writing {
-                mp4: Some(FileCount {
-                    done: 159,
-                    total: 160,
-                }),
-                hls: None,
-            }),
-            ..Progress::default()
-        });
-        let seen = look(&writing);
-        assert_eq!(
-            (seen.state.as_str(), seen.big.as_str()),
-            ("写出 MP4", "99%")
-        );
-        assert_eq!((seen.ticks.lit, seen.ticks.written), (160, 159));
-    }
-
     #[test]
     fn finished_tasks_describe_their_output() {
         let mut done = row(Status::Done, false, Some(10));

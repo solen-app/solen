@@ -12,6 +12,8 @@ use crate::theme;
 pub struct Stat {
     label: SharedString,
     value: SharedString,
+    /// 小一号写在数后面的单位（`MB/s`、`/ 8`）
+    unit: Option<SharedString>,
     /// 读数是一段文字（保存位置、代理）：字小一号，放不下时截断
     plain: bool,
     /// 最近一段时间的速度（字节每秒，旧的在前）
@@ -24,6 +26,7 @@ impl Stat {
         Stat {
             label: label.into(),
             value: value.into(),
+            unit: None,
             plain: false,
             history: None,
         }
@@ -35,6 +38,12 @@ impl Stat {
             plain: true,
             ..Stat::new(label, value)
         }
+    }
+
+    /// 数后面小一号的单位。
+    pub fn unit(mut self, unit: impl Into<SharedString>) -> Stat {
+        self.unit = Some(unit.into());
+        self
     }
 
     /// 下面画 `history` 的折线。
@@ -65,20 +74,34 @@ pub fn stats(cells: Vec<Stat>, columns: usize) -> Div {
                         .text_color(theme::ink_3())
                         .child(stat.label),
                 )
-                .child(value(stat.value, stat.plain))
+                .child(value(stat.value, stat.unit, stat.plain))
                 .children(stat.history.map(spark))
         }))
 }
 
-/// 读数：数 20 号；文字 15 号，与数同高。放不下时截断。
-fn value(value: SharedString, plain: bool) -> Div {
+/// 读数：数 20 号，单位 12 号；文字 15 号，与数同高。放不下时截断。
+fn value(value: SharedString, unit: Option<SharedString>, plain: bool) -> Div {
     div()
         .mt(px(4.))
         .h(px(26.))
         .flex()
         .items_center()
         .text_size(px(if plain { 15. } else { 20. }))
-        .child(div().min_w_0().truncate().child(value))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_baseline()
+                .child(div().min_w_0().truncate().child(value))
+                .children(unit.map(|unit| {
+                    div()
+                        .flex_none()
+                        .ml(px(4.))
+                        .text_size(px(12.))
+                        .text_color(theme::ink_2())
+                        .child(unit)
+                })),
+        )
 }
 
 /// 折线的高。

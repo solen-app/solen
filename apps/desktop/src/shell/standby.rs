@@ -1,15 +1,14 @@
 //! 待机：没有任务时。没有列表一栏；圆盘在窗口正中（日冕从它边上放出），粘贴栏在它下面居中，再下面是剪贴板提示，
 //! 窗口底部一行写新任务存到哪、经哪里走、PikPak 登录了没有。有了第一个任务，圆盘滑到右边，列表出现。
 
-use gpui_kit::{
-    Context, FontWeight, IntoElement, ParentElement as _, Styled as _, Window, canvas, div, px,
-};
+use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, Window, div, point, px};
 use hs_dlx_scene::Mode;
 use hs_m3u8_core::Proxy;
 
 use super::Shell;
 use super::column::clipboard_hint;
-use crate::{backdrop, format, theme};
+use crate::stage::{self, Big, Readout};
+use crate::{format, theme};
 
 /// 以 900 点高的窗口为准：圆盘的半径、圆心离顶、圆盘到粘贴栏的间距。窗口矮时按高度缩，半径不小于 [`MIN_RADIUS`]。
 const BASE_HEIGHT: f32 = 900.;
@@ -43,57 +42,21 @@ impl Shell {
             Some(Err(reason)) => reason.clone(),
             None => "PikPak 没登录".to_owned(),
         };
-        let disc = div()
-            .absolute()
-            .left(px(center.0 - radius))
-            .top(px(center.1 - radius))
-            .size(px(2. * radius))
-            .rounded_full()
-            .bg(theme::moon())
-            .border_1()
-            .border_color(theme::rule())
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.))
-            .child(
-                canvas(
-                    move |bounds, _, cx| {
-                        backdrop::report_disc(
-                            backdrop::Disc {
-                                center: bounds.center(),
-                                radius,
-                                mode: Mode::Standby,
-                            },
-                            cx,
-                        );
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme::accent())
-                    .child("就绪"),
-            )
-            .child(
-                div()
-                    .text_size(px(26.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("粘贴链接开始"),
-            )
-            .child(
-                div()
-                    .max_w(px(2. * radius - 48.))
-                    .text_center()
-                    .text_size(px(12.))
-                    .text_color(theme::ink_2())
-                    .child("m3u8、有视频的网页、文件、磁力与种子"),
-            );
+        let disc = stage::disc(
+            point(px(center.0), px(center.1)),
+            radius,
+            Mode::Standby,
+            stage::readout(
+                &Readout {
+                    state: "就绪".into(),
+                    tone: theme::accent(),
+                    big: Big::Phrase("粘贴链接开始".to_owned()),
+                    line: "m3u8、有视频的网页、文件、磁力与种子".to_owned(),
+                },
+                radius,
+            ),
+            cx,
+        );
         let below = div()
             .absolute()
             .left(px((width - bar_width) / 2.))

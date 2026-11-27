@@ -1,7 +1,7 @@
 //! 左栏的任务列表：分四组（等你处理、进行中、已暂停、已完成；空的组不显示），组标题也是一行。虚拟列表，只排、只画
 //! 看得见的行；它是单独缓存的视图，窗口为背景逐帧重画时不跟着重画，只在任务或选中变了、有准备中的行要转动时重画。
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyElement, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
@@ -235,7 +235,7 @@ impl TaskList {
                 };
                 let now = Instant::now();
                 let pages = pages_open(tasks.rows());
-                let look = look(row, now, unix_now(), (pages, tasks.web_pages()));
+                let look = look(row, now, clock::unix_now(), (pages, tasks.web_pages()));
                 let selected = self.selected == Some(id);
                 let shown = Shown {
                     lit: selected && self.showing,
@@ -473,14 +473,6 @@ fn pages_open(rows: &[Row]) -> usize {
         .count()
 }
 
-/// 此刻的 Unix 秒；系统时钟早于 1970 年时为 None。
-fn unix_now() -> Option<i64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-}
-
 /// 行首的小环。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mark {
@@ -518,9 +510,8 @@ struct Look {
     right: Right,
 }
 
-/// 任务 `row` 在列表里的样子；`now` 为算速度的时刻，`unix` 为此刻的 Unix 秒（系统时钟早于 1970 年时为 None，不写
-/// 粘贴了多久），`pages` 为开着的内置网页数与上限。
-fn look(row: &Row, now: Instant, unix: Option<i64>, pages: (usize, u8)) -> Look {
+/// 任务 `row` 在列表里的样子；`now` 为算速度的时刻，`unix` 为此刻的 Unix 秒，`pages` 为开着的内置网页数与上限。
+fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
     let source = format::source(&row.task.spec.url);
     let text = |main: String| Right::Text {
         main,
@@ -540,10 +531,9 @@ fn look(row: &Row, now: Instant, unix: Option<i64>, pages: (usize, u8)) -> Look 
                 Some(Stage::Working(step)) => Some(step),
                 _ => None,
             };
-            let right = match (step, unix) {
-                (Some(Step::Page { .. }), _) => text(format!("网页 {} / {}", pages.0, pages.1)),
-                (_, Some(unix)) => text(pasted_ago(unix - row.task.created_at)),
-                (_, None) => Right::None,
+            let right = match step {
+                Some(Step::Page { .. }) => text(format!("网页 {} / {}", pages.0, pages.1)),
+                _ => text(pasted_ago(unix - row.task.created_at)),
             };
             Look {
                 mark: Mark::Seeking,
@@ -988,15 +978,15 @@ mod tests {
         let now = Instant::now();
         let mut preparing = row(1, Status::Preparing, 0);
         preparing.preparation = Some(Stage::Working(Step::Page { found: 2 }));
-        let seen = look(&preparing, now, Some(0), (2, 2));
+        let seen = look(&preparing, now, 0, (2, 2));
         assert_eq!(seen.detail, "在后台网页里找视频流 · 找到 2 条");
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "网页 2 / 2"));
         preparing.preparation = Some(Stage::Working(Step::Identifying));
-        let seen = look(&preparing, now, Some(30), (0, 2));
+        let seen = look(&preparing, now, 30, (0, 2));
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "刚刚粘贴"));
 
         let waiting = row(2, Status::Waiting(Ask::Page(PageAsk::Challenge)), 0);
-        let seen = look(&waiting, now, Some(0), (0, 2));
+        let seen = look(&waiting, now, 0, (0, 2));
         assert_eq!(seen.detail, "a.example · 网站要验证是不是真人");
         assert_eq!(seen.right, Right::Ask("去验证"));
 
@@ -1008,7 +998,7 @@ mod tests {
             }),
             0,
         );
-        let seen = look(&forbidden, now, Some(0), (0, 2));
+        let seen = look(&forbidden, now, 0, (0, 2));
         assert_eq!(seen.detail, "a.example · 服务器拒绝了请求");
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "403"));
     }

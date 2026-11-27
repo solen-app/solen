@@ -4,17 +4,16 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _, Task,
-    div, px,
+    AnyElement, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
 };
-use hs_dlx_app::{Action, Check, FailureKind, Plan, Situation, TaskId};
+use hs_dlx_app::{Action, FailureKind, Plan, Situation};
 use hs_dlx_app::{Status, TorrentPhase};
 use hs_dlx_scene::Mode;
 
 use super::look::{Look, look};
 use super::{Shell, live_view};
 use crate::signals::{Level, Signal};
-use crate::tasks::{Amount, Disk, FileAmount, Row, main_output, resume_label, saved_as};
+use crate::tasks::{Amount, Disk, FileAmount, Row, resume_label, saved_as};
 use crate::ui::{self, GAP, INSPECTOR_MIN_WIDTH};
 use crate::widgets::{self, Button, Kind, Line, Size, Stat};
 use crate::{dial, disk_access, format, ring, theme};
@@ -55,16 +54,6 @@ fn corona(row: &Row, look: &Look, now: Instant) -> Mode {
         },
         Status::Done => Mode::Done,
     }
-}
-
-/// 一个 BT 任务的诊断：在诊断中，或诊断的结果（诊断不了时为原因）。只对诊断时那一次运行（任务停过、开始或停止了做种
-/// 之后不再显示）。
-pub(super) struct Diagnosis {
-    id: TaskId,
-    /// 诊断时任务的运行：停下的次数（[`Row::reading`]）与在不在做种
-    run: (u64, bool),
-    result: Option<Result<Vec<Check>, String>>,
-    _running: Task<()>,
 }
 
 /// 检查面板底栏里的操作：最该按的一个与其余的。
@@ -151,79 +140,6 @@ impl Shell {
             );
         }
         ui::inspector(row.task.spec.title.clone(), host, body, foot)
-    }
-
-    /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。
-    fn diagnosis_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
-        let active = row.task.status == Status::Running || row.task.seeding;
-        if row.task.spec.torrent().is_none() || !active {
-            return None;
-        }
-        let id = row.task.id;
-        let run = (row.reading, row.task.seeding);
-        let shown = self
-            .diagnosis
-            .as_ref()
-            .filter(|diagnosis| diagnosis.id == id && diagnosis.run == run);
-        let button = |label: &'static str| {
-            Button::new("diagnose", label, Kind::Secondary)
-                .on_click(cx.listener(move |this, _, _, cx| this.diagnose(id, run, cx)))
-        };
-        let body: AnyElement =
-            match shown.map(|diagnosis| &diagnosis.result) {
-                None => button("诊断网络与节点").into_any_element(),
-                Some(None) => widgets::note("在诊断…", false).into_any_element(),
-                Some(Some(Err(reason))) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(widgets::error_text(reason.clone()))
-                    .child(button("再诊断一次"))
-                    .into_any_element(),
-                Some(Some(Ok(checks))) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(checks.iter().map(|check| {
-                        widgets::check_line(check.level, &check.text).into_any_element()
-                    }))
-                    .child(button("再诊断一次"))
-                    .into_any_element(),
-            };
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(widgets::caption("诊断"))
-                .child(body),
-        )
-    }
-
-    /// 诊断 BT 任务 `id`（这时的运行为 `run`），结果写进诊断一节；之前的结果作废。
-    fn diagnose(&mut self, id: TaskId, run: (u64, bool), cx: &mut Context<Self>) {
-        let handle = self.tasks.read(cx).service().diagnose(id);
-        let running = cx.spawn(async move |this, cx| {
-            let result = match handle.await {
-                Ok(Ok(checks)) => Ok(checks),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("诊断中途出错：{join}")),
-            };
-            // 诊断期间窗口关掉时不再需要结果
-            let _closed = this.update(cx, |this, cx| {
-                if let Some(diagnosis) = this.diagnosis.as_mut().filter(|d| d.id == id) {
-                    diagnosis.result = Some(result);
-                    cx.notify();
-                }
-            });
-        });
-        self.diagnosis = Some(Diagnosis {
-            id,
-            run,
-            result: None,
-            _running: running,
-        });
-        cx.notify();
     }
 
     /// 正在改这个任务的请求头时，检查面板最上面的编辑卡片。
@@ -348,7 +264,7 @@ impl Shell {
                 | Action::Reveal => continue,
             };
             let act = *action;
-            let folder = folder_of(&row.task.spec);
+            let folder = crate::tasks::folder(&row.task.spec);
             let link = row.task.spec.url.clone();
             let on_click = cx.listener(move |this, _, window, cx| match act {
                 Action::EditHeaders => this.edit_headers(id, window, cx),
@@ -771,18 +687,6 @@ fn cloud_skipped(row: &Row) -> Option<Stat> {
 /// 速度的一格：`value` 为 `now` 时的速度，下面是最近 60 秒的折线。
 fn speed_stat(row: &Row, now: Instant, value: String) -> Stat {
     Stat::new("速度", value).history(row.rate.history(now).to_vec())
-}
-
-/// 输出所在的目录：占着输出路径的东西就在里面；还没定下内容的根的云离线任务为它的保存目录。
-fn folder_of(spec: &hs_dlx_app::TaskSpec) -> std::path::PathBuf {
-    match (main_output(spec), spec.cloud()) {
-        (Some(output), _) => output
-            .parent()
-            .expect("输出是以文件名结尾的绝对路径")
-            .to_path_buf(),
-        (None, Some(cloud)) => cloud.folder.clone(),
-        (None, None) => unreachable!("只有云离线任务会还没有输出"),
-    }
 }
 
 /// 信号：「信号」小标题下是时间线，最新的在最上面；要留意与失败级别的用警告色、可复制。

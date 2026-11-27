@@ -23,6 +23,7 @@ mod settings;
 mod shell;
 mod signals;
 mod sniff;
+mod stage;
 mod tasks;
 mod theme;
 mod tray;

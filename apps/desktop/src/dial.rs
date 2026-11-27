@@ -62,27 +62,22 @@ pub fn dial(mode: Mode, figure: AnyElement, center: impl IntoElement) -> Div {
     face()
         .child(figure)
         .child(
-            place()
-                .rounded_full()
-                .bg(theme::moon())
-                .border_1()
-                .border_color(theme::rule())
-                .child(
-                    canvas(
-                        move |bounds, _, cx| {
-                            backdrop::report_disc(
-                                backdrop::Disc {
-                                    center: bounds.center(),
-                                    radius: DISC_RADIUS,
-                                    mode,
-                                },
-                                cx,
-                            );
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full(),
-                ),
+            place().child(backdrop::disc_floor()).child(
+                canvas(
+                    move |bounds, _, cx| {
+                        backdrop::report_disc(
+                            backdrop::Disc {
+                                center: bounds.center(),
+                                radius: DISC_RADIUS,
+                                mode,
+                            },
+                            cx,
+                        );
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            ),
         )
         .child(
             place()

@@ -5,7 +5,7 @@ use gpui_kit::{Div, Hsla, IntoElement, ParentElement as _, SharedString, Styled 
 use crate::theme;
 
 /// 一步走到哪了。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// 走过了
     Done,

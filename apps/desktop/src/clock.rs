@@ -13,6 +13,11 @@ pub fn local(seconds: i64, pattern: &str) -> Option<String> {
     )
 }
 
+/// 此刻的 Unix 秒（系统时钟在 1970 年之前时为负）。
+pub fn unix_now() -> i64 {
+    Timestamp::now().as_second()
+}
+
 /// 此刻的本地时刻，按 `pattern`（strftime 的写法）。
 pub fn now(pattern: &str) -> String {
     ZonedDateTime::now().strftime(pattern).to_string()

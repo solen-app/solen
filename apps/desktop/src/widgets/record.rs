@@ -38,7 +38,8 @@ pub fn record(id: &'static str, lines: impl IntoIterator<Item = Line>) -> Div {
                 .child(
                     mono(div())
                         .flex_none()
-                        .w(px(60.))
+                        .min_w(px(60.))
+                        .whitespace_nowrap()
                         .pt(px(1.))
                         .text_size(px(11.))
                         .text_color(theme::ink_3())

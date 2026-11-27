@@ -1,0 +1,175 @@
+//! 步骤条的各步：准备时走过的（这次打开应用以来记下的 [`Row::trail`]；没记下时按任务的种类写它必经的一步），加上
+//! 这种任务下载的各步。
+
+use gpui_kit::SharedString;
+use hs_dlx_app::{Ask, PageAsk};
+
+use crate::tasks::{Row, Walked};
+use crate::widgets::Step;
+
+/// 步骤条上的一步。
+pub type Item = (SharedString, Step);
+
+/// 准备时走过的一步叫什么。
+fn label(walked: Walked) -> &'static str {
+    match walked {
+        Walked::Identify => "认出地址",
+        Walked::Resolve => "解析网页",
+        Walked::Install => "装组件",
+        Walked::Metadata => "取种子信息",
+        Walked::PageQueue => "等网页",
+        Walked::Page => "找视频流",
+        Walked::Probe => "探测",
+        Walked::Ask(ask) => match ask {
+            Ask::Quality => "选画质",
+            Ask::Files => "选文件",
+            Ask::Stream => "选一条流",
+            Ask::Confirm => "确认",
+            Ask::Plugin => "选插件",
+            Ask::Components => "同意装组件",
+            Ask::Page(PageAsk::Challenge) => "人机验证",
+            Ask::Page(PageAsk::Login) => "登录",
+            Ask::Page(PageAsk::Play) => "点播放",
+        },
+    }
+}
+
+/// 准备时走过的各步；没记下时为这条任务必经的一步：磁力链接取种子信息、种子文件读种子、别的认地址。
+fn walked(row: &Row) -> Vec<&'static str> {
+    if !row.trail.is_empty() {
+        return row.trail.iter().map(|walked| label(*walked)).collect();
+    }
+    vec![match row.task.spec.url.scheme() {
+        "magnet" => "取种子信息",
+        "file" => "读种子",
+        _ => "认出地址",
+    }]
+}
+
+/// 准备中的任务在做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    /// 在走这一步（准备的每一步都记进了 [`Row::trail`]）
+    At(Walked),
+    /// 都定了，在取名、建任务目录，随即开始下载
+    Starting,
+    /// 服务还没报来走到哪
+    Unknown,
+}
+
+/// 准备中：走过的为已走，正在走的那一步之后记着的为还没到（暂停后从头准备，重走一遍）；最后是「下载」，取名、建
+/// 任务目录时它正在走。不知道走到哪时最后走到的一步正在走。
+pub fn preparing(row: &Row, doing: Doing) -> Vec<Item> {
+    let labels = walked(row);
+    let at = match doing {
+        Doing::At(now) => row.trail.iter().position(|walked| *walked == now),
+        Doing::Unknown => labels.len().checked_sub(1),
+        Doing::Starting => None,
+    };
+    let mut items: Vec<Item> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let step = match at {
+                Some(at) if index == at => Step::Now,
+                Some(at) if index > at => Step::Waiting,
+                _ => Step::Done,
+            };
+            (text.into(), step)
+        })
+        .collect();
+    let download = if doing == Doing::Starting {
+        Step::Now
+    } else {
+        Step::Waiting
+    };
+    items.push(("下载".into(), download));
+    items
+}
+
+/// 在下：走过的都已走，后面是这种任务下载的各步 `stages`（名字与走到哪）。
+pub fn running(row: &Row, stages: impl IntoIterator<Item = (&'static str, Step)>) -> Vec<Item> {
+    walked(row)
+        .into_iter()
+        .map(|text| (text.into(), Step::Done))
+        .chain(
+            stages
+                .into_iter()
+                .map(|(text, step)| (SharedString::from(text), step)),
+        )
+        .collect()
+}
+
+/// 一串先后的步，第 `at` 步正在走：之前的已走，之后的还没到。
+pub fn sequence(names: &[&'static str], at: usize) -> Vec<(&'static str, Step)> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let step = match index.cmp(&at) {
+                std::cmp::Ordering::Less => Step::Done,
+                std::cmp::Ordering::Equal => Step::Now,
+                std::cmp::Ordering::Greater => Step::Waiting,
+            };
+            (*name, step)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use hs_dlx_app::Status;
+
+    use super::*;
+    use crate::tasks::sample;
+
+    fn names(items: &[Item]) -> Vec<(String, Step)> {
+        items
+            .iter()
+            .map(|(text, step)| (text.to_string(), *step))
+            .collect()
+    }
+
+    /// 步骤条写这条任务实际走过的分支；暂停后从头准备时，重走的一步为正在走、它之后记着的为还没到。
+    #[test]
+    fn steps_follow_the_branch_the_task_walked() {
+        let mut row = sample::row(Status::Preparing, false, None);
+        row.trail = vec![
+            Walked::Identify,
+            Walked::PageQueue,
+            Walked::Page,
+            Walked::Ask(Ask::Quality),
+        ];
+        assert_eq!(
+            names(&preparing(&row, Doing::Starting)),
+            [
+                ("认出地址", Step::Done),
+                ("等网页", Step::Done),
+                ("找视频流", Step::Done),
+                ("选画质", Step::Done),
+                ("下载", Step::Now),
+            ]
+            .map(|(text, step)| (text.to_owned(), step))
+        );
+        assert_eq!(
+            names(&preparing(&row, Doing::At(Walked::PageQueue)))[..3],
+            [
+                ("认出地址", Step::Done),
+                ("等网页", Step::Now),
+                ("找视频流", Step::Waiting),
+            ]
+            .map(|(text, step)| (text.to_owned(), step))
+        );
+        // 重开应用后没记下走过的：按种类写必经的一步
+        row.trail.clear();
+        assert_eq!(
+            names(&running(&row, sequence(&["下载", "写出 MP4"], 1))),
+            [
+                ("认出地址", Step::Done),
+                ("下载", Step::Done),
+                ("写出 MP4", Step::Now),
+            ]
+            .map(|(text, step)| (text.to_owned(), step))
+        );
+    }
+}

@@ -18,8 +18,15 @@ use crate::widgets::{self, Button, Kind, Size};
 const ORB: f32 = 30.;
 
 impl Shell {
-    /// 主体：`column` 为列表一栏的宽。网页显示着时嗅探页占满主体，不显示列表一栏。
-    pub(super) fn render_body(&self, column: f32, now: Instant, cx: &Context<Self>) -> Div {
+    /// 主体：`column` 为列表一栏的宽。网页显示着时嗅探页占满主体，不显示列表一栏。`staged` 时选中的任务由舞台画
+    /// （另一层，见 skeleton），主体只有列表一栏。
+    pub(super) fn render_body(
+        &self,
+        column: f32,
+        staged: bool,
+        now: Instant,
+        cx: &Context<Self>,
+    ) -> Div {
         let page_shown = self
             .sniff_on_screen()
             .is_some_and(|sniff| sniff.read(cx).page_shown());
@@ -40,6 +47,7 @@ impl Shell {
             (Some((view, _)), _) => body.child(view.clone()),
             (None, Page::NewTask { view, .. }) => body.child(view.clone()),
             (None, Page::Sniff(view)) => body.child(view.clone()),
+            (None, Page::Task) if staged => body,
             (None, Page::Task) => match self.selected_row(tasks, cx) {
                 Some(row) => {
                     let (stage, inspector) = self.render_task(row, now, cx);

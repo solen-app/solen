@@ -1,10 +1,13 @@
 //! 窗口的动态背景：日冕，光漫进一块面板（着色器、各状态的样子与过渡见 hs-dlx-scene）。
 //!
 //! 一个后台线程持有 GPU 渲染器，按界面送来的最新参数画一帧、读回成图；界面每隔 [`FRAME`] 送一次参数、取走画好的
-//! 图，铺在窗口最底层（[`layer`]）。日冕的圆、它代表的状态与面板的位置不另写一份：表盘（新建页为同心环）与面板在
-//! 布局时报上来（[`report_disc`]、[`panel_floor`]），下一次送参数时用。着色器只照一块面板，是这一帧最先布局的那块；
-//! 面板自己不涂底色：铺着的图是按它现在的位置画的时，面板的底已在图里（光从朝圆盘的那条边漫进去）；不是时（其余
-//! 面板、刚换页、刚改大小、没有 GPU）面板自己涂纯色的窗口底色。
+//! 图，铺在窗口最底层（[`layer`]）。日冕的圆、它代表的状态与面板的位置不另写一份：圆盘与面板在布局时报上来
+//! （[`report_disc`]、[`panel_floor`]），下一次送参数时用。
+//!
+//! 圆盘也由着色器画（亮边与盘里的底色），界面只放盘里的读数：读数放在铺着的这一帧里日冕的圆心（[`shown_disc`]），
+//! 日冕在两处之间滑动时读数跟着走。还没有图或背景已停时界面自己画盘底（[`disc_floor`]）。着色器只照一块面板，是
+//! 这一帧最先布局的那块；面板自己不涂底色：铺着的图是按它现在的位置画的时，面板的底已在图里（光从朝圆盘的那条边
+//! 漫进去）；不是时（其余面板、刚换页、刚改大小、没有 GPU）面板自己涂纯色的窗口底色。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -87,6 +90,8 @@ struct Painted {
     image: Arc<RenderImage>,
     measured: Measured,
     size: Size<Pixels>,
+    /// 这一帧里日冕的圆心（窗口坐标）与半径（逻辑点）
+    disc: (Point<Pixels>, f32),
 }
 
 /// 布局时量到的（逻辑点，窗口坐标）。
@@ -297,6 +302,11 @@ fn work(shared: &Shared) {
                     .expect("拿着这把锁时只做赋值与取值，不会 panic");
             }
         };
+        let corona = job.params.corona;
+        let disc = (
+            Point::new(px(corona.center[0]), px(corona.center[1])),
+            corona.radius,
+        );
         let painted = match renderer.render(&job.params) {
             Ok(frame) => {
                 let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
@@ -305,6 +315,7 @@ fn work(shared: &Shared) {
                     image: Arc::new(RenderImage::new([image::Frame::new(buffer)])),
                     measured: job.measured,
                     size: job.size,
+                    disc,
                 }))
             }
             // 窗口比 GPU 允许的纹理边长还大：这一帧不画，窗口改小后照常
@@ -388,9 +399,39 @@ pub fn layer() -> impl IntoElement {
     .size_full()
 }
 
-/// 表盘、新建页的同心环在布局时报上日冕从哪个圆放出、代表什么状态。
+/// 圆盘在布局时报上日冕从哪个圆放出、代表什么状态。
 pub fn report_disc(disc: Disc, cx: &mut App) {
     cx.global_mut::<Board>().measuring.disc = Some(disc);
+}
+
+/// 铺着的这一帧里日冕的圆心（窗口坐标）与半径：盘里的读数放在这里，日冕滑动时跟着走。还没有图或背景已停时为
+/// None（读数放在报上去的位置，盘底见 [`disc_floor`]）。
+pub fn shown_disc(cx: &App) -> Option<(Point<Pixels>, f32)> {
+    cx.global::<Board>().shown.as_ref().map(|shown| shown.disc)
+}
+
+/// 圆盘的底：铺着背景的图时什么也不画（圆盘在图里，跟着日冕滑动）；还没有图或背景已停时在所在的位置画深色圆盘与
+/// 一圈细线。
+pub fn disc_floor() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |bounds, (), window, cx| {
+            if cx.global::<Board>().shown.is_some() {
+                return;
+            }
+            let radius = bounds.size.width.min(bounds.size.height) / 2.;
+            window.paint_quad(
+                fill(bounds, theme::moon())
+                    .corner_radii(radius)
+                    .border_widths(px(1.))
+                    .border_color(theme::rule()),
+            );
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// 面板的底：铺满面板（描边以内），布局时报上自己的位置（这一帧最先布局的那块交给着色器）；铺着的图是按这个位置
