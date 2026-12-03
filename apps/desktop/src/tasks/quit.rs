@@ -1,7 +1,7 @@
 //! 退出进行到哪一步：问（窗口里的提示框）之后等任务停下、补写状态再退出；期间出了要用户看的事就不退出。
 
 use gpui_kit::Context;
-use hs_dlx_app::{Ask, Status};
+use hs_dlx_app::Status;
 
 use super::Tasks;
 use super::row::Row;
@@ -117,16 +117,12 @@ impl Tasks {
         self.quit = Quit::Staying;
     }
 
-    /// 选了退出：暂停在准备、运行的任务与停在网页上等用户的任务（`stop_recordings` 时直播录制改为停止并写出），等都
-    /// 停下（继续、放弃也做完）就退出。
+    /// 选了退出：暂停在准备、运行的任务（`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃也做完）就
+    /// 退出。停在网页上等用户的留给服务关闭时停下，下次打开仍在等用户。
     pub fn quit_after_stopping(&mut self, stop_recordings: bool, cx: &mut Context<Self>) {
         self.quit = Quit::Waiting;
         for row in &self.rows {
-            let stoppable = matches!(
-                row.task.status,
-                Status::Running | Status::Preparing | Status::Waiting(Ask::Page(_))
-            );
-            if !stoppable {
+            if !matches!(row.task.status, Status::Running | Status::Preparing) {
                 continue;
             }
             if stop_recordings && row.stoppable() {

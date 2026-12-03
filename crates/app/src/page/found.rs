@@ -78,7 +78,10 @@ impl Found {
 
     /// `other` 是它列着的一个播放列表（见 [`Check::Ready`]）：同一条流的一档或一条音轨。按源站与路径认，不看查询参数
     /// （签名每取一次主播放列表就换）；主播放列表常与它的各档同一路径、只差参数，所以 `other` 探测完、不是主播放列表的
-    /// 才算。
+    /// 才算。几个视频用同一个接口、靠参数区分时（`id=1`），主播放列表与它那一档都带着的参数，`other` 也得带着。
+    ///
+    /// 简化：只有各档带着视频的编号、主播放列表的地址里没有时，同一路径上另一个视频的一档也会算进来；遇到这样的网站时，
+    /// 再按各档之间不变的参数区分。
     fn lists(&self, other: &Found) -> bool {
         let media = match &other.check {
             Check::Ready { probe, .. } => probe.master.is_none(),
@@ -89,9 +92,15 @@ impl Found {
             return false;
         };
         media
-            && parts
-                .iter()
-                .any(|part| part.origin() == other.url.origin() && part.path() == other.url.path())
+            && parts.iter().any(|part| {
+                part.origin() == other.url.origin()
+                    && part.path() == other.url.path()
+                    && self
+                        .url
+                        .query_pairs()
+                        .filter(|own| part.query_pairs().any(|pair| pair == *own))
+                        .all(|shared| other.url.query_pairs().any(|pair| pair == shared))
+            })
     }
 
     /// 同一条流（[`Found::same`]）又报来了：还没探测或没成的换成新报来的地址与来历，没成的重新排队。探测中与探测成了
@@ -179,6 +188,17 @@ mod tests {
         let mut all = vec![part, master.clone(), waiting.clone(), other.clone()];
         drop_parts(&mut all);
         assert_eq!(all, [master, waiting, other]);
+
+        // 同一个接口靠参数区分视频：另一个视频不是它的一档
+        let master = ready(
+            "https://cdn.example/master.php?id=1",
+            &["https://cdn.example/media.php?id=1&res=720&sign=1"],
+        );
+        let part = ready("https://cdn.example/media.php?id=1&res=720&sign=2", &[]);
+        let other = ready("https://cdn.example/media.php?id=2&res=720&sign=3", &[]);
+        let mut all = vec![master.clone(), part, other.clone()];
+        drop_parts(&mut all);
+        assert_eq!(all, [master, other]);
     }
 
     #[test]

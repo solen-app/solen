@@ -187,15 +187,15 @@ pub fn address(raw: &str) -> Option<Url> {
 }
 
 /// 只有顶层框架该发的消息（[`Report::Document`]、[`Report::Content`]）是不是它发的：`frame` 为网页引擎给的发消息的
-/// 框架的地址，`top` 为正显示的顶层页面的地址，同源同路径的才算（页面可以不换文档就改掉地址里的查询与片段）。引擎认不
-/// 出框架（Linux）时 `frame` 为 None，都算。
+/// 框架的地址，`top` 为顶层页面开始显示时的地址，同源的才算（页面可以不换文档就改掉地址里源以外的部分；同源的子框架
+/// 本来就能改顶层的文档，不用防）。引擎认不出框架（Linux）时 `frame` 为 None，都算。
 pub fn from_top(frame: Option<&str>, top: Option<&str>) -> bool {
     let Some(frame) = frame else {
         return true;
     };
     let parse = |raw: &str| Url::parse(raw).ok();
     match (parse(frame), top.and_then(parse)) {
-        (Some(frame), Some(top)) => frame.origin() == top.origin() && frame.path() == top.path(),
+        (Some(frame), Some(top)) => frame.origin() == top.origin(),
         _ => false,
     }
 }
@@ -215,8 +215,8 @@ mod tests {
     #[test]
     fn only_the_top_frame_speaks_for_the_page() {
         let top = Some("https://a.example/watch?v=1");
-        assert!(from_top(Some("https://a.example/watch?v=2#t"), top));
-        assert!(!from_top(Some("https://a.example/ad"), top));
+        // 页面自己改了地址
+        assert!(from_top(Some("https://a.example/zh/watch?v=2#t"), top));
         assert!(!from_top(Some("https://ads.example/watch"), top));
         assert!(!from_top(Some("about:blank"), top));
         // 还没显示任何页面

@@ -418,14 +418,22 @@ impl Tasks {
         }
     }
 
-    /// 任务在存储里的内容变了：换上新的。状态变了时记下进入的先后；不再准备、也不在等用户时准备的步骤作废；准备好开始
-    /// 下载时这次运行从零算起；定下了的任务换了输出的文件名时写信号。
+    /// 任务在存储里的内容变了：换上新的。状态变了（等用户的换了要做的事也算）时记下进入的先后，在退出时又走起来的随即
+    /// 暂停；不再准备、也不在等用户时准备的步骤作废；准备好开始下载时这次运行从零算起；定下了的任务换了输出的文件名时
+    /// 写信号。
     fn changed(&mut self, task: hs_dlx_app::Task) {
         let since = self.next_since;
         let Some(row) = self.row_mut(task.id) else {
             return;
         };
-        let was = std::mem::discriminant(&row.task.status);
+        let state = |status: &Status| {
+            let ask = match status {
+                Status::Waiting(ask) => Some(*ask),
+                _ => None,
+            };
+            (std::mem::discriminant(status), ask)
+        };
+        let was = state(&row.task.status);
         let settled = row.task.spec.pending().is_none();
         let preparing = row.task.status == Status::Preparing;
         let name = row.file_name.clone();
@@ -446,9 +454,15 @@ impl Tasks {
             let text = format!("保存为 {}", row.file_name);
             row.signal(Level::Info, text);
         }
-        if std::mem::discriminant(&row.task.status) != was {
-            row.since = since;
-            self.next_since += 1;
+        if state(&row.task.status) == was {
+            return;
+        }
+        row.since = since;
+        let id = row.task.id;
+        let started = matches!(row.task.status, Status::Running | Status::Preparing);
+        self.next_since += 1;
+        if started && self.quitting() {
+            self.service.pause(id);
         }
     }
 
