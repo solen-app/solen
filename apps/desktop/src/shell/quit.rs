@@ -75,7 +75,10 @@ impl Shell {
             cx,
         );
         // 没有要等的任务时关窗即退出应用
-        self.tasks.update(cx, |tasks, _| tasks.ask(Asked::App));
+        self.tasks.update(cx, |tasks, cx| {
+            tasks.ask(Asked::App);
+            cx.notify();
+        });
         let tasks = self.tasks.clone();
         cx.spawn(async move |_, cx| {
             let leave = matches!(answer.await, Ok(0));
@@ -135,13 +138,14 @@ impl Shell {
             &buttons,
             cx,
         );
-        self.tasks.update(cx, |tasks, _| {
+        self.tasks.update(cx, |tasks, cx| {
             tasks.ask(match leave {
                 Leave::App => Asked::App,
                 Leave::Window { .. } => Asked::Window {
                     quit_requested: false,
                 },
-            })
+            });
+            cx.notify();
         });
         let tasks = self.tasks.clone();
         cx.spawn_in(window, async move |this, cx| {

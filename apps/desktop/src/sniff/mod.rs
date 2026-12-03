@@ -2,17 +2,14 @@
 //! 流的判定与配请求头探测在 [`hs_dlx_app::page`]），用户挑一条下载。要登录、认证或手动点播放时可以打开网页（左边网页、右边列表），弄完收起。
 //!
 //! 页面的地址、加载、标题、故障与顶层文档的 HTTP 状态码由网页引擎报；脚本发回的只有找到的流与顶层文档的情况（类型、
-//! 页面读到的状态码、正文是否为播放列表、是不是整页的人机验证），按不可信数据校验、限量（见 [`script`]、[`inbox`]）。
-//! 打开的地址是不是网页按第一个顶层文档定论（见 [`verdict`]）。网页要开
+//! 页面读到的状态码、正文是否为播放列表、是不是整页的人机验证），按不可信数据校验、限量（见 [`crate::pages`]）。
+//! 打开的地址是不是网页按第一个顶层文档定论（见 [`Judge`]）。网页要开
 //! 的新窗口与要下载的文件都不放行，列出来由用户决定。网页里的视频与音频只在网页显示着时放。找不到流时，打开的地址
 //! 可以当作播放列表交回新建页（缺请求头时源站回了网页）。
 
 mod check;
-mod inbox;
 mod list;
 mod page;
-mod script;
-mod verdict;
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -27,13 +24,13 @@ use hs_dlx_app::page::{COOKIE_TIMEOUT, Check, Found, Stream, cookie_header};
 use hs_dlx_webview::WebView;
 use hs_m3u8_core::Url;
 
-use self::inbox::{Engine, Inbox};
-use self::script::Report;
-use self::verdict::Judge;
-pub use self::verdict::Ruling;
 use crate::dial;
 use crate::links::{NOT_HTTP, http_url};
 use crate::new_task::Link;
+use crate::pages::engine;
+use crate::pages::inbox::{Engine, Inbox};
+use crate::pages::script::{self, Report};
+use crate::pages::verdict::{Judge, Ruling};
 use crate::ui::GAP;
 use crate::wait::within;
 use crate::web_route::{Lease, RelayFailure, WebRoute};
@@ -94,7 +91,8 @@ pub struct SniffView {
     found: Vec<Found>,
     /// 列表满了之后又找到的条数
     overflow: usize,
-    inbox: Rc<Inbox>,
+    /// 建不出网页时为 None
+    inbox: Option<Rc<Inbox>>,
     /// 最近一次操作没成的原因（地址不是链接、网页没能显示等）
     error: Option<String>,
     /// 网页最近一次要在新窗口里打开的地址
@@ -125,54 +123,6 @@ impl SniffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (inbox, mut events) = Inbox::new();
-        let offer = |make: fn(String) -> Engine| {
-            let inbox = inbox.clone();
-            move |text: String| inbox.offer(make(text))
-        };
-        let builder = wry::WebViewBuilder::new()
-            .with_visible(false)
-            // 不放开自动播放（各引擎照默认）；视频与音频另由网页引擎暂停或静音，见 apply_media
-            .with_autoplay(false)
-            // 播放器常在嵌入的框架里：每一层框架都注入，脚本自己决定在哪层跑（见 script::SCRIPT）
-            .with_initialization_script_for_main_only(script::SCRIPT, false)
-            .with_ipc_handler({
-                let inbox = inbox.clone();
-                move |request| {
-                    let frame = hs_dlx_webview::ipc_frame(&request);
-                    let body = request.into_body();
-                    inbox.offer(Engine::Message { body, frame });
-                }
-            })
-            .with_document_title_changed_handler(offer(Engine::Title))
-            .with_new_window_req_handler({
-                let popup = offer(Engine::Popup);
-                move |url, _| {
-                    popup(url);
-                    wry::NewWindowResponse::Deny
-                }
-            })
-            .with_download_started_handler({
-                let download = offer(Engine::Download);
-                move |url, _| {
-                    download(url);
-                    false
-                }
-            })
-            .with_on_page_load_handler({
-                let inbox = inbox.clone();
-                move |event, url| {
-                    inbox.offer(match event {
-                        wry::PageLoadEvent::Started => Engine::Started(url),
-                        wry::PageLoadEvent::Finished => Engine::Finished(url),
-                    });
-                }
-            });
-        // macOS 上报 Safari 的标识（见 hs_dlx_webview::user_agent），网站的人机验证才把它当浏览器
-        let builder = match hs_dlx_webview::user_agent() {
-            Some(agent) => builder.with_user_agent(&agent),
-            None => builder,
-        };
         // 网页的出口进程里共用（见 crate::web_route）；中转连不过去的报来时看是不是打开的地址
         let route = WebRoute::get(cx);
         let relay_failures = cx.subscribe(&route, |this: &mut Self, _, failure, cx| {
@@ -182,36 +132,23 @@ impl SniffView {
             .settings()
             .map_err(|error| format!("读不出设置：{error}"))
             .and_then(|settings| route.update(cx, |route, _| route.acquire(&settings.proxy)));
-        let engine_events = {
-            let inbox = inbox.clone();
-            move |event| {
-                inbox.offer(match event {
-                    hs_dlx_webview::Event::LoadFailed(reason) => Engine::LoadFailed(reason),
-                    hs_dlx_webview::Event::ProcessGone => Engine::Crashed,
-                    hs_dlx_webview::Event::Responded { url, status } => {
-                        Engine::Responded { url, status }
-                    }
-                    hs_dlx_webview::Event::Completed(status) => Engine::Completed(status),
-                });
-            }
-        };
-        let (lease, proxy_note, webview) = match acquired {
-            Ok((lease, note)) => {
-                let webview = WebView::build(
-                    builder,
-                    url.as_str(),
-                    &lease.proxy,
-                    engine_events,
-                    window,
-                    cx,
-                )
-                .map(|webview| cx.new(|_| webview))
-                .map_err(|error| format!("建不出网页：{error}"));
-                (Some(lease), note, webview)
-            }
-            Err(reason) => (None, None, Err(reason)),
+        let (lease, proxy_note, webview, inbox, events) = match acquired {
+            Ok((lease, note)) => match engine::build(&url, &lease.proxy, window, cx) {
+                Ok(built) => (
+                    Some(lease),
+                    note,
+                    Ok(built.webview),
+                    Some(built.inbox),
+                    Some(built.events),
+                ),
+                Err(reason) => (Some(lease), note, Err(reason), None, None),
+            },
+            Err(reason) => (None, None, Err(reason), None, None),
         };
         let engine = cx.spawn(async move |this, cx| {
+            let Some(mut events) = events else {
+                return;
+            };
             while let Some(first) = events.recv().await {
                 // 网页引擎在同一次回调里报的事件一起到（回调与这里都在界面线程上）：一批处理完再按加载完定论
                 let mut batch = vec![first];
@@ -326,7 +263,10 @@ impl SniffView {
     }
 
     fn on_engine(&mut self, event: Engine, cx: &mut Context<Self>) {
-        self.inbox.received(&event);
+        self.inbox
+            .as_ref()
+            .expect("事件来自建好的网页")
+            .received(&event);
         let decided = match event {
             Engine::Started(url) => {
                 self.found.clear();
@@ -383,7 +323,7 @@ impl SniffView {
                 Some(Report::Document {
                     content_type,
                     status,
-                }) => {
+                }) if self.sent_by_top(frame.as_deref()) => {
                     self.challenge = false;
                     self.judge.document(&content_type, status)
                 }
@@ -391,14 +331,14 @@ impl SniffView {
                 Some(Report::Content {
                     playlist,
                     challenge,
-                }) => {
+                }) if self.sent_by_top(frame.as_deref()) => {
                     self.challenge = challenge;
                     if challenge && !self.page_shown {
                         self.show_page(true, cx);
                     }
                     self.judge.content(playlist, challenge)
                 }
-                None => return,
+                Some(Report::Document { .. } | Report::Content { .. }) | None => return,
             },
             // 单页应用换页时地址变了而不重新加载，常伴着改标题：顺带读一次地址
             Engine::Title(title) => {
@@ -411,13 +351,12 @@ impl SniffView {
                 }
                 false
             }
-            // 不是 http(s) 的（about:blank、blob: 之类）没什么可开
             Engine::Popup(url) => {
-                self.popup = http_url(&url);
+                self.popup = url;
                 false
             }
             Engine::Download(url) => {
-                self.download = http_url(&url);
+                self.download = url;
                 // 还没显示任何页面：打开的地址本身就是要下载的文件
                 self.load.shown.is_none() && self.judge.download()
             }
@@ -426,6 +365,10 @@ impl SniffView {
             cx.emit(SniffEvent::Decided);
         }
         cx.notify();
+    }
+
+    fn sent_by_top(&self, frame: Option<&str>) -> bool {
+        script::from_top(frame, self.load.shown.as_deref())
     }
 
     /// 一批引擎事件处理完：显示过的页面加载完了，就按它报过的类型定论。放到批末是因为 WebView2 对没成的导航也先报

@@ -116,7 +116,7 @@ impl SettingsView {
         };
         row(
             "代理",
-            Some("探测、下载与嗅探页的网页经哪里出去；BT 不经它，另在「BT」里设"),
+            Some("用于探测、下载与内置网页；BT 的代理在「BT」中设置"),
             div()
                 .flex()
                 .flex_col()
@@ -134,10 +134,10 @@ impl SettingsView {
             .children(self.proxy_error.clone().map(widgets::error_text))
             .child(widgets::caption(
                 match hs_dlx_webview::custom_proxy_supported() {
-                    Ok(()) if hs_dlx_webview::PROXY_FIXED_FOR_PROCESS => "在下的任务暂停再继续后才换；嗅探页的网页在直连与指定代理之间立即换，与跟随系统之间换要重启应用".to_owned(),
-                    Ok(()) => "在下的任务暂停再继续后才换；嗅探页的网页在直连与指定代理之间立即换，与跟随系统之间换要把它们都关掉再开".to_owned(),
+                    Ok(()) if hs_dlx_webview::PROXY_FIXED_FOR_PROCESS => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需重启应用".to_owned(),
+                    Ok(()) => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需全部关闭后重新打开".to_owned(),
                     Err(reason) => format!(
-                        "在下的任务暂停再继续后才换；{reason}，直连或指定代理时嗅探页打不开网页"
+                        "下载中的任务暂停再继续后生效；{reason}，直连或指定代理时内置网页无法打开"
                     ),
                 },
             )),

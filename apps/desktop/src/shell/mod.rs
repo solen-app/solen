@@ -16,11 +16,13 @@ mod skeleton;
 mod standby;
 mod task_view;
 mod title_bar;
+mod web_page;
 
 pub use self::quit::Leave;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{
@@ -37,6 +39,7 @@ use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
 use crate::new_task;
 use crate::new_task::NewTask;
+use crate::pages::{Host, Pages};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::sniff::SniffView;
 use crate::tasks::{Pasted, Row, Tasks};
@@ -117,6 +120,8 @@ struct Clip {
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（显示哪一页、粘贴栏、列表、嗅探页）。
 pub struct Shell {
     tasks: Entity<Tasks>,
+    /// 为任务开着的内置网页
+    pages: Entity<Pages>,
     /// 更新：顶栏有新版本时提示，设置页里装
     updates: Entity<Updates>,
     /// 分组的任务列表，持有选中的任务
@@ -147,6 +152,8 @@ pub struct Shell {
     diagnosis: Option<skeleton::Diagnosis>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, crate::stage::Picks>,
+    /// 选中的任务停在网页上、用户收起了网页：任务与收起时的 [`Row::since`]，它再次停下时不算
+    folded: Option<(TaskId, u64)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -154,12 +161,15 @@ impl Shell {
     /// `link` 为启动参数里给的链接：有就建任务。
     pub fn new(
         tasks: Entity<Tasks>,
+        pages: &Arc<Host>,
         updates: Entity<Updates>,
         link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let updated = cx.observe(&updates, |_, _, cx| cx.notify());
+        let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
+        let paged = cx.observe(&pages, |_, _, cx| cx.notify());
         let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
         paste.update(cx, |paste, cx| paste.focus(window, cx));
         let typed = cx.subscribe_in(
@@ -219,6 +229,7 @@ impl Shell {
         let network = read_network(&tasks, cx);
         let mut shell = Shell {
             tasks,
+            pages,
             updates,
             list,
             paste,
@@ -235,7 +246,10 @@ impl Shell {
             editing_headers: None,
             diagnosis: None,
             picks: HashMap::new(),
-            _subscriptions: vec![typed, picked, activated, changed, focus_lost, updated],
+            folded: None,
+            _subscriptions: vec![
+                typed, picked, activated, changed, focus_lost, updated, paged,
+            ],
         };
         shell.refresh_clipboard(cx);
         shell.sync_standby(cx);
@@ -343,12 +357,13 @@ impl Shell {
         self.selected(cx).and_then(|id| tasks.row(id))
     }
 
-    /// 选中换了：这个任务的放弃确认、请求头编辑框与诊断不再适用。用户点的（`picked`）换回任务页、关上设置；它在
+    /// 选中换了：这个任务的放弃确认、请求头编辑框、诊断与收起的网页不再适用。用户点的（`picked`）换回任务页、关上设置；它在
     /// 等用户而可选项已不在（重开应用后、网页被关掉）时重新准备，准备好了再停在同一处。
     fn selected_changed(&mut self, id: Option<TaskId>, picked: bool, cx: &mut Context<Self>) {
         self.confirm_discard = None;
         self.editing_headers = None;
         self.diagnosis = None;
+        self.folded = None;
         if picked {
             self.show(Page::Task, cx);
             self.close_settings(cx);
@@ -554,18 +569,29 @@ impl Render for Shell {
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         let standby = self.standby(cx);
-        let scene = if standby { None } else { self.scene(now, cx) };
-        let room = match (&self.settings, &self.page, &scene) {
-            (None, Page::NewTask { .. }, _) => COLUMN_GAP + new_task::MIN_WIDTH + PAD,
-            (_, _, Some(_)) => STAGE_ROOM,
+        let web = self.web_page(cx);
+        let placed = self.place_page(web.as_ref().map(|(id, _)| *id), cx);
+        let scene = if standby || web.is_some() {
+            None
+        } else {
+            self.scene(now, cx)
+        };
+        let room = match (&self.settings, &self.page) {
+            (None, Page::NewTask { .. }) => COLUMN_GAP + new_task::MIN_WIDTH + PAD,
+            _ if scene.is_some() || web.is_some() => STAGE_ROOM,
             _ => COLUMN_GAP + task_view::MIN_WIDTH + PAD,
         };
         let column = column_width(width, room);
-        let stage = scene.and_then(|scene| {
-            let row = self.selected_row(self.tasks.read(cx), cx)?;
-            let layout = skeleton::layout(width, height, COLUMN_LEFT, column);
-            Some(self.render_stage(row, scene, layout, cx))
-        });
+        let layout = skeleton::layout(width, height, COLUMN_LEFT, column);
+        let stage = self
+            .selected_row(self.tasks.read(cx), cx)
+            .and_then(|row| match (web, scene) {
+                (Some((_, heading)), _) => {
+                    Some(self.render_web_page(row, heading, placed, layout, cx))
+                }
+                (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                (None, None) => None,
+            });
         let body = if standby {
             self.render_standby(window, cx).into_any_element()
         } else {

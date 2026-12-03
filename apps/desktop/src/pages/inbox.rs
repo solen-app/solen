@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use hs_m3u8_core::Url;
 use tokio::sync::mpsc;
 
 use super::script;
@@ -14,7 +15,7 @@ const QUEUE: usize = 256;
 const REPORTS: usize = 16;
 
 /// 网页引擎报来的事。
-pub(super) enum Engine {
+pub enum Engine {
     /// 开始显示这个地址（导航已提交）：之前找到的都属于上一个页面
     Started(String),
     Finished(String),
@@ -35,10 +36,10 @@ pub(super) enum Engine {
         frame: Option<String>,
     },
     Title(String),
-    /// 网页要在新窗口里打开的地址（链接的 target=_blank、window.open）
-    Popup(String),
-    /// 网页要下载的文件的地址
-    Download(String),
+    /// 网页要在新窗口里打开一个地址（链接的 target=_blank、window.open）；地址用不了时为 None（见 [`script::address`]）
+    Popup(Option<Url>),
+    /// 网页要下载一个文件；地址同上
+    Download(Option<Url>),
 }
 
 /// 能丢的事各自限量的那一份。
@@ -68,7 +69,7 @@ impl Engine {
     }
 }
 
-pub(super) struct Inbox {
+pub struct Inbox {
     sender: mpsc::UnboundedSender<Engine>,
     /// 在通道里的能丢的事的条数：报顶层文档的、别的
     pending: [Cell<usize>; 2],

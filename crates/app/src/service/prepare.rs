@@ -82,6 +82,9 @@ pub enum Offer {
     Streams(Vec<StreamOption>),
     /// 要用户在网页里动手：网页由宿主显示着。过了人机验证、点了播放找到流之后任务自己接着走，不用回答
     Page(PageAsk),
+    /// 用户自己打开了网页（[`Answer::OpenPage`]）：网页由宿主显示着，找到的流随时列在里面；任务不自己往下走，等用户说
+    /// 找好了（[`Answer::Found`]）
+    Browsing(Vec<StreamOption>),
 }
 
 /// 网页里找到的一条流。
@@ -113,6 +116,7 @@ impl Offer {
             Offer::Components(_) => Ask::Components,
             Offer::Streams(_) => Ask::Stream,
             Offer::Page(ask) => Ask::Page(*ask),
+            Offer::Browsing(_) => Ask::Page(PageAsk::Play),
         }
     }
 }
@@ -136,6 +140,11 @@ pub enum Answer {
     File { folder: PathBuf },
     /// 网页里找到的流（[`Offer::Streams`]）：用可选项里的第几条，须是探测成功的；它有两档以上时接着停下选画质
     Stream(usize),
+    /// 打开网页、由用户在里面找（[`Offer::Streams`]）：要的不在找到的流里，或要先登录、换一集、点播放
+    OpenPage,
+    /// 在自己打开的网页里找好了（[`Offer::Browsing`]，至少要有一条探测成功的）：关掉网页，只有一条探测成功的即用它，
+    /// 有几条时选一条
+    Found,
     /// 安装组件并接着解析（[`Offer::Components`]）。组件是各任务共用的：之后暂停或放弃这个任务不停掉安装
     Install,
     /// 换掉任务的请求头并从头准备；对哪种可选项都可以，来源是磁力链接或种子文件的任务没有请求头
@@ -150,17 +159,22 @@ pub(super) enum Entry {
     Install,
     /// 用网页里找到的这条流：有两档以上时停下选画质，否则定下
     Stream(Box<Adopted>),
+    /// 打开网页、由用户在里面找
+    Page,
+    /// 用户在自己打开的网页里找好了：找到的各条流（[`Asked::streams`]）
+    Found(Box<Asked>),
     /// 都定了：照它取名、定下并开始
     Settle(Box<Draft>),
 }
 
 /// 停下等用户时记在内存里的：给用户的可选项，与照选择定下任务时要用、不给用户看的来历。
+#[derive(Clone)]
 pub(super) struct Asked {
     pub offer: Offer,
     /// 可选项里的 HLS 或文件不是照任务自己的地址与请求头取的（网页里找到的流、带着网页引擎的 Cookie 重新取的地址）
     /// 时：取它的地址与请求头
     origin: Option<Origin>,
-    /// [`Offer::Streams`] 各条流的来历，与可选项一一对应；没探测成的为 None
+    /// [`Offer::Streams`]、[`Offer::Browsing`] 各条流的来历，与可选项一一对应；没探测成的为 None
     streams: Vec<Option<Origin>>,
 }
 
@@ -190,13 +204,22 @@ impl Asked {
         }
     }
 
+    /// 同 [`Asked::streams`]，用户还在自己打开的网页里找。
+    pub fn browsing(found: Vec<Found>, title: Option<&str>) -> Asked {
+        let mut asked = Asked::streams(found, title);
+        if let Offer::Streams(options) = asked.offer {
+            asked.offer = Offer::Browsing(options);
+        }
+        asked
+    }
+
     /// 网页里找到的几条流 `found`，所在网页的标题为 `title`。
     pub fn streams(found: Vec<Found>, title: Option<&str>) -> Asked {
         let mut options = Vec::with_capacity(found.len());
         let mut streams = Vec::with_capacity(found.len());
         for found in found {
             let (probed, origin) = match found.check {
-                Check::Ready { probe, headers } => (
+                Check::Ready { probe, headers, .. } => (
                     Ok(probe),
                     Some(Origin {
                         url: found.url.clone(),
@@ -605,6 +628,11 @@ impl Shared {
                 bytes: 0,
                 total: None,
             }),
+            Entry::Page => Step::PageQueued {
+                ahead: 0,
+                away: false,
+            },
+            Entry::Found(_) => Step::Probing,
             Entry::Stream(_) | Entry::Settle(_) => Step::Starting,
         };
         if let Some(superseded) = lock(&self.running).get(&id) {
@@ -920,6 +948,36 @@ impl Shared {
                 let Adopted { probe, origin } = *adopted;
                 Ok(hls_next(&task, probe, Some(origin), folder, &settings))
             }
+            Entry::Page => {
+                let (task, folder, settings) = self.unsettled(flow)?;
+                self.in_page(flow, &task, folder, &settings, not_media(), true)
+                    .await
+            }
+            Entry::Found(asked) => {
+                let Offer::Streams(options) = &asked.offer else {
+                    unreachable!("找好了的在交上回答时换成了选流")
+                };
+                let mut usable =
+                    options
+                        .iter()
+                        .zip(&asked.streams)
+                        .filter_map(|(option, origin)| {
+                            option.probed.as_ref().ok().zip(origin.as_ref())
+                        });
+                match (usable.next(), usable.next()) {
+                    (Some((probe, origin)), None) => {
+                        let (task, folder, settings) = self.unsettled(flow)?;
+                        Ok(hls_next(
+                            &task,
+                            probe.clone(),
+                            Some(origin.clone()),
+                            folder,
+                            &settings,
+                        ))
+                    }
+                    _ => Ok(Next::Ask(asked)),
+                }
+            }
             Entry::Install => {
                 // 这期间别处装好了的不重装
                 let missing = matches!(
@@ -957,7 +1015,7 @@ impl Shared {
                     .await
             }
             Err(error) if maybe_a_page(&error) => {
-                self.in_page(flow, &task, folder, &settings, Failure::of(&error))
+                self.in_page(flow, &task, folder, &settings, Failure::of(&error), false)
                     .await
             }
             Err(error) => Err(Stop::Failed(Failure::of(&error))),
@@ -1021,7 +1079,7 @@ impl Shared {
                 }
                 WebState::Unavailable => {
                     return self
-                        .in_page(flow, task, folder, settings, not_media())
+                        .in_page(flow, task, folder, settings, not_media(), false)
                         .await;
                 }
                 WebState::Missing | WebState::Failed(_) | WebState::Broken(_) => {
@@ -1044,7 +1102,7 @@ impl Shared {
             Ok(resolved) => resolved,
             Err(ExtractError::Unsupported(_)) => {
                 return self
-                    .in_page(flow, task, folder, settings, not_media())
+                    .in_page(flow, task, folder, settings, not_media(), false)
                     .await;
             }
             Err(error) => return Err(Stop::Failed(Failure::of_extract(&error))),
@@ -1266,6 +1324,16 @@ fn entry_for(
             return Ok(Entry::Stream(Box::new(Adopted {
                 probe: probe.clone(),
                 origin: origin.clone(),
+            })));
+        }
+        (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
+        (Offer::Browsing(options), Answer::Found) => {
+            if options.iter().all(|option| option.probed.is_err()) {
+                return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
+            }
+            return Ok(Entry::Found(Box::new(Asked {
+                offer: Offer::Streams(options.clone()),
+                ..asked.clone()
             })));
         }
         (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {

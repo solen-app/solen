@@ -726,9 +726,9 @@ impl Handle {
         self.shared.pages.set_host(host, pace);
     }
 
-    /// 宿主此刻开不开得了网页（桌面应用：主窗口开着没有）。服务从宿主关掉网页（[`crate::PageEvent::Closed`]）或没开成
-    /// （[`crate::Unopened::Away`]）得知它开不了、不再让任务去开；又开得了时由宿主的一方在这里说一声，排着的随即依次
-    /// 放行。
+    /// 宿主此刻开不开得了网页（桌面应用：主窗口开着没有）。服务从宿主关掉网页（[`crate::PageEvent::Closed`]）或没开网页
+    /// （[`crate::PageHost::open`] 为 None）得知它开不了、不再让任务去开；又开得了时由宿主的一方在这里说一声，排着的随即
+    /// 依次放行。
     pub fn set_page_host_ready(&self, ready: bool) {
         let _store = lock(&self.shared.store);
         self.shared.pages.set_ready(ready);

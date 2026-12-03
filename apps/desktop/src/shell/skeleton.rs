@@ -11,7 +11,7 @@ use gpui_kit::{
     Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, div, point, px,
     uniform_list,
 };
-use hs_dlx_app::{Check, Status, TaskId};
+use hs_dlx_app::{Answer, Check, Status, TaskId};
 
 use super::Shell;
 use crate::backdrop;
@@ -371,6 +371,20 @@ impl Shell {
                 .when_some(detail, |button, detail| button.detail(detail))
                 .disabled(!ready)
                 .on_click(cx.listener(move |this, _, _, cx| this.start_chosen(id, cx))),
+            Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.tasks.update(cx, |tasks, cx| {
+                        // 没成时原因已提示
+                        let _chosen = tasks.choose(id, Answer::OpenPage, cx);
+                    });
+                }),
+            ),
+            Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary)
+                .size(Size::Large)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.folded = None;
+                    cx.notify();
+                })),
             Act::Reprepare => Button::new("reprepare", "重新检测", Kind::Primary).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.tasks.update(cx, |tasks, cx| {

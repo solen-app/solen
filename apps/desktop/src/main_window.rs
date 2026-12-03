@@ -1,6 +1,8 @@
 //! 主窗口与它背后的任务状态。[`Tasks`] 由这里持有到应用退出，主窗口关掉后任务照常进行；点托盘、程序坞或再次打开
 //! 应用时重新打开窗口（或带到前面）。退出应用的请求（托盘、macOS 的程序坞与菜单、注销、关机）也从这里进来。
 
+use std::sync::Arc;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, TitlebarOptions, WeakEntity,
@@ -8,6 +10,7 @@ use gpui_kit::{
 };
 use hs_dlx_instance::Handoff;
 
+use crate::pages::Host;
 use crate::shell::{Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
 use crate::tray::Tray;
@@ -17,6 +20,8 @@ use crate::updates::Updates;
 /// 任务状态、更新与开着的主窗口（同时最多一个；Shell 已释放即窗口已关）。
 struct MainWindow {
     tasks: Entity<Tasks>,
+    /// 服务开内置网页的一端：每次开主窗口时接上它
+    pages: Arc<Host>,
     updates: Entity<Updates>,
     open: Option<(AnyWindowHandle, WeakEntity<Shell>)>,
 }
@@ -41,14 +46,15 @@ pub fn options(cx: &App) -> WindowOptions {
     }
 }
 
-/// 接管 `tasks` 与 `updates` 到应用退出，并把后打开的实例转交来的交给主窗口；之后才能开主窗口。
-pub fn install(tasks: Entity<Tasks>, updates: Entity<Updates>, cx: &mut App) {
+/// 接管 `tasks`、`pages`（已注册给服务）与 `updates` 到应用退出，并把后打开的实例转交来的交给主窗口；之后才能开主窗口。
+pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>, cx: &mut App) {
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
     })
     .detach();
     cx.set_global(MainWindow {
         tasks,
+        pages,
         updates,
         open: None,
     });
@@ -78,6 +84,7 @@ pub fn show(
 ) -> Option<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     let tasks = tasks(cx)?;
     let updates = updates(cx)?;
+    let pages = cx.global::<MainWindow>().pages.clone();
     cx.activate(true);
     if let Some((handle, shell)) = find(cx) {
         return Some(
@@ -87,7 +94,7 @@ pub fn show(
         );
     }
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
-        cx.new(|cx| Shell::new(tasks, updates, link, window, cx))
+        cx.new(|cx| Shell::new(tasks, &pages, updates, link, window, cx))
     });
     if let Ok((handle, shell)) = &opened {
         let view = shell.downgrade();

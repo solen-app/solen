@@ -28,7 +28,7 @@ fn label(walked: Walked) -> &'static str {
             Ask::Components => "确认安装",
             Ask::Page(PageAsk::Challenge) => "人机验证",
             Ask::Page(PageAsk::Login) => "登录",
-            Ask::Page(PageAsk::Play) => "点播放",
+            Ask::Page(PageAsk::Play) => "播放视频",
         },
     }
 }

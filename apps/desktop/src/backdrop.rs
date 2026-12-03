@@ -121,9 +121,7 @@ struct Viewport {
 /// 布局时报上来的位置与铺在底下的图：表盘与面板在布局时没有主窗口视图可找，经它交接。主窗口打开时重置。
 #[derive(Default)]
 struct Board {
-    /// 这一帧布局时正在量的
-    measuring: Measured,
-    /// 上一帧量完的
+    /// 最近一帧布局时量到的；每帧开始时清空，两帧之间是完整的
     measured: Measured,
     /// 上一帧窗口的大小；还没画过一帧时为 None
     viewport: Option<Viewport>,
@@ -177,7 +175,7 @@ impl Backdrop {
         self.stopped
     }
 
-    /// 走一步动画、按上一帧的布局送参数、取走画好的图。返回是否换了图（要重画窗口）；背景停了时返回原因，只返回
+    /// 走一步动画、按最近一帧的布局送参数、取走画好的图。返回是否换了图（要重画窗口）；背景停了时返回原因，只返回
     /// 这一次，此后什么也不做。
     pub fn tick(&mut self, cx: &mut App) -> Result<bool, Stopped> {
         if self.stopped {
@@ -351,12 +349,12 @@ fn srgb(color: gpui_kit::Hsla) -> [f32; 3] {
 const PANEL_RADIUS: f32 = crate::widgets::CONTAINER_RADIUS - 1.;
 
 /// 窗口最底层：铺上最新的一帧（按它的逻辑大小从左上角铺，窗口刚改大小时露出的部分是窗口底色）。它在所有表盘与面
-/// 板之前布局，借这一步把上一帧量到的位置交给 [`Backdrop::tick`]、开始量这一帧。
+/// 板之前布局，借这一步清掉上一帧量到的位置，重新量。
 pub fn layer() -> impl IntoElement {
     canvas(
         |bounds, window, cx| {
             let board = cx.global_mut::<Board>();
-            board.measured = std::mem::take(&mut board.measuring);
+            board.measured = Measured::default();
             board.viewport = Some(Viewport {
                 size: bounds.size,
                 scale: window.scale_factor(),
@@ -401,7 +399,7 @@ pub fn layer() -> impl IntoElement {
 
 /// 圆盘在布局时报上日冕从哪个圆放出、代表什么状态。
 pub fn report_disc(disc: Disc, cx: &mut App) {
-    cx.global_mut::<Board>().measuring.disc = Some(disc);
+    cx.global_mut::<Board>().measured.disc = Some(disc);
 }
 
 /// 铺着的这一帧里日冕的圆心（窗口坐标）与半径：盘里的读数放在这里，日冕滑动时跟着走。还没有图或背景已停时为
@@ -440,7 +438,7 @@ pub fn panel_floor() -> impl IntoElement {
     canvas(
         |bounds, _, cx| {
             cx.global_mut::<Board>()
-                .measuring
+                .measured
                 .panel
                 .get_or_insert(bounds);
         },

@@ -8,6 +8,11 @@
 //! - 到时（[`PagePace::play_after`]）还没有流：把网页显示出来，停下等用户点播放（[`PageAsk::Play`]），找到了自己接着
 //!   走；找到的都没探测成时停下，列出各自的原因。
 //!
+//! 用户从选流那一步自己打开网页时（[`Answer::OpenPage`](super::Answer::OpenPage)）：网页一开就显示，找到的流照样探测、
+//! 随时列出来，不自己采用，到用户说找好了为止（[`Offer::Browsing`]）。
+//!
+//! 网页等着用户动手期间，它的故障（打不开、网页进程退出）留给用户刷新，不算任务失败。
+//!
 //! 停下等用户在网页里动手时这一轮不结束（见 `prepare` 的模块说明）。宿主关掉了网页（主窗口关了）时：在后台找着的
 //! 排回去，等宿主又能开了重新打开；正等着用户的作废可选项（[`Stop::Lapsed`]）。
 
@@ -23,11 +28,11 @@ use super::pages::Place;
 use super::prepare::{Adopted, Asked, Flow, Next, Offer, Origin, Stage, Step, Stop, hls_next};
 use super::{Event, Shared, lock};
 use crate::page::{
-    COOKIE_TIMEOUT, Check, Cookie, Found, PageEvent, PagePace, PageSession, Stream, Unopened,
-    Verdict, check, document_headers,
+    COOKIE_TIMEOUT, Check, Cookie, Found, PageEvent, PagePace, PageSession, Stream, Verdict, check,
+    document_headers, drop_parts,
 };
 use crate::store;
-use crate::{Ask, Error, Failure, FailureKind, PageAsk, Settings, Status, Task, naming};
+use crate::{Error, Failure, FailureKind, PageAsk, Settings, Status, Task, naming};
 
 /// 一个页面里最多记多少条流：网页能报任意多条，再多的不记。
 const MAX_FOUND: usize = 200;
@@ -72,12 +77,18 @@ struct Watch<'a> {
     settings: &'a Settings,
     pace: PagePace,
     session: PageSession,
+    /// 用户自己打开的：不自己采用找到的流
+    browsing: bool,
     /// 打开的地址是网页已有定论
     decided: bool,
     /// 此刻停下等用户在网页里做什么
     asking: Option<PageAsk>,
     found: Vec<Found>,
-    /// 当前页面的标题（整理成文件主名的），已写成任务的标题
+    /// `browsing` 时：找到的流有了变化，还没报给外面
+    unlisted: bool,
+    /// 当前的顶层文档是整页的人机验证：它的标题不是视频的
+    challenged: bool,
+    /// 当前页面的标题（整理成文件主名的）；不是人机验证页的已写成任务的标题
     title: Option<String>,
     /// 正在探测的一条（一次一条）
     probing: Option<Probing>,
@@ -90,8 +101,8 @@ struct Watch<'a> {
 }
 
 impl Shared {
-    /// 在内置网页里找任务 `task` 的流（见模块说明）；`failure` 为到这里之前的失败（直接取这个地址的结果）：没有
-    /// 网页宿主、或网页引擎的说法与它对不上时以它结束。
+    /// 在内置网页里找任务 `task` 的流（见模块说明），`browsing` 为用户自己打开网页来找；`failure` 为到这里之前的失败
+    /// （直接取这个地址的结果）：没有网页宿主、或网页引擎的说法与它对不上时以它结束。
     pub(super) async fn in_page(
         self: &Arc<Self>,
         flow: &Flow,
@@ -99,6 +110,7 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
         failure: Failure,
+        browsing: bool,
     ) -> Result<Next, Stop> {
         let Some((host, pace)) = self.pages.host() else {
             return Err(Stop::Failed(Failure {
@@ -112,18 +124,9 @@ impl Shared {
         let order = self.queue_for_page(flow)?;
         let left = loop {
             let since = self.seated(flow, order).await?;
-            let session = match host.open(flow.id, &task.spec.url, &settings.proxy) {
-                Ok(session) => session,
-                Err(Unopened::Away) => {
-                    self.host_away(flow, order, since, false)?;
-                    continue;
-                }
-                Err(Unopened::Failed(reason)) => {
-                    return Err(Stop::failed(
-                        FailureKind::Network,
-                        format!("建不出网页：{reason}"),
-                    ));
-                }
+            let Some(session) = host.open(flow.id, &task.spec.url, &settings.proxy) else {
+                self.host_away(flow, order, since, false)?;
+                continue;
             };
             let watch = Watch {
                 shared: self,
@@ -132,12 +135,16 @@ impl Shared {
                 settings,
                 pace,
                 session,
-                decided: false,
+                browsing,
+                // 用户自己打开的：是不是网页、打不打得开由用户看
+                decided: browsing,
                 asking: None,
                 found: Vec::new(),
+                unlisted: false,
+                challenged: false,
                 title: None,
                 probing: None,
-                decide_by: Some(Instant::now() + pace.decide_within),
+                decide_by: (!browsing).then(|| Instant::now() + pace.decide_within),
                 play_by: None,
                 adopt_at: None,
             };
@@ -241,25 +248,38 @@ impl Shared {
         Ok(())
     }
 
-    /// 这一轮停下等用户在网页里做 `ask`：状态记为等用户、记下可选项，发 [`Event::Changed`] 与 [`Event::Stage`]。
-    /// 这一轮照旧在跑、占着名额。
-    fn ask_in_page(&self, flow: &Flow, ask: PageAsk) -> Result<(), Stop> {
-        let offer = Offer::Page(ask);
+    /// 这一轮停下等用户在网页里动手，可选项为 `asked`：状态记为等用户、记下可选项，发 [`Event::Changed`] 与
+    /// [`Event::Stage`]。这一轮照旧在跑、占着名额。
+    fn ask_in_page(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
         let mut store = lock(&self.store);
         self.live(flow)?;
-        let task = self.turn(&mut store, flow, &Status::Waiting(Ask::Page(ask)))?;
+        let task = self.turn(&mut store, flow, &Status::Waiting(asked.offer.ask()))?;
         if let Some(running) = lock(&self.running).get_mut(&flow.id) {
             running.step = None;
         }
-        lock(&self.offers).insert(flow.id, Asked::plain(offer.clone()));
         self.events.send(Event::Changed {
             task: Box::new(task),
         });
+        self.offer_in(flow, asked);
+        Ok(())
+    }
+
+    /// 正停下等用户的这一轮换了可选项。
+    fn reoffer(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
+        let _store = lock(&self.store);
+        self.live(flow)?;
+        self.offer_in(flow, asked);
+        Ok(())
+    }
+
+    /// 记下可选项，发 [`Event::Stage`]。调用方持着 `store` 锁、核对过这一轮还是现在的。
+    fn offer_in(&self, flow: &Flow, asked: Asked) {
+        let offer = asked.offer.clone();
+        lock(&self.offers).insert(flow.id, asked);
         self.events.send(Event::Stage {
             id: flow.id,
             stage: Some(Box::new(Stage::Asking(offer))),
         });
-        Ok(())
     }
 
     /// 用户在网页里弄好了（过了验证、点了播放）：状态回到准备中，步骤为 `step`，发 [`Event::Changed`] 与
@@ -360,12 +380,20 @@ impl Shared {
 impl Watch<'_> {
     /// 看着网页，直到离开它（见 [`Left`]）或这一轮没走成。
     async fn run(mut self) -> Result<Left, Stop> {
+        if self.browsing {
+            self.ask(PageAsk::Play)?;
+        }
         loop {
             let now = Instant::now();
-            if let Some(left) = self.conclude(now)? {
+            if !self.browsing
+                && let Some(left) = self.conclude(now)?
+            {
                 return Ok(left);
             }
             self.check_next();
+            if std::mem::take(&mut self.unlisted) {
+                self.shared.reoffer(self.flow, self.browsed())?;
+            }
             if self.asking.is_none() {
                 self.shared.step(self.flow, self.step());
             }
@@ -420,6 +448,8 @@ impl Watch<'_> {
                         self.play_by = Some(now + self.pace.play_after);
                     }
                 }
+                // 有能用的流，状态码不碍事
+                Verdict::Refused(_) if self.adopt_at.is_some() => self.decided = true,
                 Verdict::Refused(status) => {
                     return Err(Stop::failed(
                         FailureKind::Status(status),
@@ -431,35 +461,47 @@ impl Watch<'_> {
                 Verdict::Download => return self.document(false, None).await.map(Some),
             },
             PageEvent::Challenge(true) => {
-                if self.asking != Some(PageAsk::Challenge) {
-                    // 整页的人机验证即是网页，不论状态码
-                    self.decided = true;
-                    self.decide_by = None;
-                    self.play_by = None;
+                if !self.challenged {
+                    self.challenged = true;
                     // 验证页的标题不是视频的
                     if self.title.take().is_some() {
                         let title = super::prepare::pending_title(&self.task.spec.url);
                         self.shared.retitle(self.flow, &title)?;
                     }
+                }
+                if !self.browsing && self.asking != Some(PageAsk::Challenge) {
+                    // 整页的人机验证即是网页，不论状态码
+                    self.decided = true;
+                    self.decide_by = None;
+                    self.play_by = None;
                     self.ask(PageAsk::Challenge)?;
                 }
             }
             PageEvent::Challenge(false) => {
+                // 过了验证的页面的标题先于它报来
+                if std::mem::take(&mut self.challenged)
+                    && let Some(title) = &self.title
+                {
+                    self.shared.retitle(self.flow, title)?;
+                }
                 if self.asking == Some(PageAsk::Challenge) {
                     self.answered()?;
                     self.play_by = Some(now + self.pace.play_after);
                 }
             }
-            PageEvent::Stream(stream) => self.add(stream),
+            PageEvent::Stream(stream) => self.add(*stream),
             PageEvent::Title(title) => {
                 let title = naming::clean_title(&title);
                 let fresh = !title.is_empty() && self.title.as_deref() != Some(title.as_str());
-                if fresh && self.asking != Some(PageAsk::Challenge) {
-                    self.shared.retitle(self.flow, &title)?;
+                if fresh {
+                    if !self.challenged {
+                        self.shared.retitle(self.flow, &title)?;
+                    }
                     self.title = Some(title);
                 }
             }
-            PageEvent::Navigated(_) => {
+            PageEvent::Navigated => {
+                self.unlisted = self.browsing && !self.found.is_empty();
                 self.found.clear();
                 self.probing = None;
                 self.adopt_at = None;
@@ -468,6 +510,14 @@ impl Watch<'_> {
                     self.play_by = Some(now + self.pace.play_after);
                 }
             }
+            PageEvent::Unbuilt(reason) => {
+                return Err(Stop::failed(
+                    FailureKind::Network,
+                    format!("无法创建网页：{reason}"),
+                ));
+            }
+            // 网页显示给用户了：宿主写着原因，由用户刷新
+            PageEvent::Failed(_) if self.asking.is_some() => {}
             PageEvent::Failed(reason) => {
                 return Err(Stop::failed(
                     FailureKind::Network,
@@ -497,8 +547,13 @@ impl Watch<'_> {
             .iter()
             .filter(|found| matches!(found.check, Check::Ready { .. }))
             .count();
+        let pending = self
+            .found
+            .iter()
+            .any(|found| matches!(found.check, Check::Waiting | Check::Running));
         if ready > 0 {
-            if !due(self.adopt_at) {
+            // 没探测完的可能是另一个视频，也可能是这一条的一档
+            if pending || !due(self.adopt_at) {
                 return Ok(None);
             }
             self.answered()?;
@@ -509,7 +564,7 @@ impl Watch<'_> {
             let adopted = found
                 .into_iter()
                 .find_map(|found| match found.check {
-                    Check::Ready { probe, headers } => Some(Adopted {
+                    Check::Ready { probe, headers, .. } => Some(Adopted {
                         probe,
                         origin: Origin {
                             url: found.url,
@@ -522,10 +577,6 @@ impl Watch<'_> {
                 .expect("上面数出有一条探测成功的");
             return Ok(Some(Left::Adopted(Box::new(adopted))));
         }
-        let pending = self
-            .found
-            .iter()
-            .any(|found| matches!(found.check, Check::Waiting | Check::Running));
         if due(self.play_by) && !pending {
             self.play_by = None;
             if !self.found.is_empty() {
@@ -548,29 +599,34 @@ impl Watch<'_> {
         }
     }
 
-    /// 停下等用户在网页里做 `ask`：记下状态，让宿主把网页显示出来。
+    /// 停下等用户在网页里做 `ask`。
     fn ask(&mut self, ask: PageAsk) -> Result<(), Stop> {
-        self.shared.ask_in_page(self.flow, ask)?;
+        let asked = if self.browsing {
+            self.browsed()
+        } else {
+            Asked::plain(Offer::Page(ask))
+        };
+        self.shared.ask_in_page(self.flow, asked)?;
         self.asking = Some(ask);
-        self.session
-            .page
-            .show(ask)
-            .map_err(|reason| Stop::failed(FailureKind::Other, format!("网页没能显示：{reason}")))
+        Ok(())
     }
 
-    /// 正停下等用户时：用户弄好了，收起网页、状态回到准备中。
+    /// 用户自己打开的网页里此刻找到的流，作可选项。
+    fn browsed(&self) -> Asked {
+        Asked::browsing(self.found.clone(), self.title.as_deref())
+    }
+
+    /// 正停下等用户时：用户弄好了，状态回到准备中。
     fn answered(&mut self) -> Result<(), Stop> {
         if self.asking.take().is_none() {
             return Ok(());
         }
-        self.session.page.hide().map_err(|reason| {
-            Stop::failed(FailureKind::Other, format!("网页没能收起：{reason}"))
-        })?;
         self.shared.answered_in_page(self.flow, self.step())
     }
 
     /// 记下找到的一条流、排队探测；同一个框架又报来的同一条换成新地址（见 [`Found::renew`]），满了的不记。
     fn add(&mut self, stream: Stream) {
+        self.unlisted = self.browsing;
         let found = Found::new(stream);
         if let Some(known) = self.found.iter_mut().find(|known| known.same(&found)) {
             known.renew(found);
@@ -607,6 +663,7 @@ impl Watch<'_> {
     /// 都没成。
     fn checked(&mut self, (check, skipped): (Check, usize)) {
         self.probing = None;
+        self.unlisted = self.browsing;
         let now = Instant::now();
         match &check {
             Check::Ready { .. } => {
@@ -627,6 +684,7 @@ impl Watch<'_> {
             .expect("探测中的流在探测完之前一直在列表里");
         entry.check = check;
         entry.skipped = skipped;
+        drop_parts(&mut self.found);
     }
 
     /// 定论为打开的地址不是网页：读出网页引擎里会发往它的 Cookie，离开网页。

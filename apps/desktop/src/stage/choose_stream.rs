@@ -1,4 +1,5 @@
-//! 选一条视频流：网页里找到几条流。各条写地址的主机与路径末段、几档清晰度、时长或直播；没探测成的写原因、不能选。
+//! 选一条视频流：网页里找到几条流。各条写地址的主机与路径末段、几档清晰度、时长或直播；没探测成的
+//! 排在后面，写原因、不能选。
 
 use hs_dlx_app::{Ask, StreamOption};
 use hs_m3u8_core::Url;
@@ -9,7 +10,7 @@ use crate::format;
 use crate::tasks::Row;
 
 pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene {
-    let items = streams
+    let mut items: Vec<Item> = streams
         .iter()
         .enumerate()
         .map(|(index, stream)| Item {
@@ -24,6 +25,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             usable: stream.probed.is_ok(),
         })
         .collect();
+    items.sort_by_key(|item| !item.usable);
     let tiers = streams
         .get(picks.tier)
         .and_then(|stream| stream.probed.as_ref().ok())
@@ -51,6 +53,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
         choose::headers(row)
             .into_iter()
             .chain([
+                Act::OpenPage,
                 Act::Discard { confirm: false },
                 Act::Start {
                     label: "使用这条".to_owned(),

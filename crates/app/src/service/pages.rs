@@ -210,14 +210,14 @@ impl Drop for Seat {
 mod tests {
     use super::*;
     use crate::TaskId;
-    use crate::page::{PageSession, Unopened};
+    use crate::page::PageSession;
     use hs_m3u8_core::{Proxy, Url};
 
     struct NoPages;
 
     impl PageHost for NoPages {
-        fn open(&self, _: TaskId, _: &Url, _: &Proxy) -> Result<PageSession, Unopened> {
-            Err(Unopened::Away)
+        fn open(&self, _: TaskId, _: &Url, _: &Proxy) -> Option<PageSession> {
+            None
         }
     }
 

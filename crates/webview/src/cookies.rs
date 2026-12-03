@@ -115,7 +115,7 @@ mod platform {
             found.sort_by_key(|(path, _)| std::cmp::Reverse(*path));
             let found = found.into_iter().map(|(_, cookie)| cookie).collect();
             if let Some(sender) = sender.take() {
-                // 调用方不再等（嗅探页关了）时没有谁要这个结果
+                // 调用方不再等时没有谁要这个结果
                 let _caller_gone = sender.send(Ok(found));
             }
         });
@@ -159,7 +159,7 @@ mod platform {
                 let answer = result
                     .map(|cookies| cookies.into_iter().map(cookie_of).collect())
                     .map_err(|error| format!("网页引擎读不出 Cookie：{error}"));
-                // 调用方不再等（嗅探页关了）时没有谁要这个结果
+                // 调用方不再等时没有谁要这个结果
                 let _caller_gone = sender.send(answer);
             },
         );
@@ -213,7 +213,7 @@ mod platform {
             let answer = status
                 .and_then(|()| list.map_or_else(|| Ok(Vec::new()), |list| cookies_of(&list)))
                 .map_err(|error| format!("网页引擎读不出 Cookie：{error}"));
-            // 调用方不再等（嗅探页关了）时没有谁要这个结果
+            // 调用方不再等时没有谁要这个结果
             let _caller_gone = sender.send(answer);
             Ok(())
         }));

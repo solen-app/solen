@@ -15,7 +15,7 @@ use hs_dlx_app::page::{Cookie, Stream};
 use hs_dlx_app::{
     Action, Answer, Ask, Error, Event, FailureKind, Kind, Offer, OutputKind, Page, PageAsk,
     PageEvent, PageHost, PagePace, PageSession, Service, Stage, Status, Step, Store, TaskId,
-    Unopened, Verdict,
+    Verdict,
 };
 use hs_m3u8_core::hls::Preference;
 use hs_m3u8_core::{Proxy, Url};
@@ -25,14 +25,14 @@ use tokio::sync::mpsc;
 const PLAYLIST: &str =
     "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXTINF:1,\nseg1.ts\n#EXT-X-ENDLIST\n";
 const MASTER: &str = "#EXTM3U\n\
-    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nindex.m3u8?low\n\
-    #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nindex.m3u8\n";
+    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\ntier.m3u8?low\n\
+    #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\ntier.m3u8\n";
 /// `members/` 下的地址要带的 Cookie：网页引擎里有，直接请求没有。
 const MEMBER: &str = "sid=1";
 /// members/report.bin 的字节数。
 const FILE: usize = 70_000;
 
-/// 本地服务：`watch/…` 是网页；index.m3u8（两个分片）、master.m3u8（两档）是谁都能取的流，missing.m3u8 没有；
+/// 本地服务：`watch/…` 是网页；index.m3u8（两个分片）、master.m3u8（两档，都是 tier.m3u8）是谁都能取的流，missing.m3u8 没有；
 /// `members/` 下的 index.m3u8、它的分片与 report.bin 要带 [`MEMBER`] 这条 Cookie，不然回 403。
 async fn serve(headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
@@ -55,7 +55,7 @@ async fn serve(headers: HeaderMap, uri: Uri) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     match name {
-        "index.m3u8" => PLAYLIST.into_response(),
+        "index.m3u8" | "tier.m3u8" => PLAYLIST.into_response(),
         "master.m3u8" => MASTER.into_response(),
         "seg0.ts" | "seg1.ts" => std::fs::read(fixtures.join(name)).unwrap().into_response(),
         "report.bin" if member => vec![7u8; FILE].into_response(),
@@ -71,15 +71,15 @@ struct Host {
 
 #[derive(Default)]
 struct HostState {
-    /// 开着的网页：向服务发事件的一端，与它正显示给用户做什么（收起着为 None）
-    open: HashMap<TaskId, (mpsc::UnboundedSender<PageEvent>, Option<PageAsk>)>,
+    /// 开着的网页：向服务发事件的一端
+    open: HashMap<TaskId, mpsc::UnboundedSender<PageEvent>>,
     /// 同时开着的网页最多到过几个
     peak: usize,
     /// 各任务开过几次网页
     opened: HashMap<TaskId, usize>,
     /// 主窗口关着：开不了网页
     away: bool,
-    /// 下一次开网页回建不出
+    /// 下一个网页建不出
     broken: bool,
 }
 
@@ -93,22 +93,23 @@ struct FakePage {
 struct Hosting(Arc<Host>);
 
 impl PageHost for Hosting {
-    fn open(&self, task: TaskId, _: &Url, _: &Proxy) -> Result<PageSession, Unopened> {
+    fn open(&self, task: TaskId, _: &Url, _: &Proxy) -> Option<PageSession> {
         let mut state = self.0.state.lock().unwrap();
         if state.away {
-            return Err(Unopened::Away);
-        }
-        if std::mem::take(&mut state.broken) {
-            return Err(Unopened::Failed("没有显示器".to_owned()));
+            return None;
         }
         let (sender, events) = mpsc::unbounded_channel();
+        if std::mem::take(&mut state.broken) {
+            let unbuilt = PageEvent::Unbuilt("没有显示器".to_owned());
+            sender.send(unbuilt).expect("接收的一端在手里");
+        }
         assert!(
-            state.open.insert(task, (sender, None)).is_none(),
+            state.open.insert(task, sender).is_none(),
             "{task}已开着一个网页"
         );
         state.peak = state.peak.max(state.open.len());
         *state.opened.entry(task).or_default() += 1;
-        Ok(PageSession {
+        Some(PageSession {
             events,
             page: Box::new(FakePage {
                 host: self.0.clone(),
@@ -118,24 +119,7 @@ impl PageHost for Hosting {
     }
 }
 
-impl FakePage {
-    fn set_shown(&self, shown: Option<PageAsk>) -> Result<(), String> {
-        let mut state = self.host.state.lock().unwrap();
-        let page = state.open.get_mut(&self.task).ok_or("网页已不在")?;
-        page.1 = shown;
-        Ok(())
-    }
-}
-
 impl Page for FakePage {
-    fn show(&self, reason: PageAsk) -> Result<(), String> {
-        self.set_shown(Some(reason))
-    }
-
-    fn hide(&self) -> Result<(), String> {
-        self.set_shown(None)
-    }
-
     fn cookies(
         &self,
         _: &Url,
@@ -163,15 +147,10 @@ impl Host {
         self.state.lock().unwrap().open.keys().copied().collect()
     }
 
-    /// 任务 `task` 的网页正显示给用户做什么；收起着或没开着时为 None。
-    fn shown(&self, task: TaskId) -> Option<PageAsk> {
-        self.state.lock().unwrap().open.get(&task)?.1
-    }
-
     /// 任务 `task` 的网页里发生了 `event`。
     fn send(&self, task: TaskId, event: PageEvent) {
         let state = self.state.lock().unwrap();
-        let (sender, _) = state.open.get(&task).expect("这个任务的网页开着");
+        let sender = state.open.get(&task).expect("这个任务的网页开着");
         sender.send(event).expect("服务还在看着这个网页");
     }
 
@@ -179,7 +158,7 @@ impl Host {
     fn close_window(&self) {
         let mut state = self.state.lock().unwrap();
         state.away = true;
-        for (sender, _) in state.open.values() {
+        for sender in state.open.values() {
             sender
                 .send(PageEvent::Closed)
                 .expect("服务还在看着这个网页");
@@ -230,7 +209,10 @@ impl Model {
             .filter(|(_, (_, stage))| {
                 matches!(
                     stage,
-                    Some(Stage::Working(Step::Page { .. }) | Stage::Asking(Offer::Page(_)))
+                    Some(
+                        Stage::Working(Step::Page { .. })
+                            | Stage::Asking(Offer::Page(_) | Offer::Browsing(_))
+                    )
                 )
             })
             .map(|(id, _)| *id)
@@ -381,8 +363,7 @@ impl Rig {
     /// 等到任务 `id` 的网页开着，并让它报出「是网页」。
     fn page_loaded(&mut self, id: TaskId) {
         self.wait("网页打开", |rig| rig.host.open().contains(&id));
-        let top = self.url("watch/1");
-        self.host.send(id, PageEvent::Navigated(top));
+        self.host.send(id, PageEvent::Navigated);
         self.host.send(id, PageEvent::Verdict(Verdict::Page));
     }
 
@@ -391,12 +372,12 @@ impl Rig {
         let top = self.url("watch/1");
         self.host.send(
             id,
-            PageEvent::Stream(Stream {
+            PageEvent::Stream(Box::new(Stream {
                 url: self.url(path),
                 frame: Some(top.clone()),
                 top: Some(top),
                 agent: "FakeBrowser/1".to_owned(),
-            }),
+            })),
         );
     }
 
@@ -431,8 +412,6 @@ fn the_only_stream_found_in_a_page_is_adopted() {
     rig.wait("找流", |rig| {
         rig.model.step(id) == Some(&Step::Page { found: 0 })
     });
-    // 网页开着、没要用户做什么：收起着
-    assert_eq!(rig.host.shown(id), None);
     assert_eq!(
         rig.service.actions(id).unwrap().actions,
         [Action::Pause, Action::Discard]
@@ -540,6 +519,64 @@ fn streams_that_all_failed_are_listed_with_their_reasons() {
     assert_eq!(rig.host.state.lock().unwrap().opened[&id], 2);
 }
 
+/// 选流时打开网页自己找：网页一开就显示，找到的流随时列出来，不自己往下走；说找好了即关掉网页，有几条能用的再选，
+/// 只有一条的直接用它。
+#[test]
+fn a_page_opened_from_the_stream_choice_waits_for_the_user() {
+    let mut rig = Rig::new("browse", quick());
+    let id = rig.paste("watch/1");
+    rig.page_loaded(id);
+    rig.stream(id, "index.m3u8");
+    rig.stream(id, "master.m3u8");
+    rig.status(id, &Status::Waiting(Ask::Stream));
+    rig.service.choose(id, Answer::OpenPage).unwrap();
+    let playing = Status::Waiting(Ask::Page(PageAsk::Play));
+    rig.status(id, &playing);
+    // 出错页、打不开都由用户看；没有能用的流时不能说找好了
+    rig.host.send(id, PageEvent::Navigated);
+    rig.host.send(id, PageEvent::Verdict(Verdict::Refused(403)));
+    rig.host.send(id, PageEvent::Failed("连不上".to_owned()));
+    rig.stream(id, "missing.m3u8");
+    let usable = |rig: &Rig| match rig.model.offer(id) {
+        Some(Offer::Browsing(options)) => options
+            .iter()
+            .map(|option| option.probed.is_ok())
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    rig.wait("没探测成的列出来", |rig| usable(rig) == [false]);
+    assert!(matches!(
+        rig.service.choose(id, Answer::Found),
+        Err(Error::InvalidInput(_))
+    ));
+    rig.stream(id, "master.m3u8");
+    rig.wait("能用的列出来", |rig| usable(rig) == [false, true]);
+    // 播放器接着取它的一档：不另算一条
+    rig.stream(id, "tier.m3u8");
+    std::thread::sleep(quick().adopt_after * 3);
+    assert_eq!(rig.service.task(id).unwrap().status, playing);
+    rig.service.choose(id, Answer::Found).unwrap();
+    rig.status(id, &Status::Waiting(Ask::Quality));
+    rig.wait("网页关掉", |rig| rig.host.open().is_empty());
+}
+
+/// 有了能用的流之后才报来的出错状态码不碍事：照常采用。
+#[test]
+fn a_refused_status_after_a_usable_stream_is_ignored() {
+    let pace = PagePace {
+        adopt_after: Duration::from_millis(800),
+        ..quick()
+    };
+    let mut rig = Rig::new("late-refusal", pace);
+    let id = rig.paste("watch/1");
+    rig.wait("网页打开", |rig| rig.host.open().contains(&id));
+    rig.host.send(id, PageEvent::Navigated);
+    rig.stream(id, "index.m3u8");
+    std::thread::sleep(pace.adopt_after / 2);
+    rig.host.send(id, PageEvent::Verdict(Verdict::Refused(404)));
+    rig.status(id, &Status::Done);
+}
+
 /// 整页的人机验证：网页显示出来，任务停下等用户（照旧在跑、占着名额）；过了自动收起、接着找。到时还没有流：网页
 /// 再显示出来等用户点播放，找到流后自己接着走到下完。
 #[test]
@@ -547,7 +584,7 @@ fn a_challenge_then_a_page_that_needs_a_click() {
     let mut rig = Rig::new("challenge", quick());
     let id = rig.paste("watch/1");
     rig.wait("网页打开", |rig| rig.host.open().contains(&id));
-    rig.host.send(id, PageEvent::Navigated(rig.url("watch/1")));
+    rig.host.send(id, PageEvent::Navigated);
     rig.host
         .send(id, PageEvent::Title("Just a moment...".to_owned()));
     rig.host.send(id, PageEvent::Challenge(true));
@@ -556,9 +593,6 @@ fn a_challenge_then_a_page_that_needs_a_click() {
     rig.status(id, &challenge);
     rig.wait("验证的可选项", |rig| {
         rig.model.offer(id) == Some(&Offer::Page(PageAsk::Challenge))
-    });
-    rig.wait("网页显示出来", |rig| {
-        rig.host.shown(id) == Some(PageAsk::Challenge)
     });
     assert_eq!(
         rig.service.stage(id).unwrap(),
@@ -569,19 +603,18 @@ fn a_challenge_then_a_page_that_needs_a_click() {
     assert!(matches!(rig.service.resume(id), Err(Error::Running(_))));
     std::thread::sleep(quick().play_after * 2);
     assert_eq!(rig.service.task(id).unwrap().status, challenge);
-    // 过了验证
-    rig.host.send(id, PageEvent::Navigated(rig.url("watch/1")));
+    // 过了验证：新页面的标题先于「不是验证页」报来
+    rig.host.send(id, PageEvent::Navigated);
+    rig.host.send(id, PageEvent::Title("公开课 上".to_owned()));
     rig.host.send(id, PageEvent::Challenge(false));
     rig.status(id, &Status::Preparing);
-    rig.wait("网页收起", |rig| {
-        rig.host.open().contains(&id) && rig.host.shown(id).is_none()
-    });
+    assert_eq!(rig.service.task(id).unwrap().spec.title, "公开课 上");
     // 到时没有流
     let play = Status::Waiting(Ask::Page(PageAsk::Play));
     rig.status(id, &play);
-    rig.wait("网页显示出来", |rig| {
-        rig.host.shown(id) == Some(PageAsk::Play)
-    });
+    // 显示着时网页的故障留给用户刷新
+    rig.host
+        .send(id, PageEvent::Failed("网页进程意外退出了".to_owned()));
     rig.host.send(id, PageEvent::Title("公开课".to_owned()));
     rig.stream(id, "index.m3u8");
     rig.status(id, &Status::Done);
@@ -708,14 +741,10 @@ fn a_page_that_cannot_be_used_fails_the_task() {
     let dropped = rig.paste("watch/4");
     rig.wait("网页打开", |rig| rig.host.open().contains(&dropped));
     // 发送端没发 Closed 就释放（网页还登记着，由服务丢弃会话时去掉）
-    let sender = {
-        let mut state = rig.host.state.lock().unwrap();
-        let (_, shown) = state.open[&dropped];
-        let (replacement, _) = mpsc::unbounded_channel();
-        state.open.get_mut(&dropped).unwrap().0 = replacement;
-        shown
-    };
-    assert_eq!(sender, None);
+    let (replacement, _) = mpsc::unbounded_channel();
+    let mut state = rig.host.state.lock().unwrap();
+    state.open.insert(dropped, replacement);
+    drop(state);
     assert_eq!(rig.failed(dropped).0, FailureKind::Other);
     rig.wait("网页都关掉", |rig| rig.host.open().is_empty());
 }

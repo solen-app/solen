@@ -16,6 +16,7 @@ mod links;
 mod live;
 mod main_window;
 mod new_task;
+mod pages;
 mod rate;
 mod ring;
 mod route;
@@ -36,13 +37,14 @@ mod widgets;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AppContext as _, Bounds, FontWeight, ParentElement as _, QuitMode, Render, SharedString,
     Styled as _, WindowBounds, WindowOptions, div, px, size,
 };
-use hs_dlx_app::{Service, Store, TorrentNetwork};
+use hs_dlx_app::{PagePace, Service, Store, TorrentNetwork};
 use hs_dlx_instance::HandOverError;
 
 use crate::tasks::Tasks;
@@ -102,8 +104,8 @@ fn default_folder() -> Option<PathBuf> {
         .or_else(dirs::home_dir)
 }
 
-/// 打开平台。Linux 上有 X11（含 Wayland 会话里的 XWayland）时只用它：嗅探页的网页只能嵌进 X11 窗口；没有时照默认选，
-/// 嗅探页打开时说明原因。
+/// 打开平台。Linux 上有 X11（含 Wayland 会话里的 XWayland）时只用它：内置网页只能嵌进 X11 窗口；没有时照默认选，
+/// 打开网页时说明原因。
 fn application() -> gpui_kit::Application {
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_some() {
@@ -193,6 +195,8 @@ fn main() {
                         },
                     )
                         .map_err(|error| Failure::new("启动失败", error.to_string()))?;
+                    let pages = Arc::new(pages::Host::default());
+                    service.set_page_host(pages.clone(), PagePace::default());
                     let settings = service
                         .settings()
                         .map_err(|error| Failure::new("启动失败", error.to_string()))?;
@@ -203,6 +207,7 @@ fn main() {
                         .ok_or_else(|| Failure::new("启动失败", "找不到保存视频的目录"))?;
                     Ok(Some((
                         service,
+                        pages,
                         events,
                         folder,
                         settings.web_pages,
@@ -212,14 +217,14 @@ fn main() {
                 });
             match started {
                 Ok(None) => cx.quit(),
-                Ok(Some((service, events, folder, web_pages, handoffs, check_updates))) => {
+                Ok(Some((service, pages, events, folder, web_pages, handoffs, check_updates))) => {
                     // 最后一个窗口关掉不自动退出：在后台继续时窗口关着、应用照跑；退出由 main_window 发出
                     cx.set_quit_mode(QuitMode::Explicit);
                     let tasks = cx.new(|cx| Tasks::new(service, events, folder, web_pages, handoffs, cx));
                     let updates = cx.new(|cx| {
                         Updates::new(tasks.clone(), updates::feed(), check_updates, cx)
                     });
-                    main_window::install(tasks.clone(), updates, cx);
+                    main_window::install(tasks.clone(), pages, updates, cx);
                     let mut problems = Vec::new();
                     let downloads = updates::feed().dir;
                     if let Some(reason) = hs_dlx_app::take_update_failure(&downloads) {

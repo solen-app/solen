@@ -1,5 +1,5 @@
 //! 注入网页的脚本与它发回的消息。脚本找 HLS 播放列表的地址、报顶层文档的类型；发回的内容来自网页，按不可信
-//! 数据校验，认不出的丢掉。页面的地址与标题、发消息的框架不经脚本，由网页引擎报（见嗅探页）。
+//! 数据校验，认不出的丢掉。页面的地址与标题、发消息的框架不经脚本，由网页引擎报。
 
 use hs_m3u8_core::Url;
 use serde::Deserialize;
@@ -105,7 +105,7 @@ pub const SCRIPT: &str = r#"
 })();
 "#;
 
-/// 一条消息最长多少字节：页面能发任意多、任意长的消息，超过的不收。
+/// 一条消息、一个地址最长多少字节：页面能发任意多、任意长的，超过的不收。带签名的下载地址与登录弹窗的地址有几 KB 长。
 pub const MAX_MESSAGE: usize = 16 * 1024;
 /// User-Agent、文档类型与网页标题最长多少字符，超出的截掉。
 pub const MAX_TEXT: usize = 300;
@@ -178,6 +178,28 @@ pub fn parse(message: &str) -> Option<Report> {
     })
 }
 
+/// 网页要在新窗口里打开或要下载的地址 `raw` 能用时为它：不超过 [`MAX_MESSAGE`]、是 http(s) 的。
+pub fn address(raw: &str) -> Option<Url> {
+    if raw.len() > MAX_MESSAGE {
+        return None;
+    }
+    http_url(raw)
+}
+
+/// 只有顶层框架该发的消息（[`Report::Document`]、[`Report::Content`]）是不是它发的：`frame` 为网页引擎给的发消息的
+/// 框架的地址，`top` 为正显示的顶层页面的地址，同源同路径的才算（页面可以不换文档就改掉地址里的查询与片段）。引擎认不
+/// 出框架（Linux）时 `frame` 为 None，都算。
+pub fn from_top(frame: Option<&str>, top: Option<&str>) -> bool {
+    let Some(frame) = frame else {
+        return true;
+    };
+    let parse = |raw: &str| Url::parse(raw).ok();
+    match (parse(frame), top.and_then(parse)) {
+        (Some(frame), Some(top)) => frame.origin() == top.origin() && frame.path() == top.path(),
+        _ => false,
+    }
+}
+
 /// 去掉控制字符、最多留 [`MAX_TEXT`] 个字符。
 pub fn clip(text: &str) -> String {
     text.chars()
@@ -189,6 +211,19 @@ pub fn clip(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_top_frame_speaks_for_the_page() {
+        let top = Some("https://a.example/watch?v=1");
+        assert!(from_top(Some("https://a.example/watch?v=2#t"), top));
+        assert!(!from_top(Some("https://a.example/ad"), top));
+        assert!(!from_top(Some("https://ads.example/watch"), top));
+        assert!(!from_top(Some("about:blank"), top));
+        // 还没显示任何页面
+        assert!(!from_top(Some("https://a.example/watch"), None));
+        // 引擎认不出框架
+        assert!(from_top(None, top));
+    }
 
     #[test]
     fn reports_are_checked_before_use() {

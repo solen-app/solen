@@ -1,8 +1,8 @@
 //! 舞台：选中任务的样子。每个状态一个模块，给出同一个骨架要填的东西（[`Scene`]）：盘内读数、日冕代表的状态、步骤条、
 //! 内容区与操作。各模块只读任务的一行，不碰窗口；骨架怎么排、操作接到哪里在 `crate::shell` 的 stage。
 //!
-//! 接了准备中、等用户选（画质、文件、流、确认、安装插件）与下载中（直播录制与只写出已录的除外）；其余状态（等用户在
-//! 网页上操作、暂停、失败、完成、做种、直播）[`scene`] 为 None，仍画旧任务页。
+//! 接了准备中、等用户（选画质、文件、流，确认，安装插件，在网页里动手）与下载中（直播录制与只写出已录的除外）；其余
+//! 状态（暂停、失败、完成、做种、直播）[`scene`] 为 None，仍画旧任务页。
 
 mod choose;
 mod choose_files;
@@ -11,6 +11,7 @@ mod choose_stream;
 mod components;
 mod confirm;
 mod disc;
+mod page;
 mod picks;
 mod preparing;
 mod record;
@@ -26,12 +27,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use gpui_kit::{Hsla, SharedString};
-use hs_dlx_app::{Ask, Kind, Offer, Stage, Status};
+use hs_dlx_app::{Kind, Offer, Stage, Status};
 use hs_dlx_scene::Mode;
 
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::choose_quality::{codecs, web_label};
 pub use self::disc::{Big, Readout, disc, readout};
+pub use self::page::{Heading, heading};
 pub use self::picks::{Pick, Picks};
 pub use self::record::record;
 use crate::tasks::Row;
@@ -112,6 +114,10 @@ pub enum Act {
         detail: Option<String>,
         ready: bool,
     },
+    /// 从选流打开网页，由用户在里面找
+    OpenPage,
+    /// 再打开用户收起了的网页
+    ShowPage,
     /// 重新准备：等用户而可选项已不在（重开应用后）
     Reprepare,
 }
@@ -133,7 +139,6 @@ pub struct Around<'a> {
 pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Option<Scene> {
     let mut scene = match &row.task.status {
         Status::Preparing => preparing::scene(row, around),
-        Status::Waiting(Ask::Page(_)) => return None,
         Status::Waiting(_) => match offer(row) {
             Some(offer) => {
                 let picks = picks

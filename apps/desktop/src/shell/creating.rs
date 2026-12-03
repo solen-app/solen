@@ -8,7 +8,8 @@ use hs_m3u8_core::Url;
 use super::{Page, Shell};
 use crate::links;
 use crate::new_task::{Link, NewTask, NewTaskEvent, Phase};
-use crate::sniff::{Ruling, SniffEvent, SniffView};
+use crate::pages::verdict::Ruling;
+use crate::sniff::{SniffEvent, SniffView};
 
 impl Shell {
     /// 还没定下的任务 `id` 在新建页里处理：放弃它（它没有本机数据，直接删记录），用它的地址与请求头打开新建页探测。

@@ -1,4 +1,4 @@
-//! 嗅探页的网页经哪里出去。网页引擎的代理在进程里共用（macOS 设在共用的数据存储上，WebView2 同时开着的网页要用
+//! 内置网页经哪里出去。网页引擎的代理在进程里共用（macOS 设在共用的数据存储上，WebView2 同时开着的网页要用
 //! 同样的启动参数），所以按「此刻有没有网页开着」统一决定：没有网页开着时，下一个网页按设置定；有网页开着时，新建
 //! 的照用它们的。
 //!
@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 /// 中转报来、还没分发的连不过去的最多积多少条：网页能让中转连不过去任意多次，再多的丢掉。
 const FAILURES: usize = 64;
 
-/// 中转连不过去：目标与原因（网页引擎拿到中转的 502 多半不报原因，嗅探页据此告诉用户）。
+/// 中转连不过去：目标与原因（网页引擎拿到中转的 502 多半不报原因，网页据此报打不开）。
 pub struct RelayFailure {
     pub target: Target,
     pub reason: String,
@@ -65,7 +65,7 @@ type Current = Arc<RwLock<Option<Upstream>>>;
 /// 读写上游的锁只在赋值与克隆时持有，不会 panic 留下中毒的锁。
 const POISON: &str = "持锁时只赋值与克隆，不会 panic 留下中毒的锁";
 
-/// 进程里的出口：开着的网页照的出口、中转，与把中转报来的连不过去发给嗅探页。
+/// 进程里的出口：开着的网页照的出口、中转，与把中转报来的连不过去发给网页。
 pub struct WebRoute {
     /// 开着的网页照的；都关了时升级不成
     open: Weak<Lease>,
@@ -73,7 +73,7 @@ pub struct WebRoute {
     relay: Option<(Relay, Current)>,
     /// 进程里第一个网页照的是不是跟随系统；还没建过网页时为 None
     first_system: Option<bool>,
-    /// 中转报来的连不过去，由 `_dispatching` 在界面线程上发给订阅的嗅探页
+    /// 中转报来的连不过去，由 `_dispatching` 在界面线程上发给订阅的网页
     failed: mpsc::Sender<RelayFailure>,
     _dispatching: Task<()>,
 }
@@ -124,7 +124,7 @@ impl WebRoute {
         let system = *setting == Proxy::System;
         if let Some(open) = self.open.upgrade() {
             let note = (open.upstream.is_none() != system)
-                .then(|| "代理设置改过了：嗅探页的网页都关掉、再打开后才照新的走".to_owned());
+                .then(|| "代理设置已更改，内置网页全部关闭后再次打开时生效".to_owned());
             return Ok((open, note));
         }
         if hs_dlx_webview::PROXY_FIXED_FOR_PROCESS
@@ -185,7 +185,7 @@ impl WebRoute {
                     .read()
                     .expect(POISON)
                     .clone()
-                    .ok_or_else(|| "嗅探页的网页都已关掉".to_owned())
+                    .ok_or_else(|| "内置网页都已关掉".to_owned())
             })
         };
         let failed = self.failed.clone();

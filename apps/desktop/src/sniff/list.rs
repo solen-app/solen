@@ -462,7 +462,7 @@ impl SniffView {
         if let Some(note) = &self.proxy_note {
             notes.push(note.clone());
         }
-        let dropped = self.inbox.dropped();
+        let dropped = self.inbox.as_ref().map_or(0, |inbox| inbox.dropped());
         if dropped > 0 {
             notes.push(format!(
                 "网页发来的消息太多或太长，丢了 {dropped} 条，可能有流没列出"

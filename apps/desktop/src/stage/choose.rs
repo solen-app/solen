@@ -1,12 +1,12 @@
 //! 停下等用户选的舞台共用的：可点的各档、文件或流与下面几组选项（[`Choosing`]）；按可选项分到各状态的模块；可选项
 //! 已不在（重开应用后）时的样子。
 
-use hs_dlx_app::{Ask, Offer, Status};
+use hs_dlx_app::{Ask, Offer, PageAsk, Status};
 use hs_dlx_scene::Mode;
 
 use super::{
     Act, Around, Big, DiscAt, Pick, Picks, Readout, Scene, choose_files, choose_quality,
-    choose_stream, components, confirm, steps,
+    choose_stream, components, confirm, page, steps,
 };
 use crate::tasks::Row;
 use crate::{format, theme};
@@ -87,7 +87,7 @@ pub(super) fn scene(row: &Row, offer: &Offer, picks: &Picks, around: &Around<'_>
         Offer::Streams(streams) => choose_stream::scene(row, streams, picks),
         Offer::Confirm(recognized) => confirm::scene(row, recognized, picks, around),
         Offer::Components(state) => components::scene(row, state),
-        Offer::Page(_) => unreachable!("等用户在网页上操作的仍画旧任务页，stage::scene 已分开"),
+        Offer::Page(_) | Offer::Browsing(_) => page::folded(row, offer),
     }
 }
 
@@ -102,14 +102,20 @@ pub(super) fn stale(row: &Row) -> Scene {
         Ask::Stream => "选择视频流",
         Ask::Confirm => "开始前确认",
         Ask::Components => "安装 yt-dlp",
-        Ask::Page(_) => unreachable!("等用户在网页上操作的仍画旧任务页"),
+        Ask::Page(PageAsk::Challenge) => "人机验证",
+        Ask::Page(PageAsk::Login) => "登录网站",
+        Ask::Page(PageAsk::Play) => "播放视频",
     };
     waiting(
         Readout {
             state: "等你处理".into(),
             tone: theme::warn(),
             big: Big::Phrase(what.to_owned()),
-            line: "可选项需要重新检测".to_owned(),
+            line: match ask {
+                Ask::Page(_) => "网页已关闭",
+                _ => "可选项需要重新检测",
+            }
+            .to_owned(),
         },
         steps::waiting(row, ask, &["下载"]),
         None,

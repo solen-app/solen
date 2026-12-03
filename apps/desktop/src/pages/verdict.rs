@@ -21,7 +21,7 @@ pub enum Ruling {
 /// 文档领走），页面在文档建出时从导航记录读（Chromium），网页引擎在加载完时报（Windows）；有前面的就不用后面的。整页
 /// 的人机验证不等状态码（它本身多为 403、503，不论状态码都是网页）。
 #[derive(Debug)]
-pub(super) struct Judge {
+pub struct Judge {
     ruling: Ruling,
     /// 顶层文档报过网页的类型，等正文就绪再定（按网页类型发来的播放列表，如 PHP 的默认类型）
     html: bool,

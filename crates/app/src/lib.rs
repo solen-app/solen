@@ -33,7 +33,7 @@ pub use hs_dlx_ytdlp as ytdlp;
 pub use intake::{Intake, Rejected};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport};
-pub use page::{Page, PageEvent, PageHost, PagePace, PageSession, Unopened, Verdict};
+pub use page::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
 pub use preference::StoredPreference;
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{

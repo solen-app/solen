@@ -57,7 +57,8 @@ impl Picks {
             | Offer::Files { .. }
             | Offer::Confirm(_)
             | Offer::Components(_)
-            | Offer::Page(_) => 0,
+            | Offer::Page(_)
+            | Offer::Browsing(_) => 0,
         };
         let wanted = match offer {
             Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => {
@@ -155,7 +156,9 @@ impl Picks {
             Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Stream(self.tier),
             Offer::Streams(_) => return Err("这条视频流无法使用"),
             Offer::Components(_) => Answer::Install,
-            Offer::Page(_) => unreachable!("等用户在网页上动手的没有回答，舞台不给「开始」"),
+            Offer::Page(_) | Offer::Browsing(_) => {
+                unreachable!("等用户在网页上动手的没有回答，舞台不给「开始」")
+            }
         })
     }
 
@@ -185,7 +188,11 @@ fn tiers(offer: &Offer) -> usize {
         Offer::Quality(probe) => probe.master.as_ref().map_or(0, |m| m.variants.len()),
         Offer::WebQuality(resolved) => resolved.choices.len(),
         Offer::Streams(streams) => streams.len(),
-        Offer::Files { .. } | Offer::Confirm(_) | Offer::Components(_) | Offer::Page(_) => 0,
+        Offer::Files { .. }
+        | Offer::Confirm(_)
+        | Offer::Components(_)
+        | Offer::Page(_)
+        | Offer::Browsing(_) => 0,
     }
 }
 

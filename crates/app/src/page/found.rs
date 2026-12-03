@@ -9,10 +9,12 @@ use super::Stream;
 pub enum Check {
     Waiting,
     Running,
-    /// 探测成了：结果与探测时带的请求头
+    /// 探测成了：结果与探测时带的请求头；`parts` 为它是主播放列表时列着的各播放列表（各档、独立的音频与字幕）：播放器
+    /// 也会去取它们，报来的不另算一条流
     Ready {
         probe: Box<Probe>,
         headers: Vec<(String, String)>,
+        parts: Vec<Url>,
     },
     /// 没成：原因与探测时带的请求头；没配出请求头（读不出 Cookie）时为 None
     Failed {
@@ -74,6 +76,24 @@ impl Found {
         self.key == other.key && self.frame == other.frame
     }
 
+    /// `other` 是它列着的一个播放列表（见 [`Check::Ready`]）：同一条流的一档或一条音轨。按源站与路径认，不看查询参数
+    /// （签名每取一次主播放列表就换）；主播放列表常与它的各档同一路径、只差参数，所以 `other` 探测完、不是主播放列表的
+    /// 才算。
+    fn lists(&self, other: &Found) -> bool {
+        let media = match &other.check {
+            Check::Ready { probe, .. } => probe.master.is_none(),
+            Check::Failed { .. } => true,
+            Check::Waiting | Check::Running => false,
+        };
+        let Check::Ready { parts, .. } = &self.check else {
+            return false;
+        };
+        media
+            && parts
+                .iter()
+                .any(|part| part.origin() == other.url.origin() && part.path() == other.url.path())
+    }
+
     /// 同一条流（[`Found::same`]）又报来了：还没探测或没成的换成新报来的地址与来历，没成的重新排队。探测中与探测成了
     /// 的不动。
     pub fn renew(&mut self, other: Found) {
@@ -87,6 +107,16 @@ impl Found {
         self.top = other.top;
         self.agent = other.agent;
     }
+}
+
+/// 去掉 `found` 里是另一条所列的播放列表的（见 [`Found::lists`]）。
+pub(crate) fn drop_parts(found: &mut Vec<Found>) {
+    let part: Vec<bool> = found
+        .iter()
+        .map(|one| found.iter().any(|all| all.lists(one)))
+        .collect();
+    let mut part = part.into_iter();
+    found.retain(|_| !part.next().expect("与 found 一一对应"));
 }
 
 /// 低延迟直播（RFC 8216bis 6.2.5）每次刷新都换的查询参数：`_HLS_msn`、`_HLS_part`、`_HLS_skip` 等，都以 `_HLS_` 起头。
@@ -121,6 +151,34 @@ mod tests {
             top: None,
             agent: String::new(),
         })
+    }
+
+    /// 播放器取了主播放列表之后再取选中的那一档：只算一条流。签名每次都换；没探测完的不去掉。
+    #[test]
+    fn playlists_listed_by_a_master_are_part_of_it() {
+        let ready = |text, parts: &[&str]| {
+            let mut found = found(text);
+            found.check = Check::Ready {
+                probe: Box::new(Probe {
+                    master: None,
+                    tracks: Vec::new(),
+                    live: false,
+                }),
+                headers: Vec::new(),
+                parts: parts.iter().map(|part| Url::parse(part).unwrap()).collect(),
+            };
+            found
+        };
+        let master = ready(
+            "https://cdn.example/v/master.m3u8",
+            &["https://cdn.example/v/720.m3u8?sign=1"],
+        );
+        let part = ready("https://cdn.example/v/720.m3u8?sign=2", &[]);
+        let waiting = found("https://cdn.example/v/720.m3u8?sign=2");
+        let other = ready("https://cdn.example/w/720.m3u8", &[]);
+        let mut all = vec![part, master.clone(), waiting.clone(), other.clone()];
+        drop_parts(&mut all);
+        assert_eq!(all, [master, waiting, other]);
     }
 
     #[test]

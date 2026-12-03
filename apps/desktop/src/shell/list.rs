@@ -549,7 +549,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
             Look {
                 mark: Mark::Needs,
                 detail: format!("{source} · {}", asking(*ask, offer)),
-                right: Right::Ask(ask_label(*ask)),
+                right: Right::Ask(ask_label(*ask, offer)),
             }
         }
         Status::Running if row.recording() => {
@@ -690,6 +690,7 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         }
         (Ask::Stream, _) => "等你选一条视频流".to_owned(),
         (Ask::Confirm, _) => "开始前确认".to_owned(),
+        (Ask::Page(_), Some(Offer::Browsing(_))) => "在网页中选择视频流".to_owned(),
         (Ask::Page(PageAsk::Challenge), _) => "网站要求人机验证".to_owned(),
         (Ask::Page(PageAsk::Login), _) => "网站要求登录".to_owned(),
         (Ask::Page(PageAsk::Play), _) => "网页中未找到视频，需要点击播放".to_owned(),
@@ -698,8 +699,9 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
 }
 
 /// 等用户的任务右边的按钮。
-fn ask_label(ask: Ask) -> &'static str {
+fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
     match ask {
+        Ask::Page(_) if matches!(offer, Some(Offer::Browsing(_))) => "选一条",
         Ask::Quality => "选画质",
         Ask::Files => "选文件",
         Ask::Stream => "选一条",

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hs_dlx_app::{
-    Ask, CloudFile, CloudProgress, Finished, Kind, OutputSpec, SavedTorrent, Stage as Preparation,
-    Status, Step, Task, TaskSpec, TorrentProgress, WebProgress,
+    Ask, CloudFile, CloudProgress, Finished, Kind, Offer, OutputSpec, SavedTorrent,
+    Stage as Preparation, Status, Step, Task, TaskSpec, TorrentProgress, WebProgress,
 };
 use hs_m3u8_core::{FileCount, FileProgress, Progress, Saved, Stage};
 
@@ -79,6 +79,8 @@ impl Walked {
                 Step::Probing => Walked::Probe,
                 Step::Starting => return None,
             },
+            // 在用户自己打开的网页里找流：还在选流这一步
+            Preparation::Asking(Offer::Browsing(_)) => Walked::Ask(Ask::Stream),
             Preparation::Asking(offer) => Walked::Ask(offer.ask()),
         })
     }
@@ -175,10 +177,14 @@ impl Row {
 
     /// 换上服务报来的准备进展（[`hs_dlx_app::Event::Stage`]），走到的一步记进 [`Row::trail`]。
     pub fn set_preparation(&mut self, stage: Option<Preparation>) {
-        if let Some(walked) = stage.as_ref().and_then(Walked::of)
-            && !self.trail.contains(&walked)
-        {
-            self.trail.push(walked);
+        if let Some(walked) = stage.as_ref().and_then(Walked::of) {
+            // 用户在网页里弄好了、接着找流：找流排到它后面
+            if let Some(Preparation::Asking(Offer::Page(_))) = self.preparation {
+                self.trail.retain(|one| *one != walked);
+            }
+            if !self.trail.contains(&walked) {
+                self.trail.push(walked);
+            }
         }
         self.preparation = stage;
     }

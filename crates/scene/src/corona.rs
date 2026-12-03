@@ -34,7 +34,7 @@ pub enum Mode {
     Preparing,
     /// 等用户选（画质、文件、流）、确认或安装插件
     Choosing,
-    /// 网页要用户操作（人机验证、登录）：圆盘缩成舞台标题左边的小点
+    /// 网页要用户操作（人机验证、登录、播放视频）
     Asking,
     /// 下载中：`progress` 为进度（0 到 1），`speed` 为下载速度（字节每秒）
     Downloading {
