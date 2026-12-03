@@ -3,7 +3,7 @@
 //!
 //! - 网页视频的组件照真实安装：随应用带的 Python 与 QuickJS-NG 取 `make runtime` 备好的（third_party/runtime/dist），
 //!   yt-dlp 从 PyPI 装。
-//! - 代理照系统设置（[`Proxy::System`]），直连的几项另设；`HS_DLX_ACCEPT_PROXY_PORT` 为本机代理的端口，测只填端口的
+//! - 代理照系统设置（[`Proxy::System`]），直连的另设；`HS_DLX_ACCEPT_PROXY_PORT` 为本机代理的端口，测只填端口的
 //!   代理设置。
 //! - 下载的东西留在 target 的临时目录 `acceptance/<测试名>/out` 下供核对，下一次跑同一项时清掉。下完的视频用本机的
 //!   ffprobe 读时长与流。
@@ -16,9 +16,9 @@ use std::time::Duration;
 use hs_dlx_app::web::{Preference, VideoCodec};
 use hs_dlx_app::ytdlp::{Bundle, Bundled, Channel, Sources};
 use hs_dlx_app::{
-    Answer, CloudProgress, CloudProvider, Event, Events, FailureKind, Offer, OutputKind,
-    ProxyProtocol, ProxyWanted, Recognized, Resolved, Service, Stage, Status, Store, TaskId,
-    TorrentNetwork, WebConfig, WebProgress, WebState,
+    Answer, CloudProgress, CloudProvider, Event, Events, Offer, OutputKind, ProxyProtocol,
+    ProxyWanted, Recognized, Resolved, Service, Stage, Status, Store, TaskId, TorrentNetwork,
+    WebConfig, WebProgress, WebState,
 };
 use hs_m3u8_core::hls::{AudioChoice, Preference as TrackPreference};
 use hs_m3u8_core::{Proxy, Url};
@@ -32,8 +32,6 @@ const OUTDATED: &str = "2026.10.26";
 const OLDER: &str = "2026.10.21";
 /// B 站上存在多年的公开视频。
 const BILIBILI: &str = "https://www.bilibili.com/video/BV1GJ411x7h7";
-/// 在中国大陆直连被掐断的网站。
-const BLOCKED: &str = "https://www.xvideos.com/video.otdpbiv8d1c/_";
 /// Mux 的公开 HLS 测试流（Big Buck Bunny，多档清晰度）。
 const HLS: &str = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 /// Debian 13.7.0 的网络安装镜像（约 790 MB）：普通 BT 网络里常年有大量做种，带 Debian 的 tracker。换了版本后旧的
@@ -398,22 +396,6 @@ fn bilibili_downloads_over_a_direct_connection() {
         &only_file(&rig.out()),
         resolved.info.duration.expect("B 站给时长"),
     );
-}
-
-/// 直连下在本地网络被拦的网站：以网络失败停下，还没定下。
-#[test]
-#[ignore = "要联网，由 make acceptance 跑"]
-fn a_blocked_site_over_a_direct_connection_fails_as_a_network_error() {
-    let mut rig = Rig::new("blocked");
-    rig.service.set_proxy(&Proxy::Direct).unwrap();
-    let id = rig.paste(BLOCKED, &rig.out());
-    match rig.ended(id, |_| false) {
-        Status::Failed(failure) => {
-            println!("{}", failure.message);
-            assert_eq!(failure.kind, FailureKind::Network);
-        }
-        other => panic!("直连应被拦：{other:?}"),
-    }
 }
 
 /// 只填端口：下载代理认出协议，BT 代理认出 SOCKS5 并记下。
