@@ -400,41 +400,9 @@ impl Tasks {
         }
     }
 
-    /// 放弃任务（删掉已下载的内容）；做完时移除这一行，没删干净的提示出来。
-    pub fn discard(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        let title = self.title(id);
-        if let Some(row) = self.row_mut(id) {
-            row.discarding = true;
-        }
-        let handle = self.service.discard(id);
-        cx.spawn(async move |this, cx| {
-            let result = handle.await;
-            // 等待期间应用退出时不再需要结果；放弃本身在服务里照常做完
-            // 删了记录的行随服务的事件移除；没删干净、超时的，服务已把放弃没做完的状态随事件报来
-            let _gone = this.update(cx, |this, cx| {
-                let problems = match result {
-                    Ok(Ok(leftovers)) => leftovers
-                        .iter()
-                        .map(|leftover| format!("放弃「{title}」时未能删除：{leftover}"))
-                        .collect(),
-                    Ok(Err(error)) => vec![format!("放弃「{title}」失败：{error}")],
-                    Err(join) => vec![format!("放弃「{title}」时出错：{join}")],
-                };
-                if let Some(row) = this.row_mut(id) {
-                    row.discarding = false;
-                }
-                if !problems.is_empty() && this.quitting() {
-                    this.cancel_quit("放弃未完成，已取消退出".to_owned());
-                }
-                for text in problems {
-                    this.add_notice(text);
-                }
-                this.after_stop(id, cx);
-                this.quit_if_idle(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+    /// 放弃任务（删掉已下载的内容）；进行与结果随服务的事件报来（见 [`Tasks::discarded`]）。
+    pub fn discard(&self, id: TaskId) {
+        drop(self.service.discard(id));
     }
 
     /// 让下完的 BT 任务做种；开始不了时提示原因。

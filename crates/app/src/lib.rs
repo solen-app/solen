@@ -38,8 +38,8 @@ pub use preference::StoredPreference;
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
     Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, Handle, Offer, PikPakLogin,
-    Recognized, Resolved, Service, Snapshot, Stage, Step, StreamOption, UpdateDownload, WebConfig,
-    WebProgress, WebState,
+    Recognized, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, UpdateDownload,
+    WebConfig, WebProgress, WebState,
 };
 pub use settings::{Seeding, Settings, Theme};
 pub use store::Store;

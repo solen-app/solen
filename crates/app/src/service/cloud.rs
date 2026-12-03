@@ -10,9 +10,8 @@ use hs_m3u8_core::{
     CancellationToken, FileOutputOptions, FileProgress, FileRequest, HttpErrorKind, HttpOptions,
     Leftover, Proxy, Source, WorkDirProblem,
 };
-use tokio::task::JoinHandle;
 
-use super::{Event, Shared, lock, throttled};
+use super::{Event, Shared, Work, lock, throttled};
 use crate::naming::{self, CloudPlace};
 use crate::store;
 use crate::{CloudFile, CloudSpec, Error, Failure, FailureKind, Status, Task, TaskId, TaskSpec};
@@ -67,11 +66,11 @@ pub enum CloudPhase {
     Paused,
 }
 
-/// 开始了的云离线任务。
+/// 备好了的云离线任务。
 pub(super) struct CloudRun {
     pub cancel: CancellationToken,
     /// 停下的结果，连同各文件收尾时核心没删掉的东西
-    pub done: JoinHandle<(Outcome, Vec<Leftover>)>,
+    pub work: Work<(Outcome, Vec<Leftover>)>,
 }
 
 /// 云离线任务停下的结果。
@@ -182,7 +181,7 @@ impl Shared {
         Client::new(self.engine.clone(), http, session)
     }
 
-    /// 开始云离线任务 `task`（经代理 `proxy`，取直链与下载走同一出口），登录状态从调用方持着 `store` 锁开的事务 `tx`
+    /// 备好云离线任务 `task`（经代理 `proxy`，取直链与下载走同一出口），登录状态从调用方持着 `store` 锁开的事务 `tx`
     /// 读；没登录时报 [`Error::NotLoggedIn`]。调用方须在运行时里。
     pub(super) fn launch_cloud(
         self: &Arc<Self>,
@@ -194,7 +193,7 @@ impl Shared {
         let cancel = CancellationToken::new();
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
-        let done = tokio::spawn(async move {
+        let work = Box::pin(async move {
             let leftovers = Mutex::new(Vec::new());
             let ctx = Ctx {
                 client: &client,
@@ -209,7 +208,7 @@ impl Shared {
             };
             (outcome, lock(&leftovers).split_off(0))
         });
-        Ok(CloudRun { cancel, done })
+        Ok(CloudRun { cancel, work })
     }
 
     async fn run_cloud(self: &Arc<Self>, task: &Task, ctx: Ctx<'_>) -> Result<u64, Stop> {

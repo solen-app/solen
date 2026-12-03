@@ -368,6 +368,8 @@ pub fn event(event: &Event) -> Notice {
         Event::WebProgress { id, progress: now } => progress(id, web_progress(now)),
         // 做种开始与停下随 task.changed 报出
         Event::SeedingStarted { .. } => Notice::Nothing,
+        // 结果随 tasks.act 的答复与 task.removed、task.changed 报出
+        Event::Discarding { .. } | Event::Discarded { .. } => Notice::Nothing,
         Event::SeedingNotSaved { id, reason } => note(
             Some(*id),
             format!("做种的进度未能保存，将再次尝试：{reason}"),

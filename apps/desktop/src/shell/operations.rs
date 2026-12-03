@@ -65,7 +65,7 @@ impl Shell {
             return;
         }
         self.confirm_discard = None;
-        self.tasks.update(cx, |tasks, cx| tasks.discard(id, cx));
+        self.tasks.read(cx).discard(id);
     }
 
     /// 重新登录 PikPak：打开设置页的「网盘」一组（登录的进展在那里），在系统浏览器里打开确认页。

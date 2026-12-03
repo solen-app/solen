@@ -18,9 +18,8 @@ use hs_m3u8_core::{
     CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, OutputOptions, Proxy,
     Source, Target, Url,
 };
-use tokio::task::JoinHandle;
 
-use super::{Event, PROGRESS_INTERVAL, Shared, lock, throttled};
+use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
 use crate::web::{Container, Route, route};
 use crate::{Failure, FailureKind, Finished, Task, TaskId, WebSpec};
 
@@ -51,11 +50,11 @@ pub enum WebProgress {
     Merging { written: u64, total: u64 },
 }
 
-/// 开始了的网页视频任务。
+/// 备好了的网页视频任务。
 pub(super) struct WebRun {
     pub cancel: CancellationToken,
     /// 停下的结果，连同收尾时核心没删掉的东西
-    pub done: JoinHandle<(Outcome, Vec<Leftover>)>,
+    pub work: Work<(Outcome, Vec<Leftover>)>,
 }
 
 /// 网页视频任务停下的结果。
@@ -175,7 +174,7 @@ struct Position {
 }
 
 impl Shared {
-    /// 开始网页视频任务 `task`（经代理 `proxy`，解析时另从 `browser` 读 Cookie，见 [`CookieSource`]）；解析组件没装好时报
+    /// 备好网页视频任务 `task`（经代理 `proxy`，解析时另从 `browser` 读 Cookie，见 [`CookieSource`]）；解析组件没装好时报
     /// [`crate::Error::WebNotReady`]。调用方须在运行时里。
     pub(super) fn launch_web(
         self: &Arc<Self>,
@@ -189,7 +188,7 @@ impl Shared {
         let cancel = CancellationToken::new();
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
-        let done = tokio::spawn(async move {
+        let work = Box::pin(async move {
             let leftovers = Mutex::new(Vec::new());
             let outcome = match shared
                 .run_web(&task, &extractor, &proxy, browser, &token, &leftovers)
@@ -206,7 +205,7 @@ impl Shared {
             };
             (outcome, lock(&leftovers).split_off(0))
         });
-        Ok(WebRun { cancel, done })
+        Ok(WebRun { cancel, work })
     }
 
     /// 跑一次：上次已换上输出（换上后、写进存储前中断）的直接算完成；输出位置被占的先报出；有没下完的路时才解析网页、

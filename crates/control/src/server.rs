@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{State, WebSocketUpgrade};
@@ -11,17 +12,25 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use hs_dlx_app::Handle;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde_json::json;
+use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::Host;
 use crate::session::{self, Context, DRAIN_TIMEOUT};
 
 /// 一条消息最多多少字节。
 const MAX_MESSAGE: usize = 1 << 20;
-/// 同时最多多少个连接，含还没通过鉴权的。
+/// 通过了鉴权的连接最多多少个。
 const MAX_CONNECTIONS: u32 = 8;
+/// 还没通过鉴权的连接最多多少个，含还没发完请求头的；到了就先不接受新的。另算：没有令牌的程序占不了通过了鉴权的名额。
+const MAX_ARRIVING: usize = 32;
+/// 连上后多久之内要升级成 WebSocket。
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Options {
     /// 为 0 时由系统分配
@@ -67,11 +76,13 @@ pub struct Server {
     slots: Arc<Semaphore>,
 }
 
+/// 一个还没通过鉴权的连接。
 #[derive(Clone)]
-struct Shared {
+struct Arriving {
     context: Arc<Context>,
     stopped: watch::Receiver<bool>,
-    slots: Arc<Semaphore>,
+    /// 在 [`MAX_ARRIVING`] 里占的一个，都释放了才让出
+    place: Arc<OwnedSemaphorePermit>,
 }
 
 impl Server {
@@ -114,20 +125,15 @@ impl Server {
         let (stop, stopped) = watch::channel(false);
         let (count, connected) = watch::channel(0);
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
-        let shared = Shared {
-            context: Arc::new(Context {
-                handle,
-                host,
-                token,
-                folder,
-                connected: count,
-            }),
-            stopped,
+        let context = Arc::new(Context {
+            handle,
+            host,
+            token,
+            folder,
             slots: slots.clone(),
-        };
-        let router = Router::new().route("/v1", get(upgrade)).with_state(shared);
-        // axum 的 serve 自己处理接受连接时的错误，不会返回
-        runtime.spawn(async move { axum::serve(listener, router).await });
+            connected: count,
+        });
+        runtime.spawn(accept(listener, context, stopped));
         Ok(Server {
             runtime: Some(runtime),
             port,
@@ -165,8 +171,48 @@ impl Drop for Server {
     }
 }
 
+async fn accept(
+    listener: tokio::net::TcpListener,
+    context: Arc<Context>,
+    stopped: watch::Receiver<bool>,
+) {
+    let places = Arc::new(Semaphore::new(MAX_ARRIVING));
+    loop {
+        let place = places.clone().acquire_owned().await;
+        let place = Arc::new(place.expect("这个信号量不关闭"));
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(serve(
+                    stream,
+                    Arriving {
+                        context: context.clone(),
+                        stopped: stopped.clone(),
+                        place,
+                    },
+                ));
+            }
+            // 对方已断开，或应用打开的文件到了上限：等一下再接受
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// 在一个连接上答复 HTTP 请求，直到它升级成 WebSocket、断开或到时。
+async fn serve(stream: TcpStream, arriving: Arriving) {
+    let router = Router::new()
+        .route("/v1", get(upgrade))
+        .with_state(arriving);
+    let connection = http1::Builder::new()
+        // 整个过程另有时限
+        .header_read_timeout(None)
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .with_upgrades();
+    // 出错的、到时的随连接释放断开
+    let _ended = tokio::time::timeout(UPGRADE_TIMEOUT, connection).await;
+}
+
 async fn upgrade(
-    State(shared): State<Shared>,
+    State(arriving): State<Arriving>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -174,15 +220,16 @@ async fn upgrade(
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "不接受网页发起的连接").into_response();
     }
-    let Ok(slot) = shared.slots.try_acquire_owned() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "连接数已满").into_response();
-    };
     upgrade
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(async move |socket| {
-            session::run(socket, shared.context, shared.stopped).await;
-            drop(slot);
+            let Arriving {
+                context,
+                stopped,
+                place,
+            } = arriving;
+            session::run(socket, context, stopped, place).await;
         })
 }
 

@@ -5,7 +5,7 @@
 //! 任务下次打开时按暂停处理。
 
 use std::collections::{HashMap, HashSet};
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -28,6 +28,7 @@ mod cloud;
 mod in_page;
 mod pages;
 mod prepare;
+mod settings;
 mod web;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
@@ -36,6 +37,7 @@ mod web_tests;
 
 pub use cloud::{CloudPhase, CloudProgress};
 pub use prepare::{Answer, Offer, Recognized, Stage, Step, StreamOption};
+pub use settings::Setting;
 pub use web::{Resolved, WebConfig, WebState};
 pub use web_task::WebProgress;
 
@@ -48,8 +50,8 @@ use crate::torrent::{self, Bt, Outcome, Resume, SeedEnd, Seeder};
 use crate::update::{self, Release, Restart, UpdateFeed, Version};
 use crate::{
     CloudSpec, Error, Failure, FileSpec, Finished, HlsSpec, Kind, MetadataProgress, OutputSpec,
-    SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, Theme, TorrentInfo,
-    TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
+    SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, TorrentNetwork,
+    TorrentProgress, TorrentSpec, WebSpec, naming,
 };
 use hs_dlx_cloud::pikpak::{self, Session};
 
@@ -104,6 +106,13 @@ pub enum Event {
     },
     /// 任务的记录删了（放弃做完、从列表移除，或刚建的任务没能记进存储）
     Removed { id: TaskId },
+    /// 开始放弃任务（不论由谁放弃）：做完（[`Event::Discarded`]）之前不能对它做别的
+    Discarding { id: TaskId },
+    /// 放弃做完了：`result` 为留下的东西，这之前已发 [`Event::Removed`]；或没做成的原因，任务还在
+    Discarded {
+        id: TaskId,
+        result: Result<Vec<Leftover>, String>,
+    },
     /// 运行中的 HLS 任务的进度快照；同一任务两次之间至少隔 100 毫秒，进度没变时不发
     Progress { id: TaskId, progress: Box<Progress> },
     /// 运行中的文件任务的进度快照，节流同上
@@ -288,7 +297,10 @@ impl Control {
     }
 }
 
-/// 开始了的任务：各种任务的结果与进度不同。
+/// 备好了、还没开始跑的一次运行：登记时（[`Shared::track`]）才跑，它发的事件都在任务开始的 [`Event::Changed`] 之后。
+type Work<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// 备好了的任务：各种任务的结果与进度不同。HLS 与文件的已在核心里跑，进度从登记时起转发；别的登记时才跑。
 enum Launched {
     Hls(Job),
     File(Job<FileOutput, FileProgress>),
@@ -297,14 +309,10 @@ enum Launched {
     Web(web_task::WebRun),
 }
 
-/// 开始了的 BT 任务。
+/// 备好了的 BT 任务。
 struct TorrentRun {
     cancel: CancellationToken,
-    done: JoinHandle<torrent::Ended>,
-    /// 种子的编号、加入时的续传数据与内容的根：新建没记进存储时删它下了的文件
-    info_hash: String,
-    resume: Vec<u8>,
-    root: PathBuf,
+    work: Work<torrent::Ended>,
 }
 
 impl Launched {
@@ -730,12 +738,6 @@ impl Handle {
         self.shared.offload(id, provider)
     }
 
-    /// 记下没有要选的任务开始前要不要先停下确认（见 [`Settings::confirm_before_start`]）：之后开始的准备照它。
-    pub fn set_confirm_before_start(&self, confirm: bool) -> Result<(), Error> {
-        self.shared
-            .configure(|tx| store::set_confirm_before_start(tx, confirm))
-    }
-
     /// 注册网页宿主：之后要到网页里找流的任务经它开网页，`pace` 为找流的几个时长。注册时宿主算作开得了网页。
     pub fn set_page_host(&self, host: Arc<dyn crate::PageHost>, pace: crate::PagePace) {
         let _store = lock(&self.shared.store);
@@ -748,24 +750,6 @@ impl Handle {
     pub fn set_page_host_ready(&self, ready: bool) {
         let _store = lock(&self.shared.store);
         self.shared.pages.set_ready(ready);
-    }
-
-    /// 记下同时最多开几个内置网页（见 [`Settings::web_pages`]）：调大时排着的随即放行，调小时已开着的不关、等它们
-    /// 自己结束。不在 1 到 3 之间时报 [`Error::InvalidInput`]。
-    pub fn set_web_pages(&self, pages: u8) -> Result<(), Error> {
-        if !Settings::WEB_PAGES.contains(&pages) {
-            return Err(Error::InvalidInput(format!(
-                "内置网页同时开 {} 到 {} 个：{pages}",
-                Settings::WEB_PAGES.start(),
-                Settings::WEB_PAGES.end()
-            )));
-        }
-        let mut store = lock(&self.shared.store);
-        self.shared
-            .write_in(&mut store, |tx| store::set_web_pages(tx, pages))?;
-        self.shared.events.send(Event::SettingsChanged);
-        self.shared.pages.set_limit(usize::from(pages));
-        Ok(())
     }
 
     /// 任务 `id` 此刻能做的操作，最该先做的排第一（见 [`crate::plan`]）；正在放弃时没有。没有这个任务时报
@@ -802,40 +786,6 @@ impl Handle {
     /// 把停下了而状态还没写进存储的补写进去。
     pub fn flush(&self) -> Result<(), Error> {
         self.shared.write(|_| Ok(()))
-    }
-
-    /// 设置。
-    pub fn settings(&self) -> Result<Settings, Error> {
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::settings(&tx)
-    }
-
-    /// 记下新建任务默认保存到的目录；不是绝对路径时报 [`Error::InvalidInput`]。
-    pub fn set_folder(&self, folder: &Path) -> Result<(), Error> {
-        if !folder.is_absolute() {
-            return Err(Error::InvalidInput(format!(
-                "保存目录应为绝对路径：{}",
-                folder.display()
-            )));
-        }
-        self.shared.configure(|tx| store::set_folder(tx, folder))
-    }
-
-    /// 记下做种的设置；在做种的随即照它判停不停。
-    pub fn set_seeding(&self, seeding: Seeding) -> Result<(), Error> {
-        self.shared
-            .configure(|tx| store::set_seeding(tx, seeding))?;
-        self.shared.seeding.send_replace(seeding);
-        Ok(())
-    }
-
-    /// 记下 BT 的上传限速（字节每秒；None 为不限），BT 会话已建时随即照它限。
-    pub fn set_upload_limit(&self, limit: Option<NonZeroU32>) -> Result<(), Error> {
-        self.shared
-            .configure(|tx| store::set_upload_limit(tx, limit))?;
-        self.shared.bt.set_upload_limit(limit);
-        Ok(())
     }
 
     /// 诊断在下或做种的 BT 任务（见 [`crate::Check`]）：要一次 BT 会话的统计并查种子与 tracker 的状况。不是在下或做种
@@ -899,23 +849,6 @@ impl Handle {
         self.shared.stop_seeding(id).map(drop)
     }
 
-    /// 记下 BT 经的 SOCKS5 代理（None 为直连），BT 会话已建时随即照它连。不是 `socks5://` 或 `socks5h://` 开头、没写
-    /// 主机或端口时报 [`Error::InvalidInput`]。
-    pub fn set_torrent_proxy(&self, proxy: Option<Url>) -> Result<(), Error> {
-        if let Some(url) = &proxy {
-            crate::socks::check(url).map_err(Error::InvalidInput)?;
-        }
-        self.shared
-            .configure(|tx| store::set_torrent_proxy(tx, proxy.as_ref()))?;
-        self.shared.bt.set_proxy(proxy);
-        // 重新开始看着（存的与之前相同时也随即再探）：BT 会话已建时随即开始；还没建时等建起时
-        drop(lock(&self.shared.proxy_probe).take());
-        if self.shared.bt.existing().is_some() {
-            self.shared.watch_torrent_proxy();
-        }
-        Ok(())
-    }
-
     /// 认出 `host:port` 上的代理（见 [`crate::ProxyProtocol`]），返回存进设置的地址；不存。返回的句柄在任何执行器上都
     /// 可等待，释放它即取消。最多十几秒（HTTP 代理要先连上外面的地址才回）。
     pub fn identify_proxy(
@@ -928,36 +861,6 @@ impl Handle {
         AbortOnDropHandle::new(self.runtime().spawn(async move {
             crate::proxy_probe::identify(&host, port, login.as_ref(), wanted).await
         }))
-    }
-
-    /// 记下要不要自动检查更新。
-    pub fn set_check_updates(&self, check: bool) -> Result<(), Error> {
-        self.shared
-            .configure(|tx| store::set_check_updates(tx, check))
-    }
-
-    /// 记下打开应用时开不开控制协议；开与关由应用做（见 hs-dlx-control）。
-    pub fn set_control_enabled(&self, enabled: bool) -> Result<(), Error> {
-        self.shared
-            .configure(|tx| store::set_control_enabled(tx, enabled))
-    }
-
-    /// 记下控制协议的端口。
-    pub fn set_control_port(&self, port: NonZeroU16) -> Result<(), Error> {
-        self.shared
-            .configure(|tx| store::set_control_port(tx, port))
-    }
-
-    /// 控制协议的令牌；还没生成过时为 None。
-    pub fn control_token(&self) -> Result<Option<String>, Error> {
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::control_token(&tx)
-    }
-
-    /// 记下控制协议的令牌：32 个随机字节的十六进制（小写）。
-    pub fn set_control_token(&self, token: &str) -> Result<(), Error> {
-        self.shared.write(|tx| store::set_control_token(tx, token))
     }
 
     /// 查 `feed` 上有没有比本应用新的版本，经设置里的代理；没有时为 None。返回的句柄在任何执行器上都可等待，释放它即
@@ -1121,22 +1024,6 @@ impl Handle {
         let mut store = lock(&self.shared.store);
         let tx = store.transaction()?;
         Ok(store::pikpak_account(&tx)?.map(|account| account.user_id))
-    }
-
-    /// 记下外观主题。
-    pub fn set_theme(&self, theme: Theme) -> Result<(), Error> {
-        self.shared.configure(|tx| store::set_theme(tx, theme))
-    }
-
-    /// 记下代理：之后的探测与开始的任务照它，已在运行的任务不变。指定的代理地址用不了（协议不是 http、https、socks4、
-    /// socks4a、socks5、socks5h，或没有主机）时报 [`Error::InvalidInput`]。
-    pub fn set_proxy(&self, proxy: &Proxy) -> Result<(), Error> {
-        if let Proxy::Url(url) = proxy {
-            Proxy::check_url(url).map_err(|error| Error::InvalidInput(error.to_string()))?;
-        }
-        self.shared.configure(|tx| store::set_proxy(tx, proxy))?;
-        self.shared.proxy_changed.notify_one();
-        Ok(())
     }
 
     /// BT 任务存着的续传数据里的种子信息：任务不在运行时显示要下多少、已下多少。没有这个 BT 任务时报
@@ -1350,6 +1237,7 @@ impl Handle {
                     .runtime()
                     .spawn(async move { Err(Error::Discarding(id)) });
             }
+            self.shared.events.send(Event::Discarding { id });
             lock(&self.shared.running).get(&id).map(|running| {
                 running.control.cancel();
                 running.stopped.clone()
@@ -1361,8 +1249,8 @@ impl Handle {
         };
         let _entered = self.runtime().enter();
         self.shared.tracker.spawn(async move {
-            let shared = &guard.shared;
-            let discarding = run_discard(id, shared, stopped);
+            let shared = guard.shared.clone();
+            let discarding = run_discard(id, &shared, stopped);
             let result = tokio::time::timeout(DISCARD_TIMEOUT, discarding)
                 .await
                 .unwrap_or_else(|_| {
@@ -1371,16 +1259,12 @@ impl Handle {
                         after: DISCARD_TIMEOUT,
                     })
                 });
-            if result.is_err() {
-                // 没放弃成而记录还在：状态多半已改为放弃没做完。读不出时报的仍是放弃的错误
-                let mut store = lock(&shared.store);
-                if let Ok(task) = shared.task_in(&mut store, id) {
-                    shared.events.send(Event::Changed {
-                        task: Box::new(task),
-                    });
-                }
-            }
+            let _store = lock(&shared.store);
             drop(guard);
+            shared.events.send(Event::Discarded {
+                id,
+                result: result.as_ref().cloned().map_err(ToString::to_string),
+            });
             result
         })
     }
@@ -1485,8 +1369,10 @@ async fn run_discard(
         return Ok(Vec::new());
     }
     // 先记为放弃没做完：之后被打断、超时或删不掉记录，任务都停在这个状态，不能继续，只能再放弃
-    shared.write(|tx| store::set_status(tx, id, &Status::DiscardUnfinished))?;
-    let task = shared.get(id)?;
+    let task = shared.change(|tx| {
+        store::set_status(tx, id, &Status::DiscardUnfinished)?;
+        store::get(tx, id)?.ok_or(Error::NotFound(id))
+    })?;
     if task.spec.web().is_some() {
         shared.discard_web(id, task.work_dir.as_deref()).await?;
         return shared
@@ -1640,16 +1526,6 @@ impl Shared {
         let value = f(&tx)?;
         self.commit(tx, applied)?;
         Ok(value)
-    }
-
-    /// 同 [`Shared::write`]，`f` 改的是设置：提交后发 [`Event::SettingsChanged`]。
-    fn configure(
-        &self,
-        f: impl FnOnce(&Transaction<'_>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        self.write(f)?;
-        self.events.send(Event::SettingsChanged);
-        Ok(())
     }
 
     /// 同 [`Shared::write`]，`f` 给出改了之后的任务：提交后在 `store` 锁内发 [`Event::Changed`]，返回它。
@@ -2410,7 +2286,7 @@ impl Shared {
         store::settings(&tx)
     }
 
-    /// 照任务 `task` 开始下载或录制，经设置里的代理（BT 不经代理），设置与 BT 任务的续传数据从 `tx` 读；调用方须在
+    /// 照任务 `task` 备好下载或录制，经设置里的代理（BT 不经代理），设置与 BT 任务的续传数据从 `tx` 读；调用方须在
     /// 运行时里。
     fn launch(self: &Arc<Self>, tx: &Transaction<'_>, task: &Task) -> Result<Launched, Error> {
         Ok(match &task.spec.kind {
@@ -2435,7 +2311,7 @@ impl Shared {
         })
     }
 
-    /// 开始 BT 任务 `id`：BT 会话还没有时照 `tx` 里存的端口与 DHT 状态建，续传数据从 `tx` 读；调用方须在运行时里。
+    /// 备好 BT 任务 `id`：BT 会话还没有时照 `tx` 里存的端口与 DHT 状态建，续传数据从 `tx` 读；调用方须在运行时里。
     fn launch_torrent(
         self: &Arc<Self>,
         tx: &Transaction<'_>,
@@ -2444,13 +2320,12 @@ impl Shared {
     ) -> Result<TorrentRun, Error> {
         let engine = self.torrent_engine(store::torrent_session(tx)?)?;
         let resume = store::torrent_resume(tx, id)?;
-        let data = resume.data.clone();
         let cancel = CancellationToken::new();
         let events = self.events.clone();
         let (info_hash, folder) = (spec.info_hash.clone(), torrent_folder(spec));
         let seeding = self.seeding.subscribe();
-        let done = tokio::spawn({
-            let (info_hash, cancel) = (info_hash.clone(), cancel.clone());
+        let work = Box::pin({
+            let cancel = cancel.clone();
             async move {
                 torrent::run(
                     engine,
@@ -2469,13 +2344,7 @@ impl Shared {
                 .await
             }
         });
-        Ok(TorrentRun {
-            cancel,
-            done,
-            info_hash,
-            resume: data,
-            root: spec.root.clone(),
-        })
+        Ok(TorrentRun { cancel, work })
     }
 
     /// 让停着的任务 `id` 再运行一次：`run` 为 [`Run::Resume`] 时照新建时的请求续传续录，为 [`Run::WriteRecorded`] 时
@@ -2520,8 +2389,8 @@ impl Shared {
         committed.map(|()| task)
     }
 
-    /// 新建时存储写不进而不要的任务：取消，等它停下，再删掉它建出的任务目录（`work_dir`；BT 任务没有，删下了的文件）；
-    /// 磁盘上还留下东西时发 [`Event::Orphaned`]。
+    /// 新建时存储写不进而不要的任务：HLS 与文件的取消，等它停下，再删掉它建出的任务目录 `work_dir`，磁盘上还留下东西时
+    /// 发 [`Event::Orphaned`]；别的还没跑，磁盘上没有它的东西。
     fn abandon(self: &Arc<Self>, job: Launched, work_dir: Option<PathBuf>) {
         job.cancel();
         let shared = self.clone();
@@ -2529,39 +2398,7 @@ impl Shared {
             let written = match job {
                 Launched::Hls(job) => job.wait().await.map(|output| written(&output)),
                 Launched::File(job) => job.wait().await.map(|output| vec![output.path]),
-                Launched::Torrent(run) => {
-                    // 已取消：结果只能是暂停或出错，任务都已不要
-                    let _ended = run.done.await;
-                    let deleted = match shared.bt_engine() {
-                        Ok(engine) => {
-                            torrent::delete(engine, &run.info_hash, &run.resume, &run.root).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = deleted {
-                        shared.events.send(Event::Orphaned {
-                            paths: vec![run.root],
-                            reason: error.to_string(),
-                        });
-                    }
-                    return;
-                }
-                // 新建时还没定下内容的根，磁盘上没有它的东西
-                Launched::Cloud(run) => {
-                    let _ended = run.done.await;
-                    return;
-                }
-                Launched::Web(run) => {
-                    let _ended = run.done.await;
-                    let work_dir = work_dir.expect("网页视频任务有任务目录");
-                    if let Err(error) = web_task::remove_work_dir(&work_dir).await {
-                        shared.events.send(Event::Orphaned {
-                            paths: vec![work_dir],
-                            reason: error.to_string(),
-                        });
-                    }
-                    return;
-                }
+                Launched::Torrent(_) | Launched::Cloud(_) | Launched::Web(_) => return,
             };
             let work_dir = work_dir.expect("HLS 与文件任务有任务目录");
             let (paths, reason) = match written {
@@ -2824,10 +2661,7 @@ impl Shared {
         let guard = self.register(id, Control::Torrent(run.cancel.clone()));
         let shared = self.clone();
         self.tracker.spawn(async move {
-            let ended = run
-                .done
-                .await
-                .expect("BT 任务的运行不会 panic，运行时关闭时本任务也一起丢弃");
+            let ended = run.work.await;
             let (status, result) = match ended.outcome {
                 Outcome::Finished(bytes) => (
                     Status::Done,
@@ -2860,10 +2694,7 @@ impl Shared {
         let guard = self.register(id, Control::Cloud(run.cancel.clone()));
         let shared = self.clone();
         self.tracker.spawn(async move {
-            let (outcome, leftovers) = run
-                .done
-                .await
-                .expect("云离线任务的运行不会 panic，运行时关闭时本任务也一起丢弃");
+            let (outcome, leftovers) = run.work.await;
             let (status, result) = cloud::ending(outcome);
             let ending = Ending {
                 result,
@@ -2873,7 +2704,6 @@ impl Shared {
         });
     }
 
-    /// 网页视频任务的 [`Shared::track`]。
     /// 网页视频任务的 [`Shared::track`]：完成且写进了存储之后才删任务目录（里面有换上输出的标记，见
     /// `web_task::placed`）：写进之前中断的，下次开始时据它认出输出是自己的。
     fn track_web(self: &Arc<Self>, task: &Task, run: web_task::WebRun) {
@@ -2882,10 +2712,7 @@ impl Shared {
         let guard = self.register(id, Control::Web(run.cancel.clone()));
         let shared = self.clone();
         self.tracker.spawn(async move {
-            let (outcome, leftovers) = run
-                .done
-                .await
-                .expect("网页视频任务的运行不会 panic，运行时关闭时本任务也一起丢弃");
+            let (outcome, leftovers) = run.work.await;
             let (status, result) = web_task::ending(outcome);
             let mut ending = Ending {
                 result,

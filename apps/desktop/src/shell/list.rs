@@ -35,7 +35,7 @@ const SEEK_FRAME: Duration = Duration::from_millis(50);
 pub enum Group {
     /// 停下等用户、失败、放弃没做完：进这个状态的先后，新的在上
     Waiting,
-    /// 准备中、在运行：新建先后，旧的在上
+    /// 准备中、在运行、放弃中：新建先后，旧的在上
     Active,
     /// 暂停：新建先后
     Paused,
@@ -44,8 +44,11 @@ pub enum Group {
 }
 
 impl Group {
-    pub fn of(status: &Status) -> Group {
-        match status {
+    fn of(row: &Row) -> Group {
+        if row.discarding {
+            return Group::Active;
+        }
+        match &row.task.status {
             Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished => Group::Waiting,
             Status::Preparing | Status::Running => Group::Active,
             Status::Paused => Group::Paused,
@@ -421,7 +424,7 @@ fn group_title(group: Group, count: usize, first: bool) -> impl IntoElement {
 fn arrange(rows: &[Row]) -> Vec<Entry> {
     let mut groups: [Vec<&Row>; 4] = Default::default();
     for row in rows {
-        let at = match Group::of(&row.task.status) {
+        let at = match Group::of(row) {
             Group::Waiting => 0,
             Group::Active => 1,
             Group::Paused => 2,

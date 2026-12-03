@@ -3615,6 +3615,8 @@ dependencies = [
  "getrandom 0.4.3",
  "hs-dlx-app",
  "hs-m3u8-core",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "tokio",

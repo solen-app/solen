@@ -16,7 +16,7 @@ use gpui_kit::{Context, EventEmitter, Subscription, Task};
 use hs_dlx_app::ytdlp::Browser;
 use hs_dlx_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
 use hs_dlx_instance::{Handoff, Handoffs, Received};
-use hs_m3u8_core::Stage;
+use hs_m3u8_core::{Leftover, Stage};
 
 pub use self::breaks::hour_share;
 pub use self::operations::{Pasted, Refusal, resume_label};
@@ -327,7 +327,14 @@ impl Tasks {
                     row.set_preparation(stage.map(|stage| *stage));
                 }
             }
-            Event::Removed { id } => self.rows.retain(|row| row.task.id != id),
+            // 放弃的等结果到了再移除：没删干净的要写明是哪个任务，退出也等到那时
+            Event::Removed { id } => self.rows.retain(|row| row.task.id != id || row.discarding),
+            Event::Discarding { id } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.discarding = true;
+                }
+            }
+            Event::Discarded { id, result } => self.discarded(id, result, cx),
             Event::SeedingStarted { id } => {
                 if let Some(row) = self.row_mut(id) {
                     row.task.seeding = true;
@@ -486,6 +493,39 @@ impl Tasks {
         if started && self.quitting() {
             self.service.pause(id);
         }
+    }
+
+    /// 放弃做完了：移除这一行；没做成的留着。没删干净与没做成的提示出来，在退出时就不退出了。
+    fn discarded(
+        &mut self,
+        id: TaskId,
+        result: Result<Vec<Leftover>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.title(id);
+        let problems = match result {
+            Ok(leftovers) => {
+                self.rows.retain(|row| row.task.id != id);
+                leftovers
+                    .iter()
+                    .map(|leftover| format!("放弃「{title}」时未能删除：{leftover}"))
+                    .collect()
+            }
+            Err(reason) => {
+                if let Some(row) = self.row_mut(id) {
+                    row.discarding = false;
+                }
+                vec![format!("放弃「{title}」失败：{reason}")]
+            }
+        };
+        if !problems.is_empty() && self.quitting() {
+            self.cancel_quit("放弃未完成，已取消退出".to_owned());
+        }
+        for text in problems {
+            self.add_notice(text);
+        }
+        self.after_stop(id, cx);
+        self.quit_if_idle(cx);
     }
 
     /// 任务停下：改状态、总片数与结果，写信号，作废之前读到的任务目录内容后重读（或查输出）；`problems` 为要用户

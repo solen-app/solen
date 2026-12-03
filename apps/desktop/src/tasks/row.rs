@@ -111,7 +111,7 @@ pub struct Row {
     pub file_name: String,
     /// 点了继续、还在读任务目录：操作都不可用
     pub resuming: bool,
-    /// 正在放弃：操作都不可用
+    /// 正在放弃（不论由谁放弃）：操作都不可用
     pub discarding: bool,
     /// 正在从列表移除（做种的先停下）：操作都不可用
     pub forgetting: bool,
@@ -204,10 +204,11 @@ impl Row {
 
     /// 等用户处理：停下等用户、失败、放弃没做完。
     pub fn needs_user(&self) -> bool {
-        matches!(
-            self.task.status,
-            Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished
-        )
+        !self.discarding
+            && matches!(
+                self.task.status,
+                Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished
+            )
     }
 
     /// 能不能操作：正在继续、放弃或从列表移除时不能。

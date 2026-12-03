@@ -20,7 +20,7 @@ hs-dlx --control-port 0   # 0 为由系统分配端口
 { "jsonrpc": "2.0", "id": 1, "method": "auth", "params": { "token": "…" } }
 ```
 
-限制：同时最多 8 个连接（超过回 503）；一条消息最多 1 MiB；待发的通知最多 1024 条，客户端收得太慢、超过时断开，重连后用 `tasks.list` 重新取。
+限制：同时最多 8 个连接（超过时 `auth` 答复 `too-many-connections` 并断开）；一条消息最多 1 MiB；待发的通知最多 1024 条，客户端收得太慢、超过时断开，重连后用 `tasks.list` 重新取。
 
 ## 方法
 
@@ -35,13 +35,13 @@ hs-dlx --control-port 0   # 0 为由系统分配端口
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
 | `settings.get` | | 设置 |
-| `settings.set` | 要改的几项 | |
+| `settings.set` | 要改的几项；有一项不对时都不改 | |
 | `app.info` | | `{ protocol, version, pid }` |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
 - `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
-- `app.quit` 在有任务运行时不退出（`reason` 为 `busy`）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
+- `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
 `action`：`pause`、`resume`、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
 
@@ -78,4 +78,4 @@ hs-dlx --control-port 0   # 0 为由系统分配端口
 
 ## 错误
 
-`error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。
+`error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，连接数已满为 -32002，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。

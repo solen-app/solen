@@ -52,6 +52,10 @@ impl Fault {
     pub fn unauthorized(text: &str) -> Fault {
         Fault::new(-32001, "unauthorized", text)
     }
+
+    pub fn full() -> Fault {
+        Fault::new(-32002, "too-many-connections", "连接数已满")
+    }
 }
 
 impl From<Error> for Fault {

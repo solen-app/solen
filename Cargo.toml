@@ -36,6 +36,9 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 fs4 = { version = "1.1.0", default-features = false }
 # 控制协议的令牌
 getrandom = "0.4.3"
+# 控制协议自己接受连接：axum::serve 不限连接数，也不限读请求头用多久
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
 # 桌面界面：gpui-kit 精确锁定它所用的 GPUI 快照（gpui-pre），升级时两者一起改
 gpui-kit = "=0.9.1"
 # Linux 上嵌网页用的 GTK 3 绑定，与 wry 0.57.2 用的同一版

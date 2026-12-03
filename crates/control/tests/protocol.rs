@@ -213,10 +213,12 @@ fn connections_and_messages_are_limited() {
         for _ in 0..8 {
             clients.push(rig.client().await);
         }
-        match connect_async(rig.address()).await {
-            Err(Error::Http(response)) => assert_eq!(response.status(), 503),
-            other => panic!("应当拒绝：{:?}", other.map(drop)),
-        }
+        let mut ninth = Client::connect(&rig.address()).await;
+        assert_eq!(
+            ninth.call("auth", json!({ "token": rig.token })).await,
+            Err("too-many-connections".to_owned())
+        );
+        assert_eq!(ninth.receive().await, None);
         // 超过 1 MiB 的消息：断开这个连接，名额随之让出
         let mut client = clients.pop().unwrap();
         let text = "a".repeat((1 << 20) + 1);
@@ -232,6 +234,25 @@ fn connections_and_messages_are_limited() {
             .await
             .unwrap();
         assert_eq!(pasted["lines"][0]["error"]["message"], "invalid-input");
+    });
+}
+
+#[test]
+fn connections_without_the_token_do_not_keep_others_out() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        // 占满还没通过鉴权的名额：什么都不发的，与升级了而不鉴权的
+        let mut idle = Vec::new();
+        let mut silent = Vec::new();
+        for _ in 0..16 {
+            let address = ("127.0.0.1", rig.server().port());
+            idle.push(tokio::net::TcpStream::connect(address).await.unwrap());
+            silent.push(Client::connect(&rig.address()).await);
+        }
+        // 已连上的不受影响，新来的等它们到时
+        client.call("tasks.list", json!({})).await.unwrap();
+        rig.client().await;
     });
 }
 
@@ -385,5 +406,30 @@ fn a_task_is_pasted_chosen_and_downloaded() {
             client.call("tasks.act", forget).await,
             Err("not-found".to_owned())
         );
+    });
+}
+
+#[test]
+fn settings_change_together_or_not_at_all() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        let before = client.call("settings.get", json!({})).await.unwrap();
+        for wrong in [
+            json!({ "theme": "blood-moon", "torrentProxy": "socks5://" }),
+            json!({ "theme": "blood-moon", "proxy": "不是地址" }),
+            json!({ "theme": "blood-moon", "webPages": 9 }),
+        ] {
+            client.call("settings.set", wrong).await.unwrap_err();
+        }
+        assert_eq!(
+            client.call("settings.get", json!({})).await.unwrap(),
+            before
+        );
+        let right = json!({ "theme": "blood-moon", "webPages": 1 });
+        client.call("settings.set", right).await.unwrap();
+        // 一起改只报一次
+        let changed = |(method, _): &&(String, Value)| method == "settings.changed";
+        assert_eq!(client.notices.iter().filter(changed).count(), 1);
     });
 }

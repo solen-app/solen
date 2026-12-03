@@ -3,7 +3,7 @@
 //! 收发分开：主循环只把要发的放进 [`Queue`]，写的任务逐条发，客户端收得慢不拖住主循环。每个答复之前先转发到那一刻为止
 //! 的事件，所以答复里的内容不会比已收到的事件旧，之后的事件都接在它后面。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,12 +13,13 @@ use futures_util::stream::{FuturesUnordered, SplitSink};
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use hs_dlx_app::web::Preference;
 use hs_dlx_app::{
-    Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Stage, TaskId, Theme,
+    Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting, Stage,
+    TaskId, Theme,
 };
 use hs_m3u8_core::hls::{AudioChoice, Preference as Tracks, VariantChoice};
 use hs_m3u8_core::{Probe, Proxy, Url};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 
 use crate::call::{self, Call};
@@ -43,6 +44,8 @@ pub struct Context {
     pub token: String,
     /// 设置里没设过保存目录时用的
     pub folder: PathBuf,
+    /// 通过了鉴权的连接各占一个
+    pub slots: Arc<Semaphore>,
     /// 通过了鉴权的连接数
     pub connected: watch::Sender<usize>,
 }
@@ -63,16 +66,22 @@ impl Drop for Connected<'_> {
     }
 }
 
-/// 管一个连接到它断开，或 `stopped` 变为真。
-pub async fn run(mut socket: WebSocket, context: Arc<Context>, mut stopped: watch::Receiver<bool>) {
+/// 管一个连接到它断开，或 `stopped` 变为真；`place` 为它没通过鉴权时占的名额。
+pub async fn run(
+    mut socket: WebSocket,
+    context: Arc<Context>,
+    mut stopped: watch::Receiver<bool>,
+    place: Arc<OwnedSemaphorePermit>,
+) {
     let authorized = tokio::select! {
         authorized = timeout(AUTH_TIMEOUT, authorize(&mut socket, &context)) => authorized,
         _ = stopped.wait_for(|stopped| *stopped) => return,
     };
     // 没通过、超时或断开了：随 `socket` 释放断开
-    let Ok(Some(mut events)) = authorized else {
+    let Ok(Some((mut events, _slot))) = authorized else {
         return;
     };
+    drop(place);
     let _connected = Connected::new(&context.connected);
     let (sink, mut incoming) = socket.split();
     let queue = Arc::new(Queue::default());
@@ -118,8 +127,11 @@ pub async fn run(mut socket: WebSocket, context: Arc<Context>, mut stopped: watc
 /// 做完了的请求：编号（不用答复时为 None）与结果。
 type Working = (Option<Value>, Result<Value, Fault>);
 
-/// 报出协议版本，等客户端的第一条；是对的令牌时订阅事件并答复。没通过时说明原因，返回 None。
-async fn authorize(socket: &mut WebSocket, context: &Context) -> Option<Events> {
+/// 报出协议版本，等客户端的第一条；是对的令牌、连接数没满时占一个名额，订阅事件并答复。没通过时说明原因，返回 None。
+async fn authorize(
+    socket: &mut WebSocket,
+    context: &Context,
+) -> Option<(Events, OwnedSemaphorePermit)> {
     let hello = json!({ "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION") });
     let hello = rpc::notification("hello", &hello);
     socket.send(Message::Text(hello.into())).await.ok()?;
@@ -134,9 +146,11 @@ async fn authorize(socket: &mut WebSocket, context: &Context) -> Option<Events> 
         Ok(request) => {
             let allowed = if request.method == "auth" {
                 call::read::<call::Auth>(request.params).and_then(|auth| {
-                    same(&auth.token, &context.token)
-                        .then_some(())
-                        .ok_or_else(|| Fault::unauthorized("令牌不对"))
+                    if !same(&auth.token, &context.token) {
+                        return Err(Fault::unauthorized("令牌不对"));
+                    }
+                    let slot = context.slots.clone().try_acquire_owned();
+                    slot.map_err(|_| Fault::full())
                 })
             } else {
                 Err(Fault::unauthorized("第一条请求应为 auth"))
@@ -146,12 +160,15 @@ async fn authorize(socket: &mut WebSocket, context: &Context) -> Option<Events> 
         Err(unread) => (Some(unread.id), Err(unread.fault)),
     };
     // 订阅在答复之前：客户端收到答复后发生的事件都收得到
-    let events = result.is_ok().then(|| context.handle.subscribe());
+    let (result, entered) = match result {
+        Ok(slot) => (Ok(json!({})), Some((context.handle.subscribe(), slot))),
+        Err(fault) => (Err(fault), None),
+    };
     if let Some(id) = id {
-        let reply = rpc::reply(&id, result.map(|()| json!({})));
+        let reply = rpc::reply(&id, result);
         socket.send(Message::Text(reply.into())).await.ok()?;
     }
-    events
+    entered
 }
 
 /// 两个令牌相同；用时与从第几位起不同无关。
@@ -477,7 +494,7 @@ fn tracks(
     })
 }
 
-/// 逐项存；中途出错时之前的已存，整条再来一次即可。
+/// 要改的设置；有一项不对时都不改。
 fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
     let url = |text: &str| {
         Url::parse(text).map_err(|error| Fault::invalid_params(format!("{text}：{error}")))
@@ -494,54 +511,45 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         confirm_before_start,
         web_pages,
     } = patch;
-    if let Some(folder) = folder {
-        handle.set_folder(Path::new(&folder))?;
-    }
-    if let Some(proxy) = proxy {
-        handle.set_proxy(&match proxy.as_str() {
-            "system" => Proxy::System,
-            "direct" => Proxy::Direct,
-            address => Proxy::Url(url(address)?),
-        })?;
-    }
-    if let Some(theme) = theme {
-        handle.set_theme(match theme {
-            call::Theme::Eclipse => Theme::Eclipse,
-            call::Theme::BloodMoon => Theme::BloodMoon,
-        })?;
-    }
-    if let Some(seeding) = seeding {
-        handle.set_seeding(match seeding {
-            call::Seeding::Off {} => Seeding::Off,
-            call::Seeding::Until {
-                ratio_percent,
-                minutes,
-            } => Seeding::Until {
-                ratio_percent,
-                minutes,
-            },
-        })?;
-    }
-    if let Some(limit) = upload_limit {
-        handle.set_upload_limit(limit)?;
-    }
-    if let Some(proxy) = torrent_proxy {
-        handle.set_torrent_proxy(proxy.as_deref().map(url).transpose()?)?;
-    }
-    if let Some(check) = check_updates {
-        handle.set_check_updates(check)?;
-    }
-    if let Some(preference) = web_preference {
-        handle.set_web_preference(match preference {
-            call::Preference::Compatible => Preference::Compatible,
-            call::Preference::Quality => Preference::Quality,
-        })?;
-    }
-    if let Some(confirm) = confirm_before_start {
-        handle.set_confirm_before_start(confirm)?;
-    }
-    if let Some(pages) = web_pages {
-        handle.set_web_pages(pages)?;
-    }
-    Ok(())
+    let proxy = match proxy.as_deref() {
+        None => None,
+        Some("system") => Some(Proxy::System),
+        Some("direct") => Some(Proxy::Direct),
+        Some(address) => Some(Proxy::Url(url(address)?)),
+    };
+    let torrent_proxy = match torrent_proxy {
+        None => None,
+        Some(address) => Some(address.as_deref().map(url).transpose()?),
+    };
+    let theme = theme.map(|theme| match theme {
+        call::Theme::Eclipse => Theme::Eclipse,
+        call::Theme::BloodMoon => Theme::BloodMoon,
+    });
+    let seeding = seeding.map(|seeding| match seeding {
+        call::Seeding::Off {} => Seeding::Off,
+        call::Seeding::Until {
+            ratio_percent,
+            minutes,
+        } => Seeding::Until {
+            ratio_percent,
+            minutes,
+        },
+    });
+    let preference = web_preference.map(|preference| match preference {
+        call::Preference::Compatible => Preference::Compatible,
+        call::Preference::Quality => Preference::Quality,
+    });
+    let changes = [
+        folder.map(Setting::Folder),
+        proxy.map(Setting::Proxy),
+        theme.map(Setting::Theme),
+        seeding.map(Setting::Seeding),
+        upload_limit.map(Setting::UploadLimit),
+        torrent_proxy.map(Setting::TorrentProxy),
+        check_updates.map(Setting::CheckUpdates),
+        preference.map(Setting::WebPreference),
+        confirm_before_start.map(Setting::ConfirmBeforeStart),
+        web_pages.map(Setting::WebPages),
+    ];
+    Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }
