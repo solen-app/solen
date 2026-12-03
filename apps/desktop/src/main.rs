@@ -8,22 +8,16 @@
 
 mod backdrop;
 mod clock;
-mod dial;
 mod disk_access;
 mod format;
 mod headers;
-mod links;
-mod live;
 mod main_window;
-mod new_task;
 mod pages;
 mod rate;
-mod ring;
 mod route;
 mod settings;
 mod shell;
 mod signals;
-mod sniff;
 mod stage;
 mod tasks;
 mod theme;

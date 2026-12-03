@@ -1,0 +1,287 @@
+//! 停着：暂停、失败、放弃没做完。盘里写已有多少（失败写简写），读数按任务的种类写已有的内容与保存到；失败另写原因与怎么办。
+
+use std::time::Duration;
+
+use hs_dlx_app::web::Container;
+use hs_dlx_app::{Failure, FailureKind, Kind, Status};
+use hs_dlx_scene::Mode;
+
+use super::{Around, Big, Note, Readout, Scene, Trouble, files, stats, steps};
+use crate::tasks::{Amount, Disk, FileAmount, Row};
+use crate::widgets::{Stat, Step};
+use crate::{format, theme};
+
+pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
+    let kept = kept(row);
+    let line = match &row.task.spec.kind {
+        Kind::Pending(_) => String::new(),
+        _ => kept.line,
+    };
+    let state = |text: &'static str| if row.resuming { "正在继续" } else { text };
+    let share = kept.share.unwrap_or(0.);
+    let mut notes = kept.note.map(Note::warn).into_iter().collect::<Vec<_>>();
+    let (readout, mode, step, trouble) = match &row.task.status {
+        Status::Failed(failure) => {
+            let text = format::failure(failure.kind);
+            (
+                Readout {
+                    state: state("需要处理").into(),
+                    tone: theme::warn(),
+                    big: Big::Phrase(text.short.clone()),
+                    line,
+                },
+                Mode::Failed {
+                    progress: kept.share.filter(|share| *share > 0.),
+                },
+                Step::Stopped,
+                Some(trouble(row, failure, text)),
+            )
+        }
+        Status::DiscardUnfinished => {
+            notes.push(Note::warn("部分文件没有删除，原因见提示。处理后再放弃一次"));
+            (
+                Readout {
+                    state: "需要处理".into(),
+                    tone: theme::warn(),
+                    big: Big::Phrase("放弃没做完".to_owned()),
+                    line: String::new(),
+                },
+                Mode::Failed { progress: None },
+                Step::Stopped,
+                None,
+            )
+        }
+        _ => (
+            Readout {
+                state: state("已暂停").into(),
+                tone: theme::ink_2(),
+                big: kept.big,
+                line,
+            },
+            Mode::Paused { progress: share },
+            Step::Paused,
+            None,
+        ),
+    };
+    let mut cells = if row.task.status == Status::DiscardUnfinished {
+        Vec::new()
+    } else {
+        kept.cells
+    };
+    cells.push(stats::saved_to(row, around));
+    Scene {
+        stats: cells,
+        notes,
+        trouble,
+        files: files::lines(row),
+        ..Scene::new(readout, mode, steps::halted(row, step))
+    }
+}
+
+/// 失败的原因与怎么办；这一种失败没有通用的办法时写错误原文。
+fn trouble(row: &Row, failure: &Failure, text: format::FailureText) -> Trouble {
+    let advice = match (&row.task.spec.kind, failure.kind) {
+        (Kind::Web(web), FailureKind::Mp4Unsupported) => Some(match web.container {
+            Container::Original => "放弃后重新粘贴网页，选择其他画质",
+            Container::Mp4 | Container::Matroska => "可以改用 MKV，已下载的内容保留",
+        }),
+        _ => text.advice,
+    };
+    Trouble {
+        reason: text.reason,
+        advice: advice.map_or_else(|| failure.message.clone(), str::to_owned),
+        cookies: failure.kind == FailureKind::WebCookies,
+    }
+}
+
+/// 停着的任务已有的内容。
+struct Kept {
+    /// 已有的比例（0 到 1）；不知道合计时为 None
+    share: Option<f32>,
+    big: Big,
+    line: String,
+    /// 要留意的：读不出、不能续传
+    note: Option<String>,
+    cells: Vec<Stat>,
+}
+
+impl Kept {
+    /// 还没有内容，或不知道有多少：`line` 写为什么。
+    fn nothing(line: &str) -> Kept {
+        Kept {
+            share: None,
+            big: Big::none(),
+            line: line.to_owned(),
+            note: None,
+            cells: Vec::new(),
+        }
+    }
+}
+
+/// 读数里停着的速度与剩余。
+fn idle_cells() -> Vec<Stat> {
+    vec![Stat::new("速度", "—"), stats::left_time(None)]
+}
+
+fn kept(row: &Row) -> Kept {
+    if let Disk::Unreadable(reason) = &row.disk {
+        return Kept {
+            note: Some(format!("无法读取已下载的内容：{reason}")),
+            ..Kept::nothing("")
+        };
+    }
+    match &row.task.spec.kind {
+        Kind::Pending(_) => Kept::nothing(""),
+        Kind::Hls(_) => kept_hls(row),
+        Kind::File(_) if !row.resumable() => Kept {
+            note: Some("服务器不支持续传，继续时从头下载".to_owned()),
+            ..Kept::nothing("")
+        },
+        Kind::Torrent(_) if matches!(&row.disk, Disk::Torrent(saved) if !saved.trusted) => {
+            Kept::nothing("继续时重新校验")
+        }
+        Kind::Cloud(cloud) if matches!(&row.disk, Disk::Cloud(files) if files.is_empty()) => {
+            Kept::nothing(if cloud.job.is_some() {
+                "PikPak 尚未下载完成"
+            } else {
+                "尚未提交到 PikPak"
+            })
+        }
+        Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => kept_bytes(row),
+    }
+}
+
+/// 按字节算的任务：文件、BT、云离线、网页视频。
+fn kept_bytes(row: &Row) -> Kept {
+    let Some(amount) = FileAmount::of(row).filter(|amount| amount.bytes > 0) else {
+        return Kept::nothing(match row.disk {
+            Disk::Unread => "正在读取",
+            _ => "还没有下载内容",
+        });
+    };
+    let share = amount.fraction();
+    Kept {
+        share,
+        big: share.map_or_else(|| Big::bytes(amount.bytes), Big::percent),
+        line: match amount.total {
+            Some(total) => format!("{} / {}", format::bytes(amount.bytes), format::bytes(total)),
+            None => "已下载".to_owned(),
+        },
+        note: None,
+        cells: idle_cells(),
+    }
+}
+
+fn kept_hls(row: &Row) -> Kept {
+    let Some(amount) = Amount::of(row).filter(|amount| amount.done > 0) else {
+        return Kept::nothing(match row.disk {
+            Disk::Unread => "正在读取",
+            // 存储里记着总片数说明下过；macOS 上外接盘卸下与目录被删分不出来
+            Disk::Read(None) if row.task.total.is_some() => "任务目录不在：磁盘未连接或已删除",
+            _ => "还没有下载内容",
+        });
+    };
+    let (done, size) = (amount.done, format::bytes(amount.bytes));
+    if row.recording() || row.task.write_only {
+        return Kept {
+            share: None,
+            big: time(amount.duration),
+            line: format!("已录 · {size}"),
+            note: None,
+            cells: vec![
+                stats::bytes("大小", amount.bytes),
+                stats::count("分片", done, None),
+            ],
+        };
+    }
+    let total = (amount.total > 0).then_some(amount.total);
+    let mut cells = idle_cells();
+    cells.push(stats::count("分片", done, total));
+    Kept {
+        share: total.map(|_| amount.fraction()),
+        big: if total.is_some() {
+            Big::percent(amount.fraction())
+        } else {
+            Big::bytes(amount.bytes)
+        },
+        line: match total {
+            Some(total) => format!("{done} / {total} 片 · {size}"),
+            None => format!("已下 {done} 片"),
+        },
+        note: None,
+        cells,
+    }
+}
+
+/// 盘里的时长。
+pub(super) fn time(duration: Duration) -> Big {
+    Big::Figure {
+        number: format::clock(duration),
+        unit: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hs_m3u8_core::Progress;
+
+    use super::*;
+    use crate::stage::testing::{around, number};
+    use crate::tasks::sample::{row, saved};
+
+    /// 暂停的任务按任务目录里读到的与存储里的总片数写；读之前、读不出、目录不在各有说法。
+    #[test]
+    fn paused_tasks_show_what_is_in_the_work_dir() {
+        let mut paused = row(Status::Paused, false, Some(160));
+        assert_eq!(scene(&paused, &around()).readout.line, "正在读取");
+        paused.disk = Disk::Unreadable("权限不够".into());
+        assert!(
+            scene(&paused, &around()).notes[0]
+                .text
+                .ends_with("权限不够")
+        );
+        paused.disk = Disk::Read(None);
+        let gone = scene(&paused, &around());
+        assert!(gone.readout.line.starts_with("任务目录不在"));
+        paused.disk = Disk::Read(Some(saved(40, false)));
+        let seen = scene(&paused, &around());
+        assert_eq!(number(&seen), "25");
+        assert_eq!(seen.mode, Mode::Paused { progress: 0.25 });
+        assert_eq!(seen.readout.line, "40 / 160 片 · 4.0 MB");
+        assert_eq!(seen.steps[1], ("下载 · 已暂停".into(), Step::Paused));
+        paused.task.total = None;
+        assert_eq!(scene(&paused, &around()).readout.line, "已下 40 片");
+    }
+
+    /// 继续后在准备阶段就失败：这次运行的进度是 0/0，读到任务目录后按目录里已有的写。
+    #[test]
+    fn a_resume_that_fails_early_still_shows_the_work_dir() {
+        let forbidden = Failure {
+            kind: FailureKind::Status(403),
+            message: "HTTP 状态 403".into(),
+        };
+        let mut failed = row(Status::Failed(forbidden), false, Some(420));
+        failed.progress = Some(Progress::default());
+        failed.disk = Disk::Read(Some(saved(105, false)));
+        let seen = scene(&failed, &around());
+        assert_eq!(
+            seen.mode,
+            Mode::Failed {
+                progress: Some(0.25)
+            }
+        );
+        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "403"));
+        assert_eq!(seen.readout.line, "105 / 420 片 · 4.0 MB");
+        assert!(seen.trouble.unwrap().advice.contains("Referer"));
+    }
+
+    /// 暂停的直播录制写已录的时长，不写百分比。
+    #[test]
+    fn paused_recordings_show_recorded_time() {
+        let mut paused = row(Status::Paused, true, None);
+        paused.disk = Disk::Read(Some(saved(40, true)));
+        let seen = scene(&paused, &around());
+        assert_eq!(number(&seen), "00:40");
+        assert_eq!(seen.readout.line, "已录 · 4.0 MB");
+    }
+}

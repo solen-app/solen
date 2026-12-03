@@ -3,11 +3,11 @@
 
 use std::time::Duration;
 
-use hs_dlx_app::{MetadataProgress, Stage, Step};
+use hs_dlx_app::{Action, MetadataProgress, Stage, Step};
 use hs_dlx_scene::Mode;
 
 use super::steps::{self, Doing};
-use super::{Act, Around, Big, Note, Readout, Scene, tone};
+use super::{Act, Around, Big, DISCARD, Note, Rank, Readout, Scene, tone};
 use crate::format;
 use crate::tasks::{Row, Walked};
 use crate::widgets::Stat;
@@ -57,25 +57,24 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         }
         _ => (Vec::new(), Vec::new()),
     };
-    let mut acts = vec![Act::Discard { confirm: false }, Act::Pause];
+    let mut acts = vec![DISCARD, Act::Do(Action::Pause, Rank::Secondary)];
     if row.task.spec.url.scheme() == "magnet" && around.pikpak {
         acts.push(Act::Offload);
     }
     Scene {
-        readout: Readout {
-            state: "准备中".into(),
-            tone: tone(),
-            big: Big::Phrase(big.to_owned()),
-            line,
-        },
-        mode: Mode::Preparing,
-        steps: steps::preparing(row, doing),
         stats,
         notes,
-        diagnose: false,
-        disc: super::DiscAt::STAGE,
-        choosing: None,
         acts,
+        ..Scene::new(
+            Readout {
+                state: "准备中".into(),
+                tone: tone(),
+                big: Big::Phrase(big.to_owned()),
+                line,
+            },
+            Mode::Preparing,
+            steps::preparing(row, doing),
+        )
     }
 }
 

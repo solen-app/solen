@@ -35,9 +35,9 @@ const BAR: f32 = 38.;
 const NAV: f32 = 28.;
 
 impl Shell {
-    /// 占着舞台的网页是哪个任务的：选中的任务停在网页上、它的网页开着、用户没收起，主体是任务页、设置没开着。
+    /// 占着舞台的网页是哪个任务的：选中的任务停在网页上、它的网页开着、用户没收起，设置没开着。
     pub(super) fn web_page(&self, cx: &App) -> Option<(TaskId, Heading)> {
-        if !matches!(self.page, super::Page::Task) || self.settings.is_some() {
+        if self.settings.is_some() {
             return None;
         }
         let row = self.selected_row(self.tasks.read(cx), cx)?;

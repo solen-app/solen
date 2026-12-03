@@ -4,7 +4,7 @@
 use hs_dlx_app::{Ask, Offer, PageAsk, StreamOption};
 use hs_dlx_scene::Mode;
 
-use super::{Act, Big, Readout, Scene, choose, steps};
+use super::{Act, Big, DISCARD, Readout, Scene, choose, steps};
 use crate::tasks::Row;
 use crate::{format, theme};
 
@@ -72,7 +72,7 @@ pub(super) fn folded(row: &Row, offer: &Offer) -> Scene {
             readout,
             steps::waiting(row, ask, &["下载"]),
             None,
-            vec![Act::Discard { confirm: false }, Act::ShowPage],
+            vec![DISCARD, Act::ShowPage],
         )
     }
 }

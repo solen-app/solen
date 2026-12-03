@@ -37,19 +37,7 @@ pub struct Lease {
     upstream: Option<Current>,
 }
 
-impl Lease {
-    /// 网页此刻经哪里出去（显示用）：跟随系统、直连或经哪个代理（已去掉凭据的写法）。
-    pub fn egress(&self) -> String {
-        let Some(upstream) = &self.upstream else {
-            return "跟随系统".to_owned();
-        };
-        match &*upstream.read().expect(POISON) {
-            Some(Upstream::Direct) => "直连".to_owned(),
-            Some(Upstream::Proxy(url)) => format!("经 {}", hs_m3u8_core::bare_url(url)),
-            None => unreachable!("租约在时中转的上游只在释放租约时撤掉"),
-        }
-    }
-}
+impl Lease {}
 
 impl Drop for Lease {
     fn drop(&mut self) {

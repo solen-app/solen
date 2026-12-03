@@ -1,11 +1,11 @@
 //! 停下等用户选的舞台共用的：可点的各档、文件或流与下面几组选项（[`Choosing`]）；按可选项分到各状态的模块；可选项
 //! 已不在（重开应用后）时的样子。
 
-use hs_dlx_app::{Ask, Offer, PageAsk, Status};
+use hs_dlx_app::{Action, Ask, Offer, PageAsk, Status};
 use hs_dlx_scene::Mode;
 
 use super::{
-    Act, Around, Big, DiscAt, Pick, Picks, Readout, Scene, choose_files, choose_quality,
+    Act, Around, Big, DISCARD, Pick, Picks, Rank, Readout, Scene, choose_files, choose_quality,
     choose_stream, components, confirm, page, steps,
 };
 use crate::tasks::Row;
@@ -22,12 +22,12 @@ pub struct Choosing {
 pub enum Options {
     None,
     /// 几档清晰度或画质，列在圆盘右边，高的在上。`rings` 为 HLS 各档的环：档的下标与环的半径对舞台圆盘半径之比；选中
-    /// 的那一档即圆盘（[`DiscAt::Stage`] 的 `scale`），不另画环
+    /// 的那一档即圆盘（[`super::DiscAt::Stage`] 的 `scale`），不另画环
     Tiers {
         items: Vec<Item>,
         rings: Vec<(usize, f32)>,
     },
-    /// 种子里的文件：圆盘让到左边（[`DiscAt::Aside`]），列表在它右边
+    /// 种子里的文件：圆盘让到左边（[`super::DiscAt::Aside`]），列表在它右边
     Files(Vec<FileItem>),
     /// 网页里找到的流：列在内容区
     Streams(Vec<Item>),
@@ -119,7 +119,7 @@ pub(super) fn stale(row: &Row) -> Scene {
         },
         steps::waiting(row, ask, &["下载"]),
         None,
-        vec![Act::Discard { confirm: false }, Act::Reprepare],
+        vec![DISCARD, Act::Do(Action::Resume, Rank::Primary)],
     )
 }
 
@@ -131,15 +131,9 @@ pub(super) fn waiting(
     acts: Vec<Act>,
 ) -> Scene {
     Scene {
-        readout,
-        mode: Mode::Choosing,
-        disc: DiscAt::STAGE,
-        steps,
-        stats: Vec::new(),
-        notes: Vec::new(),
-        diagnose: false,
         choosing,
         acts,
+        ..Scene::new(readout, Mode::Choosing, steps)
     }
 }
 
@@ -153,5 +147,6 @@ pub(super) fn folder(picks: &Picks, around: &Around<'_>) -> Group {
 
 /// 改请求头的操作：来源是磁力链接或种子文件的任务没有请求头。
 pub(super) fn headers(row: &Row) -> Option<Act> {
-    (!matches!(row.task.spec.url.scheme(), "magnet" | "file")).then_some(Act::Headers)
+    (!matches!(row.task.spec.url.scheme(), "magnet" | "file"))
+        .then_some(Act::Do(Action::EditHeaders, Rank::Minor))
 }

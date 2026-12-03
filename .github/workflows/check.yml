@@ -35,7 +35,7 @@ jobs:
           install: make diffutils xz
 
       # 桌面应用（GPUI）链接的系统库：fontconfig（构建脚本经 pkg-config 找，连带 freetype）、xkbcommon 与它的 X11 部分；
-      # 嗅探页的网页（wry）要 WebKitGTK 4.1 与 GTK 3
+      # 内置网页（wry）要 WebKitGTK 4.1 与 GTK 3
       - name: 桌面界面的系统库（Linux）
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev

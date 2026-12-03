@@ -153,110 +153,145 @@ pub fn web_install_steps(progress: &InstallProgress) -> Vec<(gpui_kit::SharedStr
     .collect()
 }
 
-/// 一类失败的简写与说明：简写（状态码或种类）是表盘圆盘里的大字；说明写这类失败多半是怎么回事，任务页写在检查面板，
-/// 新建页写在圆盘里。完整的错误另外列出。
-pub fn failure(kind: FailureKind) -> (String, &'static str) {
-    match kind {
-        FailureKind::Status(code @ (401 | 403)) => (
-            code.to_string(),
-            "服务器拒绝了请求，多要带上来源页的 Referer 或 Cookie",
-        ),
-        FailureKind::Status(code @ (404 | 410)) => {
-            (code.to_string(), "服务器上已没有这个地址，多为链接过期")
+/// 一类失败怎么写。
+pub struct FailureText {
+    /// 简写：状态码或种类，圆盘里的大字
+    pub short: String,
+    /// 原因，一句话
+    pub reason: &'static str,
+    /// 怎么办；原因要看错误原文的为 None
+    pub advice: Option<&'static str>,
+}
+
+pub fn failure(kind: FailureKind) -> FailureText {
+    let (short, reason, advice) = match kind {
+        FailureKind::Status(code) => {
+            let (reason, advice) = match code {
+                401 | 403 => (
+                    "服务器拒绝了请求",
+                    "可能缺少 Referer 或 Cookie。在浏览器的开发者工具中对该视频的请求选择「复制为 cURL」，再点\
+                     「粘贴 curl 并重试」",
+                ),
+                404 | 410 => ("服务器上已没有这个地址", "链接可能已过期，请重新获取链接"),
+                _ => ("服务器没有正常回应", "请稍后重试"),
+            };
+            return FailureText {
+                short: code.to_string(),
+                reason,
+                advice: Some(advice),
+            };
         }
-        FailureKind::Status(code) => (code.to_string(), "服务器没有正常回应"),
         FailureKind::Network => (
-            "网络".into(),
-            "连不上服务器或传输中断，检查网络或代理后重试",
+            "网络",
+            "无法连接服务器或传输中断",
+            Some("请检查网络或代理后重试"),
         ),
-        FailureKind::Certificate => ("证书".into(), "服务器的证书不受信任"),
+        FailureKind::Certificate => ("证书", "服务器的证书不受信任", None),
         FailureKind::Disk => (
-            "磁盘".into(),
-            "读写本机的文件出错、空间不够，或读不到所在的盘",
+            "磁盘",
+            "读写本机文件出错",
+            Some("请检查可用空间、权限与磁盘是否连接，再重试"),
         ),
-        FailureKind::OutputTaken => ("已存在".into(), "保存位置上已有同名的文件或目录"),
+        FailureKind::OutputTaken => (
+            "已存在",
+            "保存位置已有同名的文件或文件夹",
+            Some("移走或改名后重试"),
+        ),
         FailureKind::SourceChanged => (
-            "不符".into(),
-            "来源与已下载的接不上：点播只能重新下载，直播可以写出已录的",
+            "不符",
+            "来源与已下载的内容接不上",
+            Some("点播需要放弃后重新下载，直播可以写出已录的内容"),
         ),
         FailureKind::Malformed => (
-            "内容".into(),
-            "取到的不是视频该有的内容，多为错误页或登录页，常要补 Cookie",
+            "内容",
+            "取到的不是视频内容",
+            Some("可能是错误页或登录页，通常需要补充 Cookie"),
         ),
-        FailureKind::Stalled => ("停滞".into(), "直播长时间录不到新内容"),
+        FailureKind::Stalled => (
+            "停滞",
+            "直播长时间没有新内容",
+            Some("可以写出已录的内容，或继续录制"),
+        ),
         FailureKind::Mp4Unsupported => (
-            "不兼容".into(),
-            "内容放不进 MP4：改存本地 HLS，已下的照样用",
+            "不兼容",
+            "内容无法写入 MP4",
+            Some("可以改存本地 HLS，已下载的内容保留"),
         ),
         FailureKind::NotExpected => (
-            "已变".into(),
-            "地址回的已不是之前看到的文件，多为链接过期或登录失效：换一个新链接，或更新 Cookie 等请求头",
+            "已变",
+            "地址对应的文件已变更",
+            Some("链接可能已过期或登录失效，请更新请求头，或重新获取链接"),
         ),
-        FailureKind::NothingToWrite => {
-            ("空".into(), "没有可写出的已录内容：接着下载或录制后再写出")
-        }
-        FailureKind::Unsupported => (
-            "不支持".into(),
-            "来源用了不支持的特性或形式（如 DRM 加密），原因见错误信息",
-        ),
-        FailureKind::Unrecoverable => ("!".into(), "再试也一样，原因见错误信息"),
-        FailureKind::CloudLogin => ("登录".into(), "PikPak 的登录失效了：在设置里重新登录后继续"),
+        FailureKind::NothingToWrite => ("无内容", "没有可写出的已录内容", Some("继续录制后再写出")),
+        FailureKind::Unsupported => ("不支持", "不支持这个来源", None),
+        FailureKind::Unrecoverable => ("失败", "任务无法继续", None),
+        FailureKind::CloudLogin => ("登录", "PikPak 的登录已失效", Some("重新登录后重试")),
         FailureKind::CloudQuota => (
-            "额度".into(),
-            "PikPak 的离线次数、空间或流量用完了：额度恢复或升级会员后继续",
+            "额度",
+            "PikPak 的额度已用完",
+            Some("离线次数、空间或流量恢复后重试，或改用本机 BT"),
         ),
-        FailureKind::CloudFailed => (
-            "云端".into(),
-            "网盘那边没成（离线下载失败、文件不全或直链一直下不了），原因见错误信息；可以再试或改用本机 BT",
-        ),
+        FailureKind::CloudFailed => ("云端", "PikPak 离线下载未完成", None),
         FailureKind::CloudApi => (
-            "接口".into(),
-            "PikPak 回的内容认不出，多为接口变了：升级应用后再试",
+            "接口",
+            "无法识别 PikPak 返回的内容",
+            Some("请升级应用，或改用本机 BT"),
         ),
         FailureKind::Integrity => (
-            "校验".into(),
-            "下完的文件坏了或与网盘上的不符，已删掉：继续时重下",
+            "校验",
+            "下载的文件未通过校验",
+            Some("损坏的文件已删除，重试时重新下载"),
         ),
         FailureKind::WebLogin => (
-            "登录".into(),
-            "网站要登录或把这个出口当成了机器人：在嗅探页里打开这个网站登录，再把 Cookie 带进任务后继续；\
-             走代理时也可以换个代理节点",
+            "登录",
+            "网站要求登录",
+            Some(
+                "登录网站后把 Cookie 加入请求头，或在设置的「网页视频」中选择已登录的浏览器；使用代理时可更换节点",
+            ),
         ),
-        FailureKind::WebGeo => ("地区".into(), "网站按地区限制：换个代理出口后继续"),
-        FailureKind::WebCookies => (
-            "Cookie".into(),
-            "设置里选的浏览器的登录信息没读出来，原因见错误信息：照它处理，或在设置的「网页视频」里换个浏览器后继续",
-        ),
+        FailureKind::WebGeo => ("地区", "网站限制了访问地区", Some("更换代理节点后重试")),
+        FailureKind::WebCookies => ("Cookie", "无法读取浏览器的登录信息", None),
         FailureKind::WebBlocked => (
-            "拦截".into(),
-            "网站拦下了请求：走代理时多为出口 IP 被风控（国内网站常拦境外出口），在设置里改直连或换个代理节点；直连时多为要\
-             登录，或网站改了、要在设置里更新 yt-dlp",
+            "拦截",
+            "网站拦截了请求",
+            Some("使用代理时请更换节点或改为直连；直连时可能需要登录，或在设置中更新 yt-dlp"),
         ),
         FailureKind::WebExtract => (
-            "解析".into(),
-            "网页解析不了，多为网站改版了：在设置里更新 yt-dlp 后继续",
+            "解析",
+            "无法解析网页",
+            Some("网站可能已改版，请在设置中更新 yt-dlp 后重试"),
         ),
         FailureKind::WebGone => (
-            "没了".into(),
-            "网站说视频不可用了，或网页现在是另一个视频：只能放弃，或重新粘贴网页另建",
+            "不可用",
+            "视频已不可用",
+            Some("如网页仍可播放，请重新粘贴网页地址"),
         ),
         FailureKind::WebDenied => (
-            "被拒".into(),
-            "网站拒绝了下载地址：继续时重新解析；要登录的，改请求头补上登录后的 Cookie 再接着下",
+            "被拒",
+            "网站拒绝了下载地址",
+            Some("重试时重新解析；需要登录的视频请在请求头中补充 Cookie"),
         ),
         FailureKind::WebChanged => (
-            "画质".into(),
-            "网站这次给的格式里认不出选中的画质：再试一次；一直这样就放弃后重新粘贴网页另建",
+            "画质",
+            "网站不再提供所选的画质",
+            Some("请重试；仍然失败时重新粘贴网页地址"),
         ),
         FailureKind::WebComponents => (
-            "组件".into(),
-            "网页视频的解析组件没装好或坏了：在设置里重新安装后继续",
+            "组件",
+            "网页视频的组件未安装或已损坏",
+            Some("在设置中重新安装后重试"),
         ),
         FailureKind::Plugin => (
-            "插件".into(),
-            "插件的进程起不来或回应不合协议：停用这个插件或重装组件后继续",
+            "插件",
+            "插件无法运行",
+            Some("停用该插件或重新安装组件后重试"),
         ),
-        FailureKind::Other => ("!".into(), "原因见错误信息"),
+        FailureKind::Other => ("失败", "发生错误", None),
+    };
+    FailureText {
+        short: short.to_owned(),
+        reason,
+        advice,
     }
 }
 

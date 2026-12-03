@@ -5,7 +5,7 @@ use hs_dlx_app::{Ask, Recognized};
 
 use super::choose::{self, Choosing, Options};
 use super::choose_quality::outputs;
-use super::{Act, Around, Big, Note, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, Note, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -66,7 +66,7 @@ pub(super) fn scene(
         choose::headers(row)
             .into_iter()
             .chain([
-                Act::Discard { confirm: false },
+                DISCARD,
                 Act::Start {
                     label: if live { "开始录制" } else { "开始下载" }.to_owned(),
                     detail: None,

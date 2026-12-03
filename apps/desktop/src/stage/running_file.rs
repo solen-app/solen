@@ -4,7 +4,7 @@
 use hs_dlx_scene::Mode;
 use hs_m3u8_core::Stage;
 
-use super::{Around, Big, Readout, Scene, running_acts, stats, steps, tone};
+use super::{Around, Big, Readout, Scene, stats, steps, tone};
 use crate::format;
 use crate::tasks::{FileAmount, Row};
 use crate::widgets::Stat;
@@ -57,25 +57,22 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         _ => vec![stats::saved_to(row, around)],
     };
     Scene {
-        readout: Readout {
-            state: state.into(),
-            tone: tone(),
-            big,
-            line,
-        },
-        mode: Mode::Downloading {
-            progress: if writing { 1. } else { fraction.unwrap_or(0.) },
-            speed,
-        },
-        steps: steps::running(
-            row,
-            steps::sequence(&["下载", "装成文件"], usize::from(writing)),
-        ),
         stats,
-        notes: Vec::new(),
-        diagnose: false,
-        disc: super::DiscAt::STAGE,
-        choosing: None,
-        acts: running_acts(),
+        ..Scene::new(
+            Readout {
+                state: state.into(),
+                tone: tone(),
+                big,
+                line,
+            },
+            Mode::Downloading {
+                progress: if writing { 1. } else { fraction.unwrap_or(0.) },
+                speed,
+            },
+            steps::running(
+                row,
+                steps::sequence(&["下载", "装成文件"], usize::from(writing)),
+            ),
+        )
     }
 }

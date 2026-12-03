@@ -2,9 +2,9 @@
 //! 这种任务下载的各步。
 
 use gpui_kit::SharedString;
-use hs_dlx_app::{Ask, PageAsk};
+use hs_dlx_app::{Ask, FailureKind, Kind, OutputSpec, PageAsk, Status};
 
-use crate::tasks::{Row, Walked};
+use crate::tasks::{Disk, Row, Walked};
 use crate::widgets::Step;
 
 /// 步骤条上的一步。
@@ -97,6 +97,77 @@ pub fn running(row: &Row, stages: impl IntoIterator<Item = (&'static str, Step)>
                 .map(|(text, step)| (SharedString::from(text), step)),
         )
         .collect()
+}
+
+/// 定下的任务 `row` 下载的各步。
+pub fn stages(row: &Row) -> Vec<&'static str> {
+    match &row.task.spec.kind {
+        Kind::Pending(_) => vec!["下载"],
+        Kind::Hls(hls) => vec![
+            if row.recording() || row.task.write_only {
+                "录制"
+            } else {
+                "下载"
+            },
+            match hls.output {
+                OutputSpec::Hls(_) => "写出本地 HLS",
+                OutputSpec::Mp4(_) | OutputSpec::Both { .. } => "写出 MP4",
+            },
+        ],
+        Kind::File(_) => vec!["下载", "装成文件"],
+        Kind::Torrent(_) => vec!["下载", "收尾"],
+        Kind::Cloud(_) => super::running_cloud::STAGES.to_vec(),
+        Kind::Web(_) => vec!["下载", "合并"],
+    }
+}
+
+/// 停着：停在的一步为 `step`（[`Step::Paused`] 或 [`Step::Stopped`]），之前的都已走。
+pub fn halted(row: &Row, step: Step) -> Vec<Item> {
+    let mut labels = walked(row);
+    let at = if row.task.spec.pending().is_some() {
+        labels.len() - 1
+    } else {
+        labels.len() + halted_stage(row)
+    };
+    labels.extend(stages(row));
+    let why = if step == Step::Paused {
+        "已暂停"
+    } else {
+        "未完成"
+    };
+    labels
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| match index.cmp(&at) {
+            std::cmp::Ordering::Less => (text.into(), Step::Done),
+            std::cmp::Ordering::Equal => (format!("{text} · {why}").into(), step),
+            std::cmp::Ordering::Greater => (text.into(), Step::Waiting),
+        })
+        .collect()
+}
+
+/// 停着的任务停在 [`stages`] 的第几步。
+fn halted_stage(row: &Row) -> usize {
+    let mp4 = matches!(
+        &row.task.status,
+        Status::Failed(failure) if failure.kind == FailureKind::Mp4Unsupported
+    );
+    match &row.task.spec.kind {
+        // 写出、合并时才知道放不进 MP4
+        Kind::Hls(_) | Kind::Web(_) => usize::from(mp4 || row.task.write_only),
+        // 网盘下完、列出文件之后才取回
+        Kind::Cloud(cloud) => match &row.disk {
+            Disk::Cloud(files) if !files.is_empty() => 3,
+            _ => usize::from(cloud.job.is_some()),
+        },
+        Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) => 0,
+    }
+}
+
+/// 完成：各步都已走，后面是 `after`。
+pub fn finished(row: &Row, after: &[(&'static str, Step)]) -> Vec<Item> {
+    let done = stages(row).into_iter().map(|text| (text, Step::Done));
+    running(row, done.chain(after.iter().copied()))
 }
 
 /// 停下等用户做 `ask`：走过的都已走，停在这一步（警告色），后面是这种任务还要走的各步 `after`。

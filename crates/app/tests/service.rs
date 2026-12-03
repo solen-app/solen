@@ -798,9 +798,9 @@ async fn refusing_proxy() -> (Url, Arc<Mutex<Vec<String>>>) {
     (url, seen)
 }
 
-/// 设置里的代理用于探测与之后开始的任务，重开后还在；用不了的代理地址存不进。
+/// 设置里的代理用于之后开始的任务（从认地址起），重开后还在；用不了的代理地址存不进。
 #[test]
-fn the_proxy_setting_applies_to_probes_and_new_tasks() {
+fn the_proxy_setting_applies_to_new_tasks() {
     let dir = test_dir("proxy");
     let rt = runtime();
     let server = rt.block_on(Server::start(true));
@@ -817,33 +817,28 @@ fn the_proxy_setting_applies_to_probes_and_new_tasks() {
     service
         .set_proxy(&hs_m3u8_core::Proxy::Url(proxy.clone()))
         .unwrap();
-    // 探测经代理：代理拒绝
-    let probed = rt.block_on(
-        service
-            .probe(hs_m3u8_core::Source::new(playlist.clone()))
-            .unwrap(),
-    );
-    assert!(probed.unwrap().is_err());
-    assert_eq!(seen.lock().unwrap().len(), 1, "{:?}", seen.lock().unwrap());
-    assert!(seen.lock().unwrap()[0].contains(playlist.as_str()));
-    // 粘贴的任务认地址也经代理：被拒，以失败停下，还没定下
+    // 认地址经代理：被拒，以失败停下，还没定下
     let task = paste(&rt, &service, playlist.as_str(), &dir.join("out"));
     let status = rt.block_on(ended(&mut events, task.id, |_| {}));
     assert!(
         matches!(&status, Status::Failed(f) if f.kind == FailureKind::Status(403)),
         "{status:?}"
     );
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 1, "{:?}", seen.lock().unwrap());
+    assert!(seen.lock().unwrap()[0].contains(playlist.as_str()));
     assert!(service.task(task.id).unwrap().spec.pending().is_some());
     drop(service);
 
     // 重开后照旧；改为直连后不再经代理
-    let (service, _events) = self::service(&dir.join("tasks.sqlite"));
+    let (service, mut events) = self::service(&dir.join("tasks.sqlite"));
     assert!(service.settings().unwrap().proxy == hs_m3u8_core::Proxy::Url(proxy));
     service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
-    let probed = rt.block_on(service.probe(hs_m3u8_core::Source::new(playlist)).unwrap());
-    assert!(probed.unwrap().is_ok());
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    let task = start(&rt, &service, &playlist, &dir.join("out"));
+    assert_eq!(
+        rt.block_on(ended(&mut events, task.id, |_| {})),
+        Status::Done
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 /// 文件任务：粘贴后直接开始，文件名由地址得出，下完装到保存目录、删掉任务目录，记下字节数；同名的第二个加编号。

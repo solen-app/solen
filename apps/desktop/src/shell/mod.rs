@@ -1,20 +1,17 @@
 //! 主窗口：顶栏下面，左边一栏是粘贴栏与分组的任务列表，右边是选中任务的舞台；没有任务时是待机（圆盘在正中，粘贴栏
-//! 在它下面）。设置页、新建页与嗅探页占列表右边。提示在列表一栏的底部。任务的状态在 [`crate::tasks`] 里，这里管这个
-//! 窗口自己的状态与事件；粘贴、新建、对任务的操作、退出时的询问与各块的画法在子模块里。
+//! 在它下面）。设置页占列表右边。提示在列表一栏的底部。任务的状态在 [`crate::tasks`] 里，这里管这个
+//! 窗口自己的状态与事件；粘贴、对任务的操作、退出时的询问与各块的画法在子模块里。
 
+mod acts;
 mod choosing;
 mod column;
-mod creating;
 mod list;
-mod live_view;
-mod look;
 mod notices;
 mod operations;
 mod paste;
 mod quit;
 mod skeleton;
 mod standby;
-mod task_view;
 mod title_bar;
 mod web_page;
 
@@ -29,19 +26,16 @@ use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window, actions, div, px,
 };
-use hs_dlx_app::{Status, TaskId, curl};
+use hs_dlx_app::{Settings, Status, TaskId, curl};
 use hs_dlx_instance::Handoff;
-use hs_m3u8_core::{Proxy, Url};
+use hs_m3u8_core::Url;
 
 use self::list::{ListEvent, TaskList};
 use self::paste::{PasteBar, PasteEvent};
 use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
-use crate::new_task;
-use crate::new_task::NewTask;
 use crate::pages::{Host, Pages};
 use crate::settings::{Section, SettingsEvent, SettingsView};
-use crate::sniff::SniffView;
 use crate::tasks::{Pasted, Row, Tasks};
 use crate::theme;
 use crate::ui::{PAD, TITLE_HEIGHT, max};
@@ -70,43 +64,29 @@ const COLUMN_TOP: f32 = 8.;
 const COLUMN_MIN: f32 = 420.;
 const COLUMN_MAX: f32 = 592.;
 
-/// 列表一栏右边的视图（新建页、旧任务页、设置页）连同两边的间距的最小宽。
-const VIEW_ROOM: f32 = COLUMN_GAP + max(new_task::MIN_WIDTH, task_view::MIN_WIDTH) + PAD;
+/// 设置页的最小宽与最小高。
+const SETTINGS_MIN_WIDTH: f32 = 770.;
+const SETTINGS_MIN_HEIGHT: f32 = 482.;
+/// 列表一栏右边的设置页连同两边的间距的最小宽。
+const SETTINGS_ROOM: f32 = COLUMN_GAP + SETTINGS_MIN_WIDTH + PAD;
 /// 列表一栏右边的舞台连同两边的间距的最小宽。
 const STAGE_ROOM: f32 = skeleton::STAGE_GAP + skeleton::STAGE_MIN_WIDTH + skeleton::STAGE_RIGHT;
 
-/// 窗口的最小宽：放得下收到最窄的列表一栏与右边最宽的一个视图或舞台。
-pub const MIN_WIDTH: f32 = COLUMN_LEFT + COLUMN_MIN + max(VIEW_ROOM, STAGE_ROOM);
-/// 窗口的最小高：放得下顶栏、最高的一个视图与下边距，与舞台。
+/// 窗口的最小宽：放得下收到最窄的列表一栏与右边的设置页或舞台。
+pub const MIN_WIDTH: f32 = COLUMN_LEFT + COLUMN_MIN + max(SETTINGS_ROOM, STAGE_ROOM);
+/// 窗口的最小高：放得下顶栏、设置页与下边距，与舞台。
 pub const MIN_HEIGHT: f32 = max(
-    TITLE_HEIGHT + max(task_view::MIN_HEIGHT, new_task::MIN_HEIGHT) + PAD,
+    TITLE_HEIGHT + SETTINGS_MIN_HEIGHT + PAD,
     skeleton::STAGE_MIN_HEIGHT,
 );
 
 /// 列表一栏的宽：窗口宽 `width` 的 41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下要的宽 `room`（右边的
-/// 视图或舞台连同两边的间距）时先收这一栏。
+/// 设置页或舞台连同两边的间距）时先收这一栏。
 fn column_width(width: f32, room: f32) -> f32 {
     (width * 0.41)
         .clamp(COLUMN_MIN, COLUMN_MAX)
         .min(width - COLUMN_LEFT - room)
         .max(COLUMN_MIN)
-}
-
-/// 主体显示的页。
-enum Page {
-    /// 选中的任务；没有任务时为待机
-    Task,
-    /// 新建页：视图与对它的订阅（它的事件、它的探测进度），离开新建页时一起释放；`from_sniff` 为从嗅探页打开的，关掉
-    /// 时回到嗅探页；`page_check` 为第一次探测说明地址可能是网页时，在后台打开它、看是不是网页的嗅探视图与对它的订阅
-    NewTask {
-        view: Entity<NewTask>,
-        _subscriptions: [Subscription; 1],
-        from_sniff: bool,
-        page_check: Option<(Entity<SniffView>, Subscription)>,
-    },
-    /// 网页里的视频流：只经 [`Shell::show_sniff`] 换上，视图即 [`Shell::sniff`] 里的；网页显示着时占满主体，不显示列表
-    /// 一栏
-    Sniff(Entity<SniffView>),
 }
 
 /// 剪贴板里一条可以直接建任务的链接（见 [`clipboard_link`]）。
@@ -117,7 +97,7 @@ struct Clip {
     url: Url,
 }
 
-/// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（显示哪一页、粘贴栏、列表、嗅探页）。
+/// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
 pub struct Shell {
     tasks: Entity<Tasks>,
     /// 为任务开着的内置网页
@@ -129,23 +109,21 @@ pub struct Shell {
     paste: Entity<PasteBar>,
     /// 焦点没落在别处时在主窗口上：粘贴键经它建任务
     focus: FocusHandle,
-    /// 主体的页，只经 [`Shell::show`] 换；设置开着时在它后面照常运行（新建页照常探测、后台的结论照常换页）
-    page: Page,
-    /// 设置页与对它的订阅：开着时盖在主体的页上，关上即露出那一页；关上时一起释放
+    /// 设置页与对它的订阅：开着时占舞台的位置；关上时一起释放
     settings: Option<(Entity<SettingsView>, Subscription)>,
-    /// 嗅探页与对它的订阅：关掉之前一直留着（不显示时网页藏起来、不出声），列表一栏里有一项可以回去
-    sniff: Option<(Entity<SniffView>, Subscription)>,
     home: Option<PathBuf>,
     /// 剪贴板里一条还不是任务的链接
     clipboard: Option<Clip>,
-    /// 设置里的代理（待机时底部那一行写新任务经哪里走）；打开窗口、关上设置时重读，读不出时为原因
-    network: Result<Proxy, String>,
+    /// 设置：待机时写新任务经哪里走，做种时写停止条件；打开窗口、关上设置时重读，读不出时为原因
+    configured: Result<Settings, String>,
     /// 窗口的动态背景
     backdrop: Backdrop,
     /// 每隔 [`backdrop::FRAME`] 给背景送一次参数、换上画好的图；换了图时让窗口重画（列表是缓存的视图，不跟着重画）
     _frames: gpui_kit::Task<()>,
     /// 点过一次「放弃任务」、等着再点一次确认的任务
     confirm_discard: Option<TaskId>,
+    /// 点开了「更多」的任务
+    more: Option<TaskId>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
@@ -226,7 +204,7 @@ impl Shell {
                 }
             }
         });
-        let network = read_network(&tasks, cx);
+        let configured = read_settings(&tasks, cx);
         let mut shell = Shell {
             tasks,
             pages,
@@ -234,15 +212,14 @@ impl Shell {
             list,
             paste,
             focus,
-            page: Page::Task,
             settings: None,
-            sniff: None,
             home: dirs::home_dir(),
             clipboard: None,
-            network,
+            configured,
             backdrop: Backdrop::new(cx),
             _frames: frames,
             confirm_discard: None,
+            more: None,
             editing_headers: None,
             diagnosis: None,
             picks: HashMap::new(),
@@ -335,10 +312,9 @@ impl Shell {
         self.list.read(cx).selected()
     }
 
-    /// 选中任务的舞台要填的（主体是任务页、设置没开着时）；没有选中的任务、或它此刻的状态还是旧任务页画的时为
-    /// None。
+    /// 选中任务的舞台要填的；没有选中的任务、设置开着时为 None。
     fn scene(&self, now: Instant, cx: &gpui_kit::App) -> Option<crate::stage::Scene> {
-        if !matches!(self.page, Page::Task) || self.settings.is_some() {
+        if self.settings.is_some() {
             return None;
         }
         let tasks = self.tasks.read(cx);
@@ -348,8 +324,17 @@ impl Shell {
             unix: crate::clock::unix_now(),
             home: self.home.as_deref(),
             pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
+            seeding: self
+                .configured
+                .as_ref()
+                .ok()
+                .map(|settings| settings.seeding),
         };
-        crate::stage::scene(row, &around, self.picks.get(&row.task.id))
+        Some(crate::stage::scene(
+            row,
+            &around,
+            self.picks.get(&row.task.id),
+        ))
     }
 
     /// 选中的一行。
@@ -357,15 +342,15 @@ impl Shell {
         self.selected(cx).and_then(|id| tasks.row(id))
     }
 
-    /// 选中换了：这个任务的放弃确认、请求头编辑框、诊断与收起的网页不再适用。用户点的（`picked`）换回任务页、关上设置；它在
+    /// 选中换了：这个任务的放弃确认、请求头编辑框、诊断与收起的网页不再适用。用户点的（`picked`）关上设置；它在
     /// 等用户而可选项已不在（重开应用后、网页被关掉）时重新准备，准备好了再停在同一处。
     fn selected_changed(&mut self, id: Option<TaskId>, picked: bool, cx: &mut Context<Self>) {
         self.confirm_discard = None;
+        self.more = None;
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
         if picked {
-            self.show(Page::Task, cx);
             self.close_settings(cx);
             let stale = id
                 .and_then(|id| self.tasks.read(cx).row(id))
@@ -382,11 +367,6 @@ impl Shell {
             }
         }
         cx.notify();
-    }
-
-    /// 选中任务 `id`（换到已有的种子时）并换回任务页。
-    fn select(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        self.list.update(cx, |list, cx| list.select(id, true, cx));
     }
 
     /// 加一条要用户关掉的提示。
@@ -417,45 +397,23 @@ impl Shell {
         }
     }
 
-    /// 换到 `page`（原来的新建页随之释放）；设置开着时照样换，关上设置即露出它。
-    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.change_screen(|this| this.page = page, cx);
-    }
-
-    /// 在屏幕上的嗅探视图：主体是嗅探页、设置没开着时为它。
-    fn sniff_on_screen(&self) -> Option<Entity<SniffView>> {
-        match &self.page {
-            Page::Sniff(view) if self.settings.is_none() => Some(view.clone()),
-            Page::Sniff(_) | Page::Task | Page::NewTask { .. } => None,
-        }
-    }
-
-    /// 做 `change`（换主体的页、开关设置），再告诉离开与换上屏幕的嗅探视图（见 [`SniffView::set_on_screen`]）、列表
-    /// （选中的那一行是否正显示在右边）与待机。
-    fn change_screen(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
-        let was = self.sniff_on_screen();
-        change(self);
-        let will = self.sniff_on_screen();
-        if was != will {
-            if let Some(was) = was {
-                was.update(cx, |sniff, cx| sniff.set_on_screen(false, cx));
-            }
-            if let Some(will) = will {
-                will.update(cx, |sniff, cx| sniff.set_on_screen(true, cx));
-            }
-        }
-        let showing = matches!(self.page, Page::Task) && self.settings.is_none();
+    /// 开着的设置页换成 `settings`（None 为关上），告诉列表（选中的那一行是否正显示在右边）与待机。
+    fn set_settings(
+        &mut self,
+        settings: Option<(Entity<SettingsView>, Subscription)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = settings;
+        let showing = self.settings.is_none();
         self.list
             .update(cx, |list, cx| list.set_showing(showing, cx));
         self.sync_standby(cx);
         cx.notify();
     }
 
-    /// 待机（没有任务、主体是任务页、设置没开着）时粘贴栏在圆盘下面，高一档。
+    /// 待机（没有任务、设置没开着）时粘贴栏在圆盘下面，高一档。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
-        self.tasks.read(cx).rows().is_empty()
-            && matches!(self.page, Page::Task)
-            && self.settings.is_none()
+        self.tasks.read(cx).rows().is_empty() && self.settings.is_none()
     }
 
     fn sync_standby(&mut self, cx: &mut Context<Self>) {
@@ -473,11 +431,11 @@ impl Shell {
         }
     }
 
-    /// 关上设置页，露出主体的页，重读设置里的代理；没开着时什么也不做。
+    /// 关上设置页，重读设置；没开着时什么也不做。
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings.is_some() {
-            self.change_screen(|this| this.settings = None, cx);
-            self.network = read_network(&self.tasks, cx);
+            self.set_settings(None, cx);
+            self.configured = read_settings(&self.tasks, cx);
         }
     }
 
@@ -502,7 +460,7 @@ impl Shell {
             }
             cx.notify();
         });
-        self.change_screen(|this| this.settings = Some((view, subscription)), cx);
+        self.set_settings(Some((view, subscription)), cx);
     }
 
     /// 打开设置页的「更新与关于」一组。
@@ -517,30 +475,14 @@ impl Shell {
             view.update(cx, |view, cx| view.show(section, cx));
         }
     }
-
-    /// 换到嗅探页（[`Shell::sniff`] 里的视图）；嗅探页已关时什么也不做（旧帧上的点击）。
-    fn show_sniff(&mut self, cx: &mut Context<Self>) {
-        if let Some((view, _)) = &self.sniff {
-            self.show(Page::Sniff(view.clone()), cx);
-        }
-    }
-
-    /// 主体的新建视图（设置开着时在它后面）；主体不是新建页时为 None。
-    fn new_task(&self) -> Option<&Entity<NewTask>> {
-        match &self.page {
-            Page::NewTask { view, .. } => Some(view),
-            Page::Task | Page::Sniff(_) => None,
-        }
-    }
 }
 
-/// 设置里的代理；读不出时为原因。
-fn read_network(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Proxy, String> {
+/// 设置；读不出时为原因。
+fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, String> {
     tasks
         .read(cx)
         .service()
         .settings()
-        .map(|settings| settings.proxy)
         .map_err(|error| error.to_string())
 }
 
@@ -576,10 +518,10 @@ impl Render for Shell {
         } else {
             self.scene(now, cx)
         };
-        let room = match (&self.settings, &self.page) {
-            (None, Page::NewTask { .. }) => COLUMN_GAP + new_task::MIN_WIDTH + PAD,
-            _ if scene.is_some() || web.is_some() => STAGE_ROOM,
-            _ => COLUMN_GAP + task_view::MIN_WIDTH + PAD,
+        let room = if self.settings.is_some() {
+            SETTINGS_ROOM
+        } else {
+            STAGE_ROOM
         };
         let column = column_width(width, room);
         let layout = skeleton::layout(width, height, COLUMN_LEFT, column);
@@ -595,8 +537,7 @@ impl Render for Shell {
         let body = if standby {
             self.render_standby(window, cx).into_any_element()
         } else {
-            self.render_body(column, stage.is_some(), now, cx)
-                .into_any_element()
+            self.render_body(column, cx).into_any_element()
         };
         let cx = &*cx;
         let tasks = self.tasks.read(cx);

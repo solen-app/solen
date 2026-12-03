@@ -2,6 +2,7 @@
 //! 所在盘的可用空间、后打开的实例转交来的链接。各行只由服务的事件增删改（不论任务由谁新建、暂停、放弃）；对任务的
 //! 操作在这里发起并收尾（读任务目录、继续的起点、没做成的提示），窗口只发起与显示，窗口不在时照常进行。
 
+mod breaks;
 mod operations;
 mod pikpak;
 mod quit;
@@ -17,14 +18,15 @@ use hs_dlx_app::{Event, Events, Finished, SeedEnd, Service, Status, TaskId};
 use hs_dlx_instance::{Handoff, Handoffs, Received};
 use hs_m3u8_core::Stage;
 
+pub use self::breaks::hour_share;
 pub use self::operations::{Pasted, Refusal, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
-#[cfg(test)]
-pub use self::row::sample;
 pub use self::row::{
-    Amount, Disk, FileAmount, Output, Row, Walked, finished_text, folder, saved_as,
+    Amount, Disk, FileAmount, Output, Row, Walked, finished_text, folder, main_output,
 };
+#[cfg(test)]
+pub use self::row::{Present, sample};
 use crate::signals::Level;
 use crate::wait::within;
 
@@ -249,8 +251,7 @@ impl Tasks {
                         row.signal(level, text);
                     }
                     if progress.stage == Stage::Recording
-                        && let Some(session) =
-                            row.timeline.observe(row.progress.as_ref(), &progress)
+                        && let Some(session) = row.breaks.observe(row.progress.as_ref(), &progress)
                     {
                         row.signal(Level::Warn, format!("来源接不上，另起会话 {}", session + 1));
                     }
@@ -282,6 +283,12 @@ impl Tasks {
                 }
             }
             Event::CloudProgress { id, progress } => {
+                // 换了一步或换了文件：哪些取回了、校验过了随之变了
+                let moved = self.row(id).is_some_and(|row| {
+                    row.cloud_progress
+                        .as_ref()
+                        .is_none_or(|was| cloud_step(was) != cloud_step(&progress))
+                });
                 if let Some(row) = self.row_mut(id) {
                     if let hs_dlx_app::CloudProgress::Fetching { received, .. } = progress.as_ref()
                     {
@@ -294,6 +301,9 @@ impl Tasks {
                         row.signal(level, text);
                     }
                     row.cloud_progress = Some(*progress);
+                }
+                if moved {
+                    self.read_cloud_files(id);
                 }
             }
             Event::WebProgress { id, progress } => {
@@ -409,9 +419,8 @@ impl Tasks {
         }
         let id = task.id;
         let started = matches!(task.status, Status::Running | Status::Preparing);
-        let mut row = Row::new(task, Instant::now(), self.next_since);
+        let row = Row::new(task, Instant::now(), self.next_since);
         self.next_since += 1;
-        row.timeline.begin(Duration::ZERO);
         self.rows.push(row);
         if started && self.quitting() {
             self.service.pause(id);
@@ -694,6 +703,21 @@ impl Tasks {
         self.notices.retain(|n| n.id != id);
         cx.notify();
     }
+}
+
+/// 云离线任务走到哪一步、哪个文件。
+fn cloud_step(
+    progress: &hs_dlx_app::CloudProgress,
+) -> (
+    std::mem::Discriminant<hs_dlx_app::CloudProgress>,
+    Option<usize>,
+) {
+    use hs_dlx_app::CloudProgress::{Fetching, Listing, Remote, Skipped, Verifying};
+    let index = match progress {
+        Remote { .. } | Listing => None,
+        Fetching { index, .. } | Skipped { index, .. } | Verifying { index, .. } => Some(*index),
+    };
+    (std::mem::discriminant(progress), index)
 }
 
 /// 任务停下时的信号。

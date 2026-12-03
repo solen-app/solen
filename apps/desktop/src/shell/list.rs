@@ -83,7 +83,7 @@ pub struct TaskList {
     selected: Option<TaskId>,
     /// 要选中、还没加进列表的任务（粘贴的结果可能比任务的事件先到）：加进来时选中它
     wanted: Option<TaskId>,
-    /// 选中的任务正显示在右边（主体是任务页、设置没开着）；不是时选中的一行不点亮
+    /// 选中的任务正显示在右边（设置没开着）；不是时选中的一行不点亮
     showing: bool,
     /// 有准备中的行时让小弧转动的定时器；没有时为 None
     spinning: Option<Task<()>>,
@@ -600,16 +600,16 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
             }
         }
         Status::Failed(failure) => {
-            let (short, hint) = format::failure(failure.kind);
+            let text = format::failure(failure.kind);
             let kept = kept_amount(row).map(|amount| format!("已下 {amount}"));
             Look {
                 mark: Mark::Needs,
-                detail: join([Some(source), Some(first_clause(hint).to_owned()), kept]),
+                detail: join([Some(source), Some(text.reason.to_owned()), kept]),
                 right: Right::Text {
                     main: if row.resuming {
                         "正在继续".to_owned()
                     } else {
-                        short
+                        text.short
                     },
                     sub: None,
                     color: theme::warn(),
@@ -816,11 +816,6 @@ fn speed(row: &Row, now: Instant) -> Right {
         sub: left.map(|left| format!("剩 {}", format::duration(left))),
         color: theme::ink(),
     }
-}
-
-/// 失败说明的第一句：到第一个逗号、冒号、分号或括号为止。
-fn first_clause(hint: &str) -> &str {
-    hint.split(['，', '：', '；', '（']).next().unwrap_or(hint)
 }
 
 fn join<const N: usize>(parts: [Option<String>; N]) -> String {

@@ -73,8 +73,6 @@ pub struct Inbox {
     sender: mpsc::UnboundedSender<Engine>,
     /// 在通道里的能丢的事的条数：报顶层文档的、别的
     pending: [Cell<usize>; 2],
-    /// 积压满了或太长而丢掉的条数，从打开起算
-    dropped: Cell<u64>,
 }
 
 impl Inbox {
@@ -84,16 +82,14 @@ impl Inbox {
         let inbox = Inbox {
             sender,
             pending: [Cell::new(0), Cell::new(0)],
-            dropped: Cell::new(0),
         };
         (Rc::new(inbox), receiver)
     }
 
-    /// 交给处理它的一方：能丢的积满了、消息太长时丢掉并计数，标题先截短；处理的一方已不在时什么也不做。
+    /// 交给处理它的一方：能丢的积满了、消息太长时丢掉，标题先截短；处理的一方已不在时什么也不做。
     pub fn offer(&self, event: Engine) {
         let event = match event {
             Engine::Message { body, .. } if body.len() > script::MAX_MESSAGE => {
-                self.dropped.set(self.dropped.get() + 1);
                 return;
             }
             Engine::Title(title) => Engine::Title(script::clip(&title)),
@@ -102,7 +98,6 @@ impl Inbox {
         if let Some(lane) = event.lane() {
             let (pending, limit) = self.share(lane);
             if pending.get() >= limit {
-                self.dropped.set(self.dropped.get() + 1);
                 return;
             }
             pending.set(pending.get() + 1);
@@ -131,11 +126,6 @@ impl Inbox {
             Lane::Flood => (&self.pending[1], QUEUE),
         }
     }
-
-    /// 丢掉的条数，从打开起算。
-    pub fn dropped(&self) -> u64 {
-        self.dropped.get()
-    }
 }
 
 #[cfg(test)]
@@ -152,8 +142,7 @@ mod tests {
         for index in 0..QUEUE + 3 {
             inbox.offer(title(&index.to_string()));
         }
-        // 积满后再来的能丢的丢掉并计数；页面加载与故障照样进
-        assert_eq!(inbox.dropped(), 3);
+        // 积满后再来的能丢的丢掉；页面加载与故障照样进
         inbox.offer(Engine::Started("https://a.example/".into()));
         inbox.offer(Engine::Crashed);
         let long = "x".repeat(script::MAX_MESSAGE + 1);
@@ -161,12 +150,10 @@ mod tests {
             body: long,
             frame: None,
         });
-        assert_eq!(inbox.dropped(), 4);
         // 收走一件，就又能进一件
         let first = events.try_recv().unwrap();
         inbox.received(&first);
         inbox.offer(title("again"));
-        assert_eq!(inbox.dropped(), 4);
         let mut received = vec![first];
         while let Ok(event) = events.try_recv() {
             inbox.received(&event);
@@ -186,7 +173,6 @@ mod tests {
         for index in 0..QUEUE + 1 {
             inbox.offer(title(&index.to_string()));
         }
-        assert_eq!(inbox.dropped(), 1);
         let report = r#"{"kind":"content","playlist":false,"challenge":false}"#;
         for _ in 0..REPORTS + 1 {
             inbox.offer(Engine::Message {
@@ -194,7 +180,6 @@ mod tests {
                 frame: None,
             });
         }
-        assert_eq!(inbox.dropped(), 2);
         let mut reports = 0;
         while let Ok(event) = events.try_recv() {
             inbox.received(&event);

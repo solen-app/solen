@@ -37,18 +37,6 @@ pub fn error_text(text: impl Into<SharedString>) -> Div {
     note(text, true)
 }
 
-/// 出错的说明：警告色，右边有「复制」（见 [`copy_link`]）。
-pub fn error_note(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
-    let text: SharedString = text.into();
-    let copy = copy_link(id, text.to_string());
-    div()
-        .flex()
-        .items_start()
-        .gap(px(12.))
-        .child(note(text, true).flex_1().min_w_0())
-        .child(copy)
-}
-
 /// 小字的「复制」：点了把 `text` 原样放进剪贴板。界面上的文字选不中，报告问题时靠它取出完整的说明。
 pub fn copy_link(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
     div()

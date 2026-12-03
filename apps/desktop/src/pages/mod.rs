@@ -302,3 +302,10 @@ pub fn for_service(cookies: Vec<hs_dlx_webview::cookies::Cookie>) -> Vec<Cookie>
         })
         .collect()
 }
+
+/// `text`（去掉首尾空白）是 http 或 https 链接时为它。
+fn http_url(text: &str) -> Option<hs_m3u8_core::Url> {
+    hs_m3u8_core::Url::parse(text.trim())
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+}

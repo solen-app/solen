@@ -44,7 +44,7 @@ jiff = "1.0.0"
 minisign-verify = "0.3.0"
 # 新建任务时把地址里的路径段解码成标题
 percent-encoding = "2.3.2"
-# 嗅探页判断网页与视频流是否同一站点（决定带哪些 Cookie）：公共后缀列表编进 crate，几乎每天随列表发布
+# 在网页里找流时判断网页与视频流是否同一站点（决定带哪些 Cookie）：公共后缀列表编进 crate，几乎每天随列表发布
 psl = "2.1.253"
 # bundled：随应用编译 SQLite，不依赖系统里的版本
 rusqlite = { version = "0.41.1", features = ["bundled"] }
@@ -58,7 +58,7 @@ tokio = "1.54.1"
 tokio-rustls = "0.26.6"
 tokio-util = "0.7.20"
 url = "2.5.9"
-# 嗅探页嵌网页；与嵌入层（源自 gpui-webview）一起精确锁定，升级时一起改
+# 内置网页；与嵌入层（源自 gpui-webview）一起精确锁定，升级时一起改
 wry = "=0.57.2"
 
 [patch.crates-io]

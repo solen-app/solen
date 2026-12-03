@@ -236,11 +236,11 @@ fn stopped_plan(
             add(Action::Resume);
         }
     }
-    if headers {
-        add(Action::EditHeaders);
-    }
     if failure == Some(FailureKind::OutputTaken) {
         add(Action::OpenFolder);
+    }
+    if headers {
+        add(Action::EditHeaders);
     }
     if matches!(
         failure,
@@ -320,10 +320,10 @@ mod tests {
             actions(Some(FailureKind::Status(404)), true, false),
             [WriteRecorded, EditHeaders]
         );
-        // 输出路径被占：重试，并能打开保存目录
+        // 输出路径被占：重试，其次打开保存目录
         assert_eq!(
             actions(Some(FailureKind::OutputTaken), false, false),
-            [Resume, EditHeaders, OpenFolder]
+            [Resume, OpenFolder, EditHeaders]
         );
         // 再试也一样的点播：只剩改请求头（放弃另给），改了请求头也只保存
         let stuck = stopped_plan(

@@ -2,10 +2,23 @@
 //! 请求头编辑框的开关）。
 
 use gpui_kit::{AppContext as _, Context, Window};
-use hs_dlx_app::TaskId;
+use hs_dlx_app::{Situation, TaskId, plan};
 
 use super::Shell;
 use crate::headers::HeadersEditor;
+use crate::tasks::Row;
+
+/// 停着的任务 `row` 改了请求头之后要不要接着跑。
+pub(super) fn resumes_after_headers(row: &Row) -> bool {
+    plan(
+        &row.task,
+        Situation {
+            recording: row.recording(),
+            offered: false,
+        },
+    )
+    .resume_after_headers
+}
 
 impl Shell {
     /// 继续：开始了就关掉请求头编辑框（没开始时编辑框里填的留着）。
@@ -66,11 +79,26 @@ impl Shell {
         let Some(spec) = self.tasks.read(cx).row(id).map(|row| row.task.spec.clone()) else {
             return;
         };
-        let editor =
-            cx.new(|cx| HeadersEditor::new(spec.url, spec.headers, Vec::new(), window, cx));
+        let editor = cx.new(|cx| HeadersEditor::new(spec.url, spec.headers, window, cx));
         editor.update(cx, |editor, cx| editor.focus(window, cx));
         self.editing_headers = Some((id, editor));
         cx.notify();
+    }
+
+    /// 粘贴剪贴板里的 curl 命令换掉停着的任务 `id` 的请求头并重试。剪贴板里不是 curl 命令、命令用不了时打开编辑框，写明
+    /// 原因。
+    pub(super) fn paste_curl(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_headers(id, window, cx);
+        let Some((_, editor)) = self.editing_headers.clone() else {
+            return;
+        };
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        if editor.update(cx, |editor, cx| editor.paste_command(&text, cx)) {
+            self.save_headers(true, window, cx);
+        }
     }
 
     /// 存下编辑框里的请求头，`resume` 时接着续传续录；编辑框里还没按回车的一条加不进去时什么也不做（原因显示在编辑

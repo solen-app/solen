@@ -5,7 +5,7 @@ use hs_dlx_app::{Ask, StreamOption};
 use hs_m3u8_core::Url;
 
 use super::choose::{self, Choosing, Item, Options};
-use super::{Act, Big, Picks, Readout, Scene, steps, tone};
+use super::{Act, Big, DISCARD, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -54,7 +54,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             .into_iter()
             .chain([
                 Act::OpenPage,
-                Act::Discard { confirm: false },
+                DISCARD,
                 Act::Start {
                     label: "使用这条".to_owned(),
                     detail: tiers.map(|tiers| format!("{tiers} 档清晰度")),

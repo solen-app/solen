@@ -1,9 +1,7 @@
 //! 舞台：选中任务的样子。每个状态一个模块，给出同一个骨架要填的东西（[`Scene`]）：盘内读数、日冕代表的状态、步骤条、
 //! 内容区与操作。各模块只读任务的一行，不碰窗口；骨架怎么排、操作接到哪里在 `crate::shell` 的 stage。
-//!
-//! 接了准备中、等用户（选画质、文件、流，确认，安装插件，在网页里动手）与下载中（直播录制与只写出已录的除外）；其余
-//! 状态（暂停、失败、完成、做种、直播）[`scene`] 为 None，仍画旧任务页。
 
+mod acts;
 mod choose;
 mod choose_files;
 mod choose_quality;
@@ -11,6 +9,9 @@ mod choose_stream;
 mod components;
 mod confirm;
 mod disc;
+mod done;
+mod files;
+mod live;
 mod page;
 mod picks;
 mod preparing;
@@ -22,17 +23,20 @@ mod running_torrent;
 mod running_web;
 mod stats;
 mod steps;
+mod stopped;
 
 use std::path::Path;
 use std::time::Instant;
 
 use gpui_kit::{Hsla, SharedString};
-use hs_dlx_app::{Kind, Offer, Stage, Status};
+use hs_dlx_app::{Kind, Offer, Seeding, Stage, Status};
 use hs_dlx_scene::Mode;
 
+pub use self::acts::{Act, Rank};
+use self::acts::{DISCARD, planned};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
-pub use self::choose_quality::{codecs, web_label};
 pub use self::disc::{Big, Readout, disc, readout};
+pub use self::files::FileLine;
 pub use self::page::{Heading, heading};
 pub use self::picks::{Pick, Picks};
 pub use self::record::record;
@@ -48,12 +52,18 @@ pub struct Scene {
     pub disc: DiscAt,
     /// 步骤条：从粘贴到完成的各步
     pub steps: Vec<(SharedString, Step)>,
+    /// 失败的原因，写在读数上面
+    pub trouble: Option<Trouble>,
     /// 读数，一行放下
     pub stats: Vec<Stat>,
     /// 读数下面的几行说明
     pub notes: Vec<Note>,
+    /// 云离线的文件
+    pub files: Vec<FileLine>,
     /// 内容区里有 BT 的「诊断」
     pub diagnose: bool,
+    /// 录制直播时圆盘外缘的细环：这一小时里断开的各处（0 到 1，0 为 12 点）；别的状态没有这一环
+    pub gaps: Option<Vec<f32>>,
     /// 等用户选时可点的：各档、文件或流，与下面几组选项
     pub choosing: Option<Choosing>,
     /// 操作一行，从左到右；主操作在最右
@@ -96,30 +106,32 @@ impl Note {
     }
 }
 
-/// 舞台上的一个操作。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Act {
-    /// 放弃任务；`confirm` 时第一次点只要求确认（要删已下的内容），没定下的任务没有本机数据、一次即删
-    Discard {
-        confirm: bool,
-    },
-    Pause,
-    /// 把还没定下的磁力任务交给 PikPak 云离线
-    Offload,
-    /// 改请求头（盖在内容区上的面板）；保存后从头准备
-    Headers,
-    /// 照舞台上的选择开始（主操作）：`label` 写在按钮上，`detail` 为按钮上的小字；`ready` 为 false 时不可用
-    Start {
-        label: String,
-        detail: Option<String>,
-        ready: bool,
-    },
-    /// 从选流打开网页，由用户在里面找
-    OpenPage,
-    /// 再打开用户收起了的网页
-    ShowPage,
-    /// 重新准备：等用户而可选项已不在（重开应用后）
-    Reprepare,
+/// 失败的原因与怎么办。
+pub struct Trouble {
+    pub reason: &'static str,
+    pub advice: String,
+    /// 没能从浏览器读出 Cookie：缺权限时另给打开系统设置的按钮
+    pub cookies: bool,
+}
+
+impl Scene {
+    /// 圆盘在舞台上原样大小，内容区与操作为空。
+    fn new(readout: Readout, mode: Mode, steps: Vec<(SharedString, Step)>) -> Scene {
+        Scene {
+            readout,
+            mode,
+            disc: DiscAt::STAGE,
+            steps,
+            trouble: None,
+            stats: Vec::new(),
+            notes: Vec::new(),
+            files: Vec::new(),
+            diagnose: false,
+            gaps: None,
+            choosing: None,
+            acts: Vec::new(),
+        }
+    }
 }
 
 /// 画舞台要的、任务的一行以外的东西。
@@ -132,11 +144,13 @@ pub struct Around<'a> {
     pub home: Option<&'a Path>,
     /// PikPak 登录着
     pub pikpak: bool,
+    /// 设置里的做种条件；读不出设置时为 None
+    pub seeding: Option<Seeding>,
 }
 
-/// 任务 `row` 此刻的舞台；还是旧任务页画的状态为 None。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
+/// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
 /// [`Picks::since`]）时按可选项的默认。
-pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Option<Scene> {
+pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
     let mut scene = match &row.task.status {
         Status::Preparing => preparing::scene(row, around),
         Status::Waiting(_) => match offer(row) {
@@ -149,7 +163,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Option<Sc
             }
             None => choose::stale(row),
         },
-        Status::Running if row.recording() || row.task.write_only => return None,
+        Status::Running if row.recording() => live::scene(row, around),
         Status::Running => match &row.task.spec.kind {
             Kind::File(_) => running_file::scene(row, around),
             Kind::Hls(_) => running_hls::scene(row, around),
@@ -160,10 +174,15 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Option<Sc
                 unreachable!("还没定下的任务只在准备、等用户、暂停与失败里，定下了才运行")
             }
         },
-        Status::Paused | Status::Failed(_) | Status::DiscardUnfinished | Status::Done => {
-            return None;
+        Status::Paused | Status::Failed(_) | Status::DiscardUnfinished => {
+            stopped::scene(row, around)
         }
+        Status::Done if row.task.seeding => done::seeding(row, around),
+        Status::Done => done::scene(row, around),
     };
+    if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
+        scene.acts = planned(row);
+    }
     if row.discarding {
         scene.readout.state = "放弃中".into();
         scene.readout.line = if row.task.spec.pending().is_some() {
@@ -171,6 +190,8 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Option<Sc
         } else {
             "停下并删除已下的内容".to_owned()
         };
+        scene.trouble = None;
+        scene.gaps = None;
         scene.mode = Mode::Paused {
             progress: progress_of(scene.mode),
         };
@@ -178,7 +199,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Option<Sc
     if !row.idle() {
         scene.acts.clear();
     }
-    Some(scene)
+    scene
 }
 
 /// 停下等用户的任务的可选项；不在等用户、或可选项已不在（重开应用后、网页被关掉）时为 None。
@@ -212,12 +233,31 @@ fn progress_of(mode: Mode) -> f32 {
     }
 }
 
-/// 在下的任务的操作：放弃（要确认）与暂停。
-fn running_acts() -> Vec<Act> {
-    vec![Act::Discard { confirm: true }, Act::Pause]
-}
-
 /// 读数与步骤条里「正在走」的颜色。
 fn tone() -> Hsla {
     crate::theme::accent()
+}
+
+/// 各状态的测试共用的。
+#[cfg(test)]
+mod testing {
+    use super::*;
+
+    pub fn around() -> Around<'static> {
+        Around {
+            now: Instant::now(),
+            unix: 0,
+            home: None,
+            pikpak: false,
+            seeding: Some(Seeding::default()),
+        }
+    }
+
+    /// 盘里的数。
+    pub fn number(scene: &Scene) -> &str {
+        match &scene.readout.big {
+            Big::Figure { number, .. } => number,
+            Big::Phrase(text) => panic!("盘里是一句话：{text}"),
+        }
+    }
 }

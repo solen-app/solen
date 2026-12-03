@@ -587,15 +587,16 @@ impl super::Shared {
         Ok(())
     }
 
-    /// 解析网页地址 `url`（见 [`Handle::resolve`]）：返回的 future 被丢弃即取消，解析进程随之杀掉；在做的 yt-dlp 更新
+    /// 经设置里的代理解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可注册域名，与任务运行时一样），
+    /// 按设置里的取向给出画质选项。组件没装好时报 [`Error::WebNotReady`]；只有通用解析器支持的地址，结果为
+    /// [`ExtractError::Unsupported`]。返回的 future 被丢弃即取消，解析进程随之杀掉；在做的 yt-dlp 更新
     /// 是另起的任务，照常做完。
     pub(super) fn resolving(
         self: &Arc<Self>,
         url: Url,
         headers: &[(String, String)],
     ) -> Result<impl Future<Output = Result<Resolved, ExtractError>> + Send + use<>, Error> {
-        // 只带 Cookie：别的请求头解析不用（只有通用解析器认得的网页要转嗅探页，那里用得上 Referer 等），Cookie 的值照
-        // 新建时校验，不在解析时悄悄丢掉
+        // 只带 Cookie：别的请求头解析不用（改在内置网页里找时用得上 Referer 等），Cookie 的值照定下任务时校验，不在解析时悄悄丢掉
         let cookies: Vec<(String, String)> = headers
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
@@ -846,18 +847,6 @@ impl Handle {
     /// 取消在做的安装；没在装时什么也不做。
     pub fn cancel_web_install(&self) {
         self.shared.web.cancel_install();
-    }
-
-    /// 经设置里的代理解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可注册域名，与任务运行时
-    /// 一样），按设置里的取向给出画质选项。组件没装好时报 [`Error::WebNotReady`]，读不出设置时报错；句柄在任何执行器上都可等待，释放它即取消（解析进程随之杀掉）。只有
-    /// 通用解析器认得的地址报 [`ExtractError::Unsupported`]（转嗅探页找）。
-    pub fn resolve(
-        &self,
-        url: Url,
-        headers: &[(String, String)],
-    ) -> Result<AbortOnDropHandle<Result<Resolved, ExtractError>>, Error> {
-        let resolving = self.shared.resolving(url, headers)?;
-        Ok(AbortOnDropHandle::new(self.runtime().spawn(resolving)))
     }
 }
 

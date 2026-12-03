@@ -1,26 +1,25 @@
-//! 网页视频接进服务：组件目录里摆好「装好的」组件（Python 与 yt-dlp 链到仓库开发环境 .venv 里的），服务一开就认得、
-//! 能解析；没装时解析报还没装。网页视频任务对着本地网页（`<video>` 里两个 `<source>`，yt-dlp 的通用解析器给出编号为
-//! `0`、`1` 的两个格式）跑完整流程。组件的下载与安装见 crates/ytdlp 的测试。符号链接只在类 Unix 系统上建。
-#![cfg(unix)]
+//! 网页视频接进服务：组件目录里摆好「装好的」组件（Python 与 yt-dlp 链到仓库开发环境 .venv 里的）。网页视频任务对着本地网页（`<video>` 里两个 `<source>`，yt-dlp 的通用解析器给出编号为
+//! `0`、`1` 的两个格式）跑完整流程，准备时不解析这种网页，测试
+//! 由 [`create`] 给出选好的画质。组件的下载与安装见 crates/ytdlp 的测试。符号链接只在类 Unix 系统上建。
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hs_dlx_app::web::Container;
-use hs_dlx_app::ytdlp::{Bundle, Bundled, ExtractError, FormatKey, Sources, Track};
-use hs_dlx_app::{
-    Ask, Draft, DraftKind, Error, Event, FailureKind, Offer, Service, Stage, Status, Step, Store,
-    TaskId, TorrentNetwork, WebConfig, WebState,
-};
+use hs_dlx_ytdlp::{Bundle, Bundled, ExtractError, FormatKey, Sources, Track};
 use hs_m3u8_core::Url;
 use tokio::sync::mpsc;
 
+use super::prepare::Entry;
+use super::{Event, Offer, Service, Stage, Step, WebConfig, WebState, lock};
+use crate::store::{self, NewPending};
+use crate::task::{Draft, DraftKind};
+use crate::web::Container;
+use crate::{Ask, Error, FailureKind, Status, Store, TaskId, TorrentNetwork};
+
 fn test_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("web")
-        .join(name);
+    let dir = std::env::temp_dir().join("hs-dlx-web-tests").join(name);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -83,7 +82,7 @@ fn with_events(dir: &Path, root: PathBuf) -> (Service, mpsc::UnboundedReceiver<E
         TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
-        hs_dlx_app::pikpak::Endpoints::official(),
+        crate::pikpak::Endpoints::official(),
         WebConfig {
             root,
             bundle: Some(bundle()),
@@ -94,28 +93,6 @@ fn with_events(dir: &Path, root: PathBuf) -> (Service, mpsc::UnboundedReceiver<E
     .unwrap();
     service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
     (service, events)
-}
-
-#[test]
-fn installed_components_are_ready_and_resolve_through_the_driver() {
-    let dir = test_dir("ready");
-    let root = dir.join("components");
-    lay_out(&root);
-    let service = service(&dir, root);
-    assert_eq!(
-        *service.web_state().borrow(),
-        WebState::Ready("dev".to_owned())
-    );
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    // 只有通用解析器认得的地址：驱动脚本不发请求即回不支持（转嗅探页）
-    let handle = service
-        .resolve(Url::parse("http://127.0.0.1:9/page").unwrap(), &[])
-        .unwrap();
-    let result = runtime.block_on(handle).unwrap();
-    assert!(
-        matches!(result, Err(ExtractError::Unsupported(_))),
-        "{result:?}"
-    );
 }
 
 /// 解析进程起不来（Python 还在而运行不了：被隔离、没了执行权限）：报组件坏了，状态随之记为坏了、不再拿它解析
@@ -129,33 +106,15 @@ fn components_that_cannot_start_are_marked_broken() {
     std::fs::remove_file(&python).unwrap();
     std::fs::write(&python, b"").unwrap();
     let service = service(&dir, root);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let handle = service
-        .resolve(
-            Url::parse("https://www.youtube.com/watch?v=x").unwrap(),
-            &[],
-        )
-        .unwrap();
-    let result = runtime.block_on(handle).unwrap();
+    let page = Url::parse("https://www.youtube.com/watch?v=x").unwrap();
+    let resolving = service.handle.shared.resolving(page.clone(), &[]).unwrap();
+    let result = service.handle.shared.runtime.block_on(resolving);
     assert!(matches!(result, Err(ExtractError::Broken(_))), "{result:?}");
     assert!(matches!(*service.web_state().borrow(), WebState::Broken(_)));
-    let refused = service.resolve(
-        Url::parse("https://www.youtube.com/watch?v=x").unwrap(),
-        &[],
-    );
-    assert!(matches!(refused, Err(Error::WebNotReady)));
-}
-
-#[test]
-fn resolving_before_the_components_are_installed_is_refused() {
-    let dir = test_dir("missing");
-    let service = service(&dir, dir.join("components"));
-    assert_eq!(*service.web_state().borrow(), WebState::Missing);
-    let refused = service.resolve(
-        Url::parse("https://www.youtube.com/watch?v=x").unwrap(),
-        &[],
-    );
-    assert!(matches!(refused, Err(Error::WebNotReady)));
+    assert!(matches!(
+        service.handle.shared.resolving(page, &[]),
+        Err(Error::WebNotReady)
+    ));
 }
 
 /// 两路的样本：媒体测试样本里的两个 TS 分片（都有视频与音频）。
@@ -246,6 +205,37 @@ fn web_draft(
     }
 }
 
+/// 建一个没定下的任务，照 `draft` 定下并开始。
+fn create(service: &Service, draft: Draft) -> TaskId {
+    let shared = &service.handle.shared;
+    let _entered = shared.runtime.enter();
+    let mut store = lock(&shared.store);
+    let tx = store.transaction().unwrap();
+    let pending = NewPending {
+        title: "网页",
+        url: &draft.url,
+        headers: &draft.headers,
+        folder: &draft.folder,
+        torrent: None,
+    };
+    let id = store::insert_pending(&tx, &pending, 1).unwrap();
+    let task = store::get(&tx, id).unwrap().unwrap();
+    shared
+        .begin_flow(tx, Vec::new(), task, Entry::Settle(Box::new(draft)), true)
+        .unwrap();
+    id
+}
+
+/// 照 `draft` 定不下的原因。
+fn refused(service: &Service, draft: Draft) -> Error {
+    let shared = service.handle.shared.clone();
+    shared
+        .runtime
+        .clone()
+        .block_on(shared.establish(draft, |_, _, _| unreachable!("应当定不下")))
+        .unwrap_err()
+}
+
 async fn ended(events: &mut mpsc::UnboundedReceiver<Event>, id: TaskId) -> Status {
     loop {
         match events.recv().await.expect("服务还在，事件通道不会关闭") {
@@ -273,22 +263,19 @@ fn a_single_format_becomes_the_output() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = runtime.block_on(start_page());
     let folder = dir.join("out");
-    let task = runtime
-        .block_on(service.create(
-            web_draft(
-                &base,
-                folder.clone(),
-                Some(key("0")),
-                None,
-                Container::Original,
-                "ts",
-            ),
-            1,
-        ))
-        .unwrap()
-        .unwrap();
-    assert_eq!(task.spec.title, "两路.ts");
-    assert_eq!(runtime.block_on(ended(&mut events, task.id)), Status::Done);
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            Some(key("0")),
+            None,
+            Container::Original,
+            "ts",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    assert_eq!(service.task(id).unwrap().spec.title, "两路.ts");
     assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
     assert!(!folder.join("两路.ts.hsdl").exists());
 }
@@ -311,8 +298,8 @@ fn a_single_format_is_repacked_when_asked() {
         Container::Mp4,
         "mp4",
     );
-    let task = runtime.block_on(service.create(draft, 1)).unwrap().unwrap();
-    assert_eq!(runtime.block_on(ended(&mut events, task.id)), Status::Done);
+    let id = create(&service, draft);
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
     let output = std::fs::read(folder.join("两路.mp4")).unwrap();
     assert_eq!(&output[4..8], b"ftyp");
 }
@@ -327,24 +314,21 @@ fn video_and_audio_are_fetched_apart_and_merged() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = runtime.block_on(start_page());
     let folder = dir.join("out");
-    let task = runtime
-        .block_on(service.create(
-            web_draft(
-                &base,
-                folder.clone(),
-                Some(key("0")),
-                Some(key("1")),
-                Container::Mp4,
-                "mp4",
-            ),
-            1,
-        ))
-        .unwrap()
-        .unwrap();
-    assert_eq!(runtime.block_on(ended(&mut events, task.id)), Status::Done);
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            Some(key("0")),
+            Some(key("1")),
+            Container::Mp4,
+            "mp4",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
     let output = std::fs::read(folder.join("两路.mp4")).unwrap();
     assert_eq!(&output[4..8], b"ftyp");
-    let done = service.task(task.id).unwrap();
+    let done = service.task(id).unwrap();
     assert!(done.result.unwrap().resolution.is_some());
     assert!(!folder.join("两路.mp4.hsdl").exists());
 }
@@ -360,21 +344,18 @@ fn a_refused_link_is_resolved_again() {
     for (name, refusals, pages) in [("once", 1, 2), ("always", usize::MAX, 4)] {
         let (base, seen) = runtime.block_on(start_page_refusing(refusals));
         let folder = dir.join(name);
-        let task = runtime
-            .block_on(service.create(
-                web_draft(
-                    &base,
-                    folder.clone(),
-                    Some(key("0")),
-                    None,
-                    Container::Original,
-                    "ts",
-                ),
-                1,
-            ))
-            .unwrap()
-            .unwrap();
-        let status = runtime.block_on(ended(&mut events, task.id));
+        let id = create(
+            &service,
+            web_draft(
+                &base,
+                folder.clone(),
+                Some(key("0")),
+                None,
+                Container::Original,
+                "ts",
+            ),
+        );
+        let status = runtime.block_on(ended(&mut events, id));
         assert_eq!(seen.load(Ordering::SeqCst), pages, "{name}");
         match (name, status) {
             ("once", Status::Done) => {
@@ -401,21 +382,18 @@ fn a_format_not_recognized_fails_the_task_instead_of_taking_another() {
     let mut shifted = key("0");
     shifted.language = Some("ja".to_owned());
     for (name, format) in [("gone", key("9")), ("shifted", shifted)] {
-        let task = runtime
-            .block_on(service.create(
-                web_draft(
-                    &base,
-                    dir.join(name),
-                    Some(format),
-                    None,
-                    Container::Original,
-                    "ts",
-                ),
-                1,
-            ))
-            .unwrap()
-            .unwrap();
-        match runtime.block_on(ended(&mut events, task.id)) {
+        let id = create(
+            &service,
+            web_draft(
+                &base,
+                dir.join(name),
+                Some(format),
+                None,
+                Container::Original,
+                "ts",
+            ),
+        );
+        match runtime.block_on(ended(&mut events, id)) {
             Status::Failed(failure) => {
                 assert_eq!(failure.kind, FailureKind::WebChanged, "{name}");
                 assert!(failure.kind.retry_helps());
@@ -433,7 +411,6 @@ fn web_tasks_take_only_cookies() {
     let root = dir.join("components");
     lay_out(&root);
     let service = service(&dir, root);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut draft = web_draft(
         &Url::parse("http://127.0.0.1:9/").unwrap(),
         dir.join("out"),
@@ -444,14 +421,12 @@ fn web_tasks_take_only_cookies() {
     );
     let mut tabbed = draft.clone();
     draft.headers.push(("Referer".to_owned(), "x".to_owned()));
-    let refused = runtime.block_on(service.create(draft, 1)).unwrap();
-    assert!(matches!(refused, Err(Error::InvalidInput(_))));
+    assert!(matches!(refused(&service, draft), Error::InvalidInput(_)));
     // Cookie 的值同换请求头时一样校验（制表符会让 cookies.txt 错列）
     tabbed
         .headers
         .push(("Cookie".to_owned(), "a=b\tc".to_owned()));
-    let refused = runtime.block_on(service.create(tabbed, 1)).unwrap();
-    assert!(matches!(refused, Err(Error::InvalidInput(_))));
+    assert!(matches!(refused(&service, tabbed), Error::InvalidInput(_)));
 }
 
 /// 扩展名拼进文件名：输出的与各路的只能是字母与数字。
@@ -461,7 +436,6 @@ fn web_extensions_other_than_letters_and_digits_are_refused() {
     let root = dir.join("components");
     lay_out(&root);
     let service = service(&dir, root);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = Url::parse("http://127.0.0.1:9/").unwrap();
     let mut traversal = key("0");
     traversal.ext = Some("../x".to_owned());
@@ -474,8 +448,10 @@ fn web_extensions_other_than_letters_and_digits_are_refused() {
             Container::Original,
             ext,
         );
-        let refused = runtime.block_on(service.create(draft, 1)).unwrap();
-        assert!(matches!(refused, Err(Error::InvalidInput(_))), "{ext}");
+        assert!(
+            matches!(refused(&service, draft), Error::InvalidInput(_)),
+            "{ext}"
+        );
     }
 }
 
@@ -495,12 +471,12 @@ fn a_stopped_merging_task_switches_to_matroska() {
         (Some(key("0")), None, Container::Original, "ts"),
     ] {
         let draft = web_draft(&base, dir.join("out"), video, audio, container, ext);
-        let task = runtime.block_on(service.create(draft, 1)).unwrap().unwrap();
+        let id = create(&service, draft);
         assert!(matches!(
-            runtime.block_on(ended(&mut events, task.id)),
+            runtime.block_on(ended(&mut events, id)),
             Status::Failed(_)
         ));
-        ids.push(task.id);
+        ids.push(id);
     }
     let switched = service.switch_web_to_matroska(ids[0]).unwrap();
     let web = switched.spec.web().unwrap();
@@ -530,27 +506,21 @@ fn a_stopped_task_reports_what_it_has_saved() {
         Container::Mp4,
         "mp4",
     );
-    let task = runtime.block_on(service.create(draft, 1)).unwrap().unwrap();
+    let id = create(&service, draft);
     assert!(matches!(
-        runtime.block_on(ended(&mut events, task.id)),
+        runtime.block_on(ended(&mut events, id)),
         Status::Failed(_)
     ));
-    let work_dir = task.work_dir.clone().unwrap();
+    let work_dir = service.task(id).unwrap().work_dir.unwrap();
     assert_eq!(
-        runtime
-            .block_on(service.inspect_web(task.id))
-            .unwrap()
-            .unwrap(),
+        runtime.block_on(service.inspect_web(id)).unwrap().unwrap(),
         0
     );
     std::fs::create_dir_all(&work_dir).unwrap();
     std::fs::write(work_dir.join("video.ts"), vec![0; 100]).unwrap();
     std::fs::write(work_dir.join("audio.ts.part"), vec![0; 30]).unwrap();
     assert_eq!(
-        runtime
-            .block_on(service.inspect_web(task.id))
-            .unwrap()
-            .unwrap(),
+        runtime.block_on(service.inspect_web(id)).unwrap().unwrap(),
         130
     );
 }
@@ -567,6 +537,10 @@ fn a_pasted_page_goes_to_the_resolver_or_waits_for_the_components() {
     let page = base.join("page").unwrap();
     {
         let (service, mut events) = with_events(&dir, root);
+        assert_eq!(
+            *service.web_state().borrow(),
+            WebState::Ready("dev".to_owned())
+        );
         let mut pasted = runtime
             .block_on(service.paste(page.as_str(), &dir.join("out"), 1))
             .unwrap();

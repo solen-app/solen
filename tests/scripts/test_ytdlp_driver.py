@@ -218,7 +218,7 @@ def test_cookies_the_browser_cannot_give_fail_before_the_page_is_asked(
     error = driver.mapping(reply["error"]) or {}
     assert (error["kind"], error["reason"]) == ("cookies", "missing")
 
-    # 同时带着嗅探页的 Cookie：退出时 yt-dlp 存 cookiefile 不再把读不出的又抛一遍
+    # 同时带着任务的 Cookie：退出时 yt-dlp 存 cookiefile 不再把读不出的又抛一遍
     cookies_txt = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tFALSE\t0\tsession\tabc\n"
     [reply] = serve([{**request, "cookies": cookies_txt}], tmp_path)
     error = driver.mapping(reply["error"]) or {}

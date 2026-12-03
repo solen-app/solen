@@ -4,7 +4,7 @@
 use hs_dlx_app::{Ask, TorrentInfo};
 
 use super::choose::{self, Chip, Choosing, FileItem, Group, GroupBody, Options};
-use super::{Act, Around, Big, DiscAt, Note, Pick, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, DiscAt, Note, Pick, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -87,7 +87,7 @@ pub(super) fn scene(
             options: Options::Files(items),
             groups,
         }),
-        vec![Act::Discard { confirm: false }, start],
+        vec![DISCARD, start],
     );
     if cloud {
         scene

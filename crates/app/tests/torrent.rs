@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hs_dlx_app::{
-    Answer, Ask, CheckItem, CheckLevel, Draft, DraftKind, Error, Event, Offer, SeedEnd, Seeding,
-    Service, Stage, Status, Store, Task, TaskId, TorrentInfo, TorrentNetwork, TorrentPhase,
+    Answer, Ask, CheckItem, CheckLevel, Error, Event, MetadataProgress, Offer, SeedEnd, Seeding,
+    Service, Stage, Status, Step, Store, Task, TaskId, TorrentInfo, TorrentNetwork, TorrentPhase,
     TorrentProgress,
 };
 use hs_dlx_torrent::{
@@ -148,26 +148,48 @@ fn runtime() -> Runtime {
         .unwrap()
 }
 
-/// 磁力链接取到的续传数据。
-fn fetch(rt: &Runtime, service: &Service, uri: &str) -> Vec<u8> {
-    let fetch = service.fetch_metadata(uri.to_owned()).unwrap();
-    rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(30), fetch.resume)
-            .await
-            .expect("30 秒内没取到种子信息")
-    })
-    .unwrap()
-    .unwrap()
+/// 粘贴 `text` 建出的一个任务的编号。
+fn pasted(rt: &Runtime, service: &Service, text: &str, folder: &Path) -> TaskId {
+    let mut pasted = rt.block_on(service.paste(text, folder, 1)).unwrap();
+    match pasted.pop() {
+        Some(Ok(task)) if pasted.is_empty() => task.id,
+        other => panic!("应建出一个任务：{other:?}"),
+    }
+}
+
+/// 任务 `id` 取种子信息的进度里 `pick` 选出的第一个；不再取（取到了、停下了）时为 None。20 秒没有结果即失败。
+fn fetching<T>(
+    rt: &Runtime,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    id: TaskId,
+    mut pick: impl FnMut(&MetadataProgress) -> Option<T>,
+) -> Option<T> {
+    let waiting = async {
+        loop {
+            match events.recv().await.expect("服务还在，事件通道不会关闭") {
+                Event::Stage {
+                    id: at,
+                    stage: Some(stage),
+                } if at == id => {
+                    if let Stage::Working(Step::Metadata(progress)) = *stage
+                        && let Some(picked) = pick(&progress)
+                    {
+                        return Some(picked);
+                    }
+                }
+                Event::Ended { id: at, .. } if at == id => return None,
+                _ => {}
+            }
+        }
+    };
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), waiting).await })
+        .expect("20 秒内没等到")
 }
 
 /// 粘贴磁力链接或种子文件的地址 `uri`、存到 `folder`，等它取到种子信息、停下选文件，返回任务的编号与种子信息。
 fn paste(rt: &Runtime, service: &Service, uri: &str, folder: &Path) -> (TaskId, TorrentInfo) {
     let mut events = service.subscribe();
-    let mut pasted = rt.block_on(service.paste(uri, folder, 1)).unwrap();
-    let id = match pasted.pop() {
-        Some(Ok(task)) if pasted.is_empty() => task.id,
-        other => panic!("应建出一个任务：{other:?}"),
-    };
+    let id = pasted(rt, service, uri, folder);
     let waiting = async {
         let mut info = None;
         loop {
@@ -234,18 +256,24 @@ fn start(
     (task, info)
 }
 
+/// 磁力链接 `uri` 取到后存在 `dir` 的存储里的续传数据；任务随即放弃。
+fn fetched(rt: &Runtime, service: &Service, dir: &Path, uri: &str) -> Vec<u8> {
+    let (id, _) = paste(rt, service, uri, dir);
+    let resume = rusqlite::Connection::open(dir.join("tasks.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT pending_torrent FROM task WHERE id = ?1",
+            [id.0],
+            |row| row.get(0),
+        )
+        .unwrap();
+    rt.block_on(service.discard(id)).unwrap().unwrap();
+    resume
+}
+
 /// 种子里的全部文件。
 fn all(info: &TorrentInfo) -> Vec<i32> {
     info.files.iter().map(|file| file.index).collect()
-}
-
-fn draft(uri: &str, folder: &Path, resume: Vec<u8>, wanted: Vec<i32>) -> Draft {
-    Draft {
-        url: uri.parse().unwrap(),
-        headers: Vec::new(),
-        folder: folder.to_path_buf(),
-        kind: DraftKind::Torrent { resume, wanted },
-    }
 }
 
 /// 等到任务 `id` 停下、状态写进存储，返回它的状态；其间的进度交给 `on_progress`，它返回 true 时不再等、返回 None。
@@ -334,19 +362,9 @@ fn a_magnet_link_downloads_the_chosen_file() {
         matches!(again.as_slice(), [Err(rejected)] if matches!(*rejected.reason, Error::TorrentTaken(at) if at == task.id)),
         "{again:?}"
     );
-    // 再取同一个磁力链接的种子信息：说出占着它的任务，不加进会话
-    assert!(matches!(
-        service.fetch_metadata(uri.clone()),
-        Err(Error::TorrentTaken(at)) if at == task.id
-    ));
     rt.block_on(service.forget(task.id)).unwrap().unwrap();
 
     service.close().unwrap();
-    // 关闭后不再建 BT 会话
-    assert!(matches!(
-        service.fetch_metadata(uri.clone()),
-        Err(Error::Closed)
-    ));
     drop(service);
     let conn = rusqlite::Connection::open(&store).unwrap();
     let (port, dht): (Option<i64>, Option<Vec<u8>>) = conn
@@ -458,56 +476,67 @@ fn a_task_that_cannot_finish_keeps_what_it_has_until_discarded() {
     drop(seeder);
 }
 
-/// 新建 BT 任务时核对选的文件与请求头；种子文件读不出时报错。
+/// 选文件时核对：至少一个、都在种子里；磁力链接没有请求头。读不出的种子文件建不出任务。
 #[test]
-fn torrent_drafts_are_checked() {
-    let dir = test_dir("drafts");
+fn torrent_choices_are_checked() {
+    let dir = test_dir("choices");
     let (seeder, id) = seed(&dir.join("seed"), false, false);
     let rt = runtime();
     let (service, _events) = service(&dir.join("tasks.sqlite"));
-    let uri = magnet(&id, &seeder);
-    let resume = fetch(&rt, &service, &uri);
     let folder = dir.join("downloads");
-    for (wanted, headers) in [
-        (vec![], vec![]),
-        (vec![99], vec![]),
-        (vec![0], vec![("Cookie".to_owned(), "a=1".to_owned())]),
+    let (task, _) = paste(&rt, &service, &magnet(&id, &seeder), &folder);
+    let files = |wanted| Answer::Files {
+        wanted,
+        folder: folder.clone(),
+    };
+    for answer in [
+        files(vec![]),
+        files(vec![99]),
+        Answer::Headers(vec![("Cookie".to_owned(), "a=1".to_owned())]),
     ] {
-        let mut draft = draft(&uri, &folder, resume.clone(), wanted);
-        draft.headers = headers;
-        let created = rt.block_on(service.create(draft, 1)).unwrap();
-        assert!(
-            matches!(created, Err(Error::InvalidInput(_))),
-            "{created:?}"
-        );
+        let chosen = service.choose(task, answer);
+        assert!(matches!(chosen, Err(Error::InvalidInput(_))), "{chosen:?}");
     }
-    assert!(matches!(
-        rt.block_on(service.open_torrent_file(b"not bencode".to_vec()))
-            .unwrap(),
-        Err(Error::InvalidInput(_))
-    ));
-    assert!(service.tasks().unwrap().is_empty());
+    assert_eq!(
+        service.task(task).unwrap().status,
+        Status::Waiting(Ask::Files)
+    );
+
+    let broken = dir.join("broken.torrent");
+    std::fs::write(&broken, b"not bencode").unwrap();
+    let url = Url::from_file_path(&broken).unwrap();
+    let refused = rt
+        .block_on(service.paste(url.as_str(), &folder, 2))
+        .unwrap();
+    assert!(
+        matches!(refused.as_slice(), [Err(rejected)] if matches!(*rejected.reason, Error::InvalidInput(_))),
+        "{refused:?}"
+    );
     drop(service);
     drop(seeder);
 }
 
-/// 取种子信息时取消（释放句柄）后马上再取同一个磁力链接：加得进，不报「正在取」或「还在移除中」。
+/// 没人监听的 tracker：通告随即被拒。
+const REFUSED: &str = "http://127.0.0.1:9/announce";
+
+/// 取种子信息时放弃，马上再粘贴同一个磁力链接：加得进，不报「正在取」或「还在移除中」。
 #[test]
-fn a_cancelled_fetch_can_be_retried_at_once() {
+fn a_discarded_magnet_can_be_pasted_again_at_once() {
     let dir = test_dir("refetch");
     let rt = runtime();
-    let (service, _events) = service(&dir.join("tasks.sqlite"));
-    // 没有节点、不补 tracker：一直取不到
-    let uri = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    // 系统代理可能不放过回环地址
+    service.set_proxy(&Proxy::Direct).unwrap();
+    // 没有节点：一直取不到
+    let uri = format!("magnet:?xt=urn:btih:{}&tr={REFUSED}", "ab".repeat(20));
     for round in 0..10 {
-        let mut fetch = service.fetch_metadata(uri.clone()).unwrap();
-        // 第一次报进度时已加进会话
-        let added = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), fetch.progress.changed()).await
+        let id = pasted(&rt, &service, &uri, &dir);
+        // 报了 tracker 的错即已加进会话
+        let added = fetching(&rt, &mut events, id, |progress| {
+            progress.tracker_error.clone()
         });
-        assert!(matches!(added, Ok(Ok(()))), "第 {round} 次没加进会话");
-        // 下一轮随即再取
-        drop(fetch);
+        assert!(added.is_some(), "第 {round} 次没加进会话");
+        rt.block_on(service.discard(id)).unwrap().unwrap();
     }
     drop(service);
 }
@@ -688,28 +717,19 @@ fn the_part_file_stays_for_seeding_until_the_task_is_forgotten() {
 /// 种子信息时报它连不上。
 #[test]
 fn a_tracker_error_is_shown_while_no_peer_has_connected() {
-    // 本机这个端口没人监听：通告随即被拒
-    let refused = "http://127.0.0.1:9/announce";
     let rt = runtime();
-    let (service, _events) = service(&test_dir("tracker-error").join("tasks.sqlite"));
+    let dir = test_dir("tracker-error");
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
     // 系统代理可能不放过回环地址
     service.set_proxy(&Proxy::Direct).unwrap();
-    let uri = format!("magnet:?xt=urn:btih:5123456789abcdef0123456789abcdef01234567&tr={refused}");
-    let mut fetch = service.fetch_metadata(uri).unwrap();
-    let shown = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                if let Some(error) = fetch.progress.borrow_and_update().tracker_error.clone() {
-                    return error;
-                }
-                fetch.progress.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("20 秒内没报 tracker 出错")
-    });
-    assert!(shown.starts_with(&format!("{refused}：")), "{shown}");
-    assert_eq!(fetch.progress.borrow().peers, 0);
+    let uri = format!("magnet:?xt=urn:btih:5123456789abcdef0123456789abcdef01234567&tr={REFUSED}");
+    let id = pasted(&rt, &service, &uri, &dir);
+    let (shown, peers) = fetching(&rt, &mut events, id, |progress| {
+        Some((progress.tracker_error.clone()?, progress.peers))
+    })
+    .expect("没人给种子信息，一直在取");
+    assert!(shown.starts_with(&format!("{REFUSED}：")), "{shown}");
+    assert_eq!(peers, 0);
 }
 
 /// 测试的 tracker：在回环地址上的 HTTP 服务，`/list` 为只有它自己的公共 tracker 列表，`/announce` 回一个节点（建时
@@ -807,7 +827,7 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
     service.set_proxy(&Proxy::Direct).unwrap();
 
     let uri = format!("magnet:?xt=urn:btih:{id}");
-    let resume = fetch(&rt, &service, &uri);
+    let resume = fetched(&rt, &service, &dir, &uri);
     assert!(public.announced(&id));
     let contains = |data: &[u8], text: &str| data.windows(text.len()).any(|w| w == text.as_bytes());
     assert!(
@@ -838,9 +858,10 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
     let own = Tracker::start(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
     let (tracked_seeder, tracked_id) = seed(&dir.join("tracked-seed"), false, true);
     own.point_to(&tracked_seeder);
-    let tracked = fetch(
+    let tracked = fetched(
         &rt,
         &service,
+        &dir,
         &format!("magnet:?xt=urn:btih:{tracked_id}&tr={}", own.announce),
     );
     assert!(
@@ -866,16 +887,11 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
         },
     );
     own.point_to(&private_seeder);
-    let (resume, info) = rt
-        .block_on(service.open_torrent_file(torrent.clone()))
-        .unwrap()
-        .unwrap();
-    assert!(info.private);
-    drop(resume);
     let file = dir.join("private.torrent");
     std::fs::write(&file, &torrent).unwrap();
     let url = Url::from_file_path(&file).unwrap();
-    let (task, _) = start(&rt, &service, url.as_str(), &dir.join("downloads"), all);
+    let (task, info) = start(&rt, &service, url.as_str(), &dir.join("downloads"), all);
+    assert!(info.private);
     assert_eq!(task.spec.url, url);
     assert_eq!(
         rt.block_on(until(&mut events, task.id, |_| false)),
@@ -888,11 +904,14 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
         !public.announced(&private_id),
         "私有种子的信息哈希通告给了公共 tracker"
     );
-    // 再打开同一个种子文件：读出时即说出占着它的任务
-    assert!(matches!(
-        rt.block_on(service.open_torrent_file(torrent)).unwrap(),
-        Err(Error::TorrentTaken(at)) if at == task.id
-    ));
+    // 再粘贴同一个种子文件：读出时即说出占着它的任务
+    let again = rt
+        .block_on(service.paste(url.as_str(), &dir.join("downloads"), 2))
+        .unwrap();
+    assert!(
+        matches!(again.as_slice(), [Err(rejected)] if matches!(*rejected.reason, Error::TorrentTaken(at) if at == task.id)),
+        "{again:?}"
+    );
     drop(service);
     drop(seeder);
     drop(private_seeder);
@@ -1046,38 +1065,26 @@ impl Socks {
     }
 }
 
-/// 取 `uri` 的种子信息，等到报出含 `wanted` 的 BT 代理的问题（最多 20 秒；之前报的别的问题，如 libtorrent 自己连代理
-/// 出的错，跳过）。代理的问题由后台的探测记下，取到种子信息比它还早时这一次一回也没报：再取一次。超时还没报时为
-/// 最后报的问题（没报过为 None）。
-fn proxy_problem(
-    rt: &Runtime,
-    service: &Service,
-    uri: &str,
-    wanted: &str,
-) -> Result<String, Option<String>> {
+/// 取 `uri` 的种子信息，等到报出含 `wanted` 的 BT 代理的问题（之前报的别的问题，如 libtorrent 自己连代理出的错，
+/// 跳过）。代理的问题由后台的探测记下，取到种子信息比它还早时这一次一回也没报：放弃了再取一次，最多 20 秒。
+fn reports_proxy_problem(rt: &Runtime, service: &Service, uri: &str, folder: &Path, wanted: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut last = None;
-    rt.block_on(async {
-        let found = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let fetch = service.fetch_metadata(uri.to_owned()).unwrap();
-                let mut progress = fetch.progress;
-                let _resume = fetch.resume;
-                loop {
-                    if let Some(problem) = progress.borrow_and_update().proxy_problem.clone() {
-                        if problem.contains(wanted) {
-                            return problem;
-                        }
-                        last = Some(problem);
-                    }
-                    if progress.changed().await.is_err() {
-                        break;
-                    }
-                }
-            }
-        })
-        .await;
-        found.map_err(|_| last)
-    })
+    while Instant::now() < deadline {
+        let mut events = service.subscribe();
+        let id = pasted(rt, service, uri, folder);
+        let found = fetching(rt, &mut events, id, |progress| {
+            last = progress.proxy_problem.clone().or(last.take());
+            last.as_ref()
+                .is_some_and(|problem| problem.contains(wanted))
+                .then_some(())
+        });
+        rt.block_on(service.discard(id)).unwrap().unwrap();
+        if found.is_some() {
+            return;
+        }
+    }
+    panic!("没报出「{wanted}」：{last:?}");
 }
 
 /// BT 经 SOCKS5 代理：磁力链接连做种的一方经代理转发（TCP 与 uTP 都经它），取到种子信息；HTTP 代理不收。代理连不上、
@@ -1097,8 +1104,10 @@ fn torrents_connect_through_the_socks_proxy() {
     let socks = Socks::start(true);
     service.set_torrent_proxy(Some(socks.url())).unwrap();
     assert_eq!(service.settings().unwrap().torrent_proxy, Some(socks.url()));
-    let resume = fetch(&rt, &service, &magnet(&id, &seeder));
-    assert_eq!(TorrentInfo::of(&resume).unwrap().info_hash, id.as_str());
+    let uri = magnet(&id, &seeder);
+    let (task, info) = paste(&rt, &service, &uri, &dir);
+    assert_eq!(info.info_hash, id.as_str());
+    rt.block_on(service.discard(task)).unwrap().unwrap();
     let through =
         |seen: &Mutex<Vec<std::net::SocketAddr>>| seen.lock().unwrap().contains(&seeder_at);
     assert!(
@@ -1106,7 +1115,8 @@ fn torrents_connect_through_the_socks_proxy() {
         "没经代理连做种的一方"
     );
     // 会话刚建起时 UDP 转发还没谈好，第一次连节点的 uTP 发不出去、改走 TCP；再取一次时 uTP 经代理的 UDP 转发
-    fetch(&rt, &service, &magnet(&id, &seeder));
+    let (task, _) = paste(&rt, &service, &uri, &dir);
+    rt.block_on(service.discard(task)).unwrap().unwrap();
     assert!(
         through(&socks.relayed),
         "uTP 没经代理转发：{:?}",
@@ -1116,15 +1126,13 @@ fn torrents_connect_through_the_socks_proxy() {
     // 不转发 UDP 的代理
     let tcp_only = Socks::start(false);
     service.set_torrent_proxy(Some(tcp_only.url())).unwrap();
-    let problem = proxy_problem(&rt, &service, &magnet(&id, &seeder), "不转发 UDP");
-    assert!(problem.is_ok(), "没报出代理不转发 UDP：{problem:?}");
+    reports_proxy_problem(&rt, &service, &uri, &dir, "不转发 UDP");
 
     // 连不上的代理：端口上没人
     let closed = tcp_only.url();
     drop(tcp_only);
     service.set_torrent_proxy(Some(closed)).unwrap();
-    let problem = proxy_problem(&rt, &service, &magnet(&id, &seeder), "连不上代理");
-    assert!(problem.is_ok(), "没报出代理连不上：{problem:?}");
+    reports_proxy_problem(&rt, &service, &uri, &dir, "连不上代理");
     drop(service);
     drop(seeder);
 }

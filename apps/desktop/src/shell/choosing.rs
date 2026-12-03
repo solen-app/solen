@@ -5,6 +5,7 @@ use gpui_kit::{Context, PathPromptOptions, Window};
 use hs_dlx_app::{Answer, Status, TaskId};
 
 use super::Shell;
+use super::operations::resumes_after_headers;
 use crate::stage::{self, Pick, Picks};
 
 impl Shell {
@@ -93,24 +94,18 @@ impl Shell {
         }
     }
 
-    /// 存下请求头面板里的请求头：等用户的任务换上它们从头准备，停着的任务存下、`resume` 时接着跑。面板里还没按回车的
+    /// 存下请求头面板里的请求头：等用户的任务换上它们从头准备，停着的任务存下，改了可能就成的接着跑。面板里还没按回车的
     /// 一条加不进去时什么也不做（原因显示在面板里）。
-    pub(super) fn save_stage_headers(
-        &mut self,
-        resume: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn save_stage_headers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, _)) = &self.editing_headers else {
             return;
         };
         let id = *id;
-        let waiting = self
-            .tasks
-            .read(cx)
-            .row(id)
-            .is_some_and(|row| matches!(row.task.status, Status::Waiting(_)));
-        if !waiting {
+        let Some(row) = self.tasks.read(cx).row(id) else {
+            return;
+        };
+        if !matches!(row.task.status, Status::Waiting(_)) {
+            let resume = resumes_after_headers(row);
             self.save_headers(resume, window, cx);
             return;
         }

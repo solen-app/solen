@@ -13,15 +13,15 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hs_dlx_app::web::{Choice, Preference, VideoCodec};
+use hs_dlx_app::web::{Preference, VideoCodec};
 use hs_dlx_app::ytdlp::{Bundle, Bundled, Channel, Sources};
 use hs_dlx_app::{
-    CloudProgress, CloudProvider, Draft, DraftKind, Event, Events, OutputKind, ProxyProtocol,
-    ProxyWanted, Resolved, Service, Status, Store, TaskId, TorrentInfo, TorrentNetwork, WebConfig,
-    WebProgress, WebState,
+    Answer, CloudProgress, CloudProvider, Event, Events, FailureKind, Offer, OutputKind,
+    ProxyProtocol, ProxyWanted, Recognized, Resolved, Service, Stage, Status, Store, TaskId,
+    TorrentNetwork, WebConfig, WebProgress, WebState,
 };
 use hs_m3u8_core::hls::{AudioChoice, Preference as TrackPreference};
-use hs_m3u8_core::{Proxy, Resource, Source, Url};
+use hs_m3u8_core::{Proxy, Url};
 use tokio::runtime::Runtime;
 
 /// Blender 基金会的 Big Buck Bunny（CC BY 3.0），约 10 分钟。
@@ -60,7 +60,7 @@ struct Rig {
 }
 
 impl Rig {
-    /// 名为 `name` 的一项：清掉上次留下的，建服务，代理照系统设置。
+    /// 名为 `name` 的一项：清掉上次留下的，建服务，代理照系统设置，没有要选的任务也先停下确认。
     fn new(name: &str) -> Rig {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join("acceptance")
@@ -83,6 +83,7 @@ impl Rig {
         )
         .unwrap();
         service.set_proxy(&Proxy::System).unwrap();
+        service.set_confirm_before_start(true).unwrap();
         Rig {
             dir,
             service,
@@ -127,26 +128,50 @@ impl Rig {
         })
     }
 
-    /// 照桌面端新建任务的走法解析网页 `url`：先认出它是网页（[`Service::identify`]），再交给 yt-dlp。
-    fn resolve(&self, url: &str) -> Resolved {
-        let parsed = Url::parse(url).unwrap();
-        let identified = self.service.identify(Source::new(parsed.clone())).unwrap();
-        match self.within(RESOLVE, "认出地址", identified).unwrap() {
-            Ok(Resource::Page { .. }) => {}
-            other => panic!("{url} 应认出为网页：{other:?}"),
+    /// 粘贴 `link`，返回任务的编号；没有要选的也先停下确认（见 [`Rig::new`]）。
+    fn paste(&self, link: &str, folder: &Path) -> TaskId {
+        let mut pasted = self
+            .runtime
+            .block_on(self.service.paste(link, folder, 1))
+            .unwrap();
+        match pasted.pop() {
+            Some(Ok(task)) if pasted.is_empty() => task.id,
+            other => panic!("应建出一个任务：{other:?}"),
         }
-        let handle = self.service.resolve(parsed, &[]).unwrap();
-        self.within(RESOLVE, "解析", handle)
-            .unwrap()
-            .unwrap_or_else(|error| panic!("解析 {url} 失败：{error}"))
     }
 
-    fn create(&self, draft: Draft) -> TaskId {
-        let handle = self.service.create(draft, 1);
-        self.runtime.block_on(handle).unwrap().unwrap().id
+    /// 粘贴 `link`，等它准备好、停下等选择，返回任务的编号与可选项。
+    fn offer(&self, link: &str) -> (TaskId, Offer) {
+        let mut events = self.service.subscribe();
+        let id = self.paste(link, &self.out());
+        let mut last = None;
+        let status = self.runtime.block_on(async {
+            tokio::time::timeout(RESOLVE, async {
+                loop {
+                    match events.recv().await.expect("服务还在，事件通道不会关闭") {
+                        Event::Stage { id: at, stage } if at == id => last = stage,
+                        Event::Ended { id: at, status, .. } if at == id => return status,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+        });
+        match (status, last.map(|stage| *stage)) {
+            (Ok(Status::Waiting(_)), Some(Stage::Asking(offer))) => (id, offer),
+            other => panic!("{link} 没准备好：{other:?}"),
+        }
     }
 
-    /// 等任务 `id` 停下，返回状态；`watch` 看着途中的每个事件，返回 true 时暂停任务。
+    /// 粘贴网页 `url`，等它解析出画质。
+    fn resolve(&self, url: &str) -> (TaskId, Resolved) {
+        match self.offer(url) {
+            (id, Offer::WebQuality(resolved)) => (id, *resolved),
+            (_, other) => panic!("{url} 应解析出画质：{other:?}"),
+        }
+    }
+
+    /// 等任务 `id` 停下（停下等选择的不算），返回状态；`watch` 看着途中的每个事件，返回 true 时暂停任务。
     fn ended(&mut self, id: TaskId, mut watch: impl FnMut(&Event) -> bool) -> Status {
         let (service, events) = (&self.service, &mut self.events);
         self.runtime.block_on(async {
@@ -160,6 +185,7 @@ impl Rig {
                         ..
                     } = &event
                         && *at == id
+                        && !matches!(status, Status::Waiting(_))
                     {
                         assert!(unsaved.is_none(), "没写进存储：{unsaved:?}");
                         return status.clone();
@@ -202,30 +228,13 @@ fn bundle() -> Bundle {
     }
 }
 
-/// 解析出的选项里高度不超过 `height`、有视频的最高的一档（选项高的在前）。
-fn at_most(resolved: &Resolved, height: u32) -> &Choice {
+/// 解析出的选项里高度不超过 `height`、有视频的最高的一档的下标（选项高的在前）。
+fn at_most(resolved: &Resolved, height: u32) -> usize {
     resolved
         .choices
         .iter()
-        .find(|choice| choice.video.is_some() && choice.height.is_some_and(|h| h <= height))
+        .position(|choice| choice.video.is_some() && choice.height.is_some_and(|h| h <= height))
         .unwrap_or_else(|| panic!("没有不超过 {height} 的画质：{:?}", resolved.choices))
-}
-
-fn web_draft(url: &str, resolved: &Resolved, choice: &Choice, folder: PathBuf) -> Draft {
-    Draft {
-        url: Url::parse(url).unwrap(),
-        headers: Vec::new(),
-        folder,
-        kind: DraftKind::Web {
-            title: resolved.info.title.clone(),
-            extractor: resolved.info.extractor.clone(),
-            video_id: resolved.info.id.clone(),
-            video: choice.video.clone(),
-            audio: choice.audio.clone(),
-            container: choice.container,
-            ext: choice.ext.clone(),
-        },
-    }
 }
 
 /// `folder` 里唯一的文件。
@@ -304,7 +313,7 @@ fn components_install_update_roll_back_and_reinstall() {
     let reinstalled = rig.web_changed(|service| service.install_web().unwrap());
     assert_eq!(reinstalled, stable);
     // 重装后照样解析得了
-    let resolved = rig.resolve(YOUTUBE);
+    let (_, resolved) = rig.resolve(YOUTUBE);
     assert!(!resolved.choices.is_empty());
 }
 
@@ -314,10 +323,16 @@ fn components_install_update_roll_back_and_reinstall() {
 fn youtube_downloads_pauses_resumes_and_plays() {
     let mut rig = Rig::new("youtube");
     rig.install();
-    let resolved = rig.resolve(YOUTUBE);
-    let choice = at_most(&resolved, 360).clone();
-    println!("{}：选 {:?}", resolved.info.title, choice.height);
-    let id = rig.create(web_draft(YOUTUBE, &resolved, &choice, rig.out()));
+    let (id, resolved) = rig.resolve(YOUTUBE);
+    let choice = at_most(&resolved, 360);
+    println!(
+        "{}：选 {:?}",
+        resolved.info.title, resolved.choices[choice].height
+    );
+    let folder = rig.out();
+    rig.service
+        .choose(id, Answer::Web { choice, folder })
+        .unwrap();
     let paused = rig.ended(id, |event| {
         matches!(event, Event::WebProgress { progress, .. }
             if matches!(**progress, WebProgress::Fetching { bytes, total: Some(total), .. } if bytes * 4 >= total))
@@ -329,7 +344,7 @@ fn youtube_downloads_pauses_resumes_and_plays() {
     plays(&only_file(&rig.out()), duration);
 
     rig.service.set_web_preference(Preference::Quality).unwrap();
-    let best = rig.resolve(YOUTUBE).choices[0].clone();
+    let best = rig.resolve(YOUTUBE).1.choices[0].clone();
     println!("画质优先：{:?} {:?}", best.height, best.video_codec);
     assert!(matches!(
         best.video_codec,
@@ -349,7 +364,7 @@ fn an_outdated_yt_dlp_is_updated_when_youtube_changes_its_player() {
         assert_eq!(changed, version);
     }
     assert_eq!(rig.service.web_previous().as_deref(), Some(OLDER));
-    let resolved = rig.resolve(YOUTUBE);
+    let (_, resolved) = rig.resolve(YOUTUBE);
     println!("换上 {latest} 后：{} 档", resolved.choices.len());
     assert!(!resolved.choices.is_empty());
     assert_eq!(resolved.freshness, None);
@@ -364,16 +379,20 @@ fn bilibili_downloads_over_a_direct_connection() {
     let mut rig = Rig::new("bilibili");
     rig.install();
     rig.service.set_proxy(&Proxy::Direct).unwrap();
-    let resolved = rig.resolve(BILIBILI);
+    let (id, resolved) = rig.resolve(BILIBILI);
     let choice = resolved
         .choices
         .iter()
-        .rev()
-        .find(|choice| choice.video.is_some())
-        .expect("有视频的画质")
-        .clone();
-    println!("{}：选 {:?}", resolved.info.title, choice.height);
-    let id = rig.create(web_draft(BILIBILI, &resolved, &choice, rig.out()));
+        .rposition(|choice| choice.video.is_some())
+        .expect("有视频的画质");
+    println!(
+        "{}：选 {:?}",
+        resolved.info.title, resolved.choices[choice].height
+    );
+    let folder = rig.out();
+    rig.service
+        .choose(id, Answer::Web { choice, folder })
+        .unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);
     plays(
         &only_file(&rig.out()),
@@ -381,23 +400,20 @@ fn bilibili_downloads_over_a_direct_connection() {
     );
 }
 
-/// 直连解析在本地网络被拦的网站：说改走代理。
+/// 直连下在本地网络被拦的网站：以网络失败停下，还没定下。
 #[test]
 #[ignore = "要联网，由 make acceptance 跑"]
-fn a_blocked_site_over_a_direct_connection_says_use_a_proxy() {
-    let rig = Rig::new("blocked");
-    rig.install();
+fn a_blocked_site_over_a_direct_connection_fails_as_a_network_error() {
+    let mut rig = Rig::new("blocked");
     rig.service.set_proxy(&Proxy::Direct).unwrap();
-    let handle = rig
-        .service
-        .resolve(Url::parse(BLOCKED).unwrap(), &[])
-        .unwrap();
-    let error = rig
-        .within(RESOLVE, "解析", handle)
-        .unwrap()
-        .expect_err("直连应被拦");
-    println!("{error}");
-    assert!(error.to_string().contains("改走代理"), "{error}");
+    let id = rig.paste(BLOCKED, &rig.out());
+    match rig.ended(id, |_| false) {
+        Status::Failed(failure) => {
+            println!("{}", failure.message);
+            assert_eq!(failure.kind, FailureKind::Network);
+        }
+        other => panic!("直连应被拦：{other:?}"),
+    }
 }
 
 /// 只填端口：下载代理认出协议，BT 代理认出 SOCKS5 并记下。
@@ -430,33 +446,25 @@ fn a_proxy_given_only_by_its_port_is_identified() {
 #[ignore = "要联网，由 make acceptance 跑"]
 fn an_hls_stream_downloads_and_plays() {
     let mut rig = Rig::new("hls");
-    let mut source = Source::new(Url::parse(HLS).unwrap());
-    source.http.proxy = Proxy::System;
-    let probe = rig
-        .runtime
-        .block_on(rig.service.probe(source).unwrap())
-        .unwrap()
-        .unwrap();
+    let (id, offer) = rig.offer(HLS);
+    let Offer::Quality(probe) = offer else {
+        panic!("应停下选画质：{offer:?}");
+    };
     let master = probe.master.as_ref().expect("是主播放列表");
     let lowest = master
         .variants
         .iter()
         .min_by_key(|variant| variant.bandwidth.unwrap_or(u64::MAX))
         .unwrap();
-    let id = rig.create(Draft {
-        url: Url::parse(HLS).unwrap(),
-        headers: Vec::new(),
-        folder: rig.out(),
-        kind: DraftKind::Hls {
-            title: None,
-            preference: TrackPreference {
-                variant: lowest.choice(),
-                audio: AudioChoice::Default,
-            },
-            output: OutputKind::Mp4,
-            live: false,
+    let answer = Answer::Hls {
+        preference: TrackPreference {
+            variant: lowest.choice(),
+            audio: AudioChoice::Default,
         },
-    });
+        output: OutputKind::Mp4,
+        folder: rig.out(),
+    };
+    rig.service.choose(id, answer).unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);
     let (duration, kinds) = ffprobe(&only_file(&rig.out()));
     println!("{duration:.1} 秒，{kinds:?}");
@@ -464,7 +472,7 @@ fn an_hls_stream_downloads_and_plays() {
 }
 
 /// 磁力链接：取到种子信息，下完全部文件，大小对得上。设了 `HS_DLX_ACCEPT_PROXY_PORT` 时 BT 经本机的 SOCKS5 代理（中国
-/// 大陆直连多半找不到节点）；取不到种子信息时打出连着的节点数与 tracker 的错误。
+/// 大陆直连多半找不到节点）。
 #[test]
 #[ignore = "要联网，由 make acceptance 跑"]
 fn a_magnet_link_downloads() {
@@ -473,25 +481,16 @@ fn a_magnet_link_downloads() {
         let proxy = Url::parse(&format!("socks5h://127.0.0.1:{port}")).unwrap();
         rig.service.set_torrent_proxy(Some(proxy)).unwrap();
     }
-    let fetch = rig.service.fetch_metadata(DEBIAN.to_owned()).unwrap();
-    let progress = fetch.progress.clone();
-    let resume = rig.runtime.block_on(async {
-        tokio::time::timeout(RESOLVE, fetch.resume)
-            .await
-            .unwrap_or_else(|_| panic!("取种子信息超时：{:?}", *progress.borrow()))
-    });
-    let resume = resume.unwrap().unwrap();
-    let info = TorrentInfo::of(&resume).unwrap();
+    let (id, offer) = rig.offer(DEBIAN);
+    let (Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info))) = offer else {
+        panic!("应取到种子信息：{offer:?}");
+    };
     println!("{}：{} 个文件", info.name, info.files.len());
-    let id = rig.create(Draft {
-        url: Url::parse(DEBIAN).unwrap(),
-        headers: Vec::new(),
+    let answer = Answer::Files {
+        wanted: info.files.iter().map(|file| file.index).collect(),
         folder: rig.out(),
-        kind: DraftKind::Torrent {
-            resume,
-            wanted: info.files.iter().map(|file| file.index).collect(),
-        },
-    });
+    };
+    rig.service.choose(id, answer).unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);
     for file in &info.files {
         let size = std::fs::metadata(rig.out().join(&file.path)).unwrap().len();
@@ -514,16 +513,8 @@ fn pikpak_offline_fetches_and_discards() {
         login.url, login.user_code
     );
     rig.within(LOGIN, "等登录", login.done).unwrap().unwrap();
-    let cloud = |magnet: &str, folder: PathBuf| Draft {
-        url: Url::parse(magnet).unwrap(),
-        headers: Vec::new(),
-        folder,
-        kind: DraftKind::Cloud {
-            provider: CloudProvider::PikPak,
-        },
-    };
-
-    let id = rig.create(cloud(SINTEL, rig.out()));
+    let id = rig.paste(SINTEL, &rig.out());
+    rig.service.offload(id, CloudProvider::PikPak).unwrap();
     let mut remote = false;
     assert_eq!(
         rig.ended(id, |event| {
@@ -543,7 +534,8 @@ fn pikpak_offline_fetches_and_discards() {
 
     let dropped = rig.dir.join("dropped");
     std::fs::create_dir_all(&dropped).unwrap();
-    let id = rig.create(cloud(BIG_BUCK_BUNNY, dropped.clone()));
+    let id = rig.paste(BIG_BUCK_BUNNY, &dropped);
+    rig.service.offload(id, CloudProvider::PikPak).unwrap();
     let paused = rig.ended(id, |event| {
         matches!(event, Event::CloudProgress { progress, .. }
             if matches!(**progress, CloudProgress::Fetching { done, ref file, .. } if done + file.bytes > 0))

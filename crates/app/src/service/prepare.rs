@@ -23,11 +23,12 @@ use super::{Control, Ending, Event, Resolved, Run, RunningGuard, Shared, WebStat
 use crate::intake::{self, Intake};
 use crate::page::{Check, Found};
 use crate::store::{self, NewPending};
+use crate::task::{Draft, DraftKind};
 use crate::web::no_choice_reason;
 use crate::{
-    Ask, CloudProvider, Draft, DraftKind, Error, Expected, Failure, FailureKind, MetadataProgress,
-    OutputKind, PageAsk, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, WebSpec,
-    maybe_a_page, naming, torrent,
+    Ask, CloudProvider, Error, Expected, Failure, FailureKind, MetadataProgress, OutputKind,
+    PageAsk, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, WebSpec, maybe_a_page, naming,
+    torrent,
 };
 
 /// 准备中的任务此刻在做哪一步。

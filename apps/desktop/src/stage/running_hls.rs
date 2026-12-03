@@ -4,7 +4,7 @@
 use hs_dlx_scene::Mode;
 use hs_m3u8_core::Stage;
 
-use super::{Around, Big, Readout, Scene, running_acts, stats, steps, tone};
+use super::{Around, Big, Readout, Scene, stats, steps, tone};
 use crate::format;
 use crate::tasks::{Amount, Output, Row};
 
@@ -29,6 +29,15 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             |(_, count)| format!("已写 {} / {} 个文件 · 不联网", count.done, count.total),
         );
         (last, Big::percent(written), line, written)
+    } else if row.task.write_only {
+        // 核心报出进度之前按停下时知道的
+        let recorded = amount.duration.max(row.recorded_before_writing);
+        (
+            "准备写出",
+            super::stopped::time(recorded),
+            "不联网，写出已录的内容".to_owned(),
+            0.,
+        )
     } else if stage == Stage::Preparing || amount.total == 0 {
         ("下载中", Big::none(), "拉取播放列表".to_owned(), 0.)
     } else {
@@ -70,26 +79,26 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         vec![stats::saved_to(row, around)]
     };
     Scene {
-        readout: Readout {
-            state: state.into(),
-            tone: tone(),
-            big,
-            line,
-        },
-        mode: Mode::Downloading {
-            progress: fraction,
-            speed,
-        },
-        steps: steps::running(
-            row,
-            steps::sequence(&["下载", last], usize::from(written.is_some())),
-        ),
         stats,
-        notes: Vec::new(),
-        diagnose: false,
-        disc: super::DiscAt::STAGE,
-        choosing: None,
-        acts: running_acts(),
+        ..Scene::new(
+            Readout {
+                state: state.into(),
+                tone: tone(),
+                big,
+                line,
+            },
+            Mode::Downloading {
+                progress: fraction,
+                speed,
+            },
+            steps::running(
+                row,
+                steps::sequence(
+                    &[steps::stages(row)[0], last],
+                    usize::from(written.is_some()),
+                ),
+            ),
+        )
     }
 }
 
@@ -99,16 +108,8 @@ mod tests {
     use hs_m3u8_core::{FileCount, Progress, SegmentCounts, Stage, Writing};
 
     use super::*;
+    use crate::stage::testing::around;
     use crate::tasks::sample::row;
-
-    fn around() -> Around<'static> {
-        Around {
-            now: std::time::Instant::now(),
-            unix: 0,
-            home: None,
-            pikpak: false,
-        }
-    }
 
     /// 写出时盘里按写了的文件数（向下取整，没写完不写 100%），步骤条走到写出。
     #[test]

@@ -27,9 +27,9 @@ impl std::fmt::Display for TaskId {
     }
 }
 
-/// 新建任务时用户给定的：输出路径由服务按它取（见 [`crate::Handle::create`]）。
+/// 照它把任务定下：是哪种任务、怎么下、存到哪；输出路径由服务按它取。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Draft {
+pub(crate) struct Draft {
     pub url: Url,
     /// 额外的请求头
     pub headers: Vec<(String, String)>,
@@ -38,9 +38,9 @@ pub struct Draft {
     pub kind: DraftKind,
 }
 
-/// 新建的是哪种任务，及这种任务特有的选择。
+/// 定下的是哪种任务，及这种任务特有的选择。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftKind {
+pub(crate) enum DraftKind {
     /// HLS 的点播或直播
     Hls {
         /// 视频所在网页的标题，任务的标题与主名照它取（见 [`crate::task_title`]）；None 时由地址得出
@@ -62,13 +62,12 @@ pub enum DraftKind {
     },
     /// BT：[`Draft::url`] 为磁力链接或种子文件的 `file:` 地址，没有请求头
     Torrent {
-        /// 种子的续传数据：种子文件转成的（[`crate::Handle::open_torrent_file`]）或磁力链接取到的
-        /// （[`crate::Handle::fetch_metadata`]）
+        /// 种子的续传数据：种子文件转成的或磁力链接取到的
         resume: Vec<u8>,
         /// 要下的文件（[`crate::TorrentFile::index`]），至少一个
         wanted: Vec<i32>,
     },
-    /// 云离线：[`Draft::url`] 为磁力链接，没有请求头；新建时提交给网盘（要先登录），网盘下完后取回全部文件
+    /// 云离线：[`Draft::url`] 为磁力链接，没有请求头；开始后提交给网盘（要先登录），网盘下完后取回全部文件
     Cloud { provider: CloudProvider },
     /// 网页视频（yt-dlp 解析）：[`Draft::url`] 为网页地址，请求头只能有 Cookie（解析与下载时带上）
     Web {

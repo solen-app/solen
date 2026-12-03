@@ -28,11 +28,10 @@ pub struct HeadersEditor {
 }
 
 impl HeadersEditor {
-    /// 编辑发往 `target` 的请求头 `headers`；`dropped` 为它们出自的 curl 命令里没带上的请求头名。
+    /// 编辑发往 `target` 的请求头 `headers`。
     pub fn new(
         target: Url,
         headers: Vec<(String, String)>,
-        dropped: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -62,14 +61,9 @@ impl HeadersEditor {
             headers,
             input,
             error: None,
-            dropped,
+            dropped: Vec::new(),
             _typed: typed,
         }
-    }
-
-    /// 已加入的请求头（输入框里还没加入的不算）。
-    pub fn headers(&self) -> &[(String, String)] {
-        &self.headers
     }
 
     /// 让输入框获得焦点。
@@ -95,6 +89,16 @@ impl HeadersEditor {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         Some(self.headers.clone())
+    }
+
+    /// 加入 curl 命令 `text` 里的全部请求头；加不进去时原因显示在输入框下面，返回 false。
+    pub fn paste_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if curl::is_command(text) {
+            return self.add(text);
+        }
+        self.error = Some("剪贴板中没有 curl 命令".to_owned());
+        false
     }
 
     /// 加一条「名称: 值」，或 curl 命令里的全部请求头；加不进去时记下原因，返回 false。

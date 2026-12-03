@@ -8,20 +8,22 @@ use std::rc::Rc;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, div, point, px,
+    Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, canvas, div, point, px,
     uniform_list,
 };
-use hs_dlx_app::{Answer, Check, Status, TaskId};
+use hs_dlx_app::{Check, Status, TaskId};
+use hs_dlx_scene::Mode;
 
 use super::Shell;
 use crate::backdrop;
 use crate::stage::{
-    self, Act, Choosing, DiscAt, FileItem, Group, GroupBody, Item, Options, Pick, Scene,
+    self, Choosing, DiscAt, FileItem, FileLine, Group, GroupBody, Item, Options, Pick, Scene,
+    Trouble,
 };
-use crate::tasks::Row;
+use crate::tasks::{Row, resume_label};
 use crate::ui::TITLE_HEIGHT;
-use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward};
-use crate::{format, theme};
+use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward, ring};
+use crate::{disk_access, format, theme};
 
 /// 列表一栏右边到舞台的内容的间距、舞台的内容离窗口右边多远。
 pub(super) const STAGE_GAP: f32 = 44.;
@@ -58,6 +60,13 @@ const TIER_GAP: f32 = 24.;
 const TIER_HEIGHT: f32 = 54.;
 /// 文件列表一行的高。
 const FILE_HEIGHT: f32 = 40.;
+
+/// 云离线的文件一行的高、最多露出几行。
+const CLOUD_FILE_HEIGHT: f32 = 26.;
+const CLOUD_FILES_SHOWN: usize = 4;
+/// 录制直播时的细环离圆盘边多远；断开的一处画多长（整圈为 1）。
+const GAP_RING: f32 = 8.;
+const GAP_SPAN: f32 = 0.008;
 
 /// 舞台的位置（窗口坐标，逻辑点）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,9 +117,12 @@ impl Shell {
             mode,
             disc: at,
             steps,
+            trouble,
             stats,
             notes,
+            files,
             diagnose,
+            gaps,
             choosing,
             acts,
         } = scene;
@@ -201,6 +213,9 @@ impl Shell {
                 content.push(self.groups_row(id, groups, cx).into_any_element());
             }
         }
+        if let Some(trouble) = trouble {
+            content.push(self.trouble_section(trouble, cx).into_any_element());
+        }
         if !stats.is_empty() {
             let columns = stats.len();
             content.push(widgets::stats(stats, columns).into_any_element());
@@ -219,9 +234,21 @@ impl Shell {
                     .into_any_element(),
             );
         }
+        if !files.is_empty() {
+            content.push(cloud_files(files).into_any_element());
+        }
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
             content.push(section.into_any_element());
         }
+        if let Some(gaps) = gaps {
+            placed.push(gap_ring(gaps, center, radius, cx));
+        }
+        // 正在走的一步与日冕同色
+        let now = match mode {
+            Mode::Recording { .. } => theme::live(),
+            Mode::Seeding { .. } => theme::deep(),
+            _ => theme::accent(),
+        };
         let below_top = match at {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
             DiscAt::Stage { .. } => center.1 + reach + BELOW_DISC,
@@ -236,7 +263,7 @@ impl Shell {
             .flex_col()
             .justify_end()
             .gap(px(20.))
-            .child(widgets::steps(steps, theme::accent()).flex_none())
+            .child(widgets::steps(steps, now).flex_none())
             .when(!content.is_empty(), |below| {
                 below.child(
                     div()
@@ -308,9 +335,9 @@ impl Shell {
                                 }),
                             ))
                             .child(
-                                Button::new("headers-save", "保存并重新检测", Kind::Primary)
+                                Button::new("headers-save", save_label(row), Kind::Primary)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_stage_headers(false, window, cx)
+                                        this.save_stage_headers(window, cx)
                                     })),
                             ),
                     )
@@ -323,77 +350,24 @@ impl Shell {
             .child(title(row, layout.left))
             .children(placed)
             .child(disc)
+            // 点别处收起「更多」
+            .when(self.more == Some(id), |stage| {
+                stage.child(
+                    div()
+                        .id("close-more")
+                        .absolute()
+                        .size_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.more = None;
+                            cx.notify();
+                        })),
+                )
+            })
             // 改请求头的面板盖在下半部的位置上，开着时不画下半部
             .map(|stage| match headers {
                 Some(panel) => stage.child(panel),
                 None => stage.child(below),
             })
-    }
-
-    /// 操作一行里的一个按钮。
-    fn act(&self, row: &Row, act: Act, cx: &Context<Self>) -> Button {
-        let id = row.task.id;
-        match act {
-            Act::Discard { confirm } => {
-                let confirming = confirm && self.confirm_discard == Some(id);
-                let (label, kind) = if confirming {
-                    ("再点一次：删除已下的内容", Kind::Warn)
-                } else {
-                    ("放弃任务", Kind::Text)
-                };
-                Button::new("discard", label, kind).on_click(
-                    cx.listener(move |this, _, _, cx| this.discard(id, confirming || !confirm, cx)),
-                )
-            }
-            Act::Pause => Button::new("pause", "暂停", Kind::Secondary)
-                .on_click(cx.listener(move |this, _, _, cx| this.tasks.read(cx).pause(id))),
-            Act::Offload => {
-                Button::new("offload", "交给 PikPak 云离线", Kind::Secondary).on_click(cx.listener(
-                    move |this, _, _, cx| this.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
-                ))
-            }
-            Act::Headers => {
-                let label = if row.task.spec.headers.is_empty() {
-                    "加请求头"
-                } else {
-                    "改请求头"
-                };
-                Button::new("headers", label, Kind::Text).on_click(
-                    cx.listener(move |this, _, window, cx| this.edit_headers(id, window, cx)),
-                )
-            }
-            Act::Start {
-                label,
-                detail,
-                ready,
-            } => Button::new("start", label, Kind::Primary)
-                .size(Size::Large)
-                .when_some(detail, |button, detail| button.detail(detail))
-                .disabled(!ready)
-                .on_click(cx.listener(move |this, _, _, cx| this.start_chosen(id, cx))),
-            Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.tasks.update(cx, |tasks, cx| {
-                        // 没成时原因已提示
-                        let _chosen = tasks.choose(id, Answer::OpenPage, cx);
-                    });
-                }),
-            ),
-            Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary)
-                .size(Size::Large)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.folded = None;
-                    cx.notify();
-                })),
-            Act::Reprepare => Button::new("reprepare", "重新检测", Kind::Primary).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.tasks.update(cx, |tasks, cx| {
-                        // 开始不了时原因已提示
-                        let _started = tasks.resume(id, cx);
-                    });
-                }),
-            ),
-        }
     }
 
     /// 一列可选的（各档、各条流）：选中的照「选中」的画法，朝圆盘的左边亮；不能用的写原因、点不了。
@@ -599,6 +573,30 @@ impl Shell {
             .child(rows)
     }
 
+    /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮。
+    fn trouble_section(&self, trouble: Trouble, cx: &Context<Self>) -> Div {
+        let denied = trouble.cookies && self.tasks.read(cx).cookies_denied().is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .line_height(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(trouble.reason),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(theme::ink_2())
+                    .child(trouble.advice),
+            )
+            .children(denied.then(disk_access::button).flatten())
+    }
+
     /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。
     pub(super) fn diagnosis_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
         let active = row.task.status == Status::Running || row.task.seeding;
@@ -674,6 +672,98 @@ impl Shell {
             _running: running,
         });
         cx.notify();
+    }
+}
+
+/// 云离线的文件，一行一个；多时只露出 [`CLOUD_FILES_SHOWN`] 行、在里面滚动。
+fn cloud_files(files: Vec<FileLine>) -> impl IntoElement {
+    let files = Rc::new(files);
+    let count = files.len();
+    let height = count.min(CLOUD_FILES_SHOWN) as f32 * CLOUD_FILE_HEIGHT;
+    uniform_list("cloud-files", count, move |range, _, _| {
+        range
+            .map(|index| {
+                let file = &files[index];
+                let (name, state) = if file.skipped {
+                    (theme::ink_3(), theme::warn())
+                } else if file.active {
+                    (theme::ink(), theme::accent())
+                } else {
+                    (theme::ink(), theme::ink_2())
+                };
+                div()
+                    .w_full()
+                    .h(px(CLOUD_FILE_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(name)
+                            .child(file.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::ink_2())
+                            .child(file.size.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(110.))
+                            .text_color(state)
+                            .child(file.state.clone()),
+                    )
+            })
+            .collect()
+    })
+    .h(px(height))
+    .flex_none()
+}
+
+/// 录制直播时圆盘外缘的细环：一圈一小时，断开的各处 `gaps`（0 到 1）是警告色的短弧；圆心跟着背景里日冕此刻的位置。
+fn gap_ring(gaps: Vec<f32>, center: (f32, f32), radius: f32, cx: &Context<Shell>) -> AnyElement {
+    let center =
+        backdrop::shown_disc(cx).map_or(point(px(center.0), px(center.1)), |(shown, _)| shown);
+    let radius = px(radius + GAP_RING);
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            ring::arc(bounds, 1., 0., 1., theme::alpha(theme::ink(), 0.18), window);
+            for gap in &gaps {
+                ring::arc(
+                    bounds,
+                    4.,
+                    gap - GAP_SPAN / 2.,
+                    GAP_SPAN,
+                    theme::warn(),
+                    window,
+                );
+            }
+        },
+    )
+    .absolute()
+    .left(center.x - radius)
+    .top(center.y - radius)
+    .size(radius * 2.)
+    .into_any_element()
+}
+
+/// 改请求头的面板上保存按钮写什么：还没定下的从头准备；停着的看改了请求头要不要接着跑。
+fn save_label(row: &Row) -> String {
+    if !super::operations::resumes_after_headers(row) {
+        "保存".to_owned()
+    } else if row.task.spec.pending().is_some() {
+        "保存并重新检测".to_owned()
+    } else {
+        let failed = matches!(row.task.status, Status::Failed(_));
+        format!("保存并{}", resume_label(failed, row.task.write_only))
     }
 }
 

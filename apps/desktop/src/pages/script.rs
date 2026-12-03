@@ -4,7 +4,7 @@
 use hs_m3u8_core::Url;
 use serde::Deserialize;
 
-use crate::links::http_url;
+use super::http_url;
 
 /// 注入网页的脚本。
 ///

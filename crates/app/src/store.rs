@@ -1041,7 +1041,7 @@ pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option
 }
 
 /// 任务在表里各种类特有的列与任务目录的值（种类为 [`Columns::kind`]，只属于别的种类的列为 None：表上的 CHECK 按
-/// 种类核对），由 [`insert`] 与 [`settle`] 写进表。
+/// 种类核对），由 [`settle`] 写进表。
 struct Columns<'a> {
     kind: &'static str,
     preference: Option<String>,
@@ -1225,75 +1225,6 @@ impl<'a> Columns<'a> {
     }
 }
 
-/// 新建定下了的任务，状态为运行中，任务目录为 `work_dir`（绝对路径；BT 任务没有，为 None），BT 任务的续传数据为
-/// `resume`（别的任务为 None）；返回分配的编号。输出或任务目录与已有任务的输出或任务目录相同（按
-/// [`naming::path_key`] 比较）时报 [`Error::PathTaken`]：共用任务目录时，放弃其中一个会删掉另一个已下的内容；共用输出
-/// 时，后写出的那个要到写出时才失败。BT 任务的种子已在别的任务里时报 [`Error::TorrentTaken`]。
-pub fn insert(
-    tx: &Transaction<'_>,
-    spec: &TaskSpec,
-    work_dir: Option<&Path>,
-    resume: Option<&[u8]>,
-    created_at: i64,
-) -> Result<TaskId, Error> {
-    let columns = Columns::of(spec, work_dir)?;
-    if let Some(info_hash) = columns.info_hash
-        && let Some(existing) = task_with_torrent(tx, info_hash)?
-    {
-        return Err(Error::TorrentTaken(existing));
-    }
-    columns.free(&taken_paths(tx)?)?;
-    tx.execute(
-        "INSERT INTO task (kind, title, url, headers, preference, output_kind, mp4_path, hls_path, live, file_path,
-                           file_length, file_etag, file_last_modified, file_content_type, chunk_size, work_dir,
-                           status, created_at, file_accepts_ranges, torrent_info_hash, torrent_root, torrent_resume,
-                           torrent_trusted, torrent_seeding, cloud_provider, cloud_job, cloud_folder, cloud_root,
-                           cloud_user, cloud_before, web_extractor, web_video_id, web_video, web_audio,
-                           web_container, web_path, web_plugin)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 'running', ?17, ?18, ?19, ?20,
-                 ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36)",
-        params![
-            columns.kind,
-            spec.title,
-            spec.url.as_str(),
-            to_json(&spec.headers),
-            columns.preference,
-            columns.output_kind,
-            columns.mp4,
-            columns.hls,
-            columns.live,
-            columns.file_path,
-            columns.file_length,
-            columns.file_etag,
-            columns.file_last_modified,
-            columns.file_content_type,
-            columns.chunk_size,
-            columns.work_dir,
-            created_at,
-            columns.file_accepts_ranges,
-            columns.info_hash,
-            columns.torrent_root,
-            resume,
-            columns.torrent_trusted,
-            columns.torrent_seeding,
-            columns.cloud_provider,
-            columns.cloud_job,
-            columns.cloud_folder,
-            columns.cloud_root,
-            columns.cloud_user,
-            columns.cloud_before,
-            columns.web_extractor,
-            columns.web_video_id,
-            columns.web_video,
-            columns.web_audio,
-            columns.web_container,
-            columns.web_path,
-            columns.web_plugin,
-        ],
-    )?;
-    Ok(TaskId(tx.last_insert_rowid()))
-}
-
 /// 要建的还没定下的任务（[`insert_pending`]）。
 pub struct NewPending<'a> {
     pub title: &'a str,
@@ -1342,8 +1273,9 @@ pub fn insert_pending(
 }
 
 /// 把还没定下的任务 `id` 定下为 `spec`（种类、标题、地址、请求头与各种类特有的内容都照它），任务目录为 `work_dir`、
-/// BT 任务的续传数据为 `resume`（同 [`insert`]），状态改为运行中；保存目录、在等什么与没定下时存的种子续传数据清掉。
-/// 路径被别的任务占着时报 [`Error::PathTaken`]，BT 任务的种子已在别的任务里时报 [`Error::TorrentTaken`]，没有这个还没
+/// BT 任务的续传数据为 `resume`（别的任务没有，为 None；BT 任务没有任务目录），状态改为运行中；保存目录、在等什么与没
+/// 定下时存的种子续传数据清掉。输出或任务目录与别的任务的输出或任务目录相同（按 [`naming::path_key`] 比较）时报
+/// [`Error::PathTaken`]：共用任务目录时，放弃其中一个会删掉另一个已下的内容；共用输出时，后写出的那个要到写出时才失败。BT 任务的种子已在别的任务里时报 [`Error::TorrentTaken`]，没有这个还没
 /// 定下的任务时报 [`Error::NotFound`]。
 pub fn settle(
     tx: &Transaction<'_>,
@@ -2867,6 +2799,29 @@ mod tests {
     /// [`m`] 在表里的写法。
     fn text(name: &str) -> String {
         utf8(&m(name)).unwrap()
+    }
+
+    /// 建一个没定下的任务并定下为 `spec`；定不下时什么也不留。
+    fn insert(
+        tx: &Transaction<'_>,
+        spec: &TaskSpec,
+        work_dir: Option<&Path>,
+        resume: Option<&[u8]>,
+        created_at: i64,
+    ) -> Result<TaskId, Error> {
+        let pending = NewPending {
+            title: &spec.title,
+            url: &spec.url,
+            headers: &spec.headers,
+            folder: &m(""),
+            torrent: None,
+        };
+        let id = insert_pending(tx, &pending, created_at)?;
+        let settled = settle(tx, id, spec, work_dir, resume);
+        if settled.is_err() {
+            tx.execute("DELETE FROM task WHERE id = ?1", [id.0])?;
+        }
+        settled.map(|()| id)
     }
 
     fn spec(output: OutputSpec) -> TaskSpec {

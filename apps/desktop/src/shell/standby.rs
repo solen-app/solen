@@ -31,7 +31,7 @@ impl Shell {
         let center = (width / 2., CENTER_TOP * scale);
         let bar_width = BAR_WIDTH.min(width - 2. * SIDE);
         let tasks = self.tasks.read(cx);
-        let network = match &self.network {
+        let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
             Ok(Proxy::System) => "网络跟随系统".to_owned(),
             Ok(Proxy::Direct) => "网络直连".to_owned(),
             Ok(Proxy::Url(_)) => "网络经指定代理".to_owned(),

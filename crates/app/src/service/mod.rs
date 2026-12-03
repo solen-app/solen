@@ -15,8 +15,8 @@ use hs_m3u8_core::hls::Preference;
 use hs_m3u8_core::remux::Shape;
 use hs_m3u8_core::{
     CancellationToken, Engine, FileOutput, FileOutputOptions, FileProgress, FileRequest, Job,
-    JobControl, JobRequest, Leftover, LeftoverKind, Output, OutputOptions, Probe, Progress, Proxy,
-    Resource, Saved, Source, Stage as JobStage, Unsettled, Url, check_option_header,
+    JobControl, JobRequest, Leftover, LeftoverKind, Output, OutputOptions, Progress, Proxy, Saved,
+    Source, Stage as JobStage, Unsettled, Url, check_option_header,
 };
 use rusqlite::Transaction;
 use tokio::runtime::Runtime;
@@ -30,6 +30,9 @@ mod pages;
 mod prepare;
 mod web;
 mod web_task;
+/// 符号链接只在类 Unix 系统上建
+#[cfg(all(test, unix))]
+mod web_tests;
 
 pub use cloud::{CloudPhase, CloudProgress};
 pub use prepare::{Answer, Offer, Recognized, Stage, Step, StreamOption};
@@ -40,12 +43,13 @@ use crate::intake::{self, Intake, Rejected};
 use crate::preference::StoredPreference;
 use crate::public_trackers::{self, PublicTrackers};
 use crate::store::{self, Store};
+use crate::task::{Draft, DraftKind};
 use crate::torrent::{self, Bt, Outcome, Resume, SeedEnd, Seeder};
 use crate::update::{self, Release, Restart, UpdateFeed, Version};
 use crate::{
-    CloudSpec, Draft, DraftKind, Error, Failure, FileSpec, Finished, HlsSpec, Kind,
-    MetadataProgress, OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec,
-    Theme, TorrentInfo, TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
+    CloudSpec, Error, Failure, FileSpec, Finished, HlsSpec, Kind, MetadataProgress, OutputSpec,
+    SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, Theme, TorrentInfo,
+    TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
 };
 use hs_dlx_cloud::pikpak::{self, Session};
 
@@ -172,15 +176,15 @@ impl Outbox {
     }
 }
 
-/// 磁力链接取种子信息（[`Handle::fetch_metadata`]）。
-pub struct MetadataFetch {
-    pub progress: watch::Receiver<MetadataProgress>,
+/// 磁力链接取种子信息（[`Shared::fetch_metadata`]）。
+struct MetadataFetch {
+    progress: watch::Receiver<MetadataProgress>,
     /// 结果为种子的续传数据；释放即停止取
-    pub resume: MetadataHandle,
+    resume: MetadataHandle,
 }
 
 /// 取种子信息的句柄：可等待，结果同 [`tokio::task::JoinHandle`]。释放即停止取，加进 BT 会话的种子当场移除。
-pub struct MetadataHandle {
+struct MetadataHandle {
     task: AbortOnDropHandle<Result<Vec<u8>, Error>>,
     slot: torrent::FetchSlot,
 }
@@ -785,31 +789,6 @@ impl Handle {
         Ok(crate::plan(&task, crate::Situation { recording, offered }))
     }
 
-    /// 探测网页里找到的一条流 `stream`，经设置里的代理：请求头照网页引擎里会发往它的 `cookies` 配（没读出时为原因，
-    /// 不探测）。结果为探测到哪一步（成了，或没成的原因）与没带上的、放不进请求头的 Cookie 个数；30 秒没有结果算没成。
-    /// 返回的句柄在任何执行器上都可等待，释放它即取消。
-    pub fn check_stream(
-        &self,
-        stream: crate::page::Stream,
-        cookies: Result<Vec<crate::page::Cookie>, String>,
-    ) -> AbortOnDropHandle<(crate::page::Check, usize)> {
-        let shared = self.shared.clone();
-        AbortOnDropHandle::new(self.runtime().spawn(async move {
-            match shared.settings() {
-                Ok(settings) => {
-                    crate::page::check(&shared.engine, settings.proxy, &stream, cookies, &[]).await
-                }
-                Err(error) => (
-                    crate::page::Check::Failed {
-                        reason: format!("读不出设置：{error}"),
-                        headers: None,
-                    },
-                    0,
-                ),
-            }
-        }))
-    }
-
     /// 全部任务，按新建先后；停下了而状态还没补写进存储的，按停下时的状态。
     pub fn tasks(&self) -> Result<Vec<Task>, Error> {
         let mut store = lock(&self.shared.store);
@@ -1155,67 +1134,6 @@ impl Handle {
         Ok(())
     }
 
-    /// 探测来源，经设置里的代理（`source.http.proxy` 照设置换掉）；返回的句柄在任何执行器上都可等待，释放它即取消
-    /// 探测（连同在途的请求）。读不出设置时为原因。
-    pub fn probe(
-        &self,
-        mut source: Source,
-    ) -> Result<AbortOnDropHandle<Result<Probe, hs_m3u8_core::Error>>, Error> {
-        source.http.proxy = self.settings()?.proxy;
-        let engine = self.shared.engine.clone();
-        Ok(AbortOnDropHandle::new(
-            self.runtime()
-                .spawn(async move { engine.probe(&source).await }),
-        ))
-    }
-
-    /// 认出地址是什么（播放列表、网页还是文件，见 [`Engine::identify`]），经设置里的代理；句柄与读不出设置时同
-    /// [`Handle::probe`]。
-    pub fn identify(
-        &self,
-        mut source: Source,
-    ) -> Result<AbortOnDropHandle<Result<Resource, hs_m3u8_core::Error>>, Error> {
-        source.http.proxy = self.settings()?.proxy;
-        let engine = self.shared.engine.clone();
-        Ok(AbortOnDropHandle::new(
-            self.runtime()
-                .spawn(async move { engine.identify(&source).await }),
-        ))
-    }
-
-    /// 磁力链接 `uri` 取种子信息（连 DHT 与链接里的 tracker、节点找有它的节点），返回取的进度与句柄：句柄的结果为种子的
-    /// 续传数据，供新建任务（[`DraftKind::Torrent`]）；句柄在任何执行器上都可等待，释放它即停止取。这个种子已在任务里
-    /// （不论在下、做种还是停着）时报 [`Error::TorrentTaken`]，不是磁力链接、或这个种子正在别处取种子信息时报
-    /// [`Error::Torrent`]；BT 会话建不出时直接报错。取不到时一直等，由调用方决定何时放弃。
-    pub fn fetch_metadata(&self, uri: String) -> Result<MetadataFetch, Error> {
-        let id = hs_dlx_torrent::magnet_id(&uri)
-            .map_err(|error| Error::Torrent(format!("加不进磁力链接：{error}")))?;
-        torrent_free(&self.shared, id.as_str())?;
-        self.shared.fetch_metadata(uri)
-    }
-
-    /// 读种子文件（bencode 写的内容 `torrent`）：结果为续传数据（供新建任务，[`DraftKind::Torrent`]）与其中的种子信息。
-    /// 不是种子文件时报 [`Error::InvalidInput`]，这个种子已在任务里（不论在下、做种还是停着）时报
-    /// [`Error::TorrentTaken`]。返回的句柄在任何执行器上都可等待。
-    pub fn open_torrent_file(
-        &self,
-        torrent: Vec<u8>,
-    ) -> JoinHandle<Result<(Vec<u8>, TorrentInfo), Error>> {
-        let shared = self.shared.clone();
-        self.runtime().spawn(async move {
-            // 大种子有几 MB，在阻塞线程上解析
-            let (resume, info) = tokio::task::spawn_blocking(move || {
-                let resume = torrent::torrent_from_file(&torrent)?;
-                let info = TorrentInfo::of(&resume)?;
-                Ok::<_, Error>((resume, info))
-            })
-            .await
-            .expect("解析种子文件不会 panic，运行时关闭时本任务也一起丢弃")?;
-            torrent_free(&shared, &info.info_hash)?;
-            Ok((resume, info))
-        })
-    }
-
     /// BT 任务存着的续传数据里的种子信息：任务不在运行时显示要下多少、已下多少。没有这个 BT 任务时报
     /// [`Error::NotFound`]；返回的句柄在任何执行器上都可等待。
     pub fn inspect_torrent(&self, id: TaskId) -> JoinHandle<Result<SavedTorrent, Error>> {
@@ -1240,24 +1158,6 @@ impl Handle {
                 info,
                 trusted: resume.trusted,
             })
-        })
-    }
-
-    /// 按 `draft` 新建任务并开始，返回存进存储的任务；`created_at` 为新建时间（Unix 秒）。输出放在 `draft.folder` 里：
-    /// HLS 的主名为任务的标题（见 [`crate::task_title`]），文件的文件名为服务器给的或由地址得出（见
-    /// [`crate::file_name`]）；避开磁盘上已有的与存储里各任务占用的输出与任务目录（不分大小写与 Unicode 写法），被占用时
-    /// 主名后加编号；任务的标题即这个主名（文件为文件名），任务目录为核心的默认位置。`draft.folder` 不是绝对路径、
-    /// 选轨偏好存不了时报 [`Error::InvalidInput`]。取名要查磁盘（网络盘上可能慢），在运行时的阻塞线程上、存储锁外做，
-    /// 10 秒内查不完报 [`Error::TimedOut`]；返回的句柄在任何执行器上都可等待。存储写不进时什么也不留：已开始的任务
-    /// 取消，它建出的任务目录删掉，磁盘上还留下东西时发 [`Event::Orphaned`]。
-    pub fn create(&self, draft: Draft, created_at: i64) -> JoinHandle<Result<Task, Error>> {
-        let shared = self.shared.clone();
-        self.runtime().spawn(async move {
-            shared
-                .establish(draft, |spec, work_dir, resume| {
-                    shared.insert_and_start(spec, work_dir, resume, created_at)
-                })
-                .await
         })
     }
 
@@ -1816,7 +1716,8 @@ impl Shared {
         store::get(&tx, id)?.ok_or(Error::NotFound(id))
     }
 
-    /// 磁力链接 `uri` 取种子信息（见 [`Handle::fetch_metadata`]），不查种子在不在任务里。
+    /// 磁力链接 `uri` 取种子信息（连 DHT 与链接里的 tracker、节点找有它的节点），返回取的进度与句柄；不查种子在不在
+    /// 任务里。BT 会话建不出时直接报错；取不到时一直等，由调用方决定何时放弃。
     fn fetch_metadata(self: &Arc<Self>, uri: String) -> Result<MetadataFetch, Error> {
         let engine = self.bt_engine()?;
         let (progress, receiver) = watch::channel(MetadataProgress::default());
@@ -2226,8 +2127,11 @@ impl Shared {
         Ok(unsaved)
     }
 
-    /// 按 `draft` 定下任务的规格（取名、定任务目录，见 [`Handle::create`]），交给 `commit` 记进存储并开始；`commit`
-    /// 报路径被这次取名时还没见过的任务占了时重新取名。
+    /// 按 `draft` 定下任务的规格，交给 `commit` 记进存储并开始。输出放在 `draft.folder` 里：HLS 的主名为任务的
+    /// 标题（见 [`crate::task_title`]），文件的文件名为服务器给的或由地址得出（见 [`crate::file_name`]）；避开磁盘上已有的
+    /// 与存储里各任务占用的输出与任务目录（不分大小写与 Unicode 写法），被占用时主名后加编号，任务目录为核心的默认位置。
+    /// 取名要查磁盘（网络盘上可能慢），在阻塞线程上、存储锁外做，10 秒内查不完报 [`Error::TimedOut`]；`commit` 报路径被
+    /// 这次取名时还没见过的任务占了时重新取名。
     async fn establish(
         self: &Arc<Self>,
         draft: Draft,
@@ -2445,50 +2349,6 @@ impl Shared {
         let mut store = lock(&self.store);
         let tx = store.transaction()?;
         store::settings(&tx)
-    }
-
-    /// 把任务存进存储并开始，任务目录为 `work_dir`、BT 任务的续传数据为 `resume`（见 [`store::insert`]）；调用方须在
-    /// 运行时里（[`Engine::start`] 的要求）。
-    fn insert_and_start(
-        self: &Arc<Self>,
-        spec: &TaskSpec,
-        work_dir: Option<PathBuf>,
-        resume: Option<Vec<u8>>,
-        created_at: i64,
-    ) -> Result<Task, Error> {
-        let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(Error::Closed);
-        }
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        let id = store::insert(
-            &tx,
-            spec,
-            work_dir.as_deref(),
-            resume.as_deref(),
-            created_at,
-        )?;
-        let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
-        // 开始了的任务随即会发进度：先发建了任务，没建成时再发删了
-        self.events.send(Event::Added {
-            task: Box::new(task.clone()),
-        });
-        let job = match self.launch(&tx, &task) {
-            Ok(job) => job,
-            Err(error) => {
-                self.events.send(Event::Removed { id });
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.commit(tx, applied) {
-            self.events.send(Event::Removed { id });
-            drop(store);
-            self.abandon(job, work_dir);
-            return Err(error);
-        }
-        self.track(&task, job, Run::Resume);
-        Ok(task)
     }
 
     /// 照任务 `task` 开始下载或录制，经设置里的代理（BT 不经代理），设置与 BT 任务的续传数据从 `tx` 读；调用方须在
@@ -2990,14 +2850,6 @@ impl Shared {
             shared.announce_in(&mut store, id, ending, None, leftovers, saved);
             drop(guard);
         });
-    }
-}
-
-/// 种子 `info_hash`（[`hs_dlx_torrent::TorrentId`] 的写法）不在任何任务里；在时报 [`Error::TorrentTaken`]。
-fn torrent_free(shared: &Shared, info_hash: &str) -> Result<(), Error> {
-    match shared.write(|tx| store::task_with_torrent(tx, info_hash))? {
-        Some(existing) => Err(Error::TorrentTaken(existing)),
-        None => Ok(()),
     }
 }
 

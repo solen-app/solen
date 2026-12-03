@@ -4,12 +4,13 @@
 use hs_dlx_app::{CloudPhase, CloudProgress};
 use hs_dlx_scene::Mode;
 
-use super::{Around, Big, Note, Readout, Scene, running_acts, stats, steps, tone};
+use super::{Around, Big, Note, Readout, Scene, files, stats, steps, tone};
 use crate::tasks::{FileAmount, Row};
 use crate::widgets::Stat;
 use crate::{format, theme};
 
-const STAGES: [&str; 5] = ["提交", "网盘下载", "列文件", "取回", "校验"];
+/// 云离线的各步。
+pub(super) const STAGES: [&str; 5] = ["提交", "网盘下载", "列文件", "取回", "校验"];
 
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let speed = row.rate.bytes_per_second(around.now);
@@ -115,23 +116,22 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let mut cells = cells;
     cells.push(stats::saved_to(row, around));
     Scene {
-        readout: Readout {
-            state: state.into(),
-            tone: color,
-            big,
-            line,
-        },
-        mode: Mode::Downloading {
-            progress: shown,
-            speed,
-        },
-        steps: steps::running(row, steps::sequence(&STAGES, at)),
         stats: cells,
         notes,
-        diagnose: false,
-        disc: super::DiscAt::STAGE,
-        choosing: None,
-        acts: running_acts(),
+        files: files::lines(row),
+        ..Scene::new(
+            Readout {
+                state: state.into(),
+                tone: color,
+                big,
+                line,
+            },
+            Mode::Downloading {
+                progress: shown,
+                speed,
+            },
+            steps::running(row, steps::sequence(&STAGES, at)),
+        )
     }
 }
 

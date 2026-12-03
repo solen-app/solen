@@ -13,7 +13,8 @@ use gpui_kit::{
 use super::Shell;
 use crate::tasks::Tasks;
 use crate::ui::TITLE_HEIGHT;
-use crate::{format, ring, theme};
+use crate::widgets::ring;
+use crate::{format, theme};
 
 /// 标志的小环（画到 [`ring::LOGO_ARC`]）的边长与环宽。
 const LOGO: f32 = 18.;
@@ -61,14 +62,11 @@ impl Shell {
                         canvas(
                             |_, _, _| {},
                             |bounds, _, window, _| {
-                                ring::paint_arc(
-                                    bounds,
-                                    LOGO_WIDTH,
-                                    ring::LOGO_ARC,
-                                    theme::accent(),
-                                    theme::outline(),
-                                    window,
-                                );
+                                for (span, color) in
+                                    [(1., theme::outline()), (ring::LOGO_ARC, theme::accent())]
+                                {
+                                    ring::arc(bounds, LOGO_WIDTH, 0., span, color, window);
+                                }
                             },
                         )
                         .size(px(LOGO)),

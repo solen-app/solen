@@ -10,10 +10,10 @@ use hs_dlx_webview::WebView;
 use hs_m3u8_core::Url;
 
 use super::Reports;
+use super::http_url;
 use super::inbox::Engine;
 use super::script::{self, Report};
 use super::verdict::{Judge, Ruling};
-use crate::links::http_url;
 use crate::web_route::{Lease, RelayFailure};
 
 /// 网页要做而没放行的事，最近的一件。

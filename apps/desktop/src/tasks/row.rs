@@ -1,4 +1,4 @@
-//! 任务列表里的一行：存储里的任务，加上这次运行收到的进度、结果、信号与速度。界面上的样子见 `crate::shell` 的 look。
+//! 任务列表里的一行：存储里的任务，加上这次运行收到的进度、结果、信号与速度。界面上的样子见 [`crate::stage`]。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -10,9 +10,9 @@ use hs_dlx_app::{
 use hs_m3u8_core::{FileCount, FileProgress, Progress, Saved, Stage};
 
 use crate::format;
-use crate::live::Timeline;
 use crate::rate::Rate;
 use crate::signals::{self, Level, Signal};
+use crate::tasks::breaks::Breaks;
 
 /// 写出的一种输出。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,9 +38,9 @@ pub enum Disk {
 
 /// 完成任务的输出此刻在不在：完成时与打开应用时在后台查一次，渲染时不碰文件系统。
 pub struct Present {
-    /// 还在的 MP4，可以播放
-    pub mp4: Option<PathBuf>,
-    /// 在访达里显示哪个：MP4，没有时为本地 HLS 目录
+    /// 能播放的视频还在
+    pub playable: bool,
+    /// 在文件管理器里显示哪个：主要输出，它不在时为本地 HLS 目录；都不在时为 None
     pub shown: Option<PathBuf>,
 }
 
@@ -98,7 +98,7 @@ pub struct Row {
     pub cloud_progress: Option<CloudProgress>,
     /// 网页视频任务这次运行最近的进度；继续时清掉
     pub web_progress: Option<WebProgress>,
-    /// 任务不在运行时任务目录里已完成的内容；停下时作废重读，运行中留着继续前读到的
+    /// 任务不在运行时任务目录里已完成的内容；停下时作废重读，运行中留着继续前读到的（云离线的随取回重读）
     pub disk: Disk,
     /// 读任务目录的代次：每次作废 `disk` 时加一，只收发起时代次相同的结果
     pub reading: u64,
@@ -115,8 +115,8 @@ pub struct Row {
     pub discarding: bool,
     /// 正在从列表移除（做种的先停下）：操作都不可用
     pub forgetting: bool,
-    /// 直播录制这次打开应用以来的时间线（钟面用）
-    pub timeline: Timeline,
+    /// 直播录制这次打开应用以来断在哪里
+    pub breaks: Breaks,
     /// 开始只写出已录的那一刻的已录时长：那次运行在核心报出进度之前按它显示
     pub recorded_before_writing: Duration,
     /// 还没定下的任务准备到哪一步、停下等用户时的可选项（服务的 `Stage` 事件）；不在准备中与等用户、或等用户而可选项
@@ -169,7 +169,7 @@ impl Row {
             resuming: false,
             discarding: false,
             forgetting: false,
-            timeline: Timeline::default(),
+            breaks: Breaks::default(),
             recorded_before_writing: Duration::ZERO,
             preparation: None,
             trail: Vec::new(),
@@ -210,11 +210,6 @@ impl Row {
     /// 已录（直播）或已下（点播）的第 0 条轨时长：运行中按进度，停下的按任务目录里读到的；都没有时为 0。
     pub fn recorded(&self) -> Duration {
         Amount::of(self).map_or(Duration::ZERO, |a| a.duration)
-    }
-
-    /// 已完成的片数与字节数，来源同 [`Row::recorded`]；都没有时为 None。
-    pub fn completed(&self) -> Option<(usize, u64)> {
-        Amount::of(self).map(|a| (a.done, a.bytes))
     }
 
     /// 能停止并写出：在运行的直播录制（还在准备的也算：会话定下之前停止即结束，写出已录的）。点播停止不起作用，要暂停。

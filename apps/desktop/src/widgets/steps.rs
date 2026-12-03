@@ -11,6 +11,8 @@ pub enum Step {
     Done,
     /// 正在走
     Now,
+    /// 暂停在这一步
+    Paused,
     /// 停在这一步：没成，或等用户
     Stopped,
     /// 还没到
@@ -38,6 +40,7 @@ pub fn steps(items: impl IntoIterator<Item = (SharedString, Step)>, now: Hsla) -
         let (dot, color, ring) = match step {
             Step::Done => (theme::ink_2(), theme::ink_2(), false),
             Step::Now => (now, now, true),
+            Step::Paused => (theme::ink_2(), theme::ink(), true),
             Step::Stopped => (theme::warn(), theme::warn(), true),
             Step::Waiting => (theme::alpha(theme::ink(), 0.3), theme::ink_3(), false),
         };

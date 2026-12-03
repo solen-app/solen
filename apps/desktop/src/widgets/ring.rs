@@ -1,8 +1,12 @@
-//! 圆环：列表行首的小环。
+//! 圆环：列表行首的小环、标志、录制直播时圆盘外缘的细环。
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use gpui_kit::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px};
+
+/// 应用的标志是一段画到这里（0 到 1）的环：顶栏与托盘用；应用图标 assets/icon.svg 里写死了同一个值（点亮的弧长
+/// 占整圈的 72%），改这里时一并改。
+pub const LOGO_ARC: f32 = 0.72;
 
 /// 在 `bounds` 里贴着边画一段宽 `width` 的圆弧：从 `from` 起顺时针 `span`（都以整圈为 1，0 为 12 点）。`span` 为 0
 /// 时不画，不小于 1 时为整圈。

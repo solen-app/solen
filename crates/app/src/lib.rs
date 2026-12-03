@@ -37,16 +37,16 @@ pub use page::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
 pub use preference::StoredPreference;
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
-    Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, Handle, MetadataFetch,
-    MetadataHandle, Offer, PikPakLogin, Recognized, Resolved, Service, Stage, Step, StreamOption,
-    UpdateDownload, WebConfig, WebProgress, WebState,
+    Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, Handle, Offer, PikPakLogin,
+    Recognized, Resolved, Service, Stage, Step, StreamOption, UpdateDownload, WebConfig,
+    WebProgress, WebState,
 };
 pub use settings::{Seeding, Settings, Theme};
 pub use store::Store;
 pub use task::{
-    Ask, CloudFile, CloudProvider, CloudSpec, Draft, DraftKind, Expected, FileSpec, Finished,
-    HlsSpec, Kind, OutputKind, OutputSpec, PageAsk, PendingSpec, Status, Task, TaskId, TaskSpec,
-    TorrentSpec, WebSpec,
+    Ask, CloudFile, CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind,
+    OutputKind, OutputSpec, PageAsk, PendingSpec, Status, Task, TaskId, TaskSpec, TorrentSpec,
+    WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

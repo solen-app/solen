@@ -4,7 +4,7 @@
 use hs_dlx_app::TorrentPhase;
 use hs_dlx_scene::Mode;
 
-use super::{Around, Big, Note, Readout, Scene, running_acts, stats, steps, tone};
+use super::{Around, Big, Note, Readout, Scene, stats, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 use crate::widgets::Stat;
@@ -13,23 +13,20 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let speed = row.rate.bytes_per_second(around.now);
     let Some(progress) = row.torrent_progress.as_ref() else {
         return Scene {
-            readout: Readout {
-                state: "下载中".into(),
-                tone: tone(),
-                big: Big::none(),
-                line: "加入 BT 会话".to_owned(),
-            },
-            mode: Mode::Downloading {
-                progress: 0.,
-                speed,
-            },
-            steps: steps::running(row, steps::sequence(&["下载", "收尾"], 0)),
             stats: vec![stats::saved_to(row, around)],
-            notes: Vec::new(),
-            diagnose: false,
-            disc: super::DiscAt::STAGE,
-            choosing: None,
-            acts: running_acts(),
+            ..Scene::new(
+                Readout {
+                    state: "下载中".into(),
+                    tone: tone(),
+                    big: Big::none(),
+                    line: "加入 BT 会话".to_owned(),
+                },
+                Mode::Downloading {
+                    progress: 0.,
+                    speed,
+                },
+                steps::running(row, steps::sequence(&["下载", "收尾"], 0)),
+            )
         };
     };
     let fraction = if progress.wanted > 0 {
@@ -88,7 +85,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             &["下载", "收尾"][..],
             0,
         ),
-        // 做种的进度只在任务完成之后（旧任务页的做种）
+        // 做种在任务完成之后，那时不在这里画
         TorrentPhase::Finishing | TorrentPhase::Seeding => (
             "收尾",
             tone(),
@@ -128,22 +125,21 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         .unit(if reachable.is_some() { "%" } else { "" }),
     ];
     Scene {
-        readout: Readout {
-            state: state.into(),
-            tone: tone_now,
-            big,
-            line,
-        },
-        mode: Mode::Downloading {
-            progress: shown,
-            speed,
-        },
-        steps: steps::running(row, steps::sequence(stages, at)),
         stats,
         notes,
         diagnose: true,
-        disc: super::DiscAt::STAGE,
-        choosing: None,
-        acts: running_acts(),
+        ..Scene::new(
+            Readout {
+                state: state.into(),
+                tone: tone_now,
+                big,
+                line,
+            },
+            Mode::Downloading {
+                progress: shown,
+                speed,
+            },
+            steps::running(row, steps::sequence(stages, at)),
+        )
     }
 }

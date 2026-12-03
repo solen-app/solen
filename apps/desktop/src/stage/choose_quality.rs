@@ -6,7 +6,7 @@ use hs_dlx_app::{Ask, OutputKind, Resolved};
 use hs_m3u8_core::Probe;
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Item, Options};
-use super::{Act, Around, Big, DiscAt, Pick, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, DiscAt, Pick, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -115,7 +115,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         choose::headers(row)
             .into_iter()
             .chain([
-                Act::Discard { confirm: false },
+                DISCARD,
                 Act::Start {
                     label: format!("{verb} · {tier}"),
                     detail: selected
@@ -180,7 +180,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
         choose::headers(row)
             .into_iter()
             .chain([
-                Act::Discard { confirm: false },
+                DISCARD,
                 Act::Start {
                     label: format!("开始下载 · {tier}"),
                     detail: size(option),
@@ -228,13 +228,8 @@ pub fn web_tier(option: &Choice) -> String {
     format!("{resolution}{hdr}")
 }
 
-/// 网页视频一档画质的写法：`1080p60 · H.264 + AAC · MP4`、`音频 · AAC · M4A`。
-pub fn web_label(option: &Choice) -> String {
-    format!("{} · {}", web_tier(option), codecs(option))
-}
-
 /// 编码与容器：`H.264 + AAC · MP4`。
-pub fn codecs(option: &Choice) -> String {
+fn codecs(option: &Choice) -> String {
     let video = option.video_codec.as_ref().map(|codec| match codec {
         VideoCodec::H264 => "H.264".to_owned(),
         VideoCodec::Hevc => "HEVC".to_owned(),

@@ -2,10 +2,10 @@
 //! 操作在这里收尾，窗口关掉也照常进行；各行的增删改见服务的事件（[`Tasks::apply`]）。
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::Context;
-use hs_dlx_app::{Draft, Error, Kind, Status, TaskId};
+use hs_dlx_app::{Error, Kind, Status, TaskId};
 use hs_m3u8_core::Saved;
 use tokio::sync::oneshot;
 
@@ -14,9 +14,6 @@ use super::row::{Disk, Present, Row};
 use crate::format;
 use crate::rate::Rate;
 use crate::signals::Level;
-
-/// 新建的结果：建成的任务，或失败的原因。
-pub type Created = Result<TaskId, String>;
 
 /// 一次粘贴的结果。
 pub struct Pasted {
@@ -115,40 +112,6 @@ impl Tasks {
         Ok(pasted)
     }
 
-    /// 按 `draft` 新建任务：退出中不新建，系统时钟早于 1970 年时记不了创建时间，这两种立即为原因。新建要查磁盘，在
-    /// 服务的运行时里做；建成的经服务的事件加进列表，结果送进返回的接收端，由发起的窗口显示。
-    pub fn create(
-        &mut self,
-        draft: Draft,
-        cx: &mut Context<Self>,
-    ) -> Result<oneshot::Receiver<Created>, String> {
-        if self.quitting() {
-            return Err("正在退出，不开始新任务".to_owned());
-        }
-        let created_at = now_seconds()?;
-        let (reply, created) = oneshot::channel();
-        let handle = self.service.create(draft, created_at);
-        cx.spawn(async move |this, cx| {
-            let result = handle.await;
-            // 应用已在退出、Tasks 已释放时，任务照常在服务里开始，下次打开时在列表里
-            let _gone = this.update(cx, |this, cx| {
-                let result = match result {
-                    Ok(Ok(task)) => Ok(task.id),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(join) => Err(format!("新建中途出错：{join}")),
-                };
-                if result.is_err() && this.quitting() {
-                    this.cancel_quit("有新建没成，没有退出".to_owned());
-                }
-                // 接收端在发起的窗口里等，只在应用退出时随之释放
-                let _unread = reply.send(result);
-                cx.notify();
-            });
-        })
-        .detach();
-        Ok(created)
-    }
-
     pub fn pause(&self, id: TaskId) {
         self.service.pause(id);
     }
@@ -172,30 +135,25 @@ impl Tasks {
             Status::Paused | Status::Failed(_) if row.task.spec.pending().is_some() => {}
             Status::Paused | Status::Failed(_) => self.inspect(id, false, cx),
             Status::Done => {
-                // HLS 为 MP4 与本地 HLS 目录，文件任务为文件，BT 为内容的根
-                let (mp4, other) = match &row.task.spec.kind {
-                    Kind::Hls(hls) => {
-                        let target = hls.output.options().target;
-                        (
-                            target.mp4().map(PathBuf::from),
-                            target.hls().map(PathBuf::from),
-                        )
-                    }
-                    Kind::Pending(_) => unreachable!("完成的任务都已定下"),
-                    Kind::File(file) => (None, Some(file.path.clone())),
-                    Kind::Torrent(torrent) => (None, Some(torrent.root.clone())),
-                    Kind::Cloud(cloud) => (None, cloud.root.clone()),
-                    Kind::Web(web) => match web.container {
-                        hs_dlx_app::web::Container::Mp4 => (Some(web.path.clone()), None),
-                        hs_dlx_app::web::Container::Matroska
-                        | hs_dlx_app::web::Container::Original => (None, Some(web.path.clone())),
-                    },
+                let spec = &row.task.spec;
+                // HLS 为 MP4 与本地 HLS 目录，文件任务为文件，BT 与云离线为内容的根
+                let outputs: Vec<PathBuf> = spec.outputs().into_iter().map(PathBuf::from).collect();
+                let video = match &spec.kind {
+                    Kind::Hls(hls) => hls.output.options().target.mp4().is_some(),
+                    Kind::Web(_) => true,
+                    Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
                 };
+                let cloud = spec.cloud().is_some();
                 let checking = cx.background_executor().spawn(async move {
-                    let mp4 = mp4.filter(|p| p.is_file());
-                    let shown = mp4.clone().or_else(|| other.filter(|p| p.exists()));
-                    Present { mp4, shown }
+                    Present {
+                        // 主要输出在先
+                        playable: video && outputs.first().is_some_and(|path| path.is_file()),
+                        shown: outputs.into_iter().find(|path| path.exists()),
+                    }
                 });
+                if cloud {
+                    self.read_cloud_files(id);
+                }
                 cx.spawn(async move |this, cx| {
                     let present = checking.await;
                     // 查的期间应用退出时不再需要结果
@@ -213,6 +171,17 @@ impl Tasks {
             | Status::Waiting(_)
             | Status::Running
             | Status::DiscardUnfinished => {}
+        }
+    }
+
+    /// 读云离线任务的文件各自取回到哪了；读不出时为原因。
+    pub(super) fn read_cloud_files(&mut self, id: TaskId) {
+        let disk = match self.service.cloud_files(id) {
+            Ok(files) => Disk::Cloud(files),
+            Err(error) => Disk::Unreadable(error.to_string()),
+        };
+        if let Some(row) = self.row_mut(id) {
+            row.disk = disk;
         }
     }
 
@@ -386,27 +355,25 @@ impl Tasks {
             self.add_notice(format!("正在退出，「{title}」没有继续"));
             return;
         }
-        // 续传的起点：HLS 为已完成的片数与已录时长；文件的剩余时间按字节算，不用片数
-        let (baseline, start, already) = match &row.disk {
+        // 续传的起点：HLS 为已完成的片数；别的剩余时间按字节算，不用片数
+        let (baseline, already) = match &row.disk {
             Disk::Read(Some(Saved::Hls(saved))) => (
                 Some(saved.segments),
-                Some(saved.duration),
                 (saved.segments > 0).then(|| format!("{} 片", saved.segments)),
             ),
             Disk::Read(Some(Saved::File(saved))) => (
                 Some(0),
-                None,
                 (saved.bytes > 0).then(|| format::bytes(saved.bytes)),
             ),
-            Disk::Read(None) => (Some(0), Some(Duration::ZERO), None),
+            Disk::Read(None) => (Some(0), None),
             // BT 的说法另写，见下面
-            Disk::Torrent(_) => (Some(0), None, None),
+            Disk::Torrent(_) => (Some(0), None),
             Disk::Cloud(files) => {
                 let done: u64 = files.iter().filter(|f| f.done).map(|f| f.size).sum();
-                (Some(0), None, (done > 0).then(|| format::bytes(done)))
+                (Some(0), (done > 0).then(|| format::bytes(done)))
             }
-            Disk::Web(bytes) => (Some(0), None, (*bytes > 0).then(|| format::bytes(*bytes))),
-            Disk::Unread | Disk::Unreadable(_) => (None, None, None),
+            Disk::Web(bytes) => (Some(0), (*bytes > 0).then(|| format::bytes(*bytes))),
+            Disk::Unread | Disk::Unreadable(_) => (None, None),
         };
         let label = if row.task.spec.pending().is_some() {
             "重新准备"
@@ -425,9 +392,6 @@ impl Tasks {
                 row.cloud_progress = None;
                 row.web_progress = None;
                 row.rate = Rate::new(Instant::now(), baseline);
-                if let Some(start) = start {
-                    row.timeline.begin(start);
-                }
                 let text = match (&row.disk, already) {
                     (Disk::Torrent(saved), _) if !saved.trusted => {
                         format!("{label}：先重新校验已下的文件")

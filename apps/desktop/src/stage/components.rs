@@ -4,7 +4,7 @@
 use hs_dlx_app::{Ask, WebState};
 
 use super::choose;
-use super::{Act, Big, Note, Readout, Scene, steps, tone};
+use super::{Act, Big, DISCARD, Note, Readout, Scene, steps, tone};
 use crate::tasks::Row;
 
 pub(super) fn scene(row: &Row, state: &WebState) -> Scene {
@@ -34,7 +34,7 @@ pub(super) fn scene(row: &Row, state: &WebState) -> Scene {
         steps::waiting(row, Ask::Components, &["解析", "下载"]),
         None,
         vec![
-            Act::Discard { confirm: false },
+            DISCARD,
             Act::Start {
                 label: if again {
                     "重新安装并继续"

@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::ring::LOGO_ARC;
 use crate::tasks::Tasks;
+use crate::widgets::ring::LOGO_ARC;
 use crate::{format, theme};
 
 /// 两次刷新托盘之间至少隔多久：进度每秒变好几次，菜单栏重画与 D-Bus 往返都不必跟这么快。

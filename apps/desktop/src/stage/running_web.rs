@@ -4,7 +4,7 @@
 use hs_dlx_app::WebProgress;
 use hs_dlx_scene::Mode;
 
-use super::{Around, Big, Readout, Scene, running_acts, stats, steps, tone};
+use super::{Around, Big, Readout, Scene, stats, steps, tone};
 use crate::format;
 use crate::tasks::{FileAmount, Row};
 use crate::widgets::Stat;
@@ -79,23 +79,20 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         _ => vec![stats::saved_to(row, around)],
     };
     Scene {
-        readout: Readout {
-            state: state.into(),
-            tone: tone(),
-            big,
-            line,
-        },
-        mode: Mode::Downloading {
-            progress: fraction.unwrap_or(0.),
-            speed,
-        },
-        steps: web_steps(row, lanes, at),
         stats,
-        notes: Vec::new(),
-        diagnose: false,
-        disc: super::DiscAt::STAGE,
-        choosing: None,
-        acts: running_acts(),
+        ..Scene::new(
+            Readout {
+                state: state.into(),
+                tone: tone(),
+                big,
+                line,
+            },
+            Mode::Downloading {
+                progress: fraction.unwrap_or(0.),
+                speed,
+            },
+            web_steps(row, lanes, at),
+        )
     }
 }
 
