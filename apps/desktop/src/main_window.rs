@@ -8,14 +8,17 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, TitlebarOptions,
     WeakEntity, Window, WindowBounds, WindowOptions, point, px, size,
 };
+use hs_dlx_app::Settings;
 use hs_dlx_instance::Handoff;
 
 use crate::pages::Host;
 use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
+use crate::theme;
 use crate::tray::{Action, Tray};
 use crate::ui::TITLE_HEIGHT;
 use crate::updates::Updates;
+use crate::web_route::WebRoute;
 
 /// 任务状态、更新与开着的主窗口（同时最多一个；Shell 已释放即窗口已关）。
 struct MainWindow {
@@ -50,6 +53,7 @@ pub fn options(cx: &App) -> WindowOptions {
 pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>, cx: &mut App) {
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
+        TasksEvent::Configured(settings) => configured(settings, cx),
     })
     .detach();
     cx.set_global(MainWindow {
@@ -58,6 +62,22 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         updates,
         open: None,
     });
+}
+
+/// 设置改成了 `settings`：外观、内置网页的代理与自动检查更新随即照它。
+fn configured(settings: &Settings, cx: &mut App) {
+    let Some((tasks, updates)) = tasks(cx).zip(updates(cx)) else {
+        return;
+    };
+    if theme::current() != settings.theme {
+        theme::set(settings.theme);
+        Tray::theme_changed(&tasks, cx);
+        cx.refresh_windows();
+    }
+    if let Some(route) = WebRoute::existing(cx) {
+        route.update(cx, |route, _| route.setting_changed(&settings.proxy));
+    }
+    updates.update(cx, |updates, cx| updates.follow(settings.check_updates, cx));
 }
 
 /// 更新；还没 [`install`] 时（启动失败）为 None。

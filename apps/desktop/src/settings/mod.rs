@@ -4,6 +4,7 @@
 mod about;
 mod appearance;
 mod cloud;
+mod control;
 mod flow;
 mod general;
 mod proxy_editor;
@@ -25,7 +26,7 @@ use hs_m3u8_core::Proxy;
 
 use self::proxy_editor::{ProxyEditor, ProxyEditorEvent};
 use crate::route::Route;
-use crate::tasks::Tasks;
+use crate::tasks::{Tasks, TasksEvent};
 use crate::theme;
 use crate::updates::Updates;
 use crate::widgets::{self, Button, Kind, Size, Toward};
@@ -53,17 +54,20 @@ pub enum Section {
     /// 网页视频的组件、更新渠道与登录信息
     Web,
     Appearance,
+    /// 控制协议的开关、端口与令牌
+    Control,
     /// 更新、版本与第三方声明
     About,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::Download,
         Section::Torrent,
         Section::Cloud,
         Section::Web,
         Section::Appearance,
+        Section::Control,
         Section::About,
     ];
 
@@ -74,6 +78,7 @@ impl Section {
             Section::Cloud => "网盘",
             Section::Web => "网页视频",
             Section::Appearance => "外观",
+            Section::Control => "外部控制",
             Section::About => "更新与关于",
         }
     }
@@ -85,6 +90,7 @@ impl Section {
             Section::Cloud => "settings-cloud",
             Section::Web => "settings-web",
             Section::Appearance => "settings-appearance",
+            Section::Control => "settings-control",
             Section::About => "settings-about",
         }
     }
@@ -148,6 +154,9 @@ pub struct SettingsView {
     /// 正显示的一组
     section: Section,
     flow: flow::Flow,
+    control: control::ControlSettings,
+    /// 设置被别处（控制协议）改了时换上新的
+    _configured: Subscription,
     web: web::WebSettings,
     /// 看着网页视频组件的状态
     _web: Task<()>,
@@ -169,6 +178,16 @@ impl SettingsView {
     ) -> Self {
         let watched = cx.observe(&updates, |_, _, cx| cx.notify());
         let tasks_watched = cx.observe(&tasks, |_, _, cx| cx.notify());
+        let configured = cx.subscribe_in(
+            &tasks,
+            window,
+            |this: &mut Self, _, event: &TasksEvent, window, cx| {
+                if let TasksEvent::Configured(settings) = event {
+                    this.follow(settings, window, cx);
+                }
+            },
+        );
+        let control = control::ControlSettings::new(&settings, window, cx);
         let proxy = settings.proxy;
         let saved = match &proxy {
             Proxy::Url(url) => Some(url),
@@ -281,10 +300,41 @@ impl SettingsView {
                 preference: settings.web_preference,
                 error: None,
             },
+            control,
+            _configured: configured,
             web,
             _web: web_watch,
             _web_auto_check: web_auto_watch,
         }
+    }
+
+    /// 换上 `settings`。代理与存着的相同时不动：用户可能正在填。
+    fn follow(&mut self, settings: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.proxy != settings.proxy {
+            self.proxy = settings.proxy.clone();
+            self.mode = mode_of(&self.proxy);
+            if let Proxy::Url(url) = &self.proxy {
+                self.address
+                    .update(cx, |editor, cx| editor.fill(url, window, cx));
+            }
+        }
+        if self.torrent_proxy != settings.torrent_proxy {
+            self.torrent_proxy = settings.torrent_proxy.clone();
+            self.torrent_proxy_picked = self.torrent_proxy.is_some();
+            if let Some(url) = &self.torrent_proxy {
+                self.torrent_address
+                    .update(cx, |editor, cx| editor.fill(url, window, cx));
+            }
+            // 检测结果（与在做的检测）是按旧的设置量的
+            self.network_report = None;
+            self.network_check = None;
+        }
+        self.seeding = settings.seeding;
+        self.upload_limit = settings.upload_limit;
+        self.flow.confirm = settings.confirm_before_start;
+        self.flow.preference = settings.web_preference;
+        self.control.enabled = settings.control_enabled;
+        cx.notify();
     }
 
     /// 换到 `section` 这一组。
@@ -321,6 +371,7 @@ impl Render for SettingsView {
                 self.render_web_browser(cx),
             ],
             Section::Appearance => vec![self.render_theme(cx)],
+            Section::Control => self.render_control(cx),
             Section::About => vec![self.render_updates(cx), self.render_about(cx)],
         };
         let items = Section::ALL.map(|section| {

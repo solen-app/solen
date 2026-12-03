@@ -4,19 +4,13 @@ use gpui_kit::{Context, Div, ParentElement as _, Styled as _, div, px};
 
 use super::{SettingsView, row};
 use crate::theme::{self, Theme};
-use crate::tray::Tray;
 use crate::widgets::{self, Toward};
 
 impl SettingsView {
-    /// 换外观：存进了才换，整个窗口随之重画。
+    /// 换外观：存进了才换（见 main_window）。
     fn pick_theme(&mut self, picked: Theme, cx: &mut Context<Self>) {
         match self.tasks.read(cx).service().set_theme(picked) {
-            Ok(()) => {
-                self.theme_error = None;
-                theme::set(picked);
-                Tray::theme_changed(&self.tasks, cx);
-                cx.refresh_windows();
-            }
+            Ok(()) => self.theme_error = None,
             Err(error) => self.theme_error = Some(error.to_string()),
         }
         cx.notify();

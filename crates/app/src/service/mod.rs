@@ -5,7 +5,7 @@
 //! 任务下次打开时按暂停处理。
 
 use std::collections::{HashMap, HashSet};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -155,6 +155,18 @@ pub enum Event {
     /// 新建任务时存储写不进，已开始的任务取消了，但磁盘上留下了东西：没删干净的任务目录，或取消前已写出的输出。它们
     /// 不在任何任务名下，要用户处理
     Orphaned { paths: Vec<PathBuf>, reason: String },
+    /// 设置改了（不论由谁改的）：新的见 [`Handle::settings`]
+    SettingsChanged,
+}
+
+/// 一个任务此刻的样子（[`Handle::snapshot`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub task: Task,
+    /// 同 [`Handle::stage`]
+    pub stage: Option<Stage>,
+    /// 同 [`Handle::actions`]
+    pub plan: crate::Plan,
 }
 
 /// 事件的接收端，在任何执行器上都可等待。
@@ -721,7 +733,7 @@ impl Handle {
     /// 记下没有要选的任务开始前要不要先停下确认（见 [`Settings::confirm_before_start`]）：之后开始的准备照它。
     pub fn set_confirm_before_start(&self, confirm: bool) -> Result<(), Error> {
         self.shared
-            .write(|tx| store::set_confirm_before_start(tx, confirm))
+            .configure(|tx| store::set_confirm_before_start(tx, confirm))
     }
 
     /// 注册网页宿主：之后要到网页里找流的任务经它开网页，`pace` 为找流的几个时长。注册时宿主算作开得了网页。
@@ -751,6 +763,7 @@ impl Handle {
         let mut store = lock(&self.shared.store);
         self.shared
             .write_in(&mut store, |tx| store::set_web_pages(tx, pages))?;
+        self.shared.events.send(Event::SettingsChanged);
         self.shared.pages.set_limit(usize::from(pages));
         Ok(())
     }
@@ -760,47 +773,30 @@ impl Handle {
     pub fn actions(&self, id: TaskId) -> Result<crate::Plan, Error> {
         let mut store = lock(&self.shared.store);
         let task = self.shared.task_in(&mut store, id)?;
-        if lock(&self.shared.discarding).contains(&id) {
-            return Ok(crate::Plan {
-                actions: Vec::new(),
-                resume_after_headers: false,
-            });
-        }
-        // 在运行的 HLS 任务按此刻的阶段：准备阶段还不知道是不是直播，照新建时的选择。停着的照新建时的选择，记下过
-        // 点播总片数的不算（按直播新建、实际是点播的）
-        let live = task.spec.hls().is_some_and(|hls| hls.live);
-        let stage = match lock(&self.shared.running)
-            .get(&id)
-            .map(|running| &running.control)
-        {
-            Some(Control::Hls(control)) => Some(control.progress().borrow().stage),
-            _ => None,
-        };
-        let recording = match (&task.status, stage) {
-            (Status::Running, _) if task.write_only => false,
-            (Status::Running, Some(JobStage::Recording)) => true,
-            (Status::Running, Some(JobStage::Preparing) | None) => live,
-            (Status::Running, Some(JobStage::Downloading | JobStage::Writing | JobStage::Done)) => {
-                false
-            }
-            _ => live && task.total.is_none(),
-        };
-        let offered = lock(&self.shared.offers).contains_key(&id);
-        Ok(crate::plan(&task, crate::Situation { recording, offered }))
+        Ok(self.shared.plan(&task))
     }
 
     /// 全部任务，按新建先后；停下了而状态还没补写进存储的，按停下时的状态。
     pub fn tasks(&self) -> Result<Vec<Task>, Error> {
+        self.shared.tasks_in(&mut lock(&self.shared.store))
+    }
+
+    /// 全部任务此刻的样子，按新建先后，与订阅方 `events` 还没取走的事件里排在这一刻之前的个数：先处理完这么多个
+    /// 事件再用它，之后的事件都接在它后面。
+    pub fn snapshot(&self, events: &Events) -> Result<(Vec<Snapshot>, usize), Error> {
+        // 任务的增删改与准备的进展都在 `store` 锁内发事件
         let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        let mut tasks = store::list(&tx)?;
-        let unsaved = lock(&self.shared.unsaved);
-        for task in &mut tasks {
-            if let Some(ending) = unsaved.get(&task.id) {
-                ending.overlay(task);
-            }
-        }
-        Ok(tasks)
+        let snapshots = self
+            .shared
+            .tasks_in(&mut store)?
+            .into_iter()
+            .map(|task| Snapshot {
+                stage: self.shared.stage_of(task.id),
+                plan: self.shared.plan(&task),
+                task,
+            })
+            .collect();
+        Ok((snapshots, events.len()))
     }
 
     /// 把停下了而状态还没写进存储的补写进去。
@@ -823,29 +819,21 @@ impl Handle {
                 folder.display()
             )));
         }
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::set_folder(&tx, folder)?;
-        tx.commit()?;
-        Ok(())
+        self.shared.configure(|tx| store::set_folder(tx, folder))
     }
 
     /// 记下做种的设置；在做种的随即照它判停不停。
     pub fn set_seeding(&self, seeding: Seeding) -> Result<(), Error> {
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::set_seeding(&tx, seeding)?;
-        tx.commit()?;
+        self.shared
+            .configure(|tx| store::set_seeding(tx, seeding))?;
         self.shared.seeding.send_replace(seeding);
         Ok(())
     }
 
     /// 记下 BT 的上传限速（字节每秒；None 为不限），BT 会话已建时随即照它限。
     pub fn set_upload_limit(&self, limit: Option<NonZeroU32>) -> Result<(), Error> {
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::set_upload_limit(&tx, limit)?;
-        tx.commit()?;
+        self.shared
+            .configure(|tx| store::set_upload_limit(tx, limit))?;
         self.shared.bt.set_upload_limit(limit);
         Ok(())
     }
@@ -918,7 +906,7 @@ impl Handle {
             crate::socks::check(url).map_err(Error::InvalidInput)?;
         }
         self.shared
-            .write(|tx| store::set_torrent_proxy(tx, proxy.as_ref()))?;
+            .configure(|tx| store::set_torrent_proxy(tx, proxy.as_ref()))?;
         self.shared.bt.set_proxy(proxy);
         // 重新开始看着（存的与之前相同时也随即再探）：BT 会话已建时随即开始；还没建时等建起时
         drop(lock(&self.shared.proxy_probe).take());
@@ -944,7 +932,32 @@ impl Handle {
 
     /// 记下要不要自动检查更新。
     pub fn set_check_updates(&self, check: bool) -> Result<(), Error> {
-        self.shared.write(|tx| store::set_check_updates(tx, check))
+        self.shared
+            .configure(|tx| store::set_check_updates(tx, check))
+    }
+
+    /// 记下打开应用时开不开控制协议；开与关由应用做（见 hs-dlx-control）。
+    pub fn set_control_enabled(&self, enabled: bool) -> Result<(), Error> {
+        self.shared
+            .configure(|tx| store::set_control_enabled(tx, enabled))
+    }
+
+    /// 记下控制协议的端口。
+    pub fn set_control_port(&self, port: NonZeroU16) -> Result<(), Error> {
+        self.shared
+            .configure(|tx| store::set_control_port(tx, port))
+    }
+
+    /// 控制协议的令牌；还没生成过时为 None。
+    pub fn control_token(&self) -> Result<Option<String>, Error> {
+        let mut store = lock(&self.shared.store);
+        let tx = store.transaction()?;
+        store::control_token(&tx)
+    }
+
+    /// 记下控制协议的令牌：32 个随机字节的十六进制（小写）。
+    pub fn set_control_token(&self, token: &str) -> Result<(), Error> {
+        self.shared.write(|tx| store::set_control_token(tx, token))
     }
 
     /// 查 `feed` 上有没有比本应用新的版本，经设置里的代理；没有时为 None。返回的句柄在任何执行器上都可等待，释放它即
@@ -1112,11 +1125,7 @@ impl Handle {
 
     /// 记下外观主题。
     pub fn set_theme(&self, theme: Theme) -> Result<(), Error> {
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::set_theme(&tx, theme)?;
-        tx.commit()?;
-        Ok(())
+        self.shared.configure(|tx| store::set_theme(tx, theme))
     }
 
     /// 记下代理：之后的探测与开始的任务照它，已在运行的任务不变。指定的代理地址用不了（协议不是 http、https、socks4、
@@ -1125,10 +1134,7 @@ impl Handle {
         if let Proxy::Url(url) = proxy {
             Proxy::check_url(url).map_err(|error| Error::InvalidInput(error.to_string()))?;
         }
-        let mut store = lock(&self.shared.store);
-        let tx = store.transaction()?;
-        store::set_proxy(&tx, proxy)?;
-        tx.commit()?;
+        self.shared.configure(|tx| store::set_proxy(tx, proxy))?;
         self.shared.proxy_changed.notify_one();
         Ok(())
     }
@@ -1636,6 +1642,16 @@ impl Shared {
         Ok(value)
     }
 
+    /// 同 [`Shared::write`]，`f` 改的是设置：提交后发 [`Event::SettingsChanged`]。
+    fn configure(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.write(f)?;
+        self.events.send(Event::SettingsChanged);
+        Ok(())
+    }
+
     /// 同 [`Shared::write`]，`f` 给出改了之后的任务：提交后在 `store` 锁内发 [`Event::Changed`]，返回它。
     fn change(
         &self,
@@ -1670,6 +1686,50 @@ impl Shared {
             ending.overlay(&mut task);
         }
         Ok(task)
+    }
+
+    /// 见 [`Handle::tasks`]；调用方已持着 `store` 锁。
+    fn tasks_in(&self, store: &mut Store) -> Result<Vec<Task>, Error> {
+        let tx = store.transaction()?;
+        let mut tasks = store::list(&tx)?;
+        let unsaved = lock(&self.unsaved);
+        for task in &mut tasks {
+            if let Some(ending) = unsaved.get(&task.id) {
+                ending.overlay(task);
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// 见 [`Handle::actions`]；调用方持着 `store` 锁，`task` 是在锁内读的。
+    fn plan(&self, task: &Task) -> crate::Plan {
+        if lock(&self.discarding).contains(&task.id) {
+            return crate::Plan {
+                actions: Vec::new(),
+                resume_after_headers: false,
+            };
+        }
+        // 在运行的 HLS 任务按此刻的阶段：准备阶段还不知道是不是直播，照新建时的选择。停着的照新建时的选择，记下过
+        // 点播总片数的不算（按直播新建、实际是点播的）
+        let live = task.spec.hls().is_some_and(|hls| hls.live);
+        let stage = match lock(&self.running)
+            .get(&task.id)
+            .map(|running| &running.control)
+        {
+            Some(Control::Hls(control)) => Some(control.progress().borrow().stage),
+            _ => None,
+        };
+        let recording = match (&task.status, stage) {
+            (Status::Running, _) if task.write_only => false,
+            (Status::Running, Some(JobStage::Recording)) => true,
+            (Status::Running, Some(JobStage::Preparing) | None) => live,
+            (Status::Running, Some(JobStage::Downloading | JobStage::Writing | JobStage::Done)) => {
+                false
+            }
+            _ => live && task.total.is_none(),
+        };
+        let offered = lock(&self.offers).contains_key(&task.id);
+        crate::plan(task, crate::Situation { recording, offered })
     }
 
     /// 提交补写了 `applied`（[`Shared::apply_unsaved`] 的返回）的事务 `tx`；提交了的补写从待补写里去掉，其间同一任务

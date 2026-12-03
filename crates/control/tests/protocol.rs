@@ -1,0 +1,389 @@
+//! 控制协议的端到端测试：真实的任务服务与 SQLite 文件，客户端经真实的 WebSocket 连接。服务与控制协议各带 tokio
+//! 运行时，在测试自己的运行时外面建、外面丢弃。
+
+mod client;
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use axum::http::header;
+use axum::response::IntoResponse as _;
+use futures_util::SinkExt as _;
+use hs_dlx_app::{Service, Store, TaskId};
+use hs_dlx_control::{Host, Options, Quitting, Server, new_token};
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::{Error, Message};
+
+use self::client::Client;
+
+/// 有任务在运行：不强制时不退出。
+struct Busy;
+
+impl Host for Busy {
+    fn quit(&self, force: bool) -> oneshot::Receiver<Quitting> {
+        let (sender, receiver) = oneshot::channel();
+        let quitting = if force {
+            Quitting::Leaving
+        } else {
+            Quitting::Busy {
+                tasks: 2,
+                recording: true,
+            }
+        };
+        sender.send(quitting).unwrap();
+        receiver
+    }
+}
+
+struct Rig {
+    /// 先于服务释放
+    server: Option<Server>,
+    service: Service,
+    rt: Runtime,
+    dir: PathBuf,
+    token: String,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hs-dlx-control-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (service, _events) = Service::new(
+            Store::open(&dir.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+            hs_dlx_app::TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            hs_dlx_app::pikpak::Endpoints::official(),
+            hs_dlx_app::WebConfig {
+                root: dir.join("web"),
+                bundle: None,
+                sources: hs_dlx_app::ytdlp::Sources::official(),
+                update_every: None,
+            },
+        )
+        .unwrap();
+        service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+        let token = new_token().unwrap();
+        let options = Options {
+            port: 0,
+            token: token.clone(),
+            folder: dir.join("downloads"),
+            file: dir.join("control.json"),
+        };
+        std::fs::create_dir_all(&options.folder).unwrap();
+        let server =
+            Server::start(hs_dlx_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+        Rig {
+            server: Some(server),
+            service,
+            rt: Runtime::new().unwrap(),
+            dir,
+            token,
+        }
+    }
+
+    fn server(&self) -> &Server {
+        self.server.as_ref().unwrap()
+    }
+
+    fn address(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1", self.server().port())
+    }
+
+    /// 连上并通过鉴权。
+    async fn client(&self) -> Client {
+        let mut client = Client::connect(&self.address()).await;
+        client
+            .call("auth", json!({ "token": self.token }))
+            .await
+            .unwrap();
+        client
+    }
+
+    /// 等通过了鉴权的连接数变为 `count`。
+    async fn connected(&self, count: usize) {
+        let mut connected = self.server().connected();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            connected.wait_for(|now| *now == count),
+        )
+        .await
+        .expect("连接数没有变")
+        .unwrap();
+    }
+
+    /// 一个暂停了的任务：地址连不上，暂停时还在重试。
+    async fn paused(&self, client: &mut Client) -> i64 {
+        // 随即释放的端口上没有服务
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{free}/a.mp4") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let pause = json!({ "id": id, "action": "pause" });
+        client.call("tasks.act", pause).await.unwrap();
+        client
+            .until(|method, params| method == "task.ended" && params["status"]["kind"] == "paused")
+            .await;
+        id
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        drop(self.server.take());
+        self.service.close().unwrap();
+        // 留下的临时目录不影响别的测试
+        let _removed = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn only_the_token_lets_a_connection_in() {
+    let rig = Rig::new();
+    let file = rig.dir.join("control.json");
+    let told: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(told["port"], rig.server().port());
+    assert_eq!(told["token"], rig.token);
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions())
+            & 0o777,
+        0o600
+    );
+    rig.rt.block_on(async {
+        // 浏览器里的网页发起的，带着对的令牌也不收
+        let mut request = rig.address().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", "https://example.com".parse().unwrap());
+        match connect_async(request).await {
+            Err(Error::Http(response)) => assert_eq!(response.status(), 403),
+            other => panic!("应当拒绝：{:?}", other.map(drop)),
+        }
+        let wrong = "0".repeat(rig.token.len());
+        for (method, params) in [
+            ("auth", json!({ "token": wrong })),
+            ("auth", json!({ "token": "" })),
+            ("tasks.list", json!({})),
+        ] {
+            let mut client = Client::connect(&rig.address()).await;
+            assert_eq!(
+                client.call(method, params).await,
+                Err("unauthorized".to_owned())
+            );
+            assert_eq!(client.receive().await, None);
+        }
+        assert_eq!(*rig.server().connected().borrow(), 0);
+        let mut client = rig.client().await;
+        let listed = client.call("tasks.list", json!({})).await;
+        assert_eq!(listed, Ok(json!({ "tasks": [] })));
+        rig.connected(1).await;
+    });
+    let mut rig = rig;
+    drop(rig.server.take());
+    assert!(!file.exists());
+}
+
+#[test]
+fn connections_and_messages_are_limited() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(rig.client().await);
+        }
+        match connect_async(rig.address()).await {
+            Err(Error::Http(response)) => assert_eq!(response.status(), 503),
+            other => panic!("应当拒绝：{:?}", other.map(drop)),
+        }
+        // 超过 1 MiB 的消息：断开这个连接，名额随之让出
+        let mut client = clients.pop().unwrap();
+        let text = "a".repeat((1 << 20) + 1);
+        // 服务端读到一半就断开，这一条可能发不完
+        let _sent = client.socket.send(Message::Text(text.into())).await;
+        assert_eq!(client.receive().await, None);
+        rig.connected(7).await;
+        let mut client = rig.client().await;
+        // 差一点到上限的照收
+        let text = "a".repeat((1 << 20) - 200);
+        let pasted = client
+            .call("tasks.paste", json!({ "text": text }))
+            .await
+            .unwrap();
+        assert_eq!(pasted["lines"][0]["error"]["message"], "invalid-input");
+    });
+}
+
+#[test]
+fn a_client_that_stops_reading_is_disconnected() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        let id = rig.paused(&mut client).await;
+        // 每次换请求头发一个带着它的事件；客户端不收，积满本机的收发缓冲与待发的 1024 条即断开
+        let filler = "a".repeat(8 << 10);
+        let mut sent = 0;
+        while *rig.server().connected().borrow() == 1 {
+            rig.service
+                .set_headers(TaskId(id), vec![("X-Filler".into(), filler.clone())])
+                .unwrap();
+            sent += 1;
+            assert!(sent < 20_000, "一直没有断开");
+        }
+        // 断开之后重连，重新取得一份
+        let mut client = rig.client().await;
+        let task = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(task["task"]["headers"][0][1], filler);
+    });
+}
+
+#[test]
+fn a_snapshot_fits_between_the_events_around_it() {
+    let rig = Rig::new();
+    let mut client = rig.rt.block_on(rig.client());
+    let id = rig.rt.block_on(rig.paused(&mut client));
+    let version = |task: &Value| -> Option<u32> { task["headers"][0][1].as_str()?.parse().ok() };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for version in 1..=500 {
+                rig.service
+                    .set_headers(TaskId(id), vec![("X-Version".into(), version.to_string())])
+                    .unwrap();
+            }
+        });
+        rig.rt.block_on(async {
+            // 照收到的事件推出的此刻的值，快照须与它相同：新了是丢了先后，旧了是漏转发
+            let mut current = 0;
+            while current < 500 {
+                client.notices.clear();
+                let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+                for (method, params) in &client.notices {
+                    if method == "task.changed"
+                        && let Some(next) = version(&params["task"])
+                    {
+                        assert_eq!(next, current + 1);
+                        current = next;
+                    }
+                }
+                assert_eq!(version(&got["task"]).unwrap_or(0), current);
+            }
+        });
+    });
+}
+
+#[test]
+fn quitting_is_answered_before_the_connection_closes() {
+    let mut rig = Rig::new();
+    let mut client = rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        let asked = client.call("app.quit", json!({})).await;
+        assert_eq!(
+            asked,
+            Ok(json!({ "quitting": false, "reason": "busy", "tasks": 2, "recording": true }))
+        );
+        let id = client.send("app.quit", json!({ "force": true })).await;
+        // 发出的请求先到再停
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (client, id)
+    });
+    drop(rig.server.take());
+    rig.rt.block_on(async {
+        let (client, id) = &mut client;
+        let reply = client.receive().await.unwrap();
+        assert_eq!(
+            (&reply["id"], &reply["result"]),
+            (&json!(id), &json!({ "quitting": true }))
+        );
+        assert_eq!(client.receive().await, None);
+    });
+}
+
+#[test]
+fn a_task_is_pasted_chosen_and_downloaded() {
+    const MASTER: &str = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nindex.m3u8?low\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nindex.m3u8\n";
+    const PLAYLIST: &str =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let segment = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
+    )
+    .unwrap();
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let playlist = |text: &'static str| {
+            axum::routing::get(move || async move {
+                ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], text).into_response()
+            })
+        };
+        let router = axum::Router::new()
+            .route("/master.m3u8", playlist(MASTER))
+            .route("/index.m3u8", playlist(PLAYLIST))
+            .route("/seg0.ts", axum::routing::get(async move || segment));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut client = rig.client().await;
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{address}/master.m3u8\n不是链接") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        assert_eq!(pasted["lines"][1]["error"]["message"], "invalid-input");
+        let asked = client
+            .until(|method, params| method == "task.stage" && params["stage"]["kind"] == "asking")
+            .await;
+        assert_eq!(
+            asked["stage"]["offer"]["hls"]["variants"][0]["resolution"],
+            json!([640, 360])
+        );
+        let choose = |variant: usize| {
+            json!({ "id": id, "answer": { "kind": "hls", "variant": variant, "output": "hls" } })
+        };
+        assert_eq!(
+            client.call("tasks.choose", choose(2)).await,
+            Err("invalid-params".to_owned())
+        );
+        client.call("tasks.choose", choose(0)).await.unwrap();
+        client
+            .until(|method, params| method == "task.ended" && params["status"]["kind"] == "done")
+            .await;
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert!(output.starts_with(rig.dir.join("downloads")) && output.is_dir());
+        assert_eq!(got["task"]["actions"], json!(["forget"]));
+
+        let forget = json!({ "id": id, "action": "forget" });
+        client.call("tasks.act", forget.clone()).await.unwrap();
+        client.until(|method, _| method == "task.removed").await;
+        assert_eq!(
+            client.call("tasks.act", forget).await,
+            Err("not-found".to_owned())
+        );
+    });
+}

@@ -8,6 +8,7 @@
 
 mod backdrop;
 mod clock;
+mod control;
 mod disk_access;
 mod format;
 mod headers;
@@ -29,6 +30,7 @@ mod web_route;
 mod widgets;
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +43,7 @@ use gpui_kit::{
 use hs_dlx_app::{PagePace, Service, Store, TorrentNetwork};
 use hs_dlx_instance::HandOverError;
 
+use crate::control::Control;
 use crate::tasks::Tasks;
 use crate::tray::Tray;
 use crate::ui::{PAD, TITLE_HEIGHT};
@@ -98,6 +101,34 @@ fn default_folder() -> Option<PathBuf> {
         .or_else(dirs::home_dir)
 }
 
+/// 启动参数：开控制协议，后面跟端口（0 为由系统分配）。
+const CONTROL_PORT: &str = "--control-port";
+
+/// 启动参数里给的。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Arguments {
+    /// 要建任务的链接：从终端或别的程序把链接交给应用。不是 UTF-8 的字节换成了替换字符，粘贴栏下面会提示它不是链接
+    link: Option<String>,
+    /// 只对这一次运行开控制协议的端口
+    control_port: Option<u16>,
+}
+
+/// 读出启动参数（不含程序名）；链接只取第一个。端口没写或不对时为原因。
+fn arguments(given: impl Iterator<Item = OsString>) -> Result<Arguments, String> {
+    let mut given = given.map(|argument| argument.to_string_lossy().into_owned());
+    let mut arguments = Arguments::default();
+    while let Some(argument) = given.next() {
+        if argument == CONTROL_PORT {
+            let port = given.next().and_then(|port| port.parse().ok());
+            let port = port.ok_or_else(|| format!("{CONTROL_PORT} 后应为 0 到 65535 的端口"))?;
+            arguments.control_port = Some(port);
+        } else {
+            arguments.link.get_or_insert(argument);
+        }
+    }
+    Ok(arguments)
+}
+
 /// 打开平台。Linux 上有 X11（含 Wayland 会话里的 XWayland）时只用它：内置网页只能嵌进 X11 窗口；没有时照默认选，
 /// 打开网页时说明原因。
 fn application() -> gpui_kit::Application {
@@ -139,17 +170,23 @@ fn main() {
                 theme.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
             });
             cx.bind_keys(shell::key_bindings());
-            // 第一个参数为要建任务的链接：从终端或别的程序把链接交给应用。不是 UTF-8 的照原样换成替换字符，粘贴栏
-            // 下面会提示它不是链接
-            let link = std::env::args_os()
-                .nth(1)
-                .map(|arg| arg.to_string_lossy().into_owned());
-            let started = store_path()
-                .ok_or_else(|| Failure::new("启动失败", "找不到应用数据目录"))
-                .and_then(|path| {
+            let started = arguments(std::env::args_os().skip(1))
+                .map_err(|reason| Failure::new("启动失败", reason))
+                .and_then(|arguments| {
+                    let path = store_path()
+                        .ok_or_else(|| Failure::new("启动失败", "找不到应用数据目录"))?;
+                    Ok((arguments, path))
+                })
+                .and_then(|(Arguments { link, control_port }, path)| {
                     let store = match Store::open(&path) {
                         Ok(store) => store,
                         // 已经开着一个：把链接交给它（或请它到前台）就退出
+                        Err(hs_dlx_app::Error::InUse(_)) if control_port.is_some() => {
+                            return Err(Failure::new(
+                                "hs-dlx 已经在运行",
+                                format!("{CONTROL_PORT} 只在启动应用时有效，请先退出已打开的应用"),
+                            ));
+                        }
                         Err(hs_dlx_app::Error::InUse(_)) => {
                             return match hs_dlx_instance::hand_over(&path, link.as_deref()) {
                                 Ok(()) => Ok(None),
@@ -210,11 +247,25 @@ fn main() {
                         settings.web_pages,
                         handoffs,
                         settings.check_updates,
+                        link,
+                        path.with_file_name("control.json"),
+                        control_port,
                     )))
                 });
             match started {
                 Ok(None) => cx.quit(),
-                Ok(Some((service, pages, events, folder, web_pages, handoffs, check_updates))) => {
+                Ok(Some((
+                    service,
+                    pages,
+                    events,
+                    folder,
+                    web_pages,
+                    handoffs,
+                    check_updates,
+                    link,
+                    control_file,
+                    control_port,
+                ))) => {
                     // 最后一个窗口关掉不自动退出：在后台继续时窗口关着、应用照跑；退出由 main_window 发出
                     cx.set_quit_mode(QuitMode::Explicit);
                     let tasks = cx.new(|cx| Tasks::new(service, events, folder, web_pages, handoffs, cx));
@@ -222,6 +273,7 @@ fn main() {
                         Updates::new(tasks.clone(), updates::feed(), check_updates, cx)
                     });
                     main_window::install(tasks.clone(), pages, updates, cx);
+                    Control::install(tasks.clone(), control_file, control_port, cx);
                     let mut problems = Vec::new();
                     let downloads = updates::feed().dir;
                     if let Some(reason) = hs_dlx_app::take_update_failure(&downloads) {
@@ -325,5 +377,27 @@ impl Render for Failure {
                             .child(self.detail.clone()),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_port_may_come_before_or_after_the_link() {
+        let read = |given: &[&str]| arguments(given.iter().map(OsString::from));
+        let both = Arguments {
+            link: Some("https://a.com/b".to_owned()),
+            control_port: Some(0),
+        };
+        assert_eq!(
+            read(&["--control-port", "0", "https://a.com/b"]).as_ref(),
+            Ok(&both)
+        );
+        assert_eq!(read(&["https://a.com/b", "--control-port", "0"]), Ok(both));
+        assert_eq!(read(&[]), Ok(Arguments::default()));
+        assert!(read(&["--control-port"]).is_err());
+        assert!(read(&["--control-port", "65536"]).is_err());
     }
 }

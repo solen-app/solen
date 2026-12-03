@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 # 登录时生成设备号
-getrandom = "0.4.3"
+getrandom.workspace = true
 # 接口请求经核心发出，与下载共用代理、证书与重试设置
 hs-m3u8-core.workspace = true
 # PikPak 登录后申请 captcha token 时的签名（链式 md5）

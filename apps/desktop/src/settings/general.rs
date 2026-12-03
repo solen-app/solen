@@ -5,7 +5,6 @@ use hs_m3u8_core::{Proxy, Url};
 
 use super::{Mode, SettingsView, mode_of, row};
 use crate::route::Route;
-use crate::web_route::WebRoute;
 use crate::widgets::{self, Button, Kind, Stat, Toward};
 
 impl SettingsView {
@@ -34,9 +33,6 @@ impl SettingsView {
     fn save(&mut self, proxy: Proxy, cx: &mut Context<Self>) {
         match self.tasks.read(cx).service().set_proxy(&proxy) {
             Ok(()) => {
-                if let Some(route) = WebRoute::existing(cx) {
-                    route.update(cx, |route, _| route.setting_changed(&proxy));
-                }
                 self.mode = mode_of(&proxy);
                 self.proxy = proxy;
             }

@@ -20,7 +20,7 @@ use crate::{
 };
 use hs_dlx_cloud::pikpak::Account;
 use hs_dlx_ytdlp::{FormatKey, Track};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 /// 一次迁移：在给定的事务里把表结构升一个版本。
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
@@ -2364,6 +2364,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         Option<String>,
         bool,
         u8,
+        bool,
+        Option<u16>,
     );
     let (
         folder,
@@ -2381,10 +2383,12 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         web_browser_profile,
         confirm_before_start,
         web_pages,
+        control_enabled,
+        control_port,
     ): Columns = tx.query_row(
             "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                     torrent_proxy, web_channel, web_preference, web_browser, web_browser_profile,
-                    confirm_before_start, web_pages
+                    confirm_before_start, web_pages, control_enabled, control_port
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -2404,9 +2408,16 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                     row.get(12)?,
                     row.get(13)?,
                     row.get(14)?,
+                    row.get(15)?,
+                    row.get(16)?,
                 ))
             },
         )?;
+    let control_port = match control_port {
+        Some(port) => NonZeroU16::new(port)
+            .ok_or_else(|| Error::Corrupt("设置里控制协议的端口".to_owned()))?,
+        None => Settings::CONTROL_PORT,
+    };
     let torrent_proxy = torrent_proxy
         .map(|text| {
             Url::parse(&text)
@@ -2470,7 +2481,45 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
             .transpose()?,
         confirm_before_start,
         web_pages,
+        control_enabled,
+        control_port,
     })
+}
+
+/// 记下打开应用时开不开控制协议。
+pub fn set_control_enabled(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET control_enabled = ?1 WHERE id = 1",
+        params![enabled],
+    )?;
+    Ok(())
+}
+
+/// 记下控制协议的端口。
+pub fn set_control_port(tx: &Transaction<'_>, port: NonZeroU16) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET control_port = ?1 WHERE id = 1",
+        params![port.get()],
+    )?;
+    Ok(())
+}
+
+/// 控制协议的令牌；还没生成过时为 None。
+pub fn control_token(tx: &Transaction<'_>) -> Result<Option<String>, Error> {
+    Ok(tx.query_row(
+        "SELECT control_token FROM settings WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// 记下控制协议的令牌（64 个小写十六进制数字，表上有 CHECK）。
+pub fn set_control_token(tx: &Transaction<'_>, token: &str) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET control_token = ?1 WHERE id = 1",
+        params![token],
+    )?;
+    Ok(())
 }
 
 /// 记下同时最多开几个内置网页（1 到 3，表上有 CHECK）。

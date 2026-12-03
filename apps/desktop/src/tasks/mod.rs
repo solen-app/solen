@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, EventEmitter, Subscription, Task};
 use hs_dlx_app::ytdlp::Browser;
-use hs_dlx_app::{Event, Events, Finished, SeedEnd, Service, Status, TaskId};
+use hs_dlx_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
 use hs_dlx_instance::{Handoff, Handoffs, Received};
 use hs_m3u8_core::Stage;
 
@@ -51,6 +51,8 @@ fn free_space(folder: &std::path::Path) -> Result<u64, String> {
 pub enum TasksEvent {
     /// 后打开的实例转交来的（已接手）：窗口到前台，有链接就探测
     HandedOver(Handoff),
+    /// 设置改了（不论由谁改的）：改后的
+    Configured(Box<Settings>),
 }
 
 /// 任务此刻合起来的样子。
@@ -404,8 +406,26 @@ impl Tasks {
                     self.cancel_quit("有需要处理的内容，已取消退出".to_owned());
                 }
             }
+            Event::SettingsChanged => self.configured(cx),
         }
         cx.notify();
+    }
+
+    /// 设置改了：换上保存目录与内置网页数，其余交给用到它们的。
+    fn configured(&mut self, cx: &mut Context<Self>) {
+        match self.service.settings() {
+            Ok(settings) => {
+                self.web_pages = settings.web_pages;
+                if let Some(folder) = &settings.folder
+                    && *folder != self.folder
+                {
+                    self.folder = folder.clone();
+                    self.watch_free_space(cx);
+                }
+                cx.emit(TasksEvent::Configured(Box::new(settings)));
+            }
+            Err(error) => self.add_notice(format!("无法读取更改后的设置：{error}")),
+        }
     }
 
     /// 建了任务（不论由谁建的）：加进列表；在退出时随即暂停（退出不开始新的运行）。
@@ -424,8 +444,8 @@ impl Tasks {
     }
 
     /// 任务在存储里的内容变了：换上新的。状态变了（等用户的换了要做的事也算）时记下进入的先后，在退出时又走起来的随即
-    /// 暂停；不再准备、也不在等用户时准备的步骤作废；准备好开始下载时这次运行从零算起；定下了的任务换了输出的文件名时
-    /// 写信号。
+    /// 暂停；不再准备、也不在等用户时准备的步骤作废；开始运行时进度与速度重新算起（见 [`Row::start_run`]）；定下了的任务换了
+    /// 输出的文件名时写信号。
     fn changed(&mut self, task: hs_dlx_app::Task) {
         let since = self.next_since;
         let Some(row) = self.row_mut(task.id) else {
@@ -441,19 +461,16 @@ impl Tasks {
         let was = state(&row.task.status);
         let settled = row.task.spec.pending().is_none();
         let preparing = row.task.status == Status::Preparing;
+        let running = row.task.status == Status::Running;
         let name = row.file_name.clone();
+        if task.status == Status::Running && !running {
+            row.start_run(task.write_only, Instant::now());
+        }
         row.set_task(task);
         if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
             row.preparation = None;
         }
         if preparing && row.task.status == Status::Running {
-            let now = Instant::now();
-            row.progress = None;
-            row.file_progress = None;
-            row.torrent_progress = None;
-            row.cloud_progress = None;
-            row.web_progress = None;
-            row.rate = crate::rate::Rate::new(now, Some(0));
             row.signal(Level::Info, format!("开始下载 · 保存为 {}", row.file_name));
         } else if settled && row.file_name != name {
             let text = format!("保存为 {}", row.file_name);

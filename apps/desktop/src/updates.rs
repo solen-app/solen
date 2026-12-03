@@ -168,19 +168,16 @@ impl Updates {
         )
     }
 
-    /// 换「自动检查更新」：存进了才换，改成自动时随即查一次；没存进时为原因。
-    pub fn set_auto(&mut self, auto: bool, cx: &mut Context<Self>) -> Result<(), String> {
-        self.tasks
-            .read(cx)
-            .service()
-            .set_check_updates(auto)
-            .map_err(|error| error.to_string())?;
+    /// 设置里的「自动检查更新」改成了 `auto`（已存进）：改成自动时随即查一次。与现在的相同时什么也不做。
+    pub fn follow(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if self.auto == auto {
+            return;
+        }
         self.auto = auto;
         if auto && self.checkable() {
             self.check(cx);
         }
         cx.notify();
-        Ok(())
     }
 
     /// 有待用户处理的新版本（顶栏提示它）。

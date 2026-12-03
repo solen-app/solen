@@ -233,6 +233,29 @@ impl Row {
             .is_some_and(|file| file.expected.accepts_ranges)
     }
 
+    /// 任务在 `now` 开始了一次运行（`write_only` 为只写出已录的），还没换上新状态时调：上次运行的进度不再适用，速度
+    /// 重新算起。
+    pub fn start_run(&mut self, write_only: bool, now: Instant) {
+        // 已完成的片数：别的剩余时间按字节算，不用片数；写出不联网，没有速度与剩余时间可估
+        let baseline = match &self.disk {
+            _ if write_only => None,
+            Disk::Read(Some(Saved::Hls(saved))) => Some(saved.segments),
+            Disk::Unread | Disk::Unreadable(_) if self.task.spec.pending().is_none() => None,
+            _ => Some(0),
+        };
+        if write_only {
+            // 核心报出进度之前，已录时长先按停下时知道的显示
+            self.recorded_before_writing = self.recorded();
+            self.forget_disk();
+        }
+        self.progress = None;
+        self.file_progress = None;
+        self.torrent_progress = None;
+        self.cloud_progress = None;
+        self.web_progress = None;
+        self.rate = Rate::new(now, baseline);
+    }
+
     /// 作废读到的任务目录内容（任务停下时：内容变了），之后发起的读才算数。
     pub fn forget_disk(&mut self) {
         self.disk = Disk::Unread;

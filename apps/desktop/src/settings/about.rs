@@ -30,12 +30,15 @@ fn installed_notices() -> Result<PathBuf, String> {
 }
 
 impl SettingsView {
-    /// 换「自动检查更新」：存进了才选中。
+    /// 换「自动检查更新」：存进了才选中（见 [`crate::updates::Updates::follow`]）。
     fn pick_auto_update(&mut self, auto: bool, cx: &mut Context<Self>) {
         self.updates_error = self
-            .updates
-            .update(cx, |updates, cx| updates.set_auto(auto, cx))
-            .err();
+            .tasks
+            .read(cx)
+            .service()
+            .set_check_updates(auto)
+            .err()
+            .map(|error| error.to_string());
         cx.notify();
     }
 

@@ -1,4 +1,4 @@
-.PHONY: acceptance check ffmpeg ffmpeg_present libtorrent libtorrent_present icons licenses package \
+.PHONY: acceptance acceptance_app check fuzz ffmpeg ffmpeg_present libtorrent libtorrent_present icons licenses package \
 	rs_check rs_fmt rs_lint rs_clippy rs_doc rs_test rs_cov py_env py_check py_test
 
 FFMPEG_DIST := third_party/ffmpeg/dist
@@ -76,6 +76,25 @@ rs_test: ffmpeg_present libtorrent_present runtime_present
 # ONLY 为测试名里的一段时只跑匹配的（如 make acceptance ONLY=youtube）
 acceptance: ffmpeg_present libtorrent_present runtime_present
 	cargo test -p hs-dlx-app --test acceptance -- --ignored --test-threads=1 --nocapture $(ONLY)
+
+# 发版前的验收（crates/control/tests/app.rs）：在空的主目录下起打包好的应用，经控制协议对真实网站跑，要联网、会打开窗口。
+# 先 make package；Windows 上没有（应用数据目录隔离不了）
+ifeq ($(shell uname -s),Darwin)
+PACKAGED_APP := target/release/hs-dlx.app/Contents/MacOS/hs-dlx
+else
+PACKAGED_APP := target/release/hs-dlx
+endif
+acceptance_app: ffmpeg_present libtorrent_present
+	@test -x $(PACKAGED_APP) || { echo "缺少 $(PACKAGED_APP)，先运行 make package"; exit 1; }
+	HS_DLX_APP=$(abspath $(PACKAGED_APP)) cargo test -p hs-dlx-control --test app -- --ignored --test-threads=1 --nocapture
+
+# 模糊测试外面来的输入（fuzz/targets），每个目标跑 FUZZ_SECONDS 秒；崩溃的输入留在 fuzz/artifacts。不加 sanitizer：
+# 被测的是没有 unsafe 的 Rust，加了要用 nightly
+FUZZ_SECONDS ?= 60
+fuzz: ffmpeg_present libtorrent_present
+	@cargo fuzz --version >/dev/null 2>&1 || { echo "缺少 cargo-fuzz，版本见 .github/workflows/check.yml"; exit 1; }
+	cargo fuzz run -s none --features targets control -- -max_total_time=$(FUZZ_SECONDS)
+	cargo fuzz run -s none --features targets intake -- -max_total_time=$(FUZZ_SECONDS)
 
 # 任务存储与生命周期（app）、网盘的登录与接口（cloud）、yt-dlp 组件的核对安装与解析（ytdlp）的行覆盖各不低于 80%
 rs_cov: ffmpeg_present libtorrent_present runtime_present

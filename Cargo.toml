@@ -4,6 +4,7 @@ members = [
     "apps/desktop",
     "crates/app",
     "crates/cloud",
+    "crates/control",
     "crates/ytdlp",
     "crates/instance",
     "crates/macos",
@@ -11,6 +12,7 @@ members = [
     "crates/scene",
     "crates/torrent",
     "crates/webview",
+    "fuzz",
 ]
 
 [workspace.package]
@@ -28,8 +30,12 @@ axum = "0.8.9"
 # Basic 认证头的值：relay 给上游代理、粘贴的 curl 命令里的 -u
 base64 = "0.23.1"
 dirs = "7.0.0"
+# 控制协议：WebSocket 的收发两半、等着的请求
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # 顶栏显示保存目录所在盘的可用空间
 fs4 = { version = "1.1.0", default-features = false }
+# 控制协议的令牌
+getrandom = "0.4.3"
 # 桌面界面：gpui-kit 精确锁定它所用的 GPUI 快照（gpui-pre），升级时两者一起改
 gpui-kit = "=0.9.1"
 # Linux 上嵌网页用的 GTK 3 绑定，与 wry 0.57.2 用的同一版

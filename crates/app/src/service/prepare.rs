@@ -723,15 +723,20 @@ impl Shared {
         let mut store = lock(&self.store);
         let tx = store.transaction()?;
         store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        Ok(self.stage_of(id))
+    }
+
+    /// 同 [`Shared::stage`]，没有这个任务时为 None；调用方持着 `store` 锁。
+    pub(super) fn stage_of(&self, id: TaskId) -> Option<Stage> {
         let step = lock(&self.running)
             .get(&id)
             .and_then(|running| running.step.clone());
-        Ok(match step {
+        match step {
             Some(step) => Some(Stage::Working(step)),
             None => lock(&self.offers)
                 .get(&id)
                 .map(|asked| Stage::Asking(asked.offer.clone())),
-        })
+        }
     }
 
     /// 启动时：在等选文件的任务（[`Ask::Files`]）存着种子的续传数据，由它得出可选项，各发一次 [`Event::Stage`]。读

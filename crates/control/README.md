@@ -1,0 +1,81 @@
+# 控制协议
+
+本机的其他程序经它添加和管理 hs-dlx 的任务。信封为 [JSON-RPC 2.0](https://www.jsonrpc.org/specification)，每条消息是 WebSocket 的一条文字消息，不支持批量请求。
+
+## 开启与连接
+
+默认关闭。在「设置 → 外部控制」中开启，或用启动参数只对一次运行开启：
+
+```sh
+hs-dlx --control-port 0   # 0 为由系统分配端口
+```
+
+开启期间，应用数据目录的 `hs-dlx/control.json` 写着 `port`、`token` 与 `pid`，仅本人可读写，关闭时删除。数据目录：macOS 为 `~/Library/Application Support`，Linux 为 `~/.local/share`，Windows 为 `%APPDATA%`。
+
+1. 连接 `ws://127.0.0.1:<port>/v1`。带 `Origin` 头的连接（网页发起的）一律拒绝（403）。
+2. 服务端发通知 `hello`：`{ "protocol": 1, "version": "0.6.0" }`。`protocol` 只在不兼容时加一；字段与通知可能增加，认不出的应忽略。
+3. 10 秒内发第一条请求 `auth`：`{ "token": "…" }`。没通过时答复错误并断开。
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "auth", "params": { "token": "…" } }
+```
+
+限制：同时最多 8 个连接（超过回 503）；一条消息最多 1 MiB；待发的通知最多 1024 条，客户端收得太慢、超过时断开，重连后用 `tasks.list` 重新取。
+
+## 方法
+
+参数都是对象，有认不出的字段时整条不收。没写结果的答复 `{}`。
+
+| 方法 | 参数 | 结果 |
+|---|---|---|
+| `tasks.list` | | `{ tasks }` |
+| `tasks.get` | `id` | `{ task }` |
+| `tasks.paste` | `text`，`folder?` | `{ lines }`：各行为 `{ id }` 或 `{ text, error }` |
+| `tasks.choose` | `id`，`answer` | |
+| `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
+| `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
+| `settings.get` | | 设置 |
+| `settings.set` | 要改的几项 | |
+| `app.info` | | `{ protocol, version, pid }` |
+| `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
+
+- `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。
+- 答复只说明请求收下了，任务随后怎样以通知报来。
+- `app.quit` 在有任务运行时不退出（`reason` 为 `busy`）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
+
+`action`：`pause`、`resume`、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+
+### 选择
+
+任务的 `status` 为 `{ "kind": "waiting" }` 时停下等选择，可选项在 `stage.offer`，用 `tasks.choose` 回答：
+
+| `offer.kind` | `answer` |
+|---|---|
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output: "mp4" \| "hls" \| "both", folder? }` |
+| `web-quality` | `{ kind: "web", choice, folder? }`：`choices` 的下标 |
+| `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder? }` |
+| `confirm`（有 `file`） | `{ kind: "file", folder? }` |
+| `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
+| `browsing` | `{ kind: "found" }` |
+| `components` | `{ kind: "install" }` |
+| `page` | 在应用的网页中操作，不用回答 |
+
+`variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。`folder` 不写时为添加任务时的保存目录。
+
+## 通知
+
+| 通知 | 内容 |
+|---|---|
+| `task.added`、`task.changed` | `task`（没有 `stage` 与 `actions`） |
+| `task.stage` | `id`，`stage`：准备到哪一步，或可选项；`null` 为可选项已失效，用 `resume` 重新准备 |
+| `task.progress` | `id`，`progress`：没发出的只留最新一条 |
+| `task.ended` | `id`，`status`，`leftovers`（未能删除的内容），`unsaved`（状态未能保存的原因） |
+| `task.removed` | `id` |
+| `settings.changed` | 用 `settings.get` 取新的 |
+| `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
+
+同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
+
+## 错误
+
+`error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。

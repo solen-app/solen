@@ -2,7 +2,7 @@
 //! 操作在这里收尾，窗口关掉也照常进行；各行的增删改见服务的事件（[`Tasks::apply`]）。
 
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::Context;
 use hs_dlx_app::{Error, Kind, Status, TaskId};
@@ -12,7 +12,6 @@ use tokio::sync::oneshot;
 use super::Tasks;
 use super::row::{Disk, Present, Row};
 use crate::format;
-use crate::rate::Rate;
 use crate::signals::Level;
 
 /// 一次粘贴的结果。
@@ -287,12 +286,6 @@ impl Tasks {
         let started = match self.service.write_recorded(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                // 核心报出进度之前，已录时长先按停下时知道的显示
-                row.recorded_before_writing = row.recorded();
-                row.progress = None;
-                row.forget_disk();
-                // 写出不联网，没有下载速度与剩余时间可估
-                row.rate = Rate::new(Instant::now(), None);
                 row.signal(Level::Info, "停止续录，写出已录的内容".to_owned());
                 true
             }
@@ -364,25 +357,20 @@ impl Tasks {
             self.add_notice(format!("正在退出，「{title}」未继续"));
             return;
         }
-        // 续传的起点：HLS 为已完成的片数；别的剩余时间按字节算，不用片数
-        let (baseline, already) = match &row.disk {
-            Disk::Read(Some(Saved::Hls(saved))) => (
-                Some(saved.segments),
-                (saved.segments > 0).then(|| format!("{} 片", saved.segments)),
-            ),
-            Disk::Read(Some(Saved::File(saved))) => (
-                Some(0),
-                (saved.bytes > 0).then(|| format::bytes(saved.bytes)),
-            ),
-            Disk::Read(None) => (Some(0), None),
-            // BT 的说法另写，见下面
-            Disk::Torrent(_) => (Some(0), None),
+        let already = match &row.disk {
+            Disk::Read(Some(Saved::Hls(saved))) => {
+                (saved.segments > 0).then(|| format!("{} 片", saved.segments))
+            }
+            Disk::Read(Some(Saved::File(saved))) => {
+                (saved.bytes > 0).then(|| format::bytes(saved.bytes))
+            }
             Disk::Cloud(files) => {
                 let done: u64 = files.iter().filter(|f| f.done).map(|f| f.size).sum();
-                (Some(0), (done > 0).then(|| format::bytes(done)))
+                (done > 0).then(|| format::bytes(done))
             }
-            Disk::Web(bytes) => (Some(0), (*bytes > 0).then(|| format::bytes(*bytes))),
-            Disk::Unread | Disk::Unreadable(_) => (None, None),
+            Disk::Web(bytes) => (*bytes > 0).then(|| format::bytes(*bytes)),
+            // BT 的说法另写，见下面
+            Disk::Torrent(_) | Disk::Read(None) | Disk::Unread | Disk::Unreadable(_) => None,
         };
         let label = if row.task.spec.pending().is_some() {
             "重新准备"
@@ -395,12 +383,6 @@ impl Tasks {
         match self.service.resume(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                row.progress = None;
-                row.file_progress = None;
-                row.torrent_progress = None;
-                row.cloud_progress = None;
-                row.web_progress = None;
-                row.rate = Rate::new(Instant::now(), baseline);
                 let text = match (&row.disk, already) {
                     (Disk::Torrent(saved), _) if !saved.trusted => {
                         format!("{label}：重新校验已下载的文件")

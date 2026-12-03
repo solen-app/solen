@@ -718,14 +718,15 @@ pub(super) async fn keep_web_current(shared: Weak<super::Shared>, every: Duratio
 impl Handle {
     /// 记下网页视频的 yt-dlp 渠道：之后的安装与更新照它。
     pub fn set_web_channel(&self, channel: Channel) -> Result<(), Error> {
-        self.shared.write(|tx| store::set_web_channel(tx, channel))
+        self.shared
+            .configure(|tx| store::set_web_channel(tx, channel))
     }
 
     /// 记下解析时从哪个浏览器的哪个用户资料读 Cookie（None 为不读）：之后的解析与任务开始、继续照它。用户资料的目录
     /// 不是 UTF-8 时报 [`Error::InvalidInput`]。
     pub fn set_web_browser(&self, browser: Option<CookieSource>) -> Result<(), Error> {
         self.shared
-            .write(|tx| store::set_web_browser(tx, browser.as_ref()))
+            .configure(|tx| store::set_web_browser(tx, browser.as_ref()))
     }
 
     /// 这台机器上有数据目录、读得了的浏览器（见 [`Browser::installed`]）。
@@ -736,7 +737,7 @@ impl Handle {
     /// 记下网页视频的画质取向：之后的解析照它挑画质选项。
     pub fn set_web_preference(&self, preference: Preference) -> Result<(), Error> {
         self.shared
-            .write(|tx| store::set_web_preference(tx, preference))
+            .configure(|tx| store::set_web_preference(tx, preference))
     }
 
     /// 经设置里的代理查设置里的渠道上最新的 yt-dlp：比装着的新时为它，不比装着的新（含切换渠道后在用的反而更新）时为

@@ -9,8 +9,8 @@
 - 编译 libtorrent 与 OpenSSL：CMake、Ninja、Perl。
 - Windows：带 VC 工具的 Visual Studio 与 MSYS2（`make`、编译 FFmpeg 与 libtorrent 用），OpenSSL 的配置要 Windows 原生的
   Perl（Strawberry Perl），做法见 `.github/actions/msvc-env` 与 `.github/workflows/check.yml`。
-- `make check` 另要 cargo-deny 与 cargo-llvm-cov，`make package` 另要 cargo-packager；版本分别见 `check.yml` 与
-  `desktop.yml`。
+- `make check` 另要 cargo-deny 与 cargo-llvm-cov，`make fuzz` 另要 cargo-fuzz，`make package` 另要 cargo-packager；版本
+  分别见 `check.yml` 与 `desktop.yml`。
 
 FFmpeg 用 hs-m3u8（`Cargo.lock` 固定的提交）里的构建脚本编译成静态库，装到 `third_party/ffmpeg/dist`。第一次与升级
 hs-m3u8 之后运行 `make ffmpeg`；装的不是当前那份脚本编出来的时，构建前的检查会失败并提示。
@@ -36,6 +36,9 @@ make check
 | `rs_test` | 全部测试 |
 | `rs_cov` | `crates/app`（任务存储与生命周期）行覆盖不低于 80% |
 | `py_check`、`py_test` | 仓库里 Python 脚本的格式、ruff、mypy、basedpyright 与测试 |
+
+`make fuzz` 模糊测试控制协议的请求与粘贴的文字，CI 在 Linux 上短跑。发版前另跑要联网的验收：`make acceptance` 直接
+调业务层，`make acceptance_app` 起打包好的应用、经控制协议（`crates/control/README.md`）操作。
 
 CI 在 macOS、Windows、Linux 上跑格式、clippy、文档与测试；与平台无关的几项只在 Linux 上跑。
 

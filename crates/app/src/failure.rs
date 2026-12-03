@@ -357,9 +357,9 @@ impl FailureKind {
         )
     }
 
-    /// 在存储里的写法：`status:<状态码>` 或种类名。存储格式的一部分：存储的 failure 列有 CHECK 列出全部写法，改写法或
+    /// 在存储与控制协议里的写法：`status:<状态码>` 或种类名。存储格式的一部分：存储的 failure 列有 CHECK 列出全部写法，改写法或
     /// 加种类要随表结构一起改（已发布的表结构版本只能追加迁移），旧版本应用因此打不开新写法的存储，而不是读出认不出的行。
-    pub(crate) fn code(self) -> String {
+    pub fn code(self) -> String {
         match self {
             FailureKind::Status(code) => format!("status:{code}"),
             FailureKind::Network => "network".into(),

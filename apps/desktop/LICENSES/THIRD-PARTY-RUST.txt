@@ -41,6 +41,8 @@ atspi-common 0.13.0  Apache-2.0 OR MIT  https://github.com/odilia-app/atspi
 atspi-proxies 0.13.0  Apache-2.0 OR MIT  https://github.com/odilia-app/atspi
 aws-lc-rs 1.18.1  ISC AND (Apache-2.0 OR ISC)  https://github.com/aws/aws-lc-rs
 aws-lc-sys 0.45.0  ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)  https://github.com/aws/aws-lc-rs
+axum 0.8.9  MIT  https://github.com/tokio-rs/axum
+axum-core 0.5.6  MIT  https://github.com/tokio-rs/axum
 backtrace 0.3.77  MIT OR Apache-2.0  https://github.com/rust-lang/backtrace-rs
 base62 2.2.6  MIT  https://github.com/fbernier/base62
 base64 0.22.1  MIT OR Apache-2.0  https://github.com/marshallpierce/rust-base64
@@ -100,6 +102,7 @@ crypto-common 0.1.7  MIT OR Apache-2.0  https://github.com/RustCrypto/traits
 crypto-common 0.2.2  MIT OR Apache-2.0  https://github.com/RustCrypto/traits
 ctor 1.0.13  Apache-2.0 OR MIT  https://github.com/mmastrac/linktime
 cxx 1.0.205  MIT OR Apache-2.0  https://github.com/dtolnay/cxx
+data-encoding 2.11.1  MIT  https://github.com/ia0/data-encoding
 data-url 0.3.2  MIT OR Apache-2.0  https://github.com/servo/rust-url
 deranged 0.5.8  MIT OR Apache-2.0  https://github.com/jhpratt/deranged
 derive_more 2.1.1  MIT  https://github.com/JelteF/derive_more
@@ -300,6 +303,7 @@ mach2 0.6.0  BSD-2-Clause OR MIT OR Apache-2.0  https://github.com/JohnTitor/mac
 markdown 1.0.0  MIT  https://github.com/wooorm/markdown-rs
 markup5ever 0.12.1  MIT OR Apache-2.0  https://github.com/servo/html5ever
 markup5ever_rcdom 0.3.0  MIT OR Apache-2.0  https://github.com/servo/html5ever
+matchit 0.8.4  MIT AND BSD-3-Clause  https://github.com/ibraheemdev/matchit
 md-5 0.10.6  MIT OR Apache-2.0  https://github.com/RustCrypto/hashes
 md-5 0.11.0  MIT OR Apache-2.0  https://github.com/RustCrypto/hashes
 memchr 2.8.3  Unlicense OR MIT  https://github.com/BurntSushi/memchr
@@ -451,7 +455,9 @@ serde 1.0.229  MIT OR Apache-2.0  https://github.com/serde-rs/serde
 serde_bytes 0.11.19  MIT OR Apache-2.0  https://github.com/serde-rs/bytes
 serde_core 1.0.229  MIT OR Apache-2.0  https://github.com/serde-rs/serde
 serde_json 1.0.151  MIT OR Apache-2.0  https://github.com/serde-rs/json
+serde_path_to_error 0.1.20  MIT OR Apache-2.0  https://github.com/dtolnay/path-to-error
 serde_urlencoded 0.7.1  MIT/Apache-2.0  https://github.com/nox/serde_urlencoded
+sha1 0.10.7  MIT OR Apache-2.0  https://github.com/RustCrypto/hashes
 sha1 0.11.0  MIT OR Apache-2.0  https://github.com/RustCrypto/hashes
 sha1_smol 1.0.1  BSD-3-Clause  https://github.com/mitsuhiko/sha1-smol
 sha2 0.10.9  MIT OR Apache-2.0  https://github.com/RustCrypto/hashes
@@ -508,6 +514,7 @@ tinyvec 1.13.3  Zlib OR Apache-2.0 OR MIT  https://github.com/Lokathor/tinyvec
 tokio 1.54.1  MIT  https://github.com/tokio-rs/tokio
 tokio-rustls 0.26.6  MIT OR Apache-2.0  https://github.com/rustls/tokio-rustls
 tokio-socks 0.5.3  MIT  https://github.com/sticnarf/tokio-socks
+tokio-tungstenite 0.29.0  MIT  https://github.com/snapview/tokio-tungstenite
 tokio-util 0.7.20  MIT  https://github.com/tokio-rs/tokio
 tower 0.5.3  MIT  https://github.com/tower-rs/tower
 tower-http 0.6.11  MIT  https://github.com/tower-rs/tower-http
@@ -519,6 +526,7 @@ tray-icon 0.26.1  MIT OR Apache-2.0  https://github.com/tauri-apps/tray-icon
 triomphe 0.1.17  MIT OR Apache-2.0  https://github.com/Manishearth/triomphe
 try-lock 0.2.5  MIT  https://github.com/seanmonstar/try-lock
 ttf-parser 0.25.1  MIT OR Apache-2.0  https://github.com/harfbuzz/ttf-parser
+tungstenite 0.29.0  MIT OR Apache-2.0  https://github.com/snapview/tungstenite-rs
 twox-hash 2.1.5  MIT  https://github.com/shepmaster/twox-hash
 typenum 1.20.1  MIT OR Apache-2.0  https://github.com/paholg/typenum
 unicode-bidi 0.3.18  MIT OR Apache-2.0  https://github.com/servo/unicode-bidi
@@ -654,6 +662,7 @@ serde 1.0.229：LICENSE-APACHE
 serde_bytes 0.11.19：LICENSE-APACHE
 serde_core 1.0.229：LICENSE-APACHE
 serde_json 1.0.151：LICENSE-APACHE
+serde_path_to_error 0.1.20：LICENSE-APACHE
 serde_urlencoded 0.7.1：LICENSE-APACHE
 syn 3.0.6：LICENSE-APACHE
 thiserror 1.0.69：LICENSE-APACHE
@@ -894,6 +903,7 @@ serde 1.0.229：LICENSE-MIT
 serde_bytes 0.11.19：LICENSE-MIT
 serde_core 1.0.229：LICENSE-MIT
 serde_json 1.0.151：LICENSE-MIT
+serde_path_to_error 0.1.20：LICENSE-MIT
 smol 2.0.2：LICENSE-MIT
 smol_str 0.3.7：LICENSE-MIT
 syn 3.0.6：LICENSE-MIT
@@ -1113,6 +1123,7 @@ tar 0.4.46：LICENSE-APACHE
 tendril 0.4.3：LICENSE-APACHE
 tray-icon 0.26.1：LICENSE-APACHE
 ttf-parser 0.25.1：LICENSE-APACHE
+tungstenite 0.29.0：LICENSE-APACHE
 unicode-bidi 0.3.18：LICENSE-APACHE
 unicode-bidi-mirroring 0.4.0：LICENSE-APACHE
 unicode-ccc 0.4.0：LICENSE-APACHE
@@ -1614,6 +1625,7 @@ inout 0.2.2：LICENSE-APACHE
 md-5 0.10.6：LICENSE-APACHE
 md-5 0.11.0：LICENSE-APACHE
 pbkdf2 0.12.2：LICENSE-APACHE
+sha1 0.10.7：LICENSE-APACHE
 sha1 0.11.0：LICENSE-APACHE
 sha2 0.10.9：LICENSE-APACHE
 sha2 0.11.1：LICENSE-APACHE
@@ -3579,6 +3591,68 @@ MIT No Attribution (MIT-0)
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+axum 0.8.9：LICENSE
+--------------------------------------------------------------------------------
+
+Copyright (c) 2019 axum Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+axum-core 0.5.6：LICENSE
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2019–2025 axum Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 backtrace 0.3.77：LICENSE-MIT
@@ -6862,6 +6936,33 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+data-encoding 2.11.1：LICENSE
+--------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 Julien Cretin
+Copyright (c) 2017-2020 Google Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 --------------------------------------------------------------------------------
 data-url 0.3.2：LICENSE-MIT
@@ -13746,7 +13847,68 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+matchit 0.8.4：LICENSE
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2022 Ibraheem Ahmed
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+matchit 0.8.4：LICENSE.httprouter
+--------------------------------------------------------------------------------
+
+BSD 3-Clause License
+
+Copyright (c) 2013, Julien Schmidt
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
 md-5 0.10.6：LICENSE-MIT
+sha1 0.10.7：LICENSE-MIT
 sha2 0.10.9：LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -19820,6 +19982,31 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
+tokio-tungstenite 0.29.0：LICENSE
+--------------------------------------------------------------------------------
+
+Copyright (c) 2017 Daniel Abramov
+Copyright (c) 2017 Alexey Galakhov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--------------------------------------------------------------------------------
 tower 0.5.3：LICENSE
 tower-layer 0.3.3：LICENSE
 tower-service 0.3.3：LICENSE
@@ -20181,6 +20368,31 @@ try-lock 0.2.5：LICENSE
 
 Copyright (c) 2018-2023 Sean McArthur
 Copyright (c) 2016 Alex Crichton
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+tungstenite 0.29.0：LICENSE-MIT
+--------------------------------------------------------------------------------
+
+Copyright (c) 2017 Alexey Galakhov
+Copyright (c) 2016 Jason Housley
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

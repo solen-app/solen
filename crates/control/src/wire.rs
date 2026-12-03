@@ -1,0 +1,564 @@
+//! 任务、设置与事件在协议里的写法。字段名为 camelCase，取值为 kebab-case；时刻为 Unix 秒，时长为毫秒，大小为字节。
+
+use std::time::Duration;
+
+use hs_dlx_app::web::{AudioCodec, Choice, Preference, VideoCodec};
+use hs_dlx_app::ytdlp::InstallProgress;
+use hs_dlx_app::{
+    Action, CloudPhase, CloudProgress, Event, Kind, Offer, Recognized, SeedEnd, Seeding, Settings,
+    Snapshot, Stage, Status, Step, StreamOption, Task, TaskId, Theme, TorrentInfo, TorrentPhase,
+    TorrentProgress, WebProgress, WebState,
+};
+use hs_m3u8_core::{FileProgress, Probe, Progress, Proxy, Stage as JobStage};
+use serde_json::{Value, json};
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项，与此刻能做的。
+pub fn snapshot(snapshot: &Snapshot) -> Value {
+    let mut value = task(&snapshot.task);
+    value["stage"] = snapshot.stage.as_ref().map_or(Value::Null, stage);
+    value["actions"] = snapshot
+        .plan
+        .actions
+        .iter()
+        .filter_map(|action| action_code(*action))
+        .collect();
+    value
+}
+
+/// 经协议能做的操作；只在界面里有意义的为 None。
+fn action_code(action: Action) -> Option<&'static str> {
+    match action {
+        Action::EditHeaders => Some("set-headers"),
+        Action::WriteRecorded => Some("write-recorded"),
+        Action::SwitchToHls => Some("switch-to-hls"),
+        Action::SwitchToMatroska => Some("switch-to-matroska"),
+        Action::Resume => Some("resume"),
+        Action::Pause => Some("pause"),
+        Action::Stop => Some("stop"),
+        Action::Discard => Some("discard"),
+        Action::Forget => Some("forget"),
+        Action::Seed => Some("seed"),
+        Action::StopSeeding => Some("stop-seeding"),
+        Action::PasteCurl
+        | Action::OpenFolder
+        | Action::LogIn
+        | Action::LocalTorrent
+        | Action::Play
+        | Action::Reveal => None,
+    }
+}
+
+pub fn task(task: &Task) -> Value {
+    let kind = match &task.spec.kind {
+        Kind::Pending(_) => "pending",
+        Kind::Hls(_) => "hls",
+        Kind::File(_) => "file",
+        Kind::Torrent(_) => "torrent",
+        Kind::Cloud(_) => "cloud",
+        Kind::Web(_) => "web",
+    };
+    json!({
+        "id": task.id.0,
+        "kind": kind,
+        "title": task.spec.title,
+        "url": task.spec.url.as_str(),
+        "headers": task.spec.headers,
+        "status": status(&task.status),
+        "outputs": task.spec.outputs(),
+        "createdAt": task.created_at,
+        "finishedAt": task.finished_at,
+        "active": millis(task.active),
+        "segments": task.total,
+        "writeOnly": task.write_only,
+        "seeding": task.seeding,
+        "result": task.result.as_ref().map(|result| json!({
+            "duration": result.duration.map(millis),
+            "bytes": result.bytes,
+            "resolution": result.resolution,
+        })),
+    })
+}
+
+fn status(status: &Status) -> Value {
+    match status {
+        Status::Preparing => json!({ "kind": "preparing" }),
+        Status::Waiting(ask) => json!({ "kind": "waiting", "for": ask.code() }),
+        Status::Running => json!({ "kind": "running" }),
+        Status::Paused => json!({ "kind": "paused" }),
+        Status::Failed(failure) => json!({
+            "kind": "failed",
+            "reason": failure.kind.code(),
+            "text": failure.message,
+        }),
+        Status::Done => json!({ "kind": "done" }),
+        Status::DiscardUnfinished => json!({ "kind": "discard-unfinished" }),
+    }
+}
+
+fn stage(stage: &Stage) -> Value {
+    match stage {
+        Stage::Working(step) => json!({ "kind": "working", "step": self::step(step) }),
+        Stage::Asking(offer) => json!({ "kind": "asking", "offer": self::offer(offer) }),
+    }
+}
+
+fn step(step: &Step) -> Value {
+    match step {
+        Step::Identifying => json!({ "kind": "identifying" }),
+        Step::Resolving { plugin } => json!({ "kind": "resolving", "plugin": plugin }),
+        Step::Installing(progress) => {
+            json!({ "kind": "installing", "progress": install(*progress) })
+        }
+        Step::Metadata(progress) => json!({
+            "kind": "metadata",
+            "peers": progress.peers,
+            "problem": progress
+                .tracker_error
+                .as_ref()
+                .or(progress.public_trackers_error.as_ref())
+                .or(progress.proxy_problem.as_ref()),
+        }),
+        Step::PageQueued { ahead, away } => {
+            json!({ "kind": "page-queued", "ahead": ahead, "away": away })
+        }
+        Step::Page { found } => json!({ "kind": "page", "found": found }),
+        Step::Probing => json!({ "kind": "probing" }),
+        Step::Starting => json!({ "kind": "starting" }),
+    }
+}
+
+fn install(progress: InstallProgress) -> Value {
+    json!({ "bytes": progress.bytes, "total": progress.total })
+}
+
+/// 停下等用户时的可选项；`kind` 与 `tasks.choose` 的 `answer` 怎么对应见 README.md。
+fn offer(offer: &Offer) -> Value {
+    match offer {
+        Offer::Quality(probe) => json!({ "kind": "quality", "hls": self::probe(probe) }),
+        Offer::WebQuality(resolved) => json!({
+            "kind": "web-quality",
+            "title": resolved.info.title,
+            "duration": resolved
+                .info
+                .duration
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .map(millis),
+            "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
+        }),
+        Offer::Files { info, pikpak } => json!({
+            "kind": "files",
+            "torrent": torrent(info),
+            "offload": pikpak,
+        }),
+        Offer::Confirm(recognized) => {
+            let mut value = json!({ "kind": "confirm" });
+            match recognized {
+                Recognized::File(file) => {
+                    value["file"] = json!({
+                        "name": file.file_name,
+                        "length": file.length,
+                        "contentType": file.content_type,
+                    });
+                }
+                Recognized::Hls(probe) => value["hls"] = self::probe(probe),
+                Recognized::Torrent(info) => value["torrent"] = torrent(info),
+            }
+            value
+        }
+        Offer::Components(state) => {
+            let (state, reason) = match state {
+                WebState::Unavailable => ("unavailable", None),
+                WebState::Missing => ("missing", None),
+                WebState::Installing(_) => ("installing", None),
+                WebState::Ready(_) => ("ready", None),
+                WebState::Updating { .. } => ("updating", None),
+                WebState::UpdateFailed { reason, .. } => ("update-failed", Some(reason)),
+                WebState::Failed(reason) => ("failed", Some(reason)),
+                WebState::Broken(reason) => ("broken", Some(reason)),
+            };
+            json!({ "kind": "components", "state": state, "reason": reason })
+        }
+        Offer::Streams(options) => json!({ "kind": "streams", "streams": streams(options) }),
+        Offer::Page(ask) => json!({ "kind": "page", "for": hs_dlx_app::Ask::Page(*ask).code() }),
+        Offer::Browsing(options) => json!({ "kind": "browsing", "streams": streams(options) }),
+    }
+}
+
+fn streams(options: &[StreamOption]) -> Vec<Value> {
+    options
+        .iter()
+        .map(|option| {
+            let (hls, reason) = match &option.probed {
+                Ok(found) => (Some(probe(found)), None),
+                Err(reason) => (None, Some(reason)),
+            };
+            json!({ "url": option.url.as_str(), "hls": hls, "reason": reason })
+        })
+        .collect()
+}
+
+fn probe(probe: &Probe) -> Value {
+    let (variants, audio) = probe
+        .master
+        .as_ref()
+        .map_or_else(Default::default, |master| {
+            (
+                master
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        json!({
+                            "index": variant.index,
+                            "bandwidth": variant.bandwidth,
+                            "resolution": variant.resolution.map(|size| (size.width, size.height)),
+                            "codecs": variant.codecs,
+                            "audioGroup": variant.audio_group,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                master
+                    .audio
+                    .iter()
+                    .map(|audio| {
+                        json!({
+                            "index": audio.index,
+                            "group": audio.group,
+                            "name": audio.name,
+                            "language": audio.language,
+                            "default": audio.default,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+    json!({
+        "live": probe.live,
+        "duration": probe.tracks.first().map(|track| millis(track.duration)),
+        "variants": variants,
+        "audio": audio,
+    })
+}
+
+fn choice(choice: &Choice) -> Value {
+    let video = choice.video_codec.as_ref().map(|codec| match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Vp9 => "vp9",
+        VideoCodec::Av1 => "av1",
+        VideoCodec::Other(name) => name,
+        VideoCodec::Unknown => "unknown",
+    });
+    let audio = choice.audio_codec.as_ref().map(|codec| match codec {
+        AudioCodec::Aac => "aac",
+        AudioCodec::Opus => "opus",
+        AudioCodec::Mp3 => "mp3",
+        AudioCodec::Ac3 => "ac3",
+        AudioCodec::Eac3 => "eac3",
+        AudioCodec::Flac => "flac",
+        AudioCodec::Alac => "alac",
+        AudioCodec::Vorbis => "vorbis",
+        AudioCodec::Other(name) => name,
+        AudioCodec::Unknown => "unknown",
+    });
+    json!({
+        "height": choice.height,
+        "fps": choice.fps,
+        "video": video,
+        "audio": audio,
+        "dynamicRange": choice.dynamic_range,
+        "extension": choice.ext,
+        "size": choice.size.map(|size| size.bytes),
+    })
+}
+
+fn torrent(info: &TorrentInfo) -> Value {
+    json!({
+        "name": info.name,
+        "files": info
+            .files
+            .iter()
+            .map(|file| json!({ "index": file.index, "path": file.path, "size": file.size }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+pub fn settings(settings: &Settings) -> Value {
+    json!({
+        "folder": settings.folder,
+        "proxy": match &settings.proxy {
+            Proxy::System => "system",
+            Proxy::Direct => "direct",
+            Proxy::Url(url) => url.as_str(),
+        },
+        "theme": match settings.theme {
+            Theme::Eclipse => "eclipse",
+            Theme::BloodMoon => "blood-moon",
+        },
+        "seeding": match settings.seeding {
+            Seeding::Off => json!({ "kind": "off" }),
+            Seeding::Until { ratio_percent, minutes } => json!({
+                "kind": "until",
+                "ratioPercent": ratio_percent,
+                "minutes": minutes,
+            }),
+        },
+        "uploadLimit": settings.upload_limit,
+        "torrentProxy": settings.torrent_proxy.as_ref().map(|url| url.as_str()),
+        "checkUpdates": settings.check_updates,
+        "webPreference": match settings.web_preference {
+            Preference::Compatible => "compatible",
+            Preference::Quality => "quality",
+        },
+        "confirmBeforeStart": settings.confirm_before_start,
+        "webPages": settings.web_pages,
+    })
+}
+
+/// 一个事件对应的通知。
+pub enum Notice {
+    /// 任务的进度：没发出的可以换成更新的
+    Progress(TaskId, Value),
+    Plain {
+        /// 说的是哪个任务
+        task: Option<TaskId>,
+        method: &'static str,
+        params: Value,
+    },
+    /// 别的通知已说明的
+    Nothing,
+}
+
+pub fn event(event: &Event) -> Notice {
+    let plain = |task: Option<TaskId>, method, params| Notice::Plain {
+        task,
+        method,
+        params,
+    };
+    let note = |id: Option<TaskId>, text: String| {
+        let task = id.map(|id| id.0);
+        plain(id, "notice", json!({ "task": task, "text": text }))
+    };
+    let progress =
+        |id: &TaskId, value| Notice::Progress(*id, json!({ "id": id.0, "progress": value }));
+    match event {
+        Event::Added { task } => plain(
+            Some(task.id),
+            "task.added",
+            json!({ "task": self::task(task) }),
+        ),
+        Event::Changed { task } => plain(
+            Some(task.id),
+            "task.changed",
+            json!({ "task": self::task(task) }),
+        ),
+        Event::Stage { id, stage } => plain(
+            Some(*id),
+            "task.stage",
+            json!({ "id": id.0, "stage": stage.as_deref().map(self::stage) }),
+        ),
+        Event::Removed { id } => plain(Some(*id), "task.removed", json!({ "id": id.0 })),
+        Event::Progress { id, progress: now } => progress(id, hls_progress(now)),
+        Event::FileProgress { id, progress: now } => progress(id, file_progress(now)),
+        Event::TorrentProgress { id, progress: now } => progress(id, torrent_progress(now)),
+        Event::CloudProgress { id, progress: now } => progress(id, cloud_progress(now)),
+        Event::WebProgress { id, progress: now } => progress(id, web_progress(now)),
+        // 做种开始与停下随 task.changed 报出
+        Event::SeedingStarted { .. } => Notice::Nothing,
+        Event::SeedingNotSaved { id, reason } => note(
+            Some(*id),
+            format!("做种的进度未能保存，将再次尝试：{reason}"),
+        ),
+        Event::SeedingEnded { id, end, unsaved } => {
+            let why = match end {
+                SeedEnd::Reached | SeedEnd::Stopped => None,
+                SeedEnd::Incomplete => Some("下载的文件不完整，已停止做种".to_owned()),
+                SeedEnd::Failed(reason) => Some(format!("做种出错：{reason}")),
+            };
+            let unsaved = unsaved
+                .as_ref()
+                .map(|reason| format!("做种的状态未能保存：{reason}"));
+            let texts: Vec<String> = why.into_iter().chain(unsaved).collect();
+            if texts.is_empty() {
+                Notice::Nothing
+            } else {
+                note(Some(*id), texts.join("；"))
+            }
+        }
+        Event::Ended {
+            id,
+            status,
+            result: _,
+            total: _,
+            leftovers,
+            unsaved,
+        } => plain(
+            Some(*id),
+            "task.ended",
+            json!({
+                "id": id.0,
+                "status": self::status(status),
+                "leftovers": leftovers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "unsaved": unsaved,
+            }),
+        ),
+        Event::TotalUnsaved { id, error } => {
+            note(Some(*id), format!("任务的分片数未能保存：{error}"))
+        }
+        Event::Orphaned { paths, reason } => {
+            let paths: Vec<String> = paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            note(
+                None,
+                format!(
+                    "任务未能建立（{reason}），以下内容需要手动处理：{}",
+                    paths.join("、")
+                ),
+            )
+        }
+        Event::SettingsChanged => plain(None, "settings.changed", json!({})),
+    }
+}
+
+fn job_stage(stage: JobStage) -> &'static str {
+    match stage {
+        JobStage::Preparing => "preparing",
+        JobStage::Downloading => "downloading",
+        JobStage::Recording => "recording",
+        JobStage::Writing => "writing",
+        JobStage::Done => "done",
+    }
+}
+
+fn hls_progress(progress: &Progress) -> Value {
+    json!({
+        "kind": "hls",
+        "stage": job_stage(progress.stage),
+        "segments": {
+            "done": progress.segments.done,
+            "total": progress.segments.total,
+            "failed": progress.segments.failed,
+        },
+        "duration": millis(progress.duration),
+        "bytes": progress.bytes,
+        "received": progress.received,
+    })
+}
+
+fn file_progress(progress: &FileProgress) -> Value {
+    json!({
+        "kind": "file",
+        "stage": job_stage(progress.stage),
+        "bytes": progress.bytes,
+        "total": progress.total,
+        "received": progress.received,
+        "connections": progress.connections,
+    })
+}
+
+fn torrent_progress(progress: &TorrentProgress) -> Value {
+    json!({
+        "kind": "torrent",
+        "stage": match progress.phase {
+            TorrentPhase::Checking { .. } => "checking",
+            TorrentPhase::Downloading => "downloading",
+            TorrentPhase::Finishing => "finishing",
+            TorrentPhase::Seeding => "seeding",
+        },
+        "bytes": progress.done,
+        "total": progress.wanted,
+        "received": progress.received,
+        "uploaded": progress.uploaded,
+        "downloadRate": progress.download_rate,
+        "uploadRate": progress.upload_rate,
+        "peers": progress.peers,
+        "seeds": progress.seeds,
+    })
+}
+
+fn cloud_progress(progress: &CloudProgress) -> Value {
+    match progress {
+        CloudProgress::Remote { phase, percent } => json!({
+            "kind": "cloud",
+            "stage": match phase {
+                CloudPhase::Queued => "remote-queued",
+                CloudPhase::Running => "remote-running",
+                CloudPhase::Paused => "remote-paused",
+            },
+            "percent": percent,
+        }),
+        CloudProgress::Listing => json!({ "kind": "cloud", "stage": "listing" }),
+        CloudProgress::Fetching {
+            index,
+            count,
+            done,
+            total,
+            received,
+            file,
+        } => json!({
+            "kind": "cloud",
+            "stage": "downloading",
+            "file": index,
+            "files": count,
+            "bytes": done + file.bytes,
+            "total": total,
+            "received": received,
+        }),
+        CloudProgress::Skipped { index, output } => json!({
+            "kind": "cloud",
+            "stage": "skipped",
+            "file": index,
+            "output": output,
+        }),
+        CloudProgress::Verifying {
+            index,
+            count,
+            done,
+            total,
+            checked,
+        } => json!({
+            "kind": "cloud",
+            "stage": "verifying",
+            "file": index,
+            "files": count,
+            "bytes": done,
+            "total": total,
+            "checked": checked,
+        }),
+    }
+}
+
+fn web_progress(progress: &WebProgress) -> Value {
+    match progress {
+        WebProgress::Resolving => json!({ "kind": "web", "stage": "resolving" }),
+        WebProgress::Waiting { until } => {
+            json!({ "kind": "web", "stage": "waiting", "until": until })
+        }
+        WebProgress::Fetching {
+            part,
+            parts,
+            bytes,
+            total,
+            received,
+        } => json!({
+            "kind": "web",
+            "stage": "downloading",
+            "file": part,
+            "files": parts,
+            "bytes": bytes,
+            "total": total,
+            "received": received,
+        }),
+        WebProgress::Merging { written, total } => json!({
+            "kind": "web",
+            "stage": "merging",
+            "bytes": written,
+            "total": total,
+        }),
+    }
+}

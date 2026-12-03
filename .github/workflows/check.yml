@@ -63,15 +63,19 @@ jobs:
 
       # 检查项定义在 Makefile 里。依赖图、许可证、覆盖率与 Python 脚本的检查与平台无关，只在 Linux 上查；格式、clippy、
       # 文档与测试涉及各平台专属的代码（cfg 下的），三个平台都查
-      - name: 安装 cargo-deny 与 cargo-llvm-cov（Linux）
+      - name: 安装 cargo-deny、cargo-llvm-cov 与 cargo-fuzz（Linux）
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
-          tool: cargo-deny@0.20.2,cargo-llvm-cov@0.9.1
+          tool: cargo-deny@0.20.2,cargo-llvm-cov@0.9.1,cargo-fuzz@0.13.2
 
       - name: 全部检查（Linux）
         if: runner.os == 'Linux'
         run: make check
+
+      - name: 模糊测试（Linux）
+        if: runner.os == 'Linux'
+        run: make fuzz FUZZ_SECONDS=30
 
       - name: 格式、clippy、文档、测试（macOS）
         if: runner.os == 'macOS'

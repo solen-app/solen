@@ -45,7 +45,7 @@ use crate::headers::HeadersEditor;
 use crate::pages::{Host, Pages};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
-use crate::tasks::{Pasted, Row, Tasks};
+use crate::tasks::{Pasted, Row, Tasks, TasksEvent};
 use crate::theme;
 use crate::updates::Updates;
 use crate::widgets;
@@ -183,6 +183,12 @@ impl Shell {
             this.sync_standby(cx);
             cx.notify();
         });
+        let reconfigured = cx.subscribe(&tasks, |this: &mut Self, _, event: &TasksEvent, cx| {
+            if let TasksEvent::Configured(settings) = event {
+                this.configured = Ok((**settings).clone());
+                cx.notify();
+            }
+        });
         let focus = cx.focus_handle();
         // 焦点所在的元素没了（关掉了设置、编辑框）：回到主窗口，粘贴键照样建任务
         let focus_lost = cx.on_focus_lost(window, |this: &mut Self, window, cx| {
@@ -241,7 +247,15 @@ impl Shell {
             picks: HashMap::new(),
             folded: None,
             _subscriptions: vec![
-                typed, picked, activated, changed, focus_lost, released, updated, paged,
+                typed,
+                picked,
+                activated,
+                changed,
+                reconfigured,
+                focus_lost,
+                released,
+                updated,
+                paged,
             ],
         };
         shell.refresh_clipboard(cx);
@@ -451,7 +465,7 @@ impl Shell {
         }
     }
 
-    /// 关上设置，重读设置，焦点回到打开之前的地方；没开着时什么也不做。
+    /// 关上设置，焦点回到打开之前的地方；没开着时什么也不做。
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.settings.take() else {
             return;
@@ -460,7 +474,6 @@ impl Shell {
             Some(before) => before.focus(window, cx),
             None => self.focus.focus(window, cx),
         }
-        self.configured = read_settings(&self.tasks, cx);
         self.sync_standby(cx);
         cx.notify();
     }

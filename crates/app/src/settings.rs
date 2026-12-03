@@ -1,6 +1,6 @@
 //! 应用的设置，与任务一起存在任务存储里。
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
 use hs_m3u8_core::Proxy;
@@ -33,11 +33,17 @@ pub struct Settings {
     pub confirm_before_start: bool,
     /// 同时最多开几个内置网页（在网页里找视频流的任务各占一个），1 到 3
     pub web_pages: u8,
+    /// 打开应用时开控制协议（见 hs-dlx-control）
+    pub control_enabled: bool,
+    /// 控制协议监听的端口
+    pub control_port: NonZeroU16,
 }
 
 impl Settings {
     /// [`Settings::web_pages`] 能取的值。
     pub const WEB_PAGES: std::ops::RangeInclusive<u8> = 1..=3;
+    /// 没设过时的 [`Settings::control_port`]：在各平台自动分配的端口范围之外，不与临时连接相撞。
+    pub const CONTROL_PORT: NonZeroU16 = NonZeroU16::new(27680).unwrap();
 }
 
 impl Default for Settings {
@@ -55,6 +61,8 @@ impl Default for Settings {
             web_browser: None,
             confirm_before_start: false,
             web_pages: 2,
+            control_enabled: false,
+            control_port: Settings::CONTROL_PORT,
         }
     }
 }

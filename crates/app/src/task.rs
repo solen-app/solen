@@ -371,8 +371,8 @@ pub enum PageAsk {
 }
 
 impl Ask {
-    /// 在存储里的写法（表上的 CHECK 列着全部写法）。
-    pub(crate) fn code(self) -> &'static str {
+    /// 在存储与控制协议里的写法（表上的 CHECK 列着全部写法）。
+    pub fn code(self) -> &'static str {
         match self {
             Ask::Quality => "quality",
             Ask::Files => "files",
