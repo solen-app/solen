@@ -375,7 +375,7 @@ phf_shared 0.11.3  MIT  https://github.com/rust-phf/rust-phf
 phf_shared 0.13.1  MIT  https://github.com/rust-phf/rust-phf
 pico-args 0.5.0  MIT  https://github.com/RazrFalcon/pico-args
 pin-project 1.1.13  Apache-2.0 OR MIT  https://github.com/taiki-e/pin-project
-pin-project-lite 0.2.17  Apache-2.0 OR MIT  https://github.com/taiki-e/pin-project-lite
+pin-project-lite 0.2.19  Apache-2.0 OR MIT  https://github.com/taiki-e/pin-project-lite
 piper 0.2.5  MIT OR Apache-2.0  https://github.com/smol-rs/piper
 png 0.17.16  MIT OR Apache-2.0  https://github.com/image-rs/image-png
 png 0.18.1  MIT OR Apache-2.0  https://github.com/image-rs/image-png
@@ -880,7 +880,7 @@ once_cell 1.21.4：LICENSE-MIT
 ordered-stream 0.2.0：LICENSE-MIT
 parking 2.2.1：LICENSE-MIT
 pin-project 1.1.13：LICENSE-MIT
-pin-project-lite 0.2.17：LICENSE-MIT
+pin-project-lite 0.2.19：LICENSE-MIT
 piper 0.2.5：LICENSE-MIT
 polling 3.11.0：LICENSE-MIT
 proc-macro2 1.0.107：LICENSE-MIT
@@ -8107,7 +8107,7 @@ miniz_oxide 0.8.9：LICENSE-APACHE.md
 miniz_oxide 0.9.1：LICENSE-APACHE.md
 num-conv 0.2.2：LICENSE-Apache
 pin-project 1.1.13：LICENSE-APACHE
-pin-project-lite 0.2.17：LICENSE-APACHE
+pin-project-lite 0.2.19：LICENSE-APACHE
 raw-window-handle 0.6.2：LICENSE-APACHE.md
 simdutf8 0.1.5：LICENSE-Apache
 sync_wrapper 1.0.2：LICENSE
