@@ -1,8 +1,10 @@
-//! 设置页：左边是分组，右边只列当前一组的各行。改了即存进任务存储（见 [`hs_dlx_app::Settings`]），存进了界面才换。
+//! 设置：占满顶栏以下；左边是分组（窗口窄时在上面），右边只列当前一组的各行。改了即存进任务存储（见
+//! [`hs_dlx_app::Settings`]），存进了界面才换。
 
 mod about;
 mod appearance;
 mod cloud;
+mod flow;
 mod general;
 mod proxy_editor;
 mod torrent;
@@ -11,10 +13,11 @@ mod web;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Stateful,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use hs_dlx_app::{Seeding, Settings};
@@ -24,27 +27,30 @@ use self::proxy_editor::{ProxyEditor, ProxyEditorEvent};
 use crate::route::Route;
 use crate::tasks::Tasks;
 use crate::theme;
-use crate::ui;
 use crate::updates::Updates;
-use crate::widgets::{self, Button, Kind, Toward};
+use crate::widgets::{self, Button, Kind, Size, Toward};
 
 /// 设置各行的最大宽度。
 const MAX_WIDTH: f32 = 720.;
 /// 每行左边名字一栏的宽。
-const LABEL_WIDTH: f32 = 160.;
-/// 左边分组一栏的宽。
-const NAV_WIDTH: f32 = 148.;
+const LABEL_WIDTH: f32 = 200.;
+/// 每行右边的内容最窄多少：放不下时移到名字下面。
+const CONTENT_MIN: f32 = 300.;
+/// 左边分组一栏的宽，与右边内容的间距；离窗口两边多远。
+const NAV_WIDTH: f32 = 228.;
+const NAV_GAP: f32 = 56.;
+const SIDE: f32 = 20.;
 
 /// 设置的一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    /// 保存到、代理
+    /// 保存到、代理、粘贴之后怎么走
     Download,
     /// 做种、上传限速、BT 代理、网络检测
     Torrent,
     /// 云离线的网盘账号
     Cloud,
-    /// 网页视频的组件、更新渠道与画质
+    /// 网页视频的组件、更新渠道与登录信息
     Web,
     Appearance,
     /// 更新、版本与第三方声明
@@ -141,8 +147,7 @@ pub struct SettingsView {
     _torrent_typed: Subscription,
     /// 正显示的一组
     section: Section,
-    /// 右边各行的滚动位置：换组时回到顶上
-    scroll: ScrollHandle,
+    flow: flow::Flow,
     web: web::WebSettings,
     /// 看着网页视频组件的状态
     _web: Task<()>,
@@ -227,7 +232,6 @@ impl SettingsView {
         let web = web::WebSettings {
             state: web_states.borrow().clone(),
             channel: settings.web_channel,
-            preference: settings.web_preference,
             shown: settings.web_browser.as_ref().map(|source| source.browser),
             listing: None,
             listing_task: settings
@@ -272,25 +276,35 @@ impl SettingsView {
             network_report: None,
             _torrent_typed: torrent_typed,
             section: Section::Download,
-            scroll: ScrollHandle::new(),
+            flow: flow::Flow {
+                confirm: settings.confirm_before_start,
+                preference: settings.web_preference,
+                error: None,
+            },
             web,
             _web: web_watch,
             _web_auto_check: web_auto_watch,
         }
     }
 
-    /// 换到 `section` 这一组，从顶上看起。
+    /// 换到 `section` 这一组。
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
-        self.scroll = ScrollHandle::new();
         cx.notify();
     }
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let single = crate::shell::single_column(window);
         let rows: Vec<Div> = match self.section {
-            Section::Download => vec![self.render_folder(cx), self.render_proxy(cx)],
+            Section::Download => vec![
+                self.render_folder(cx),
+                self.render_proxy(cx),
+                self.render_confirm(cx),
+                self.render_pages(cx),
+                self.render_preference(cx),
+            ],
             Section::Torrent => {
                 let [seeding, upload] = self.render_seeding(cx);
                 vec![
@@ -304,22 +318,12 @@ impl Render for SettingsView {
             Section::Web => vec![
                 self.render_web_components(cx),
                 self.render_web_channel(cx),
-                self.render_web_preference(cx),
                 self.render_web_browser(cx),
             ],
             Section::Appearance => vec![self.render_theme(cx)],
             Section::About => vec![self.render_updates(cx), self.render_about(cx)],
         };
-        let last = rows.len() - 1;
-        let rows = rows.into_iter().enumerate().map(|(index, row)| {
-            row.when(index < last, |row| {
-                row.border_b_1().border_color(theme::rule())
-            })
-            .flex_none()
-            .w_full()
-            .max_w(px(MAX_WIDTH))
-        });
-        let nav = Section::ALL.map(|section| {
+        let items = Section::ALL.map(|section| {
             nav_item(
                 section.id(),
                 section.label(),
@@ -327,51 +331,87 @@ impl Render for SettingsView {
                 cx.listener(move |this, _, _, cx| this.show(section, cx)),
             )
         });
-        ui::deck()
+        let nav = if single {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .px(px(SIDE))
+                .pt(px(12.))
+                .children(items)
+        } else {
+            div()
+                .flex_none()
+                .w(px(NAV_WIDTH))
+                .ml(px(SIDE))
+                .pt(px(20.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(title("设置").px(px(14.)).pb(px(18.)))
+                .children(items)
+        };
+        let head = div()
+            .flex_none()
+            .max_w(px(MAX_WIDTH))
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb(px(20.))
+            .child(title(self.section.label()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("close-settings", "关闭", Kind::Text)
+                            .size(Size::Small)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismissed))),
+                    )
+                    .child(widgets::kbd("Esc")),
+            );
+        let page = div()
             .flex_1()
             .min_w_0()
-            .child(ui::page_head(
-                None,
-                "设置",
-                None,
-                [Button::new("close-settings", "关闭", Kind::Text)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismissed)))
-                    .into_any_element()],
-            ))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .pt(px(20.))
+            .pl(px(if single { SIDE } else { NAV_GAP }))
+            .child(head.mr(px(SIDE)))
             .child(
+                // 滚动条在窗口右边的空处；换组即换一个滚动的位置，从顶上看起
                 div()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(NAV_WIDTH))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .px(px(12.))
-                            .pt(px(14.))
-                            .border_r_1()
+                    .pr(px(SIDE))
+                    .pb(px(24.))
+                    .children(rows.into_iter().map(|row| {
+                        row.max_w(px(MAX_WIDTH))
+                            .border_t_1()
                             .border_color(theme::rule())
-                            .children(nav),
-                    )
-                    .child(
-                        div()
-                            .id("settings")
-                            .track_scroll(&self.scroll)
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .px(px(32.))
-                            .pt(px(8.))
-                            .pb(px(24.))
-                            .children(rows),
-                    ),
-            )
+                    }))
+                    .overflow_y_scrollbar()
+                    .id(("settings-rows", self.section as usize)),
+            );
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .when(single, |settings| settings.flex_col())
+            .child(nav)
+            .child(page)
     }
+}
+
+/// 页面的标题。
+fn title(text: &'static str) -> Div {
+    div()
+        .text_size(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
 }
 
 /// 左边的一组：选中的按 [`widgets::lit`] 画（光在右边）、字为正文色。
@@ -413,12 +453,14 @@ fn mode_of(proxy: &Proxy) -> Mode {
     }
 }
 
-/// 一行：左边是名字与它管什么（`about`），右边是 `content`。
+/// 一行：左边是名字与它管什么（`about`），右边是 `content`；窄时 `content` 在名字下面。
 fn row(title: &'static str, about: Option<&'static str>, content: Div) -> Div {
     div()
         .flex()
-        .gap(px(24.))
-        .py(px(22.))
+        .flex_wrap()
+        .gap_x(px(32.))
+        .gap_y(px(14.))
+        .py(px(26.))
         .child(
             div()
                 .w(px(LABEL_WIDTH))
@@ -426,14 +468,14 @@ fn row(title: &'static str, about: Option<&'static str>, content: Div) -> Div {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .children(about.map(|about| {
                     div()
                         .text_size(px(12.))
-                        .line_height(px(widgets::CAPTION_LINE))
-                        .text_color(theme::ink_3())
+                        .line_height(px(18.))
+                        .text_color(theme::ink_2())
                         .child(about)
                 })),
         )
-        .child(content.flex_1().min_w_0())
+        .child(content.flex_1().min_w(px(CONTENT_MIN)))
 }

@@ -3,7 +3,7 @@
 
 use gpui_kit::{
     App, Div, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels, Point, SharedString,
-    Styled as _, canvas, div, px,
+    Styled as _, canvas, div, point, px,
 };
 use hs_dlx_scene::Mode;
 
@@ -15,6 +15,11 @@ const DISC_PADDING: f32 = 20.;
 /// 大字的字号：数字（百分比、时长）与一句话（准备到哪一步）。
 const FIGURE_SIZE: f32 = 68.;
 const PHRASE_SIZE: f32 = 26.;
+
+/// 设置开着时圆盘的半径、圆心在窗口右下角外多远；圆心的横坐标不小于 [`CORNER_LEAST`]：窗口窄时不压到设置的内容上。
+const CORNER_RADIUS: f32 = 330.;
+const CORNER_OUT: (f32, f32) = (60., 110.);
+const CORNER_LEAST: f32 = 1355.;
 
 /// 盘内读数：最上面的小字（状态）、大字与下面一行说明。
 pub struct Readout {
@@ -110,6 +115,21 @@ pub fn disc(
                 .justify_center()
                 .child(content),
         )
+}
+
+/// 设置开着时的圆盘：圆心在窗口右下角外，只露出一道弧（稿 C8）。`width` 与 `height` 为窗口的宽高。
+pub fn corner_disc(width: f32, height: f32, cx: &App) -> Div {
+    let center = (
+        (width + CORNER_OUT.0).max(CORNER_LEAST),
+        height + CORNER_OUT.1,
+    );
+    disc(
+        point(px(center.0), px(center.1)),
+        CORNER_RADIUS,
+        Mode::Settings,
+        div(),
+        cx,
+    )
 }
 
 /// 盘内读数，圆盘半径为 `radius`：状态小字、大字与一行说明，居中。

@@ -227,7 +227,7 @@ impl Updates {
                     },
                     Err(error) => UpdateState::Failed {
                         release: None,
-                        reason: format!("查更新的任务没做完：{error}"),
+                        reason: format!("检查更新时出错：{error}"),
                     },
                 };
                 cx.notify();
@@ -301,7 +301,7 @@ impl Updates {
                 }
                 Err(error) => {
                     let _closed = this.update(cx, |this, cx| {
-                        this.fail(Some(release), format!("下载更新的任务没做完：{error}"), cx)
+                        this.fail(Some(release), format!("下载更新时出错：{error}"), cx)
                     });
                     return;
                 }
@@ -326,14 +326,14 @@ impl Updates {
                 Ok(Err(hs_dlx_app::Error::UpdateStranded(reason))) => {
                     // 应用已不在原处：不只写在设置页，另推一条提示，免得没看到就退出了
                     this.tasks.update(cx, |tasks, cx| {
-                        tasks.tell(format!("更新没换完：{reason}"), cx);
+                        tasks.tell(format!("更新未完成：{reason}"), cx);
                     });
                     this.state = UpdateState::Stranded(reason);
                     this._work = None;
                     cx.notify();
                 }
                 Ok(Err(error)) => this.fail(Some(release), error.to_string(), cx),
-                Err(error) => this.fail(Some(release), format!("装更新的任务没做完：{error}"), cx),
+                Err(error) => this.fail(Some(release), format!("安装更新时出错：{error}"), cx),
             });
         }));
         cx.notify();

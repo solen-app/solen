@@ -20,7 +20,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     };
     // 各路分开时视频一路在先、音频在后（见服务的网页视频任务）
     let lanes: &[&'static str] = if parts > 1 {
-        &["解析网页", "下视频", "下音频", "合并"]
+        &["解析网页", "下载视频", "下载音频", "合并"]
     } else {
         &["解析网页", "下载", "合并"]
     };
@@ -35,14 +35,14 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     };
     let (state, big, line) = match (progress, &amount) {
         (None | Some(WebProgress::Resolving), _) => {
-            ("下载中", Big::none(), "重新解析网页，取下载地址".to_owned())
+            ("下载中", Big::none(), "重新解析网页".to_owned())
         }
         (Some(WebProgress::Waiting { until }), _) => {
             let at = crate::clock::local(*until, "%H:%M:%S").unwrap_or_default();
             (
                 "下载中",
                 Big::none(),
-                format!("网站要求等到 {at} 才能开始下"),
+                format!("网站要求等待，{at} 开始下载"),
             )
         }
         (Some(WebProgress::Merging { .. }), Some(amount)) => (
@@ -67,7 +67,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 around.now,
                 amount.total.map(|total| total.saturating_sub(amount.bytes)),
             ),
-            Stat::new("在下", lanes[1 + part]).unit(format!("第 {} / {parts} 路", part + 1)),
+            Stat::new("正在下载", lanes[1 + part]).unit(format!("第 {} / {parts} 路", part + 1)),
             stats::saved_to(row, around),
         ],
         (Some(WebProgress::Merging { .. }), Some(amount)) => {

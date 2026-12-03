@@ -132,9 +132,12 @@ fn main() {
                 .expect("随应用打包的字体是有效的 TrueType 文件");
             // 输入框等组件跟着窗口的深色底；窗口的根按它的字体排字
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-            let fonts = gpui_kit::component::Theme::global_mut(cx);
-            fonts.font_family = widgets::SANS.into();
-            fonts.mono_font_family = widgets::MONO.into();
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.font_family = widgets::SANS.into();
+                theme.mono_font_family = widgets::MONO.into();
+                // 内容放不下时滚动条一直在：看得出还有
+                theme.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
+            });
             cx.bind_keys(shell::key_bindings());
             // 第一个参数为要建任务的链接：从终端或别的程序把链接交给应用。不是 UTF-8 的照原样换成替换字符，粘贴栏
             // 下面会提示它不是链接
@@ -142,7 +145,7 @@ fn main() {
                 .nth(1)
                 .map(|arg| arg.to_string_lossy().into_owned());
             let started = store_path()
-                .ok_or_else(|| Failure::new("启动失败", "找不到放应用数据的目录"))
+                .ok_or_else(|| Failure::new("启动失败", "找不到应用数据目录"))
                 .and_then(|path| {
                     let store = match Store::open(&path) {
                         Ok(store) => store,
@@ -154,19 +157,19 @@ fn main() {
                                     "hs-dlx 正在退出",
                                     match &link {
                                         Some(link) => {
-                                            format!("等它退出后再打开这个链接：{link}")
+                                            format!("请在退出后重新打开这个链接：{link}")
                                         }
-                                        None => "等它退出后再打开".to_owned(),
+                                        None => "请在退出后重新打开".to_owned(),
                                     },
                                 )),
                                 Err(HandOverError::Failed(reason)) => Err(Failure::new(
                                     "hs-dlx 已经在运行",
                                     match &link {
                                         Some(link) => format!(
-                                            "同时只能开一个，链接没能交给它（{reason}）：到已经打开的那个窗口里粘贴 {link}"
+                                            "无法把链接交给已打开的窗口（{reason}），请在该窗口中粘贴 {link}"
                                         ),
                                         None => format!(
-                                            "同时只能开一个，没能请它到前台（{reason}）：切到已经打开的那个窗口即可"
+                                            "无法切换到已打开的窗口（{reason}），请手动切换"
                                         ),
                                     },
                                 )),
@@ -222,20 +225,20 @@ fn main() {
                     let mut problems = Vec::new();
                     let downloads = updates::feed().dir;
                     if let Some(reason) = hs_dlx_app::take_update_failure(&downloads) {
-                        problems.push(format!("上次更新没做成：{reason}"));
+                        problems.push(format!("上次更新失败：{reason}"));
                     }
                     if let Err(left) = hs_dlx_app::sweep_update(&downloads) {
                         problems.push(left);
                     }
                     #[cfg(target_os = "macos")]
                     if let Err(error) = main_window::ask_before_terminate(cx) {
-                        problems.push(format!("从程序坞退出、注销时不会先问：{error}"));
+                        problems.push(format!("从程序坞退出或注销时无法先行询问：{error}"));
                     }
                     if let Err(reason) =
-                        Tray::install(tasks.clone(), main_window::reopen, main_window::quit, cx)
+                        Tray::install(tasks.clone(), main_window::from_tray, cx)
                     {
                         problems.push(format!(
-                            "{reason}：关掉窗口让任务在后台继续后，再次打开应用回到窗口"
+                            "{reason}。任务在后台继续时，再次打开应用可回到窗口"
                         ));
                     }
                     tasks.update(cx, |tasks, cx| {

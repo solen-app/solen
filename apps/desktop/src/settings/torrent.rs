@@ -10,9 +10,9 @@ use crate::widgets::{self, Button, Kind, Toward};
 
 /// 做种的几种选择：名字与设置。「分享率 1.0 或 24 小时」为默认（见 [`Seeding::default`]）
 const SEEDING_CHOICES: [(&str, &str); 3] = [
-    ("seed-off", "下完不做种"),
+    ("seed-off", "下载后不做种"),
     ("seed-default", "分享率 1.0 或 24 小时"),
-    ("seed-forever", "一直做，手动停"),
+    ("seed-forever", "手动停止"),
 ];
 
 /// 上传限速的几档：名字与字节每秒（None 为不限）。
@@ -84,7 +84,7 @@ impl SettingsView {
             row(
                 "做种",
                 Some(
-                    "BT 任务下完后接着上传给别人；改了随即对在做种的生效；退出应用时停下，下次打开接着做",
+                    "BT 任务下载完成后继续上传；更改对做种中的任务立即生效；退出应用时停止，下次打开后继续",
                 ),
                 div()
                     .flex()
@@ -159,7 +159,7 @@ impl SettingsView {
         self.network_check = Some(cx.spawn(async move |this, cx| {
             let result = match handle.await {
                 Ok(result) => result.map_err(|error| error.to_string()),
-                Err(error) => Err(format!("检测的任务没做完：{error}")),
+                Err(error) => Err(format!("检测时出错：{error}")),
             };
             // 关了时不再需要结果
             let _closed = this.update(cx, |this, cx| {
@@ -179,7 +179,7 @@ impl SettingsView {
                 Button::new(
                     "check-network",
                     if running {
-                        "在检测…"
+                        "正在检测…"
                     } else {
                         "检测网络"
                     },
@@ -208,7 +208,7 @@ impl SettingsView {
         }
         row(
             "网络检测",
-            Some("约 10 秒；设了 BT 代理时也从本机直连测一次；BT 用过之后才测端口映射与连入"),
+            Some("约 10 秒；使用过 BT 后才能检测端口映射与连入"),
             content,
         )
     }
@@ -218,9 +218,9 @@ impl SettingsView {
         let picked = self.torrent_proxy_picked;
         let edited = self.torrent_address.read(cx).edited();
         let unsaved = match &self.torrent_proxy {
-            None if picked => Some("保存之前照旧直连".to_owned()),
+            None if picked => Some("保存前仍为直连".to_owned()),
             Some(url) if edited => Some(format!(
-                "改的还没保存，照旧经 {}",
+                "更改尚未保存，仍使用 {}",
                 hs_m3u8_core::bare_url(url)
             )),
             _ => None,
@@ -238,7 +238,7 @@ impl SettingsView {
             ))
             .child(widgets::chip(
                 "torrent-socks",
-                "经 SOCKS5 代理",
+                "SOCKS5 代理",
                 picked,
                 Toward::Right,
                 cx.listener(|this, _, window, cx| this.pick_torrent_proxy(true, window, cx)),
@@ -250,13 +250,13 @@ impl SettingsView {
                 .gap(px(8.))
                 .child(self.torrent_address.clone())
                 .child(widgets::caption(
-                    "主机为 IPv4 地址或主机名；代理要转发 UDP（UDP ASSOCIATE），DHT 才经得了它",
+                    "主机为 IPv4 地址或主机名；DHT 需要代理支持 UDP（UDP ASSOCIATE）",
                 ))
                 .children(unsaved.map(widgets::caption))
         });
         row(
             "BT 代理",
-            Some("节点、tracker 与 DHT 经哪里出去；与「下载」里的代理分开设"),
+            Some("用于节点、tracker 与 DHT，与「下载」中的代理相互独立"),
             div()
                 .flex()
                 .flex_col()
@@ -265,7 +265,7 @@ impl SettingsView {
                 .children(input)
                 .children(self.torrent_proxy_error.clone().map(widgets::error_text))
                 .child(widgets::caption(
-                    "很多代理服务禁止 BT，可能限速或封号，做种的上传也走代理；经代理时外面连不进来；改了之后的连接经它，已连着的不断",
+                    "许多代理服务禁止 BT，可能限速或封号；使用代理时外部节点无法连入；更改只对新建立的连接生效",
                 )),
         )
     }

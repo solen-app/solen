@@ -851,7 +851,7 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
     let check = public_check(task.id);
     assert_eq!(
         (check.level, check.text.as_str()),
-        (CheckLevel::Ok, "补了 1 个公共 tracker，1 个回应了")
+        (CheckLevel::Ok, "已添加 1 个公共 tracker，1 个已响应")
     );
 
     // 带了 tracker 的磁力链接取种子信息时不补（经它自己的 tracker 找到做种一方）
@@ -898,7 +898,7 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
         Some(Status::Done)
     );
     rt.block_on(seeding(&mut events, task.id));
-    assert_eq!(public_check(task.id).text, "私有种子不补公共 tracker");
+    assert_eq!(public_check(task.id).text, "私有种子不添加公共 tracker");
     assert!(own.announced(&private_id));
     assert!(
         !public.announced(&private_id),
@@ -1132,7 +1132,7 @@ fn torrents_connect_through_the_socks_proxy() {
     let closed = tcp_only.url();
     drop(tcp_only);
     service.set_torrent_proxy(Some(closed)).unwrap();
-    reports_proxy_problem(&rt, &service, &uri, &dir, "连不上代理");
+    reports_proxy_problem(&rt, &service, &uri, &dir, "无法连接代理");
     drop(service);
     drop(seeder);
 }

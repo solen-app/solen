@@ -35,7 +35,7 @@ use hs_dlx_scene::Mode;
 pub use self::acts::{Act, Rank};
 use self::acts::{DISCARD, planned};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
-pub use self::disc::{Big, Readout, disc, readout};
+pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::files::FileLine;
 pub use self::page::{Heading, heading};
 pub use self::picks::{Pick, Picks};
@@ -186,9 +186,9 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
     if row.discarding {
         scene.readout.state = "放弃中".into();
         scene.readout.line = if row.task.spec.pending().is_some() {
-            "删掉这条任务".to_owned()
+            "正在删除任务".to_owned()
         } else {
-            "停下并删除已下的内容".to_owned()
+            "正在停止并删除已下载的内容".to_owned()
         };
         scene.trouble = None;
         scene.gaps = None;
@@ -229,7 +229,12 @@ fn progress_of(mode: Mode) -> f32 {
         Mode::Recording { hour, .. } => hour,
         Mode::Failed { progress } => progress.unwrap_or(1.),
         Mode::Preparing => 0.,
-        Mode::Standby | Mode::Choosing | Mode::Asking | Mode::Done | Mode::Seeding { .. } => 1.,
+        Mode::Standby
+        | Mode::Choosing
+        | Mode::Asking
+        | Mode::Done
+        | Mode::Seeding { .. }
+        | Mode::Settings => 1.,
     }
 }
 

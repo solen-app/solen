@@ -52,7 +52,7 @@ impl SettingsView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("存到这里".into()),
+            prompt: Some("选择".into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -67,7 +67,9 @@ impl SettingsView {
                             .err();
                     }
                     Ok(Ok(_)) => {}
-                    Ok(Err(error)) => this.folder_error = Some(format!("打不开目录选择：{error}")),
+                    Ok(Err(error)) => {
+                        this.folder_error = Some(format!("无法打开目录选择：{error}"))
+                    }
                     Err(_) => this.folder_error = Some("目录选择没有返回结果".to_owned()),
                 }
                 cx.notify();
@@ -80,10 +82,10 @@ impl SettingsView {
         // 选了指定代理、还没存进地址，或改了地址还没保存：写明此刻照旧按什么走
         let edited = self.address.read(cx).edited();
         let unsaved = match (self.mode, &self.proxy) {
-            (Mode::Custom, Proxy::System) => Some("保存之前照旧跟随系统".to_owned()),
-            (Mode::Custom, Proxy::Direct) => Some("保存之前照旧直连".to_owned()),
+            (Mode::Custom, Proxy::System) => Some("保存前仍跟随系统".to_owned()),
+            (Mode::Custom, Proxy::Direct) => Some("保存前仍为直连".to_owned()),
             (Mode::Custom, Proxy::Url(url)) if edited => Some(format!(
-                "改的还没保存，照旧经 {}",
+                "更改尚未保存，仍使用 {}",
                 hs_m3u8_core::bare_url(url)
             )),
             _ => None,
@@ -97,14 +99,14 @@ impl SettingsView {
                 cx.listener(move |this, _, _, cx| this.pick(mode, cx)),
             )
         };
-        let now = |value: String| widgets::stats(vec![Stat::text("现在", value)], 1);
+        let now = |value: String| widgets::stats(vec![Stat::text("当前", value)], 1);
         let line = match self.mode {
             Mode::System => self.system.as_ref().map(|route| match route {
-                Route::Proxy(proxy, source) => now(format!("经 {proxy}（{source}）")),
+                Route::Proxy(proxy, source) => now(format!("{proxy}（{source}）")),
                 Route::Direct(why) => now(format!("直连 · {why}")),
                 Route::Broken(why) => widgets::error_text(why.clone()),
             }),
-            Mode::Direct => Some(now("不经任何代理".to_owned())),
+            Mode::Direct => Some(now("不使用代理".to_owned())),
             Mode::Custom => Some(
                 div()
                     .flex()
@@ -148,7 +150,7 @@ impl SettingsView {
     pub(super) fn render_folder(&self, cx: &mut Context<Self>) -> Div {
         row(
             "保存到",
-            Some("新建任务默认存到这里，每个任务可以另选"),
+            Some("新建任务的默认位置，每个任务可单独更改"),
             div()
                 .flex()
                 .flex_col()

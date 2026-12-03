@@ -43,7 +43,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 Readout {
                     state: "需要处理".into(),
                     tone: theme::warn(),
-                    big: Big::Phrase("放弃没做完".to_owned()),
+                    big: Big::Phrase("放弃未完成".to_owned()),
                     line: String::new(),
                 },
                 Mode::Failed { progress: None },
@@ -177,7 +177,9 @@ fn kept_hls(row: &Row) -> Kept {
         return Kept::nothing(match row.disk {
             Disk::Unread => "正在读取",
             // 存储里记着总片数说明下过；macOS 上外接盘卸下与目录被删分不出来
-            Disk::Read(None) if row.task.total.is_some() => "任务目录不在：磁盘未连接或已删除",
+            Disk::Read(None) if row.task.total.is_some() => {
+                "找不到任务目录，磁盘未连接或目录已删除"
+            }
             _ => "还没有下载内容",
         });
     };
@@ -206,7 +208,7 @@ fn kept_hls(row: &Row) -> Kept {
         },
         line: match total {
             Some(total) => format!("{done} / {total} 片 · {size}"),
-            None => format!("已下 {done} 片"),
+            None => format!("已下载 {done} 片"),
         },
         note: None,
         cells,
@@ -242,7 +244,7 @@ mod tests {
         );
         paused.disk = Disk::Read(None);
         let gone = scene(&paused, &around());
-        assert!(gone.readout.line.starts_with("任务目录不在"));
+        assert!(gone.readout.line.starts_with("找不到任务目录"));
         paused.disk = Disk::Read(Some(saved(40, false)));
         let seen = scene(&paused, &around());
         assert_eq!(number(&seen), "25");
@@ -250,7 +252,7 @@ mod tests {
         assert_eq!(seen.readout.line, "40 / 160 片 · 4.0 MB");
         assert_eq!(seen.steps[1], ("下载 · 已暂停".into(), Step::Paused));
         paused.task.total = None;
-        assert_eq!(scene(&paused, &around()).readout.line, "已下 40 片");
+        assert_eq!(scene(&paused, &around()).readout.line, "已下载 40 片");
     }
 
     /// 继续后在准备阶段就失败：这次运行的进度是 0/0，读到任务目录后按目录里已有的写。

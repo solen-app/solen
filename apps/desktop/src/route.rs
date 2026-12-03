@@ -18,9 +18,9 @@ impl Route {
         match hs_m3u8_core::system_proxy() {
             Ok(Some(system)) => match system.https.as_ref().or(system.http.as_ref()) {
                 Some(proxy) => Route::Proxy(bare_url(proxy), source_name(&system)),
-                None => Route::Direct("系统没设代理"),
+                None => Route::Direct("系统未设置代理"),
             },
-            Ok(None) => Route::Direct("系统没设代理"),
+            Ok(None) => Route::Direct("系统未设置代理"),
             Err(error) => Route::Broken(error.to_string()),
         }
     }

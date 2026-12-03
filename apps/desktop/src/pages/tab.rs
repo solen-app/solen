@@ -241,7 +241,7 @@ impl Tab {
     pub(super) fn put_on_screen(&mut self, on_screen: bool, cx: &App) {
         self.on_screen = on_screen;
         if !on_screen && let Err(error) = self.webview.read(cx).hide() {
-            self.error = Some(format!("网页没能收起：{error}"));
+            self.error = Some(format!("无法收起网页：{error}"));
         }
         self.silence(cx);
     }
@@ -249,13 +249,13 @@ impl Tab {
     /// 在屏幕上时放视频与音频，否则由网页引擎暂停（macOS）或静音（Windows、Linux）。
     fn silence(&mut self, cx: &App) {
         if let Err(error) = self.webview.read(cx).silence_media(!self.on_screen) {
-            self.error = Some(format!("网页没能停下或恢复播放：{error}"));
+            self.error = Some(format!("无法暂停或恢复网页播放：{error}"));
         }
     }
 
     pub fn back(&mut self, cx: &App) {
         let done = self.webview.read(cx).raw().go_back();
-        self.error = done.err().map(|error| format!("没能后退：{error}"));
+        self.error = done.err().map(|error| format!("无法后退：{error}"));
     }
 
     /// 刷新；还没显示过任何页面时重新打开。
@@ -267,7 +267,7 @@ impl Tab {
             webview.load_url(self.opened.as_str())
         };
         self.failure = None;
-        self.error = done.err().map(|error| format!("没能刷新：{error}"));
+        self.error = done.err().map(|error| format!("无法刷新：{error}"));
     }
 
     /// 用户要处理拦下的那一件：新窗口的地址就在这个网页里打开；下载由调用方另建任务。

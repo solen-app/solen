@@ -453,7 +453,7 @@ impl Watch<'_> {
                 Verdict::Refused(status) => {
                     return Err(Stop::failed(
                         FailureKind::Status(status),
-                        format!("在网页里打开它回 HTTP {status}"),
+                        format!("在网页中打开时返回 HTTP {status}"),
                     ));
                 }
                 Verdict::Playlist => return self.document(true, None).await.map(Some),
@@ -521,7 +521,7 @@ impl Watch<'_> {
             PageEvent::Failed(reason) => {
                 return Err(Stop::failed(
                     FailureKind::Network,
-                    format!("网页打不开：{reason}"),
+                    format!("无法打开网页：{reason}"),
                 ));
             }
             PageEvent::Closed => {
@@ -539,7 +539,7 @@ impl Watch<'_> {
         if due(self.decide_by) {
             return Err(Stop::failed(
                 FailureKind::Network,
-                format!("网页 {} 秒还没打开", self.pace.decide_within.as_secs()),
+                format!("网页在 {} 秒内未能打开", self.pace.decide_within.as_secs()),
             ));
         }
         let ready = self

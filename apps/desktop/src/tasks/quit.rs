@@ -1,4 +1,4 @@
-//! 退出进行到哪一步：问（窗口里的提示框）之后等任务停下、补写状态再退出；期间出了要用户看的事就不退出。
+//! 退出进行到哪一步：问（窗口里的面板）之后等任务停下、补写状态再退出；期间出了要用户看的事就不退出。
 
 use gpui_kit::Context;
 use hs_dlx_app::Status;
@@ -18,7 +18,7 @@ pub enum Departure {
     Busy { busy: usize, recording: bool },
 }
 
-/// 提示框在问的是什么。
+/// 面板在问的是什么。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
     /// 退出应用（托盘、程序坞、注销，或没有要等的任务时关窗）
@@ -31,7 +31,7 @@ pub enum Asked {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Quit {
     Staying,
-    /// 正在问要不要退出（提示框开着）：再来的请求不再问。`reopened` 为期间再次打开过应用（接手了转交），选了退出也
+    /// 正在问要不要退出（面板开着）：再来的请求不再问。`reopened` 为期间再次打开过应用（接手了转交），选了退出也
     /// 不退出
     Asking {
         asked: Asked,
@@ -91,7 +91,7 @@ impl Tasks {
         }
     }
 
-    /// 开始问要不要退出（窗口里的提示框开着），问的是 `asked`。
+    /// 开始问要不要退出（窗口里的面板开着），问的是 `asked`。
     pub fn ask(&mut self, asked: Asked) {
         self.quit = Quit::Asking {
             asked,
@@ -143,7 +143,7 @@ impl Tasks {
         self.add_notice(why);
     }
 
-    /// 选了退出时，提示框开着期间再次打开过应用（见 [`Tasks::receive`]）：不退出了，提示原因；没再次打开过时什么也
+    /// 选了退出时，面板开着期间再次打开过应用（见 [`Tasks::receive`]）：不退出了，提示原因；没再次打开过时什么也
     /// 不做。返回是否再次打开过。
     pub fn reopened_while_asking(&mut self) -> bool {
         let reopened = matches!(self.quit, Quit::Asking { reopened: true, .. });
@@ -153,10 +153,10 @@ impl Tasks {
         reopened
     }
 
-    /// 选了退出，但提示框开着期间再次打开过应用：不退出了，提示原因。
+    /// 选了退出，但面板开着期间再次打开过应用：不退出了，提示原因。
     pub fn stay_after_reopen(&mut self) {
         self.stay();
-        self.add_notice("提示框开着时再次打开了应用，没有退出".to_owned());
+        self.add_notice("应用被再次打开，已取消退出".to_owned());
     }
 
     /// 不退出：在等答复的系统退出请求随之取消（注销、关机不再进行）。
@@ -185,7 +185,7 @@ impl Tasks {
         match self.service.flush() {
             Ok(()) => self.leave(cx),
             Err(error) => self.cancel_quit(format!(
-                "有任务的状态没能写进存储（{error}），没有退出；再关窗口时可以选择仍然退出"
+                "有任务的状态保存失败（{error}），已取消退出；再次关闭窗口时可以选择仍然退出"
             )),
         }
     }

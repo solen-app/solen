@@ -61,7 +61,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     );
     let stats = if written.is_some() {
         vec![
-            stats::bytes("已下", amount.bytes),
+            stats::bytes("已下载", amount.bytes),
             segments,
             stats::saved_to(row, around),
         ]

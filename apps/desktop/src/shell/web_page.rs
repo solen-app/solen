@@ -1,5 +1,6 @@
-//! 网页要用户操作时的舞台：标题一行（左边是缩成小点的圆盘）、地址栏与网页、最下面的步骤条。原生网页盖住它所在区域里
-//! 的一切 GPUI 内容，所以同时最多一个在屏幕上：选中的任务停在网页上、用户没收起、没有别的盖着舞台时的那一个。
+//! 网页要用户操作时的舞台：标题一行（左边是缩成小点的圆盘）、地址栏与网页、最下面的步骤条（单栏时没有）。原生网页盖住它所在区域里
+//! 的一切 GPUI 内容，所以同时最多一个在屏幕上：选中的任务停在网页上、用户没收起、没有别的盖着舞台时
+//! 的那一个。
 
 use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Styled as _, div,
@@ -9,15 +10,16 @@ use hs_dlx_app::{Answer, TaskId};
 use hs_dlx_scene::Mode;
 
 use super::Shell;
-use super::skeleton::{Layout, STAGE_GAP};
+use super::skeleton::Layout;
 use crate::pages::{Blocked, Tab};
 use crate::stage::{self, Heading};
 use crate::tasks::{Quit, Row};
 use crate::theme;
 use crate::widgets::{self, Button, CONTAINER_RADIUS, Kind, Size};
 
-/// 网页离列表一栏、离窗口右边多远，上边与下边各到哪（窗口坐标）。
-const WEB_GAP: f32 = 28.;
+/// 双栏时网页比舞台的内容往左多出多少；网页离窗口右边多远，上边与下边各到哪（窗口坐标；单栏时
+/// 下边与右边一样宽）。
+const WEB_OUT: f32 = 16.;
 const WEB_RIGHT: f32 = 20.;
 const WEB_TOP: f32 = 136.;
 const WEB_BOTTOM: f32 = 60.;
@@ -28,6 +30,8 @@ const DISC_RADIUS: f32 = 15.;
 /// 标题一行离网页左边、离窗口顶多远。
 const HEADING_LEFT: f32 = 76.;
 const HEADING_TOP: f32 = 74.;
+/// 单栏时标题一行与网页往下让出返回列表的一行。
+const SINGLE_DOWN: f32 = 40.;
 /// 步骤条离窗口底多远。
 const STEPS_BOTTOM: f32 = 22.;
 /// 地址栏的高；后退、刷新按钮的边长。
@@ -35,11 +39,8 @@ const BAR: f32 = 38.;
 const NAV: f32 = 28.;
 
 impl Shell {
-    /// 占着舞台的网页是哪个任务的：选中的任务停在网页上、它的网页开着、用户没收起，设置没开着。
+    /// 占着舞台的网页是哪个任务的：选中的任务停在网页上、它的网页开着、用户没收起。
     pub(super) fn web_page(&self, cx: &App) -> Option<(TaskId, Heading)> {
-        if self.settings.is_some() {
-            return None;
-        }
         let row = self.selected_row(self.tasks.read(cx), cx)?;
         let id = row.task.id;
         if !row.idle() || self.folded == Some((id, row.since)) {
@@ -50,10 +51,21 @@ impl Shell {
         Some((id, heading))
     }
 
-    /// 把该显示的网页摆上屏幕、别的藏起来：`page` 为占着舞台的。退出的询问可能画在窗口里，问着时都藏起来。
-    pub(super) fn place_page(&self, page: Option<TaskId>, cx: &mut Context<Self>) -> bool {
-        let asking = matches!(self.tasks.read(cx).quit(), Quit::Asking { .. });
-        let page = page.filter(|_| !asking);
+    /// 把该显示的网页摆上屏幕、别的藏起来：`page` 为占着舞台的。盖在网页上的东西显示着时都藏起来：退出的询问；单栏
+    /// （`single`）时还有提示。
+    pub(super) fn place_page(
+        &self,
+        page: Option<TaskId>,
+        single: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tasks = self.tasks.read(cx);
+        let covered = match tasks.quit() {
+            Quit::Asking { .. } => true,
+            Quit::Waiting => single,
+            Quit::Staying | Quit::Leaving => single && !tasks.notices().is_empty(),
+        };
+        let page = page.filter(|_| !covered);
         self.pages
             .update(cx, |pages, cx| pages.put_on_screen(page, cx));
         page.is_some()
@@ -69,7 +81,11 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Div {
         let (id, since) = (row.task.id, row.since);
-        let left = layout.left - STAGE_GAP + WEB_GAP;
+        let (left, down, bottom) = if layout.single {
+            (layout.left, SINGLE_DOWN, WEB_RIGHT)
+        } else {
+            (layout.left - WEB_OUT, 0., WEB_BOTTOM)
+        };
         let Heading {
             title,
             detail,
@@ -77,7 +93,7 @@ impl Shell {
             usable,
         } = heading;
         let disc = stage::disc(
-            point(px(left + DISC_LEFT), px(DISC_TOP)),
+            point(px(left + DISC_LEFT), px(DISC_TOP + down)),
             DISC_RADIUS,
             Mode::Asking,
             div(),
@@ -87,7 +103,7 @@ impl Shell {
             .absolute()
             .left(px(left + HEADING_LEFT))
             .right(px(WEB_RIGHT))
-            .top(px(HEADING_TOP))
+            .top(px(HEADING_TOP + down))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -142,8 +158,8 @@ impl Shell {
             .absolute()
             .left(px(left))
             .right(px(WEB_RIGHT))
-            .top(px(WEB_TOP))
-            .bottom(px(WEB_BOTTOM))
+            .top(px(WEB_TOP + down))
+            .bottom(px(bottom))
             .flex()
             .flex_col()
             .rounded_t(px(CONTAINER_RADIUS))
@@ -169,21 +185,28 @@ impl Shell {
                     .min_h_0()
                     .children(placed.then(|| tab.webview().clone())),
             );
-        let steps = div()
-            .absolute()
-            .left(px(layout.left))
-            .right(px(WEB_RIGHT))
-            .bottom(px(STEPS_BOTTOM))
-            .child(widgets::steps(steps, theme::accent()));
+        let steps = (!layout.single).then(|| {
+            div()
+                .absolute()
+                .left(px(layout.left))
+                .right(px(WEB_RIGHT))
+                .bottom(px(STEPS_BOTTOM))
+                .child(widgets::steps(steps, theme::accent()))
+        });
         div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
+            .children(
+                layout
+                    .single
+                    .then(|| self.back_to_list(id, layout.left, cx)),
+            )
             .child(disc)
             .child(heading)
             .child(web)
-            .child(steps)
+            .children(steps)
     }
 
     /// 后退、刷新与只读的地址。

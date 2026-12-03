@@ -62,17 +62,15 @@ fn decoded(text: &str) -> Option<String> {
 /// 用户名，解开后为 UTF-8、各不超过 255 字节。不能用时为原因。
 pub(crate) fn check(url: &Url) -> Result<(), String> {
     if !matches!(url.scheme(), "socks5" | "socks5h") {
-        return Err(
-            "BT 的代理要是 SOCKS5（socks5:// 开头）：HTTP 代理转发不了 DHT 与 UDP".to_owned(),
-        );
+        return Err("BT 代理应为 SOCKS5（socks5:// 开头），HTTP 代理不支持 DHT 与 UDP".to_owned());
     }
     match url.host_str() {
         // IPv6 地址写在方括号里
         Some(host) if host.starts_with('[') => {
-            return Err("BT 的代理不能用 IPv6 地址，改用 IPv4 地址或主机名".to_owned());
+            return Err("BT 代理不支持 IPv6 地址，请使用 IPv4 地址或主机名".to_owned());
         }
         Some(host) if !host.is_empty() && url.port().is_some() => {}
-        _ => return Err("BT 的代理要写明主机与端口，如 socks5://127.0.0.1:1080".to_owned()),
+        _ => return Err("BT 代理需要主机与端口，如 socks5://127.0.0.1:1080".to_owned()),
     }
     if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
         return Err("BT 的代理地址只写主机与端口（可带用户名与密码）".to_owned());
@@ -84,7 +82,7 @@ pub(crate) fn check(url: &Url) -> Result<(), String> {
         .unwrap_or(Some(String::new()))
         .ok_or("BT 代理的密码不是 UTF-8")?;
     if username.is_empty() && !password.is_empty() {
-        return Err("BT 代理有密码就要有用户名".to_owned());
+        return Err("BT 代理填写密码时需要填写用户名".to_owned());
     }
     if username.len() > CREDENTIAL_LIMIT || password.len() > CREDENTIAL_LIMIT {
         return Err(format!(
@@ -135,12 +133,12 @@ pub(crate) async fn associate(url: &Url) -> Result<UdpRelay, ProxyCheck> {
     let at = format!("{}:{}", proxy.host, proxy.port);
     let (address, stream) = tokio::time::timeout(PROBE_TIMEOUT, connect(&at))
         .await
-        .map_err(|_| ProxyCheck::Unreachable(format!("代理 {at} 10 秒内没连上")))??;
+        .map_err(|_| ProxyCheck::Unreachable(format!("10 秒内无法连接代理 {at}")))??;
     tokio::time::timeout(PROBE_TIMEOUT, handshake(&proxy, &at, address, stream))
         .await
         .map_err(|_| {
             ProxyCheck::Refused(format!(
-                "代理 {at} 连上了，但 10 秒内没回应 SOCKS5 握手：这个端口可能不是 SOCKS5（如 HTTP 代理的端口），改成代理的 SOCKS5 端口"
+                "代理 {at} 在 10 秒内未响应 SOCKS5 握手，请检查是否为 SOCKS5 端口"
             ))
         })?
 }
@@ -149,12 +147,12 @@ pub(crate) async fn associate(url: &Url) -> Result<UdpRelay, ProxyCheck> {
 async fn connect(at: &str) -> Result<(SocketAddr, TcpStream), ProxyCheck> {
     let address = tokio::net::lookup_host(at)
         .await
-        .map_err(|error| ProxyCheck::Unreachable(format!("解析不出代理 {at}：{error}")))?
+        .map_err(|error| ProxyCheck::Unreachable(format!("无法解析代理 {at}：{error}")))?
         .find(SocketAddr::is_ipv4)
         .ok_or_else(|| ProxyCheck::Unreachable(format!("代理 {at} 没有 IPv4 地址")))?;
     let stream = TcpStream::connect(address)
         .await
-        .map_err(|error| ProxyCheck::Unreachable(format!("连不上代理 {at}：{error}")))?;
+        .map_err(|error| ProxyCheck::Unreachable(format!("无法连接代理 {at}：{error}")))?;
     Ok((address, stream))
 }
 
@@ -180,9 +178,7 @@ async fn handshake(
         2 if login => {}
         _ if login => return Err(refused(format!("代理 {at} 不接受这两种认证方式"))),
         _ => {
-            return Err(refused(format!(
-                "代理 {at} 要认证：在地址里写上用户名与密码"
-            )));
+            return Err(refused(format!("代理 {at} 需要认证，请填写用户名与密码")));
         }
     }
     if reply[1] == 2 {
@@ -218,7 +214,7 @@ async fn handshake(
     }
     if head[1] != 0 {
         return Err(refused(format!(
-            "代理 {at} 不转发 UDP（{}）：DHT、uTP 与 UDP 的 tracker 经不了它",
+            "代理 {at} 不转发 UDP（{}），无法使用 DHT、uTP 与 UDP tracker",
             refusal(head[1])
         )));
     }

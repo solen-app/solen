@@ -52,7 +52,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             0,
         ),
         TorrentPhase::Downloading if progress.peers == 0 => (
-            "找节点",
+            "查找节点",
             tone(),
             Big::percent(fraction),
             format!(
@@ -60,7 +60,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 if progress.tracker_error.is_some() {
                     "tracker 报错"
                 } else {
-                    "还没连上节点"
+                    "尚未连接节点"
                 }
             ),
             fraction,
@@ -90,7 +90,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             "收尾",
             tone(),
             Big::percent(1.),
-            "存下续传数据".to_owned(),
+            "正在保存续传数据".to_owned(),
             1.,
             &["下载", "收尾"][..],
             1,
@@ -101,7 +101,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         && let Some(share) = reachable
     {
         notes.push(Note::warn(format!(
-            "在线的节点只凑得齐 {}%，等有更多节点上线才下得完",
+            "在线节点只有 {}% 的内容，需要等待更多节点上线",
             (share * 100.).floor()
         )));
     }
@@ -116,7 +116,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         stats::speed("上传", progress.upload_rate as f64, None),
         Stat::new("节点", progress.peers.to_string()).unit(format!("做种 {}", progress.seeds)),
         Stat::new(
-            "能凑齐",
+            "可下载",
             reachable.map_or_else(
                 || "—".to_owned(),
                 |share| format!("{}", (share * 100.).floor()),

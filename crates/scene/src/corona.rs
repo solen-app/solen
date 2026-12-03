@@ -58,6 +58,8 @@ pub enum Mode {
     Seeding {
         upload: f64,
     },
+    /// 设置开着：圆盘在窗口右下角外，只露出一道弧
+    Settings,
 }
 
 /// 光用主题的哪种颜色。
@@ -114,6 +116,7 @@ impl Mode {
             Mode::Failed { progress } => aim(progress.unwrap_or(1.), 0.22, 0.6, Hue::Warn, 0.),
             Mode::Done => aim(1., 0.4, 0.55, Hue::Accent, 0.),
             Mode::Seeding { upload } => aim(1., reach(upload), 0.7, Hue::Deep, 1.),
+            Mode::Settings => aim(1., 0.5, 0.4, Hue::Accent, SLOW),
         }
     }
 }

@@ -348,7 +348,7 @@ impl super::Shared {
                     }
                     WebState::UpdateFailed {
                         version: current.clone(),
-                        reason: format!("更新没成：{error}"),
+                        reason: format!("更新失败：{error}"),
                     }
                 }
             };
@@ -422,7 +422,7 @@ impl super::Shared {
         }
         let (newer, current) = match self.newer_web().await {
             Ok(found) => found,
-            Err(why) => return retry(self, Freshness::Unknown(format!("查新版没成：{why}"))),
+            Err(why) => return retry(self, Freshness::Unknown(format!("检查更新失败：{why}"))),
         };
         let version = match newer {
             Newer::None => return retry(self, Freshness::Latest(Channel::of(&current))),
@@ -435,7 +435,7 @@ impl super::Shared {
         if let Some((_, reason)) = failed {
             return retry(
                 self,
-                Freshness::Unknown(format!("{version} 在本机装不上：{reason}")),
+                Freshness::Unknown(format!("{version} 无法在本机安装：{reason}")),
             );
         }
         let started = self
@@ -457,7 +457,7 @@ impl super::Shared {
                 }
                 _ => match settled {
                     WebState::UpdateFailed { reason, .. } | WebState::Broken(reason) => reason,
-                    _ => format!("没换上 {version}"),
+                    _ => format!("未能更换为 {version}"),
                 },
             },
         };
@@ -551,13 +551,13 @@ impl super::Shared {
                             } else {
                                 WebState::UpdateFailed {
                                     version,
-                                    reason: format!("重装没成：{error}"),
+                                    reason: format!("重新安装失败：{error}"),
                                 }
                             }
                         }
                         (None, _) if cancelled => before,
                         (None, WebState::Broken(_)) => {
-                            WebState::Broken(format!("重装没成：{error}"))
+                            WebState::Broken(format!("重新安装失败：{error}"))
                         }
                         (None, _) => WebState::Failed(error.to_string()),
                     };
@@ -811,7 +811,7 @@ impl Handle {
                 Err(hs_dlx_ytdlp::Error::Cancelled) => before,
                 Err(error) => WebState::UpdateFailed {
                     version: current,
-                    reason: format!("换回没成：{error}"),
+                    reason: format!("恢复失败：{error}"),
                 },
             };
             web.settle(next);

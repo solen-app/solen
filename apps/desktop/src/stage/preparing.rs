@@ -25,20 +25,20 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         Duration::from_secs(u64::try_from(around.unix - row.task.created_at).unwrap_or(0));
     let (big, detail) = match step {
         None => ("准备中", None),
-        Some(Step::Identifying) => ("认地址", None),
+        Some(Step::Identifying) => ("识别地址", None),
         Some(Step::Resolving { .. }) => ("解析网页", None),
         Some(Step::Installing(progress)) => ("安装 yt-dlp", Some(format::web_install(progress))),
         Some(Step::Metadata(progress)) => {
-            ("取种子信息", Some(format!("{} 个节点", progress.peers)))
+            ("获取种子信息", Some(format!("{} 个节点", progress.peers)))
         }
         Some(Step::PageQueued { away: true, .. }) => {
-            ("排队等网页", Some("主窗口打开时才轮得到".to_owned()))
+            ("等待网页", Some("打开主窗口后继续".to_owned()))
         }
-        Some(Step::PageQueued { ahead: 0, .. }) => ("排队等网页", None),
-        Some(Step::PageQueued { ahead, .. }) => ("排队等网页", Some(format!("前面 {ahead} 个"))),
-        Some(Step::Page { found: 0 }) => ("在网页里找流", None),
-        Some(Step::Page { found }) => ("在网页里找流", Some(format!("找到 {found} 条"))),
-        Some(Step::Probing) => ("探测找到的流", None),
+        Some(Step::PageQueued { ahead: 0, .. }) => ("等待网页", None),
+        Some(Step::PageQueued { ahead, .. }) => ("等待网页", Some(format!("前面 {ahead} 个"))),
+        Some(Step::Page { found: 0 }) => ("查找视频流", None),
+        Some(Step::Page { found }) => ("查找视频流", Some(format!("找到 {found} 条"))),
+        Some(Step::Probing) => ("检测视频流", None),
         Some(Step::Starting) => ("开始下载", None),
     };
     let line = [detail, Some(format!("已过 {}", format::duration(elapsed)))]
@@ -101,18 +101,16 @@ fn metadata(progress: &MetadataProgress, elapsed: Duration) -> (Vec<Stat>, Vec<N
     }
     if let Some(error) = &progress.public_trackers_error {
         notes.push(Note::warn(format!(
-            "公共 tracker 列表没取到，隔一阵再取：{error}"
+            "公共 tracker 列表获取失败，稍后重试：{error}"
         )));
     }
     if let Some(problem) = &progress.proxy_problem {
         notes.push(Note::warn(format!("BT 代理：{problem}")));
     }
     if progress.peers == 0 && elapsed >= NO_PEERS_HINT {
-        notes.push(Note::plain(
-            "一直找不到节点时，可到设置里的「网络检测」看是哪里不通",
-        ));
+        notes.push(Note::plain("长时间没有节点时，可在设置中运行「网络检测」"));
     } else {
-        notes.push(Note::plain("没有节点有这个种子时会一直找"));
+        notes.push(Note::plain("没有节点提供该种子时会持续查找"));
     }
     (vec![Stat::new("节点", progress.peers.to_string())], notes)
 }

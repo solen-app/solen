@@ -142,7 +142,7 @@ pub(crate) async fn check(
     let fetched = engine
         .fetch(&source, RELEASE_LIMIT)
         .await
-        .map_err(|error| Error::Update(format!("查不到最新版本：{error}")))?;
+        .map_err(|error| Error::Update(format!("无法获取最新版本：{error}")))?;
     release_of(&fetched.body, current, PACKAGE_SUFFIX)
 }
 
@@ -439,8 +439,7 @@ mod platform {
             .any(|part| part.as_os_str() == "AppTranslocation")
         {
             return Err(update(
-                "应用是被系统隔离运行的（直接从下载的磁盘映像或下载目录打开）：先把 hs-dlx 拖进「应用程序」，从那里打开再更新"
-                    .to_owned(),
+                "请先把 hs-dlx 拖入「应用程序」，从该处打开后再更新".to_owned(),
             ));
         }
         let mount = mount_point(dir);
@@ -599,7 +598,7 @@ mod platform {
 
     pub(super) fn install(_package: &Path, _dir: &Path) -> Result<Restart, Error> {
         Err(Error::Update(
-            "这个平台不能自动更新，到下载页下载新版本".to_owned(),
+            "此平台不支持自动更新，请到下载页下载新版本".to_owned(),
         ))
     }
 }

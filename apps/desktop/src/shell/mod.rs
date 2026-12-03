@@ -1,10 +1,12 @@
 //! 主窗口：顶栏下面，左边一栏是粘贴栏与分组的任务列表，右边是选中任务的舞台；没有任务时是待机（圆盘在正中，粘贴栏
-//! 在它下面）。设置页占列表右边。提示在列表一栏的底部。任务的状态在 [`crate::tasks`] 里，这里管这个
-//! 窗口自己的状态与事件；粘贴、对任务的操作、退出时的询问与各块的画法在子模块里。
+//! 在它下面）。窗口窄时一次只显示一栏：先是列表，点一项进它的舞台。设置占满顶栏以下，退出的询问盖在整个窗口上。提示在
+//! 列表一栏的底部。任务的状态在 [`crate::tasks`] 里，这里管这个窗口自己的状态与事件；粘贴、对任务的操作、按键、退出时的
+//! 询问与各块的画法在子模块里。
 
 mod acts;
 mod choosing;
 mod column;
+mod keys;
 mod list;
 mod notices;
 mod operations;
@@ -15,6 +17,7 @@ mod standby;
 mod title_bar;
 mod web_page;
 
+pub use self::keys::key_bindings;
 pub use self::quit::Leave;
 
 use std::collections::HashMap;
@@ -24,68 +27,52 @@ use std::time::Instant;
 
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div, px,
+    ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window, div,
+    px,
 };
 use hs_dlx_app::{Settings, Status, TaskId, curl};
 use hs_dlx_instance::Handoff;
 use hs_m3u8_core::Url;
 
+use self::keys::PasteLink;
+pub use self::list::{By, waiting};
 use self::list::{ListEvent, TaskList};
 use self::paste::{PasteBar, PasteEvent};
+use self::quit::Question;
+use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
 use crate::pages::{Host, Pages};
 use crate::settings::{Section, SettingsEvent, SettingsView};
+use crate::stage;
 use crate::tasks::{Pasted, Row, Tasks};
 use crate::theme;
-use crate::ui::{PAD, TITLE_HEIGHT, max};
 use crate::updates::Updates;
 use crate::widgets;
 
-actions!(shell, [PasteLink]);
-
-/// 粘贴键（焦点不在输入框里时）在主窗口里的绑定：读剪贴板，建任务。
-pub fn key_bindings() -> [gpui_kit::KeyBinding; 1] {
-    let key = if cfg!(target_os = "macos") {
-        "cmd-v"
-    } else {
-        "ctrl-v"
-    };
-    [gpui_kit::KeyBinding::new(key, PasteLink, Some(KEY_CONTEXT))]
-}
-
-const KEY_CONTEXT: &str = "Shell";
-
 /// 列表一栏离窗口左边多远、与右边的间距、离顶栏多远。
 const COLUMN_LEFT: f32 = 20.;
-const COLUMN_GAP: f32 = 24.;
 const COLUMN_TOP: f32 = 8.;
 /// 列表一栏的宽：窗口宽的 41%，限在这两者之间。
 const COLUMN_MIN: f32 = 420.;
 const COLUMN_MAX: f32 = 592.;
 
-/// 设置页的最小宽与最小高。
-const SETTINGS_MIN_WIDTH: f32 = 770.;
-const SETTINGS_MIN_HEIGHT: f32 = 482.;
-/// 列表一栏右边的设置页连同两边的间距的最小宽。
-const SETTINGS_ROOM: f32 = COLUMN_GAP + SETTINGS_MIN_WIDTH + PAD;
-/// 列表一栏右边的舞台连同两边的间距的最小宽。
-const STAGE_ROOM: f32 = skeleton::STAGE_GAP + skeleton::STAGE_MIN_WIDTH + skeleton::STAGE_RIGHT;
+/// 窗口的最小宽与最小高。
+pub const MIN_WIDTH: f32 = 560.;
+pub const MIN_HEIGHT: f32 = 640.;
+/// 双栏要的最小窗口宽：收到最窄的列表一栏与右边的舞台。
+const TWO_COLUMNS: f32 = COLUMN_LEFT + COLUMN_MIN + skeleton::STAGE_ROOM;
 
-/// 窗口的最小宽：放得下收到最窄的列表一栏与右边的设置页或舞台。
-pub const MIN_WIDTH: f32 = COLUMN_LEFT + COLUMN_MIN + max(SETTINGS_ROOM, STAGE_ROOM);
-/// 窗口的最小高：放得下顶栏、设置页与下边距，与舞台。
-pub const MIN_HEIGHT: f32 = max(
-    TITLE_HEIGHT + SETTINGS_MIN_HEIGHT + PAD,
-    skeleton::STAGE_MIN_HEIGHT,
-);
+/// 窗口窄，放不下列表与舞台两栏：一次只显示一栏，设置的分组在上面。
+pub fn single_column(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) < TWO_COLUMNS
+}
 
-/// 列表一栏的宽：窗口宽 `width` 的 41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下要的宽 `room`（右边的
-/// 设置页或舞台连同两边的间距）时先收这一栏。
-fn column_width(width: f32, room: f32) -> f32 {
+/// 双栏、窗口宽 `width` 时列表一栏的宽：41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下舞台时先收这一栏。
+fn column_width(width: f32) -> f32 {
     (width * 0.41)
         .clamp(COLUMN_MIN, COLUMN_MAX)
-        .min(width - COLUMN_LEFT - room)
+        .min(width - COLUMN_LEFT - skeleton::STAGE_ROOM)
         .max(COLUMN_MIN)
 }
 
@@ -95,6 +82,14 @@ struct Clip {
     text: String,
     /// 认出的地址
     url: Url,
+}
+
+/// 开着的设置。
+struct OpenSettings {
+    view: Entity<SettingsView>,
+    /// 打开之前的焦点：关上时回到那里
+    before: Option<FocusHandle>,
+    _subscription: Subscription,
 }
 
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
@@ -107,10 +102,20 @@ pub struct Shell {
     /// 分组的任务列表，持有选中的任务
     list: Entity<TaskList>,
     paste: Entity<PasteBar>,
-    /// 焦点没落在别处时在主窗口上：粘贴键经它建任务
+    /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
-    /// 设置页与对它的订阅：开着时占舞台的位置；关上时一起释放
-    settings: Option<(Entity<SettingsView>, Subscription)>,
+    /// 舞台的：在它上面时上下键换一档
+    stage_focus: FocusHandle,
+    /// 开着的设置
+    settings: Option<OpenSettings>,
+    /// 单栏时正看着选中的任务；否则看着列表
+    viewing: bool,
+    /// 正在问的要不要退出与面板的焦点
+    question: Option<Question>,
+    question_focus: FocusHandle,
+    /// 文件列表（选文件、云离线的文件）滚到哪
+    files_scroll: UniformListScrollHandle,
+    cloud_scroll: UniformListScrollHandle,
     home: Option<PathBuf>,
     /// 剪贴板里一条还不是任务的链接
     clipboard: Option<Clip>,
@@ -129,7 +134,7 @@ pub struct Shell {
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
-    picks: HashMap<TaskId, crate::stage::Picks>,
+    picks: HashMap<TaskId, stage::Picks>,
     /// 选中的任务停在网页上、用户收起了网页：任务与收起时的 [`Row::since`]，它再次停下时不算
     folded: Option<(TaskId, u64)>,
     _subscriptions: Vec<Subscription>,
@@ -159,10 +164,14 @@ impl Shell {
             },
         );
         let list = cx.new(|cx| TaskList::new(tasks.clone(), cx));
-        let picked = cx.subscribe(&list, |this: &mut Self, _, event: &ListEvent, cx| {
-            let ListEvent::Selected { id, picked } = *event;
-            this.selected_changed(id, picked, cx);
-        });
+        let picked = cx.subscribe_in(
+            &list,
+            window,
+            |this: &mut Self, _, event: &ListEvent, window, cx| {
+                let ListEvent::Selected { id, by } = *event;
+                this.selected_changed(id, by, window, cx);
+            },
+        );
         let activated = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.refresh_clipboard(cx);
@@ -179,6 +188,7 @@ impl Shell {
         let focus_lost = cx.on_focus_lost(window, |this: &mut Self, window, cx| {
             this.focus.focus(window, cx);
         });
+        let released = cx.on_release(Self::released);
         let frames = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(backdrop::FRAME).await;
@@ -189,7 +199,7 @@ impl Shell {
                         match this.backdrop.tick(cx) {
                             Ok(changed) => changed,
                             Err(backdrop::Stopped(error)) => {
-                                this.tell(format!("动态背景没有启用，界面改用纯色底：{error}"), cx);
+                                this.tell(format!("动态背景无法启用，已改用纯色背景：{error}"), cx);
                                 true
                             }
                         }
@@ -212,7 +222,13 @@ impl Shell {
             list,
             paste,
             focus,
+            stage_focus: cx.focus_handle().tab_stop(true),
             settings: None,
+            viewing: false,
+            question: None,
+            question_focus: cx.focus_handle(),
+            files_scroll: UniformListScrollHandle::new(),
+            cloud_scroll: UniformListScrollHandle::new(),
             home: dirs::home_dir(),
             clipboard: None,
             configured,
@@ -225,7 +241,7 @@ impl Shell {
             picks: HashMap::new(),
             folded: None,
             _subscriptions: vec![
-                typed, picked, activated, changed, focus_lost, updated, paged,
+                typed, picked, activated, changed, focus_lost, released, updated, paged,
             ],
         };
         shell.refresh_clipboard(cx);
@@ -285,8 +301,13 @@ impl Shell {
             .copied()
             .or_else(|| pasted.refused.iter().find_map(|refusal| refusal.existing));
         if let Some(id) = target {
-            self.list.update(cx, |list, cx| list.select(id, true, cx));
+            self.select(id, By::Paste, cx);
         }
+    }
+
+    /// 选中任务 `id`。
+    pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| list.select(id, by, cx));
     }
 
     /// 粘贴栏空着时按了回车：有剪贴板提示就用它。
@@ -296,13 +317,18 @@ impl Shell {
         }
     }
 
-    /// 焦点不在输入框里时按了粘贴键：剪贴板里的文字建任务。
+    /// 焦点不在输入框里时按了粘贴键。
     fn paste_link(&mut self, _: &PasteLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clipboard(window, cx);
+    }
+
+    /// 剪贴板里的文字建任务。
+    pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         match text.filter(|text| !text.trim().is_empty()) {
             Some(text) => self.submit(text, window, cx),
             None => self.paste.update(cx, |paste, cx| {
-                paste.refuse("剪贴板里没有文字".to_owned(), cx)
+                paste.refuse("剪贴板中没有文字".to_owned(), cx)
             }),
         }
     }
@@ -312,14 +338,11 @@ impl Shell {
         self.list.read(cx).selected()
     }
 
-    /// 选中任务的舞台要填的；没有选中的任务、设置开着时为 None。
-    fn scene(&self, now: Instant, cx: &gpui_kit::App) -> Option<crate::stage::Scene> {
-        if self.settings.is_some() {
-            return None;
-        }
+    /// 选中任务的舞台要填的；没有选中的任务时为 None。
+    fn scene(&self, now: Instant, cx: &gpui_kit::App) -> Option<stage::Scene> {
         let tasks = self.tasks.read(cx);
         let row = self.selected_row(tasks, cx)?;
-        let around = crate::stage::Around {
+        let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
             home: self.home.as_deref(),
@@ -330,11 +353,7 @@ impl Shell {
                 .ok()
                 .map(|settings| settings.seeding),
         };
-        Some(crate::stage::scene(
-            row,
-            &around,
-            self.picks.get(&row.task.id),
-        ))
+        Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
     }
 
     /// 选中的一行。
@@ -342,16 +361,28 @@ impl Shell {
         self.selected(cx).and_then(|id| tasks.row(id))
     }
 
-    /// 选中换了：这个任务的放弃确认、请求头编辑框、诊断与收起的网页不再适用。用户点的（`picked`）关上设置；它在
-    /// 等用户而可选项已不在（重开应用后、网页被关掉）时重新准备，准备好了再停在同一处。
-    fn selected_changed(&mut self, id: Option<TaskId>, picked: bool, cx: &mut Context<Self>) {
+    /// 选中换了：这个任务的放弃确认、请求头编辑框、诊断与收起的网页不再适用。用户点的、粘贴的关上设置；它在等用户而
+    /// 可选项已不在（重开应用后、网页被关掉）时重新准备，准备好了再停在同一处。单栏时点的进它的舞台，选中的任务没了回
+    /// 列表。
+    fn selected_changed(
+        &mut self,
+        id: Option<TaskId>,
+        by: By,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.confirm_discard = None;
         self.more = None;
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
-        if picked {
-            self.close_settings(cx);
+        match by {
+            By::Click => self.viewing = true,
+            By::List => self.viewing = false,
+            By::Paste | By::Key => {}
+        }
+        if matches!(by, By::Click | By::Paste) {
+            self.close_settings(window, cx);
             let stale = id
                 .and_then(|id| self.tasks.read(cx).row(id))
                 .is_some_and(|row| {
@@ -397,20 +428,6 @@ impl Shell {
         }
     }
 
-    /// 开着的设置页换成 `settings`（None 为关上），告诉列表（选中的那一行是否正显示在右边）与待机。
-    fn set_settings(
-        &mut self,
-        settings: Option<(Entity<SettingsView>, Subscription)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings = settings;
-        let showing = self.settings.is_none();
-        self.list
-            .update(cx, |list, cx| list.set_showing(showing, cx));
-        self.sync_standby(cx);
-        cx.notify();
-    }
-
     /// 待机（没有任务、设置没开着）时粘贴栏在圆盘下面，高一档。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
         self.tasks.read(cx).rows().is_empty() && self.settings.is_none()
@@ -422,57 +439,74 @@ impl Shell {
             .update(cx, |paste, cx| paste.set_standby(standby, cx));
     }
 
-    /// 打开设置页；已开着时关上。
+    /// 打开设置；已开着时关上（在问要不要退出时不关）。
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
         if self.settings.is_some() {
-            self.close_settings(cx);
+            self.close_settings(window, cx);
         } else {
             self.open_settings(window, cx);
         }
     }
 
-    /// 关上设置页，重读设置；没开着时什么也不做。
-    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            self.set_settings(None, cx);
-            self.configured = read_settings(&self.tasks, cx);
+    /// 关上设置，重读设置，焦点回到打开之前的地方；没开着时什么也不做。
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.settings.take() else {
+            return;
+        };
+        match &open.before {
+            Some(before) => before.focus(window, cx),
+            None => self.focus.focus(window, cx),
         }
+        self.configured = read_settings(&self.tasks, cx);
+        self.sync_standby(cx);
+        cx.notify();
     }
 
-    /// 打开设置页；已开着时什么也不做。读不出设置时提示原因。
+    /// 打开设置；已开着、在问要不要退出时什么也不做。读不出设置时提示原因。
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.question.is_some() {
             return;
         }
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
-                self.tell(format!("读不出设置：{error}"), cx);
+                self.tell(format!("无法读取设置：{error}"), cx);
                 return;
             }
         };
         let home = self.home.clone();
         let (tasks, updates) = (self.tasks.clone(), self.updates.clone());
         let view = cx.new(|cx| SettingsView::new(tasks, updates, home, settings, window, cx));
-        let subscription = cx.subscribe(&view, |this: &mut Self, _, event: &SettingsEvent, cx| {
-            match event {
-                SettingsEvent::Dismissed => this.close_settings(cx),
-            }
-            cx.notify();
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this: &mut Self, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::Dismissed => this.close_settings(window, cx),
+            },
+        );
+        self.settings = Some(OpenSettings {
+            view,
+            before: window.focused(cx),
+            _subscription: subscription,
         });
-        self.set_settings(Some((view, subscription)), cx);
+        self.focus.focus(window, cx);
+        self.sync_standby(cx);
+        cx.notify();
     }
 
-    /// 打开设置页的「更新与关于」一组。
+    /// 打开设置的「更新与关于」一组。
     fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_at(Section::About, window, cx);
     }
 
-    /// 打开设置页（已开着时照旧）并换到 `section` 这一组。
+    /// 打开设置（已开着时照旧）并换到 `section` 这一组。
     fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
-        if let Some((view, _)) = &self.settings {
-            view.update(cx, |view, cx| view.show(section, cx));
+        if let Some(open) = &self.settings {
+            open.view.update(cx, |view, cx| view.show(section, cx));
         }
     }
 }
@@ -510,21 +544,27 @@ impl Render for Shell {
         let now = Instant::now();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let single = single_column(window);
+        let column = if single {
+            width - 2. * COLUMN_LEFT
+        } else {
+            column_width(width)
+        };
         let standby = self.standby(cx);
-        let web = self.web_page(cx);
-        let placed = self.place_page(web.as_ref().map(|(id, _)| *id), cx);
-        let scene = if standby || web.is_some() {
-            None
-        } else {
+        // 单栏时列表与舞台一次显示一个
+        let staged = !standby && self.settings.is_none() && (!single || self.viewing);
+        let web = if staged { self.web_page(cx) } else { None };
+        let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
+        let scene = if staged && web.is_none() {
             self.scene(now, cx)
-        };
-        let room = if self.settings.is_some() {
-            SETTINGS_ROOM
         } else {
-            STAGE_ROOM
+            None
         };
-        let column = column_width(width, room);
-        let layout = skeleton::layout(width, height, COLUMN_LEFT, column);
+        let layout = if single {
+            Layout::single(width, height)
+        } else {
+            Layout::beside(COLUMN_LEFT + column, width, height)
+        };
         let stage = self
             .selected_row(self.tasks.read(cx), cx)
             .and_then(|row| match (web, scene) {
@@ -534,17 +574,36 @@ impl Render for Shell {
                 (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
                 (None, None) => None,
             });
-        let body = if standby {
+        let body = if let Some(open) = &self.settings {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(open.view.clone())
+                .into_any_element()
+        } else if standby {
             self.render_standby(window, cx).into_any_element()
+        } else if single && staged {
+            div().into_any_element()
         } else {
-            self.render_body(column, cx).into_any_element()
+            self.render_column(column, cx).into_any_element()
         };
+        let corner = self
+            .settings
+            .is_some()
+            .then(|| stage::corner_disc(width, height, cx));
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
         widgets::typeset(div())
-            .key_context(KEY_CONTEXT)
+            .key_context(self.key_context())
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
+            .on_action(cx.listener(Self::open_settings_key))
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::previous))
+            .on_action(cx.listener(Self::next))
+            .on_action(cx.listener(Self::primary))
+            .on_action(cx.listener(Self::toggle_pause))
             .relative()
             .size_full()
             .flex()
@@ -553,10 +612,12 @@ impl Render for Shell {
             .text_color(theme::ink())
             .text_size(px(14.))
             .child(backdrop::layer())
-            .child(self.render_header(tasks, now, cx))
+            .children(corner)
+            .child(self.render_header(tasks, now, single, cx))
             .child(body)
             .children(stage)
             .child(self.render_notices(tasks, column, cx))
+            .children(self.render_question(width, height, cx))
     }
 }
 
@@ -580,15 +641,12 @@ mod tests {
 
     #[test]
     fn the_column_follows_the_window_width() {
-        // 右边要 800 宽（比舞台与各视图都宽，41% 收得到）
-        let room = 800.;
-        let least = COLUMN_LEFT + COLUMN_MIN + room;
-        assert_eq!(column_width(2000., room), COLUMN_MAX);
-        assert_eq!(column_width(least, room), COLUMN_MIN);
-        assert_eq!(column_width(least - 100., room), COLUMN_MIN);
+        assert_eq!(TWO_COLUMNS, 1084.);
+        assert_eq!(column_width(2000.), COLUMN_MAX);
+        assert_eq!(column_width(TWO_COLUMNS), COLUMN_MIN);
         // 41% 比右边放得下的宽：收到右边刚好放得下
-        let width = least + 50.;
-        assert!(width * 0.41 > COLUMN_MIN + 50.);
-        assert!((column_width(width, room) - (COLUMN_MIN + 50.)).abs() < 0.01);
+        let width = TWO_COLUMNS + 20.;
+        assert!(width * 0.41 > COLUMN_MIN + 20.);
+        assert!((column_width(width) - (COLUMN_MIN + 20.)).abs() < 0.01);
     }
 }

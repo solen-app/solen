@@ -21,7 +21,7 @@ impl SettingsView {
         let line = div().flex().items_center().gap(px(8.));
         let state = match (&pikpak.login, &pikpak.user) {
             (Some(None), _) => line
-                .child(widgets::field("在要登录码…").flex_1())
+                .child(widgets::field("正在获取登录码…").flex_1())
                 .child(act("pikpak-cancel", "取消", Kind::Text, |tasks, cx| {
                     tasks.cancel_pikpak_login(cx)
                 })),
@@ -31,8 +31,11 @@ impl SettingsView {
                 .gap(px(8.))
                 .child(
                     line.child(
-                        widgets::field(format!("在浏览器里登录并确认 · 码 {}", pending.user_code))
-                            .flex_1(),
+                        widgets::field(format!(
+                            "在浏览器中登录并确认 · 验证码 {}",
+                            pending.user_code
+                        ))
+                        .flex_1(),
                     )
                     .child(act(
                         "pikpak-reopen",
@@ -47,7 +50,7 @@ impl SettingsView {
                         |tasks, cx| tasks.cancel_pikpak_login(cx),
                     )),
                 )
-                .child(widgets::caption("确认页上的码与这里的相同才确认")),
+                .child(widgets::caption("页面显示的验证码与此处一致时再确认")),
             (None, Some(Ok(user))) => line
                 .child(widgets::field(format!("已登录 · 用户 {user}")).flex_1())
                 .child(act(
@@ -81,7 +84,7 @@ impl SettingsView {
                 .child(state)
                 .children(pikpak.error.clone().map(widgets::error_text))
                 .child(widgets::caption(
-                    "接口是非官方的，有违反服务条款、被封号的风险；大陆网络多半要经「下载」里设的代理才连得上",
+                    "使用非官方接口，可能违反服务条款，有封号风险；中国大陆网络通常需要代理，使用「下载」中的代理设置",
                 )),
         )
     }

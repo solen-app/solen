@@ -1,15 +1,18 @@
 //! 舞台的骨架：标题块在左上；圆盘与盘内读数；下半部自下而上是操作一行（左边是最近的信号）、分隔线、内容区（读数、
 //! 说明、几组选项、流的列表、BT 的诊断）、步骤条。选清晰度时各档列在圆盘右边、HLS 另有各档的环；选文件时圆盘让到
-//! 左上，文件列表在它右边。改请求头的面板盖在下半部上。各状态填什么见 [`crate::stage`]；这里排版、把点击接到任务
-//! 上。舞台的各块按窗口坐标绝对定位（[`Layout`]），圆心报给窗口背景，日冕从它边上放出。
+//! 左上，文件列表在它右边。改请求头的面板盖在下半部上。单栏（[`super::single_column`]）时舞台占满窗口：标题块上面是
+//! 返回列表的按钮，圆盘居中，读数两格一行，信号在内容区的最后；选文件时没有圆盘，文件列表占它的位置。各状态填什么
+//! 见 [`crate::stage`]；这里排版、把点击接到任务上。舞台的各块按窗口坐标绝对定位（[`Layout`]），圆心报给窗口背景，
+//! 日冕从它边上放出。
 
 use std::rc::Rc;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, canvas, div, point, px,
-    uniform_list,
+    Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle,
+    canvas, div, point, px, uniform_list,
 };
 use hs_dlx_app::{Check, Status, TaskId};
 use hs_dlx_scene::Mode;
@@ -25,16 +28,21 @@ use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward, ring};
 use crate::{disk_access, format, theme};
 
-/// 列表一栏右边到舞台的内容的间距、舞台的内容离窗口右边多远。
-pub(super) const STAGE_GAP: f32 = 44.;
-pub(super) const STAGE_RIGHT: f32 = 24.;
-/// 舞台的最小宽：一行放得下四格读数与操作。
-pub(super) const STAGE_MIN_WIDTH: f32 = 560.;
-/// 有舞台时窗口的最小高：圆盘（半径最小时）与下半部不重叠。
-pub(super) const STAGE_MIN_HEIGHT: f32 = 700.;
+/// 列表一栏右边到舞台的内容的间距、舞台的内容离窗口右边多远；单栏时离窗口左右两边多远。
+const STAGE_GAP: f32 = 44.;
+const STAGE_RIGHT: f32 = 24.;
+const SINGLE_SIDE: f32 = 20.;
+/// 双栏时舞台的内容的最小宽：一行放得下四格读数与操作。
+const STAGE_MIN_WIDTH: f32 = 576.;
+/// 双栏时舞台连同两边的间距的最小宽。
+pub(super) const STAGE_ROOM: f32 = STAGE_GAP + STAGE_MIN_WIDTH + STAGE_RIGHT;
 /// 标题块离顶栏多远、最宽多少。
 const TITLE_TOP: f32 = 20.;
 const TITLE_WIDTH: f32 = 360.;
+/// 单栏时：返回按钮与标题块离窗口顶多远、标题块（名字一行）到哪为止。
+const BACK_TOP: f32 = 64.;
+const SINGLE_TITLE_TOP: f32 = 106.;
+const SINGLE_TITLE_BOTTOM: f32 = 160.;
 /// 下半部离窗口底边多远、最高到圆盘下方多远：内容多时内容区在这之间滚动，不压到圆盘上。
 const BOTTOM: f32 = 24.;
 const BELOW_DISC: f32 = 24.;
@@ -45,6 +53,9 @@ const MAX_RADIUS: f32 = 168.;
 /// 圆心在舞台的内容（列表一栏右边 [`STAGE_GAP`] 到窗口右边 [`STAGE_RIGHT`]）宽的中点偏左多少：1440 × 900 的窗口
 /// 里圆心在 (1030, 372)（稿）。
 const CENTER_LEFT: f32 = 6.;
+/// 单栏时：圆心离窗口顶（按窗口高的比），圆盘半径对窗口宽之比（稿 C11：720 宽时圆心 (360, 330)、半径 150）。
+const SINGLE_CENTER_SHARE: f32 = 330. / 900.;
+const SINGLE_RADIUS_SHARE: f32 = 150. / 720.;
 /// 圆盘让到左上时（选文件，稿 C6）：半径对舞台圆盘半径之比、离舞台左边与离窗口顶（按窗口高的比）多远。
 const ASIDE_SCALE: f32 = 0.8;
 const ASIDE_LEFT: f32 = 24.;
@@ -71,25 +82,69 @@ const GAP_SPAN: f32 = 0.008;
 /// 舞台的位置（窗口坐标，逻辑点）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Layout {
-    /// 舞台的内容的左边
+    /// 舞台的内容的左边与右边
     pub left: f32,
+    pub right: f32,
     pub center: (f32, f32),
     pub radius: f32,
     /// 窗口的宽与高
     pub width: f32,
     pub height: f32,
+    /// 单栏：舞台占满窗口
+    pub single: bool,
 }
 
-/// 窗口宽 `width`、高 `height`，列表一栏宽 `column`（左边距 `column_left`）时舞台的位置。
-pub(super) fn layout(width: f32, height: f32, column_left: f32, column: f32) -> Layout {
-    let left = column_left + column + STAGE_GAP;
-    let right = width - STAGE_RIGHT;
-    Layout {
-        left,
-        center: ((left + right) / 2. - CENTER_LEFT, height * CENTER_SHARE),
-        radius: (height / 6.).clamp(MIN_RADIUS, MAX_RADIUS),
-        width,
-        height,
+impl Layout {
+    /// 窗口宽 `width`、高 `height`，列表一栏的右边到 `column` 时舞台的位置。
+    pub(super) fn beside(column: f32, width: f32, height: f32) -> Layout {
+        let left = column + STAGE_GAP;
+        let right = width - STAGE_RIGHT;
+        Layout {
+            left,
+            right,
+            center: ((left + right) / 2. - CENTER_LEFT, height * CENTER_SHARE),
+            radius: (height / 6.).clamp(MIN_RADIUS, MAX_RADIUS),
+            width,
+            height,
+            single: false,
+        }
+    }
+
+    /// 单栏、窗口宽 `width`、高 `height` 时舞台的位置；窗口矮时圆盘往下让到标题块下面。
+    pub(super) fn single(width: f32, height: f32) -> Layout {
+        let radius = (width * SINGLE_RADIUS_SHARE)
+            .min(height / 6.)
+            .clamp(MIN_RADIUS, MAX_RADIUS);
+        Layout {
+            left: SINGLE_SIDE,
+            right: width - SINGLE_SIDE,
+            center: (
+                width / 2.,
+                (height * SINGLE_CENTER_SHARE).max(SINGLE_TITLE_BOTTOM + radius),
+            ),
+            radius,
+            width,
+            height,
+            single: true,
+        }
+    }
+
+    /// 舞台的内容离窗口右边多远。
+    pub(super) fn margin(&self) -> f32 {
+        self.width - self.right
+    }
+
+    /// 文件列表的左边与顶：双栏时在让到左上的圆盘右边，单栏时在标题块下面。
+    fn files(&self) -> (f32, f32) {
+        if self.single {
+            (self.left, SINGLE_TITLE_BOTTOM)
+        } else {
+            let disc = ASIDE_LEFT + 2. * self.radius * ASIDE_SCALE;
+            (
+                self.left + disc + ASIDE_LIST_GAP,
+                TITLE_HEIGHT + ASIDE_LIST_TOP,
+            )
+        }
     }
 }
 
@@ -135,7 +190,7 @@ impl Shell {
             }) => {
                 let extent = rings.iter().map(|(_, ratio)| *ratio).fold(1., f32::max);
                 let reach = layout.radius * extent;
-                let fits = layout.width - STAGE_RIGHT - TIER_WIDTH - TIER_GAP - reach;
+                let fits = layout.right - TIER_WIDTH - TIER_GAP - reach;
                 let x = layout.center.0.min(fits).max(layout.left + reach);
                 Layout {
                     center: (x, layout.center.1),
@@ -157,13 +212,16 @@ impl Shell {
                 )
             }
         };
-        let disc = stage::disc(
-            point(px(center.0), px(center.1)),
-            radius,
-            mode,
-            stage::readout(&readout, radius),
-            cx,
-        );
+        // 单栏里选文件时没有放圆盘的地方
+        let disc = (at != DiscAt::Aside || !layout.single).then(|| {
+            stage::disc(
+                point(px(center.0), px(center.1)),
+                radius,
+                mode,
+                stage::readout(&readout, radius),
+                cx,
+            )
+        });
         // 下半部最高到哪：圆盘（HLS 为最外一环）下方，圆盘让到左上时为窗口底部固定的一块
         let mut reach = radius;
         let mut content: Vec<AnyElement> = Vec::new();
@@ -177,21 +235,26 @@ impl Shell {
                     let selected = items.iter().find(|item| item.selected).map(|item| item.at);
                     placed.extend(rings_around(&rings, selected, layout, cx));
                     let left = layout.center.0 + layout.radius * extent + TIER_GAP;
-                    if left + TIER_WIDTH <= layout.width - STAGE_RIGHT {
+                    if left + TIER_WIDTH <= layout.right {
                         let height = items.len() as f32 * (TIER_HEIGHT + 4.);
                         let top =
                             (layout.center.1 - height / 2.).max(TITLE_HEIGHT + ASIDE_LIST_TOP);
                         let bottom = layout.center.1 + layout.radius * extent;
                         placed.push(
                             div()
-                                .id("tiers")
                                 .absolute()
                                 .left(px(left))
                                 .top(px(top))
                                 .w(px(TIER_WIDTH))
                                 .max_h(px((bottom - top).max(TIER_HEIGHT)))
-                                .overflow_y_scroll()
-                                .child(self.options_list(id, items, cx))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    self.options_list(id, items, cx)
+                                        .h_auto()
+                                        .overflow_y_scrollbar()
+                                        .id(("tiers", id.0 as u64)),
+                                )
                                 .into_any_element(),
                         );
                     } else {
@@ -200,10 +263,7 @@ impl Shell {
                     }
                 }
                 Options::Files(items) => {
-                    placed.push(
-                        self.file_list(id, items, center.0 + radius + ASIDE_LIST_GAP, cx)
-                            .into_any_element(),
-                    );
+                    placed.push(self.file_list(id, items, layout, cx).into_any_element());
                 }
                 Options::Streams(items) => {
                     content.push(self.options_list(id, items, cx).into_any_element());
@@ -217,7 +277,7 @@ impl Shell {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
         if !stats.is_empty() {
-            let columns = stats.len();
+            let columns = if layout.single { 2 } else { stats.len() };
             content.push(widgets::stats(stats, columns).into_any_element());
         }
         if !notes.is_empty() {
@@ -235,10 +295,13 @@ impl Shell {
             );
         }
         if !files.is_empty() {
-            content.push(cloud_files(files).into_any_element());
+            content.push(cloud_files(files, &self.cloud_scroll).into_any_element());
         }
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
             content.push(section.into_any_element());
+        }
+        if layout.single {
+            content.push(stage::record(row).into_any_element());
         }
         if let Some(gaps) = gaps {
             placed.push(gap_ring(gaps, center, radius, cx));
@@ -256,7 +319,7 @@ impl Shell {
         let below = div()
             .absolute()
             .left(px(layout.left))
-            .right(px(STAGE_RIGHT))
+            .right(px(layout.margin()))
             .top(px(below_top))
             .bottom(px(BOTTOM))
             .flex()
@@ -266,14 +329,16 @@ impl Shell {
             .child(widgets::steps(steps, now).flex_none())
             .when(!content.is_empty(), |below| {
                 below.child(
+                    // 内容矮时按内容的高，高时在里面滚动，右边留出滚动条的位置
                     div()
-                        .id("stage-content")
-                        .min_h_0()
-                        .overflow_y_scroll()
+                        .h_auto()
+                        .pr(px(14.))
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .children(content),
+                        .children(content)
+                        .overflow_y_scrollbar()
+                        .id(("stage-content", id.0 as u64)),
                 )
             })
             .child(div().flex_none().h(px(1.)).bg(theme::rule()))
@@ -282,8 +347,11 @@ impl Shell {
                     .flex_none()
                     .flex()
                     .items_end()
+                    .justify_end()
                     .gap(px(24.))
-                    .child(stage::record(row).flex_1().min_w_0())
+                    .when(!layout.single, |foot| {
+                        foot.child(stage::record(row).flex_1().min_w_0())
+                    })
                     .child(
                         div()
                             .flex()
@@ -303,8 +371,13 @@ impl Shell {
                     .occlude()
                     .absolute()
                     .left(px(layout.left))
-                    .right(px(STAGE_RIGHT))
-                    .top(px(below_top))
+                    .right(px(layout.margin()))
+                    // 单栏时下半部矮，从标题块下面起
+                    .top(px(if layout.single {
+                        SINGLE_TITLE_BOTTOM
+                    } else {
+                        below_top
+                    }))
                     .bottom(px(BOTTOM))
                     .p(px(20.))
                     .flex()
@@ -317,11 +390,10 @@ impl Shell {
                     .child(widgets::caption("请求头"))
                     .child(
                         div()
-                            .id("headers-editor")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .child(editor.clone()),
+                            .child(editor.clone())
+                            .overflow_y_scrollbar(),
                     )
                     .child(
                         div()
@@ -347,9 +419,13 @@ impl Shell {
             .top_0()
             .left_0()
             .size_full()
-            .child(title(row, layout.left))
+            .child(self.stage_ground(layout))
+            .when(layout.single, |stage| {
+                stage.child(self.back_to_list(id, layout.left, cx))
+            })
+            .child(title(row, layout))
             .children(placed)
-            .child(disc)
+            .children(disc)
             // 点别处收起「更多」
             .when(self.more == Some(id), |stage| {
                 stage.child(
@@ -363,7 +439,7 @@ impl Shell {
                         })),
                 )
             })
-            // 改请求头的面板盖在下半部的位置上，开着时不画下半部
+            // 改请求头的面板开着时不画下半部
             .map(|stage| match headers {
                 Some(panel) => stage.child(panel),
                 None => stage.child(below),
@@ -486,9 +562,61 @@ impl Shell {
             }))
     }
 
-    /// 种子里的文件，在让到左上的圆盘右边（左边从 `left` 起）：上面是全选、全不选，下面按行列出（上千个文件时只画看得
-    /// 见的行），点一行勾上或去掉。
-    fn file_list(&self, id: TaskId, items: Vec<FileItem>, left: f32, cx: &Context<Self>) -> Div {
+    /// 舞台的底：点舞台上没有控件的地方，键盘焦点落到舞台上（上下键换一档，见 keys）。
+    fn stage_ground(&self, layout: Layout) -> impl IntoElement {
+        div()
+            .id("stage")
+            .track_focus(&self.stage_focus)
+            .absolute()
+            .left(px(layout.left))
+            .right(px(layout.margin()))
+            .top(px(TITLE_HEIGHT))
+            .bottom_0()
+    }
+
+    /// 单栏时标题块上面的一行：返回列表，旁边写另外有几个任务等用户。
+    pub(super) fn back_to_list(&self, id: TaskId, left: f32, cx: &Context<Self>) -> Div {
+        let others = self
+            .tasks
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|row| row.task.id != id && row.needs_user())
+            .count();
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(BACK_TOP))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                Button::new("back-to-list", "‹ 任务", Kind::Secondary)
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.viewing = false;
+                        cx.notify();
+                    })),
+            )
+            .when(others > 0, |line| {
+                line.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::warn())
+                        .child(format!("{others} 个等你处理")),
+                )
+            })
+    }
+
+    /// 种子里的文件：上面是全选、全不选，下面按行列出（上千个文件时只画看得见的行），点一行勾上或去掉。
+    fn file_list(
+        &self,
+        id: TaskId,
+        items: Vec<FileItem>,
+        layout: Layout,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (left, top) = layout.files();
         let items = Rc::new(items);
         let shell = cx.entity().downgrade();
         let count = items.len();
@@ -502,7 +630,8 @@ impl Shell {
                         .id(("file", at))
                         .w_full()
                         .h(px(FILE_HEIGHT))
-                        .px(px(12.))
+                        .pl(px(12.))
+                        .pr(px(22.))
                         .flex()
                         .items_center()
                         .gap(px(12.))
@@ -542,8 +671,8 @@ impl Shell {
         div()
             .absolute()
             .left(px(left))
-            .right(px(STAGE_RIGHT))
-            .top(px(TITLE_HEIGHT + ASIDE_LIST_TOP))
+            .right(px(layout.margin()))
+            .top(px(top))
             .bottom(px(BOTTOM + ASIDE_BELOW + 16.))
             .flex()
             .flex_col()
@@ -570,7 +699,15 @@ impl Shell {
                             })),
                     ),
             )
-            .child(rows)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(rows.track_scroll(&self.files_scroll))
+                    .vertical_scrollbar(&self.files_scroll),
+            )
     }
 
     /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮。
@@ -617,14 +754,14 @@ impl Shell {
         let body: AnyElement =
             match shown.map(|diagnosis| &diagnosis.result) {
                 None => button("诊断网络与节点").into_any_element(),
-                Some(None) => widgets::note("在诊断…", false).into_any_element(),
+                Some(None) => widgets::note("正在诊断…", false).into_any_element(),
                 Some(Some(Err(reason))) => div()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(8.))
                     .child(widgets::error_text(reason.clone()))
-                    .child(button("再诊断一次"))
+                    .child(button("重新诊断"))
                     .into_any_element(),
                 Some(Some(Ok(checks))) => div()
                     .flex()
@@ -634,7 +771,7 @@ impl Shell {
                     .children(checks.iter().map(|check| {
                         widgets::check_line(check.level, &check.text).into_any_element()
                     }))
-                    .child(button("再诊断一次"))
+                    .child(button("重新诊断"))
                     .into_any_element(),
             };
         Some(
@@ -655,7 +792,7 @@ impl Shell {
             let result = match handle.await {
                 Ok(Ok(checks)) => Ok(checks),
                 Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("诊断中途出错：{join}")),
+                Err(join) => Err(format!("诊断时出错：{join}")),
             };
             // 诊断期间窗口关掉时不再需要结果
             let _closed = this.update(cx, |this, cx| {
@@ -675,12 +812,12 @@ impl Shell {
     }
 }
 
-/// 云离线的文件，一行一个；多时只露出 [`CLOUD_FILES_SHOWN`] 行、在里面滚动。
-fn cloud_files(files: Vec<FileLine>) -> impl IntoElement {
+/// 云离线的文件，一行一个；多时只露出 [`CLOUD_FILES_SHOWN`] 行、在里面滚动（位置在 `scroll`）。
+fn cloud_files(files: Vec<FileLine>, scroll: &UniformListScrollHandle) -> impl IntoElement {
     let files = Rc::new(files);
     let count = files.len();
     let height = count.min(CLOUD_FILES_SHOWN) as f32 * CLOUD_FILE_HEIGHT;
-    uniform_list("cloud-files", count, move |range, _, _| {
+    let rows = uniform_list("cloud-files", count, move |range, _, _| {
         range
             .map(|index| {
                 let file = &files[index];
@@ -723,8 +860,14 @@ fn cloud_files(files: Vec<FileLine>) -> impl IntoElement {
             })
             .collect()
     })
-    .h(px(height))
-    .flex_none()
+    .track_scroll(scroll)
+    .size_full();
+    div()
+        .relative()
+        .h(px(height))
+        .flex_none()
+        .child(rows)
+        .vertical_scrollbar(scroll)
 }
 
 /// 录制直播时圆盘外缘的细环：一圈一小时，断开的各处 `gaps`（0 到 1）是警告色的短弧；圆心跟着背景里日冕此刻的位置。
@@ -819,8 +962,8 @@ fn rings_around(
         .collect()
 }
 
-/// 标题块：任务名（20 号，最多两行）与下面一行来源与种类。
-fn title(row: &Row, left: f32) -> Div {
+/// 标题块：任务名（20 号，最多两行，单栏时一行）与下面一行来源与种类。
+fn title(row: &Row, layout: Layout) -> Div {
     let spec = &row.task.spec;
     let kind = match &spec.kind {
         hs_dlx_app::Kind::Pending(_) => None,
@@ -831,17 +974,22 @@ fn title(row: &Row, left: f32) -> Div {
         hs_dlx_app::Kind::Web(_) => Some("网页视频"),
     };
     let source = format::source(&spec.url);
+    let (top, width, lines) = if layout.single {
+        (SINGLE_TITLE_TOP, layout.right - layout.left, 1)
+    } else {
+        (TITLE_HEIGHT + TITLE_TOP, TITLE_WIDTH, 2)
+    };
     div()
         .absolute()
-        .left(px(left))
-        .top(px(TITLE_HEIGHT + TITLE_TOP))
-        .w(px(TITLE_WIDTH))
+        .left(px(layout.left))
+        .top(px(top))
+        .w(px(width))
         .child(
             div()
                 .text_size(px(20.))
                 .line_height(px(26.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .line_clamp(2)
+                .line_clamp(lines)
                 .child(spec.title.clone()),
         )
         .child(
@@ -864,10 +1012,19 @@ mod tests {
     /// 1440 × 900、列表一栏 592 宽时与稿一致：舞台从 656 起，圆心 (1030, 372)，半径 150。
     #[test]
     fn the_stage_matches_the_mockup() {
-        let layout = layout(1440., 900., 20., 592.);
+        let layout = Layout::beside(612., 1440., 900.);
         assert_eq!(layout.left, 656.);
         assert_eq!(layout.center, (1030., 372.));
         assert_eq!(layout.radius, 150.);
-        assert_eq!(super::layout(1440., 500., 20., 592.).radius, MIN_RADIUS);
+        assert_eq!(Layout::beside(612., 1440., 500.).radius, MIN_RADIUS);
+    }
+
+    /// 单栏（稿 C11）：720 × 900 时圆心 (360, 330)、半径 150；窗口最小时圆盘在标题块下面。
+    #[test]
+    fn a_single_column_centers_the_disc_below_the_title() {
+        let layout = Layout::single(720., 900.);
+        assert_eq!((layout.center, layout.radius), ((360., 330.), 150.));
+        let least = Layout::single(super::super::MIN_WIDTH, super::super::MIN_HEIGHT);
+        assert!(least.center.1 - least.radius >= SINGLE_TITLE_BOTTOM);
     }
 }

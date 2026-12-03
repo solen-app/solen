@@ -129,7 +129,7 @@ impl HeadersEditor {
 
 /// 输入框下面对 curl 命令里没带上的请求头的说明；都带上了时为 None。
 fn dropped_note(dropped: &[String]) -> Option<String> {
-    (!dropped.is_empty()).then(|| format!("没带上命令里的 {}：由下载器决定", dropped.join("、")))
+    (!dropped.is_empty()).then(|| format!("未采用命令中的 {}，由下载器设置", dropped.join("、")))
 }
 
 /// 把 `header` 加到 `headers` 末尾，同名的（不分大小写）先去掉。
@@ -155,7 +155,7 @@ fn shown(name: &str, value: &str) -> String {
 fn parse(text: &str) -> Result<(String, String), String> {
     let (name, value) = text
         .split_once(':')
-        .ok_or_else(|| "要写成「名称: 值」".to_owned())?;
+        .ok_or_else(|| "格式应为「名称: 值」".to_owned())?;
     let (name, value) = (name.trim(), value.trim());
     check_option_header(name, value)?;
     Ok((name.to_owned(), value.to_owned()))

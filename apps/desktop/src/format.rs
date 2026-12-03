@@ -101,13 +101,13 @@ pub fn path(path: &Path, home: Option<&Path>) -> String {
 pub fn web_install(progress: &InstallProgress) -> String {
     let (doing, downloading) = match progress.stage {
         Stage::Preparing => ("准备", false),
-        Stage::Waiting => ("等在解析的解析完", false),
-        Stage::Python => ("解出 Python", false),
-        Stage::QuickJs => ("解出 QuickJS-NG", false),
-        Stage::Resolving => ("查 yt-dlp 的版本与依赖", false),
+        Stage::Waiting => ("等待正在进行的解析完成", false),
+        Stage::Python => ("解压 Python", false),
+        Stage::QuickJs => ("解压 QuickJS-NG", false),
+        Stage::Resolving => ("查询 yt-dlp 的版本与依赖", false),
         Stage::YtDlp => ("下载 yt-dlp 与依赖", true),
         Stage::Setup => ("安装 yt-dlp", false),
-        Stage::Checking => ("检查装好的组件", false),
+        Stage::Checking => ("检查已安装的组件", false),
     };
     let amount = match progress.total {
         // 下载的还没收到字节：大小来自索引，先知道
@@ -135,7 +135,7 @@ pub fn web_install_steps(progress: &InstallProgress) -> Vec<(gpui_kit::SharedStr
         Stage::Checking => Some(3),
     };
     [
-        "解出 Python 与 QuickJS-NG",
+        "解压 Python 与 QuickJS-NG",
         "下载 yt-dlp",
         "安装 yt-dlp",
         "检查",
@@ -353,7 +353,7 @@ mod tests {
             web_install(&at(Stage::YtDlp, 0, Some(12 << 20))),
             "下载 yt-dlp 与依赖 · 正在连接…"
         );
-        assert_eq!(web_install(&at(Stage::Python, 0, None)), "解出 Python…");
+        assert_eq!(web_install(&at(Stage::Python, 0, None)), "解压 Python…");
         assert_eq!(
             web_install(&at(Stage::YtDlp, 3 << 20, Some(12 << 20))),
             format!(

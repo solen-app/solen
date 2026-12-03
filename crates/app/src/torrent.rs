@@ -98,7 +98,7 @@ impl TorrentInfo {
     /// 读出续传数据里的种子信息；读不出（不是续传数据、没有种子信息）时报 [`Error::InvalidInput`]。
     pub fn of(resume: &[u8]) -> Result<TorrentInfo, Error> {
         let metadata = hs_dlx_torrent::describe(resume)
-            .map_err(|error| Error::InvalidInput(format!("读不出种子信息：{error}")))?;
+            .map_err(|error| Error::InvalidInput(format!("无法读取种子信息：{error}")))?;
         Ok(TorrentInfo {
             info_hash: metadata.id.as_str().to_owned(),
             name: metadata.name,
@@ -727,7 +727,7 @@ impl Bt {
             proxy,
             state: saved.dht,
         })
-        .map_err(|error| Error::Torrent(format!("BT 会话建不出：{error}")))?;
+        .map_err(|error| Error::Torrent(format!("无法创建 BT 会话：{error}")))?;
         // 新会话照现在的设置连代理，之前的放弃不算
         self.proxy_reconnect.store(false, Ordering::Relaxed);
         let engine = Arc::new(Engine {

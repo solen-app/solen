@@ -120,7 +120,10 @@ impl PasteBar {
                 .map(|refusal| format!("{}：{}", first_line(&refusal.text), refusal.reason))
                 .collect();
             if refused.len() > SHOWN_REFUSALS {
-                lines.push(format!("还有 {} 行没建成", refused.len() - SHOWN_REFUSALS));
+                lines.push(format!(
+                    "另有 {} 行未能新建",
+                    refused.len() - SHOWN_REFUSALS
+                ));
             }
             lines
         };
@@ -186,7 +189,7 @@ impl PasteBar {
                 let path = match result {
                     Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.swap_remove(0),
                     Ok(Ok(_)) => return,
-                    Ok(Err(error)) => return this.refuse(format!("打不开文件选择：{error}"), cx),
+                    Ok(Err(error)) => return this.refuse(format!("无法打开文件选择：{error}"), cx),
                     Err(_) => return this.refuse("文件选择没有返回结果".to_owned(), cx),
                 };
                 match Url::from_file_path(&path) {
@@ -204,7 +207,7 @@ impl PasteBar {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("存到这里".into()),
+            prompt: Some("选择".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
@@ -216,10 +219,10 @@ impl PasteBar {
                         this.tasks
                             .update(cx, |tasks, cx| tasks.set_folder(folder, cx))
                             .err()
-                            .map(|error| format!("保存目录没换成：{error}"))
+                            .map(|error| format!("保存目录更改失败：{error}"))
                     }
                     Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(format!("打不开目录选择：{error}")),
+                    Ok(Err(error)) => Some(format!("无法打开目录选择：{error}")),
                     Err(_) => Some("目录选择没有返回结果".to_owned()),
                 };
                 if let Some(problem) = problem {

@@ -118,10 +118,7 @@ impl WebRoute {
         if hs_dlx_webview::PROXY_FIXED_FOR_PROCESS
             && self.first_system.is_some_and(|first| first != system)
         {
-            return Err(
-                "代理设置在跟随系统与直连、指定代理之间改过：Windows 上要重启应用，网页才照新的设置打开"
-                    .to_owned(),
-            );
+            return Err("代理设置已更改，重启应用后才能打开内置网页".to_owned());
         }
         let lease = match upstream_of(setting) {
             None => Lease {
@@ -129,9 +126,8 @@ impl WebRoute {
                 upstream: None,
             },
             Some(upstream) => {
-                hs_dlx_webview::custom_proxy_supported().map_err(|reason| {
-                    format!("{reason}；设置里是直连或指定代理，改成跟随系统才能打开网页")
-                })?;
+                hs_dlx_webview::custom_proxy_supported()
+                    .map_err(|reason| format!("{reason}，将代理改为跟随系统后才能打开内置网页"))?;
                 let (port, current) = self.relay()?;
                 *current.write().expect(POISON) = Some(upstream);
                 Lease {

@@ -13,19 +13,15 @@ const HEIGHT: f32 = 900.;
 /// 舞台上的圆盘（稿的主稿）：圆心与半径。
 const STAGE: [f32; 2] = [1030., 372.];
 const RADIUS: f32 = 150.;
-/// 左边的列表一栏（左、上、右、下）与它的圆角。
-const LIST: [f32; 4] = [20., 60., 612., 880.];
-const LIST_RADIUS: f32 = 16.;
 /// 光芒在循环里取的一处：与稿里的帧相同。
 const PHASE: f32 = 0.3;
 
-/// 一个状态：文件名里的名字、圆盘的圆心与半径、有没有列表一栏。
+/// 一个状态：文件名里的名字、圆盘的圆心与半径。
 struct Shot {
     name: &'static str,
     mode: Mode,
     center: [f32; 2],
     radius: f32,
-    list: bool,
 }
 
 fn shots() -> Vec<Shot> {
@@ -34,7 +30,6 @@ fn shots() -> Vec<Shot> {
         mode,
         center: STAGE,
         radius: RADIUS,
-        list: true,
     };
     vec![
         // 稿 C1：没有列表，圆盘在正中
@@ -43,7 +38,6 @@ fn shots() -> Vec<Shot> {
             mode: Mode::Standby,
             center: [720., 366.],
             radius: 168.,
-            list: false,
         },
         stage("preparing", Mode::Preparing),
         stage("choosing", Mode::Choosing),
@@ -53,7 +47,6 @@ fn shots() -> Vec<Shot> {
             mode: Mode::Asking,
             center: [682., 98.],
             radius: 15.,
-            list: true,
         },
         // 主稿：42%，4.5 MB/s
         stage(
@@ -84,6 +77,13 @@ fn shots() -> Vec<Shot> {
         },
         stage("done", Mode::Done),
         stage("seeding", Mode::Seeding { upload: 1.2e6 }),
+        // 稿 C8：右下角只留一道弧
+        Shot {
+            name: "settings",
+            mode: Mode::Settings,
+            center: [1500., 1010.],
+            radius: 330.,
+        },
     ]
 }
 
@@ -117,8 +117,6 @@ fn main() {
                 scale,
                 corona,
                 ground,
-                panel: shot.list.then_some(LIST),
-                panel_radius: LIST_RADIUS,
             };
             let frame = renderer.render(&params).expect("渲染");
             timed.get_or_insert(params);

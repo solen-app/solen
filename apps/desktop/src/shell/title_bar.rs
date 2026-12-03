@@ -29,10 +29,12 @@ const LOW_SPACE: u64 = 1 << 30;
 const SETTINGS: f32 = 34.;
 
 impl Shell {
+    /// `single` 为单栏（窗口窄）：可用空间只在不足时写。
     pub(super) fn render_header(
         &self,
         tasks: &Tasks,
         now: Instant,
+        single: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let activity = tasks.activity(now);
@@ -45,6 +47,7 @@ impl Shell {
             ),
             Err(reason) => (reason.clone(), true),
         });
+        let space = space.filter(|(_, warn)| *warn || !single);
         // TitleBar 把放子元素的整条标成拖动区。Windows 上鼠标下的命中列表里有拖动区时，系统把按下当成拖标题栏，点击
         // 到不了元素；能点的元素都要 occlude，把拖动区挡在命中列表外
         TitleBar::new()
@@ -114,7 +117,7 @@ impl Shell {
             )
     }
 
-    /// 设置的按钮：齿轮，设置页开着时为主色、有底。
+    /// 设置的按钮：齿轮，设置开着时为主色、有底。
     fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement {
         let on = self.settings.is_some();
         div()

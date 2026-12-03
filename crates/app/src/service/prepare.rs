@@ -307,7 +307,7 @@ pub(super) struct Flow {
 fn not_media() -> Failure {
     Failure {
         kind: FailureKind::Malformed,
-        message: "地址回的是网页，不是视频流或文件".to_owned(),
+        message: "地址返回的是网页，不是视频流或文件".to_owned(),
     }
 }
 
@@ -386,7 +386,7 @@ fn absolute(folder: &Path) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::InvalidInput(format!(
-            "保存目录要是绝对路径：{}",
+            "保存目录应为绝对路径：{}",
             folder.display()
         )))
     }
@@ -551,7 +551,7 @@ impl Shared {
             Some(match url.scheme() {
                 "magnet" => {
                     let id = hs_dlx_torrent::magnet_id(url.as_str())
-                        .map_err(|error| Error::InvalidInput(format!("磁力链接用不了：{error}")))?;
+                        .map_err(|error| Error::InvalidInput(format!("磁力链接无效：{error}")))?;
                     (id.as_str().to_owned(), None)
                 }
                 _ => {
@@ -1112,7 +1112,7 @@ impl Shared {
             return Err(Stop::failed(
                 FailureKind::Unsupported,
                 format!(
-                    "这是播放列表（{} 条），这一版只下单个视频：打开其中一个视频的网页再粘贴",
+                    "暂不支持播放列表（{} 条），请粘贴其中单个视频的网页地址",
                     entries.len()
                 ),
             ));
@@ -1120,7 +1120,7 @@ impl Shared {
         if matches!(resolved.info.live, Live::Now | Live::Processing) {
             return Err(Stop::failed(
                 FailureKind::Unsupported,
-                "正在直播或直播刚结束、回放还在处理：这一版的网页视频只下点播，回放处理好后再粘贴",
+                "暂不支持正在直播或回放处理中的视频，请在回放可用后重新粘贴",
             ));
         }
         // 没有格式时解析已报错（网站说的原因）；有格式而都下不了的原因见 no_choice_reason
@@ -1128,7 +1128,7 @@ impl Shared {
             return Err(Stop::failed(
                 FailureKind::Unsupported,
                 format!(
-                    "没有能下的格式：{}",
+                    "没有可下载的格式：{}",
                     no_choice_reason(&resolved.info, resolved.freshness.as_ref())
                 ),
             ));

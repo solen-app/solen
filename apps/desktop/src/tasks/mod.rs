@@ -40,10 +40,10 @@ const FREE_SPACE_TIMEOUT: Duration = Duration::from_secs(3);
 fn free_space(folder: &std::path::Path) -> Result<u64, String> {
     match folder.try_exists() {
         Ok(true) => {
-            fs4::available_space(folder).map_err(|error| format!("读不出可用空间：{error}"))
+            fs4::available_space(folder).map_err(|error| format!("无法读取可用空间：{error}"))
         }
-        Ok(false) => Err("保存目录不在".to_owned()),
-        Err(error) => Err(format!("读不出可用空间：{error}")),
+        Ok(false) => Err("保存目录不存在".to_owned()),
+        Err(error) => Err(format!("无法读取可用空间：{error}")),
     }
 }
 
@@ -63,8 +63,6 @@ pub struct Activity {
     pub progress: Option<f32>,
     /// 有在录的直播
     pub recording: bool,
-    /// 等用户处理的任务数：停下等用户、失败、放弃没做完的
-    pub waiting: usize,
 }
 
 /// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西）。
@@ -128,7 +126,7 @@ impl Tasks {
                 .map(|(since, task)| Row::new(task, now, since))
                 .collect(),
             Err(error) => {
-                problems.push(format!("读不出任务列表：{error}"));
+                problems.push(format!("无法读取任务列表：{error}"));
                 Vec::new()
             }
         };
@@ -152,9 +150,7 @@ impl Tasks {
                 }
             }),
             Err(reason) => {
-                problems.push(format!(
-                    "之后再打开应用（如在浏览器里点链接）时，链接交不到这个窗口：{reason}"
-                ));
+                problems.push(format!("再次打开应用时，链接无法交给当前窗口：{reason}"));
                 Task::ready(())
             }
         };
@@ -232,11 +228,11 @@ impl Tasks {
                     *reopened = true;
                 }
                 if self.quitting() {
-                    self.cancel_quit("再次打开了应用，没有退出".to_owned());
+                    self.cancel_quit("应用被再次打开，已取消退出".to_owned());
                 }
                 cx.emit(TasksEvent::HandedOver(handoff));
             }
-            Err(reason) => self.add_notice(format!("再次打开应用时带来的链接没收到：{reason}")),
+            Err(reason) => self.add_notice(format!("未能收到再次打开应用时的链接：{reason}")),
         }
         cx.notify();
     }
@@ -253,7 +249,10 @@ impl Tasks {
                     if progress.stage == Stage::Recording
                         && let Some(session) = row.breaks.observe(row.progress.as_ref(), &progress)
                     {
-                        row.signal(Level::Warn, format!("来源接不上，另起会话 {}", session + 1));
+                        row.signal(
+                            Level::Warn,
+                            format!("与来源衔接中断，开始会话 {}", session + 1),
+                        );
                     }
                     row.progress = Some(*progress);
                 }
@@ -337,7 +336,7 @@ impl Tasks {
             }
             Event::SeedingNotSaved { id, reason } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(Level::Warn, format!("做种的进度这次没存成：{reason}"));
+                    row.signal(Level::Warn, format!("做种进度保存失败：{reason}"));
                 }
             }
             Event::SeedingEnded { id, end, unsaved } => {
@@ -352,12 +351,11 @@ impl Tasks {
                         )
                     });
                     let (level, text) = match end {
-                        SeedEnd::Reached => (Level::Info, "做种到了设置里的条件，停下".to_owned()),
+                        SeedEnd::Reached => (Level::Info, "已达到做种条件，停止做种".to_owned()),
                         SeedEnd::Stopped => (Level::Info, "停止做种".to_owned()),
-                        SeedEnd::Incomplete => (
-                            Level::Warn,
-                            "磁盘上的文件不全（挪走、删了或大小变了），停止做种，不补下".to_owned(),
-                        ),
+                        SeedEnd::Incomplete => {
+                            (Level::Warn, "磁盘上的文件不完整，停止做种".to_owned())
+                        }
                         SeedEnd::Failed(message) => (Level::Error, format!("做种出错：{message}")),
                     };
                     let text = match uploaded {
@@ -368,7 +366,7 @@ impl Tasks {
                 }
                 if let Some(error) = unsaved {
                     self.add_notice(format!(
-                        "「{title}」的做种状态没能存下（{error}），下次打开可能接着做种"
+                        "「{title}」的做种状态保存失败（{error}），下次打开后可能继续做种"
                     ));
                 }
             }
@@ -383,29 +381,27 @@ impl Tasks {
                 let title = self.title(id);
                 let mut problems: Vec<String> = leftovers
                     .iter()
-                    .map(|leftover| format!("「{title}」完成时没删掉：{leftover}"))
+                    .map(|leftover| format!("「{title}」完成后未能删除：{leftover}"))
                     .collect();
                 if let Some(error) = unsaved {
                     problems.push(format!(
-                        "「{title}」已停下，但状态没能写进存储（{error}），之后每次写存储时会再写"
+                        "「{title}」已停止，但状态保存失败（{error}），稍后会自动重试"
                     ));
                 }
                 self.ended(id, status, result, total, problems, cx);
             }
             Event::TotalUnsaved { id, error } => {
                 let title = self.title(id);
-                self.add_notice(format!(
-                    "没能记下「{title}」的总片数：{error}；任务照常下载，停下时再记"
-                ));
+                self.add_notice(format!("「{title}」的总片数保存失败：{error}；不影响下载"));
             }
             Event::Orphaned { paths, reason } => {
                 let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 self.add_notice(format!(
-                    "新建任务时存储写不进，任务已取消，但留下了不在任何任务名下的 {}：{reason}",
+                    "任务保存失败，已取消新建，但留下了 {}：{reason}",
                     paths.join("、")
                 ));
                 if self.quitting() {
-                    self.cancel_quit("有要处理的东西，没有退出".to_owned());
+                    self.cancel_quit("有需要处理的内容，已取消退出".to_owned());
                 }
             }
         }
@@ -504,7 +500,7 @@ impl Tasks {
             row.forget_disk();
         }
         if self.quitting() && (failed || !problems.is_empty()) {
-            self.cancel_quit(format!("「{title}」停下时有要处理的，没有退出"));
+            self.cancel_quit(format!("「{title}」需要处理，已取消退出"));
         }
         for text in problems {
             self.add_notice(text);
@@ -533,7 +529,7 @@ impl Tasks {
                     Some(value) => value,
                     None => {
                         let late = Err(format!(
-                            "可用空间读了 {} 秒没有结果",
+                            "读取可用空间超过 {} 秒",
                             FREE_SPACE_TIMEOUT.as_secs()
                         ));
                         let alive = this.update(cx, |this, cx| {
@@ -583,16 +579,6 @@ impl Tasks {
             progress: (!shares.is_empty())
                 .then(|| shares.iter().sum::<f32>() / shares.len() as f32),
             recording: running.iter().any(|row| row.recording()),
-            waiting: self
-                .rows
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.task.status,
-                        Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished
-                    )
-                })
-                .count(),
         }
     }
 
@@ -633,6 +619,16 @@ impl Tasks {
         self.web_pages
     }
 
+    /// 换内置网页同时最多开几个（[`hs_dlx_app::Settings::WEB_PAGES`]）：存进了才换。存不进时为原因。
+    pub fn set_web_pages(&mut self, pages: u8, cx: &mut Context<Self>) -> Result<(), String> {
+        self.service
+            .set_web_pages(pages)
+            .map_err(|error| error.to_string())?;
+        self.web_pages = pages;
+        cx.notify();
+        Ok(())
+    }
+
     /// 换新建任务默认保存到的目录：存进设置，存进了才换、按新目录读可用空间。存不进时为原因。
     pub fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
         self.service
@@ -659,7 +655,7 @@ impl Tasks {
             Ok(settings) => settings.web_browser.map(|source| source.browser),
             Err(error) => {
                 self.tell(
-                    format!("读不出设置，查不了能不能读浏览器的登录信息：{error}"),
+                    format!("无法读取设置，未能检查浏览器登录信息的权限：{error}"),
                     cx,
                 );
                 return;
@@ -736,11 +732,11 @@ fn ended_signal(
             },
         ),
         Status::Paused if spec.torrent().is_some() || spec.cloud().is_some() => {
-            (Level::Info, "已暂停，已下的保留".to_owned())
+            (Level::Info, "已暂停，已下载的内容保留".to_owned())
         }
-        Status::Paused => (Level::Info, "已暂停，任务目录保留".to_owned()),
+        Status::Paused => (Level::Info, "已暂停，已下载的内容保留".to_owned()),
         Status::Failed(failure) => (Level::Error, failure.message.clone()),
-        Status::Waiting(_) => (Level::Info, "停下等你处理".to_owned()),
+        Status::Waiting(_) => (Level::Info, "等待处理".to_owned()),
         Status::Preparing | Status::Running | Status::DiscardUnfinished => {
             unreachable!(
                 "任务服务只在任务停下后发结束事件，停下的状态不会是准备中、运行中或放弃没做完"

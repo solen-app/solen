@@ -16,13 +16,13 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let fraction = amount.as_ref().and_then(FileAmount::fraction);
     let speed = row.rate.bytes_per_second(around.now);
     let (state, big, line) = match (&amount, writing) {
-        (_, true) => ("装成文件", Big::percent(1.), "不联网".to_owned()),
+        (_, true) => ("写入文件", Big::percent(1.), "不联网".to_owned()),
         (None, false) => ("下载中", Big::none(), "连接服务器".to_owned()),
         (Some(amount), false) => {
             let resume = if row.resumable() {
                 ""
             } else {
-                " · 中断后要从头下"
+                " · 不支持续传"
             };
             match amount.total {
                 Some(total) => (
@@ -37,7 +37,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 None => (
                     "下载中",
                     Big::bytes(amount.bytes),
-                    format!("服务器没给出大小{resume}"),
+                    format!("服务器未提供大小{resume}"),
                 ),
             }
         }
@@ -71,7 +71,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             },
             steps::running(
                 row,
-                steps::sequence(&["下载", "装成文件"], usize::from(writing)),
+                steps::sequence(&["下载", "写入文件"], usize::from(writing)),
             ),
         )
     }

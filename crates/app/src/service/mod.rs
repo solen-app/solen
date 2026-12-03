@@ -819,7 +819,7 @@ impl Handle {
     pub fn set_folder(&self, folder: &Path) -> Result<(), Error> {
         if !folder.is_absolute() {
             return Err(Error::InvalidInput(format!(
-                "保存目录要是绝对路径：{}",
+                "保存目录应为绝对路径：{}",
                 folder.display()
             )));
         }
@@ -969,10 +969,9 @@ impl Handle {
         feed: &UpdateFeed,
         release: &Release,
     ) -> Result<UpdateDownload, Error> {
-        let package = release
-            .package
-            .clone()
-            .ok_or_else(|| Error::Update("这个平台不能自动更新，到下载页下载新版本".to_owned()))?;
+        let package = release.package.clone().ok_or_else(|| {
+            Error::Update("此平台不支持自动更新，请到下载页下载新版本".to_owned())
+        })?;
         let proxy = self.settings()?.proxy;
         let (engine, key, dir, release) = (
             self.shared.engine.clone(),
@@ -1422,7 +1421,7 @@ async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, sources: Ve
         };
         let fetched = match proxy {
             Ok(proxy) => public_trackers::fetch(&engine, &sources, &proxy).await,
-            Err(error) => Err(format!("读不出代理设置：{error}")),
+            Err(error) => Err(format!("无法读取代理设置：{error}")),
         };
         let Some(shared) = shared.upgrade() else {
             return;
@@ -1805,10 +1804,10 @@ impl Shared {
         let udp_trackers = async {
             match self.bt.public() {
                 PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list).await,
-                PublicTrackers::Off => Err("不补公共 tracker".to_owned()),
+                PublicTrackers::Off => Err("不添加公共 tracker".to_owned()),
                 PublicTrackers::Idle => Err("公共 tracker 列表在 BT 用过之后才取".to_owned()),
-                PublicTrackers::Fetching => Err("公共 tracker 列表还在取".to_owned()),
-                PublicTrackers::Failed(why) => Err(format!("公共 tracker 列表没取到（{why}）")),
+                PublicTrackers::Fetching => Err("正在获取公共 tracker 列表".to_owned()),
+                PublicTrackers::Failed(why) => Err(format!("公共 tracker 列表获取失败（{why}）")),
             }
         };
         let proxy_url = self.bt.proxy_url();

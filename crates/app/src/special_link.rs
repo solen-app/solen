@@ -14,11 +14,11 @@ use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpecialLinkError {
     /// 值为链接的前缀（如 `thunder://`）
-    #[error("{0} 链接里不是 base64，可能没复制全")]
+    #[error("{0} 链接不完整，请重新复制")]
     NotBase64(&'static str),
-    #[error("{0} 链接里的地址不是 UTF-8（可能是 GBK 写的中文），换用原始链接")]
+    #[error("{0} 链接中的地址不是 UTF-8 编码，请使用原始链接")]
     NotUtf8(&'static str),
-    #[error("{0} 链接里的内容不是这种链接的写法")]
+    #[error("{0} 链接的格式不正确")]
     Unwrapped(&'static str),
 }
 

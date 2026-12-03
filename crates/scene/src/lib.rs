@@ -33,12 +33,8 @@ pub struct Params {
     /// 每个逻辑点几个像素
     pub scale: f32,
     pub corona: Corona,
-    /// 底色（sRGB 编码的 0 到 1）：画面不比它暗；面板里也是它
+    /// 底色（sRGB 编码的 0 到 1）：画面不比它暗
     pub ground: [f32; 3],
-    /// 面板（左、上、右、下）：光从朝圆盘的那条竖边按指数漫进去，面板里离那条边越远越暗
-    pub panel: Option<[f32; 4]>,
-    /// 面板的圆角半径
-    pub panel_radius: f32,
 }
 
 /// 画好的一帧：BGRA，每像素 4 字节，逐行紧排。
@@ -70,7 +66,7 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 /// 输出的格式：与界面要的 BGRA 一致，读回后不必换通道；着色器自己做 sRGB 编码。
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// 统一缓冲区里 vec4f 的个数与字节数（见 scene.wgsl 的 Params）。
-const UNIFORM_VECTORS: usize = 9;
+const UNIFORM_VECTORS: usize = 7;
 const UNIFORM_SIZE: u64 = (UNIFORM_VECTORS * 16) as u64;
 
 /// 渲染背景的 GPU 设备与管线；画面大小变了时重建纹理与读回缓冲区。
@@ -402,12 +398,11 @@ fn uniform_bytes(params: &Params) -> Vec<u8> {
     let corona = &params.corona;
     let Palette { light, deep, core } = corona.palette;
     let ground = params.ground;
-    let panel = params.panel.unwrap_or_default().map(|edge| edge * scale);
     let vectors: [[f32; 4]; UNIFORM_VECTORS] = [
         [
             params.width as f32,
             params.height as f32,
-            scale,
+            0.,
             corona.phase.rem_euclid(1.),
         ],
         [
@@ -426,13 +421,6 @@ fn uniform_bytes(params: &Params) -> Vec<u8> {
         [deep[0], deep[1], deep[2], 0.],
         [core[0], core[1], core[2], 0.],
         [ground[0], ground[1], ground[2], 0.],
-        panel,
-        [
-            f32::from(u8::from(params.panel.is_some())),
-            params.panel_radius * scale,
-            0.,
-            0.,
-        ],
     ];
     vectors
         .iter()

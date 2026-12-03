@@ -202,6 +202,14 @@ impl Row {
         signals::push(&mut self.signals, at, level, text);
     }
 
+    /// 等用户处理：停下等用户、失败、放弃没做完。
+    pub fn needs_user(&self) -> bool {
+        matches!(
+            self.task.status,
+            Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished
+        )
+    }
+
     /// 能不能操作：正在继续、放弃或从列表移除时不能。
     pub fn idle(&self) -> bool {
         !self.resuming && !self.discarding && !self.forgetting
@@ -512,7 +520,7 @@ pub fn saved_as(spec: &TaskSpec) -> &'static str {
             OutputSpec::Hls(_) => "本地 HLS",
             OutputSpec::Both { .. } => "MP4 与本地 HLS",
         },
-        Kind::Pending(_) => "还没定下",
+        Kind::Pending(_) => "待确定",
         Kind::File(_) => "文件",
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => "PikPak 云离线",

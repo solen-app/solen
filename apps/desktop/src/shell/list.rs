@@ -16,6 +16,7 @@ use hs_dlx_app::{
 use crate::tasks::{Amount, FileAmount, Row, Tasks, finished_text};
 use crate::widgets::{self, Button, Kind as ButtonKind, Size, Toward};
 use crate::{clock, format, theme};
+use gpui_kit::component::scroll::ScrollableElement as _;
 
 /// 一行的高。
 const ROW_HEIGHT: f32 = 58.;
@@ -69,10 +70,23 @@ enum Entry {
     Task(TaskId, Group),
 }
 
+/// 选中怎么换的。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum By {
+    /// 用户要看这个任务：点了这一行，或在托盘菜单里点了它
+    Click,
+    /// 粘贴建出来的，或粘贴的种子已在任务里
+    Paste,
+    /// 上下键
+    Key,
+    /// 选中的任务没了、换到旁边的；原来没有任务、有了第一个
+    List,
+}
+
 /// 列表告诉窗口的。
 pub enum ListEvent {
-    /// 选中换了：`picked` 为用户点的（点行或行上的按钮），否则为选中的任务被移除后换的；没有任务时为 None
-    Selected { id: Option<TaskId>, picked: bool },
+    /// 选中换了；没有任务时 `id` 为 None
+    Selected { id: Option<TaskId>, by: By },
 }
 
 pub struct TaskList {
@@ -82,9 +96,7 @@ pub struct TaskList {
     state: ListState,
     selected: Option<TaskId>,
     /// 要选中、还没加进列表的任务（粘贴的结果可能比任务的事件先到）：加进来时选中它
-    wanted: Option<TaskId>,
-    /// 选中的任务正显示在右边（设置没开着）；不是时选中的一行不点亮
-    showing: bool,
+    wanted: Option<(TaskId, By)>,
     /// 有准备中的行时让小弧转动的定时器；没有时为 None
     spinning: Option<Task<()>>,
     /// 小弧从哪一刻开始转
@@ -103,7 +115,6 @@ impl TaskList {
             state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT * 4.)),
             selected: None,
             wanted: None,
-            showing: true,
             spinning: None,
             spin_since: Instant::now(),
             _tasks: observing,
@@ -117,28 +128,35 @@ impl TaskList {
         self.selected
     }
 
-    /// 选中任务 `id` 并滚到看得见（点的、新粘贴的、换到已有的）；它还不在列表里时等它加进来再选。`picked` 见
-    /// [`ListEvent::Selected`]。
-    pub fn select(&mut self, id: TaskId, picked: bool, cx: &mut Context<Self>) {
+    /// 选中任务 `id` 并滚到看得见；它还不在列表里时等它加进来再选。
+    pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
         let Some(index) = self.index_of(id) else {
-            self.wanted = Some(id);
+            self.wanted = Some((id, by));
             return;
         };
         self.wanted = None;
         self.state.scroll_to_reveal_item(index);
         self.selected = Some(id);
-        cx.emit(ListEvent::Selected {
-            id: Some(id),
-            picked,
-        });
+        cx.emit(ListEvent::Selected { id: Some(id), by });
         cx.notify();
     }
 
-    /// 选中的任务是否正显示在右边，见 [`TaskList::showing`] 字段。
-    pub fn set_showing(&mut self, showing: bool, cx: &mut Context<Self>) {
-        if self.showing != showing {
-            self.showing = showing;
-            cx.notify();
+    /// 换到列表里的下一个任务（`down` 为 false 时上一个）；已在头尾时不动。
+    pub fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(at) = self.selected.and_then(|id| self.index_of(id)) else {
+            return;
+        };
+        let task = |entry: &Entry| match entry {
+            Entry::Task(id, _) => Some(*id),
+            Entry::Group(..) => None,
+        };
+        let next = if down {
+            self.entries[at + 1..].iter().find_map(task)
+        } else {
+            self.entries[..at].iter().rev().find_map(task)
+        };
+        if let Some(id) = next {
+            self.select(id, By::Key, cx);
         }
     }
 
@@ -177,17 +195,17 @@ impl TaskList {
                 self.entries.len() - prefix - suffix,
             );
         }
-        if let Some(id) = self.wanted
+        if let Some((id, by)) = self.wanted
             && self.index_of(id).is_some()
         {
-            self.select(id, true, cx);
+            self.select(id, by, cx);
         } else if let Some(id) = self.selected
             && self.index_of(id).is_none()
         {
             self.selected = successor(&old, &self.entries, id);
             cx.emit(ListEvent::Selected {
                 id: self.selected,
-                picked: false,
+                by: By::List,
             });
         } else if self.selected.is_none() {
             // 别处建的任务（没有选中的时候）：选中列表里的第一个
@@ -195,7 +213,7 @@ impl TaskList {
             if self.selected.is_some() {
                 cx.emit(ListEvent::Selected {
                     id: self.selected,
-                    picked: false,
+                    by: By::List,
                 });
             }
         }
@@ -221,7 +239,12 @@ impl TaskList {
         cx.notify();
     }
 
-    fn render_entry(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(entry) = self.entries.get(index).copied() else {
             // 虚拟列表的项数与各行在同一次更新里改，取不到即不变量被破坏
             unreachable!("虚拟列表的项数随各行一起改");
@@ -238,8 +261,8 @@ impl TaskList {
                 let look = look(row, now, clock::unix_now(), (pages, tasks.web_pages()));
                 let selected = self.selected == Some(id);
                 let shown = Shown {
-                    lit: selected && self.showing,
                     selected,
+                    beside: selected && !super::single_column(window),
                     spin: self.spin_since.elapsed().as_secs_f32() / SEEK_TURN.as_secs_f32(),
                 };
                 self.render_row(row, group, look, shown, cx)
@@ -257,8 +280,8 @@ impl TaskList {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let Shown {
-            lit,
             selected,
+            beside,
             spin,
         } = shown;
         let id = row.task.id;
@@ -278,8 +301,8 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.select(id, true, cx)));
-        let item = if lit {
+            .on_click(cx.listener(move |this, _, _, cx| this.select(id, By::Click, cx)));
+        let item = if selected {
             widgets::lit(item, Toward::Right, color)
         } else {
             item.border_1()
@@ -287,7 +310,7 @@ impl TaskList {
                 .hover(|s| s.bg(theme::wash()))
         };
         let right = match look.right {
-            Right::Ask(label) if selected => div()
+            Right::Ask(label) if beside => div()
                 .text_size(px(13.))
                 .text_color(theme::warn())
                 .child(label)
@@ -346,21 +369,27 @@ impl TaskList {
 /// 一行此刻怎么画。
 #[derive(Clone, Copy)]
 struct Shown {
-    /// 点亮（选中且正显示在右边）
-    lit: bool,
     selected: bool,
+    /// 选中且舞台正显示在右边：要做的事在舞台上，行上不再给按钮
+    beside: bool,
     /// 准备中的小弧转到哪（整圈为 1）
     spin: f32,
 }
 
 impl Render for TaskList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        list(
-            self.state.clone(),
-            cx.processor(|this, index, window, cx| this.render_entry(index, window, cx)),
-        )
-        .size_full()
-        .pb(px(8.))
+        div()
+            .relative()
+            .size_full()
+            .child(
+                list(
+                    self.state.clone(),
+                    cx.processor(|this, index, window, cx| this.render_entry(index, window, cx)),
+                )
+                .size_full()
+                .pb(px(8.)),
+            )
+            .vertical_scrollbar(&self.state)
     }
 }
 
@@ -421,6 +450,30 @@ fn arrange(rows: &[Row]) -> Vec<Entry> {
         entries.extend(rows.iter().map(|row| Entry::Task(row.task.id, group)));
     }
     entries
+}
+
+/// 等你处理的任务与要做的事，按列表里的顺序。
+pub fn waiting(rows: &[Row]) -> impl Iterator<Item = (&Row, String)> {
+    arrange(rows).into_iter().filter_map(|entry| {
+        let Entry::Task(id, Group::Waiting) = entry else {
+            return None;
+        };
+        let row = rows.iter().find(|row| row.task.id == id)?;
+        let ask = match &row.task.status {
+            Status::Waiting(ask) => ask_label(*ask, offer(row)).to_owned(),
+            Status::Failed(failure) => format::failure(failure.kind).reason.to_owned(),
+            _ => "放弃未完成".to_owned(),
+        };
+        Some((row, ask))
+    })
+}
+
+/// 等用户的任务的可选项；已不在时为 None。
+fn offer(row: &Row) -> Option<&Offer> {
+    match &row.preparation {
+        Some(Stage::Asking(offer)) => Some(offer),
+        _ => None,
+    }
 }
 
 /// 选中的任务 `gone` 不在了（放弃、移除）时换选哪个：原来同组里它后面还在的第一个，没有时为它前面还在的最近一个；
@@ -497,7 +550,7 @@ enum Right {
         sub: Option<String>,
         color: Hsla,
     },
-    /// 等用户：没选中时是小的警告按钮，选中时是文字
+    /// 等用户：小的警告按钮；舞台正显示在右边时是文字
     Ask(&'static str),
     None,
 }
@@ -542,10 +595,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
             }
         }
         Status::Waiting(ask) => {
-            let offer = match &row.preparation {
-                Some(Stage::Asking(offer)) => Some(offer),
-                _ => None,
-            };
+            let offer = offer(row);
             Look {
                 mark: Mark::Needs,
                 detail: format!("{source} · {}", asking(*ask, offer)),
@@ -582,7 +632,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
         Status::Paused => {
             let fraction = kept_share(row);
             let amount = if row.task.spec.pending().is_some() {
-                Some("继续时从头准备".to_owned())
+                Some("继续时重新准备".to_owned())
             } else {
                 kept_amount(row)
             };
@@ -601,7 +651,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
         }
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
-            let kept = kept_amount(row).map(|amount| format!("已下 {amount}"));
+            let kept = kept_amount(row).map(|amount| format!("已下载 {amount}"));
             Look {
                 mark: Mark::Needs,
                 detail: join([Some(source), Some(text.reason.to_owned()), kept]),
@@ -618,7 +668,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
         }
         Status::DiscardUnfinished => Look {
             mark: Mark::Needs,
-            detail: format!("{source} · 放弃没做完，要再放弃一次"),
+            detail: format!("{source} · 放弃未完成，需要再次放弃"),
             right: Right::None,
         },
         Status::Done if row.task.seeding => {
@@ -656,15 +706,15 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
 /// 准备中的一步。
 fn step_text(step: &Step) -> String {
     match step {
-        Step::Identifying => "正在认地址".to_owned(),
+        Step::Identifying => "正在识别地址".to_owned(),
         Step::Resolving { .. } => "正在解析网页".to_owned(),
         Step::Installing(_) => "正在安装 yt-dlp".to_owned(),
-        Step::Metadata(progress) => format!("取种子信息 · {} 个节点", progress.peers),
-        Step::PageQueued { ahead: 0, .. } => "排队等网页".to_owned(),
-        Step::PageQueued { ahead, .. } => format!("排队等网页 · 前面 {ahead} 个"),
-        Step::Page { found: 0 } => "在后台网页里找视频流".to_owned(),
-        Step::Page { found } => format!("在后台网页里找视频流 · 找到 {found} 条"),
-        Step::Probing => "正在探测找到的流".to_owned(),
+        Step::Metadata(progress) => format!("正在获取种子信息 · {} 个节点", progress.peers),
+        Step::PageQueued { ahead: 0, .. } => "等待网页".to_owned(),
+        Step::PageQueued { ahead, .. } => format!("等待网页 · 前面 {ahead} 个"),
+        Step::Page { found: 0 } => "正在网页中查找视频流".to_owned(),
+        Step::Page { found } => format!("正在网页中查找视频流 · 找到 {found} 条"),
+        Step::Probing => "正在检测视频流".to_owned(),
         Step::Starting => "正在开始下载".to_owned(),
     }
 }
@@ -682,13 +732,13 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         (Ask::Quality, Some(Offer::WebQuality(resolved))) => {
             format!("找到 {} 档画质", resolved.choices.len())
         }
-        (Ask::Quality, _) => "等你选画质".to_owned(),
+        (Ask::Quality, _) => "等待选择画质".to_owned(),
         (Ask::Files, Some(Offer::Files { info, .. })) => format!("{} 个文件", info.files.len()),
-        (Ask::Files, _) => "等你选文件".to_owned(),
+        (Ask::Files, _) => "等待选择文件".to_owned(),
         (Ask::Stream, Some(Offer::Streams(streams))) => {
             format!("找到 {} 条视频流", streams.len())
         }
-        (Ask::Stream, _) => "等你选一条视频流".to_owned(),
+        (Ask::Stream, _) => "等待选择视频流".to_owned(),
         (Ask::Confirm, _) => "开始前确认".to_owned(),
         (Ask::Page(_), Some(Offer::Browsing(_))) => "在网页中选择视频流".to_owned(),
         (Ask::Page(PageAsk::Challenge), _) => "网站要求人机验证".to_owned(),
@@ -701,10 +751,10 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
 /// 等用户的任务右边的按钮。
 fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
     match ask {
-        Ask::Page(_) if matches!(offer, Some(Offer::Browsing(_))) => "选一条",
+        Ask::Page(_) if matches!(offer, Some(Offer::Browsing(_))) => "选视频流",
         Ask::Quality => "选画质",
         Ask::Files => "选文件",
-        Ask::Stream => "选一条",
+        Ask::Stream => "选视频流",
         Ask::Confirm => "确认",
         Ask::Page(PageAsk::Challenge) => "验证",
         Ask::Page(PageAsk::Login) => "登录",
@@ -717,15 +767,15 @@ fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
 fn pasted_ago(seconds: i64) -> String {
     match seconds {
         ..60 => "刚刚粘贴".to_owned(),
-        60..3600 => format!("粘贴了 {} 分钟", seconds / 60),
-        _ => format!("粘贴了 {} 小时", seconds / 3600),
+        60..3600 => format!("{} 分钟前粘贴", seconds / 60),
+        _ => format!("{} 小时前粘贴", seconds / 3600),
     }
 }
 
-/// 任务的种类；还没定下的为「还没定下」。
+/// 任务的种类；还没定下的为「待确定」。
 fn kind(row: &Row) -> String {
     match &row.task.spec.kind {
-        Kind::Pending(_) => "还没定下",
+        Kind::Pending(_) => "待确定",
         Kind::Hls(_) => "HLS",
         Kind::File(_) => "文件",
         Kind::Torrent(_) => "BT",
@@ -749,7 +799,7 @@ fn running_amount(row: &Row) -> Option<String> {
         };
     }
     if let Some(CloudProgress::Remote { percent, .. }) = row.cloud_progress.as_ref() {
-        return Some(format!("网盘在下 {percent}%"));
+        return Some(format!("网盘下载中 {percent}%"));
     }
     let bytes = FileAmount::of(row).map(|amount| bytes_text(&amount));
     match row.torrent_progress.as_ref() {
@@ -813,7 +863,7 @@ fn speed(row: &Row, now: Instant) -> Right {
     };
     Right::Text {
         main: format!("{}/s", format::bytes(rate as u64)),
-        sub: left.map(|left| format!("剩 {}", format::duration(left))),
+        sub: left.map(|left| format!("剩余 {}", format::duration(left))),
         color: theme::ink(),
     }
 }
@@ -974,7 +1024,7 @@ mod tests {
         let mut preparing = row(1, Status::Preparing, 0);
         preparing.preparation = Some(Stage::Working(Step::Page { found: 2 }));
         let seen = look(&preparing, now, 0, (2, 2));
-        assert_eq!(seen.detail, "在后台网页里找视频流 · 找到 2 条");
+        assert_eq!(seen.detail, "正在网页中查找视频流 · 找到 2 条");
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "网页 2 / 2"));
         preparing.preparation = Some(Stage::Working(Step::Identifying));
         let seen = look(&preparing, now, 30, (0, 2));

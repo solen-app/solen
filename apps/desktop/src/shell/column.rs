@@ -1,38 +1,25 @@
-//! 有任务时的主体：左边一栏（粘贴栏、剪贴板提示、分组的任务列表），右边是设置页，或选中任务的舞台（另一层，见
-//! skeleton）。
+//! 列表一栏：粘贴栏、剪贴板提示、分组的任务列表。舞台是另一层，见 skeleton。
 
 use gpui_kit::{
     AnyElement, Context, Div, IntoElement, ParentElement as _, StyleRefinement, Styled as _, div,
     px,
 };
 
-use super::{COLUMN_GAP, COLUMN_LEFT, COLUMN_TOP, Clip, Shell};
+use super::{COLUMN_LEFT, COLUMN_TOP, Clip, Shell};
 use crate::theme;
 use crate::ui::PAD;
 use crate::widgets::{self, Button, Kind, Size};
 
 impl Shell {
-    /// 主体：`column` 为列表一栏的宽。
-    pub(super) fn render_body(&self, column: f32, cx: &Context<Self>) -> Div {
+    /// 列表一栏，宽 `width`。
+    pub(super) fn render_column(&self, width: f32, cx: &Context<Self>) -> Div {
         div()
             .flex_1()
             .min_h_0()
-            .flex()
-            .gap(px(COLUMN_GAP))
-            .pl(px(COLUMN_LEFT))
-            .pr(px(PAD))
-            .pt(px(COLUMN_TOP))
-            .pb(px(PAD))
-            .child(self.render_column(column, cx))
-            .children(self.settings.as_ref().map(|(view, _)| view.clone()))
-    }
-
-    /// 列表一栏，宽 `width`。
-    fn render_column(&self, width: f32, cx: &Context<Self>) -> Div {
-        div()
+            .ml(px(COLUMN_LEFT))
+            .mt(px(COLUMN_TOP))
+            .mb(px(PAD))
             .w(px(width))
-            .flex_none()
-            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -72,7 +59,7 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
             div()
                 .flex_none()
                 .text_color(theme::ink_3())
-                .child("剪贴板里有一条链接"),
+                .child("剪贴板中有一条链接"),
         )
         .child(
             widgets::mono(div())
@@ -82,7 +69,7 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
                 .child(shown),
         )
         .child(
-            Button::new("use-clipboard", "用它", Kind::Secondary)
+            Button::new("use-clipboard", "新建任务", Kind::Secondary)
                 .size(Size::Small)
                 .detail("↵")
                 .on_click(cx.listener(|this, _, window, cx| this.use_clipboard(window, cx))),

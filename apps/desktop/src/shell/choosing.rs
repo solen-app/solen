@@ -45,7 +45,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("存到这里".into()),
+            prompt: Some("选择".into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;

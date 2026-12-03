@@ -53,7 +53,7 @@ pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>,
     }
     if lines.len() > MAX_LINES {
         return Err(Error::InvalidInput(format!(
-            "一次最多 {MAX_LINES} 行，这段有 {} 行",
+            "一次最多 {MAX_LINES} 行，当前 {} 行",
             lines.len()
         )));
     }
@@ -84,9 +84,9 @@ fn link(line: &str) -> Result<Url, String> {
         .map_err(|error| error.to_string())?;
     match inner {
         Some(inner) => {
-            http_link(&inner).ok_or_else(|| format!("专用链接里的地址不是 http 或 https：{inner}"))
+            http_link(&inner).ok_or_else(|| format!("专用链接中的地址不是 http 或 https：{inner}"))
         }
-        None => http_link(line).ok_or_else(|| "要 http 或 https 开头的链接，或磁力链接".to_owned()),
+        None => http_link(line).ok_or_else(|| "仅支持 http、https 链接与磁力链接".to_owned()),
     }
 }
 

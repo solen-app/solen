@@ -11,7 +11,7 @@ pub enum Error {
     #[error("任务存储出错：{0}")]
     Store(#[from] rusqlite::Error),
     /// 任务存储里的内容认不出：本应用写入的都能读回，读不回即文件被改动过或被别的程序写过
-    #[error("任务存储里的内容认不出：{0}")]
+    #[error("任务存储中的内容无法识别：{0}")]
     Corrupt(String),
     #[error("没有{0}")]
     NotFound(TaskId),
@@ -34,7 +34,7 @@ pub enum Error {
     #[error("{0}没有自己的任务目录，只能从列表移除")]
     NoWorkDir(TaskId),
     /// 放弃时任务目录没删干净（里面有不是本库写的文件，或删除出错）：任务留在存储里，处理后可再放弃
-    #[error("{id}的任务目录没删干净，任务留在列表里：{}", join(.leftovers))]
+    #[error("{id}的任务目录未能完全删除，任务保留在列表中：{}", join(.leftovers))]
     WorkDirLeft {
         id: TaskId,
         leftovers: Vec<hs_m3u8_core::Leftover>,
@@ -47,7 +47,7 @@ pub enum Error {
     },
     /// 放弃时任务目录删了、存储里的记录没删掉：`leftovers` 为核心报出的残留（之后不再报），`cause` 为删记录时的错误；
     /// 再放弃一次即删掉记录
-    #[error("{id}的任务目录已删，存储里的记录没删掉（{cause}），再放弃一次即可{}", left(.leftovers))]
+    #[error("{id}的任务目录已删除，记录未能删除（{cause}），请再次放弃{}", left(.leftovers))]
     RecordNotDeleted {
         id: TaskId,
         leftovers: Vec<hs_m3u8_core::Leftover>,
@@ -60,7 +60,7 @@ pub enum Error {
     #[error("路径已被另一个任务使用：{}", .0.display())]
     PathTaken(std::path::PathBuf),
     /// 放弃没做完（中途出错、超时或应用退出），任务目录可能已删了一部分：不能继续，只能再放弃
-    #[error("{0}的放弃没做完，只能再放弃")]
+    #[error("{0}的放弃未完成，需要再次放弃")]
     DiscardUnfinished(TaskId),
     /// 任务存储已被另一个运行中的应用打开；两个应用同时改同一份任务会互相覆盖状态
     #[error("任务存储已被另一个运行中的 hs-dlx 打开：{}", .0.display())]
@@ -75,7 +75,7 @@ pub enum Error {
     #[error("更新：{0}")]
     Update(String),
     /// 应用更新换到一半，新旧两份都没在原来的位置：说明里写明各在哪、怎么处理；不能再试
-    #[error("更新没换完：{0}")]
+    #[error("更新未完成：{0}")]
     UpdateStranded(String),
     /// BT 任务在做种：再开始做种时，或从列表移除等它停下的期间又开始了做种
     #[error("{0}正在做种")]
@@ -84,22 +84,22 @@ pub enum Error {
     #[error("这个种子已在{0}里")]
     TorrentTaken(TaskId),
     /// 放弃 BT 任务时下了的文件没删干净（里面有不是这个种子的文件，或删除出错）：任务留在存储里，处理后可再放弃
-    #[error("{id}下了的文件没删干净，任务留在列表里：{cause}")]
+    #[error("{id}下载的文件未能完全删除，任务保留在列表中：{cause}")]
     ContentLeft { id: TaskId, cause: Box<Error> },
     /// 用云离线前要先登录网盘
-    #[error("没登录 PikPak")]
+    #[error("未登录 PikPak")]
     NotLoggedIn,
     /// 这个平台没有网页视频（yt-dlp）的组件
-    #[error("这个平台上用不了网页视频的解析")]
+    #[error("此平台不支持解析网页视频")]
     WebUnavailable,
     /// 网页视频的组件还没装好
-    #[error("还没装网页视频的解析组件")]
+    #[error("网页视频的解析组件未安装")]
     WebNotReady,
     /// 网页视频的组件正在安装、更新或换回：等它做完
     #[error("网页视频的组件正在安装或更新")]
     WebInstalling,
     /// 有网页视频任务在跑，重装组件要先暂停它们（在用的组件换不下）
-    #[error("有网页视频任务在跑：先暂停它们再重装")]
+    #[error("有网页视频任务正在运行，请暂停后再重新安装")]
     WebInUse,
     /// 调网盘的接口失败（提交、登录等不在任务里做的）
     #[error(transparent)]
@@ -138,6 +138,6 @@ fn left(leftovers: &[hs_m3u8_core::Leftover]) -> String {
     if leftovers.is_empty() {
         String::new()
     } else {
-        format!("；没删掉的：{}", join(leftovers))
+        format!("；未能删除：{}", join(leftovers))
     }
 }

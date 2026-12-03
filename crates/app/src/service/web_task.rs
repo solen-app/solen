@@ -306,7 +306,7 @@ impl Shared {
             return Err(Stop::failed(
                 FailureKind::WebGone,
                 format!(
-                    "网页现在是另一个视频（{}，原来是 {}）",
+                    "网页中的视频已更换（{}，原为 {}）",
                     info.id, ctx.spec.video_id
                 ),
             ));
@@ -378,7 +378,7 @@ impl Shared {
                         if relinks == RELINKS {
                             return Err(Stop::failed(
                                 FailureKind::WebDenied,
-                                format!("换了 {RELINKS} 次下载地址仍被拒：{}", failure.message),
+                                format!("更换 {RELINKS} 次下载地址后仍被拒绝：{}", failure.message),
                             ));
                         }
                         relinks += 1;
@@ -762,7 +762,7 @@ fn find<'a>(info: &'a Info, key: &FormatKey) -> Result<&'a Format, Stop> {
         Stop::failed(
             FailureKind::WebChanged,
             format!(
-                "网站这次给的格式里认不出选中的画质（格式 {}）：再试一次；一直这样就放弃后重新新建",
+                "网站未提供所选的画质（格式 {}），请重试；仍然失败时请放弃后重新粘贴",
                 key.id
             ),
         )
@@ -828,7 +828,7 @@ fn identity(spec: &WebSpec, key: &FormatKey) -> String {
 fn output_taken(output: &Path) -> Stop {
     Stop::failed(
         FailureKind::OutputTaken,
-        format!("保存位置上已有 {}：挪走后再继续", output.display()),
+        format!("保存位置已有 {}，请移走后继续", output.display()),
     )
 }
 

@@ -100,7 +100,7 @@ pub fn route(format: &Format) -> Route {
     }
     match &format.protocol {
         Protocol::Other(protocol) if protocol.starts_with("rtmp") => {
-            Route::Unsupported("RTMP 这一版还不支持")
+            Route::Unsupported("暂不支持 RTMP")
         }
         _ if format.impersonate || !web_address(&format.url) => Route::YtDlp,
         Protocol::Http => Route::Own,
@@ -230,7 +230,7 @@ pub enum Freshness {
 }
 
 /// [`choices`] 为空时的原因：解不出 JavaScript 挑战时按换新的 yt-dlp 的结果 `freshness` 说怎么办；有的格式有 DRM 时说
-/// DRM；有这一版下不了的协议时列出；都不是时为 yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）。解不出挑战与最后
+/// DRM；有这一版下不了的协议时列出；都不是时为 yt-dlp 返回的格式中没有视频或音频。解不出挑战与最后
 /// 一种带上 yt-dlp 的警告（网站不给的原因多写在里面，如要登录、要验证不是机器人）。
 pub fn no_choice_reason(info: &Info, freshness: Option<&Freshness>) -> String {
     let warnings = |said: &str| {
@@ -241,25 +241,25 @@ pub fn no_choice_reason(info: &Info, freshness: Option<&Freshness>) -> String {
         }
     };
     if info.challenge_failed {
-        let unsolved = "yt-dlp 解不出网站播放器的 JavaScript 挑战，拿不到视频地址";
+        let unsolved = "yt-dlp 无法通过网站播放器的 JavaScript 验证，未取得视频地址";
         return warnings(&match freshness {
             Some(Freshness::Latest(Channel::Stable)) => format!(
-                "{unsolved}；在用的已是最新的稳定版 yt-dlp，多为网站刚换了播放器、yt-dlp 还没跟上：可在设置「网页视频」里换到每日构建（修复最先到那里），或过一阵再试"
+                "{unsolved}；yt-dlp 已是最新的稳定版，可在设置「网页视频」中切换到每日构建，或稍后重试"
             ),
-            Some(Freshness::Latest(Channel::Nightly)) => format!(
-                "{unsolved}；在用的已是最新的每日构建，多为网站刚换了播放器、yt-dlp 还没跟上：过一阵再试（有新构建时会自动换上）"
-            ),
-            Some(Freshness::Skipped(version)) => format!(
-                "{unsolved}；有新版 {version}，它是之前换回时换下的，没有自动装：到设置「网页视频」里更新到它再试"
-            ),
+            Some(Freshness::Latest(Channel::Nightly)) => {
+                format!("{unsolved}；yt-dlp 已是最新的每日构建，请稍后重试")
+            }
+            Some(Freshness::Skipped(version)) => {
+                format!("{unsolved}；请在设置「网页视频」中更新到 {version} 后重试")
+            }
             Some(Freshness::Unknown(why)) => format!(
-                "{unsolved}；换新的 yt-dlp 没成（{why}）：到设置「网页视频」里查新版、更新后再试"
+                "{unsolved}；yt-dlp 更新失败（{why}），请在设置「网页视频」中检查更新后重试"
             ),
-            None => format!("{unsolved}：到设置「网页视频」里查新版、更新后再试"),
+            None => format!("{unsolved}，请在设置「网页视频」中检查更新后重试"),
         });
     }
     if info.has_drm {
-        return "有的格式有 DRM，其余的协议不支持".to_owned();
+        return "部分格式有 DRM 保护，其余格式的协议不支持".to_owned();
     }
     let unsupported: std::collections::BTreeSet<&str> = info
         .formats
@@ -272,7 +272,7 @@ pub fn no_choice_reason(info: &Info, freshness: Option<&Freshness>) -> String {
     if !unsupported.is_empty() {
         return unsupported.into_iter().collect::<Vec<_>>().join("；");
     }
-    warnings("yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）")
+    warnings("yt-dlp 返回的格式中没有视频或音频")
 }
 
 /// 合并收不收 `format` 下到的文件：合并只收 MP4（含 M4A）、Matroska（含 WebM）、TS 与裸 AAC、MP3。HLS 与 DASH 下到的
@@ -484,27 +484,27 @@ mod tests {
         assert!(choices(&images, Preference::Compatible).is_empty());
         assert_eq!(
             no_choice_reason(&images, None),
-            "yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）"
+            "yt-dlp 返回的格式中没有视频或音频"
         );
         images.warnings = vec!["Only images are available for download".to_owned()];
         assert_eq!(
             no_choice_reason(&images, None),
-            "yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）。yt-dlp 的警告：Only images are available for download"
+            "yt-dlp 返回的格式中没有视频或音频。yt-dlp 的警告：Only images are available for download"
         );
 
         let mut rtmp = format("r", Some("avc1"), Some("mp4a.40.2"), Some(720), 1.0);
         rtmp.protocol = Protocol::Other("rtmp".to_owned());
         let streamed = info(vec![rtmp]);
         assert!(choices(&streamed, Preference::Compatible).is_empty());
-        assert_eq!(no_choice_reason(&streamed, None), "RTMP 这一版还不支持");
+        assert_eq!(no_choice_reason(&streamed, None), "暂不支持 RTMP");
 
         let mut unsolved = info(Vec::new());
         unsolved.challenge_failed = true;
         unsolved.warnings = vec!["n challenge solving failed".to_owned()];
         let latest = no_choice_reason(&unsolved, Some(&Freshness::Latest(Channel::Stable)));
-        assert!(latest.contains("换到每日构建"), "{latest}");
+        assert!(latest.contains("切换到每日构建"), "{latest}");
         let nightly = no_choice_reason(&unsolved, Some(&Freshness::Latest(Channel::Nightly)));
-        assert!(!nightly.contains("换到每日构建"), "{nightly}");
+        assert!(!nightly.contains("切换到每日构建"), "{nightly}");
         assert!(
             latest.ends_with("yt-dlp 的警告：n challenge solving failed"),
             "{latest}"
@@ -513,7 +513,7 @@ mod tests {
             &unsolved,
             Some(&Freshness::Skipped("2026.11.23".to_owned())),
         );
-        assert!(skipped.contains("有新版 2026.11.23"), "{skipped}");
+        assert!(skipped.contains("更新到 2026.11.23"), "{skipped}");
         let unknown = no_choice_reason(
             &unsolved,
             Some(&Freshness::Unknown("连不上 PyPI".to_owned())),
@@ -524,7 +524,7 @@ mod tests {
         locked.has_drm = true;
         assert_eq!(
             no_choice_reason(&locked, None),
-            "有的格式有 DRM，其余的协议不支持"
+            "部分格式有 DRM 保护，其余格式的协议不支持"
         );
     }
 

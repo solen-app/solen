@@ -13,17 +13,17 @@ pub type Item = (SharedString, Step);
 /// 准备时走过的一步叫什么。
 fn label(walked: Walked) -> &'static str {
     match walked {
-        Walked::Identify => "认出地址",
+        Walked::Identify => "识别地址",
         Walked::Resolve => "解析网页",
         Walked::Install => "安装 yt-dlp",
-        Walked::Metadata => "取种子信息",
-        Walked::PageQueue => "等网页",
-        Walked::Page => "找视频流",
-        Walked::Probe => "探测",
+        Walked::Metadata => "获取种子信息",
+        Walked::PageQueue => "等待网页",
+        Walked::Page => "查找视频流",
+        Walked::Probe => "检测",
         Walked::Ask(ask) => match ask {
             Ask::Quality => "选画质",
             Ask::Files => "选文件",
-            Ask::Stream => "选一条流",
+            Ask::Stream => "选视频流",
             Ask::Confirm => "确认",
             Ask::Components => "确认安装",
             Ask::Page(PageAsk::Challenge) => "人机验证",
@@ -39,9 +39,9 @@ fn walked(row: &Row) -> Vec<&'static str> {
         return row.trail.iter().map(|walked| label(*walked)).collect();
     }
     vec![match row.task.spec.url.scheme() {
-        "magnet" => "取种子信息",
-        "file" => "读种子",
-        _ => "认出地址",
+        "magnet" => "获取种子信息",
+        "file" => "读取种子",
+        _ => "识别地址",
     }]
 }
 
@@ -114,7 +114,7 @@ pub fn stages(row: &Row) -> Vec<&'static str> {
                 OutputSpec::Mp4(_) | OutputSpec::Both { .. } => "写出 MP4",
             },
         ],
-        Kind::File(_) => vec!["下载", "装成文件"],
+        Kind::File(_) => vec!["下载", "写入文件"],
         Kind::Torrent(_) => vec!["下载", "收尾"],
         Kind::Cloud(_) => super::running_cloud::STAGES.to_vec(),
         Kind::Web(_) => vec!["下载", "合并"],
@@ -178,7 +178,7 @@ pub fn waiting(row: &Row, ask: Ask, after: &[&'static str]) -> Vec<Item> {
         .filter(|text| *text != stop)
         .map(|text| (text.into(), Step::Done))
         .collect();
-    items.push((format!("{stop} · 等你").into(), Step::Stopped));
+    items.push((format!("{stop} · 待处理").into(), Step::Stopped));
     items.extend(
         after
             .iter()
@@ -230,9 +230,9 @@ mod tests {
         assert_eq!(
             names(&preparing(&row, Doing::Starting)),
             [
-                ("认出地址", Step::Done),
-                ("等网页", Step::Done),
-                ("找视频流", Step::Done),
+                ("识别地址", Step::Done),
+                ("等待网页", Step::Done),
+                ("查找视频流", Step::Done),
                 ("选画质", Step::Done),
                 ("下载", Step::Now),
             ]
@@ -241,9 +241,9 @@ mod tests {
         assert_eq!(
             names(&preparing(&row, Doing::At(Walked::PageQueue)))[..3],
             [
-                ("认出地址", Step::Done),
-                ("等网页", Step::Now),
-                ("找视频流", Step::Waiting),
+                ("识别地址", Step::Done),
+                ("等待网页", Step::Now),
+                ("查找视频流", Step::Waiting),
             ]
             .map(|(text, step)| (text.to_owned(), step))
         );
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(
             names(&running(&row, sequence(&["下载", "写出 MP4"], 1))),
             [
-                ("认出地址", Step::Done),
+                ("识别地址", Step::Done),
                 ("下载", Step::Done),
                 ("写出 MP4", Step::Now),
             ]

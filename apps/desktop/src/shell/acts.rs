@@ -2,10 +2,10 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Window, div, px,
 };
-use hs_dlx_app::{Action, Answer, Status};
+use hs_dlx_app::{Action, Answer, Status, TaskId};
 
 use super::Shell;
 use crate::stage::{Act, Rank};
@@ -26,56 +26,66 @@ impl Shell {
     /// 操作一行里的一个按钮。
     pub(super) fn act(&self, row: &Row, act: Act, cx: &Context<Self>) -> AnyElement {
         let id = row.task.id;
-        match act {
-            Act::Do(action, rank) => self.action(row, action, rank, cx).into_any_element(),
-            Act::More(actions) => self.more(row, actions, cx),
-            Act::Offload => Button::new("offload", "交给 PikPak 云离线", Kind::Secondary)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tasks.update(cx, |tasks, cx| tasks.offload(id, cx));
-                }))
-                .into_any_element(),
+        let button = match &act {
+            Act::Do(action, rank) => {
+                return self.action(row, *action, *rank, cx).into_any_element();
+            }
+            Act::More(actions) => return self.more(row, actions.clone(), cx),
+            Act::Offload => Button::new("offload", "交给 PikPak 云离线", Kind::Secondary),
             Act::Start {
                 label,
                 detail,
                 ready,
-            } => Button::new("start", label, Kind::Primary)
+            } => Button::new("start", label.clone(), Kind::Primary)
                 .size(Size::Large)
-                .when_some(detail, |button, detail| button.detail(detail))
-                .disabled(!ready)
-                .on_click(cx.listener(move |this, _, _, cx| this.start_chosen(id, cx)))
-                .into_any_element(),
-            Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tasks.update(cx, |tasks, cx| {
-                        // 没成时原因已提示
-                        let _chosen = tasks.choose(id, Answer::OpenPage, cx);
-                    });
-                }))
-                .into_any_element(),
-            Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary)
-                .size(Size::Large)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.folded = None;
-                    cx.notify();
-                }))
-                .into_any_element(),
+                .when_some(detail.clone(), |button, detail| button.detail(detail))
+                .disabled(!ready),
+            Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text),
+            Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary).size(Size::Large),
+        };
+        button
+            .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
+            .into_any_element()
+    }
+
+    /// 做任务 `id` 舞台上的一个操作：点了按钮，或按了键（见 keys）。
+    pub(super) fn run(
+        &mut self,
+        id: TaskId,
+        act: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match act {
+            Act::Do(action, _) => self.perform(id, action, window, cx),
+            Act::More(_) => {
+                self.more = if self.more == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
+            Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
+            Act::Start { .. } => self.start_chosen(id, cx),
+            Act::OpenPage => self.tasks.update(cx, |tasks, cx| {
+                // 没成时原因已提示
+                let _chosen = tasks.choose(id, Answer::OpenPage, cx);
+            }),
+            Act::ShowPage => self.folded = None,
         }
+        cx.notify();
     }
 
     /// 「更多」，点开时其余操作列在它上方。
     fn more(&self, row: &Row, actions: Vec<Action>, cx: &Context<Self>) -> AnyElement {
         let id = row.task.id;
         let open = self.more == Some(id);
+        let toggle = Act::More(actions.clone());
         div()
             .relative()
-            .child(
-                Button::new("more", "更多", Kind::Text).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.more = if open { None } else { Some(id) };
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(Button::new("more", "更多", Kind::Text).on_click(
+                cx.listener(move |this, _, window, cx| this.run(id, toggle.clone(), window, cx)),
+            ))
             .when(open, |more| {
                 more.child(
                     div()
@@ -117,13 +127,11 @@ impl Shell {
             Rank::Secondary => Kind::Secondary,
             Rank::Minor => Kind::Text,
         };
-        // 没定下的任务没有本机数据，一次即删；别的要再点一次确认
-        let confirm = row.task.spec.pending().is_none();
-        let confirming = confirm && self.confirm_discard == Some(id);
+        let confirming = needs_confirm(row) && self.confirm_discard == Some(id);
         let (key, label) = match action {
             Action::PasteCurl => ("paste-curl", "粘贴 curl 并重试"),
-            Action::EditHeaders if row.task.spec.headers.is_empty() => ("headers", "加请求头"),
-            Action::EditHeaders => ("headers", "改请求头"),
+            Action::EditHeaders if row.task.spec.headers.is_empty() => ("headers", "添加请求头"),
+            Action::EditHeaders => ("headers", "修改请求头"),
             Action::WriteRecorded => {
                 detail = recorded();
                 ("write-recorded", "写出已录的内容")
@@ -144,10 +152,10 @@ impl Shell {
             }
             Action::Discard if confirming => {
                 kind = Kind::Warn;
-                ("discard", "再点一次：删除已下的内容")
+                ("discard", "再次点击以删除已下载的内容")
             }
             Action::Discard if row.task.status == Status::DiscardUnfinished => {
-                ("discard", "再放弃一次")
+                ("discard", "再次放弃")
             }
             Action::Discard => ("discard", "放弃任务"),
             Action::Forget => ("forget", "从列表移除"),
@@ -160,51 +168,58 @@ impl Shell {
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
             .when_some(detail, |button, detail| button.detail(detail))
             .when(action == Action::Stop, |button| button.fill(theme::live()));
-        let link = row.task.spec.url.to_string();
-        let saved = folder(&row.task.spec);
-        let output = main_output(&row.task.spec).map(std::path::Path::to_path_buf);
-        let shown = row
-            .present
-            .as_ref()
-            .and_then(|present| present.shown.clone())
-            .or_else(|| output.clone());
-        let on_click = move |this: &mut Self,
-                             _: &ClickEvent,
-                             window: &mut Window,
-                             cx: &mut Context<Self>| {
-            this.more = None;
-            match action {
-                Action::PasteCurl => this.paste_curl(id, window, cx),
-                Action::EditHeaders => this.edit_headers(id, window, cx),
-                Action::WriteRecorded => this.write_recorded(id, cx),
-                Action::SwitchToHls => this.switch_to_hls(id, cx),
-                Action::SwitchToMatroska => this.switch_to_matroska(id, cx),
-                Action::Resume => this.resume(id, cx),
-                Action::OpenFolder => cx.open_with_system(&saved),
-                Action::LogIn => this.log_in_pikpak(window, cx),
-                Action::LocalTorrent => this.submit(link.clone(), window, cx),
-                Action::Pause => this.tasks.read(cx).pause(id),
-                Action::Stop => this.tasks.read(cx).stop(id),
-                Action::Discard => this.discard(id, confirming || !confirm, cx),
-                Action::Forget => this.tasks.update(cx, |tasks, cx| tasks.forget(id, cx)),
-                Action::Seed => this.tasks.update(cx, |tasks, cx| tasks.seed(id, cx)),
-                Action::StopSeeding => this
-                    .tasks
-                    .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
-                Action::Play => open(output.as_deref(), cx, |path, cx| cx.open_with_system(path)),
-                Action::Reveal => open(shown.as_deref(), cx, |path, cx| cx.reveal_path(path)),
-            }
-            cx.notify();
+        button
+            .on_click(cx.listener(move |this, _, window, cx| this.perform(id, action, window, cx)))
+    }
+
+    /// 对任务 `id` 做服务排定的一个操作；它已不在了时什么也不做。
+    fn perform(&mut self, id: TaskId, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        self.more = None;
+        cx.notify();
+        let Some(row) = self.tasks.read(cx).row(id) else {
+            return;
         };
-        button.on_click(cx.listener(on_click))
+        let spec = &row.task.spec;
+        match action {
+            Action::PasteCurl => self.paste_curl(id, window, cx),
+            Action::EditHeaders => self.edit_headers(id, window, cx),
+            Action::WriteRecorded => self.write_recorded(id, cx),
+            Action::SwitchToHls => self.switch_to_hls(id, cx),
+            Action::SwitchToMatroska => self.switch_to_matroska(id, cx),
+            Action::Resume => self.resume(id, cx),
+            Action::OpenFolder => cx.open_with_system(&folder(spec)),
+            Action::LogIn => self.log_in_pikpak(window, cx),
+            Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
+            Action::Pause => self.tasks.read(cx).pause(id),
+            Action::Stop => self.tasks.read(cx).stop(id),
+            Action::Discard => {
+                let confirmed = !needs_confirm(row) || self.confirm_discard == Some(id);
+                self.discard(id, confirmed, cx);
+            }
+            Action::Forget => self.tasks.update(cx, |tasks, cx| tasks.forget(id, cx)),
+            Action::Seed => self.tasks.update(cx, |tasks, cx| tasks.seed(id, cx)),
+            Action::StopSeeding => self
+                .tasks
+                .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
+            Action::Play => {
+                let output = main_output(spec).expect("完成的任务都有输出").to_path_buf();
+                cx.open_with_system(&output);
+            }
+            Action::Reveal => {
+                let shown = row
+                    .present
+                    .as_ref()
+                    .and_then(|present| present.shown.clone());
+                let path = shown.unwrap_or_else(|| {
+                    main_output(spec).expect("完成的任务都有输出").to_path_buf()
+                });
+                cx.reveal_path(&path);
+            }
+        }
     }
 }
 
-/// 对完成的任务的输出做 `act`。
-fn open(
-    path: Option<&std::path::Path>,
-    cx: &mut App,
-    act: impl FnOnce(&std::path::Path, &mut App),
-) {
-    act(path.expect("完成的任务都有输出"), cx);
+/// 放弃任务 `row` 要不要再确认一次：没定下的任务没有本机数据，不用。
+fn needs_confirm(row: &Row) -> bool {
+    row.task.spec.pending().is_none()
 }

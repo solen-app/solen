@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowOptions, point, px, size,
 };
 use hs_dlx_instance::Handoff;
 
 use crate::pages::Host;
-use crate::shell::{Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
+use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
-use crate::tray::Tray;
+use crate::tray::{Action, Tray};
 use crate::ui::TITLE_HEIGHT;
 use crate::updates::Updates;
 
@@ -112,22 +112,44 @@ pub fn show(
 /// 点托盘或程序坞要回到窗口：开着时带到前面，关着时重新打开。开不了时提示原因（下次窗口打开时看得到）。
 pub fn reopen(cx: &mut App) {
     if let Some(Err(error)) = show(None, cx) {
-        tell(format!("开不了窗口：{error}"), cx);
+        tell(format!("无法打开窗口：{error}"), cx);
     }
 }
 
 /// 再次打开应用时转交来的（已接手）：主窗口带到前面（关着时重新打开），有链接就在里面探测。开不了窗口时提示原因。
 fn hand_over(handoff: Handoff, cx: &mut App) {
+    with_shell(cx, |shell, window, cx| {
+        shell.handed_over(handoff, window, cx)
+    });
+}
+
+/// 托盘上点了 `action`。
+pub fn from_tray(action: Action, cx: &mut App) {
+    match action {
+        Action::Open => reopen(cx),
+        Action::View(id) => with_shell(cx, |shell, _, cx| shell.select(id, By::Click, cx)),
+        Action::Paste => with_shell(cx, |shell, window, cx| shell.paste_clipboard(window, cx)),
+        Action::Pause => {
+            if let Some(tasks) = tasks(cx) {
+                tasks.read(cx).pause_all();
+            }
+        }
+        Action::Quit => quit(cx),
+    }
+}
+
+/// 主窗口带到前面（关着时重新打开），在它上面做 `act`；开不了窗口时提示原因。
+fn with_shell(cx: &mut App, act: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)) {
     let Some(shown) = show(None, cx) else {
         return;
     };
-    let handed = shown.and_then(|(handle, shell)| {
+    let done = shown.and_then(|(handle, shell)| {
         handle.update(cx, |_, window, cx| {
-            shell.update(cx, |shell, cx| shell.handed_over(handoff, window, cx))
+            shell.update(cx, |shell, cx| act(shell, window, cx))
         })
     });
-    if let Err(error) = handed {
-        tell(format!("再次打开应用时开不了窗口：{error}"), cx);
+    if let Err(error) = done {
+        tell(format!("无法打开窗口：{error}"), cx);
     }
 }
 
@@ -213,7 +235,7 @@ pub fn may_quit(cx: &mut App) -> bool {
         .unwrap_or(true)
 }
 
-/// 托盘里点了退出：不用问时立即退出，否则问（见 [`may_quit`]）。
+/// 退出应用（托盘、安装更新）：不用问时立即退出，否则问（见 [`may_quit`]）。
 pub fn quit(cx: &mut App) {
     if may_quit(cx)
         && let Some(tasks) = tasks(cx)

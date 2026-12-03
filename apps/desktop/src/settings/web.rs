@@ -1,8 +1,7 @@
-//! 「网页视频」一组：yt-dlp 的组件（安装、版本与更新）、更新走的渠道、画质的取向、从哪个浏览器读登录信息。
+//! 「网页视频」一组：yt-dlp 的组件（安装、版本与更新）、更新走的渠道、从哪个浏览器读登录信息。
 
 use gpui_kit::{Context, Div, ParentElement as _, Styled as _, Task, div, px};
 use hs_dlx_app::WebState;
-use hs_dlx_app::web::Preference;
 use hs_dlx_app::ytdlp::{Browser, Channel, CookieSource, InstallProgress, Profile};
 use std::path::PathBuf;
 
@@ -17,7 +16,6 @@ pub(super) struct WebSettings {
     /// 组件此刻的状态，随服务里的变
     pub state: WebState,
     pub channel: Channel,
-    pub preference: Preference,
     /// 存着的：解析时从这个浏览器的这个用户资料读 Cookie；None 为不读
     pub browser: Option<CookieSource>,
     /// 点选着的浏览器：存着的，或点了、有多个用户资料、还没选资料的；None 为不读
@@ -111,7 +109,7 @@ impl SettingsView {
                 this.web.latest = Some(match result {
                     Ok(Ok(latest)) => Ok(latest),
                     Ok(Err(error)) => Err(error.to_string()),
-                    Err(join) => Err(format!("查的中途出错：{join}")),
+                    Err(join) => Err(format!("检查时出错：{join}")),
                 });
                 cx.notify();
             });
@@ -153,26 +151,15 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn pick_preference(&mut self, preference: Preference, cx: &mut Context<Self>) {
-        match self.tasks.read(cx).service().set_web_preference(preference) {
-            Ok(()) => {
-                self.web.preference = preference;
-                self.web.error = None;
-            }
-            Err(error) => self.web.error = Some(error.to_string()),
-        }
-        cx.notify();
-    }
-
     /// 组件一行：没装时安装，在装时为在下哪一样与进度，装好了为版本与查新版、更新。
     pub(super) fn render_web_components(&self, cx: &mut Context<Self>) -> Div {
         let line = div().flex().items_center().gap(px(8.));
         let state = match &self.web.state {
             WebState::Unavailable => {
-                line.child(widgets::field("这个平台上用不了网页视频的解析").flex_1())
+                line.child(widgets::field("此平台不支持解析网页视频").flex_1())
             }
             WebState::Missing | WebState::Failed(_) => {
-                line.child(widgets::field("没装").flex_1()).child(
+                line.child(widgets::field("未安装").flex_1()).child(
                     Button::new("web-install", "安装", Kind::Secondary)
                         .on_click(cx.listener(|this, _, _, cx| this.install_web(cx))),
                 )
@@ -184,20 +171,20 @@ impl SettingsView {
             WebState::Updating { version, progress } => installing(
                 line,
                 format!(
-                    "yt-dlp {version} · 在换版本：{}",
+                    "yt-dlp {version} · 正在更换版本：{}",
                     format::web_install(progress)
                 ),
                 progress,
                 cx,
             ),
-            WebState::Broken(_) => line.child(widgets::field("运行不了").flex_1()).child(
-                Button::new("web-install", "重装", Kind::Secondary)
+            WebState::Broken(_) => line.child(widgets::field("无法运行").flex_1()).child(
+                Button::new("web-install", "重新安装", Kind::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| this.install_web(cx))),
             ),
             WebState::Ready(version) | WebState::UpdateFailed { version, .. } => {
                 let line = line.child(widgets::field(format!("yt-dlp {version}")).flex_1());
                 match (&self.web.latest, &self.web.checking) {
-                    (_, Some(_)) => line.child(widgets::caption("在查…")),
+                    (_, Some(_)) => line.child(widgets::caption("正在检查…")),
                     (Some(Ok(Some(latest))), None) => {
                         let latest = latest.clone();
                         line.child(
@@ -209,39 +196,37 @@ impl SettingsView {
                     }
                     (Some(Ok(None)), None) => line.child(widgets::caption("已是最新")),
                     (None | Some(Err(_)), None) => line.child(
-                        Button::new("web-check", "查新版", Kind::Text)
+                        Button::new("web-check", "检查更新", Kind::Text)
                             .on_click(cx.listener(|this, _, _, cx| this.check_web(cx))),
                     ),
                 }
                 // 新版出了问题时换回更新前的
                 .children(self.web.previous.clone().map(|previous| {
-                    Button::new("web-rollback", format!("换回 {previous}"), Kind::Text)
+                    Button::new("web-rollback", format!("恢复到 {previous}"), Kind::Text)
                         .on_click(cx.listener(|this, _, _, cx| this.rollback_web(cx)))
                 }))
                 // 文件坏了而进程还起得来时解析报错，没有别的办法认出：由用户重装
                 .child(
-                    Button::new("web-reinstall", "重装", Kind::Text)
+                    Button::new("web-reinstall", "重新安装", Kind::Text)
                         .on_click(cx.listener(|this, _, _, cx| this.install_web(cx))),
                 )
             }
         };
         let failed = match (&self.web.state, &self.web.latest) {
-            (WebState::Failed(reason), _) => Some(format!("上次没装成：{reason}")),
-            (WebState::Broken(reason), _) => Some(format!("组件运行不了，要重装：{reason}")),
+            (WebState::Failed(reason), _) => Some(format!("上次安装失败：{reason}")),
+            (WebState::Broken(reason), _) => Some(format!("组件无法运行，需要重新安装：{reason}")),
             (WebState::UpdateFailed { reason, .. }, _) => Some(format!("上次{reason}")),
-            (_, Some(Err(reason))) => Some(format!("没查成：{reason}")),
+            (_, Some(Err(reason))) => Some(format!("检查失败：{reason}")),
             _ => None,
         };
         let auto_check = self
             .web
             .auto_check
             .as_ref()
-            .map(|reason| format!("自动查新版没成：{reason}"));
+            .map(|reason| format!("自动检查更新失败：{reason}"));
         row(
             "组件",
-            Some(
-                "要下载 yt-dlp，约 11 MB，之后有新版时自动更新（换回上一版后不再自动装换下的那一版）；Python 与 QuickJS-NG 随应用带",
-            ),
+            Some("yt-dlp 约 11 MB，安装后自动更新；恢复到上一版后，不再自动安装被替换的版本"),
             div()
                 .flex()
                 .flex_col()
@@ -280,7 +265,7 @@ impl SettingsView {
                         .child(chip("web-nightly", "每日构建", Channel::Nightly, cx)),
                 )
                 .child(widgets::caption(
-                    "稳定版约每月一版；网站改版后的修复先到每日构建。切换渠道后有比在用的更新的版本才换，不换回更旧的",
+                    "稳定版约每月更新一次，网站改版后的修复先进入每日构建；切换渠道不会降级",
                 )),
         )
     }
@@ -361,7 +346,7 @@ impl SettingsView {
         }
         let chips = choices.into_iter().map(|choice| {
             let (id, label) = match choice {
-                None => ("web-browser-none".to_owned(), "不读"),
+                None => ("web-browser-none".to_owned(), "不使用"),
                 Some(browser) => (format!("web-browser-{}", browser.code()), browser.label()),
             };
             widgets::chip(
@@ -373,17 +358,15 @@ impl SettingsView {
             )
         });
         let platform = if cfg!(target_os = "macos") {
-            "Chrome、Edge 等读时系统弹钥匙串的授权，点「允许」（解析进程重开后再弹一次；Firefox 不弹）；Safari 要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里打开 hs-dlx"
+            "读取 Chrome、Edge 等时，需要在系统的钥匙串提示中选择「允许」；Safari 需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中打开 hs-dlx"
         } else if cfg!(windows) {
-            "Chrome、Edge、Brave 把 Cookie 加密成了只有它们自己解得开的，读不了，不列出"
+            "Chrome、Edge、Brave 的 Cookie 由浏览器加密，无法读取，未列出"
         } else {
-            "Chrome 等的 Cookie 用系统的密钥环（GNOME 密钥环或 KWallet）解开，读时它要已解锁"
+            "读取 Chrome 等的 Cookie 时，系统密钥环（GNOME 密钥环或 KWallet）需要已解锁"
         };
         row(
             "登录信息",
-            Some(
-                "解析时从这个浏览器读你登录后的 Cookie，每次现读；用账号下载 YouTube 可能被暂时或永久封号",
-            ),
+            Some("解析时读取所选浏览器的 Cookie；用账号下载 YouTube 可能导致账号被暂时或永久封禁"),
             div()
                 .flex()
                 .flex_col()
@@ -408,7 +391,7 @@ impl SettingsView {
                         .gap(px(8.))
                         .child(disk_access::card(browser))
                         .child(widgets::caption(format!(
-                            "重开后回到这里再点 {}（现在{}）",
+                            "重新打开应用后再选择 {}（当前{}）",
                             browser.label(),
                             self.in_effect()
                         ))),
@@ -443,12 +426,12 @@ impl SettingsView {
         });
         let hint = match (gone, saved) {
             (Some(dir), _) => Some(format!(
-                "存着的用户资料 {} 已不在了：重选一个",
+                "所选的用户资料 {} 已不存在，请重新选择",
                 dir.display()
             )),
             (None, Some(_)) => None,
             (None, None) => Some(format!(
-                "{} 有多个用户资料：选你登录了要下载的网站的那个，选了才生效（现在{}）",
+                "{} 有多个用户资料，请选择已登录目标网站的一个（当前{}）",
                 browser.label(),
                 self.in_effect()
             )),
@@ -464,19 +447,19 @@ impl SettingsView {
         )
     }
 
-    /// 现在生效的读法，接在「现在」后面：不读，或读哪个浏览器的哪个用户资料。
+    /// 现在生效的读法，接在「当前」后面：不使用，或使用哪个浏览器的哪个用户资料。
     fn in_effect(&self) -> String {
         match &self.web.browser {
-            None => "不读".to_owned(),
+            None => "不使用".to_owned(),
             Some(CookieSource {
                 browser,
                 profile: None,
-            }) => format!("读 {}", browser.label()),
+            }) => format!("使用 {}", browser.label()),
             Some(CookieSource {
                 browser,
                 profile: Some(dir),
             }) => format!(
-                "读 {} 的 {}",
+                "使用 {} 的 {}",
                 browser.label(),
                 dir.file_name().map_or_else(
                     || dir.display().to_string(),
@@ -484,38 +467,6 @@ impl SettingsView {
                 )
             ),
         }
-    }
-
-    /// 画质一行：兼容优先与画质优先。
-    pub(super) fn render_web_preference(&self, cx: &mut Context<Self>) -> Div {
-        let chip =
-            |id: &'static str, label: &'static str, value: Preference, cx: &mut Context<Self>| {
-                widgets::chip(
-                    id,
-                    label,
-                    self.web.preference == value,
-                    Toward::Right,
-                    cx.listener(move |this, _, _, cx| this.pick_preference(value, cx)),
-                )
-            };
-        row(
-            "画质",
-            None,
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(chip("web-compatible", "兼容优先", Preference::Compatible, cx))
-                        .child(chip("web-quality", "画质优先", Preference::Quality, cx)),
-                )
-                .child(widgets::caption(
-                    "兼容优先：同一清晰度先选 H.264 + AAC，各平台自带的播放器都能放；画质优先多为 AV1 或 VP9",
-                )),
-        )
     }
 }
 

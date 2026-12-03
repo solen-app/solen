@@ -34,13 +34,13 @@ impl Shell {
         let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
             Ok(Proxy::System) => "网络跟随系统".to_owned(),
             Ok(Proxy::Direct) => "网络直连".to_owned(),
-            Ok(Proxy::Url(_)) => "网络经指定代理".to_owned(),
-            Err(reason) => format!("读不出网络设置：{reason}"),
+            Ok(Proxy::Url(_)) => "网络使用指定代理".to_owned(),
+            Err(reason) => format!("无法读取网络设置：{reason}"),
         };
         let pikpak = match &tasks.pikpak().user {
             Some(Ok(_)) => "PikPak 已登录".to_owned(),
             Some(Err(reason)) => reason.clone(),
-            None => "PikPak 没登录".to_owned(),
+            None => "PikPak 未登录".to_owned(),
         };
         let disc = stage::disc(
             point(px(center.0), px(center.1)),

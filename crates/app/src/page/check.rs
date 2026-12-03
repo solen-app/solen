@@ -60,7 +60,7 @@ pub(crate) async fn check(
             headers: Some(headers),
         },
         Err(_) => Check::Failed {
-            reason: format!("探测 {} 秒没有结果，已停下", PROBE_TIMEOUT.as_secs()),
+            reason: format!("检测超过 {} 秒没有结果，已停止", PROBE_TIMEOUT.as_secs()),
             headers: Some(headers),
         },
     };

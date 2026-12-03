@@ -12,7 +12,7 @@ use crate::widgets::{self, Button, Kind, Stat, Toward};
 /// 随安装包附上的第三方声明目录（打包时由 cargo-packager 当作资源放进，见 apps/desktop/Cargo.toml）：macOS 在
 /// `.app/Contents/Resources/LICENSES`，Windows 在程序旁的 `LICENSES`，Linux 在 `/usr/lib/<程序名>/LICENSES`（deb）。找不到（从源码直接运行）时为原因。
 fn installed_notices() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("找不到程序所在的位置：{error}"))?;
+    let exe = std::env::current_exe().map_err(|error| format!("无法确定程序的位置：{error}"))?;
     let beside = exe.parent().ok_or("程序没有所在的目录")?;
     let folder = if cfg!(target_os = "macos") {
         beside.join("../Resources/LICENSES")
@@ -91,7 +91,7 @@ impl SettingsView {
         let mut buttons: Vec<gpui_kit::AnyElement> = Vec::new();
         match &state {
             UpdateState::Idle => buttons.push(check(cx)),
-            UpdateState::Checking => lines.push(widgets::caption("正在查…").into_any_element()),
+            UpdateState::Checking => lines.push(widgets::caption("正在检查…").into_any_element()),
             UpdateState::Latest => {
                 lines.push(widgets::caption("已是最新").into_any_element());
                 buttons.push(check(cx));
@@ -105,7 +105,7 @@ impl SettingsView {
                     Some(package) => {
                         lines.push(
                             widgets::caption(format!(
-                                "下载 {}；装好后退出并打开新版本，运行中的任务会暂停，要在新版本里点继续",
+                                "下载 {}；安装时重启应用，运行中的任务会暂停，重启后需手动继续",
                                 crate::format::bytes(package.size)
                             ))
                             .into_any_element(),
@@ -113,7 +113,7 @@ impl SettingsView {
                         buttons.push(install("更新并重启", cx));
                     }
                     None => lines.push(
-                        widgets::caption("这个平台不能自动更新，到下载页下载新版本")
+                        widgets::caption("此平台不支持自动更新，请到下载页下载新版本")
                             .into_any_element(),
                     ),
                 }
@@ -132,20 +132,20 @@ impl SettingsView {
                 );
             }
             UpdateState::Installing(version) => {
-                lines.push(widgets::caption(format!("正在装 {version}")).into_any_element());
+                lines.push(widgets::caption(format!("正在安装 {version}")).into_any_element());
             }
             UpdateState::Installed(version) => {
                 lines.push(
                     widgets::caption(match (restarting, hs_dlx_app::INSTALLED_BEFORE_RESTART) {
                         (true, _) => format!("{version}：退出后打开新版本"),
-                        (false, true) => format!("{version} 已装好，重启后用新版本"),
-                        (false, false) => format!("{version} 已下载并验过：点「现在重启」时装上"),
+                        (false, true) => format!("{version} 已安装，重启后生效"),
+                        (false, false) => format!("{version} 已下载并校验，重启时安装"),
                     })
                     .into_any_element(),
                 );
                 if !restarting {
                     buttons.push(
-                        Button::new("update-restart", "现在重启", Kind::Primary)
+                        Button::new("update-restart", "立即重启", Kind::Primary)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.updates
                                     .update(cx, |updates, cx| updates.restart_now(cx));
@@ -162,9 +162,9 @@ impl SettingsView {
                 match release {
                     Some(release) => {
                         if release.package.is_some() {
-                            buttons.push(install("再试一次", cx));
+                            buttons.push(install("重试", cx));
                         }
-                        buttons.push(page(&release.page, "到下载页下载", cx));
+                        buttons.push(page(&release.page, "前往下载页", cx));
                     }
                     None => buttons.push(check(cx)),
                 }
@@ -172,7 +172,7 @@ impl SettingsView {
         }
         row(
             "更新",
-            Some("经「下载」里设的代理查 GitHub 上的新版本"),
+            Some("从 GitHub 检查，使用「下载」中的代理设置"),
             div()
                 .flex()
                 .flex_col()

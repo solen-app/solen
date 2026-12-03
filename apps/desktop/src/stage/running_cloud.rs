@@ -10,7 +10,7 @@ use crate::widgets::Stat;
 use crate::{format, theme};
 
 /// 云离线的各步。
-pub(super) const STAGES: [&str; 5] = ["提交", "网盘下载", "列文件", "取回", "校验"];
+pub(super) const STAGES: [&str; 5] = ["提交", "网盘下载", "读取文件列表", "取回", "校验"];
 
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let speed = row.rate.bytes_per_second(around.now);
@@ -46,13 +46,11 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             (Some(CloudProgress::Remote { phase, percent }), _) => {
                 let share = f32::from(*percent) / 100.;
                 let (state, color, line) = match phase {
-                    CloudPhase::Queued => ("网盘排队", dim(), "PikPak 收下了，在排队"),
-                    CloudPhase::Running => ("网盘在下", dim(), "PikPak 在下，下完后取回本机"),
+                    CloudPhase::Queued => ("网盘排队", dim(), "PikPak 已接受，正在排队"),
+                    CloudPhase::Running => ("网盘下载中", dim(), "PikPak 正在下载，完成后取回本机"),
                     CloudPhase::Paused => {
-                        notes.push(Note::warn(
-                            "在 PikPak 的网页或 App 里被暂停了，恢复后才接着下",
-                        ));
-                        ("网盘暂停", theme::warn(), "等你在 PikPak 里恢复")
+                        notes.push(Note::warn("已在 PikPak 中暂停，恢复后继续"));
+                        ("网盘已暂停", theme::warn(), "请在 PikPak 中恢复")
                     }
                 };
                 (
@@ -66,10 +64,10 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 )
             }
             (Some(CloudProgress::Listing), _) => (
-                "列文件",
+                "读取文件列表",
                 tone(),
                 Big::none(),
-                "PikPak 下完了，列出文件".to_owned(),
+                "PikPak 下载完成，读取文件列表".to_owned(),
                 0.,
                 2,
                 Vec::new(),
@@ -78,7 +76,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 "取回中",
                 tone(),
                 Big::percent(fraction),
-                format!("网盘上删了 {}，跳过", output.display()),
+                format!("{} 已从网盘删除，跳过", output.display()),
                 fraction,
                 3,
                 Vec::new(),

@@ -210,7 +210,7 @@ impl ProxyEditor {
         let host = self.host.read(cx).value().trim().to_owned();
         let port = self.port.read(cx).value().trim().to_owned();
         let Ok(port) = port.parse::<u16>() else {
-            self.error = Some("端口要是 1 到 65535 之间的数".to_owned());
+            self.error = Some("端口应为 1 到 65535 之间的整数".to_owned());
             cx.notify();
             return;
         };
@@ -250,7 +250,7 @@ impl ProxyEditor {
                         this.error = Some(ProxyProbeError::LoginNeeded.to_string());
                     }
                     Ok(Err(error)) => this.error = Some(error.to_string()),
-                    Err(error) => this.error = Some(format!("核对代理的任务没做完：{error}")),
+                    Err(error) => this.error = Some(format!("检测代理时出错：{error}")),
                 }
                 cx.notify();
             });
@@ -281,12 +281,12 @@ fn written(scheme: &str, host: &str, port: u16, login: Option<&ProxyLogin>) -> R
         host.to_owned()
     };
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}"))
-        .map_err(|error| format!("{host}:{port} 不是主机与端口：{error}"))?;
+        .map_err(|error| format!("{host}:{port} 不是有效的主机与端口：{error}"))?;
     if let Some(login) = login {
         url.set_username(&login.username)
-            .map_err(|()| "这个地址设不了用户名".to_owned())?;
+            .map_err(|()| "此地址不支持用户名".to_owned())?;
         url.set_password(Some(&login.password))
-            .map_err(|()| "这个地址设不了密码".to_owned())?;
+            .map_err(|()| "此地址不支持密码".to_owned())?;
     }
     Ok(url)
 }
@@ -308,7 +308,7 @@ impl Render for ProxyEditor {
             .child(
                 Button::new(
                     "save-proxy",
-                    if busy { "在核对…" } else { "保存" },
+                    if busy { "正在检测…" } else { "保存" },
                     Kind::Primary,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -364,7 +364,7 @@ impl Render for ProxyEditor {
                 .child(field(&self.password).flex_1())
         } else {
             div().flex().child(
-                Button::new("proxy-login", "要用户名与密码", Kind::Text).on_click(cx.listener(
+                Button::new("proxy-login", "需要用户名与密码", Kind::Text).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.login = true;
                         cx.notify();

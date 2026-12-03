@@ -1,9 +1,8 @@
 // 窗口的背景：日冕（深色圆盘边缘的光，光丝向外放射、缓缓流动）。只有一段弧被点亮（从起点顺时针到进度），弧前端可以有
-// 一颗亮点，没点亮的一段只剩一圈暗的边；一块面板里光从朝圆盘的那条竖边按指数漫进去。坐标是像素，原点在左上。输出已做
-// 色调映射与 sRGB 编码，不透明。
+// 一颗亮点，没点亮的一段只剩一圈暗的边。坐标是像素，原点在左上。输出已做色调映射与 sRGB 编码，不透明。
 
 struct Params {
-    // 宽、高（像素）、每个逻辑点几个像素、光芒在一个循环里走到哪（0 到 1）
+    // 宽、高（像素）、不用、光芒在一个循环里走到哪（0 到 1）
     size: vec4f,
     // 圆盘中心 x、y 与半径（像素），整体强度（0 到 1）
     disc: vec4f,
@@ -16,17 +15,11 @@ struct Params {
     core: vec4f,
     // 底色（sRGB 编码的 0 到 1；w 不用）：画面不比它暗
     ground: vec4f,
-    // 面板：左、上、右、下（像素）
-    panel: vec4f,
-    // 有没有面板（0 或 1）、面板的圆角半径（像素）
-    shape: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 
 const TAU: f32 = 6.2831853;
-// 光漫进面板的深度（逻辑点）
-const SPILL: f32 = 85.0;
 
 @vertex
 fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -70,28 +63,9 @@ fn aces(x: vec3f) -> vec3f {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
 }
 
-// 点 p 到圆角矩形 rect（左、上、右、下）边上的有符号距离，里面为负
-fn rounded(p: vec2f, rect: vec4f, radius: f32) -> f32 {
-    let center = (rect.xy + rect.zw) * 0.5;
-    let q = abs(p - center) - (rect.zw - rect.xy) * 0.5 + radius;
-    return length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
-
-// 点 p 离面板 rect 朝圆盘（中心横坐标 toward）的那条竖边多远；圆盘的横坐标落在面板里时取近的那条
-fn depth(p: vec2f, rect: vec4f, toward: f32) -> f32 {
-    if (toward >= rect.z) {
-        return rect.z - p.x;
-    }
-    if (toward <= rect.x) {
-        return p.x - rect.x;
-    }
-    return min(p.x - rect.x, rect.z - p.x);
-}
-
 @fragment
 fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = position.xy;
-    let scale = params.size.z;
     let phase = params.size.w;
     let center = params.disc.xy;
     let radius = params.disc.z;
@@ -144,13 +118,6 @@ fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     hdr *= smoothstep(-0.01, 0.0, d) * strength;
 
-    // 面板里光从朝圆盘的那条竖边漫进去；边上一个像素过渡
-    if (params.shape.x > 0.5) {
-        let rect = params.panel;
-        let cover = clamp(0.5 - rounded(p, rect, params.shape.y), 0.0, 1.0);
-        let spill = exp(-max(depth(p, rect, center.x), 0.0) / (SPILL * scale));
-        hdr *= mix(1.0, spill, cover);
-    }
     var color = pow(aces(hdr), vec3f(1.0 / 2.2));
 
     // 胶片颗粒

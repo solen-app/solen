@@ -85,7 +85,7 @@ pub fn build(
         }
     };
     let webview = WebView::build(builder, url.as_str(), proxy, on_event, window, cx)
-        .map_err(|error| format!("建不出网页：{error}"))?;
+        .map_err(|error| format!("无法创建网页：{error}"))?;
     Ok(Built {
         webview: cx.new(|_| webview),
         inbox,
