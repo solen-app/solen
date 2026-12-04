@@ -110,6 +110,9 @@ pub enum Answer {
     OpenPage {},
     Found {},
     Install {},
+    SkipInstall {},
+    LoggedIn {},
+    SkipLogin {},
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -151,6 +154,7 @@ pub enum Action {
     SwitchToHls,
     SwitchToMatroska,
     Offload,
+    OpenPage,
 }
 
 #[derive(Debug, Deserialize)]

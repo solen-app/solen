@@ -35,6 +35,7 @@ pub(super) fn scene(row: &Row, state: &WebState) -> Scene {
         None,
         vec![
             DISCARD,
+            Act::SkipInstall,
             Act::Start {
                 label: if again {
                     "重新安装并继续"

@@ -9,7 +9,8 @@ use std::time::Duration;
 use axum::response::{Html, IntoResponse as _, Response};
 use axum::routing::get;
 use hs_dlx_ytdlp::{
-    Browser, Cookie, CookieSource, ExtractError, Extractor, Installed, Protocol, Request, Track,
+    Browser, Claim, Cookie, CookieSource, ExtractError, Extractor, Installed, Protocol, Request,
+    Track,
 };
 use hs_m3u8_core::{CancellationToken, Proxy, Url};
 use tokio::sync::Notify;
@@ -314,6 +315,52 @@ async fn cancelling_returns_at_once() {
         .await
         .unwrap_err();
     assert_eq!(error, ExtractError::Cancelled);
+}
+
+/// 查认领不发请求、不等解析：两个解析都卡在不回应的网页上时照样随即回；换组件（关上名额）之后报正在换。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_is_answered_while_every_worker_is_resolving() {
+    let (installed, cache) = installed("claim");
+    let (hit, hangs) = (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0)));
+    let base = start(hit.clone(), hangs.clone()).await;
+    let extractor = Arc::new(Extractor::new(installed, cache, Duration::from_secs(60)));
+    let cancel = CancellationToken::new();
+    let hanging: Vec<_> = (0..hs_dlx_ytdlp::WORKERS)
+        .map(|_| {
+            let (extractor, request, cancel) =
+                (extractor.clone(), request(&base, "hang"), cancel.clone());
+            tokio::spawn(async move { extractor.extract(&request, &Proxy::Direct, &cancel).await })
+        })
+        .collect();
+    while hangs.load(Ordering::SeqCst) < hs_dlx_ytdlp::WORKERS {
+        hit.notified().await;
+    }
+    let claim = |url: &str| {
+        let (extractor, url) = (extractor.clone(), Url::parse(url).unwrap());
+        async move { extractor.claim(&url, &CancellationToken::new()).await }
+    };
+    assert_eq!(
+        claim("https://www.youtube.com/watch?v=dQw4w9WgXcQ").await,
+        Ok(Claim::Dedicated)
+    );
+    assert_eq!(
+        claim("https://open.spotify.com/track/x").await,
+        Ok(Claim::Drm)
+    );
+    assert_eq!(
+        claim(base.join("video").unwrap().as_str()).await,
+        Ok(Claim::None)
+    );
+    cancel.cancel();
+    for task in hanging {
+        assert_eq!(task.await.unwrap().unwrap_err(), ExtractError::Cancelled);
+    }
+    extractor.wait_idle().await;
+    extractor.stop_workers().await;
+    assert_eq!(
+        claim("https://www.youtube.com/watch?v=dQw4w9WgXcQ").await,
+        Err(ExtractError::Replacing)
+    );
 }
 
 /// 多个同时来的解析共用至多两个进程，各自拿到自己的结果。

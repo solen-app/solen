@@ -40,6 +40,7 @@ impl Shell {
                 .size(Size::Large)
                 .when_some(detail.clone(), |button, detail| button.detail(detail))
                 .disabled(!ready),
+            Act::SkipInstall => Button::new("skip-install", "不安装", Kind::Secondary),
             Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text),
             Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary).size(Size::Large),
         };
@@ -67,6 +68,10 @@ impl Shell {
             }
             Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
             Act::Start { .. } => self.start_chosen(id, cx),
+            Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
+                // 没成时原因已提示
+                let _chosen = tasks.choose(id, Answer::SkipInstall, cx);
+            }),
             Act::OpenPage => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::OpenPage, cx);
@@ -144,7 +149,9 @@ impl Shell {
             Action::Resume => ("resume", resume_label(failed, row.task.write_only)),
             Action::OpenFolder => ("open-folder", "打开保存目录"),
             Action::LogIn => ("log-in", "重新登录 PikPak"),
+            Action::OpenPage => ("open-login", "在网页中登录"),
             Action::LocalTorrent => ("local-torrent", "改用本机 BT"),
+            Action::Pause if row.logging_in() => ("pause", "取消登录"),
             Action::Pause => ("pause", "暂停"),
             Action::Stop => {
                 detail = recorded();
@@ -189,6 +196,7 @@ impl Shell {
             Action::Resume => self.resume(id, cx),
             Action::OpenFolder => cx.open_with_system(&folder(spec)),
             Action::LogIn => self.log_in_pikpak(window, cx),
+            Action::OpenPage => self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx)),
             Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
             Action::Pause => self.tasks.read(cx).pause(id),
             Action::Stop => self.tasks.read(cx).stop(id),

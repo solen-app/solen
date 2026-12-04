@@ -174,13 +174,20 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
                 unreachable!("还没定下的任务只在准备、等用户、暂停与失败里，定下了才运行")
             }
         },
+        Status::Failed(_) if row.logging_in() => match &row.preparation {
+            Some(Stage::Asking(offer @ (Offer::Page(_) | Offer::Browsing(_)))) => {
+                page::folded(row, offer)
+            }
+            Some(Stage::Working(step)) => page::logging_in(row, Some(step)),
+            Some(Stage::Asking(_)) | None => page::logging_in(row, None),
+        },
         Status::Paused | Status::Failed(_) | Status::DiscardUnfinished => {
             stopped::scene(row, around)
         }
         Status::Done if row.task.seeding => done::seeding(row, around),
         Status::Done => done::scene(row, around),
     };
-    if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
+    if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) && offer(row).is_none() {
         scene.acts = planned(row);
     }
     if row.discarding {
@@ -202,10 +209,12 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
     scene
 }
 
-/// 停下等用户的任务的可选项；不在等用户、或可选项已不在（重开应用后、网页被关掉）时为 None。
+/// 停下等用户的任务的可选项；不在等用户、或可选项已不在（重开应用后、网页被关掉）时为 None。定下的任务到网页里
+/// 登录、登录用的网页开着时（状态是失败）也有。
 pub fn offer(row: &Row) -> Option<&Offer> {
     match (&row.task.status, &row.preparation) {
         (Status::Waiting(_), Some(Stage::Asking(offer))) => Some(offer),
+        (Status::Failed(_), Some(Stage::Asking(offer))) if row.logging_in() => Some(offer),
         _ => None,
     }
 }

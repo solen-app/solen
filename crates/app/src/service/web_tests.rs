@@ -2,21 +2,26 @@
 //! `0`、`1` 的两个格式）跑完整流程，准备时不解析这种网页，测试
 //! 由 [`create`] 给出选好的画质。组件的下载与安装见 crates/ytdlp 的测试。符号链接只在类 Unix 系统上建。
 
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hs_dlx_ytdlp::{Bundle, Bundled, ExtractError, FormatKey, Sources, Track};
 use hs_m3u8_core::Url;
 use tokio::sync::mpsc;
 
 use super::prepare::Entry;
-use super::{Event, Offer, Service, Stage, Step, WebConfig, WebState, lock};
+use super::{Answer, Event, Offer, Service, Stage, Step, WebConfig, WebState, lock};
+use crate::page::{Page, PageEvent, PageHost, PageSession};
 use crate::store::{self, NewPending};
 use crate::task::{Draft, DraftKind};
 use crate::web::Container;
-use crate::{Ask, Error, FailureKind, Status, Store, TaskId, TorrentNetwork};
+use crate::{
+    Action, Ask, Error, Failure, FailureKind, PagePace, Status, Store, TaskId, TorrentNetwork,
+};
 
 fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("hs-dlx-web-tests").join(name);
@@ -525,35 +530,43 @@ fn a_stopped_task_reports_what_it_has_saved() {
     );
 }
 
-/// 粘贴网页地址：认出是网页后交给 yt-dlp 解析（步骤报出来）；只有通用解析器认得的以「回的是网页」失败，任务还没
-/// 定下。组件没装时停下等用户同意安装，可选项是组件的状态。
+/// 粘贴网页地址：先查认领。没有插件认领的（本地网页只有通用解析器认得）不交给 yt-dlp，自己取到的是网页即到内置
+/// 网页里找流——这里没有网页宿主，以「返回的是网页」失败，任务还没定下。标为 DRM 的网站不发请求即以不支持失败。
+/// 组件没装时查不了认领：取到的是网页即停下等用户同意安装，可选项是组件的状态；不安装的照没人认领往下走。
 #[test]
-fn a_pasted_page_goes_to_the_resolver_or_waits_for_the_components() {
+fn a_pasted_page_is_claimed_before_it_is_fetched() {
     let dir = test_dir("paste");
     let root = dir.join("components");
     lay_out(&root);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = runtime.block_on(start_page());
     let page = base.join("page").unwrap();
+    let paste = |service: &Service, text: &str, dir: &Path| {
+        let mut pasted = runtime
+            .block_on(service.paste(text, &dir.join("out"), 1))
+            .unwrap();
+        pasted.remove(0).unwrap().id
+    };
+    let failed = |status: Status| match status {
+        Status::Failed(failure) => (failure.kind, failure.message),
+        other => panic!("应当失败：{other:?}"),
+    };
     {
         let (service, mut events) = with_events(&dir, root);
         assert_eq!(
             *service.web_state().borrow(),
             WebState::Ready("dev".to_owned())
         );
-        let mut pasted = runtime
-            .block_on(service.paste(page.as_str(), &dir.join("out"), 1))
-            .unwrap();
-        let id = pasted.remove(0).unwrap().id;
+        let id = paste(&service, page.as_str(), &dir);
         let (resolving, status) = runtime.block_on(async {
             let mut resolving = false;
             loop {
                 match events.recv().await.unwrap() {
                     Event::Stage { id: at, stage } if at == id => {
-                        resolving |= stage.as_deref()
-                            == Some(&Stage::Working(Step::Resolving {
-                                plugin: "yt-dlp".to_owned(),
-                            }));
+                        resolving |= matches!(
+                            stage.as_deref(),
+                            Some(Stage::Working(Step::Resolving { .. }))
+                        );
                     }
                     Event::Ended { id: at, status, .. } if at == id => {
                         return (resolving, status);
@@ -562,20 +575,21 @@ fn a_pasted_page_goes_to_the_resolver_or_waits_for_the_components() {
                 }
             }
         });
-        assert!(resolving, "解析的步骤没报出来");
-        assert!(
-            matches!(&status, Status::Failed(failure) if failure.kind == FailureKind::Malformed),
-            "{status:?}"
-        );
+        assert!(!resolving, "没有插件认领的网址不该交给插件解析");
+        let (kind, message) = failed(status);
+        assert_eq!(kind, FailureKind::Malformed);
+        assert!(message.contains("没有内置网页"), "{message}");
         assert!(service.task(id).unwrap().spec.pending().is_some());
+
+        let drm = paste(&service, "https://open.spotify.com/track/x", &dir);
+        let (kind, message) = failed(runtime.block_on(ended(&mut events, drm)));
+        assert_eq!(kind, FailureKind::Unsupported);
+        assert!(message.contains("DRM"), "{message}");
     }
 
     let dir = test_dir("paste-missing");
     let (service, mut events) = with_events(&dir, dir.join("components"));
-    let mut pasted = runtime
-        .block_on(service.paste(page.as_str(), &dir.join("out"), 1))
-        .unwrap();
-    let id = pasted.remove(0).unwrap().id;
+    let id = paste(&service, page.as_str(), &dir);
     assert_eq!(
         runtime.block_on(ended(&mut events, id)),
         Status::Waiting(Ask::Components)
@@ -584,5 +598,193 @@ fn a_pasted_page_goes_to_the_resolver_or_waits_for_the_components() {
         service.stage(id).unwrap(),
         Some(Stage::Asking(Offer::Components(WebState::Missing)))
     );
+    service.choose(id, Answer::SkipInstall).unwrap();
+    let (kind, message) = failed(runtime.block_on(ended(&mut events, id)));
+    assert_eq!(kind, FailureKind::Malformed);
+    assert!(message.contains("没有内置网页"), "{message}");
+    assert_eq!(*service.web_state().borrow(), WebState::Missing);
     runtime.block_on(service.discard(id)).unwrap().unwrap();
+}
+
+/// 登录用的假宿主：开网页只是记下来；网页引擎里的 Cookie 由测试给。
+struct LoginHost {
+    /// 开着的网页各自的事件发送端
+    pages: Mutex<Vec<mpsc::UnboundedSender<PageEvent>>>,
+    /// 开着几个网页
+    open: Arc<AtomicUsize>,
+    cookies: Vec<crate::page::Cookie>,
+}
+
+struct LoginPage {
+    open: Arc<AtomicUsize>,
+    cookies: Vec<crate::page::Cookie>,
+}
+
+impl PageHost for LoginHost {
+    fn open(&self, _: TaskId, _: &Url, _: &hs_m3u8_core::Proxy) -> Option<PageSession> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        lock(&self.pages).push(events);
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Some(PageSession {
+            events: receiver,
+            page: Box::new(LoginPage {
+                open: self.open.clone(),
+                cookies: self.cookies.clone(),
+            }),
+        })
+    }
+}
+
+impl Page for LoginPage {
+    fn cookies(
+        &self,
+        _: &Url,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::page::Cookie>, String>> + Send>> {
+        let cookies = self.cookies.clone();
+        Box::pin(async move { Ok(cookies) })
+    }
+}
+
+impl Drop for LoginPage {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 等到任务 `id` 的 [`Event::Stage`] 为 `wanted`。
+async fn staged(events: &mut mpsc::UnboundedReceiver<Event>, id: TaskId, wanted: Option<&Stage>) {
+    loop {
+        match events.recv().await.expect("服务还在，事件通道不会关闭") {
+            Event::Stage { id: at, stage } if at == id && stage.as_deref() == wanted => return,
+            _ => {}
+        }
+    }
+}
+
+/// 定下的网页视频任务以要登录失败之后到网页里登录：经名额开网页、报出网页开着，任务的状态仍是失败，这期间只能
+/// 放弃、继续报在运行。不登录了：网页关掉，任务照旧。登录好了：网页引擎里的 Cookie 并进任务的请求头（同名的换成新
+/// 的），网页关掉，任务随即继续、下完。
+#[test]
+fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
+    use axum::http::StatusCode;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    let dir = test_dir("login");
+    let root = dir.join("components");
+    lay_out(&root);
+    let (service, mut events) = with_events(&dir, root);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // `/a.ts` 在放行之前回 403：没登录时直链被拒的样子
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let base = runtime.block_on(async {
+        let (a, _) = samples();
+        let gate = allowed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/page",
+                get(|| async {
+                    Html(
+                        "<html><head><title>两路</title></head><body><video>\
+                         <source src=\"/a.ts\" type=\"video/mp2t\"></video></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/a.ts",
+                get(move || async move {
+                    if gate.load(Ordering::SeqCst) {
+                        a.clone().into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+    let folder = dir.join("out");
+    let mut draft = web_draft(
+        &base,
+        folder.clone(),
+        Some(key("0")),
+        None,
+        Container::Original,
+        "ts",
+    );
+    draft.headers = vec![("Cookie".to_owned(), "sid=old; theme=dark".to_owned())];
+    let id = create(&service, draft);
+    assert!(matches!(
+        runtime.block_on(ended(&mut events, id)),
+        Status::Failed(_)
+    ));
+    // 真实的网站由 yt-dlp 报要登录；本地网页报不出，这里把失败改记成它
+    let login = Status::Failed(Failure {
+        kind: FailureKind::WebLogin,
+        message: "网站要求登录".to_owned(),
+    });
+    let shared = &service.handle.shared;
+    shared
+        .write(|tx| store::set_status(tx, id, &login))
+        .unwrap();
+    // 没有网页宿主：没有「到网页里登录」，也开不了
+    assert!(
+        !service
+            .actions(id)
+            .unwrap()
+            .actions
+            .contains(&Action::OpenPage)
+    );
+    assert!(matches!(service.open_page(id), Err(Error::InvalidInput(_))));
+
+    let cookie = |name: &str, value: &str| crate::page::Cookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        cross_site: false,
+    };
+    let open = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(LoginHost {
+        pages: Mutex::new(Vec::new()),
+        open: open.clone(),
+        cookies: vec![cookie("sid", "new"), cookie("token", "t")],
+    });
+    service.set_page_host(host.clone(), PagePace::default());
+    assert_eq!(service.actions(id).unwrap().actions[0], Action::OpenPage);
+    let asking = Stage::Asking(Offer::Page(crate::PageAsk::Login));
+
+    // 不登录了：网页关掉，任务照旧是要登录的失败
+    service.open_page(id).unwrap();
+    runtime.block_on(staged(&mut events, id, Some(&asking)));
+    assert_eq!(open.load(Ordering::SeqCst), 1);
+    assert_eq!(service.task(id).unwrap().status, login);
+    assert_eq!(
+        service.actions(id).unwrap().actions,
+        [Action::Pause, Action::Discard]
+    );
+    assert!(matches!(service.resume(id), Err(Error::Running(_))));
+    assert!(matches!(
+        service.choose(id, Answer::Headers(Vec::new())),
+        Err(Error::InvalidInput(_))
+    ));
+    service.choose(id, Answer::SkipLogin).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, id)), login);
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+    assert_eq!(service.stage(id).unwrap(), None);
+
+    // 登录好了：Cookie 并进请求头，任务继续、下完
+    service.open_page(id).unwrap();
+    runtime.block_on(staged(&mut events, id, Some(&asking)));
+    allowed.store(true, Ordering::SeqCst);
+    service.choose(id, Answer::LoggedIn).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        service.task(id).unwrap().spec.headers,
+        [(
+            "Cookie".to_owned(),
+            "sid=new; theme=dark; token=t".to_owned()
+        )]
+    );
+    assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
 }

@@ -19,6 +19,8 @@ pub enum Act {
         detail: Option<String>,
         ready: bool,
     },
+    /// 不安装插件，改到网页里找流
+    SkipInstall,
     /// 从选流打开网页，由用户在里面找
     OpenPage,
     /// 再打开用户收起了的网页
@@ -43,6 +45,9 @@ pub(super) fn planned(row: &Row) -> Vec<Act> {
         Situation {
             recording: row.recording(),
             offered: false,
+            logging_in: row.logging_in(),
+            // 应用启动时即注册了网页宿主
+            pages: true,
         },
     )
     .actions;

@@ -1,6 +1,6 @@
 //! 任务失败的种类：把核心的错误与网页视频的解析错误翻译成界面要分开处理的几类，随失败的状态存进存储。
 
-use hs_dlx_ytdlp::ExtractError;
+use hs_dlx_ytdlp::{ConnectionFault, ExtractError};
 use hs_m3u8_core::remux::Error as RemuxError;
 use hs_m3u8_core::{
     Error as CoreError, FetchFailure, HttpErrorKind, RefreshReason, StallReason, Unsupported,
@@ -24,11 +24,87 @@ impl Failure {
         }
     }
 
-    /// 网页视频解析（或交回 yt-dlp 下载）报的错误。
+    /// 网页视频解析（或交回 yt-dlp 下载）报的错误；连接失败认得出细类的按走的是直连还是代理写说明。
     pub fn of_extract(error: &ExtractError) -> Failure {
+        let message = match error {
+            ExtractError::Connection {
+                fault,
+                direct,
+                detail,
+            } => Connection::from(*fault).explain(*direct, detail),
+            _ => error.to_string(),
+        };
         Failure {
             kind: FailureKind::of_extract(error),
-            message: error.to_string(),
+            message,
+        }
+    }
+
+    /// 准备时自己取任务的地址（认它是什么）报的错误：连接失败的照 [`Connection::explain`] 写说明，`direct` 为这次
+    /// 没走代理；其余同 [`Failure::of`]。
+    pub(crate) fn of_identify(error: &CoreError, direct: bool) -> Failure {
+        let failure = Failure::of(error);
+        let fault = match error {
+            CoreError::Http {
+                kind: HttpErrorKind::Connect(_) | HttpErrorKind::Timeout,
+                ..
+            } => Connection::Unreachable,
+            CoreError::Http {
+                kind: HttpErrorKind::Proxy(_),
+                ..
+            } => Connection::Proxy,
+            _ => return failure,
+        };
+        Failure {
+            kind: failure.kind,
+            message: fault.explain(direct, &failure.message),
+        }
+    }
+}
+
+/// 连接失败的细类：自己取地址的错误与插件报的都归到这几种，怎么办的说明只在 [`Connection::explain`] 写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Connection {
+    /// 连上后被中断
+    Reset,
+    /// 连接没建成：连不上、超时
+    Unreachable,
+    /// 代理拒绝或要认证
+    Proxy,
+}
+
+impl From<ConnectionFault> for Connection {
+    fn from(fault: ConnectionFault) -> Connection {
+        match fault {
+            ConnectionFault::Reset => Connection::Reset,
+            ConnectionFault::Unreachable => Connection::Unreachable,
+            ConnectionFault::Proxy => Connection::Proxy,
+        }
+    }
+}
+
+impl Connection {
+    /// 给用户看的说明：`detail` 为底层的原文，`direct` 为这次没走代理。直连时被中断或连不上多为网站在本地网络被
+    /// 拦截，写改用代理；经代理时多为这个出口连不上网站或被它拦截，写换节点。经 SOCKS 代理时，代理本身连不上与节点
+    /// 连不上网站分不出；直连时的代理出错只能是网站或中间设备回的 407，照原文。
+    pub(crate) fn explain(self, direct: bool, detail: &str) -> String {
+        match (self, direct) {
+            (Connection::Reset, true) => format!(
+                "直连时连接被中断，多为该网站在本地网络被拦截：请改用代理后重试（{detail}）"
+            ),
+            (Connection::Reset, false) => format!(
+                "经代理时连接被中断：代理的出口可能被该网站拦截，请更换节点或改为直连后重试（{detail}）"
+            ),
+            (Connection::Unreachable, true) => {
+                format!("直连无法连接，多为该网站在本地网络被拦截：请改用代理后重试（{detail}）")
+            }
+            (Connection::Unreachable, false) => format!(
+                "经代理无法连接：代理的节点可能无法访问该网站，请更换节点或改为直连后重试；代理不在本机时也可能是代理本身无法连接（{detail}）"
+            ),
+            (Connection::Proxy, true) => detail.to_owned(),
+            (Connection::Proxy, false) => format!(
+                "代理出错：请确认代理已启动、端口正确，需要认证的代理请在设置中填写用户名与密码；代理正常时多为它的节点无法访问该网站，请更换节点或改为直连后重试（{detail}）"
+            ),
         }
     }
 }
@@ -222,7 +298,9 @@ impl FailureKind {
             ExtractError::RateLimited(_) => FailureKind::Status(429),
             ExtractError::Blocked(_) => FailureKind::WebBlocked,
             ExtractError::Cookies(_) => FailureKind::WebCookies,
-            ExtractError::Network(_) | ExtractError::TimedOut(_) => FailureKind::Network,
+            ExtractError::Network(_)
+            | ExtractError::Connection { .. }
+            | ExtractError::TimedOut(_) => FailureKind::Network,
             ExtractError::Broken(_) => FailureKind::WebComponents,
             ExtractError::Disk(_) => FailureKind::Disk,
             // 解析器认不出了、yt-dlp 内部出错：多为网站改版，要更新 yt-dlp
@@ -577,6 +655,38 @@ mod tests {
             problem: WorkDirProblem::Unaligned { track: 1 },
         };
         assert_eq!(FailureKind::of(&unaligned), FailureKind::SourceChanged);
+    }
+
+    /// 连接失败的说明按走没走代理写怎么办：自己取地址连不上、超时的，与解析时认出细类的同一套。
+    #[test]
+    fn connection_failures_say_what_to_change_by_the_route() {
+        let refused = http(HttpErrorKind::Connect("connection refused".to_owned()));
+        let direct = Failure::of_identify(&refused, true);
+        assert_eq!(direct.kind, FailureKind::Network);
+        assert!(direct.message.contains("改用代理"), "{}", direct.message);
+        assert!(direct.message.contains("connection refused"));
+        let proxied = Failure::of_identify(&http(HttpErrorKind::Timeout), false);
+        assert!(proxied.message.contains("更换节点"), "{}", proxied.message);
+        // 别的错误照原样
+        let missing = http(HttpErrorKind::Status(404));
+        assert_eq!(Failure::of_identify(&missing, true), Failure::of(&missing));
+        let reset = Failure::of_extract(&ExtractError::Connection {
+            fault: ConnectionFault::Reset,
+            direct: true,
+            detail: "EOF".to_owned(),
+        });
+        assert_eq!(reset.kind, FailureKind::Network);
+        assert!(reset.message.contains("改用代理") && reset.message.contains("EOF"));
+        let rejected = ExtractError::Connection {
+            fault: ConnectionFault::Proxy,
+            direct: false,
+            detail: "407".to_owned(),
+        };
+        assert!(
+            Failure::of_extract(&rejected)
+                .message
+                .contains("用户名与密码")
+        );
     }
 
     #[test]

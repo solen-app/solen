@@ -20,6 +20,7 @@ pub use self::check::COOKIE_TIMEOUT;
 pub(crate) use self::check::{check, document_headers};
 pub(crate) use self::found::drop_parts;
 pub use self::found::{Check, Found};
+pub(crate) use self::request::merge_cookies;
 pub use self::request::{Cookie, Stream, cookie_header};
 use crate::TaskId;
 

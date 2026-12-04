@@ -96,6 +96,44 @@ pub fn cookie_header(cookies: &[Cookie]) -> Option<(String, String)> {
     cookie_pairs(&writable)
 }
 
+/// 把网页引擎里的 `cookies`（登录之后发往任务网址的）并进请求头 `own`：`own` 里已有的 Cookie 与它们按名字合并（同名
+/// 的换成新的值、位置不变，新的接在后面），合成一个 Cookie 请求头接在别的请求头之后。`cookies` 里放不进请求头的、
+/// 带制表符的跳过（同 [`cookie_header`]）；合并后一条都没有时不带 Cookie 请求头。
+pub(crate) fn merge_cookies(own: &[(String, String)], cookies: &[Cookie]) -> Vec<(String, String)> {
+    let is_cookie = |name: &str| name.eq_ignore_ascii_case("cookie");
+    let mut pairs: Vec<(String, String)> = own
+        .iter()
+        .filter(|(name, _)| is_cookie(name))
+        .flat_map(|(_, value)| value.split(';'))
+        .filter_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+        })
+        .collect();
+    let writable = cookies.iter().filter(|cookie| {
+        !cookie.name.contains('\t') && !cookie.value.contains('\t') && pair(cookie).is_some()
+    });
+    for cookie in writable {
+        match pairs.iter_mut().find(|(name, _)| *name == cookie.name) {
+            Some(known) => known.1.clone_from(&cookie.value),
+            None => pairs.push((cookie.name.clone(), cookie.value.clone())),
+        }
+    }
+    let mut headers: Vec<(String, String)> = own
+        .iter()
+        .filter(|(name, _)| !is_cookie(name))
+        .cloned()
+        .collect();
+    if !pairs.is_empty() {
+        let merged: Vec<String> = pairs
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        headers.push(("Cookie".to_owned(), merged.join("; ")));
+    }
+    headers
+}
+
 /// `cookies` 合成的 Cookie 请求头：放不进请求头的跳过；一条都没有时为 None。
 pub(crate) fn cookie_pairs(cookies: &[Cookie]) -> Option<(String, String)> {
     let pairs: Vec<String> = cookies.iter().filter_map(pair).collect();
@@ -167,6 +205,32 @@ mod tests {
             Some(("Cookie".to_owned(), "sid=1; cdn=1".to_owned()))
         );
         assert_eq!(cookie_header(&[cookie("", "1", false)]), None);
+    }
+
+    /// 登录后的 Cookie 并进任务的请求头：同名的换成新的，新的接在后面，别的请求头不动；写不进的跳过。
+    #[test]
+    fn cookies_after_login_replace_the_same_names_and_keep_the_rest() {
+        let own = [
+            ("Referer".to_owned(), "https://a.example/".to_owned()),
+            ("cookie".to_owned(), "sid=old; theme=dark".to_owned()),
+        ];
+        let fresh = [
+            cookie("sid", "new", false),
+            cookie("token", "t", true),
+            cookie("", "x", false),
+            cookie("tab", "a\tb", false),
+        ];
+        assert_eq!(
+            merge_cookies(&own, &fresh),
+            [
+                ("Referer".to_owned(), "https://a.example/".to_owned()),
+                (
+                    "Cookie".to_owned(),
+                    "sid=new; theme=dark; token=t".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(merge_cookies(&[], &[]), []);
     }
 
     #[test]

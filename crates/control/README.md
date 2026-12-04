@@ -43,11 +43,13 @@ hs-dlx --control-port 0   # 0 为由系统分配端口
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
-`action`：`pause`、`resume`、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+`action`：`pause`、`resume`、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+
+`open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
 
 ### 选择
 
-任务的 `status` 为 `{ "kind": "waiting" }` 时停下等选择，可选项在 `stage.offer`，用 `tasks.choose` 回答：
+任务的 `status` 为 `{ "kind": "waiting" }` 时停下等选择（`open-page` 打开的登录网页除外，见上），可选项在 `stage.offer`，用 `tasks.choose` 回答：
 
 | `offer.kind` | `answer` |
 |---|---|
@@ -57,8 +59,9 @@ hs-dlx --control-port 0   # 0 为由系统分配端口
 | `confirm`（有 `file`） | `{ kind: "file", folder? }` |
 | `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
 | `browsing` | `{ kind: "found" }` |
-| `components` | `{ kind: "install" }` |
-| `page` | 在应用的网页中操作，不用回答 |
+| `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
+| `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
+| `page`（其余） | 在应用的网页中操作，不用回答 |
 
 `variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。`folder` 不写时为添加任务时的保存目录。
 
@@ -67,7 +70,7 @@ hs-dlx --control-port 0   # 0 为由系统分配端口
 | 通知 | 内容 |
 |---|---|
 | `task.added`、`task.changed` | `task`（没有 `stage` 与 `actions`） |
-| `task.stage` | `id`，`stage`：准备到哪一步，或可选项；`null` 为可选项已失效，用 `resume` 重新准备 |
+| `task.stage` | `id`，`stage`：准备到哪一步，或可选项；`null` 为可选项已失效，用 `resume` 重新准备（`open-page` 打开的网页关闭时也是 `null`，任务照 `status`） |
 | `task.progress` | `id`，`progress`：没发出的只留最新一条 |
 | `task.ended` | `id`，`status`，`leftovers`（未能删除的内容），`unsaved`（状态未能保存的原因） |
 | `task.removed` | `id` |

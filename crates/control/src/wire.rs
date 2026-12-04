@@ -43,6 +43,7 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::Forget => Some("forget"),
         Action::Seed => Some("seed"),
         Action::StopSeeding => Some("stop-seeding"),
+        Action::OpenPage => Some("open-page"),
         Action::PasteCurl
         | Action::OpenFolder
         | Action::LogIn

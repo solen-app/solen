@@ -15,6 +15,8 @@ pub(super) fn resumes_after_headers(row: &Row) -> bool {
         Situation {
             recording: row.recording(),
             offered: false,
+            logging_in: row.logging_in(),
+            pages: true,
         },
     )
     .resume_after_headers

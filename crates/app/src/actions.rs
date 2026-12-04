@@ -26,6 +26,8 @@ pub enum Action {
     OpenFolder,
     /// 重新登录网盘（云离线的登录失效了）
     LogIn,
+    /// 到网页里登录（[`crate::Handle::open_page`]）：定下的网页视频任务因网站要登录而失败之后
+    OpenPage,
     /// 不用网盘了，把磁力链接交给本机的 BT（云离线的种种失败之后）：用同一条磁力另建一个任务
     LocalTorrent,
     /// 暂停
@@ -63,6 +65,10 @@ pub struct Situation {
     pub recording: bool,
     /// 停下等用户的任务手里有可选项（或网页开着）；没有时要先再跑一次、重新准备
     pub offered: bool,
+    /// 定下的任务正到网页里登录（[`crate::Handle::open_page`]）：排着网页的名额，或登录用的网页开着
+    pub logging_in: bool,
+    /// 注册了网页宿主：开得了内置网页
+    pub pages: bool,
 }
 
 /// 任务 `task` 此刻的操作。
@@ -78,6 +84,8 @@ pub struct Situation {
 ///   - 再试也一样的不给再跑；改了请求头可能不一样的（[`FailureKind::headers_can_change_outcome`]），保存后接着跑。
 ///   - 直播停着时都能写出已录的，选了只写出的也能改回续录；有请求头的任务都能改请求头。
 ///   - 云离线登录失效的先重新登录；网盘那边的失败（登录、额度、云端下载、接口变了）都能改用本机 BT。
+///   - 定下的网页视频任务因网站要登录而失败的，开得了内置网页时先到网页里登录；正到网页里登录的（登录好了、不
+///     登录了经 [`crate::Handle::choose`]）可以暂停（关掉网页，任务照旧是失败）与放弃。
 ///   - 没有自己的任务目录的（见 [`Task::work_dir`]）只能从列表移除；其余最后都是放弃。
 /// - 已完成：播放（有视频的）、在文件管理器里显示、从列表移除；BT 另有做种或停止做种。
 /// - 放弃没做完：再放弃。
@@ -109,8 +117,11 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
         }
         Status::Running => only(&[Action::Pause, Action::Discard]),
         Status::Paused | Status::Failed(_) if unresumable(task) => only(&[Action::Forget]),
-        Status::Paused => stopped(task, None, situation.recording, headers),
-        Status::Failed(failure) => stopped(task, Some(failure.kind), situation.recording, headers),
+        Status::Paused | Status::Failed(_) if situation.logging_in => {
+            only(&[Action::Pause, Action::Discard])
+        }
+        Status::Paused => stopped(task, None, situation, headers),
+        Status::Failed(failure) => stopped(task, Some(failure.kind), situation, headers),
         Status::Done => {
             let mut actions = Vec::new();
             if task.seeding {
@@ -166,8 +177,9 @@ enum Instead {
     Nothing,
 }
 
-/// 暂停（`failure` 为 None）或失败的任务 `task` 的操作；`live` 为直播录制，`headers` 为任务有请求头。
-fn stopped(task: &Task, failure: Option<FailureKind>, live: bool, headers: bool) -> Plan {
+/// 暂停（`failure` 为 None）或失败的任务 `task` 的操作；`headers` 为任务有请求头。
+fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, headers: bool) -> Plan {
+    let live = situation.recording;
     let instead = match &task.spec.kind {
         Kind::Hls(_) => Instead::Hls,
         Kind::Web(web) if web.container == Container::Mp4 => Instead::Matroska,
@@ -176,6 +188,12 @@ fn stopped(task: &Task, failure: Option<FailureKind>, live: bool, headers: bool)
         }
     };
     let mut plan = stopped_plan(failure, live, task.write_only, headers, instead);
+    let login = failure == Some(FailureKind::WebLogin)
+        && situation.pages
+        && matches!(task.spec.kind, Kind::Web(_));
+    if login {
+        plan.actions.insert(0, Action::OpenPage);
+    }
     plan.actions.push(Action::Discard);
     plan
 }
@@ -417,7 +435,13 @@ mod tests {
     }
 
     fn of(task: &Task, recording: bool, offered: bool) -> Vec<Action> {
-        plan(task, Situation { recording, offered }).actions
+        let situation = Situation {
+            recording,
+            offered,
+            logging_in: false,
+            pages: true,
+        };
+        plan(task, situation).actions
     }
 
     #[test]

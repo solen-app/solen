@@ -403,6 +403,7 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::SwitchToHls => drop(handle.switch_to_hls(id)?),
         call::Action::SwitchToMatroska => drop(handle.switch_web_to_matroska(id)?),
         call::Action::Offload => drop(handle.offload(id, CloudProvider::PikPak)?),
+        call::Action::OpenPage => handle.open_page(id)?,
         call::Action::Forget => return Ok(later(handle.forget(id), |()| json!({}))),
         call::Action::Discard => {
             return Ok(later(handle.discard(id), |leftovers| {
@@ -454,6 +455,9 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::OpenPage {} => Answer::OpenPage,
         call::Answer::Found {} => Answer::Found,
         call::Answer::Install {} => Answer::Install,
+        call::Answer::SkipInstall {} => Answer::SkipInstall,
+        call::Answer::LoggedIn {} => Answer::LoggedIn,
+        call::Answer::SkipLogin {} => Answer::SkipLogin,
     })
 }
 

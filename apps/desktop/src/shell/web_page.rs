@@ -91,7 +91,23 @@ impl Shell {
             detail,
             steps,
             usable,
+            login,
         } = heading;
+        let answer = |answer: Answer| {
+            cx.listener(move |this, _, _, cx| {
+                this.tasks.update(cx, |tasks, cx| {
+                    // 没成时原因已提示
+                    let _chosen = tasks.choose(id, answer.clone(), cx);
+                });
+            })
+        };
+        // 登录用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录
+        let leave = if login {
+            Button::new("skip-login", "不登录", Kind::Text).on_click(answer(Answer::SkipLogin))
+        } else {
+            Button::new("discard", "放弃任务", Kind::Text)
+                .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
+        };
         let disc = stage::disc(
             point(px(left + DISC_LEFT), px(DISC_TOP + down)),
             DISC_RADIUS,
@@ -127,10 +143,7 @@ impl Shell {
                             .child(detail),
                     ),
             )
-            .child(
-                Button::new("discard", "放弃任务", Kind::Text)
-                    .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx))),
-            )
+            .child(leave)
             .child(
                 Button::new("fold-page", "收起网页", Kind::Secondary).on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -143,12 +156,11 @@ impl Shell {
                 Button::new("streams-found", "选择视频流", Kind::Primary)
                     .detail(format!("{usable} 条"))
                     .disabled(usable == 0)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tasks.update(cx, |tasks, cx| {
-                            // 没成时原因已提示
-                            let _chosen = tasks.choose(id, Answer::Found, cx);
-                        });
-                    }))
+                    .on_click(answer(Answer::Found))
+            }))
+            .children(login.then(|| {
+                Button::new("logged-in", "已登录，继续", Kind::Primary)
+                    .on_click(answer(Answer::LoggedIn))
             }));
         let pages = self.pages.read(cx);
         let tab = pages.of(id).expect("占着舞台的网页开着（见 web_page）");

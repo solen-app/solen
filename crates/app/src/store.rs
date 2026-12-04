@@ -1386,6 +1386,39 @@ pub fn set_pending_torrent(tx: &Transaction<'_>, id: TaskId, resume: &[u8]) -> R
     Ok(())
 }
 
+/// 记下还没定下的任务从它的 http(s) 地址取回的种子：编号 `info_hash`（信息哈希的十六进制，小写）与续传数据
+/// `resume`。种子已在别的任务里时报 [`Error::TorrentTaken`]，没有这个还没定下的任务时报 [`Error::NotFound`]。
+pub fn set_fetched_torrent(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    info_hash: &str,
+    resume: &[u8],
+) -> Result<(), Error> {
+    if let Some(existing) = task_with_torrent(tx, info_hash)?
+        && existing != id
+    {
+        return Err(Error::TorrentTaken(existing));
+    }
+    if tx.execute(
+        "UPDATE task SET torrent_info_hash = ?2, pending_torrent = ?3 WHERE id = ?1 AND kind = 'pending'",
+        params![id.0, info_hash, resume],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 去掉还没定下的任务从它的地址取回的种子（[`set_fetched_torrent`] 记下的）：它要重新取这个地址，那时照取到的再记。
+/// 没有这个还没定下的任务时什么也不做。
+pub fn drop_fetched_torrent(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE task SET torrent_info_hash = NULL, pending_torrent = NULL WHERE id = ?1 AND kind = 'pending'",
+        [id.0],
+    )?;
+    Ok(())
+}
+
 /// 任务停下时记下这次运行了多久（`ran`，累加进 [`Task::active`]）与完成的时刻（`finished_at`，Unix 秒；None 时不改
 /// 存储里的）；没有这个任务时报 [`Error::NotFound`]。
 pub fn add_run(

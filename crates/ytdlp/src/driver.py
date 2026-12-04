@@ -22,6 +22,8 @@
     Cookie 可能在等用户点钥匙串的授权），没走到这一步的失败没有这一行。yt-dlp 自己的输出都转到标准错误，标准输出
     只有回应（纯 ASCII 的 JSON）。
   - 结果见 `trimmed`，另有 `site_cookies`（见 `site_cookies`）。
+  - 请求 `{"id": 整数, "op": "claim", "url": 网址}` 只问 yt-dlp 怎么看这个网址，不发网络请求：回应
+    `{"id": 同请求, "claim": "dedicated" | "drm" | "none"}`（见 `claim`）。
 - `download <site> <quickjs> <cache>`：用 yt-dlp 自己的下载器下一个格式（要模拟浏览器 TLS 指纹的、DASH 分片等应用的引擎
   下不了的）。标准输入的第一行为请求 `{"url": 网页地址, "format": 要的格式（`key_of` 的各项）,
   "dir": 输出所在的目录, "name": 输出的文件名, "proxy", "cookies", "browser", "profile"}`；标准输出先是若干行进度
@@ -679,6 +681,9 @@ def site_cookies(jar: Iterable[Cookie], site: str) -> list[Info]:
 def serve(site: str, quickjs: str, cache: str, requests: TextIO, replies: TextIO) -> None:
     """逐行读 `requests` 里的请求、解析，回应逐行写进 `replies`，读到结尾即返回。
 
+    请求的 `op` 为 `claim` 时只问 yt-dlp 怎么看 `url`（见 `claim`，不发网络请求），回 `{"id", "claim"}`；没有 `op` 的
+    是解析。
+
     解析器抛出 yt-dlp 没包住的异常（网站改版后常见的 TypeError、AttributeError 等）时回 `other`，带异常与调用栈的
     末尾，接着处理下一个请求。
     """
@@ -697,8 +702,12 @@ def serve(site: str, quickjs: str, cache: str, requests: TextIO, replies: TextIO
         def resolving(request: Mapping[str, object] = request) -> None:
             write({"id": request.get("id"), "stage": "resolving"})
 
+        reply: Info
         try:
-            reply = extract(yt_dlp, request, quickjs, cache, resolving)
+            if request.get("op") == "claim":
+                reply = {"claim": claim(text(request.get("url")) or "")}
+            else:
+                reply = extract(yt_dlp, request, quickjs, cache, resolving)
         except Exception as error:
             stack = traceback.format_exc()[-TRACEBACK_TAIL:]
             reply = {"error": {"kind": "other", "message": clean(f"{type(error).__name__}：{error}\n{stack}")}}

@@ -300,12 +300,12 @@ impl Shell {
     }
 }
 
-/// 任务 `row` 要等窗口开着才能往下走：在网页里找流，或排队等着。
+/// 任务 `row` 要等窗口开着才能往下走：在网页里找流，或排队等着（含定下的任务排队等登录用的网页）。
 fn needs_window(row: &Row) -> bool {
     matches!(
         (&row.task.status, &row.preparation),
         (
-            Status::Preparing,
+            Status::Preparing | Status::Failed(_),
             Some(Stage::Working(Step::Page { .. } | Step::PageQueued { .. }))
         )
     )

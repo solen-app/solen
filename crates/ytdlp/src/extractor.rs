@@ -1,6 +1,8 @@
 //! 常驻的解析进程：`python -I driver.py serve`，标准输入输出逐行收发 JSON（协议见 driver.py）。进程一次只解析一个，
 //! 用完放回去给下一次用；同时最多 [`WORKERS`] 个。一次解析超过时限、被取消、进程退出或回的认不出时杀掉这个进程，
 //! 下次另起一个（Python 里打断不了正在跑的解析）。
+//!
+//! 查认领（[`Extractor::claim`]）另用一个进程，不占解析的名额：它不发网络请求、随即回，不该排在几十秒的解析后面。
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -105,6 +107,13 @@ pub enum ExtractError {
     /// 连不上网站、超时、TLS 出错
     #[error("{0}")]
     Network(String),
+    /// 连接失败、认得出是哪一种的：`detail` 为 yt-dlp 的原文，`direct` 为这次没走代理。怎么办由调用方按这两项写
+    #[error("{detail}")]
+    Connection {
+        fault: ConnectionFault,
+        direct: bool,
+        detail: String,
+    },
     /// 网站说视频不可用：私密、删了、未开播等
     #[error("{0}")]
     Unavailable(String),
@@ -140,6 +149,28 @@ pub enum ExtractError {
     Proxy(String),
     #[error("已取消")]
     Cancelled,
+}
+
+/// 连接失败的细类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionFault {
+    /// 连上后被掐断
+    Reset,
+    /// 连接没建成（超时）。经 SOCKS 代理时，代理本身连不上与它的节点连不上网站分不出，都是这一种
+    Unreachable,
+    /// 代理出错（拒绝、要认证）；没走代理时是网站或中间设备回的 407
+    Proxy,
+}
+
+/// yt-dlp 怎么看一个网址（[`Extractor::claim`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// 有专门的解析器
+    Dedicated,
+    /// yt-dlp 列着用 DRM 加密的网站：下载不了
+    Drm,
+    /// 其余：只有通用解析器认得，或 yt-dlp 列着不支持
+    None,
 }
 
 /// 一个解析进程。释放即连同它起的子进程（yt-dlp 解 JavaScript 挑战时起的 QuickJS-NG）一起杀掉。
@@ -247,6 +278,8 @@ pub struct Extractor {
     slots: Semaphore,
     /// 释放了、杀了而还没等到退出的进程
     dying: Arc<Mutex<Vec<Child>>>,
+    /// 查认领用的进程，第一次查时起；一次一个请求
+    claimer: tokio::sync::Mutex<Option<Worker>>,
 }
 
 impl Extractor {
@@ -259,11 +292,12 @@ impl Extractor {
             idle: Mutex::new(VecDeque::new()),
             slots: Semaphore::new(WORKERS),
             dying: Arc::new(Mutex::new(Vec::new())),
+            claimer: tokio::sync::Mutex::new(None),
         }
     }
 
-    /// 等在解析的、排着队的解析都做完，再关上解析的名额：之后的解析报 [`ExtractError::Replacing`]，不再用这套组件起
-    /// 进程。可以取消（丢弃即可）：关上之前取消时这个 Extractor 照常能用。换下组件之前调，接着调
+    /// 等在解析的、排着队的解析都做完，再关上解析的名额：之后的解析与查认领报 [`ExtractError::Replacing`]，不再用这套
+    /// 组件起进程。可以取消（丢弃即可）：关上之前取消时这个 Extractor 照常能用。换下组件之前调，接着调
     /// [`Extractor::stop_workers`]。
     pub async fn wait_idle(&self) {
         if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
@@ -272,9 +306,12 @@ impl Extractor {
         }
     }
 
-    /// 停掉闲着的解析进程，等它们与释放时杀了的进程都退出（各至多 5 秒）：Windows 上挪不动在运行的程序。交回 yt-dlp
-    /// 下载的进程不在这里：调用方要先停下用它的任务。
+    /// 停掉闲着的解析进程与查认领的进程（在查的等它查完），等它们与释放时杀了的进程都退出（各至多 5 秒）：Windows 上
+    /// 挪不动在运行的程序。交回 yt-dlp 下载的进程不在这里：调用方要先停下用它的任务。
     pub async fn stop_workers(&self) {
+        if let Some(claimer) = self.claimer.lock().await.take() {
+            claimer.stop().await;
+        }
         let idle: Vec<Worker> = self
             .idle
             .lock()
@@ -297,6 +334,47 @@ impl Extractor {
 
     pub fn installed(&self) -> &Installed {
         &self.installed
+    }
+
+    /// yt-dlp 怎么看 `url`：不发网络请求，不占解析的名额（同时来的几次依次问同一个进程）。进程第一次问时起，
+    /// 回应超过解析的时限、被取消、进程退出或回的认不出时杀掉它，下次另起。
+    pub async fn claim(
+        &self,
+        url: &Url,
+        cancel: &CancellationToken,
+    ) -> Result<Claim, ExtractError> {
+        let mut claimer = tokio::select! {
+            claimer = self.claimer.lock() => claimer,
+            () = cancel.cancelled() => return Err(ExtractError::Cancelled),
+        };
+        // 在锁内看：停进程的一方（`stop_workers`）在关上名额之后才拿这把锁，这之后不会再起
+        if self.slots.is_closed() {
+            return Err(ExtractError::Replacing);
+        }
+        let alive = claimer
+            .take()
+            .and_then(|mut worker| worker.alive().then_some(worker));
+        let mut worker = match alive {
+            Some(worker) => worker,
+            None => self.spawn("serve")?,
+        };
+        let id = worker.next_id;
+        worker.next_id += 1;
+        let line = serde_json::json!({ "id": id, "op": "claim", "url": url.as_str() });
+        let waited = match send(&mut worker, &line.to_string()).await {
+            Ok(()) => wait_line(&mut worker, self.timeout, cancel).await,
+            Err(reason) => Waited::Line(Err(reason)),
+        };
+        let timed_out = ExtractError::TimedOut(self.timeout.as_secs());
+        let (parsed, worker) = reply_of(waited, worker, id, timed_out).await?;
+        *claimer = Some(worker);
+        match (parsed.claim.as_deref(), parsed.error) {
+            (Some("dedicated"), None) => Ok(Claim::Dedicated),
+            (Some("drm"), None) => Ok(Claim::Drm),
+            (Some("none"), None) => Ok(Claim::None),
+            (None, Some(failure)) => Err(failure.into_error(None, true)),
+            _ => Err(ExtractError::Crashed("查认领的回应认不出".to_owned())),
+        }
     }
 
     /// 经 `proxy` 解析 `request`。同时已有 [`WORKERS`] 个在解析时等前面的完成。
@@ -697,6 +775,8 @@ struct Reply {
     stage: Option<String>,
     ok: Option<Wire>,
     error: Option<Failure>,
+    /// 查认领的回应：`dedicated`、`drm`、`none`
+    claim: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -708,8 +788,8 @@ struct Failure {
 }
 
 impl Failure {
-    /// `source` 为请求里读 Cookie 的浏览器与用户资料（`cookies` 的说明里写它们），`direct` 为没走代理（`reset`、
-    /// `unreachable` 的说明按它写怎么办；直连时的 `proxy` 只能是网站或中间设备回的 407，照原文报）。
+    /// `source` 为请求里读 Cookie 的浏览器与用户资料（`cookies` 的说明里写它们），`direct` 为没走代理（随 `reset`、
+    /// `unreachable`、`proxy` 交给调用方）。
     fn into_error(self, source: Option<&CookieSource>, direct: bool) -> ExtractError {
         let browser = source.map(|source| source.browser);
         let message = self.message;
@@ -731,25 +811,21 @@ impl Failure {
             "rate_limited" => ExtractError::RateLimited(message),
             "blocked" => ExtractError::Blocked(message),
             "network" => ExtractError::Network(message),
-            // 连上后被掐断：直连时多为网站在本地网络被拦，走代理时多为这个出口被网站拦了
-            "reset" if direct => ExtractError::Network(format!(
-                "直连时连接被掐断，多为在本地网络被拦：改走代理再试（{message}）"
-            )),
-            "reset" => ExtractError::Network(format!(
-                "经代理时连接被掐断：代理的出口可能被拦了，换个节点或改直连再试（{message}）"
-            )),
-            // 连接没建成（超时）：直连时多为网站在本地网络被拦（DNS 被污染到连不通的地址），走代理时多为节点连不上网站
-            "unreachable" if direct => ExtractError::Network(format!(
-                "直连连不上（{message}），多为在本地网络被拦：改走代理再试"
-            )),
-            // 经 SOCKS 代理时，代理本身连不上与节点连不上网站都是建立连接超时，分不出
-            "unreachable" => ExtractError::Network(format!(
-                "经代理连不上（{message}）：代理的节点可能连不上这个网站，换个节点或改直连再试；代理不在本机时也可能是代理本身连不上"
-            )),
-            "proxy" if direct => ExtractError::Network(message),
-            "proxy" => ExtractError::Network(format!(
-                "代理出错（{message}）：先确认代理开着、端口对，要登录的代理在设置里填好用户名与密码；代理没问题时多为它的节点连不上这个网站，换个节点或改直连再试"
-            )),
+            "reset" => ExtractError::Connection {
+                fault: ConnectionFault::Reset,
+                direct,
+                detail: message,
+            },
+            "unreachable" => ExtractError::Connection {
+                fault: ConnectionFault::Unreachable,
+                direct,
+                detail: message,
+            },
+            "proxy" => ExtractError::Connection {
+                fault: ConnectionFault::Proxy,
+                direct,
+                detail: message,
+            },
             "unavailable" => ExtractError::Unavailable(message),
             "drm" => ExtractError::Drm(message),
             "changed" => ExtractError::Changed(message),
@@ -886,19 +962,29 @@ mod tests {
         assert_eq!(plain.for_download(&info), plain);
     }
 
-    /// 连上后被掐断、连接没建成：直连时说改走代理，走代理时说换节点。
+    /// 连接失败认得出细类的：细类与走没走代理随错误交出，原文不改。
     #[test]
-    fn a_cut_off_or_unreachable_connection_says_what_to_change_by_the_route() {
-        for kind in ["reset", "unreachable"] {
-            let failure = || Failure {
-                kind: kind.to_owned(),
-                message: "建立连接超时".to_owned(),
-                reason: None,
-            };
-            let direct = failure().into_error(None, true).to_string();
-            assert!(direct.contains("改走代理"), "{direct}");
-            let proxied = failure().into_error(None, false).to_string();
-            assert!(proxied.contains("换个节点"), "{proxied}");
+    fn a_recognized_connection_fault_carries_its_kind_and_route() {
+        let failure = |kind: &str| Failure {
+            kind: kind.to_owned(),
+            message: "建立连接超时".to_owned(),
+            reason: None,
+        };
+        for (kind, fault) in [
+            ("reset", ConnectionFault::Reset),
+            ("unreachable", ConnectionFault::Unreachable),
+            ("proxy", ConnectionFault::Proxy),
+        ] {
+            for direct in [true, false] {
+                assert_eq!(
+                    failure(kind).into_error(None, direct),
+                    ExtractError::Connection {
+                        fault,
+                        direct,
+                        detail: "建立连接超时".to_owned(),
+                    }
+                );
+            }
         }
     }
 

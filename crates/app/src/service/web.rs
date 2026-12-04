@@ -258,6 +258,19 @@ impl Web {
     }
 }
 
+/// 查认领的结论：一个 http(s) 网址交给谁。准备流程只依赖这几种，不问是谁答的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Claim {
+    /// 认领里标为用 DRM 加密的网站：下载不了
+    Drm,
+    /// 已装的这个插件（编号）认领：交给它解析
+    Plugin(String),
+    /// 没有插件认领：自己取这个地址
+    Nobody,
+    /// 没查成：没有能问的（没装、在装、坏了、这个平台没有）时为 None；问了而出错时为原因。照没人认领往下走
+    Unknown(Option<String>),
+}
+
 impl super::Shared {
     /// 启动时：随带的 Python 与 QuickJS-NG 要解出来时（见 [`Web::new`]）在后台解，解好即可用；取消时为没装，没解成时
     /// 为没装成（带上原因）。两种情形再装都先解出随带的，装着的 yt-dlp 自检过了即不联网（见 `Components::install`）。
@@ -584,6 +597,37 @@ impl super::Shared {
             web.settle(next);
         });
         Ok(())
+    }
+
+    /// 查网址 `url` 由谁认领（见 [`Claim`]）：问装着的 yt-dlp，不发网络请求。组件没装好时为没查成；组件正在换成
+    /// 新的时等它换好再问。
+    pub(super) async fn claim(&self, url: &Url) -> Claim {
+        let mut states = self.web.state();
+        loop {
+            states.borrow_and_update();
+            let Some(extractor) = lock(&self.web.extractor).clone() else {
+                return Claim::Unknown(None);
+            };
+            return match extractor.claim(url, &CancellationToken::new()).await {
+                Ok(hs_dlx_ytdlp::Claim::Dedicated) => {
+                    Claim::Plugin(crate::WebSpec::YT_DLP.to_owned())
+                }
+                Ok(hs_dlx_ytdlp::Claim::Drm) => Claim::Drm,
+                Ok(hs_dlx_ytdlp::Claim::None) => Claim::Nobody,
+                Err(ExtractError::Replacing) => {
+                    states
+                        .changed()
+                        .await
+                        .expect("持有 Shared 时状态的发送端还在");
+                    continue;
+                }
+                Err(ExtractError::Broken(reason)) => {
+                    self.web.broken(&extractor, reason);
+                    Claim::Unknown(None)
+                }
+                Err(error) => Claim::Unknown(Some(error.to_string())),
+            };
+        }
     }
 
     /// 经设置里的代理解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可注册域名，与任务运行时一样），

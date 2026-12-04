@@ -123,7 +123,7 @@ impl Shared {
         };
         let order = self.queue_for_page(flow)?;
         let left = loop {
-            let since = self.seated(flow, order).await?;
+            let since = self.seated(flow, order, true).await?;
             let Some(session) = host.open(flow.id, &task.spec.url, &settings.proxy) else {
                 self.host_away(flow, order, since, false)?;
                 continue;
@@ -154,7 +154,7 @@ impl Shared {
             }
         };
         // 网页已关掉：让出名额，之后的探测与取名不占它
-        self.leave_page(flow)?;
+        self.leave_page(flow, Step::Probing)?;
         match left {
             Left::Away { .. } => unreachable!("宿主关掉网页的在上面排回去了"),
             Left::Adopted(adopted) => {
@@ -171,7 +171,7 @@ impl Shared {
 
     /// 这一轮要开网页：在名额里排上（有空的随即占上），位子记在运行登记里，返回它的次序。这一轮已被取消或顶掉时为
     /// [`Stop::Cancelled`]（下同）。
-    fn queue_for_page(&self, flow: &Flow) -> Result<u64, Stop> {
+    pub(super) fn queue_for_page(&self, flow: &Flow) -> Result<u64, Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
         let seat = self.pages.enter();
@@ -182,10 +182,10 @@ impl Shared {
         Ok(order)
     }
 
-    /// 等到次序为 `order` 的位子占上名额；排着时报出前面还有几个（[`Step::PageQueued`]），占上时报
-    /// [`Step::Page`]，返回那一刻宿主说过几回「开得了」（见 [`Shared::host_away`]）。在 `store` 锁内看位子并记步骤：
-    /// 名额只在这把锁内放行与归还，看到占上了的那一刻它确实占着。
-    async fn seated(&self, flow: &Flow, order: u64) -> Result<u64, Stop> {
+    /// 等到次序为 `order` 的位子占上名额；排着时报出前面还有几个（[`Step::PageQueued`]），占上时 `finding`（要在
+    /// 网页里找流）的报 [`Step::Page`]，返回那一刻宿主说过几回「开得了」（见 [`Shared::host_away`]）。在 `store` 锁内
+    /// 看位子并记步骤：名额只在这把锁内放行与归还，看到占上了的那一刻它确实占着。
+    pub(super) async fn seated(&self, flow: &Flow, order: u64, finding: bool) -> Result<u64, Stop> {
         let mut changed = self.pages.subscribe();
         loop {
             changed.borrow_and_update();
@@ -194,7 +194,9 @@ impl Shared {
                 self.live(flow)?;
                 match self.pages.place(order) {
                     Some(Place::Seated) => {
-                        self.step_in(flow, Step::Page { found: 0 });
+                        if finding {
+                            self.step_in(flow, Step::Page { found: 0 });
+                        }
                         return Ok(self.pages.returns());
                     }
                     Some(Place::Queued { ahead, away }) => {
@@ -212,7 +214,13 @@ impl Shared {
     /// 时记下宿主开不了（消息经通道晚到、宿主已经回来的不记，不然排着的要等它下一次回来）。在后台找着的把位子排回
     /// 去、步骤改为排着（宿主开得了时重新打开），与让出名额在同一把锁内，别的任务占上这个名额的事件排在它之后；
     /// 正停下等用户的（`asking`）这一轮到此为止（[`Stop::Lapsed`]），位子留到收尾时与作废可选项一起让出。
-    fn host_away(&self, flow: &Flow, order: u64, since: u64, asking: bool) -> Result<(), Stop> {
+    pub(super) fn host_away(
+        &self,
+        flow: &Flow,
+        order: u64,
+        since: u64,
+        asking: bool,
+    ) -> Result<(), Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
         if asking {
@@ -226,8 +234,8 @@ impl Shared {
         Ok(())
     }
 
-    /// 这一轮不再用网页：让出位子，步骤记为在探测（[`Step::Page`] 只在占着名额时报）。
-    fn leave_page(&self, flow: &Flow) -> Result<(), Stop> {
+    /// 这一轮不再用网页：让出位子，步骤记为 `step`（[`Step::Page`] 只在占着名额时报）。
+    pub(super) fn leave_page(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
         let seat = lock(&self.running)
@@ -235,7 +243,7 @@ impl Shared {
             .and_then(|running| running.seat.take());
         // 在 `running` 锁外让出（各把锁之间不嵌套）
         drop(seat);
-        self.step_in(flow, Step::Probing);
+        self.step_in(flow, step);
         Ok(())
     }
 
@@ -250,7 +258,7 @@ impl Shared {
 
     /// 这一轮停下等用户在网页里动手，可选项为 `asked`：状态记为等用户、记下可选项，发 [`Event::Changed`] 与
     /// [`Event::Stage`]。这一轮照旧在跑、占着名额。
-    fn ask_in_page(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
+    pub(super) fn ask_in_page(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
         let mut store = lock(&self.store);
         self.live(flow)?;
         let task = self.turn(&mut store, flow, &Status::Waiting(asked.offer.ask()))?;
@@ -273,7 +281,7 @@ impl Shared {
     }
 
     /// 记下可选项，发 [`Event::Stage`]。调用方持着 `store` 锁、核对过这一轮还是现在的。
-    fn offer_in(&self, flow: &Flow, asked: Asked) {
+    pub(super) fn offer_in(&self, flow: &Flow, asked: Asked) {
         let offer = asked.offer.clone();
         lock(&self.offers).insert(flow.id, asked);
         self.events.send(Event::Stage {
@@ -282,9 +290,9 @@ impl Shared {
         });
     }
 
-    /// 用户在网页里弄好了（过了验证、点了播放）：状态回到准备中，步骤为 `step`，发 [`Event::Changed`] 与
+    /// 用户在网页里弄好了（过了验证、点了播放、登录好了）：状态回到准备中，步骤为 `step`，发 [`Event::Changed`] 与
     /// [`Event::Stage`]。
-    fn answered_in_page(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
+    pub(super) fn answered_in_page(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
         let mut store = lock(&self.store);
         self.live(flow)?;
         let task = self.turn(&mut store, flow, &Status::Preparing)?;
@@ -699,7 +707,7 @@ impl Watch<'_> {
 }
 
 /// 等网页引擎回出 Cookie，最多 [`COOKIE_TIMEOUT`]；到时为原因。
-async fn within_cookie_timeout(
+pub(super) async fn within_cookie_timeout(
     cookies: impl Future<Output = Result<Vec<Cookie>, String>>,
 ) -> Result<Vec<Cookie>, String> {
     tokio::time::timeout(COOKIE_TIMEOUT, cookies)

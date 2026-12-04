@@ -120,7 +120,7 @@ pub struct Row {
     /// 开始只写出已录的那一刻的已录时长：那次运行在核心报出进度之前按它显示
     pub recorded_before_writing: Duration,
     /// 还没定下的任务准备到哪一步、停下等用户时的可选项（服务的 `Stage` 事件）；不在准备中与等用户、或等用户而可选项
-    /// 已不在（重开应用后、网页被关掉）时为 None
+    /// 已不在（重开应用后、网页被关掉）时为 None。定下的任务到网页里登录的期间也有（见 [`Row::logging_in`]）
     pub preparation: Option<Preparation>,
     /// 这次打开应用以来准备时走过的各步，按第一次走到的先后，不重复（暂停后从头准备、选了画质回到准备中时不再记一遍）；
     /// 用户在网页里弄好后接着走的一步排到最后
@@ -200,6 +200,12 @@ impl Row {
     pub fn signal(&mut self, level: Level, text: String) {
         let at = crate::clock::now("%H:%M:%S");
         signals::push(&mut self.signals, at, level, text);
+    }
+
+    /// 定下的任务正到网页里登录（[`hs_dlx_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
+    /// 正要继续。任务的状态仍是失败。
+    pub fn logging_in(&self) -> bool {
+        self.task.spec.pending().is_none() && self.preparation.is_some()
     }
 
     /// 等用户处理：停下等用户、失败、放弃没做完。

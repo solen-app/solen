@@ -26,6 +26,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 mod cloud;
 mod in_page;
+mod login;
 mod pages;
 mod prepare;
 mod settings;
@@ -99,7 +100,10 @@ pub enum Event {
     Changed { task: Box<Task> },
     /// 还没定下的任务准备到了哪一步，或停下等用户时的可选项（同 [`Handle::stage`]）。任务不再准备（定下、暂停、
     /// 失败、放弃）时不另发，见那时的 [`Event::Changed`] 或 [`Event::Removed`]。None：任务照旧在等用户，而可选项
-    /// 不在了（它停在网页上，宿主关掉了网页），要 [`Handle::resume`] 重新准备
+    /// 不在了（它停在网页上，宿主关掉了网页），要 [`Handle::resume`] 重新准备。
+    ///
+    /// 定下的任务到网页里登录（[`Handle::open_page`]）的期间也发：排着网页的名额、网页开着等用户登录、登录好了；这
+    /// 一轮结束（登录好了随即继续、不登录了、网页没了、被取消）时发 None
     Stage {
         id: TaskId,
         stage: Option<Box<Stage>>,
@@ -248,7 +252,7 @@ struct Running {
     serial: u64,
     /// 在准备时：这一刻的步骤；在下载或录制时、准备的一轮停在网页上等用户时为 None
     step: Option<prepare::Step>,
-    /// 在网页里找流的一轮在内置网页名额里的位子（排着或占着）；别的为 None。随登记撤掉而让出；登记被换掉时挪到
+    /// 开网页的一轮（找流、登录）在内置网页名额里的位子（排着或占着）；别的为 None。随登记撤掉而让出；登记被换掉时挪到
     /// [`Shared::retired`]
     seat: Option<pages::Seat>,
     /// 是关闭服务（[`Service::close`]）取消的它：那之前还没被取消（用户没先暂停、放弃它）
@@ -266,7 +270,8 @@ enum Control {
     Cloud(CancellationToken),
     /// 取消即暂停
     Web(CancellationToken),
-    /// 还没定下的任务的一轮准备：取消即暂停
+    /// 还没定下的任务的一轮准备：取消即暂停。定下的任务开着登录用的网页的一轮（见 `login`）也是它：取消即关掉
+    /// 网页，任务照旧
     Prepare(CancellationToken),
 }
 
@@ -714,7 +719,8 @@ impl Handle {
             .spawn(async move { shared.add(intake, at).await })
     }
 
-    /// 还没定下的任务 `id` 此刻准备到哪一步，或停下等用户时的可选项。定下了的、暂停或失败的为 None；停下等用户而
+    /// 还没定下的任务 `id` 此刻准备到哪一步，或停下等用户时的可选项。定下了的、暂停或失败的为 None（定下的任务
+    /// 到网页里登录的期间除外，见 [`Handle::open_page`]）；停下等用户而
     /// 可选项已不在的（重开应用后，或它停着的网页被宿主关掉了）也为 None，要 [`Handle::resume`] 重新准备。没有这个
     /// 任务时报 [`Error::NotFound`]。
     pub fn stage(&self, id: TaskId) -> Result<Option<Stage>, Error> {
@@ -725,6 +731,9 @@ impl Handle {
     /// 任务。任务没在等选择、可选项已不在、`answer` 与在等的对不上、选的不在可选项里、保存目录不是绝对路径时报
     /// [`Error::InvalidInput`]；没有这个任务、正在放弃、正在退出时报 [`Error::NotFound`]、[`Error::Discarding`]、
     /// [`Error::Closed`]。停在网页上等用户的任务换请求头（[`Answer::Headers`]）时，看着网页的那一轮随之作废、网页关掉。
+    ///
+    /// 登录用的网页开着时的两种回答（[`Answer::LoggedIn`]、[`Answer::SkipLogin`]）交给开着网页的那一轮，由它接着做，
+    /// 返回的是此刻的任务（状态还没变；定下的任务到网页里登录时也经这里回答，它的状态是失败）。
     pub fn choose(&self, id: TaskId, answer: Answer) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
         self.shared.choose(id, answer)
@@ -750,6 +759,19 @@ impl Handle {
     pub fn set_page_host_ready(&self, ready: bool) {
         let _store = lock(&self.shared.store);
         self.shared.pages.set_ready(ready);
+    }
+
+    /// 定下的网页视频任务 `id` 以网站要登录失败（[`crate::FailureKind::WebLogin`]）之后，到网页里登录：经网页的名额
+    /// 开一个网页、打开任务的网址，显示给用户。任务的状态仍是失败；排着名额、网页开着由 [`Event::Stage`] 报出
+    /// （[`Offer::Page`] 的 [`crate::PageAsk::Login`]），这期间继续、改请求头等报 [`Error::Running`]。用户登录好了
+    /// （[`Answer::LoggedIn`]）时读网页引擎里发往任务网址的 Cookie、并进任务的请求头（同名的换成新的），关掉网页，
+    /// 任务随即继续（同 [`Handle::resume`]）；不登录了（[`Answer::SkipLogin`]）、[`Handle::pause`] 或宿主关掉了网页时
+    /// 关掉网页，任务照旧是失败。
+    ///
+    /// 不是这样的任务、没有注册网页宿主时报 [`Error::InvalidInput`]；别的拒绝的情形同 [`Handle::resume`]。
+    pub fn open_page(&self, id: TaskId) -> Result<(), Error> {
+        let _entered = self.runtime().enter();
+        self.shared.open_login(id)
     }
 
     /// 任务 `id` 此刻能做的操作，最该先做的排第一（见 [`crate::plan`]）；正在放弃时没有。没有这个任务时报
@@ -1605,7 +1627,20 @@ impl Shared {
             _ => live && task.total.is_none(),
         };
         let offered = lock(&self.offers).contains_key(&task.id);
-        crate::plan(task, crate::Situation { recording, offered })
+        let logging_in = task.spec.pending().is_none()
+            && matches!(
+                lock(&self.running)
+                    .get(&task.id)
+                    .map(|running| &running.control),
+                Some(Control::Prepare(_))
+            );
+        let situation = crate::Situation {
+            recording,
+            offered,
+            logging_in,
+            pages: self.pages.host().is_some(),
+        };
+        crate::plan(task, situation)
     }
 
     /// 提交补写了 `applied`（[`Shared::apply_unsaved`] 的返回）的事务 `tx`；提交了的补写从待补写里去掉，其间同一任务
@@ -2351,6 +2386,11 @@ impl Shared {
     /// 不联网，只把任务目录里已录的直播写成输出。返回开始后的任务。
     fn resume(self: &Arc<Self>, id: TaskId, run: Run) -> Result<Task, Error> {
         let mut store = lock(&self.store);
+        self.resume_in(&mut store, id, run)
+    }
+
+    /// 同 [`Shared::resume`]；调用方持着 `store` 锁、在运行时里。
+    fn resume_in(self: &Arc<Self>, store: &mut Store, id: TaskId, run: Run) -> Result<Task, Error> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
@@ -2385,7 +2425,6 @@ impl Shared {
             });
         }
         self.track(&task, job, run);
-        drop(store);
         committed.map(|()| task)
     }
 

@@ -443,6 +443,19 @@ impl Tasks {
         chosen
     }
 
+    /// 因网站要登录而失败的任务 `id` 到网页里登录（见 [`hs_dlx_app::Handle::open_page`]）；开不了时提示原因。
+    pub fn open_page(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self.quitting() {
+            self.tell("正在退出，无法打开网页".to_owned(), cx);
+            return;
+        }
+        if let Err(error) = self.service.open_page(id) {
+            let title = self.title(id);
+            self.add_notice(format!("「{title}」无法打开登录网页：{error}"));
+        }
+        cx.notify();
+    }
+
     /// 停止做种；记不进存储时提示原因（做种照旧）。
     pub fn stop_seeding(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if let Err(error) = self.service.stop_seeding(id) {

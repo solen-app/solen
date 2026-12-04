@@ -4,56 +4,67 @@
 //! 以四种方式之一结束：定下（登记换成下载的）、停下等用户（[`Status::Waiting`]，可选项记在内存里）、失败、被取消
 //! （暂停）。用户的选择、继续、交给网盘各开新的一轮。
 //!
-//! 例外：在网页里找流的一轮（见 `in_page`）停下等用户在网页里动手（[`Ask::Page`]）时不结束，照旧登记着、占着网页的
-//! 名额，用户弄好了它自己把状态改回准备中接着走。所以等用户的任务里只有这一种在运行表里：暂停它即关掉网页，换请求头
-//! （[`Answer::Headers`]）顶掉它。
+//! 例外：开着网页的一轮（在网页里找流，见 `in_page`；插件说要登录，见 `login`）停下等用户在网页里动手（[`Ask::Page`]）
+//! 时不结束，照旧登记着、占着网页的名额，用户弄好了它自己把状态改回准备中接着走。所以等用户的任务里只有这一种在运行
+//! 表里：暂停它即关掉网页，换请求头（[`Answer::Headers`]）顶掉它。
+//!
+//! http(s) 地址从头准备的次序：先查认领（[`Claim`]）——标为 DRM 的以不支持失败，已装的插件认领的交给它解析；没人认领
+//! 或没查成的自己取一次这个地址，是播放列表、文件的照它定（文件是种子文件的转去取种子信息），是网页、被拒或认不出的
+//! 到内置网页里找流。插件解析：给出格式的选画质，是直播的取它的 HLS 格式交给自己的引擎录；要登录的开登录用的网页；
+//! 它不支持这个网址、给的是播放列表或没有能下的格式时到网页里找流；装坏了时停下等用户重装。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hs_dlx_ytdlp::{ExtractError, InstallProgress, Live};
+use hs_dlx_ytdlp::{ExtractError, Format, InstallProgress, Live, Protocol};
 use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
 use hs_m3u8_core::{
-    CancellationToken, FileInfo, Probe, Resource, Source, Url, check_option_header,
+    CancellationToken, Error as CoreError, FileInfo, Probe, Proxy, Resource, Source, Url,
+    check_option_header,
 };
 use rusqlite::Transaction;
+use tokio::sync::mpsc;
 
+use super::web::Claim;
 use super::{Control, Ending, Event, Resolved, Run, RunningGuard, Shared, WebState, lock};
 use crate::intake::{self, Intake};
 use crate::page::{Check, Found};
 use crate::store::{self, NewPending};
 use crate::task::{Draft, DraftKind};
-use crate::web::no_choice_reason;
+use crate::web::{Route, no_choice_reason, route};
 use crate::{
     Ask, CloudProvider, Error, Expected, Failure, FailureKind, MetadataProgress, OutputKind,
-    PageAsk, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, WebSpec, maybe_a_page, naming,
-    torrent,
+    PageAsk, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, maybe_a_page, naming, torrent,
 };
+
+/// 种子文件的链接最多取回多少字节：再大的不当种子，按普通文件下。
+const TORRENT_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// 准备中的任务此刻在做哪一步。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
-    /// 认地址：发探测请求，看它是播放列表、文件还是网页
+    /// 认地址：查有没有插件认领，没有时发一次请求，看它是播放列表、文件还是网页
     Identifying,
-    /// 插件 `plugin`（[`WebSpec::YT_DLP`] 为随带的 yt-dlp）在解析网页
+    /// 插件 `plugin`（[`crate::WebSpec::YT_DLP`] 为随带的 yt-dlp）在解析网页
     Resolving { plugin: String },
     /// 在装解析要用的组件
     Installing(InstallProgress),
     /// 磁力链接在取种子信息
     Metadata(MetadataProgress),
-    /// 要在内置网页里找流，在等网页的名额：前面还有 `ahead` 个任务；`away` 为宿主此刻开不了网页（桌面应用的主
-    /// 窗口关着），要等它又能开了才轮得到
+    /// 要开内置网页（找流，或登录），在等网页的名额：前面还有 `ahead` 个任务；`away` 为宿主此刻开不了网页（桌面
+    /// 应用的主窗口关着），要等它又能开了才轮得到
     PageQueued { ahead: usize, away: bool },
     /// 网页开着（占着一个名额），在后台找流、逐条探测：已找到 `found` 条
     Page { found: usize },
-    /// 网页已关掉、名额已让出：在照找到的流定下，或在重新取网页引擎打开后发现不是网页的地址
+    /// 在探测一条流（不占网页名额）：网页里找到的，重新取网页引擎打开后发现不是网页的地址，或插件解析出的直播的
+    /// HLS 格式
     Probing,
-    /// 都定了：在取名、建任务目录，随即开始下载
+    /// 都定了：在取名、建任务目录，随即开始下载；定下的任务在登录用的网页里登录好了、随即继续时也是它
     Starting,
 }
 
-/// 还没定下的任务此刻的样子（[`crate::Handle::stage`]）。
+/// 任务此刻准备到哪了（[`crate::Handle::stage`]）：还没定下的任务的，与定下的任务开着登录用的网页时的。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stage {
     /// 服务在往下走
@@ -81,7 +92,8 @@ pub enum Offer {
     Components(WebState),
     /// 网页里找到几条探测成功的流，选一条；或找到的都没探测成（各自的原因在里面，可以换请求头再来）
     Streams(Vec<StreamOption>),
-    /// 要用户在网页里动手：网页由宿主显示着。过了人机验证、点了播放找到流之后任务自己接着走，不用回答
+    /// 要用户在网页里动手：网页由宿主显示着。过了人机验证、点了播放找到流之后任务自己接着走，不用回答；登录
+    /// （[`PageAsk::Login`]）由用户说登录好了（[`Answer::LoggedIn`]）或不登录了（[`Answer::SkipLogin`]）
     Page(PageAsk),
     /// 用户自己打开了网页（[`Answer::OpenPage`]）：网页由宿主显示着，找到的流随时列在里面；任务不自己往下走，等用户说
     /// 找好了（[`Answer::Found`]）
@@ -148,6 +160,13 @@ pub enum Answer {
     Found,
     /// 安装组件并接着解析（[`Offer::Components`]）。组件是各任务共用的：之后暂停或放弃这个任务不停掉安装
     Install,
+    /// 不安装组件（[`Offer::Components`]）：不交给插件，自己取这个地址，是网页的到内置网页里找流
+    SkipInstall,
+    /// 在登录用的网页里登录好了（[`Offer::Page`] 的 [`PageAsk::Login`]）：开着网页的那一轮读出网页引擎里发往任务
+    /// 网址的 Cookie、并进任务的请求头（同名的换成新的），关掉网页，接着解析（定下的任务为继续）
+    LoggedIn,
+    /// 不登录了（同上）：关掉网页，任务以要登录失败（定下的任务照旧是失败）
+    SkipLogin,
     /// 换掉任务的请求头并从头准备；对哪种可选项都可以，来源是磁力链接或种子文件的任务没有请求头
     Headers(Vec<(String, String)>),
 }
@@ -158,6 +177,8 @@ pub(super) enum Entry {
     Fresh,
     /// 先装解析组件，再从头
     Install,
+    /// 不装解析组件：不查认领，从自己取这个地址走起
+    Unclaimed,
     /// 用网页里找到的这条流：有两档以上时停下选画质，否则定下
     Stream(Box<Adopted>),
     /// 打开网页、由用户在里面找
@@ -177,6 +198,17 @@ pub(super) struct Asked {
     origin: Option<Origin>,
     /// [`Offer::Streams`]、[`Offer::Browsing`] 各条流的来历，与可选项一一对应；没探测成的为 None
     streams: Vec<Option<Origin>>,
+    /// 登录用的网页开着（[`PageAsk::Login`]）时：用户的回答经它交给开着网页的那一轮
+    pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
+}
+
+/// 用户对登录用的网页的回答。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginAnswer {
+    /// 登录好了
+    Done,
+    /// 不登录了
+    GaveUp,
 }
 
 /// 一个 HLS 或文件是从哪取的。
@@ -202,6 +234,15 @@ impl Asked {
             offer,
             origin: None,
             streams: Vec::new(),
+            login: None,
+        }
+    }
+
+    /// 登录用的网页开着：用户的回答经 `answers` 交给开着它的那一轮。
+    pub fn login(answers: mpsc::UnboundedSender<LoginAnswer>) -> Asked {
+        Asked {
+            login: Some(answers),
+            ..Asked::plain(Offer::Page(PageAsk::Login))
         }
     }
 
@@ -241,6 +282,7 @@ impl Asked {
             offer: Offer::Streams(options),
             origin: None,
             streams,
+            login: None,
         }
     }
 }
@@ -311,9 +353,58 @@ fn not_media() -> Failure {
     }
 }
 
-/// 认领网址 `url` 的插件的编号；没有插件认领时为 None。
-fn claimed(_url: &hs_m3u8_core::Url) -> Option<String> {
-    None
+/// 经设置里的代理 `proxy` 取 `url` 时是不是直连：跟随系统的照此刻的系统代理设置。只用来写连接失败的说明；系统
+/// 代理读不出时取地址已先报读不出，到不了连接失败，这里按直连算。
+fn direct(proxy: &Proxy, url: &Url) -> bool {
+    match proxy {
+        Proxy::Direct => true,
+        Proxy::Url(_) => false,
+        Proxy::System => hs_m3u8_core::system_proxy()
+            .ok()
+            .flatten()
+            .is_none_or(|system| system.proxy_for(url).is_none()),
+    }
+}
+
+/// 认出的文件 `info` 可能是种子文件：类型为 `application/x-bittorrent` 或文件名以 `.torrent` 结尾，且给出的长度不
+/// 超过 [`TORRENT_LIMIT`]（没给长度的取回时再限）。
+fn maybe_torrent(info: &FileInfo) -> bool {
+    let typed = info.content_type.as_deref().is_some_and(|kind| {
+        kind.split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/x-bittorrent"))
+    });
+    let named = naming::file_name(&info.url, info.file_name.as_deref())
+        .to_ascii_lowercase()
+        .ends_with(".torrent");
+    (typed || named) && info.length.is_none_or(|length| length <= TORRENT_LIMIT)
+}
+
+/// 直播的格式里交给自己的 HLS 引擎录的那个：能由自己的引擎下的 HLS 格式（见 [`route`]）里有视频的，取最高的一档
+/// （同高取码率高的）；没有时为 None。
+fn live_format(formats: &[Format]) -> Option<&Format> {
+    formats
+        .iter()
+        .filter(|format| {
+            format.protocol == Protocol::Hls && route(format) == Route::Own && format.video.maybe()
+        })
+        .max_by(|a, b| {
+            a.height.cmp(&b.height).then(
+                a.bitrate
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.bitrate.unwrap_or(0.0)),
+            )
+        })
+}
+
+/// 等解析组件能用（[`Shared::components`]）的结果。
+enum Components {
+    /// 装好了
+    Ready,
+    /// 没装、上次没装成或坏了：停下等用户同意安装
+    Ask(WebState),
+    /// 这个平台没有组件
+    Unavailable,
 }
 
 /// 还没定下的任务在知道更好的名字之前的标题：磁力链接为显示名（`dn`，整理成文件主名），没有时为「磁力链接」；种子
@@ -447,9 +538,8 @@ pub(super) fn hls_next(
         )));
     };
     Next::ask(Asked {
-        offer,
         origin,
-        streams: Vec::new(),
+        ..Asked::plain(offer)
     })
 }
 
@@ -601,7 +691,8 @@ impl Shared {
         self.begin_flow(tx, applied, task, Entry::Fresh, true)
     }
 
-    /// 给还没定下的任务 `task` 开一轮准备，从 `entry` 走起：状态记为准备中，提交 `tx`（连同补写了的 `applied`），登记、
+    /// 给还没定下的任务 `task` 开一轮准备，从 `entry` 走起：状态记为准备中（从头走的、来源是 http(s) 地址的，之前从
+    /// 这个地址取回的种子随之作废），提交 `tx`（连同补写了的 `applied`），登记、
     /// 起这一轮，发 [`Event::Added`]（`added` 时）或 [`Event::Changed`]。这个任务在跑的那一轮（交给网盘时顶掉取种子
     /// 信息的，换请求头时顶掉停在网页上等用户的）随之作废；它占着的网页名额留到它停下、网页关掉之后才让出（见
     /// [`Shared::register_with`]）。返回准备中的任务；提交不了时什么也没开始。调用方持着 `store` 锁、核对过服务没关闭，且在
@@ -617,13 +708,19 @@ impl Shared {
         let id = task.id;
         task.status = Status::Preparing;
         store::set_status(&tx, id, &task.status)?;
+        let refetch = matches!(entry, Entry::Fresh | Entry::Install | Entry::Unclaimed)
+            && !intake::torrent_source(&task.spec.url);
+        if refetch {
+            // 之前从这个地址取回的种子作废：这一轮重新取，照取到的再记
+            store::drop_fetched_torrent(&tx, id)?;
+        }
         self.commit(tx, applied)?;
         lock(&self.offers).remove(&id);
         let step = match &entry {
             Entry::Fresh if intake::torrent_source(&task.spec.url) => {
                 Step::Metadata(MetadataProgress::default())
             }
-            Entry::Fresh => Step::Identifying,
+            Entry::Fresh | Entry::Unclaimed => Step::Identifying,
             Entry::Install => Step::Installing(InstallProgress {
                 stage: hs_dlx_ytdlp::Stage::Preparing,
                 bytes: 0,
@@ -670,12 +767,27 @@ impl Shared {
         let applied = self.apply_unsaved(&tx)?;
         // 等用户的任务里只有停在网页上的那种在运行表里（见模块说明）：新的一轮顶掉它
         let mut task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
-        if !matches!(task.status, Status::Waiting(_)) {
-            return Err(Error::InvalidInput(format!("{id}没有在等选择")));
-        }
         let entry = {
             let offers = lock(&self.offers);
-            let asked = offers.get(&id).ok_or_else(|| {
+            let asked = offers.get(&id);
+            // 登录用的网页开着：回答交给开着它的那一轮，任务此刻照旧（定下的任务状态仍是失败）
+            if let Some(answers) = asked.and_then(|asked| asked.login.as_ref()) {
+                let login = match answer {
+                    Answer::LoggedIn => Some(LoginAnswer::Done),
+                    Answer::SkipLogin => Some(LoginAnswer::GaveUp),
+                    _ => None,
+                };
+                if let Some(login) = login {
+                    answers
+                        .send(login)
+                        .map_err(|_| Error::InvalidInput(format!("{id}的登录用的网页已不在")))?;
+                    return Ok(task);
+                }
+            }
+            if !matches!(task.status, Status::Waiting(_)) {
+                return Err(Error::InvalidInput(format!("{id}没有在等选择")));
+            }
+            let asked = asked.ok_or_else(|| {
                 Error::InvalidInput(format!("{id}的可选项已不在，要先继续、重新准备"))
             })?;
             entry_for(&tx, &mut task, asked, answer)?
@@ -993,39 +1105,164 @@ impl Shared {
                 if missing {
                     self.install_web().map_err(|error| Stop::of(&error))?;
                 }
-                self.fresh(flow).await
+                self.fresh(flow, true).await
             }
-            Entry::Fresh => self.fresh(flow).await,
+            Entry::Fresh => self.fresh(flow, true).await,
+            Entry::Unclaimed => self.fresh(flow, false).await,
         }
     }
 
-    /// 从头准备：磁力链接、种子文件取种子信息；http(s) 的地址先看有没有插件认领，没有就自己探测一次，是播放列表、
-    /// 文件的照它定，是网页的交给 yt-dlp 解析。
-    async fn fresh(self: &Arc<Self>, flow: &Flow) -> Result<Next, Stop> {
+    /// 从头准备（次序见模块说明）：磁力链接、种子文件取种子信息；http(s) 的地址先查认领（`claiming` 为否时不查：
+    /// 用户说了不装插件），再自己取一次。没查成认领而取到的是网页时：解析组件没装好的停下等用户同意安装，在装的
+    /// 等它装完再从查认领走起。
+    async fn fresh(self: &Arc<Self>, flow: &Flow, claiming: bool) -> Result<Next, Stop> {
         let (task, folder, settings) = self.unsettled(flow)?;
         if intake::torrent_source(&task.spec.url) {
             return self.torrent(flow, &task, folder, &settings).await;
         }
-        if let Some(plugin) = claimed(&task.spec.url) {
-            return self.page(flow, &task, folder, &settings, plugin).await;
+        // 等过解析组件装好：之后还没有能问认领的，不再等
+        let mut waited = false;
+        loop {
+            self.step(flow, Step::Identifying);
+            let claim = if claiming {
+                self.claim(&task.spec.url).await
+            } else {
+                Claim::Nobody
+            };
+            // 没查成的原因：之后的失败里写上
+            let unasked = match claim {
+                Claim::Drm => {
+                    return Err(Stop::failed(
+                        FailureKind::Unsupported,
+                        "该网站的内容受 DRM 保护，无法下载",
+                    ));
+                }
+                Claim::Plugin(plugin) => {
+                    return self.resolve(flow, &task, folder, &settings, plugin).await;
+                }
+                Claim::Nobody => None,
+                Claim::Unknown(reason) => Some(reason),
+            };
+            let noted = |mut failure: Failure| {
+                if let Some(Some(reason)) = &unasked {
+                    failure.message = format!(
+                        "{}（未能查询是否有插件支持该网址：{reason}）",
+                        failure.message
+                    );
+                }
+                failure
+            };
+            let mut source = Source::new(task.spec.url.clone());
+            source.http.headers.clone_from(&task.spec.headers);
+            source.http.proxy = settings.proxy.clone();
+            return match self.engine.identify(&source).await {
+                Ok(Resource::Playlist(probe)) => {
+                    Ok(hls_next(&task, probe, None, folder, &settings))
+                }
+                Ok(Resource::File(info)) => {
+                    self.file_or_torrent(flow, &task, info, &source, folder, &settings)
+                        .await
+                }
+                // 没有能问认领的：也许有插件支持这个网页，看解析组件
+                Ok(Resource::Page { .. }) if unasked == Some(None) && !waited => {
+                    match self.components(flow).await {
+                        Components::Ready => {
+                            waited = true;
+                            continue;
+                        }
+                        Components::Ask(state) => {
+                            Ok(Next::ask(Asked::plain(Offer::Components(state))))
+                        }
+                        Components::Unavailable => {
+                            self.in_page(flow, &task, folder, &settings, not_media(), false)
+                                .await
+                        }
+                    }
+                }
+                Ok(Resource::Page { .. }) => {
+                    let failure = noted(not_media());
+                    self.in_page(flow, &task, folder, &settings, failure, false)
+                        .await
+                }
+                Err(error) if maybe_a_page(&error) => {
+                    let failure = noted(Failure::of(&error));
+                    self.in_page(flow, &task, folder, &settings, failure, false)
+                        .await
+                }
+                Err(error) => {
+                    let direct = direct(&settings.proxy, &task.spec.url);
+                    Err(Stop::Failed(noted(Failure::of_identify(&error, direct))))
+                }
+            };
         }
-        self.step(flow, Step::Identifying);
-        let mut source = Source::new(task.spec.url.clone());
-        source.http.headers.clone_from(&task.spec.headers);
-        source.http.proxy = settings.proxy.clone();
-        match self.engine.identify(&source).await {
-            Ok(Resource::Playlist(probe)) => Ok(hls_next(&task, probe, None, folder, &settings)),
-            Ok(Resource::File(info)) => self.file_next(flow, &task, info, None, folder, &settings),
-            Ok(Resource::Page { .. }) => {
-                self.page(flow, &task, folder, &settings, WebSpec::YT_DLP.to_owned())
-                    .await
+    }
+
+    /// 等解析组件不在安装中，返回那时它的情况；在装的期间步骤报安装的进度。
+    async fn components(&self, flow: &Flow) -> Components {
+        let mut states = self.web.state();
+        loop {
+            let state = states.borrow_and_update().clone();
+            match state {
+                WebState::Ready(_) | WebState::UpdateFailed { .. } | WebState::Updating { .. } => {
+                    return Components::Ready;
+                }
+                WebState::Unavailable => return Components::Unavailable,
+                WebState::Missing | WebState::Failed(_) | WebState::Broken(_) => {
+                    return Components::Ask(state);
+                }
+                WebState::Installing(progress) => {
+                    self.step(flow, Step::Installing(progress));
+                    states
+                        .changed()
+                        .await
+                        .expect("持有 Shared 时状态的发送端还在");
+                }
             }
-            Err(error) if maybe_a_page(&error) => {
-                self.in_page(flow, &task, folder, &settings, Failure::of(&error), false)
-                    .await
-            }
-            Err(error) => Err(Stop::Failed(Failure::of(&error))),
         }
+    }
+
+    /// 认出文件 `info`（照 `source` 取的）之后：可能是种子文件的（见 [`maybe_torrent`]）取回来，是种子就记下、转去
+    /// 取种子信息的那一路（种子已在别的任务里时失败）；不是种子、超过 [`TORRENT_LIMIT`] 的与别的文件照文件任务走。
+    async fn file_or_torrent(
+        self: &Arc<Self>,
+        flow: &Flow,
+        task: &Task,
+        info: FileInfo,
+        source: &Source,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        if !maybe_torrent(&info) {
+            return self.file_next(flow, task, info, None, folder, settings);
+        }
+        let fetched = match self.engine.fetch(source, TORRENT_LIMIT).await {
+            Ok(fetched) => fetched,
+            Err(CoreError::ResponseTooLarge { .. }) => {
+                return self.file_next(flow, task, info, None, folder, settings);
+            }
+            Err(error) => return Err(Stop::Failed(Failure::of(&error))),
+        };
+        // 解析种子在阻塞线程上做（大种子有几 MB）
+        let parsed = tokio::task::spawn_blocking(move || {
+            let resume = torrent::torrent_from_file(&fetched.body)?;
+            let hash = TorrentInfo::of(&resume)?.info_hash;
+            Ok::<_, Error>((resume, hash))
+        })
+        .await
+        .expect("读种子文件不会 panic，运行时关闭时本任务也一起丢弃");
+        let Ok((resume, hash)) = parsed else {
+            return self.file_next(flow, task, info, None, folder, settings);
+        };
+        let id = flow.id;
+        {
+            let mut store = lock(&self.store);
+            self.live(flow)?;
+            self.write_in(&mut store, |tx| {
+                store::set_fetched_torrent(tx, id, &hash, &resume)
+            })
+            .map_err(|error| Stop::of(&error))?;
+        }
+        self.torrent(flow, task, folder, settings).await
     }
 
     /// 这一轮的任务（还没定下）、它的保存目录与此刻的设置。
@@ -1057,18 +1294,19 @@ impl Shared {
         self.rename(flow, task, &name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
-                offer: Offer::Confirm(Recognized::File(Box::new(info))),
                 origin,
-                streams: Vec::new(),
+                ..Asked::plain(Offer::Confirm(Recognized::File(Box::new(info))))
             })
         } else {
             Next::Settle(Box::new(file_draft(task, &info, folder, origin.as_ref())))
         })
     }
 
-    /// 交给插件 `plugin` 解析网页：组件没装好时停下等用户同意安装（在装的等它装完），解析出格式后选画质（只有一档、
-    /// 又不要先确认时直接定下）。没有解析器认得这个网址、或这个平台没有组件时转到网页里找流（[`Shared::in_page`]）。
-    async fn page(
+    /// 交给插件 `plugin` 解析网页（各分支见模块说明）：组件没装好、或解析时发现坏了的停下等用户同意安装（在装的
+    /// 等它装完）；解析出格式后选画质（只有一档、又不要先确认时直接定下），是直播的见 [`Shared::live_stream`]；要登录的
+    /// 开登录用的网页，登录好了带着新的 Cookie 再解析（见 [`Shared::login`]）；插件不支持这个网址、给的是播放列表、
+    /// 没有能下的格式或这个平台没有组件时转到网页里找流（[`Shared::in_page`]）。
+    async fn resolve(
         self: &Arc<Self>,
         flow: &Flow,
         task: &Task,
@@ -1076,79 +1314,148 @@ impl Shared {
         settings: &Settings,
         plugin: String,
     ) -> Result<Next, Stop> {
-        let mut states = self.web.state();
-        loop {
-            let state = states.borrow_and_update().clone();
-            match state {
-                WebState::Ready(_) | WebState::UpdateFailed { .. } | WebState::Updating { .. } => {
-                    break;
-                }
-                WebState::Unavailable => {
-                    return self
-                        .in_page(flow, task, folder, settings, not_media(), false)
-                        .await;
-                }
-                WebState::Missing | WebState::Failed(_) | WebState::Broken(_) => {
+        let mut task = task.clone();
+        // 组件此刻不能用（没装、坏了、在装）：回去等它，或停下等用户
+        let unusable = |shared: &Shared| {
+            matches!(
+                *shared.web.state().borrow(),
+                WebState::Missing
+                    | WebState::Failed(_)
+                    | WebState::Broken(_)
+                    | WebState::Installing(_)
+            )
+        };
+        let resolved = loop {
+            match self.components(flow).await {
+                Components::Ready => {}
+                Components::Ask(state) => {
                     return Ok(Next::ask(Asked::plain(Offer::Components(state))));
                 }
-                WebState::Installing(progress) => {
-                    self.step(flow, Step::Installing(progress));
-                    states
-                        .changed()
-                        .await
-                        .expect("持有 Shared 时状态的发送端还在");
+                Components::Unavailable => {
+                    return self
+                        .in_page(flow, &task, folder, settings, not_media(), false)
+                        .await;
                 }
             }
-        }
-        self.step(flow, Step::Resolving { plugin });
-        let resolving = self
-            .resolving(task.spec.url.clone(), &task.spec.headers)
-            .map_err(|error| Stop::of(&error))?;
-        let resolved = match resolving.await {
-            Ok(resolved) => resolved,
-            Err(ExtractError::Unsupported(_)) => {
-                return self
-                    .in_page(flow, task, folder, settings, not_media(), false)
-                    .await;
+            self.step(
+                flow,
+                Step::Resolving {
+                    plugin: plugin.clone(),
+                },
+            );
+            let resolving = match self.resolving(task.spec.url.clone(), &task.spec.headers) {
+                Ok(resolving) => resolving,
+                Err(Error::WebNotReady) if unusable(self) => continue,
+                Err(error) => return Err(Stop::of(&error)),
+            };
+            match resolving.await {
+                Ok(resolved) => break resolved,
+                Err(ExtractError::Unsupported(_)) => {
+                    return self
+                        .in_page(flow, &task, folder, settings, not_media(), false)
+                        .await;
+                }
+                Err(ExtractError::Broken(_)) if unusable(self) => {}
+                Err(error @ ExtractError::Login(_)) => {
+                    let failure = Failure::of_extract(&error);
+                    task = self.login(flow, &task, settings, failure, &plugin).await?;
+                }
+                Err(error) => return Err(Stop::Failed(Failure::of_extract(&error))),
             }
-            Err(error) => return Err(Stop::Failed(Failure::of_extract(&error))),
         };
         if let Some(entries) = &resolved.info.entries {
-            return Err(Stop::failed(
-                FailureKind::Unsupported,
-                format!(
+            let failure = Failure {
+                kind: FailureKind::Unsupported,
+                message: format!(
                     "暂不支持播放列表（{} 条），请粘贴其中单个视频的网页地址",
                     entries.len()
                 ),
-            ));
+            };
+            return self
+                .in_page(flow, &task, folder, settings, failure, false)
+                .await;
         }
         if matches!(resolved.info.live, Live::Now | Live::Processing) {
-            return Err(Stop::failed(
-                FailureKind::Unsupported,
-                "暂不支持正在直播或回放处理中的视频，请在回放可用后重新粘贴",
-            ));
+            return self
+                .live_stream(flow, &task, &resolved, folder, settings)
+                .await;
         }
         // 没有格式时解析已报错（网站说的原因）；有格式而都下不了的原因见 no_choice_reason
         if resolved.choices.is_empty() {
-            return Err(Stop::failed(
-                FailureKind::Unsupported,
-                format!(
+            let failure = Failure {
+                kind: FailureKind::Unsupported,
+                message: format!(
                     "没有可下载的格式：{}",
                     no_choice_reason(&resolved.info, resolved.freshness.as_ref())
                 ),
-            ));
+            };
+            return self
+                .in_page(flow, &task, folder, settings, failure, false)
+                .await;
         }
-        self.rename(flow, task, &resolved.info.title)?;
+        self.rename(flow, &task, &resolved.info.title)?;
         Ok(
             if resolved.choices.len() == 1 && !settings.confirm_before_start {
-                Next::Settle(Box::new(web_draft(task, &resolved, 0, folder)))
+                Next::Settle(Box::new(web_draft(&task, &resolved, 0, folder)))
             } else {
                 Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
             },
         )
     }
 
-    /// 种子：续传数据已存着（种子文件转成的，或上次取到的）时用它，没有时磁力链接去取、取到即存下；有两个以上文件时
+    /// 插件解析出的是直播（正在播，或回放还在处理）：取它交给自己的引擎的 HLS 格式（[`live_format`]），带着格式的
+    /// 请求头与 Cookie 探测，照探测到的定（同别的 HLS，任务照视频的标题取名）；没有这样的格式时到网页里找流。
+    async fn live_stream(
+        self: &Arc<Self>,
+        flow: &Flow,
+        task: &Task,
+        resolved: &Resolved,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        let Some(format) = live_format(&resolved.info.formats) else {
+            let failure = Failure {
+                kind: FailureKind::Unsupported,
+                message: "直播没有 HLS 格式".to_owned(),
+            };
+            return self
+                .in_page(flow, task, folder, settings, failure, false)
+                .await;
+        };
+        let url = Url::parse(&format.url).expect("交给自己的引擎的格式地址是 http(s) 的");
+        let mut headers = format.headers.clone();
+        headers.extend(
+            format
+                .cookie
+                .as_ref()
+                .map(|cookie| ("Cookie".to_owned(), cookie.clone())),
+        );
+        self.step(flow, Step::Probing);
+        let mut source = Source::new(url.clone());
+        source.http.headers.clone_from(&headers);
+        source.http.proxy = settings.proxy.clone();
+        let probe = self
+            .engine
+            .probe(&source)
+            .await
+            .map_err(|error| Stop::Failed(Failure::of(&error)))?;
+        self.rename(flow, task, &resolved.info.title)?;
+        let title = naming::clean_title(&resolved.info.title);
+        let origin = Origin {
+            url,
+            headers,
+            title: (!title.is_empty()).then_some(title),
+        };
+        Ok(hls_next(
+            task,
+            Box::new(probe),
+            Some(origin),
+            folder,
+            settings,
+        ))
+    }
+
+    /// 种子：续传数据已存着（种子文件转成的、从任务的地址取回的，或上次取到的）时用它，没有时磁力链接去取、取到即存下；有两个以上文件时
     /// 停下选文件，只有一个时直接定下（或先确认）。
     async fn torrent(
         self: &Arc<Self>,
@@ -1295,6 +1602,7 @@ fn entry_for(
             return Ok(Entry::Fresh);
         }
         (Offer::Components(_), Answer::Install) => return Ok(Entry::Install),
+        (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
         (
             Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
             Answer::Hls {

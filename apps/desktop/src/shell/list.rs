@@ -524,6 +524,7 @@ fn pages_open(rows: &[Row]) -> usize {
                 (&row.task.status, &row.preparation),
                 (Status::Preparing, Some(Stage::Working(Step::Page { .. })))
                     | (Status::Waiting(Ask::Page(_)), Some(_))
+                    | (Status::Failed(_), Some(Stage::Asking(_)))
             )
         })
         .count()
@@ -661,6 +662,8 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
                 right: Right::Text {
                     main: if row.resuming {
                         "正在继续".to_owned()
+                    } else if row.logging_in() {
+                        "登录中".to_owned()
                     } else {
                         text.short
                     },

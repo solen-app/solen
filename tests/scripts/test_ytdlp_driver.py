@@ -127,6 +127,19 @@ def test_only_sites_with_a_dedicated_extractor_are_supported() -> None:
     assert not driver.supported("https://open.spotify.com/track/x")
 
 
+def test_a_claim_request_is_answered_without_resolving(tmp_path: Path) -> None:
+    requests: list[Mapping[str, object]] = [
+        {"id": 1, "op": "claim", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+        {"id": 2, "op": "claim", "url": "https://open.spotify.com/track/x"},
+        {"id": 3, "op": "claim", "url": "https://example.com/page.html"},
+    ]
+    assert serve_lines(requests, tmp_path) == [
+        {"id": 1, "claim": "dedicated"},
+        {"id": 2, "claim": "drm"},
+        {"id": 3, "claim": "none"},
+    ]
+
+
 def test_a_drm_site_is_refused_without_a_request(tmp_path: Path) -> None:
     [reply] = serve([{"id": 1, "url": "http://open.spotify.com/track/x", "proxy": "", "cookies": None}], tmp_path)
     error = driver.mapping(reply["error"]) or {}

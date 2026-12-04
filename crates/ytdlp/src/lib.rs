@@ -16,7 +16,9 @@ pub use crate::bundle::{Bundle, Bundled};
 pub use crate::components::{
     Channel, Components, InstallProgress, Installed, Sources, Stage, is_newer,
 };
-pub use crate::extractor::{Cookie, ExtractError, Extractor, Request, WORKERS};
+pub use crate::extractor::{
+    Claim, ConnectionFault, Cookie, ExtractError, Extractor, Request, WORKERS,
+};
 pub use crate::info::{Entry, Format, FormatKey, Info, Live, Protocol, Size, Track};
 
 #[derive(Debug, thiserror::Error)]

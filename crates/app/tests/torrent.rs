@@ -516,6 +516,78 @@ fn torrent_choices_are_checked() {
     drop(seeder);
 }
 
+/// 种子文件的 http 链接（类型是种子文件的，或文件名以 `.torrent` 结尾）：取回来、照种子走，停下选文件，选了即定下为
+/// BT 任务、下完；同一个种子的链接再粘贴，取回后以种子已在别的任务里失败。名字像种子而内容不是的照普通文件下。
+#[test]
+fn a_link_to_a_torrent_file_becomes_a_torrent_task() {
+    use axum::http::header::CONTENT_TYPE;
+    use axum::routing::get;
+    let dir = test_dir("link");
+    let (seeder, _, torrent) = seed_with(
+        &dir.join("seed"),
+        false,
+        &CreateOptions {
+            piece_size: PIECE,
+            v1_only: false,
+            private_torrent: false,
+            tracker: String::new(),
+        },
+    );
+    let rt = runtime();
+    let base = rt.block_on(async {
+        let (named, typed) = (torrent.clone(), torrent);
+        let app = axum::Router::new()
+            .route("/album.torrent", get(move || async move { named }))
+            .route(
+                "/download",
+                get(move || async move { ([(CONTENT_TYPE, "application/x-bittorrent")], typed) }),
+            )
+            .route("/notes.torrent", get(|| async { "只是名字像种子" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    let folder = dir.join("downloads");
+    let link = base.join("album.torrent").unwrap();
+    let (task, info) = start(&rt, &service, link.as_str(), &folder, all);
+    assert_eq!(info.name, "album");
+    assert!(task.spec.torrent().is_some());
+    assert_eq!(task.spec.url, link);
+    // 做种的一方的地址不在种子文件里：这里只看定下，不等下完
+    service.pause(task.id);
+
+    let again = pasted(
+        &rt,
+        &service,
+        base.join("download").unwrap().as_str(),
+        &folder,
+    );
+    let status = rt.block_on(until(&mut events, again, |_| false));
+    assert!(
+        matches!(&status, Some(Status::Failed(failure)) if failure.message.contains("已在")),
+        "{status:?}"
+    );
+
+    let notes = pasted(
+        &rt,
+        &service,
+        base.join("notes.torrent").unwrap().as_str(),
+        &folder,
+    );
+    assert_eq!(
+        rt.block_on(until(&mut events, notes, |_| false)),
+        Some(Status::Done)
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("notes.torrent")).unwrap(),
+        "只是名字像种子"
+    );
+    drop(service);
+    drop(seeder);
+}
+
 /// 没人监听的 tracker：通告随即被拒。
 const REFUSED: &str = "http://127.0.0.1:9/announce";
 
