@@ -51,6 +51,19 @@ impl Shell {
         Some((id, heading))
     }
 
+    /// 收起只对当时开着的那个网页：它关掉了（任务不再停在网页上）即不再记着，同一个任务之后再开的网页照常显示。
+    pub(super) fn forget_closed_fold(&mut self, cx: &App) {
+        let Some((id, _)) = self.folded else {
+            return;
+        };
+        let open = self.tasks.read(cx).row(id).is_some_and(|row| {
+            stage::offer(row).is_some_and(|offer| stage::heading(row, offer).is_some())
+        });
+        if !open {
+            self.folded = None;
+        }
+    }
+
     /// 把该显示的网页摆上屏幕、别的藏起来：`page` 为占着舞台的。盖在网页上的东西显示着时都藏起来：退出的询问；单栏
     /// （`single`）时还有提示。
     pub(super) fn place_page(

@@ -43,6 +43,7 @@ impl Shell {
             Act::SkipInstall => Button::new("skip-install", "不安装", Kind::Secondary),
             Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text),
             Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary).size(Size::Large),
+            Act::SkipLogin => Button::new("skip-login", "不登录", Kind::Text),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -77,6 +78,10 @@ impl Shell {
                 let _chosen = tasks.choose(id, Answer::OpenPage, cx);
             }),
             Act::ShowPage => self.folded = None,
+            Act::SkipLogin => self.tasks.update(cx, |tasks, cx| {
+                // 没成时原因已提示
+                let _chosen = tasks.choose(id, Answer::SkipLogin, cx);
+            }),
         }
         cx.notify();
     }

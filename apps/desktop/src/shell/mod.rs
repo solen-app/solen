@@ -566,6 +566,7 @@ impl Render for Shell {
         let standby = self.standby(cx);
         // 单栏时列表与舞台一次显示一个
         let staged = !standby && self.settings.is_none() && (!single || self.viewing);
+        self.forget_closed_fold(cx);
         let web = if staged { self.web_page(cx) } else { None };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
         let scene = if staged && web.is_none() {

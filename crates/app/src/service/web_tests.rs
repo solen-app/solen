@@ -765,7 +765,7 @@ fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
     assert!(matches!(service.resume(id), Err(Error::Running(_))));
     assert!(matches!(
         service.choose(id, Answer::Headers(Vec::new())),
-        Err(Error::InvalidInput(_))
+        Err(Error::Running(_))
     ));
     service.choose(id, Answer::SkipLogin).unwrap();
     assert_eq!(runtime.block_on(ended(&mut events, id)), login);

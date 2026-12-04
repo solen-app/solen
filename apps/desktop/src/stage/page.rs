@@ -77,7 +77,15 @@ pub(super) fn folded(row: &Row, offer: &Offer) -> Scene {
             readout,
             steps::waiting(row, ask, &steps::stages(row)),
             None,
-            vec![DISCARD, Act::ShowPage],
+            // 登录用的网页不给放弃任务（定下的任务放弃即删掉已下载的内容），给不登录
+            vec![
+                if ask == Ask::Page(PageAsk::Login) {
+                    Act::SkipLogin
+                } else {
+                    DISCARD
+                },
+                Act::ShowPage,
+            ],
         )
     }
 }

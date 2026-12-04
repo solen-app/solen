@@ -733,7 +733,8 @@ impl Handle {
     /// [`Error::Closed`]。停在网页上等用户的任务换请求头（[`Answer::Headers`]）时，看着网页的那一轮随之作废、网页关掉。
     ///
     /// 登录用的网页开着时的两种回答（[`Answer::LoggedIn`]、[`Answer::SkipLogin`]）交给开着网页的那一轮，由它接着做，
-    /// 返回的是此刻的任务（状态还没变；定下的任务到网页里登录时也经这里回答，它的状态是失败）。
+    /// 返回的是此刻的任务（状态还没变；定下的任务到网页里登录时也经这里回答，它的状态是失败，别的回答报
+    /// [`Error::Running`]）。
     pub fn choose(&self, id: TaskId, answer: Answer) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
         self.shared.choose(id, answer)

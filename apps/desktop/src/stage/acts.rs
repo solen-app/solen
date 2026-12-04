@@ -25,6 +25,8 @@ pub enum Act {
     OpenPage,
     /// 再打开用户收起了的网页
     ShowPage,
+    /// 不在登录用的网页里登录了：关掉网页
+    SkipLogin,
 }
 
 /// 一个操作画得多重。

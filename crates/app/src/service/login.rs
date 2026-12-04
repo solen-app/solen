@@ -218,7 +218,7 @@ impl Shared {
     }
 
     /// 定下的任务 `task`（以 `failure` 即要登录失败着）的登录用的网页这一轮，到结束：登录好了的把 Cookie 并进请求头、
-    /// 撤掉登记并继续任务（同 [`crate::Handle::resume`]；继续不了时任务以那个原因失败）；没登录成（建不出网页、读
+    /// 撤掉登记并继续任务（同 [`crate::Handle::resume`]；开始不了时任务以那个原因失败）；没登录成（建不出网页、读
     /// 不出 Cookie、用户说不登录了）的把原因记为任务的失败；被取消（暂停、放弃、关闭服务）或宿主关掉了网页时任务
     /// 照旧。都在 `store` 锁内做，最后撤掉登记（名额随之让出）。
     async fn run_login(self: Arc<Self>, flow: Flow, task: Task, failure: Failure, proxy: Proxy) {
@@ -251,6 +251,8 @@ impl Shared {
                 drop(flow);
                 match saved.and_then(|()| self.resume_in(&mut store, id, Run::Resume)) {
                     Ok(_) | Err(Error::Closed | Error::Discarding(_)) => None,
+                    // 开始了而状态没写进存储：这次运行已登记，由它停下时收尾
+                    Err(_) if lock(&self.running).contains_key(&id) => None,
                     Err(error) => match Stop::of(&error) {
                         Stop::Failed(failure) => Some(failure),
                         Stop::Cancelled | Stop::Lapsed => None,
