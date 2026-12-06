@@ -133,11 +133,36 @@ def _extract_id(req: Mapping[str, object]) -> int:
     return 0
 
 
+class _AbortGuard:
+    """在锁内同步跟踪标准输入 EOF 与请求执行态，防止宿主异常退出时留下孤儿下载进程。"""
+
+    def __init__(self, *, exit_on_abort: bool) -> None:
+        self._lock = threading.Lock()
+        self._busy = False
+        self._eof = False
+        self._exit_on_abort = exit_on_abort
+
+    def mark_eof(self) -> None:
+        with self._lock:
+            self._eof = True
+            if self._exit_on_abort and self._busy:
+                os._exit(1)
+
+    def begin_request(self) -> bool:
+        with self._lock:
+            if self._exit_on_abort and self._eof:
+                return False
+            self._busy = True
+            return True
+
+    def end_request(self) -> None:
+        with self._lock:
+            self._busy = False
+
+
 def _start_stdin_reader(
     requests: TextIO,
-    busy: threading.Event,
-    *,
-    exit_on_abort: bool,
+    guard: _AbortGuard,
 ) -> queue.Queue[str | None]:
     inbox: queue.Queue[str | None] = queue.Queue()
 
@@ -145,8 +170,7 @@ def _start_stdin_reader(
         while True:
             line = requests.readline()
             if line == "":
-                if exit_on_abort and busy.is_set():
-                    os._exit(1)
+                guard.mark_eof()
                 inbox.put(None)
                 return
             inbox.put(line)
@@ -209,8 +233,8 @@ class Plugin:
 
     def serve_streams(self, requests: TextIO, replies: TextIO, *, exit_on_abort: bool = True) -> None:
         """从 `requests` 逐行读取请求并将响应写往 `replies`，直到输入结束。"""
-        busy = threading.Event()
-        inbox = _start_stdin_reader(requests, busy, exit_on_abort=exit_on_abort)
+        guard = _AbortGuard(exit_on_abort=exit_on_abort)
+        inbox = _start_stdin_reader(requests, guard)
         state = _SessionState()
 
         def write(payload: Mapping[str, object]) -> None:
@@ -223,12 +247,13 @@ class Plugin:
                 return
             if not line.strip():
                 continue
-            busy.set()
+            if not guard.begin_request():
+                return
             try:
                 if not self._process_line(line, state, write):
                     return
             finally:
-                busy.clear()
+                guard.end_request()
 
     def _process_line(
         self,

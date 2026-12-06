@@ -16,8 +16,8 @@ use tokio::sync::Semaphore;
 
 use crate::manifest::{LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
 use crate::protocol::{
-    ClaimAnswer, CookieReason, DownloadRequest, FormatKey, HelloAck, OptionItem, PluginError,
-    ResolveOutput, ResolveRequest, WireError, WireResolveOk, format_key_wire,
+    ClaimAnswer, CookieReason, DownloadBy, DownloadRequest, FormatKey, HelloAck, OptionItem,
+    PluginError, ResolveOutput, ResolveRequest, WireError, WireResolveOk, format_key_wire,
 };
 
 /// 随应用分发的 Python 辅助与引导模块源码。
@@ -63,7 +63,7 @@ pub struct RunnerConfig {
 /// 一个已通过 `hello` 握手的常驻插件子进程。
 struct Worker {
     child: Option<Child>,
-    dying: Arc<Mutex<Vec<Child>>>,
+    dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr: Arc<Mutex<String>>,
@@ -107,16 +107,22 @@ impl Drop for Worker {
         };
         let mut child = child;
         if tokio::runtime::Handle::try_current().is_ok() {
-            let _spawned = tokio::process::Command::from(killer(pid)).spawn();
-            let _signalled = child.start_kill();
+            let handle = tokio::spawn(async move {
+                let killed = tokio::process::Command::from(killer(pid)).status().await;
+                if !killed.is_ok_and(|status| status.success()) {
+                    let _signalled = child.start_kill();
+                }
+                let _exited = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+            });
             let mut dying = self.dying.lock().expect("dying 锁不会中毒");
-            dying.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
-            dying.push(child);
+            dying.retain(|task| !task.is_finished());
+            dying.push(handle);
         } else {
             let killed = killer(pid).status();
             if !killed.is_ok_and(|status| status.success()) {
                 let _signalled = child.start_kill();
             }
+            let _exited = child.wait();
         }
     }
 }
@@ -147,7 +153,7 @@ pub struct Runner {
     effective_settings: BTreeMap<String, serde_json::Value>,
     idle: Mutex<VecDeque<Worker>>,
     slots: Semaphore,
-    dying: Arc<Mutex<Vec<Child>>>,
+    dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// 专供 `claim`、`options` 等快速无网络请求使用的独立进程槽，不被耗时解析阻塞。
     quick: tokio::sync::Mutex<Option<Worker>>,
 }
@@ -212,14 +218,14 @@ impl Runner {
         for worker in idle {
             worker.stop().await;
         }
-        let dying: Vec<Child> = self
+        let dying: Vec<tokio::task::JoinHandle<()>> = self
             .dying
             .lock()
             .expect("dying 锁不会中毒")
             .drain(..)
             .collect();
-        for mut child in dying {
-            let _exited = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+        for task in dying {
+            let _joined = task.await;
         }
     }
 
@@ -312,12 +318,8 @@ impl Runner {
             .manifest
             .permissions
             .contains(&Permission::BrowserCookies);
-        let mut wait_limit = if has_browser_perm {
-            COOKIE_WAIT
-        } else {
-            self.config.timeout
-        };
-        let mut waiting_cookies = has_browser_perm;
+        let mut deadline = tokio::time::Instant::now() + self.config.timeout;
+        let mut waiting_cookies = false;
 
         if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
             let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
@@ -325,7 +327,8 @@ impl Runner {
         }
 
         let (envelope, worker) = loop {
-            let waited = wait_line(&mut worker, wait_limit, cancel).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let waited = wait_line(&mut worker, remaining, cancel).await;
             let on_timeout = if waiting_cookies {
                 PluginError::Cookies {
                     reason: CookieReason::Stalled,
@@ -340,8 +343,13 @@ impl Runner {
                 && env.error.is_none()
                 && (env.stage.is_some() || env.progress.is_some())
             {
-                waiting_cookies = false;
-                wait_limit = self.config.timeout;
+                if has_browser_perm && env.stage.as_deref() == Some("cookies") {
+                    waiting_cookies = true;
+                    deadline = tokio::time::Instant::now() + COOKIE_WAIT;
+                } else if waiting_cookies && env.stage.is_some() {
+                    waiting_cookies = false;
+                    deadline = tokio::time::Instant::now() + self.config.timeout;
+                }
                 continue;
             }
             break (env, worker);
@@ -349,15 +357,36 @@ impl Runner {
 
         match (envelope.ok, envelope.error) {
             (Some(raw_ok), None) => {
-                let wire: WireResolveOk = serde_json::from_value(raw_ok).map_err(|error| {
-                    PluginError::Crashed(with_stderr(
-                        &format!("resolve 响应解析失败：{error}"),
-                        &worker,
-                    ))
-                })?;
-                let output = wire
-                    .into_output(self.id())
-                    .map_err(|msg| PluginError::Crashed(with_stderr(&msg, &worker)))?;
+                let wire: WireResolveOk = match serde_json::from_value(raw_ok) {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        let detail =
+                            with_stderr(&format!("resolve 响应解析失败：{error}"), &worker);
+                        worker.stop().await;
+                        return Err(PluginError::Crashed(detail));
+                    }
+                };
+                let output = match wire.into_output(self.id()) {
+                    Ok(output) => output,
+                    Err(msg) => {
+                        let detail = with_stderr(&msg, &worker);
+                        worker.stop().await;
+                        return Err(PluginError::Crashed(detail));
+                    }
+                };
+                if let ResolveOutput::Media(media) = &output
+                    && !self.config.plugin.manifest.ops.contains(&Op::Download)
+                    && media
+                        .formats
+                        .iter()
+                        .any(|fmt| fmt.download == DownloadBy::Plugin)
+                {
+                    worker.stop().await;
+                    return Err(PluginError::Crashed(format!(
+                        "插件 {} 返回了 download: \"plugin\" 的格式，但清单 ops 未声明 download",
+                        self.id()
+                    )));
+                }
                 self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
 
                 if let ResolveOutput::Media(media) = &output
@@ -371,10 +400,11 @@ impl Runner {
                 self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
                 Err(err.into_plugin_error(direct))
             }
-            _ => Err(PluginError::Crashed(with_stderr(
-                "响应须恰好包含 ok 或 error 之一",
-                &worker,
-            ))),
+            _ => {
+                let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
+                worker.stop().await;
+                Err(PluginError::Crashed(detail))
+            }
         }
     }
 
@@ -393,12 +423,28 @@ impl Runner {
         self.ensure_op(Op::Download)?;
         let proxy_url = proxy_for(proxy, &request.url)?.map_or_else(String::new, |p| p.to_string());
         let direct = proxy_url.is_empty();
-        let (Some(dir), Some(name)) = (output.parent(), output.file_name()) else {
+        let (Some(dir), Some(raw_name)) = (output.parent(), output.file_name()) else {
             return Err(PluginError::Other(format!(
                 "输出路径缺少目录或文件名：{}",
                 output.display()
             )));
         };
+        let Some(name_str) = raw_name.to_str() else {
+            return Err(PluginError::Other(format!(
+                "输出文件名不是有效的 UTF-8：{}",
+                output.display()
+            )));
+        };
+        if name_str.is_empty()
+            || matches!(name_str, "." | "..")
+            || name_str
+                .chars()
+                .any(|c| matches!(c, '/' | '\\' | '$' | '~') || c.is_control())
+        {
+            return Err(PluginError::Other(format!(
+                "输出文件名包含不允许的字符：{name_str:?}"
+            )));
+        }
 
         let (mut worker, _) = self.spawn_and_greet(cancel).await?;
         let id = worker.next_id;
@@ -409,7 +455,7 @@ impl Runner {
             "url": request.url.as_str(),
             "format": format_key_wire(format),
             "dir": dir.to_string_lossy(),
-            "name": name.to_string_lossy(),
+            "name": name_str,
             "proxy": proxy_url,
             "cookies": request.cookies,
             "site": site_of(&request.url),
@@ -498,12 +544,17 @@ impl Runner {
             .expect("内部构造为 JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        let waited = match send_line(&mut worker, &req_obj.to_string()).await {
-            Ok(()) => wait_line(&mut worker, self.config.timeout, cancel).await,
-            Err(reason) => Waited::Line(Err(reason)),
-        };
-        let timed_out = PluginError::TimedOut(self.config.timeout.as_secs());
-        let (env, worker) = parse_envelope(waited, worker, id, timed_out).await?;
+        if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
+            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
+        }
+        let timeout_secs = self.config.timeout.as_secs();
+        let (env, worker) = recv_final_envelope(worker, id, self.config.timeout, cancel, || {
+            PluginError::TimedOut(timeout_secs)
+        })
+        .await?;
         match (env.ok, env.error) {
             (Some(ok), None) => {
                 *slot = Some(worker);
@@ -513,10 +564,11 @@ impl Runner {
                 *slot = Some(worker);
                 Err(err.into_plugin_error(true))
             }
-            _ => Err(PluginError::Crashed(with_stderr(
-                "响应须恰好包含 ok 或 error 之一",
-                &worker,
-            ))),
+            _ => {
+                let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
+                worker.stop().await;
+                Err(PluginError::Crashed(detail))
+            }
         }
     }
 
@@ -645,16 +697,12 @@ impl Runner {
             return Err(PluginError::Broken(detail));
         }
 
-        let waited = wait_line(&mut worker, HELLO_TIMEOUT, cancel).await;
-        let (env, worker) = match parse_envelope(
-            waited,
-            worker,
-            0,
+        let (env, worker) = match recv_final_envelope(worker, 0, HELLO_TIMEOUT, cancel, || {
             PluginError::Broken(format!(
                 "hello 自检超过 {} 秒未响应",
                 HELLO_TIMEOUT.as_secs()
-            )),
-        )
+            ))
+        })
         .await
         {
             Ok(pair) => pair,
@@ -877,6 +925,29 @@ async fn read_line(worker: &mut Worker) -> Result<String, String> {
         return Err(format!("单行响应超过 {REPLY_LIMIT} 字节"));
     }
     Ok(reply)
+}
+
+async fn recv_final_envelope(
+    mut worker: Worker,
+    expected_id: u64,
+    limit: Duration,
+    cancel: &CancellationToken,
+    mut on_timeout: impl FnMut() -> PluginError,
+) -> Result<(Envelope, Worker), PluginError> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let waited = wait_line(&mut worker, remaining, cancel).await;
+        let (env, next_worker) = parse_envelope(waited, worker, expected_id, on_timeout()).await?;
+        worker = next_worker;
+        if env.ok.is_none()
+            && env.error.is_none()
+            && (env.stage.is_some() || env.progress.is_some())
+        {
+            continue;
+        }
+        return Ok((env, worker));
+    }
 }
 
 async fn parse_envelope(

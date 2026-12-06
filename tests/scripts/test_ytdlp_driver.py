@@ -264,12 +264,13 @@ def test_stage_and_browser_cookie_errors(site: str, tmp_path: Path, monkeypatch:
     }
     stuck: dict[str, object] = {"id": 2, "op": "resolve", "url": YOUTUBE, "proxy": "", "cookies": []}
     lines = run_session([page, stuck], tmp_path, settings={"browser": "firefox"})
-    assert [(line["id"], sorted(line)) for line in lines] == [
-        (1, ["id", "stage"]),
-        (1, ["id", "ok"]),
-        (2, ["error", "id"]),
+    assert [(line["id"], line.get("stage"), sorted(line)) for line in lines] == [
+        (1, "resolving", ["id", "stage"]),
+        (1, None, ["id", "ok"]),
+        (2, "cookies", ["id", "stage"]),
+        (2, None, ["error", "id"]),
     ]
-    err = ytdlp_plugin.mapping(lines[2]["error"]) or {}
+    err = ytdlp_plugin.mapping(lines[3]["error"]) or {}
     assert (err["kind"], err["reason"]) == ("cookies", "missing")
 
     # 钥匙串未授权：返回对应平台的密钥错误细类，且解析出指定的用户资料路径
@@ -396,6 +397,28 @@ def test_download_saves_file_and_reports_progress_and_detects_changed_format(sit
     )
     assert (ytdlp_plugin.mapping(changed["error"]) or {})["kind"] == "changed"
     assert not (folder / "other.mp4").exists()
+
+    # 目标目录不存在时归为 disk 错误而非 other
+    [missing_dir] = run_replies(
+        [
+            {
+                "id": 4,
+                "op": "download",
+                "url": f"{site}/video.html",
+                "format": wanted,
+                "dir": str(tmp_path / "no-such-folder"),
+                "name": "video.mp4",
+                "proxy": "",
+                "cookies": [],
+            }
+        ],
+        tmp_path,
+    )
+    assert (ytdlp_plugin.mapping(missing_dir["error"]) or {})["kind"] == "disk"
+
+    # 负数高度或大小哨兵值归一为 None
+    assert ytdlp_plugin.key_of({"format_id": "1", "height": -1, "filesize": -1})["height"] is None
+    assert ytdlp_plugin.key_of({"format_id": "1", "height": -1, "filesize": -1})["size"] is None
 
 
 def test_unsafe_names_and_extensions_are_rejected(tmp_path: Path) -> None:

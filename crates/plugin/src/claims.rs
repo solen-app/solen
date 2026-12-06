@@ -114,7 +114,7 @@ pub struct ClaimIndex {
     site_plugin: BTreeMap<String, String>,
 }
 
-/// 单插件在静态阶段对某个网址的判定。
+/// 单插件在静态阶段对某个网址的判定（供异步 `trace_lookup` 使用）。
 #[derive(Clone, Copy)]
 enum StaticHit {
     Matched {
@@ -122,7 +122,6 @@ enum StaticHit {
         rule_index: usize,
     },
     NeedAsk {
-        refuse: Option<Refuse>,
         rule_index: usize,
     },
 }
@@ -286,47 +285,57 @@ impl ClaimIndex {
         matches!(self.lookup_sync(url), Ok(ClaimDecision::Plugin(_)))
     }
 
-    /// 同步匹配（不调用插件进程；命中 `ask: true` 时按认领算）。
+    /// 同步匹配（不调用插件进程；命中未带 `refuse` 的 `ask: true` 规则时按认领算）。
     pub fn lookup_sync(&self, url: &Url) -> Result<ClaimDecision, InvariantViolation> {
+        Ok(self.trace_lookup_static(url)?.decision)
+    }
+
+    /// 纯静态匹配并返回命中规则下标（不调用插件进程；供 [`Self::lookup_sync`] 与 `plugin-check --static-claims` 共用）。
+    pub fn trace_lookup_static(&self, url: &Url) -> Result<RuleTrace, InvariantViolation> {
         let Some(host) = http_host(url) else {
-            return Ok(ClaimDecision::Nobody);
+            return Ok(RuleTrace {
+                decision: ClaimDecision::Nobody,
+                rule_index: None,
+                asked_process: false,
+            });
         };
         let candidates = self.host_candidates(&host);
         let preferred = self.verify_host_invariant(&host, &candidates)?;
         let url_str = url.as_str();
 
-        let mut matched: Vec<(usize, ClaimDecision)> = Vec::new();
+        let mut matched: Vec<(usize, ClaimDecision, usize)> = Vec::new();
         for &(p_idx, ref rule_indices) in &candidates {
-            if let Some(hit) = self.eval_host_rules_static(p_idx, rule_indices, url_str) {
+            if let Some((refuse, r_idx)) = self.eval_host_rules_sync(p_idx, rule_indices, url_str) {
                 let plugin_id = self.plugins[p_idx].id.clone();
-                let refuse = match hit {
-                    StaticHit::Matched { refuse, .. } => refuse,
-                    StaticHit::NeedAsk { refuse, rule_index } => {
-                        if refuse.is_some()
-                            && !self.plugins[p_idx].rules[rule_index].matches_url(url_str)
-                        {
-                            continue;
-                        }
-                        refuse
-                    }
-                };
-                matched.push((p_idx, decision_of(plugin_id, refuse)));
+                matched.push((p_idx, decision_of(plugin_id, refuse), r_idx));
             }
         }
 
-        if let Some(decision) = select_winner(matched, preferred, &self.plugins) {
-            return Ok(decision);
+        if let Some((decision, r_idx)) = select_winner_trace(matched, preferred, &self.plugins) {
+            return Ok(RuleTrace {
+                decision,
+                rule_index: Some(r_idx),
+                asked_process: false,
+            });
         }
 
         for (p_idx, plugin) in self.plugins.iter().enumerate() {
             for &r_idx in &plugin.any_host_indices {
                 let rule = &plugin.rules[r_idx];
                 if rule.matches_url(url_str) {
-                    return Ok(decision_of(self.plugins[p_idx].id.clone(), rule.refuse));
+                    return Ok(RuleTrace {
+                        decision: decision_of(self.plugins[p_idx].id.clone(), rule.refuse),
+                        rule_index: Some(r_idx),
+                        asked_process: false,
+                    });
                 }
             }
         }
-        Ok(ClaimDecision::Nobody)
+        Ok(RuleTrace {
+            decision: ClaimDecision::Nobody,
+            rule_index: None,
+            asked_process: false,
+        })
     }
 
     /// 异步匹配：遇到 `ask: true` 的规则时通过 `ask_fn(plugin_id, url)` 询问已装插件的进程（同一网址对同一插件至多问一次）。
@@ -473,16 +482,35 @@ impl ClaimIndex {
         for &r_idx in rule_indices {
             let rule = &rules[r_idx];
             if rule.ask {
-                return Some(StaticHit::NeedAsk {
-                    refuse: rule.refuse,
-                    rule_index: r_idx,
-                });
+                return Some(StaticHit::NeedAsk { rule_index: r_idx });
             }
             if rule.matches_url(url_str) {
                 return Some(StaticHit::Matched {
                     refuse: rule.refuse,
                     rule_index: r_idx,
                 });
+            }
+        }
+        None
+    }
+
+    fn eval_host_rules_sync(
+        &self,
+        p_idx: usize,
+        rule_indices: &[usize],
+        url_str: &str,
+    ) -> Option<(Option<Refuse>, usize)> {
+        let rules = &self.plugins[p_idx].rules;
+        for &r_idx in rule_indices {
+            let rule = &rules[r_idx];
+            if rule.ask {
+                if rule.refuse.is_none() || rule.matches_url(url_str) {
+                    return Some((rule.refuse, r_idx));
+                }
+                continue;
+            }
+            if rule.matches_url(url_str) {
+                return Some((rule.refuse, r_idx));
             }
         }
         None
@@ -618,23 +646,25 @@ fn decision_from_answer(plugin_id: &str, answer: ClaimAnswer) -> Option<ClaimDec
     }
 }
 
-fn select_winner(
-    mut matched: Vec<(usize, ClaimDecision)>,
+fn select_winner_trace(
+    mut matched: Vec<(usize, ClaimDecision, usize)>,
     preferred: Option<&str>,
     plugins: &[IndexedPlugin],
-) -> Option<ClaimDecision> {
+) -> Option<(ClaimDecision, usize)> {
     if matched.is_empty() {
         return None;
     }
     if let Some(pref_id) = preferred
         && let Some(pos) = matched
             .iter()
-            .position(|(p_idx, _)| plugins[*p_idx].id == pref_id)
+            .position(|(p_idx, _, _)| plugins[*p_idx].id == pref_id)
     {
-        return Some(matched.swap_remove(pos).1);
+        let (_, decision, r_idx) = matched.swap_remove(pos);
+        return Some((decision, r_idx));
     }
-    matched.sort_by_key(|(p_idx, _)| *p_idx);
-    Some(matched.remove(0).1)
+    matched.sort_by_key(|(p_idx, _, _)| *p_idx);
+    let (_, decision, r_idx) = matched.remove(0);
+    Some((decision, r_idx))
 }
 
 #[cfg(test)]
@@ -780,5 +810,35 @@ mod tests {
             .unwrap();
         assert_eq!(decision, ClaimDecision::Plugin("picky".to_owned()));
         assert_eq!(calls, 1);
+
+        // 单插件多规则：前一条带 refuse: drm 与 ask: true 不匹配时，lookup_sync 继续检查同插件后续规则
+        let multi = PluginClaims {
+            id: "multi".to_owned(),
+            rules: vec![
+                rule_json(serde_json::json!({
+                    "hosts": ["multi.test"],
+                    "pattern": r"^https://multi\.test/drm/.*",
+                    "refuse": "drm",
+                    "ask": true
+                })),
+                rule_json(serde_json::json!({
+                    "hosts": ["multi.test"],
+                    "pattern": r"^https://multi\.test/free/.*"
+                })),
+            ],
+        };
+        let m_index = ClaimIndex::build(&[multi], BTreeMap::new()).unwrap();
+        let free_url = Url::parse("https://multi.test/free/1").unwrap();
+        assert_eq!(
+            m_index.lookup_sync(&free_url).unwrap(),
+            ClaimDecision::Plugin("multi".to_owned())
+        );
+        let drm_url = Url::parse("https://multi.test/drm/1").unwrap();
+        assert_eq!(
+            m_index.lookup_sync(&drm_url).unwrap(),
+            ClaimDecision::Drm {
+                plugin: "multi".to_owned()
+            }
+        );
     }
 }

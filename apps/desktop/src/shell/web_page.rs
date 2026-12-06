@@ -39,29 +39,19 @@ const BAR: f32 = 38.;
 const NAV: f32 = 28.;
 
 impl Shell {
-    /// 占着舞台的网页是哪个任务的：选中的任务停在网页上、它的网页开着、用户没收起。
+    /// 占着舞台的网页是哪个任务的：选中的任务停在网页上、它的网页开着、用户没收起这一个网页实例。
     pub(super) fn web_page(&self, cx: &App) -> Option<(TaskId, Heading)> {
         let row = self.selected_row(self.tasks.read(cx), cx)?;
         let id = row.task.id;
-        if !row.idle() || self.folded == Some((id, row.since)) {
+        if !row.idle() {
             return None;
         }
         let heading = stage::heading(row, stage::offer(row)?)?;
-        self.pages.read(cx).of(id)?;
-        Some((id, heading))
-    }
-
-    /// 收起只对当时开着的那个网页：它关掉了（任务不再停在网页上）即不再记着，同一个任务之后再开的网页照常显示。
-    pub(super) fn forget_closed_fold(&mut self, cx: &App) {
-        let Some((id, _)) = self.folded else {
-            return;
-        };
-        let open = self.tasks.read(cx).row(id).is_some_and(|row| {
-            stage::offer(row).is_some_and(|offer| stage::heading(row, offer).is_some())
-        });
-        if !open {
-            self.folded = None;
+        let tab = self.pages.read(cx).of(id)?;
+        if self.folded == Some((id, tab.id(), row.since)) {
+            return None;
         }
+        Some((id, heading))
     }
 
     /// 把该显示的网页摆上屏幕、别的藏起来：`page` 为占着舞台的。盖在网页上的东西显示着时都藏起来：退出的询问；单栏
@@ -128,6 +118,9 @@ impl Shell {
             div(),
             cx,
         );
+        let pages = self.pages.read(cx);
+        let tab = pages.of(id).expect("占着舞台的网页开着（见 web_page）");
+        let tab_id = tab.id();
         let heading = div()
             .absolute()
             .left(px(left + HEADING_LEFT))
@@ -160,7 +153,7 @@ impl Shell {
             .child(
                 Button::new("fold-page", "收起网页", Kind::Secondary).on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.folded = Some((id, since));
+                        this.folded = Some((id, tab_id, since));
                         cx.notify();
                     },
                 )),
@@ -175,8 +168,6 @@ impl Shell {
                 Button::new("logged-in", "已登录，继续", Kind::Primary)
                     .on_click(answer(Answer::LoggedIn))
             }));
-        let pages = self.pages.read(cx);
-        let tab = pages.of(id).expect("占着舞台的网页开着（见 web_page）");
         // 原生网页盖住下边的圆角，下边不留圆角
         let web = div()
             .id("web-page")

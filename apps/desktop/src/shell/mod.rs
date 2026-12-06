@@ -135,8 +135,8 @@ pub struct Shell {
     diagnosis: Option<skeleton::Diagnosis>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, stage::Picks>,
-    /// 选中的任务停在网页上、用户收起了网页：任务与收起时的 [`Row::since`]，它再次停下时不算
-    folded: Option<(TaskId, u64)>,
+    /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
+    folded: Option<(TaskId, u64, u64)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -567,7 +567,6 @@ impl Render for Shell {
         let standby = self.standby(cx);
         // 单栏时列表与舞台一次显示一个
         let staged = !standby && self.settings.is_none() && (!single || self.viewing);
-        self.forget_closed_fold(cx);
         let web = if staged { self.web_page(cx) } else { None };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
         let scene = if staged && web.is_none() {

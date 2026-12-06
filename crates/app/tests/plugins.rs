@@ -131,6 +131,10 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
                 get(move |headers: HeaderMap| {
                     let data = auth_body.clone();
                     async move {
+                        // 跨站重定向不得将原跳转页的 Cookie 或 Authorization 泄露给目标主机
+                        if headers.contains_key("cookie") || headers.contains_key("authorization") {
+                            return StatusCode::BAD_REQUEST.into_response();
+                        }
                         if headers.get("x-token").and_then(|v| v.to_str().ok()) == Some("pass123") {
                             ([("content-type", "video/mp4")], data).into_response()
                         } else {
@@ -180,12 +184,15 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
         other => panic!("DRM 网址应直接失败：{other:?}"),
     }
 
-    // 5. redirect：携带附加请求头完成单文件下载；file:// 协议被拒绝为 FailureKind::Plugin
-    let jump_ok =
-        format!("https://example.test/jump/j1?to={base}/protected.mp4&header=X-Token:pass123");
+    // 5. redirect：跨站重定向自动剥离原任务的 Cookie/Authorization，携带插件附加请求头完成单文件下载；file:// 协议被拒绝
+    let jump_ok = format!(
+        "curl 'https://example.test/jump/j1?to={base}/protected.mp4&header=X-Token:pass123' \
+         -H 'Cookie: sid=secret' -H 'Authorization: Bearer secret-tok'"
+    );
     let id_jump = paste_one(&rt, &service, &jump_ok, &out_dir);
     assert_eq!(rt.block_on(wait_ended(&mut events, id_jump)), Status::Done);
     let task_jump = service.task(id_jump).unwrap();
+    assert_eq!(task_jump.spec.url.as_str(), format!("{base}/protected.mp4"));
     assert!(matches!(task_jump.spec.kind, Kind::File(_)));
     assert_eq!(
         std::fs::read(out_dir.join("protected.mp4")).unwrap(),
@@ -291,4 +298,37 @@ fn overlapping_host_requires_site_plugin_and_routes_to_chosen_plugin() {
     let settled = service.task(second).unwrap();
     assert_eq!(settled.spec.web().unwrap().plugin, "beta");
     assert_eq!(std::fs::read(out_dir.join("beta.mp4")).unwrap(), payload);
+
+    // 未声明 download 操作的插件若返回 download: "plugin"，按协议违规报 FailureKind::Plugin
+    let broken_dir = dir.join("undeclared-dl");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(
+        broken_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1, "id": "nodl", "name": "NoDl", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"], "runtimes": ["python"],
+            "claims": [{ "hosts": ["nodl.test"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        broken_dir.join("main.py"),
+        r#"from hs_dlx_plugin import Plugin
+plugin = Plugin("nodl", "1.0.0")
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    return {"media": {"id": "1", "title": "x", "formats": [
+        {"id": "f", "url": "https://nodl.test/v.mpd", "protocol": "dash", "video": "avc1", "download": "plugin"}
+    ]}}
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    let (svc_bad, mut ev_bad) = service_with_plugins(&dir.join("bad-svc"), vec![broken_dir]);
+    let bad_id = paste_one(&rt, &svc_bad, "https://nodl.test/v", &out_dir);
+    match rt.block_on(wait_ended(&mut ev_bad, bad_id)) {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::Plugin, "{}", f.message),
+        other => panic!("预期 FailureKind::Plugin：{other:?}"),
+    }
 }

@@ -1455,6 +1455,26 @@ pub fn set_redirected_magnet(
     Ok(())
 }
 
+/// 记下还没定下的任务由插件重定向到了 http(s) 地址 `url`（合并后的请求头 `headers`）：清除之前取回的种子。没有这个
+/// 还没定下的任务时报 [`Error::NotFound`]。
+pub fn set_redirected_url(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<(), Error> {
+    let encoded = serde_json::to_string(headers).expect("字符串对列表总能写成 JSON");
+    if tx.execute(
+        "UPDATE task SET url = ?2, headers = ?3, torrent_info_hash = NULL, pending_torrent = NULL
+         WHERE id = ?1 AND kind = 'pending'",
+        params![id.0, url.as_str(), encoded],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
 /// 去掉还没定下的任务从它的地址取回的种子（[`set_fetched_torrent`] 记下的）：它要重新取这个地址，那时照取到的再记。
 /// 没有这个还没定下的任务时什么也不做。
 pub fn drop_fetched_torrent(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {

@@ -94,23 +94,26 @@ pub enum Route {
 }
 
 /// 格式 `format` 由谁下载（确定受 DRM 保护的格式插件已滤掉，不在这里）。
+///
+/// 显式标有 `download: "plugin"` 的交回插件 `download` 操作；其余（`download: "auto"`）仅将无回调、无分片附加查询且
+/// 地址为 `http(s)` 的 `http` / `hls` 交由应用自身引擎，未标 `"plugin"` 的其他协议一律视为不支持。
 pub fn route(format: &Format) -> Route {
     if format.download == DownloadBy::Plugin {
         return Route::Plugin;
     }
+    if !web_address(&format.url) {
+        return Route::Unsupported("下载地址不是 HTTP 或 HTTPS");
+    }
+    if !format.hooks.is_empty() || format.segment_query.is_some() || format.key_query.is_some() {
+        return Route::Unsupported("暂不支持带回调或附加分片参数的 HLS");
+    }
     match &format.protocol {
+        Protocol::Http | Protocol::Hls => Route::Own,
+        Protocol::Dash => Route::Unsupported("暂不支持直接下载 DASH"),
         Protocol::Other(protocol) if protocol.starts_with("rtmp") => {
             Route::Unsupported("暂不支持 RTMP")
         }
-        _ if !web_address(&format.url)
-            || !format.hooks.is_empty()
-            || format.segment_query.is_some()
-            || format.key_query.is_some() =>
-        {
-            Route::Plugin
-        }
-        Protocol::Http | Protocol::Hls => Route::Own,
-        Protocol::Dash | Protocol::Other(_) => Route::Plugin,
+        Protocol::Other(_) => Route::Unsupported("暂不支持该传输协议"),
     }
 }
 
@@ -268,6 +271,7 @@ pub fn no_choice_reason(media: &Media, freshness: Option<&Freshness>) -> String 
     let unsupported: std::collections::BTreeSet<&str> = media
         .formats
         .iter()
+        .filter(|format| format.video.maybe() || format.audio.maybe())
         .filter_map(|format| match route(format) {
             Route::Unsupported(reason) => Some(reason),
             Route::Own | Route::Plugin => None,
@@ -644,13 +648,13 @@ mod tests {
         assert_eq!(route(&own), Route::Plugin);
         own.download = DownloadBy::Auto;
         own.segment_query = Some("token=1".to_owned());
-        assert_eq!(route(&own), Route::Plugin);
+        assert!(matches!(route(&own), Route::Unsupported(_)));
         own.segment_query = None;
         own.url = "data:application/x-mpegurl;base64,I0VYVE0zVQ==".to_owned();
-        assert_eq!(route(&own), Route::Plugin);
+        assert!(matches!(route(&own), Route::Unsupported(_)));
         own.url = "https://e.test/v".to_owned();
         own.protocol = Protocol::Dash;
-        assert_eq!(route(&own), Route::Plugin);
+        assert!(matches!(route(&own), Route::Unsupported(_)));
         own.protocol = Protocol::Other("rtmp".to_owned());
         assert!(matches!(route(&own), Route::Unsupported(_)));
         // 只有下不了的格式时没有选项
@@ -695,6 +699,7 @@ mod tests {
     fn a_vorbis_pairing_goes_into_matroska_and_own_routes_win() {
         let mut slow = format("dash", Some("avc1"), Some("none"), Some(480), 9000.0);
         slow.protocol = Protocol::Dash;
+        slow.download = DownloadBy::Plugin;
         let fast = format("http", Some("avc1"), Some("none"), Some(480), 100.0);
         let vorbis = format("v", Some("none"), Some("vorbis"), None, 128.0);
         let found = choices(&info(vec![slow, fast, vorbis]), Preference::Quality);

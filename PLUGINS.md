@@ -222,7 +222,7 @@ cargo run -p hs-dlx-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - `cookies`：应用传入的会话或登录 Cookie 数组（仅走管道内存，不落盘）。`expires` 为 Unix 秒，`null` 表示会话 Cookie。
 - `site`：宿主按公共后缀表算出的请求网址可注册域名（如 `www.bbc.co.uk` 为 `bbc.co.uk`），无主机时为 `null`。
 - `expected_id`：首次准备任务时为 `null`；已定下任务续传刷新直链时为期望的媒体 `id`。
-- 声明了 `browser-cookies` 权限的插件在读取本机浏览器钥匙串/密钥环完成、开始发起网络请求时应发送 `{"id": 1, "stage": "resolving"}`：宿主在收到首个 `stage` 前允许最长等待 180 秒以供用户点击系统授权弹窗，收到后切换为常规解析时限。
+- 声明了 `browser-cookies` 权限的插件在实际读取本机浏览器 Cookie / 系统钥匙串或密钥环之前应发送 `{"id": 1, "stage": "cookies"}`（宿主将等待时限放宽至 180 秒以供用户完成系统授权弹窗），读取完成、开始发起网络请求时发送 `{"id": 1, "stage": "resolving"}`（宿主切回常规解析时限）。未实际读取浏览器时无需发送 `"cookies"` 阶段。
 
 成功响应 `ok` 必须**恰好包含以下三个顶层键之一**：
 
@@ -266,7 +266,7 @@ cargo run -p hs-dlx-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | `cookie` | `string?` | 发往 `url` 时的 `Cookie` 请求头值 |
 | `chunk_size` | `number?` | 单次 HTTP 分段请求的最大字节数（对大段限速的站点使用） |
 | `available_at` | `number?` | 最早允许开始下载的 Unix 秒时间戳 |
-| `download` | `"auto" \| "plugin"` | 默认 `"auto"`（`http` 与常规 `hls` 由宿主自身引擎下载，其余未标协议视为不支持）；宿主引擎无法处理的格式（如要求浏览器 TLS 指纹、DASH 分片、内联密钥等）标为 `"plugin"` 交回插件的 `download` 操作 |
+| `download` | `"auto" \| "plugin"` | 默认 `"auto"`（无回调的 `http` 与 `hls` 由宿主自身引擎下载，其余未标协议视为不支持）；宿主引擎无法处理的格式（如要求浏览器 TLS 指纹、DASH 分片、内联密钥等）须标为 `"plugin"` 交回插件的 `download` 操作（清单 `ops` 须同时包含 `"download"`） |
 | `hooks` | `("key" \| "segment")[]?` | HLS 下载时需回调插件的钩子列表 |
 | `segment_query` | `string?` | 宿主下载 HLS 时追加到每个分片地址上的查询参数串 |
 | `key_query` | `string?` | 宿主下载 HLS 时追加到每个密钥地址上的查询参数串 |

@@ -141,7 +141,7 @@ pub(crate) fn cookie_pairs(cookies: &[Cookie]) -> Option<(String, String)> {
 }
 
 /// `a` 与 `b` 同一站点：协议相同、可注册域名（按公共后缀列表）相同；IP 地址与列表里认不出的主机按整个主机比。
-fn same_site(a: &Url, b: &Url) -> bool {
+pub(crate) fn same_site(a: &Url, b: &Url) -> bool {
     a.scheme() == b.scheme() && site(a).is_some_and(|site_a| Some(site_a) == site(b))
 }
 

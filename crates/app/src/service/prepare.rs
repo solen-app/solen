@@ -1493,44 +1493,42 @@ impl Shared {
             return self.torrent(flow, &updated, folder, settings).await;
         }
 
-        let merged = merge_redirect_headers(&task.spec.headers, &redirect.headers);
-        self.step(flow, Step::Identifying);
-        let origin = Origin {
-            url: target.clone(),
-            headers: merged.clone(),
-            title: None,
+        let merged = merge_redirect_headers(
+            &task.spec.url,
+            &target,
+            &task.spec.headers,
+            &redirect.headers,
+        );
+        let id = flow.id;
+        let updated = {
+            let mut store = lock(&self.store);
+            self.live(flow)?;
+            self.write_in(&mut store, |tx| {
+                store::set_redirected_url(tx, id, &target, &merged)?;
+                store::get(tx, id)?.ok_or(Error::NotFound(id))
+            })
+            .map_err(|error| Stop::of(&error))?
         };
+        self.events.send(Event::Changed {
+            task: Box::new(updated.clone()),
+        });
+        self.step(flow, Step::Identifying);
         let mut source = Source::new(target.clone());
         source.http.headers.clone_from(&merged);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
-            Ok(Resource::Playlist(probe)) => {
-                Ok(hls_next(task, probe, Some(origin), folder, settings))
-            }
+            Ok(Resource::Playlist(probe)) => Ok(hls_next(&updated, probe, None, folder, settings)),
             Ok(Resource::File(info)) => {
-                self.file_or_torrent(flow, task, info, Some(origin), folder, settings)
+                self.file_or_torrent(flow, &updated, info, None, folder, settings)
                     .await
             }
             Ok(Resource::Page { .. }) => {
-                let mut redirected = task.clone();
-                redirected.spec.url = target;
-                redirected.spec.headers = merged;
-                self.in_page(flow, &redirected, folder, settings, not_media(), false)
+                self.in_page(flow, &updated, folder, settings, not_media(), false)
                     .await
             }
             Err(error) if maybe_a_page(&error) => {
-                let mut redirected = task.clone();
-                redirected.spec.url = target;
-                redirected.spec.headers = merged;
-                self.in_page(
-                    flow,
-                    &redirected,
-                    folder,
-                    settings,
-                    Failure::of(&error),
-                    false,
-                )
-                .await
+                self.in_page(flow, &updated, folder, settings, Failure::of(&error), false)
+                    .await
             }
             Err(error) => {
                 let is_direct = direct(&settings.proxy, &target);
@@ -1715,12 +1713,29 @@ impl Shared {
     }
 }
 
-/// 将插件重定向给出的请求头并入任务原有的请求头（同名项不区分大小写替换为插件给出的新值）。
+/// 将插件重定向给出的请求头并入任务原有的请求头：原有的 `Authorization` 仅在同源时保留，原有的 `Cookie` 仅在同站时保留，
+/// 同名项不区分大小写替换为插件显式给出的新值。
 fn merge_redirect_headers(
+    from: &Url,
+    to: &Url,
     base: &[(String, String)],
     added: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let mut merged = base.to_vec();
+    let same_origin = from.origin() == to.origin();
+    let is_same_site = crate::page::same_site(from, to);
+    let mut merged: Vec<(String, String)> = base
+        .iter()
+        .filter(|(name, _)| {
+            if name.eq_ignore_ascii_case("authorization") {
+                same_origin
+            } else if name.eq_ignore_ascii_case("cookie") {
+                is_same_site
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
     for (name, value) in added {
         if let Some((_, existing)) = merged
             .iter_mut()

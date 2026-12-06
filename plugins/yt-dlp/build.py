@@ -176,13 +176,14 @@ def _step_charset(av: AstSeq, states: list[State]) -> list[State] | None:
     return dedup_states(next_states)
 
 
-def _step_repeat(av: tuple[int, int, AstSeq], states: list[State], *, limit: int) -> list[State] | None:
-    min_rep, max_rep, sub = av
-    sub_nodes = list(sub)
-    if is_subdomain_prefix_group(sub_nodes) and states == [("", False)]:
-        return [("", False), ("*.", False)] if min_rep == 0 else [("*.", False)]
-    if max_rep == rc.MAXREPEAT or max_rep > MAX_REPEAT_INLINE:
-        return None
+def _expand_bounded_repeat(
+    sub_nodes: AstSeq,
+    states: list[State],
+    *,
+    min_rep: int,
+    max_rep: int,
+    limit: int,
+) -> list[State] | None:
     merged: list[State] = []
     for count in range(min_rep, max_rep + 1):
         cur: list[State] = list(states)
@@ -193,6 +194,18 @@ def _step_repeat(av: tuple[int, int, AstSeq], states: list[State], *, limit: int
             cur = nxt
         merged.extend(cur)
     return dedup_states(merged)
+
+
+def _step_repeat(av: tuple[int, int, AstSeq], states: list[State], *, limit: int) -> list[State] | None:
+    min_rep, max_rep, sub = av
+    sub_nodes = list(sub)
+    if max_rep != rc.MAXREPEAT and max_rep <= MAX_REPEAT_INLINE:
+        bounded = _expand_bounded_repeat(sub_nodes, states, min_rep=min_rep, max_rep=max_rep, limit=limit)
+        if bounded is not None:
+            return bounded
+    if states == [("", False)] and is_subdomain_prefix_group(sub_nodes):
+        return [("", False), ("*.", False)] if min_rep == 0 else [("*.", False)]
+    return None
 
 
 def _step_branch(branches: Sequence[AstSeq], states: list[State], *, limit: int) -> list[State] | None:
@@ -263,13 +276,31 @@ def expand_charset(items: AstSeq) -> list[str] | None:
     return list(dict.fromkeys(chars))
 
 
+def _has_url_delimiter(nodes: AstSeq) -> bool:
+    for op, av in nodes:
+        if op == rc.LITERAL and chr(av) in "/:?#":
+            return True
+        if op == rc.SUBPATTERN and _has_url_delimiter(list(av[3])):
+            return True
+        if op == rc.BRANCH and any(_has_url_delimiter(list(br)) for br in av[1]):
+            return True
+        if op in (rc.MAX_REPEAT, rc.MIN_REPEAT) and _has_url_delimiter(list(av[2])):
+            return True
+    return False
+
+
 def is_subdomain_prefix_group(sub_nodes: AstSeq) -> bool:
-    r"""判断重复组是否为形如 `(?:...\.)` 的子域名前缀。"""
+    r"""判断重复组是否为不含路径/端口分隔符且所有分支均以字面量 `.` 结尾的子域名前缀。"""
     nodes = list(sub_nodes)
-    if len(nodes) == 1 and nodes[0][0] == rc.SUBPATTERN:
+    if _has_url_delimiter(nodes):
+        return False
+    while len(nodes) == 1 and nodes[0][0] == rc.SUBPATTERN:
         nodes = list(nodes[0][1][3])
     if not nodes:
         return False
+    if len(nodes) == 1 and nodes[0][0] == rc.BRANCH:
+        branches = list(nodes[0][1][1])
+        return bool(branches) and all(is_subdomain_prefix_group(list(br)) for br in branches)
     last_op, last_av = nodes[-1]
     return bool(last_op == rc.LITERAL and last_av == ord("."))
 

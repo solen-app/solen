@@ -74,7 +74,32 @@ impl Failure {
 /// 按 [`CookieReason`] 与可选的浏览器选择组装面向用户的 Cookie 读取失败说明。
 fn cookie_trouble(reason: CookieReason, source: Option<&CookieSource>, raw: &str) -> String {
     let Some(source) = source else {
-        return raw.to_owned();
+        return match reason {
+            CookieReason::Missing => {
+                "未找到所选浏览器的 Cookie 数据，请确认已用该浏览器打开过网站".to_owned()
+            }
+            CookieReason::Denied if cfg!(target_os = "macos") => {
+                "系统未允许读取浏览器的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试"
+                    .to_owned()
+            }
+            CookieReason::Denied => format!("没有权限读取浏览器的数据目录（{raw}）"),
+            CookieReason::Keychain => {
+                "未能取得解密浏览器 Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试"
+                    .to_owned()
+            }
+            CookieReason::Keyring => {
+                format!("未能从系统密钥环取得解密浏览器 Cookie 的密钥（{raw}）")
+            }
+            CookieReason::Encrypted => {
+                "Windows 上的该浏览器使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录"
+                    .to_owned()
+            }
+            CookieReason::Locked => "浏览器的 Cookie 数据库正被占用，请先关闭该浏览器后重试".to_owned(),
+            CookieReason::Stalled => {
+                "等待读取浏览器 Cookie 超时：请查看是否有被遮挡的系统授权窗口，或关闭浏览器后重试".to_owned()
+            }
+            CookieReason::Other => raw.to_owned(),
+        };
     };
     let name = source.browser.label();
     let target = match &source.profile {
@@ -98,6 +123,9 @@ fn cookie_trouble(reason: CookieReason, source: Option<&CookieSource>, raw: &str
         ),
         CookieReason::Locked => {
             format!("{target} 的 Cookie 数据库正被占用，请先关闭 {name} 后重试")
+        }
+        CookieReason::Stalled if source.browser == hs_dlx_ytdlp::Browser::Firefox => {
+            format!("读取 {target} 的 Cookie 超时：请先关闭 {name} 或稍后重试")
         }
         CookieReason::Stalled => format!(
             "等待系统授权读取 {name} 的 Cookie 超时：请查看是否有被遮挡的钥匙串或密钥环授权窗口，处理后重试"

@@ -20,8 +20,8 @@ pub use self::check::COOKIE_TIMEOUT;
 pub(crate) use self::check::{check, document_headers};
 pub(crate) use self::found::drop_parts;
 pub use self::found::{Check, Found};
-pub(crate) use self::request::merge_cookies;
 pub use self::request::{Cookie, Stream, cookie_header};
+pub(crate) use self::request::{merge_cookies, same_site};
 use crate::TaskId;
 
 /// 能开网页的一方。没有注册（[`Handle::set_page_host`](crate::Handle::set_page_host)）时，要到网页里找流的任务以失败

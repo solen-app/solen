@@ -132,6 +132,7 @@ impl Handle {
 
     /// 一起改几项设置：有一项不合要求或写不进时都不改，报那一项的错（见下面改各项的方法）。
     pub fn configure(&self, changes: Vec<Setting>) -> Result<(), Error> {
+        let _entered = self.runtime().enter();
         self.shared.configure(changes)
     }
 

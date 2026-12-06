@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claims::{ClaimDecision, ClaimIndex, PluginClaims};
 use crate::manifest::{LoadedPlugin, Op, RuntimeKind, SettingKind};
-use crate::protocol::{ClaimAnswer, HelloAck};
+use crate::protocol::HelloAck;
 use crate::runner::{Runner, RunnerConfig};
 
 /// `claims.tests.json` 中的一条测试样例。
@@ -190,12 +190,7 @@ async fn check_with_runner(
             };
 
             let trace = if options.static_claims_only {
-                let mut never_ask =
-                    |_id: &str, _u: &Url| async { Ok::<ClaimAnswer, String>(ClaimAnswer::Claim) };
-                index
-                    .trace_lookup(&url, &mut never_ask)
-                    .await
-                    .map_err(|e| e.to_string())?
+                index.trace_lookup_static(&url).map_err(|e| e.to_string())?
             } else {
                 let mut ask_live = |_id: &str, u: &Url| {
                     let u = u.clone();

@@ -622,6 +622,7 @@ def browser_access_denied(browser_code: str) -> str | None:
 
 
 def check_browser_cookies(
+    ctx: Context,
     yt_dlp: ModuleType,
     ydl: WithCookies,
     browser: tuple[str, str | None] | None,
@@ -630,6 +631,7 @@ def check_browser_cookies(
     """触发浏览器 Cookie 读取；读取失败或整库无法解密时抛出 `cookies` 错误。"""
     if not browser:
         return
+    ctx.stage("cookies")
     browser_code, _ = browser
     before = len(logger.warnings)
     keyring = {"darwin": "keychain", "win32": "encrypted"}.get(sys.platform, "keyring")
@@ -731,9 +733,9 @@ def key_of(fmt: Mapping[str, object]) -> InfoDict:
         "ext": safe_ext(fmt.get("ext")),
         "video": raw_video,
         "audio": raw_audio,
-        "height": round(height_val) if height_val is not None else None,
+        "height": round(height_val) if height_val is not None and height_val >= 0 else None,
         "language": text(fmt.get("language")),
-        "size": round(size_val) if size_val is not None else None,
+        "size": round(size_val) if size_val is not None and size_val >= 0 else None,
     }
 
 
@@ -942,7 +944,7 @@ def on_resolve(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
     options = {**build_ydl_params(req, browser, quickjs, ctx.cache_dir, logger), "match_filter": seen}
 
     with yt_dlp.YoutubeDL(options) as ydl:
-        check_browser_cookies(yt_dlp, ydl, browser, logger)
+        check_browser_cookies(ctx, yt_dlp, ydl, browser, logger)
         ctx.stage("resolving")
         try:
             raw_info = ydl.extract_info(url, download=False)
@@ -953,6 +955,28 @@ def on_resolve(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
         site = text(req.get("site")) or ""
         cookies_out = site_cookies(cast("Iterable[Cookie]", ydl.cookiejar), site)
         return to_resolve_output(sanitized, ydl.cookiejar, logger.warnings, seen, cookies_out)
+
+
+def _enter_download_dir(out_dir: str) -> Path | None:
+    """切换到目标下载目录，返回原工作目录；目标目录不可访问时抛出 `disk` 协议错误。"""
+    try:
+        prev = Path.cwd()
+    except OSError:
+        prev = None
+    try:
+        os.chdir(out_dir)
+    except OSError as error:
+        fail("disk", clean_str(str(error)), cause=error)
+    return prev
+
+
+def _restore_dir(prev_cwd: Path | None) -> None:
+    if prev_cwd is None:
+        return
+    try:
+        os.chdir(prev_cwd)
+    except OSError:
+        return
 
 
 @plugin.on("download")
@@ -1000,8 +1024,7 @@ def on_download(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]
         return chosen
 
     options["format"] = select
-    prev_cwd = Path.cwd()
-    os.chdir(out_dir)
+    prev_cwd = _enter_download_dir(out_dir)
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             try:
@@ -1019,7 +1042,7 @@ def on_download(ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]
                     kind = "network"
                 fail(kind, message, cause=error)
     finally:
-        os.chdir(prev_cwd)
+        _restore_dir(prev_cwd)
 
     skipped = [warning for warning in logger.warnings if "Skipping fragment" in warning]
     if skipped:
