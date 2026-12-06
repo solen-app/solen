@@ -64,17 +64,7 @@ pub(crate) fn collect_python_paths(python_bin: &Path, policy: &mut Policy) -> Re
     }
 
     #[cfg(target_os = "macos")]
-    if real_bin == Path::new("/usr/bin/python3") {
-        for fw in [
-            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework",
-            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework",
-        ] {
-            let fw_path = Path::new(fw);
-            if fw_path.is_dir() {
-                policy.allow_read_exec_dir(fw_path);
-            }
-        }
-    }
+    add_macos_system_or_brew_python_deps(&real_bin, policy);
 
     Ok(())
 }
@@ -98,7 +88,7 @@ fn parse_pyvenv_home(cfg_text: &str, venv_root: &Path) -> Option<PathBuf> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() == "home" {
+        if key.trim().eq_ignore_ascii_case("home") {
             let trimmed = value.trim();
             if !trimmed.is_empty() {
                 let candidate = Path::new(trimmed);
@@ -136,6 +126,76 @@ fn add_interpreter_bin_dir(bin_dir: &Path, policy: &mut Policy) {
         || prefix.join("Python").is_file();
     if looks_like_python_prefix {
         policy.allow_read_exec_dir(prefix);
+    }
+}
+
+/// macOS 专属补充规则：
+/// 1. `/usr/bin/python3` 为链接 `libxcselect` 的存根，需读取 `/private/var/select` 与激活开发者目录下的 `libxcrun`、`SDKs` 及目标解释器；
+/// 2. Homebrew 安装的 Python（位于 `/opt/homebrew/Cellar/...` 或 `/usr/local/Cellar/...`）其 `_ssl`、`_lzma` 等标准库扩展动态链接至
+///    同前缀的 `opt`/`Cellar`/`lib` 并读取 `etc/ca-certificates`、`etc/openssl@3`，仅开放只读与动态库映射而不开放 `bin` 目录命令执行。
+#[cfg(target_os = "macos")]
+fn add_macos_system_or_brew_python_deps(real_bin: &Path, policy: &mut Policy) {
+    if real_bin == Path::new("/usr/bin/python3") {
+        for link_dir in ["/private/var/select", "/private/var/db/xcode_select_link"] {
+            let p = Path::new(link_dir);
+            if p.exists() {
+                policy.allow_read_only_dir(p);
+            }
+        }
+        let mut dev_dirs = Vec::new();
+        if let Some(env_dev) = std::env::var_os("DEVELOPER_DIR") {
+            dev_dirs.push(PathBuf::from(env_dev));
+        }
+        if let Ok(target) = std::fs::read_link("/var/select/developer_dir") {
+            dev_dirs.push(target);
+        }
+        dev_dirs.push(PathBuf::from("/Library/Developer/CommandLineTools"));
+        dev_dirs.push(PathBuf::from("/Applications/Xcode.app/Contents/Developer"));
+
+        for dev in dev_dirs {
+            if !dev.is_dir() {
+                continue;
+            }
+            let dev_py = dev.join("usr/bin/python3");
+            if dev_py.is_file() {
+                policy.allow_exec_file(&dev_py);
+                if let Ok(real_dev_py) = std::fs::canonicalize(&dev_py) {
+                    policy.allow_exec_file(&real_dev_py);
+                    if let Some(parent) = real_dev_py.parent() {
+                        add_interpreter_bin_dir(parent, policy);
+                    }
+                }
+            }
+            let usr_lib = dev.join("usr/lib");
+            if usr_lib.is_dir() {
+                policy.allow_read_map_dir(usr_lib);
+            }
+            let sdks = dev.join("SDKs");
+            if sdks.is_dir() {
+                policy.allow_read_only_dir(sdks);
+            }
+            let fw = dev.join("Library/Frameworks/Python3.framework");
+            if fw.is_dir() {
+                policy.allow_read_exec_dir(fw);
+            }
+        }
+    }
+
+    for brew_root in [Path::new("/opt/homebrew"), Path::new("/usr/local")] {
+        if real_bin.starts_with(brew_root.join("Cellar")) {
+            for map_sub in ["Cellar", "opt", "lib"] {
+                let d = brew_root.join(map_sub);
+                if d.is_dir() {
+                    policy.allow_read_map_dir(d);
+                }
+            }
+            for cert_sub in ["etc/ca-certificates", "etc/openssl@3", "etc/openssl@1.1"] {
+                let d = brew_root.join(cert_sub);
+                if d.exists() {
+                    policy.allow_read_only_dir(d);
+                }
+            }
+        }
     }
 }
 

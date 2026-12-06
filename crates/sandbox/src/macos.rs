@@ -5,7 +5,7 @@
 //! `pre_exec` 闭包内仅执行单条无堆分配的 `libc::posix_spawn`（`POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT`），
 //! 在内核态原子脱离父进程责任链、关闭 `>2` 的文件描述符并原地替换为 `/usr/bin/sandbox-exec`。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
@@ -20,6 +20,8 @@ const SYSTEM_SB_CSTR: &CStr = c"/System/Library/Sandbox/Profiles/system.sb";
 const DISCLAIM_NAME: &str = "responsibility_spawnattrs_setdisclaim";
 const DISCLAIM_SYM: &CStr = c"responsibility_spawnattrs_setdisclaim";
 const RESP_PID_SYM: &CStr = c"responsibility_get_pid_responsible_for_pid";
+/// 软链接逐跳展开的最大跳数上限（防止环状或自增型相对软链接导致无限展开）。
+const MAX_SYMLINKS: usize = 64;
 
 /// `<sys/spawn.h>` 中的 Darwin 专用标志：原地 `exec` 当前进程映像，不派生新 PID。
 const POSIX_SPAWN_SETEXEC: libc::c_short = 0x0040;
@@ -84,7 +86,7 @@ pub(crate) fn apply(command: &mut tokio::process::Command, policy: &Policy) -> R
         UnsupportedReason::MissingSymbol(DISCLAIM_NAME),
     ))?;
     let profile = build_profile(policy)?;
-    let plan = SpawnPlan::from_command(command.as_std(), &profile, set_disclaim)?;
+    let plan = SpawnPlan::from_command(command.as_std_mut(), &profile, set_disclaim)?;
 
     // SAFETY: `plan` 的所有堆分配与系统属性均已在父进程中构造完毕；闭包在 `fork()` 后的子进程中仅调用单条异步信号安全的
     // `libc::posix_spawn`（`POSIX_SPAWN_SETEXEC`），不分配内存、不触碰全局锁，成功时原地替换进程映像，失败时仅用栈值返回 `errno`。
@@ -202,7 +204,8 @@ fn write_allow_block<'a>(
     out.push_str(")\n");
 }
 
-/// 解析路径上的全部符号链接并记录沿途每一跳的祖先目录与符号链接节点自身，供 `file-read-metadata` 允许 `lstat`/`readlink` 遍历。
+/// 按内核路径解析顺序逐跳解开全部目录与文件符号链接，记录沿途每一跳的真实物理祖先与符号链接节点自身，
+/// 供 `file-read-metadata` 允许 `lstat`/`readlink` 遍历；超出 [`MAX_SYMLINKS`] 时返回 `ELOOP` 错误。
 fn resolve_and_record_ancestors(
     path: &Path,
     metadata_literals: &mut BTreeSet<String>,
@@ -213,52 +216,79 @@ fn resolve_and_record_ancestors(
         source,
     })?;
 
-    let mut queue = vec![abs.clone()];
-    let mut visited = BTreeSet::new();
-    while let Some(current) = queue.pop() {
-        if !visited.insert(current.clone()) {
+    let mut remaining: VecDeque<OsString> = VecDeque::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => remaining.push_back(OsString::from("..")),
+            Component::Normal(part) => remaining.push_back(part.to_os_string()),
+        }
+    }
+
+    let mut resolved = PathBuf::from("/");
+    metadata_literals.insert("/".to_owned());
+    let mut symlinks = 0usize;
+
+    while let Some(part) = remaining.pop_front() {
+        if part == "." || part.is_empty() {
             continue;
         }
-        let mut cursor = PathBuf::new();
-        for comp in current.components() {
-            match comp {
-                Component::RootDir => {
-                    cursor.push(Path::new("/"));
-                    metadata_literals.insert("/".to_owned());
+        if part == ".." {
+            resolved.pop();
+            if resolved.as_os_str().is_empty() {
+                resolved.push("/");
+            }
+            metadata_literals.insert(escape_sbpl_path(&resolved)?);
+            continue;
+        }
+
+        metadata_literals.insert(escape_sbpl_path(&resolved)?);
+        let next = resolved.join(&part);
+
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                metadata_literals.insert(escape_sbpl_path(&next)?);
+                symlinks += 1;
+                if symlinks > MAX_SYMLINKS {
+                    return Err(Error::Io {
+                        action: "展开沙盒路径符号链接",
+                        path: path.to_path_buf(),
+                        source: std::io::Error::from_raw_os_error(libc::ELOOP),
+                    });
                 }
-                Component::Normal(part) => {
-                    if !cursor.as_os_str().is_empty() {
-                        metadata_literals.insert(escape_sbpl_path(&cursor)?);
-                    }
-                    cursor.push(part);
-                    if let Ok(meta) = std::fs::symlink_metadata(&cursor)
-                        && meta.file_type().is_symlink()
-                    {
-                        metadata_literals.insert(escape_sbpl_path(&cursor)?);
-                        if let Ok(target) = std::fs::read_link(&cursor) {
-                            let joined = if target.is_absolute() {
-                                target
-                            } else {
-                                cursor.parent().unwrap_or(Path::new("/")).join(target)
-                            };
-                            if let Ok(norm) = std::path::absolute(joined) {
-                                queue.push(norm);
-                            }
-                        }
-                    }
+                let target = std::fs::read_link(&next).map_err(|source| Error::Io {
+                    action: "读取符号链接",
+                    path: next,
+                    source,
+                })?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
                 }
-                Component::CurDir | Component::ParentDir | Component::Prefix(_) => {}
+                let target_parts: Vec<OsString> = target
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+                        Component::ParentDir => Some(OsString::from("..")),
+                        Component::Normal(s) => Some(s.to_os_string()),
+                    })
+                    .collect();
+                for item in target_parts.into_iter().rev() {
+                    remaining.push_front(item);
+                }
+            }
+            Ok(_) | Err(_) => {
+                resolved = next;
             }
         }
     }
 
-    let resolved = canonicalize_existing_prefix(&abs)?;
-    for ancestor in resolved.ancestors().skip(1) {
+    let canonical = canonicalize_existing_prefix(&resolved)?;
+    for ancestor in canonical.ancestors().skip(1) {
         if !ancestor.as_os_str().is_empty() {
             metadata_literals.insert(escape_sbpl_path(ancestor)?);
         }
     }
-    Ok(resolved)
+    Ok(canonical)
 }
 
 /// 若完整路径已存在则直接 `canonicalize`；若末尾子目录尚不存在，则对最长已存在祖先执行 `canonicalize` 后拼接剩余组件。
@@ -413,7 +443,7 @@ unsafe impl Sync for SpawnPlan {}
 
 impl SpawnPlan {
     fn from_command(
-        cmd: &std::process::Command,
+        cmd: &mut std::process::Command,
         profile: &str,
         set_disclaim: SetDisclaimFn,
     ) -> Result<Self, Error> {
@@ -436,7 +466,12 @@ impl SpawnPlan {
             .collect();
         argv_ptrs.push(std::ptr::null_mut());
 
-        let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        let cleared = command_cleared_env(cmd);
+        let mut env_map: BTreeMap<OsString, OsString> = if cleared {
+            BTreeMap::new()
+        } else {
+            std::env::vars_os().collect()
+        };
         for (key, val) in cmd.get_envs() {
             match val {
                 Some(v) => {
@@ -501,6 +536,22 @@ fn os_to_cstring(value: &OsStr, label: &str) -> Result<CString, Error> {
         .map_err(|_| Error::Setup(format!("{label}包含不允许的 NUL 字节")))
 }
 
+/// 检测 `cmd` 是否调用过 `Command::env_clear()`。
+///
+/// 标准库 `CommandEnv` 在 `clear == true` 时调用 `env_remove` 不会在 `get_envs()` 中留下 `(key, None)` 记录，
+/// 而在 `clear == false` 时会记录 `(key, None)` 以屏蔽继承的同名父进程环境变量。
+fn command_cleared_env(cmd: &mut std::process::Command) -> bool {
+    let mut probe = String::from("__HS_DLX_SANDBOX_ENV_PROBE__");
+    while cmd.get_envs().any(|(k, _)| k == OsStr::new(&probe)) {
+        probe.push('_');
+    }
+    cmd.env_remove(&probe);
+    let recorded_removal = cmd
+        .get_envs()
+        .any(|(k, v)| k == OsStr::new(&probe) && v.is_none());
+    !recorded_removal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +572,58 @@ mod tests {
         assert_eq!(escape_sbpl_path(tricky).unwrap(), "/tmp/a\\\"b\\\\c");
         let bad = Path::new("/tmp/line\nbreak");
         assert!(escape_sbpl_path(bad).is_err());
+    }
+
+    #[test]
+    fn nested_symlinks_under_tmp_record_physical_ancestors_and_reject_self_growing_loops() {
+        // `/tmp` 在 macOS 上本身是 `/tmp -> private/tmp` 符号链接，验证外层目录软链接与内层相对软链接逐跳解析
+        let root = PathBuf::from(format!("/tmp/hs-dlx-sbx-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real_base/target_dir")).unwrap();
+        let target_file = root.join("real_base/target_dir/tool");
+        std::fs::write(&target_file, b"ok").unwrap();
+
+        std::fs::create_dir_all(root.join("outer")).unwrap();
+        std::os::unix::fs::symlink("../real_base", root.join("outer/dir_link")).unwrap();
+        std::os::unix::fs::symlink("target_dir/tool", root.join("real_base/file_link")).unwrap();
+
+        let chained = root.join("outer/dir_link/file_link");
+        let mut meta = BTreeSet::new();
+        let resolved = resolve_and_record_ancestors(&chained, &mut meta).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&target_file).unwrap());
+
+        let physical_root = std::fs::canonicalize(&root).unwrap();
+        let physical_dir_link = physical_root.join("outer/dir_link");
+        let physical_file_link = physical_root.join("real_base/file_link");
+        assert!(
+            meta.contains(physical_dir_link.to_str().unwrap()),
+            "必须记录解开 /tmp 后的内层目录软链接真实路径：{meta:?}"
+        );
+        assert!(
+            meta.contains(physical_file_link.to_str().unwrap()),
+            "必须记录解开 dir_link 后的内层文件软链接真实路径：{meta:?}"
+        );
+
+        // 自增型相对软链接（`grow -> grow/grow`）在超出 MAX_SYMLINKS 后立即报 ELOOP 终止
+        std::os::unix::fs::symlink("grow/grow", root.join("grow")).unwrap();
+        let err = resolve_and_record_ancestors(&root.join("grow/leaf"), &mut meta).unwrap_err();
+        match err {
+            Error::Io { source, .. } => assert_eq!(source.raw_os_error(), Some(libc::ELOOP)),
+            other => panic!("预期返回 ELOOP：{other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn command_cleared_env_detects_env_clear_accurately() {
+        let mut inherited = std::process::Command::new("/bin/echo");
+        inherited.env("ONLY_ADD", "1");
+        assert!(!command_cleared_env(&mut inherited));
+
+        let mut cleared = std::process::Command::new("/bin/echo");
+        cleared.env_clear();
+        cleared.env("ONLY_ADD", "1");
+        assert!(command_cleared_env(&mut cleared));
     }
 }

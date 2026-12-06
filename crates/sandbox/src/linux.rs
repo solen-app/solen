@@ -58,7 +58,14 @@ const SYSTEM_READ_FILES: &[&str] = &[
 /// 允许读写的字符设备节点。
 const SYSTEM_RW_DEVICES: &[&str] = &["/dev/null", "/dev/zero"];
 
-/// 本地名称解析守护进程套接字目录（ABI v9+ 下仅授予 `ResolveUnix` 连接权，不授予文件读写或列目录权）。
+/// 本地名称解析运行期动态配置目录（授予 `ReadFile` 而不授予 `ReadDir`，使网络切换原子替换 `resolv.conf` 生成新 inode 后常驻进程仍可读）。
+const SYSTEM_DNS_RUNTIME_DIRS: &[&str] = &[
+    "/run/systemd/resolve",
+    "/run/NetworkManager",
+    "/run/resolvconf",
+];
+
+/// 本地名称解析守护进程套接字目录（ABI v9+ 下授予 `ResolveUnix` 连接权）。
 const SYSTEM_DNS_SOCKET_DIRS: &[&str] = &["/run/systemd/resolve", "/var/run/nscd"];
 
 pub(crate) fn detect() -> Support {
@@ -136,6 +143,9 @@ fn build_ruleset(policy: &Policy) -> Result<RulesetCreated, Error> {
     }
     for path in SYSTEM_RW_DEVICES {
         add_optional_path(&mut created, Path::new(path), fs_rw_device)?;
+    }
+    for path in SYSTEM_DNS_RUNTIME_DIRS {
+        add_optional_path(&mut created, Path::new(path), AccessFs::ReadFile.into())?;
     }
     for path in SYSTEM_DNS_SOCKET_DIRS {
         add_optional_path(&mut created, Path::new(path), AccessFs::ResolveUnix.into())?;

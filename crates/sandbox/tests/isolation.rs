@@ -218,4 +218,86 @@ print("SANDBOX_OK", flush=True)
         );
         assert_eq!(line.trim(), "SANDBOX_OK", "stderr={err_text}");
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn env_clear_and_system_or_homebrew_pythons_work_under_sandbox() {
+        let root = test_dir("env-and-pythons");
+        let rw_dir = root.join("data");
+        std::fs::create_dir_all(&rw_dir).unwrap();
+
+        // 1. 验证 Command::env_clear() 在沙盒下不会将父进程环境变量（如 PATH）泄露给子进程
+        let py = dev_python();
+        let mut policy = Policy::new();
+        policy.allow_python_runtime(&py).unwrap();
+        policy.allow_read_write_dir(&rw_dir);
+
+        let mut cleared_cmd = tokio::process::Command::new(&py);
+        cleared_cmd
+            .current_dir(&rw_dir)
+            .env_clear()
+            .env("EXPLICIT_ONLY", "kept")
+            .args([
+                "-I",
+                "-c",
+                "import os; assert os.environ.get('EXPLICIT_ONLY') == 'kept'; \
+                 assert 'PATH' not in os.environ, dict(os.environ); print('CLEAN_ENV_OK')",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply(&mut cleared_cmd, &policy).unwrap();
+        let out = cleared_cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "CLEAN_ENV_OK");
+
+        // 2. 验证本机存在的系统 /usr/bin/python3（macOS libxcselect 存根）与 Homebrew Python 在沙盒下均可加载 ssl/sqlite3/lzma，且仍拦截外部命令
+        for candidate in [
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+        ] {
+            let bin = Path::new(candidate);
+            if !bin.is_file() {
+                continue;
+            }
+            let mut alt_policy = Policy::new();
+            alt_policy.allow_python_runtime(bin).unwrap();
+            alt_policy.allow_read_write_dir(&rw_dir);
+
+            let mut alt_cmd = tokio::process::Command::new(bin);
+            alt_cmd
+                .current_dir(&rw_dir)
+                .env("TMPDIR", &rw_dir)
+                .args([
+                    "-I",
+                    "-c",
+                    r#"import lzma, sqlite3, ssl, subprocess
+ssl.create_default_context()
+try:
+    subprocess.run(['/bin/ls'], check=True)
+    raise AssertionError('/bin/ls 未被拦截')
+except PermissionError:
+    pass
+print('ALT_PY_OK')
+"#,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply(&mut alt_cmd, &alt_policy).unwrap();
+            let alt_out = alt_cmd.output().await.unwrap();
+            assert!(
+                alt_out.status.success(),
+                "{candidate} 在沙盒中运行失败：{}",
+                String::from_utf8_lossy(&alt_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&alt_out.stdout).trim(),
+                "ALT_PY_OK",
+                "{candidate}"
+            );
+        }
+    }
 }
