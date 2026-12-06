@@ -15,15 +15,18 @@ rules=(
   "hs-dlx-relay hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-torrent"
   # BT 引擎只包一层 libtorrent，不知道任务、界面与 HLS
   "hs-dlx-torrent hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay"
-  # 云离线只管与网盘的接口（经 core 发请求），不知道任务、存储与界面
-  "hs-dlx-cloud hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent rusqlite"
-  # yt-dlp 只管组件与解析（经 core 下载），不知道任务、存储与界面
+  # 云离线只管与网盘的接口（经 core 发请求），不知道任务、存储、插件与界面
+  "hs-dlx-cloud hs-dlx-app hs-dlx-plugin gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent rusqlite"
+  # 插件只管清单、认领、协议与进程，不知道任务、存储、控制协议与界面
+  "hs-dlx-plugin hs-dlx-app hs-dlx-ytdlp hs-dlx-control gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
+  # yt-dlp 只管组件安装（经 core 下载、经 plugin 自检），不知道任务、存储与界面
   "hs-dlx-ytdlp hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
 )
 
 # 每行：<包> <不得直接依赖的包>...：只经由 core 的再导出（core::hls、core::remux）使用
 direct_rules=(
   "hs-dlx-app hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
+  "hs-dlx-plugin hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
   "hs-dlx hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
 )
 

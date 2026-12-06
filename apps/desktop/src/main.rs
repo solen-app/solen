@@ -89,6 +89,33 @@ fn bundle() -> Option<hs_dlx_app::ytdlp::Bundle> {
     None
 }
 
+/// 随安装包附上的 `yt-dlp` 插件目录（位置规则与 `about.rs` 的 `installed_notices` 一致）；直接运行未打包的构建产物时回退到源码树下的 `plugins/yt-dlp`。
+fn ytdlp_plugin_dir() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(beside) = exe.parent()
+    {
+        let packaged = if cfg!(target_os = "macos") {
+            Some(beside.join("../Resources/plugins/yt-dlp"))
+        } else if cfg!(target_os = "windows") {
+            Some(beside.join("plugins/yt-dlp"))
+        } else {
+            exe.file_name()
+                .map(|name| beside.join("../lib").join(name).join("plugins/yt-dlp"))
+        };
+        if let Some(dir) = packaged
+            && dir.join("plugin.json").is_file()
+        {
+            return Ok(dir);
+        }
+    }
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp");
+    if dev.join("plugin.json").is_file() {
+        Ok(dev)
+    } else {
+        Err("找不到随应用分发的 yt-dlp 插件目录".to_owned())
+    }
+}
+
 /// 任务存储的位置：系统给应用放数据的目录（macOS 为 ~/Library/Application Support）下的 hs-dlx/tasks.sqlite。
 fn store_path() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join("hs-dlx").join("tasks.sqlite"))
@@ -214,6 +241,8 @@ fn main() {
                         }
                         Err(error) => return Err(Failure::new("启动失败", error.to_string())),
                     };
+                    let ytdlp_plugin = ytdlp_plugin_dir()
+                        .map_err(|reason| Failure::new("启动失败", reason))?;
                     let handoffs = hs_dlx_instance::listen(&path);
                     let (service, events) = Service::new(
                         store,
@@ -221,12 +250,13 @@ fn main() {
                         TorrentNetwork::Internet,
                         hs_dlx_app::pikpak::Endpoints::official(),
                         // 网页视频的组件放在任务存储旁的 components 下
-                        hs_dlx_app::WebConfig {
-                            root: path.with_file_name("components"),
-                            bundle: bundle(),
-                            sources: hs_dlx_app::ytdlp::Sources::official(),
-                            update_every: Some(hs_dlx_app::WebConfig::UPDATE_EVERY),
-                        },
+                        hs_dlx_app::WebConfig::for_ytdlp(
+                            path.with_file_name("components"),
+                            bundle(),
+                            hs_dlx_app::ytdlp::Sources::official(),
+                            Some(hs_dlx_app::WebConfig::UPDATE_EVERY),
+                            ytdlp_plugin,
+                        ),
                     )
                         .map_err(|error| Failure::new("启动失败", error.to_string()))?;
                     let pages = Arc::new(pages::Host::default());

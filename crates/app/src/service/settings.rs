@@ -105,13 +105,15 @@ impl Shared {
                         self.watch_torrent_proxy();
                     }
                 }
+                Setting::WebBrowser(browser) => {
+                    self.web.set_browser(browser);
+                }
                 // 用到时读存储里的，或在上面生效了
                 Setting::Folder(_)
                 | Setting::Theme(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebChannel(_)
                 | Setting::WebPreference(_)
-                | Setting::WebBrowser(_)
                 | Setting::ConfirmBeforeStart(_)
                 | Setting::WebPages(_)
                 | Setting::ControlEnabled(_)

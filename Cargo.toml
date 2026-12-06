@@ -5,6 +5,7 @@ members = [
     "crates/app",
     "crates/cloud",
     "crates/control",
+    "crates/plugin",
     "crates/ytdlp",
     "crates/instance",
     "crates/macos",
@@ -30,6 +31,8 @@ axum = "0.8.9"
 # Basic 认证头的值：relay 给上游代理、粘贴的 curl 命令里的 -u
 base64 = "0.23.1"
 dirs = "7.0.0"
+# 插件声明式认领的正则：支持 Python 正则里的前瞻、后顾、反向引用与条件组
+fancy-regex = "0.20.2"
 # 控制协议：WebSocket 的收发两半、等着的请求
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # 顶栏显示保存目录所在盘的可用空间

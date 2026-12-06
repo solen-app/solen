@@ -29,7 +29,7 @@ package = false
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["scripts", "tests/scripts", "crates/ytdlp/src"]
+src = ["scripts", "tests/scripts", "crates/plugin/src", "plugins/example", "plugins/yt-dlp"]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -59,28 +59,29 @@ ignore = [
 "scripts/macos_sign.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
-# yt-dlp 的驱动脚本：常驻解析时任何异常都要回给应用、进程接着服务（yt-dlp 只包住它认得的异常，网站改版后解析器
-# 抛的 TypeError 等直接冒上来），所以按请求兜住 Exception；扩展名白名单只在 yt-dlp 的内部名字
-# `yt_dlp.utils._utils._UnsafeExtensionError` 下，用它而不抄一份（随 yt-dlp 的安全修复更新），自检核对它还在
-"crates/ytdlp/src/driver.py" = ["BLE001", "SLF001"]
+# 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主，使进程继续服务后续请求
+"crates/plugin/src/hs_dlx_plugin.py" = ["BLE001"]
+# 示例插件：download 在校验 http/https 协议后经标准库 urllib 请求测试流地址
+"plugins/example/main.py" = ["S310"]
+# yt-dlp 插件与构建脚本：自检运行宿主传入的 QuickJS-NG 路径；扩展名白名单与解析器内部属性取自 yt-dlp 私有字段（hello 自检核对存在）；构建脚本运行调用方指定的 plugin-check
+"plugins/yt-dlp/main.py" = ["S603", "SLF001"]
+"plugins/yt-dlp/build.py" = ["S603", "SLF001"]
 
 [tool.mypy]
 strict = true
-files = ["scripts", "tests/scripts", "crates/ytdlp/src"]
-# tests/scripts 下的测试按顶层模块导入 scripts 下的脚本与 yt-dlp 的驱动脚本
-mypy_path = ["scripts", "crates/ytdlp/src"]
+files = ["scripts", "tests/scripts", "crates/plugin/src", "plugins/yt-dlp"]
+mypy_path = ["scripts", "crates/plugin/src", "plugins/yt-dlp"]
 python_version = "3.12"
 
 [tool.basedpyright]
-include = ["scripts", "tests/scripts", "crates/ytdlp/src"]
-extraPaths = ["scripts", "crates/ytdlp/src"]
+include = ["scripts", "tests/scripts", "crates/plugin/src", "plugins/example", "plugins/yt-dlp"]
+extraPaths = ["scripts", "crates/plugin/src", "plugins/yt-dlp"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/scripts"]
-# tests/scripts 下的测试导入 scripts 下的脚本与 yt-dlp 的驱动脚本
-pythonpath = ["scripts", "crates/ytdlp/src"]
+pythonpath = ["scripts", "crates/plugin/src", "plugins/yt-dlp"]
 addopts = ["--strict-markers", "--strict-config"]
 # 警告即失败；预期的警告用 pytest.warns 断言
 filterwarnings = ["error"]

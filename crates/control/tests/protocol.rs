@@ -67,12 +67,7 @@ impl Rig {
                 public_trackers: Vec::new(),
             },
             hs_dlx_app::pikpak::Endpoints::official(),
-            hs_dlx_app::WebConfig {
-                root: dir.join("web"),
-                bundle: None,
-                sources: hs_dlx_app::ytdlp::Sources::official(),
-                update_every: None,
-            },
+            hs_dlx_app::WebConfig::without_plugins(dir.join("web")),
         )
         .unwrap();
         service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();

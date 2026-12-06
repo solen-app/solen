@@ -48,6 +48,8 @@ base62 2.2.6  MIT  https://github.com/fbernier/base62
 base64 0.22.1  MIT OR Apache-2.0  https://github.com/marshallpierce/rust-base64
 base64 0.23.1  MIT OR Apache-2.0  https://github.com/marshallpierce/rust-base64
 bit-set 0.10.0  Apache-2.0 OR MIT  https://github.com/contain-rs/bit-set
+bit-set 0.8.0  Apache-2.0 OR MIT  https://github.com/contain-rs/bit-set
+bit-vec 0.8.0  Apache-2.0 OR MIT  https://github.com/contain-rs/bit-vec
 bit-vec 0.9.1  Apache-2.0 OR MIT  https://github.com/contain-rs/bit-vec
 bit_field 0.10.4  MIT OR Apache-2.0  https://github.com/phil-opp/rust-bit-field
 bitflags 1.3.2  MIT/Apache-2.0  https://github.com/bitflags/bitflags
@@ -132,6 +134,7 @@ event-listener-strategy 0.5.4  Apache-2.0 OR MIT  https://github.com/smol-rs/eve
 exr 1.74.3  BSD-3-Clause  https://github.com/johannesvollmer/exrs
 fallible-iterator 0.3.0  MIT/Apache-2.0  https://github.com/sfackler/rust-fallible-iterator
 fallible-streaming-iterator 0.1.9  MIT/Apache-2.0  https://github.com/sfackler/fallible-streaming-iterator
+fancy-regex 0.20.2  MIT  https://github.com/fancy-regex/fancy-regex
 fastrand 2.5.0  Apache-2.0 OR MIT  https://github.com/smol-rs/fastrand
 fax 0.2.7  MIT  https://github.com/pdf-rs/fax
 fdeflate 0.3.7  MIT OR Apache-2.0  https://github.com/image-rs/fdeflate
@@ -3768,6 +3771,8 @@ THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 bit-set 0.10.0：LICENSE-APACHE
+bit-set 0.8.0：LICENSE-APACHE
+bit-vec 0.8.0：LICENSE-APACHE
 bit-vec 0.9.1：LICENSE-APACHE
 downcast-rs 1.2.1：LICENSE-APACHE
 hashlink 0.12.2：LICENSE-APACHE
@@ -4008,6 +4013,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
+bit-set 0.8.0：LICENSE-MIT
+bit-vec 0.8.0：LICENSE-MIT
 bit-vec 0.9.1：LICENSE-MIT
 --------------------------------------------------------------------------------
 
@@ -8187,6 +8194,32 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+--------------------------------------------------------------------------------
+fancy-regex 0.20.2：LICENSE
+--------------------------------------------------------------------------------
+
+The MIT License
+
+Copyright 2015 The Fancy Regex Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 fax 0.2.7：LICENSE

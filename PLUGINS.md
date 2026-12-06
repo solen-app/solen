@@ -1,0 +1,475 @@
+# hs-dlx 插件协议（第 1 版）
+
+插件是由 `hs-dlx` 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、HLS 密钥与分片回调以及资源搜索能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
+
+---
+
+## 1. 包结构与清单（`plugin.json`）
+
+每个插件目录根部必须包含 UTF-8 编码的 `plugin.json`：
+
+```json
+{
+  "protocol": 1,
+  "id": "example",
+  "name": "示例站点",
+  "version": "1.0.0",
+  "description": "解析示例站点的视频与重定向地址",
+  "author": "example-author",
+  "entry": "main.py",
+  "ops": ["resolve", "claim", "options"],
+  "runtimes": ["python"],
+  "permissions": [],
+  "requires": [],
+  "channels": {
+    "stable": { "prerelease": false }
+  },
+  "settings": [
+    {
+      "key": "line",
+      "title": "默认线路",
+      "type": "choice",
+      "default": "main"
+    }
+  ],
+  "claims": [
+    {
+      "hosts": ["example.test", "*.example.test"],
+      "pattern": "^https?://(?:[a-z0-9-]+\\.)*example\\.test/v/[^/?#]+"
+    }
+  ]
+}
+```
+
+### 清单字段约束
+
+| 字段 | 必填 | 类型与取值范围 |
+|---|---|---|
+| `protocol` | 是 | 固定整数 `1` |
+| `id` | 是 | 插件唯一编号：小写 ASCII 字母或数字开头，仅含 `[a-z0-9_-]`，长度 1–64；在插件仓库中须与目录名 `plugins/<id>/` 一致 |
+| `name` | 是 | 显示名称，非空字符串 |
+| `version` | 是 | 插件版本号，仅含 `[A-Za-z0-9.+-_]`，长度 1–64 |
+| `description` | 否 | 一句话说明，存在时不可为空白 |
+| `author` | 否 | 作者名称，存在时不可为空白 |
+| `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径），须以 `.py` 结尾 |
+| `ops` | 是 | 非空数组，元素不重复，取值见第 4 节：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search` |
+| `runtimes` | 否 | 默认为 `["python"]`；必须包含 `"python"`，需要解 JavaScript 挑战的插件可加 `"quickjs"`。插件包内不得自带可执行二进制文件 |
+| `permissions` | 否 | 数组，元素取 `"browser-cookies"` 或 `"any-host"`，不可重复 |
+| `requires` | 否 | PyPI 依赖声明数组（PEP 508 写法）；有此项时发布包须带对应的 `requirements.lock.json` |
+| `channels` | 否 | 渠道映射 `{ "<渠道名>": { "prerelease": bool } }`；省略时仅有默认稳定渠道 `stable` |
+| `settings` | 否 | 插件设置项定义数组，见下表 |
+| `claims` | 否 | 认领规则数组，或指向包内 JSON 文件的相对路径（如 `"claims.json"`，文件内容为同构数组）；省略时为空数组 |
+| `build` | 否 | 插件仓库 CI 打包前运行的构建脚本相对路径（如 `"build.py"`）；从本地目录或 GitHub 标签安装时不执行构建脚本，生成物须已在目录中 |
+| `follow` | 否 | `requires` 中某一个包的名称；声明后插件仓库定时 CI 会在该上游包发新版时自动更新锁定文件、重新构建并运行一致性检查 |
+
+### 权限（`permissions`）
+
+- `browser-cookies`：允许插件读取本机浏览器的数据目录与系统钥匙串/密钥环获取登录 Cookie。声明此权限的插件进程不做文件系统沙盒隔离，安装与权限变更时需用户明确确认。
+- `any-host`：允许认领规则使用 `"any_host": true` 匹配不固定域名的自建实例。
+
+### 设置项（`settings`）
+
+每项包含 `key`（同标识符规则，插件内唯一）、`title`（显示标题）及按 `type` 区分的字段：
+
+| `type` | 附加字段 | 传给 `hello.settings` 的 JSON 值 |
+|---|---|---|
+| `string` | `default?: string`（默认 `""`） | 字符串 |
+| `secret` | 无（应用加密/受限存储，保存后界面不再回显明文） | 字符串（未填时为 `""`） |
+| `bool` | `default?: bool`（默认 `false`） | 布尔值 |
+| `enum` | `options: [{"value": string, "label": string}]`（非空），`default: string`（须在 `options` 中） | 字符串 |
+| `choice` | `default?: string`（默认 `""`）；清单 `ops` 须同时声明 `"options"` | 字符串 |
+
+用户在界面修改插件设置后，宿主会终止已有空闲进程并在下次请求时以新设置重新握手。
+
+---
+
+## 2. 声明式网址认领（`claims`）
+
+宿主在粘贴或剪贴板检测时直接查询内存中的汇总索引决定网址归属，不启动插件进程逐个试探。
+
+### 单条规则字段
+
+```json
+{
+  "hosts": ["example.com", "*.example.com"],
+  "pattern": "^https?://(?:[a-z0-9-]+\\.)*example\\.com/watch/\\d+",
+  "refuse": "drm",
+  "ask": true
+}
+```
+
+- `hosts`：主机模式数组（`any_host` 为 `false` 时必填且非空）：
+  - `"example.com"`：只精确匹配主机 `example.com`（不匹配 `www.example.com`，也不按公共后缀放宽）。
+  - `"*.example.com"`：匹配 `example.com` 的各级严格子域（如 `www.example.com`、`a.b.example.com`），**不**匹配 `example.com` 自身；需要同时覆盖根域与子域时写 `["example.com", "*.example.com"]`。IP 地址不可使用 `*.`。
+- `any_host`：布尔值，默认 `false`。为 `true` 时不可同时写 `hosts`，必须提供非空 `pattern`，且清单 `permissions` 必须包含 `"any-host"`。
+- `pattern`：可选正则表达式，由宿主的 `fancy-regex` 引擎（支持前瞻、后顾与反向引用）编译并调用 `is_match` 搜索；需要锚定网址开头时显式写 `^` 或 `\A`。回溯超出引擎上限时按不匹配处理。省略时匹配 `hosts` 上的全部 `http` / `https` 网址。
+- `refuse`：可选，当前仅支持 `"drm"`。命中后任务直接以不支持（DRM 保护）失败，无论该插件是否已安装；不含 `refuse` 的规则要求清单 `ops` 包含 `"resolve"`。
+- `ask`：布尔值，默认 `false`。用于宿主侧正则引擎与插件内部判断无法完全对齐的规则（清单 `ops` 须包含 `"claim"`）：当网址落在该条目的主机（或 `any_host` 的 `pattern`）上时，若插件已安装则向其进程发一次 `claim` 请求（不联网）取得最终结论；若插件尚未安装则按认领处理。
+
+### 汇总顺序与重合主机不变量
+
+1. **同一插件内部**：按 `claims` 数组书写先后依次匹配，第一条命中的规则生效。
+2. **跨插件汇总**：
+   - 先在所有按 `hosts` 声明的规则中查找候选插件；
+   - 若同一主机被两个及以上已启用插件按 `hosts` 认领（重合主机），应用在安装、更新或启用插件时要求用户指定该主机归哪个插件处理，记入 `site_plugin` 表（精确主机优先于由深到浅的 `*.父域` 记录）。**不变量**：任意被多个已启用插件按主机认领的主机，`site_plugin` 中必有一条有效记录指向其中之一；违反时粘贴直接报插件错误并指出该主机。
+   - 没有任何插件在按主机阶段命中时，才按插件安装先后检查 `"any_host": true` 的规则（`any_host` 规则不参与重合主机选择）。
+
+### 认领测试集（`claims.tests.json`）与一致性检查
+
+插件包可附带 `claims.tests.json`，列出测试网址与预期结论（`"claim"`、`"drm"`、`"none"`）：
+
+```json
+[
+  { "url": "https://example.test/v/42", "expect": "claim" },
+  { "url": "https://drm.example.test/movie/1", "expect": "drm" },
+  { "url": "https://example.test/about", "expect": "none" }
+]
+```
+
+使用本仓库编译的 `plugin-check` 命令行工具核对清单、真实进程协议握手及全部测试网址：
+
+```bash
+cargo run -p hs-dlx-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
+```
+
+---
+
+## 3. 进程生命周期与消息信封
+
+- **启动方式**：宿主在插件专属的 `data_dir` 工作目录下以 Python 隔离模式（`-I -X utf8`）启动入口脚本，等价于命令行参数 `<entry> serve`。模块搜索路径仅含 Python 标准库、随应用分发的 `hs_dlx_plugin` 辅助模块目录、插件包目录与该插件的 `site-packages` 目录（工作目录 `data_dir` 不加入 `sys.path`）。环境变量中的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`（含小写）已由宿主清除，网络请求一律只走请求体里的 `proxy` 字段。
+- **流约定**：
+  - `stdout` 专用于输出协议消息：每行一个 JSON 对象，仅含 ASCII 字符（非 ASCII 字符写成 `\uXXXX` 转义，禁止 `NaN` / `Infinity`），以 `\n` 结尾并立即 `flush`，单行上限 64 MiB。第三方库往 `sys.stdout` 的打印必须重定向到 `sys.stderr`。
+  - `stderr` 用于诊断日志；进程非预期退出或输出非法 JSON 时，宿主取 `stderr` 末尾 8192 字节附在崩溃原因中。
+  - `stdin` 读到 EOF 时进程必须立即退出（包括正在执行的下载任务）。
+- **并发与超时**：单个进程一次只处理一个请求。宿主为每个插件维护至多 2 个常驻 `resolve` 进程、1 个专跑 `claim` / `options` 的快速查询进程（不被耗时解析阻塞），每次 `download` 另起独占进程并在结束或取消时终止整个进程组。超时或取消时宿主直接强杀进程组，下次请求另起新进程。
+- **信封格式**：
+  - 请求：`{"id": <无符号整数>, "op": "<操作名>", ...}`
+  - 中间阶段通知（可选，0 条或多条）：`{"id": <同请求>, "stage": "<阶段名>"}`
+  - 中间进度通知（可选，0 条或多条）：`{"id": <同请求>, "progress": {"bytes": <已下字节或 null>, "total": <总字节或 null>}}`
+  - 最终成功响应：`{"id": <同请求>, "ok": { ... }}`
+  - 最终失败响应：`{"id": <同请求>, "error": {"kind": "<错误种类>", "message": "<原因>", "reason"?: "<细类>"}}`
+
+---
+
+## 4. 操作规范
+
+### 4.1 `hello`（启动握手与自检）
+
+每个新进程启动后的第一条消息固定为 `id: 0` 的 `hello`（超时 60 秒）：
+
+```json
+{
+  "id": 0,
+  "op": "hello",
+  "protocol": 1,
+  "runtimes": {
+    "python": "/path/to/python3",
+    "quickjs": "/path/to/qjs"
+  },
+  "data_dir": "/path/to/data/example",
+  "cache_dir": "/path/to/cache/example",
+  "settings": {
+    "line": "main"
+  }
+}
+```
+
+插件在回应前执行自检（导入依赖库、核对所声明的运行时可用）。自检通过后返回：
+
+```json
+{
+  "id": 0,
+  "ok": {
+    "id": "example",
+    "version": "1.0.0",
+    "ops": ["resolve", "claim", "options"],
+    "package_version": "2026.10.26"
+  }
+}
+```
+
+- `id`、`version` 必须与 `plugin.json` 完全一致，`ops` 必须覆盖 `plugin.json` 声明的全部操作。
+- `package_version` 可选：声明了 `follow` 的插件用于报告当前环境中已安装的上游包规范化版本号。
+- 自检不通过时返回 `{"id": 0, "error": {"kind": "other", "message": "..."}}` 并退出；宿主据此判定插件损坏或安装失败。
+
+### 4.2 `resolve`（解析媒体、重定向或列表）
+
+请求：
+
+```json
+{
+  "id": 1,
+  "op": "resolve",
+  "url": "https://example.test/v/42",
+  "proxy": "http://127.0.0.1:7890",
+  "cookies": [
+    {
+      "domain": "example.test",
+      "include_subdomains": true,
+      "path": "/",
+      "secure": true,
+      "expires": 1800000000,
+      "name": "sid",
+      "value": "token"
+    }
+  ],
+  "site": "example.test",
+  "expected_id": null
+}
+```
+
+- `proxy`：空字符串 `""` 表示直连；非空为 HTTP(S) 或 SOCKS5 代理 URL。
+- `cookies`：应用传入的会话或登录 Cookie 数组（仅走管道内存，不落盘）。`expires` 为 Unix 秒，`null` 表示会话 Cookie。
+- `site`：宿主按公共后缀表算出的请求网址可注册域名（如 `www.bbc.co.uk` 为 `bbc.co.uk`），无主机时为 `null`。
+- `expected_id`：首次准备任务时为 `null`；已定下任务续传刷新直链时为期望的媒体 `id`。
+- 声明了 `browser-cookies` 权限的插件在读取本机浏览器钥匙串/密钥环完成、开始发起网络请求时应发送 `{"id": 1, "stage": "resolving"}`：宿主在收到首个 `stage` 前允许最长等待 180 秒以供用户点击系统授权弹窗，收到后切换为常规解析时限。
+
+成功响应 `ok` 必须**恰好包含以下三个顶层键之一**：
+
+#### （1）单个媒体：`{"media": { ... }}`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `source` | `string?` | 多站点插件区分站点的标识（如 `"Youtube"`）；省略或空串时宿主填插件 `id` |
+| `id` | `string` | 必填，媒体在 `source` 下的唯一编号（续传重新解析时按它核对是否同一视频） |
+| `title` | `string` | 必填，标题 |
+| `page_url` | `string?` | 规范化后的网页地址（如把短链接展开为正片页，便于后续携带同域 Cookie） |
+| `duration` | `number?` | 时长（秒，非负有限数） |
+| `thumbnail` | `string?` | 缩略图地址 |
+| `live` | `string?` | `"none"`（默认）、`"live"`、`"upcoming"`、`"processing"`、`"recorded"` |
+| `uploader` | `string?` | 作者或频道名称 |
+| `formats` | `Format[]` | 格式数组（按清晰度/码率大致由低到高排列），字段见下表 |
+| `has_drm` | `bool?` | 是否有格式因 DRM 被插件滤掉（默认 `false`） |
+| `warnings` | `string[]?` | 诊断警告文本列表 |
+| `incomplete` | `bool?` | 是否因站点改版或前端校验未过导致未能取全格式（宿主在开启自动更新时会尝试升级插件后重解析） |
+| `cookies` | `Cookie[]?` | 解析后属于 `site` 及其子域的 Cookie，交回 `download` 时复用以避免重复触发系统钥匙串弹窗 |
+
+`Format` 字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | `string` | 必填，同一媒体下的格式编号 |
+| `url` | `string` | 必填，流地址 |
+| `protocol` | `string` | 必填：`"http"`、`"hls"`、`"dash"` 或其他协议名（如 `"rtmp"`） |
+| `ext` | `string?` | 容器扩展名（不带点号，1–16 位 ASCII 字母数字；可执行后缀与临时后缀会被宿主置空） |
+| `video` | `string?` | 视频编码（如 `"avc1.640028"`）；明确无视频轨写 `"none"`，未知写 `null` 或省略 |
+| `audio` | `string?` | 音频编码（如 `"mp4a.40.2"`、`"opus"`）；明确无音频轨写 `"none"`，未知写 `null` 或省略 |
+| `width` / `height` | `number?` | 像素宽高 |
+| `fps` | `number?` | 帧率 |
+| `bitrate` | `number?` | 总码率（`kbit/s`） |
+| `size` | `{"bytes": number, "exact": bool}?` | 字节大小及是否为精确值（省略 `exact` 时默认 `true`） |
+| `note` | `string?` | 站点说明（如 `"1080p60"`） |
+| `language` | `string?` | 音轨语言代码 |
+| `language_preference` | `number?` | 音轨原声优先级（整数，数值越大越优先选作默认配音） |
+| `dynamic_range` | `string?` | 动态范围（如 `"SDR"`、`"HDR10"`） |
+| `headers` | `object?` | 请求该格式附加的 HTTP 头键值映射（其中的 `Cookie` 键会被宿主忽略，请用 `cookie` 字段） |
+| `cookie` | `string?` | 发往 `url` 时的 `Cookie` 请求头值 |
+| `chunk_size` | `number?` | 单次 HTTP 分段请求的最大字节数（对大段限速的站点使用） |
+| `available_at` | `number?` | 最早允许开始下载的 Unix 秒时间戳 |
+| `download` | `"auto" \| "plugin"` | 默认 `"auto"`（`http` 与常规 `hls` 由宿主自身引擎下载，其余未标协议视为不支持）；宿主引擎无法处理的格式（如要求浏览器 TLS 指纹、DASH 分片、内联密钥等）标为 `"plugin"` 交回插件的 `download` 操作 |
+| `hooks` | `("key" \| "segment")[]?` | HLS 下载时需回调插件的钩子列表 |
+| `segment_query` | `string?` | 宿主下载 HLS 时追加到每个分片地址上的查询参数串 |
+| `key_query` | `string?` | 宿主下载 HLS 时追加到每个密钥地址上的查询参数串 |
+
+#### （2）地址重定向：`{"redirect": {"url": "...", "headers": { ... }}}`
+
+当插件只负责从分享页或跳转页提取真实资源地址（HLS 播放列表、直链文件或 `magnet:` 磁力链接）时返回此结构。目标 `url` 只允许 `http`、`https` 或 `magnet` 协议（拒绝 `file:` 等其他协议）；宿主合并 `headers` 后直接交由自身探测与下载流程处理（不再触发插件解析）。
+
+#### （3）条目列表：`{"entries": [{"url": "...", "id": "...", "title": "...", "duration": 60.0}]}`
+
+表示输入网址是一个播放列表或多P合集。
+
+### 4.3 `download`（插件代下单个格式）
+
+当选定格式的 `download` 标为 `"plugin"` 时，宿主在独立进程中发送：
+
+```json
+{
+  "id": 1,
+  "op": "download",
+  "url": "https://example.test/v/42",
+  "format": {
+    "id": "137",
+    "ext": "mp4",
+    "video": "avc1.640028",
+    "audio": "none",
+    "height": 1080,
+    "language": null,
+    "size": 10485760
+  },
+  "dir": "/path/to/task.hsdl",
+  "name": "video.mp4",
+  "proxy": "",
+  "cookies": [],
+  "site": "example.test"
+}
+```
+
+- 插件必须在 `dir` 目录下以临时文件（如 `<name>.part`）支持断点续传，完整写完后再重命名为 `<name>`；若本次解析后找不到与 `format` 各项完全一致的格式，返回 `changed` 错误。
+- 下载期间定期发送 `{"id": 1, "progress": {"bytes": 1048576, "total": 10485760}}`（连续 300 秒无任何进度输出时宿主按卡死终止），完成后返回 `{"id": 1, "ok": {}}`。
+
+### 4.4 `claim`（动态认领确认）
+
+仅对 `claims` 中标有 `"ask": true` 的规则触发，插件**不得发起网络请求**：
+
+- 请求：`{"id": 2, "op": "claim", "url": "https://..."}`
+- 响应：`{"id": 2, "ok": {"claim": "claim" | "drm" | "none"}}`
+
+### 4.5 `options`（动态设置可选项）
+
+查询 `type: "choice"` 设置项在当前机器上的候选项：
+
+- 请求：`{"id": 3, "op": "options", "key": "line"}`
+- 响应：
+  ```json
+  {
+    "id": 3,
+    "ok": {
+      "options": [
+        { "value": "main", "label": "主线路", "enabled": true, "reason": null },
+        { "value": "backup", "label": "备用线路", "enabled": false, "reason": "当前系统不可用" }
+      ]
+    }
+  }
+  ```
+
+### 4.6 `key` 与 `segment`（HLS 密钥与分片回调）
+
+当选中格式的 `hooks` 声明了 `"key"` 或 `"segment"` 时，宿主 HLS 引擎在下载期间回调插件：
+
+- `key`：
+  - 请求：`{"id": 4, "op": "key", "url": "<网页地址>", "key_url": "<密钥接口地址>", "raw": "<接口原始响应字节的 Base64，上限 64 KiB>", "iv": "<十六进制 IV 或 null>"}`
+  - 响应：`{"id": 4, "ok": {"key": "<16 字节解密密钥的 Base64>"}}`
+- `segment`：
+  - 请求：`{"id": 5, "op": "segment", "url": "<网页地址>", "segment_url": "<分片地址>", "sequence": 0, "init": false, "input": "/path/to/in.bin", "output": "/path/to/out.bin"}`（分片走任务目录临时文件，不进 JSON）
+  - 响应：`{"id": 5, "ok": {}}`（插件将处理后的字节写入 `output`）
+
+### 4.7 `search`（关键词搜索）
+
+- 请求：`{"id": 6, "op": "search", "query": "关键词", "page": 1, "proxy": ""}`
+- 响应：
+  ```json
+  {
+    "id": 6,
+    "ok": {
+      "items": [
+        {
+          "title": "示例条目",
+          "url": "https://example.test/v/42",
+          "size": 104857600,
+          "duration": 120.0,
+          "uploader": "作者",
+          "published_at": 1760000000
+        }
+      ],
+      "has_more": false
+    }
+  }
+  ```
+
+---
+
+## 5. 错误种类（`error.kind`）
+
+| `kind` | 含义与宿主处理 |
+|---|---|
+| `unsupported` | 插件不支持该网址（准备阶段转入内置网页抓流） |
+| `login` | 站点要求登录、人机验证或会员权限（准备阶段可引导打开内置网页登录） |
+| `cookies` | 读取本机浏览器 Cookie 失败；可带 `reason`：`missing`、`denied`、`encrypted`、`locked`、`keychain`、`keyring`、`other` |
+| `geo` | 地区限制 |
+| `blocked` | 出口 IP 被站点风控拦截（403 / 412 等） |
+| `rate_limited` | 请求过于频繁（429） |
+| `unavailable` | 视频已删除、设为私密或尚未开播 |
+| `drm` | 内容受 DRM 加密保护，不可下载 |
+| `network` | 一般网络、超时或 TLS 错误（可重试） |
+| `reset` | 连接建立后在握手或传输阶段被对端重置（宿主结合直连/代理状态给出排障提示） |
+| `unreachable` | 建立连接超时（同上） |
+| `proxy` | 代理服务器不可达、建隧道失败或要求认证（407） |
+| `changed` | `download` 重新解析时未找到目标 `FormatKey` |
+| `disk` | 本地文件读写失败 |
+| `other` | 其余未预期错误（多为目标网站改版、需要更新插件） |
+
+---
+
+## 6. Python 辅助模块（`hs_dlx_plugin`）
+
+应用运行时自动注入 `hs_dlx_plugin` 模块，封装了 `stdout` 重定向、EOF 守护、`hello` 握手、JSON 编码与异常兜底。最小完整插件（参见仓库 `plugins/example/`）：
+
+```python
+from collections.abc import Mapping
+from hs_dlx_plugin import Context, Plugin, fail
+
+plugin = Plugin("example", "1.0.0")
+
+
+@plugin.on_hello
+def check(_ctx: Context) -> str | None:
+    return None
+
+
+@plugin.on("resolve")
+def resolve(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    url = str(req.get("url") or "")
+    if not url.startswith("https://example.test/v/"):
+        fail("unsupported", "不支持该地址")
+    return {
+        "media": {
+            "id": url.rsplit("/", 1)[-1],
+            "title": "示例视频",
+            "formats": [
+                {
+                    "id": "mp4-720",
+                    "url": "https://cdn.example.test/720.mp4",
+                    "protocol": "http",
+                    "ext": "mp4",
+                    "video": "avc1.4d401f",
+                    "audio": "mp4a.40.2",
+                    "height": 720,
+                }
+            ],
+        }
+    }
+
+
+if __name__ == "__main__":
+    plugin.run()
+```
+
+---
+
+## 7. 插件仓库目录与锁定文件格式
+
+公开插件仓库采用统一结构，应用不区分官方维护与第三方贡献的插件：
+
+```text
+plugins/
+  <id>/
+    plugin.json
+    main.py
+    README.md
+    build.py                # 可选：打包前生成 claims.json 与 claims.tests.json
+    locks/
+      stable.json           # 可选：各渠道的平台 wheel 锁定表，打包时写入包内 requirements.lock.json
+```
+
+### 依赖锁定文件（`requirements.lock.json`）
+
+有第三方依赖的插件按发布目标平台锁定全部预编译 wheel 的下载地址、字节数与 SHA-256（跨平台通用的纯 Python wheel 归入 `"any"`，平台专用扩展归入对应目标三元组如 `"aarch64-apple-darwin"`、`"aarch64-unknown-linux-gnu"`、`"x86_64-unknown-linux-gnu"`、`"x86_64-pc-windows-msvc"`）：
+
+```json
+{
+  "any": [
+    {
+      "name": "urllib3",
+      "version": "2.6.0",
+      "filename": "urllib3-2.6.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/.../urllib3-2.6.0-py3-none-any.whl",
+      "size": 128512,
+      "sha256": "..."
+    }
+  ],
+  "aarch64-apple-darwin": []
+}
+```
+
+应用安装插件时只下载 `"any"` 与当前平台的条目，逐个核对大小与 SHA-256 后以 `pip install --no-index --no-deps --target` 离线解包到插件私有目录，随后执行 `hello` 自检；任一步骤失败即整体清理，不触碰已有版本。

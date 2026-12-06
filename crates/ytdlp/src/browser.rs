@@ -7,7 +7,7 @@
 //! 能不能读因平台而异：macOS 上 Chromium 系读时系统弹钥匙串的授权（一个解析进程里给过一次即留着），Safari 与受系统
 //! 保护的浏览器数据目录要给应用完全磁盘访问权限（见 [`Browser::access`]）；Linux 上 Chromium 系的钥匙在系统的密钥环
 //! 里；Windows 上 Chrome、Edge、Brave 把 Cookie 加密成只有它们自己解得开的（app-bound encryption），yt-dlp 读不了，
-//! 不列出；Firefox 各平台都能读。读不了时解析报 [`crate::ExtractError::Cookies`]。
+//! 不列出；Firefox 各平台都能读。读不了时解析进程返回 `cookies` 错误。
 
 use std::fmt;
 use std::io;
@@ -102,10 +102,7 @@ impl Browser {
     /// 找 Cookie 的地方（见 [`Browser::data_dirs`]）；Safari 在 macOS 上总算有（它的目录在应用沙盒里，没有完全磁盘访问
     /// 权限时看不到）。
     pub fn installed() -> Vec<Browser> {
-        Browser::ALL
-            .into_iter()
-            .filter(|browser| browser.readable() && browser.present())
-            .collect()
+        installed_in(&Roots::system())
     }
 
     /// yt-dlp 在这个平台上读得了：Windows 上 Chrome、Edge、Brave 的 Cookie 加密成了只有它们自己解得开的。
@@ -117,14 +114,7 @@ impl Browser {
     /// 浏览器的数据目录受系统保护，没给本应用完全磁盘访问权限时系统不弹窗、直接拒绝；yt-dlp 搜 Cookie 文件时把列不出
     /// 的目录当成空的，报的是没找到。不在的目录与别的错误不算：那时以 yt-dlp 读的结果为准。
     pub fn access(self) -> Result<(), Denied> {
-        for dir in self.data_dirs() {
-            if let Err(error) = std::fs::read_dir(&dir)
-                && error.kind() == io::ErrorKind::PermissionDenied
-            {
-                return Err(Denied { dir, error });
-            }
-        }
-        Ok(())
+        access_dirs(&self.dirs_in(&Roots::system()))
     }
 
     /// 没有权限读它的数据时怎么办。
@@ -143,11 +133,15 @@ impl Browser {
     /// 目录里的 `Local State`（`profile.info_cache` 与 `profile.profiles_order`），Firefox 读各个配置目录里的
     /// `profiles.ini`；目录已不在的资料不列。读不出（没有权限、格式认不出）时报原因。
     pub fn profiles(self) -> Result<Vec<Profile>, String> {
+        self.profiles_in(&Roots::system())
+    }
+
+    fn profiles_in(self, roots: &Roots) -> Result<Vec<Profile>, String> {
         match self {
             Browser::Safari | Browser::Opera => Ok(Vec::new()),
             Browser::Firefox => {
                 let mut profiles = Vec::new();
-                for dir in self.data_dirs() {
+                for dir in self.dirs_in(roots) {
                     // Windows 与 macOS 上 yt-dlp 找的是 Profiles 子目录，profiles.ini 在它的上一级
                     let root = if dir.file_name().is_some_and(|name| name == "Profiles") {
                         dir.parent().map_or(dir.clone(), Path::to_path_buf)
@@ -163,7 +157,7 @@ impl Browser {
             }
             _ => {
                 let mut profiles = Vec::new();
-                for root in self.data_dirs() {
+                for root in self.dirs_in(roots) {
                     if let Some(text) = read_optional(&root.join("Local State"))? {
                         profiles.extend(chromium_profiles(&root, &text)?);
                     }
@@ -173,21 +167,25 @@ impl Browser {
         }
     }
 
-    fn present(self) -> bool {
+    fn present_in(self, roots: &Roots) -> bool {
         if self == Browser::Safari {
             return cfg!(target_os = "macos");
         }
-        self.data_dirs().iter().any(|dir| dir.is_dir())
+        self.dirs_in(roots).iter().any(|dir| dir.is_dir())
     }
 
     /// yt-dlp 在这个平台上找它的 Cookie 的目录（Chromium 系为用户数据目录，Firefox 为几处放配置的目录，Safari 为放
     /// Cookies.binarycookies 的两处）；这个平台上没有的为空。
     pub fn data_dirs(self) -> Vec<PathBuf> {
-        let home = dirs::home_dir();
+        self.dirs_in(&Roots::system())
+    }
+
+    fn dirs_in(self, roots: &Roots) -> Vec<PathBuf> {
+        let home = roots.home.clone();
         let join = |base: Option<PathBuf>, path: &str| base.map(|base| base.join(path));
         let dirs: Vec<Option<PathBuf>> = if cfg!(windows) {
-            let local = dirs::data_local_dir();
-            let roaming = dirs::data_dir();
+            let local = roots.local.clone();
+            let roaming = roots.roaming.clone();
             match self {
                 Browser::Firefox => vec![
                     join(roaming.clone(), r"Mozilla\Firefox\Profiles"),
@@ -226,7 +224,7 @@ impl Browser {
                 Browser::Whale => vec![support("Naver/Whale")],
             }
         } else {
-            let config = dirs::config_dir();
+            let config = roots.config.clone();
             match self {
                 Browser::Firefox => vec![
                     join(config.clone(), "mozilla/firefox"),
@@ -253,6 +251,45 @@ impl Browser {
         };
         dirs.into_iter().flatten().collect()
     }
+}
+
+struct Roots {
+    home: Option<PathBuf>,
+    config: Option<PathBuf>,
+    local: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+}
+
+impl Roots {
+    fn system() -> Self {
+        Roots {
+            home: dirs::home_dir(),
+            config: dirs::config_dir(),
+            local: dirs::data_local_dir(),
+            roaming: dirs::data_dir(),
+        }
+    }
+}
+
+fn installed_in(roots: &Roots) -> Vec<Browser> {
+    Browser::ALL
+        .into_iter()
+        .filter(|browser| browser.readable() && browser.present_in(roots))
+        .collect()
+}
+
+fn access_dirs(dirs: &[PathBuf]) -> Result<(), Denied> {
+    for dir in dirs {
+        if let Err(error) = std::fs::read_dir(dir)
+            && error.kind() == io::ErrorKind::PermissionDenied
+        {
+            return Err(Denied {
+                dir: dir.clone(),
+                error,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 浏览器的一个数据目录在，本进程没有权限列出它（见 [`Browser::access`]）。
@@ -425,5 +462,75 @@ mod tests {
                 ("work", PathBuf::from("/elsewhere/w.work")),
             ]
         );
+    }
+
+    #[test]
+    fn codes_round_trip_and_profiles_scan_isolated_roots() {
+        for browser in Browser::ALL {
+            assert_eq!(Browser::from_code(browser.code()), Some(browser));
+            assert!(!browser.label().is_empty());
+            assert!(!browser.denied_hint().is_empty());
+            let _ = browser.data_dirs();
+        }
+        assert_eq!(Browser::from_code("unknown"), None);
+
+        let dir = std::env::temp_dir().join(format!("hs-dlx-browser-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots {
+            home: Some(dir.clone()),
+            config: Some(dir.join(".config")),
+            local: Some(dir.join("Local")),
+            roaming: Some(dir.join("Roaming")),
+        };
+
+        let ff_dir = Browser::Firefox.dirs_in(&roots).remove(0);
+        std::fs::create_dir_all(&ff_dir).unwrap();
+        let ff_root = if ff_dir.file_name().is_some_and(|n| n == "Profiles") {
+            ff_dir.parent().unwrap().to_path_buf()
+        } else {
+            ff_dir.clone()
+        };
+        std::fs::create_dir_all(ff_root.join("Profiles/live.default")).unwrap();
+        std::fs::write(
+            ff_root.join("profiles.ini"),
+            "[Profile0]\nName=live\nIsRelative=1\nPath=Profiles/live.default\n\n\
+             [Profile1]\nName=gone\nIsRelative=1\nPath=Profiles/missing\n",
+        )
+        .unwrap();
+        let found_ff = Browser::Firefox.profiles_in(&roots).unwrap();
+        assert_eq!(found_ff.len(), 1);
+        assert_eq!(found_ff[0].name, "live");
+
+        let cr_dir = Browser::Chromium.dirs_in(&roots).remove(0);
+        std::fs::create_dir_all(cr_dir.join("Default")).unwrap();
+        std::fs::write(
+            cr_dir.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"主资料"},"Gone":{"name":"已删"}}}}"#,
+        )
+        .unwrap();
+        let found_cr = Browser::Chromium.profiles_in(&roots).unwrap();
+        assert_eq!(found_cr.len(), 1);
+        assert_eq!(found_cr[0].name, "主资料");
+        assert!(Browser::Opera.profiles_in(&roots).unwrap().is_empty());
+
+        let inst = installed_in(&roots);
+        assert!(inst.contains(&Browser::Firefox));
+        assert!(inst.contains(&Browser::Chromium));
+        assert!(access_dirs(&[cr_dir]).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = dir.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&locked).is_err() {
+                let denied = access_dirs(std::slice::from_ref(&locked)).unwrap_err();
+                assert!(denied.to_string().contains("locked"));
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

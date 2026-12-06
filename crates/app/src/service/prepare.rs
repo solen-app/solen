@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hs_dlx_ytdlp::{ExtractError, Format, InstallProgress, Live, Protocol};
+use hs_dlx_plugin::{Format, Live, PluginError, Protocol, Redirect};
+use hs_dlx_ytdlp::InstallProgress;
 use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
 use hs_m3u8_core::{
     CancellationToken, Error as CoreError, FileInfo, Probe, Proxy, Resource, Source, Url,
@@ -26,16 +27,17 @@ use hs_m3u8_core::{
 use rusqlite::Transaction;
 use tokio::sync::mpsc;
 
-use super::web::Claim;
+use super::web::{Claim, PluginResolved};
 use super::{Control, Ending, Event, Resolved, Run, RunningGuard, Shared, WebState, lock};
 use crate::intake::{self, Intake};
 use crate::page::{Check, Found};
 use crate::store::{self, NewPending};
-use crate::task::{Draft, DraftKind};
+use crate::task::{Draft, DraftKind, WebDraft};
 use crate::web::{Route, no_choice_reason, route};
 use crate::{
     Ask, CloudProvider, Error, Expected, Failure, FailureKind, MetadataProgress, OutputKind,
-    PageAsk, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, maybe_a_page, naming, torrent,
+    PageAsk, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, WebSpec, maybe_a_page, naming,
+    torrent,
 };
 
 /// 种子文件的链接最多取回多少字节：再大的不当种子，按普通文件下。
@@ -543,12 +545,11 @@ pub(super) fn hls_next(
     })
 }
 
-/// 把还没定下的任务 `task` 定下为文件任务的草稿：地址用任务原来的（重定向到的多为有时效的签名地址，续传时重新
-/// 跟随），文件名取服务器给的或重定向之后的地址里的；请求头照 `origin`（带着网页引擎的 Cookie 认出的），没有时照任务
-/// 自己的。
+/// 把还没定下的任务 `task` 定下为文件任务的草稿：地址与请求头照 `origin`（插件重定向到的地址，或带着网页引擎 Cookie
+/// 取到的地址），没有时照任务自己的；文件名取服务器给的或最终地址里的。
 fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Origin>) -> Draft {
     Draft {
-        url: task.spec.url.clone(),
+        url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
         headers: origin.map_or_else(
             || task.spec.headers.clone(),
             |origin| origin.headers.clone(),
@@ -563,12 +564,12 @@ fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Ori
 }
 
 /// 把还没定下的任务 `task` 定下为网页视频任务的草稿，画质为 `resolved` 里的第 `choice` 个（调用方已核对有）：地址用
-/// 解析器整理过的网页地址（短链接换成视频页：Cookie 按它的域名带，重新解析也不依赖短链接还在），请求头只带 Cookie。
+/// 插件整理过的网页地址（短链接换成视频页：Cookie 按它的域名带，重新解析也不依赖短链接还在），请求头只带 Cookie。
 fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -> Draft {
     let option = &resolved.choices[choice];
     let url = resolved
-        .info
-        .page
+        .media
+        .page_url
         .as_deref()
         .and_then(|page| hs_m3u8_core::Url::parse(page).ok())
         .filter(|page| matches!(page.scheme(), "http" | "https"))
@@ -583,15 +584,16 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
             .cloned()
             .collect(),
         folder,
-        kind: DraftKind::Web {
-            title: resolved.info.title.clone(),
-            extractor: resolved.info.extractor.clone(),
-            video_id: resolved.info.id.clone(),
+        kind: DraftKind::Web(Box::new(WebDraft {
+            plugin: resolved.plugin.clone(),
+            title: resolved.media.title.clone(),
+            extractor: resolved.media.source.clone(),
+            video_id: resolved.media.id.clone(),
             video: option.video.clone(),
             audio: option.audio.clone(),
             container: option.container,
             ext: option.ext.clone(),
-        },
+        })),
     }
 }
 
@@ -1141,6 +1143,9 @@ impl Shared {
                         "该网站的内容受 DRM 保护，无法下载",
                     ));
                 }
+                Claim::Broken(reason) => {
+                    return Err(Stop::failed(FailureKind::Plugin, reason));
+                }
                 Claim::Plugin(plugin) => {
                     return self.resolve(flow, &task, folder, &settings, plugin).await;
                 }
@@ -1164,7 +1169,7 @@ impl Shared {
                     Ok(hls_next(&task, probe, None, folder, &settings))
                 }
                 Ok(Resource::File(info)) => {
-                    self.file_or_torrent(flow, &task, info, &source, folder, &settings)
+                    self.file_or_torrent(flow, &task, info, None, folder, &settings)
                         .await
                 }
                 // 没有能问认领的：也许有插件支持这个网页，看解析组件
@@ -1232,17 +1237,26 @@ impl Shared {
         flow: &Flow,
         task: &Task,
         info: FileInfo,
-        source: &Source,
+        origin: Option<Origin>,
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
         if !maybe_torrent(&info) {
-            return self.file_next(flow, task, info, None, folder, settings);
+            return self.file_next(flow, task, info, origin, folder, settings);
         }
-        let fetched = match self.engine.fetch(source, TORRENT_LIMIT).await {
+        let mut source = Source::new(
+            origin
+                .as_ref()
+                .map_or_else(|| task.spec.url.clone(), |o| o.url.clone()),
+        );
+        source.http.headers = origin
+            .as_ref()
+            .map_or_else(|| task.spec.headers.clone(), |o| o.headers.clone());
+        source.http.proxy = settings.proxy.clone();
+        let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
             Ok(fetched) => fetched,
             Err(CoreError::ResponseTooLarge { .. }) => {
-                return self.file_next(flow, task, info, None, folder, settings);
+                return self.file_next(flow, task, info, origin, folder, settings);
             }
             Err(error) => return Err(Stop::Failed(Failure::of(&error))),
         };
@@ -1255,7 +1269,7 @@ impl Shared {
         .await
         .expect("读种子文件不会 panic，运行时关闭时本任务也一起丢弃");
         let Ok((resume, hash)) = parsed else {
-            return self.file_next(flow, task, info, None, folder, settings);
+            return self.file_next(flow, task, info, origin, folder, settings);
         };
         let id = flow.id;
         {
@@ -1306,10 +1320,10 @@ impl Shared {
         })
     }
 
-    /// 交给插件 `plugin` 解析网页（各分支见模块说明）：组件没装好、或解析时发现坏了的停下等用户同意安装（在装的
-    /// 等它装完）；解析出格式后选画质（只有一档、又不要先确认时直接定下），是直播的见 [`Shared::live_stream`]；要登录的
-    /// 开登录用的网页，登录好了带着新的 Cookie 再解析（见 [`Shared::login`]）；插件不支持这个网址、给的是播放列表、
-    /// 没有能下的格式或这个平台没有组件时转到网页里找流（[`Shared::in_page`]）。
+    /// 交给插件 `plugin` 解析网页（各分支见模块说明）：随附 `yt-dlp` 组件没装好、或解析时发现坏了的停下等用户同意安装
+    /// （在装的等它装完）；给出重定向的按 3.2 第 3 步处理；解析出格式后选画质（只有一档、又不要先确认时直接定下），
+    /// 是直播的见 [`Shared::live_stream`]；要登录的开登录用的网页，登录好了带着新的 Cookie 再解析（见 [`Shared::login`]）；
+    /// 插件不支持这个网址、给的是播放列表、没有能下的格式或这个平台没有组件时转到网页里找流（[`Shared::in_page`]）。
     async fn resolve(
         self: &Arc<Self>,
         flow: &Flow,
@@ -1319,7 +1333,7 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
-        // 组件此刻不能用（没装、坏了、在装）：回去等它，或停下等用户
+        let builtin = plugin == WebSpec::YT_DLP;
         let unusable = |shared: &Shared| {
             matches!(
                 *shared.web.state().borrow(),
@@ -1329,16 +1343,18 @@ impl Shared {
                     | WebState::Installing(_)
             )
         };
-        let resolved = loop {
-            match self.components(flow).await {
-                Components::Ready => {}
-                Components::Ask(state) => {
-                    return Ok(Next::ask(Asked::plain(Offer::Components(state))));
-                }
-                Components::Unavailable => {
-                    return self
-                        .in_page(flow, &task, folder, settings, not_media(), false)
-                        .await;
+        let output = loop {
+            if builtin {
+                match self.components(flow).await {
+                    Components::Ready => {}
+                    Components::Ask(state) => {
+                        return Ok(Next::ask(Asked::plain(Offer::Components(state))));
+                    }
+                    Components::Unavailable => {
+                        return self
+                            .in_page(flow, &task, folder, settings, not_media(), false)
+                            .await;
+                    }
                 }
             }
             self.step(
@@ -1347,57 +1363,74 @@ impl Shared {
                     plugin: plugin.clone(),
                 },
             );
-            let resolving = match self.resolving(task.spec.url.clone(), &task.spec.headers) {
+            let resolving = match self.resolving(&plugin, task.spec.url.clone(), &task.spec.headers)
+            {
                 Ok(resolving) => resolving,
-                Err(Error::WebNotReady) if unusable(self) => continue,
+                Err(Error::WebNotReady) if builtin && unusable(self) => continue,
                 Err(error) => return Err(Stop::of(&error)),
             };
             match resolving.await {
-                Ok(resolved) => break resolved,
-                Err(ExtractError::Unsupported(_)) => {
+                Ok(output) => break output,
+                Err(PluginError::Unsupported(_)) => {
                     return self
                         .in_page(flow, &task, folder, settings, not_media(), false)
                         .await;
                 }
-                Err(ExtractError::Broken(_)) if unusable(self) => {}
-                Err(error @ ExtractError::Login(_)) => {
-                    let failure = Failure::of_extract(&error);
+                Err(PluginError::Broken(_)) if builtin && unusable(self) => {}
+                Err(error @ PluginError::Login(_)) => {
+                    let failure =
+                        Failure::of_plugin(&error, settings.web_browser.as_ref(), builtin);
                     task = self.login(flow, &task, settings, failure, &plugin).await?;
                 }
-                Err(error) => return Err(Stop::Failed(Failure::of_extract(&error))),
+                Err(error) => {
+                    return Err(Stop::Failed(Failure::of_plugin(
+                        &error,
+                        settings.web_browser.as_ref(),
+                        builtin,
+                    )));
+                }
             }
         };
-        if let Some(entries) = &resolved.info.entries {
-            let failure = Failure {
-                kind: FailureKind::Unsupported,
-                message: format!(
-                    "暂不支持播放列表（{} 条），请粘贴其中单个视频的网页地址",
-                    entries.len()
-                ),
-            };
-            return self
-                .in_page(flow, &task, folder, settings, failure, false)
-                .await;
-        }
-        if matches!(resolved.info.live, Live::Now | Live::Processing) {
+
+        let resolved = match output {
+            PluginResolved::Entries(entries) => {
+                let failure = Failure {
+                    kind: FailureKind::Unsupported,
+                    message: format!(
+                        "暂不支持播放列表（{} 条），请粘贴其中单个视频的网页地址",
+                        entries.len()
+                    ),
+                };
+                return self
+                    .in_page(flow, &task, folder, settings, failure, false)
+                    .await;
+            }
+            PluginResolved::Redirect(redirect) => {
+                return self
+                    .follow_plugin_redirect(flow, &task, redirect, folder, settings)
+                    .await;
+            }
+            PluginResolved::Media(resolved) => *resolved,
+        };
+
+        if matches!(resolved.media.live, Live::Now | Live::Processing) {
             return self
                 .live_stream(flow, &task, &resolved, folder, settings)
                 .await;
         }
-        // 没有格式时解析已报错（网站说的原因）；有格式而都下不了的原因见 no_choice_reason
         if resolved.choices.is_empty() {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
                 message: format!(
                     "没有可下载的格式：{}",
-                    no_choice_reason(&resolved.info, resolved.freshness.as_ref())
+                    no_choice_reason(&resolved.media, resolved.freshness.as_ref())
                 ),
             };
             return self
                 .in_page(flow, &task, folder, settings, failure, false)
                 .await;
         }
-        self.rename(flow, &task, &resolved.info.title)?;
+        self.rename(flow, &task, &resolved.media.title)?;
         Ok(
             if resolved.choices.len() == 1 && !settings.confirm_before_start {
                 Next::Settle(Box::new(web_draft(&task, &resolved, 0, folder)))
@@ -1405,6 +1438,105 @@ impl Shared {
                 Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
             },
         )
+    }
+
+    /// 处理插件 `resolve` 返回的 `redirect`（仅放行 `http`、`https`、`magnet`，其余按插件故障报错）：
+    /// 磁力链接更新任务地址与信息哈希后转入种子流程；`http(s)` 地址合并附加请求头后按第 3 步直接探测。
+    async fn follow_plugin_redirect(
+        self: &Arc<Self>,
+        flow: &Flow,
+        task: &Task,
+        redirect: Redirect,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        let target = Url::parse(&redirect.url).map_err(|error| {
+            Stop::failed(
+                FailureKind::Plugin,
+                format!("插件返回的重定向地址无效（{}）：{error}", redirect.url),
+            )
+        })?;
+        if !matches!(target.scheme(), "http" | "https" | "magnet") {
+            return Err(Stop::failed(
+                FailureKind::Plugin,
+                format!("插件返回了不允许的重定向协议：{}", target.scheme()),
+            ));
+        }
+        for (name, value) in &redirect.headers {
+            check_option_header(name, value).map_err(|reason| {
+                Stop::failed(
+                    FailureKind::Plugin,
+                    format!("插件返回的请求头无效（{name}）：{reason}"),
+                )
+            })?;
+        }
+        if target.scheme() == "magnet" {
+            let info_hash = hs_dlx_torrent::magnet_id(target.as_str()).map_err(|error| {
+                Stop::failed(
+                    FailureKind::Plugin,
+                    format!("插件返回的磁力链接无效：{error}"),
+                )
+            })?;
+            let id = flow.id;
+            let updated = {
+                let mut store = lock(&self.store);
+                self.live(flow)?;
+                self.write_in(&mut store, |tx| {
+                    store::set_redirected_magnet(tx, id, &target, info_hash.as_str())?;
+                    store::get(tx, id)?.ok_or(Error::NotFound(id))
+                })
+                .map_err(|error| Stop::of(&error))?
+            };
+            self.events.send(Event::Changed {
+                task: Box::new(updated.clone()),
+            });
+            return self.torrent(flow, &updated, folder, settings).await;
+        }
+
+        let merged = merge_redirect_headers(&task.spec.headers, &redirect.headers);
+        self.step(flow, Step::Identifying);
+        let origin = Origin {
+            url: target.clone(),
+            headers: merged.clone(),
+            title: None,
+        };
+        let mut source = Source::new(target.clone());
+        source.http.headers.clone_from(&merged);
+        source.http.proxy = settings.proxy.clone();
+        match self.engine.identify(&source).await {
+            Ok(Resource::Playlist(probe)) => {
+                Ok(hls_next(task, probe, Some(origin), folder, settings))
+            }
+            Ok(Resource::File(info)) => {
+                self.file_or_torrent(flow, task, info, Some(origin), folder, settings)
+                    .await
+            }
+            Ok(Resource::Page { .. }) => {
+                let mut redirected = task.clone();
+                redirected.spec.url = target;
+                redirected.spec.headers = merged;
+                self.in_page(flow, &redirected, folder, settings, not_media(), false)
+                    .await
+            }
+            Err(error) if maybe_a_page(&error) => {
+                let mut redirected = task.clone();
+                redirected.spec.url = target;
+                redirected.spec.headers = merged;
+                self.in_page(
+                    flow,
+                    &redirected,
+                    folder,
+                    settings,
+                    Failure::of(&error),
+                    false,
+                )
+                .await
+            }
+            Err(error) => {
+                let is_direct = direct(&settings.proxy, &target);
+                Err(Stop::Failed(Failure::of_identify(&error, is_direct)))
+            }
+        }
     }
 
     /// 插件解析出的是直播（正在播，或回放还在处理）：取它交给自己的引擎的 HLS 格式（[`live_format`]），带着格式的
@@ -1417,7 +1549,7 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        let Some(format) = live_format(&resolved.info.formats) else {
+        let Some(format) = live_format(&resolved.media.formats) else {
             let failure = Failure {
                 kind: FailureKind::Unsupported,
                 message: "直播没有 HLS 格式".to_owned(),
@@ -1443,8 +1575,8 @@ impl Shared {
             .probe(&source)
             .await
             .map_err(|error| Stop::Failed(Failure::of(&error)))?;
-        self.rename(flow, task, &resolved.info.title)?;
-        let title = naming::clean_title(&resolved.info.title);
+        self.rename(flow, task, &resolved.media.title)?;
+        let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {
             url,
             headers,
@@ -1581,6 +1713,25 @@ impl Shared {
         }
         Ok(task)
     }
+}
+
+/// 将插件重定向给出的请求头并入任务原有的请求头（同名项不区分大小写替换为插件给出的新值）。
+fn merge_redirect_headers(
+    base: &[(String, String)],
+    added: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged = base.to_vec();
+    for (name, value) in added {
+        if let Some((_, existing)) = merged
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            existing.clone_from(value);
+        } else {
+            merged.push((name.clone(), value.clone()));
+        }
+    }
+    merged
 }
 
 /// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报

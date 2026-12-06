@@ -69,19 +69,25 @@ pub(crate) enum DraftKind {
     },
     /// 云离线：[`Draft::url`] 为磁力链接，没有请求头；开始后提交给网盘（要先登录），网盘下完后取回全部文件
     Cloud { provider: CloudProvider },
-    /// 网页视频（yt-dlp 解析）：[`Draft::url`] 为网页地址，请求头只能有 Cookie（解析与下载时带上）
-    Web {
-        /// 解析出的标题：任务的标题与输出的主名照它取
-        title: String,
-        /// 解析器与视频编号（见 [`crate::ytdlp::Info`]）
-        extractor: String,
-        video_id: String,
-        /// 选中的画质（[`crate::web::Choice`] 里的）：视频与另配的音频的格式、合并后的容器与扩展名
-        video: Option<hs_dlx_ytdlp::FormatKey>,
-        audio: Option<hs_dlx_ytdlp::FormatKey>,
-        container: crate::web::Container,
-        ext: String,
-    },
+    /// 网页视频（插件解析）：[`Draft::url`] 为网页地址，请求头只能有 Cookie（解析与下载时带上）
+    Web(Box<WebDraft>),
+}
+
+/// 网页视频任务的定稿内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WebDraft {
+    /// 解析它的插件编号（如 [`WebSpec::YT_DLP`]）
+    pub plugin: String,
+    /// 解析出的标题：任务的标题与输出的主名照它取
+    pub title: String,
+    /// 来源站点标识与视频编号（见 [`hs_dlx_plugin::Media`]）
+    pub extractor: String,
+    pub video_id: String,
+    /// 选中的画质（[`crate::web::Choice`] 里的）：视频与另配的音频的格式、合并后的容器与扩展名
+    pub video: Option<hs_dlx_plugin::FormatKey>,
+    pub audio: Option<hs_dlx_plugin::FormatKey>,
+    pub container: crate::web::Container,
+    pub ext: String,
 }
 
 /// 新建任务时给定的内容，续传与续录照它重建请求；之后只有请求头可在任务停着时改（[`crate::Handle::set_headers`]）。
@@ -171,9 +177,9 @@ pub struct WebSpec {
     /// 视频在这个网站上的编号
     pub video_id: String,
     /// 视频的格式（重新解析后按它认出同一个）；只要音频时为 None
-    pub video: Option<hs_dlx_ytdlp::FormatKey>,
+    pub video: Option<hs_dlx_plugin::FormatKey>,
     /// 另配的音频（或只要音频时那一路）的格式；视频自带音频时为 None。`video` 与 `audio` 至少有一个
-    pub audio: Option<hs_dlx_ytdlp::FormatKey>,
+    pub audio: Option<hs_dlx_plugin::FormatKey>,
     pub container: crate::web::Container,
     /// 输出：以文件名结尾的绝对路径
     pub path: PathBuf,

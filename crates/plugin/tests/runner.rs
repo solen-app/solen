@@ -1,0 +1,870 @@
+//! `Runner` 进程池生命周期、并发与快速槽隔离、`download` 进度与续传、以及 `plugins/example` 与 `plugins/yt-dlp`
+//! 全量认领测试集（~5800 条 `_TESTS` 网址）核对。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::routing::get;
+use hs_dlx_plugin::conformance::{CheckOptions, CheckReport, run_check};
+use hs_dlx_plugin::{
+    ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern,
+    LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest, Runner, RunnerConfig,
+    RuntimeKind, Track, WORKERS,
+};
+use hs_m3u8_core::{CancellationToken, Proxy, Url};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn dev_python() -> PathBuf {
+    let venv = workspace_root().join(".venv");
+    let candidate = if cfg!(windows) {
+        venv.join("Scripts/python.exe")
+    } else {
+        venv.join("bin/python")
+    };
+    assert!(
+        candidate.is_file(),
+        "缺少 {}，请先运行 uv sync",
+        candidate.display()
+    );
+    candidate
+}
+
+fn dev_site_packages() -> PathBuf {
+    let venv = workspace_root().join(".venv");
+    if cfg!(windows) {
+        return venv.join("Lib/site-packages");
+    }
+    std::fs::read_dir(venv.join("lib"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("python3")
+        })
+        .unwrap()
+        .join("site-packages")
+}
+
+fn test_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("plugin-runner")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn quickjs_for_test(dir: &Path) -> PathBuf {
+    let dist = workspace_root()
+        .join("third_party/runtime/dist")
+        .join(if cfg!(windows) { "qjs.exe" } else { "qjs" });
+    if dist.is_file() {
+        return dist;
+    }
+    let stub = dir.join("qjs");
+    std::fs::write(
+        &stub,
+        b"#!/bin/sh\n[ \"$1\" = --help ] && echo 'QuickJS-ng version 0.18.0' || echo 42\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stub
+}
+
+fn make_runner(
+    plugin_dir: &Path,
+    work_dir: &Path,
+    site_dir: Option<PathBuf>,
+    timeout: Duration,
+) -> Runner {
+    let loaded = LoadedPlugin::load(plugin_dir).unwrap();
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(RuntimeKind::Python, dev_python());
+    if loaded.manifest.runtimes.contains(&RuntimeKind::QuickJs) {
+        runtimes.insert(RuntimeKind::QuickJs, quickjs_for_test(work_dir));
+    }
+    Runner::new(RunnerConfig {
+        plugin: loaded,
+        runtimes,
+        site_dir,
+        data_dir: work_dir.join("data"),
+        cache_dir: work_dir.join("cache"),
+        sdk_dir: work_dir.join("sdk"),
+        settings: BTreeMap::new(),
+        timeout,
+    })
+}
+
+/// 写出一个自定义测试插件：支持慢速 `resolve`（用于验证超时、取消与并发槽上限）以及快速 `claim` / `options`。
+fn write_slow_plugin(dir: &Path) -> PathBuf {
+    let pdir = dir.join("slow-plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        r#"{
+  "protocol": 1,
+  "id": "slow",
+  "name": "Slow Test Plugin",
+  "version": "1.0.0",
+  "entry": "main.py",
+  "ops": ["resolve", "claim", "options"],
+  "runtimes": ["python"],
+  "settings": [
+    { "key": "mode", "title": "模式", "type": "choice", "default": "fast" }
+  ],
+  "claims": [
+    { "hosts": ["slow.test"], "ask": true }
+  ]
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("main.py"),
+        r#"import os
+import time
+import urllib.parse
+from pathlib import Path
+from hs_dlx_plugin import Plugin
+
+plugin = Plugin("slow", "1.0.0")
+
+@plugin.on("claim")
+def on_claim(_ctx, req):
+    url = str(req.get("url") or "")
+    return {"claim": "claim" if "/ok/" in url else "none"}
+
+@plugin.on("options")
+def on_options(_ctx, _req):
+    return {"options": [{"value": "fast", "label": "快速", "enabled": True, "reason": None}]}
+
+@plugin.on("resolve")
+def on_resolve(ctx, req):
+    url = str(req.get("url") or "")
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    ctx.stage("resolving")
+    marker = q.get("marker", [""])[0]
+    if marker:
+        Path(marker).write_text(str(os.getpid()), encoding="utf-8")
+    sleep_s = float(q.get("sleep", ["0"])[0])
+    if sleep_s > 0:
+        time.sleep(sleep_s)
+    return {
+        "media": {
+            "id": str(os.getpid()),
+            "title": "ok",
+            "formats": [
+                {
+                    "id": "f1",
+                    "url": "https://slow.test/f.mp4",
+                    "protocol": "http",
+                    "ext": "mp4",
+                    "video": "avc1",
+                    "audio": "mp4a",
+                }
+            ],
+        }
+    }
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    pdir
+}
+
+/// 当全部 `WORKERS`（2 个）常驻 `resolve` 槽位均被慢请求占满时，`claim` 与 `options` 走独立快速槽立即返回，不被阻塞；
+/// 取消或超时的 `resolve` 自动销毁旧进程并在后续请求重起新进程。
+#[tokio::test(flavor = "multi_thread")]
+async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
+    let dir = test_dir("quick-and-timeout");
+    let plugin_dir = write_slow_plugin(&dir);
+    let runner = Arc::new(make_runner(
+        &plugin_dir,
+        &dir,
+        None,
+        Duration::from_secs(30),
+    ));
+
+    let occupy_cancel = CancellationToken::new();
+    let mut handles = Vec::new();
+    let mut markers = Vec::new();
+    for i in 0..WORKERS {
+        let marker = dir.join(format!("worker-{i}.pid"));
+        markers.push(marker.clone());
+        let r = runner.clone();
+        let c = occupy_cancel.clone();
+        handles.push(tokio::spawn(async move {
+            let url = Url::parse(&format!(
+                "https://slow.test/ok/{i}?sleep=30&marker={}",
+                marker.display()
+            ))
+            .unwrap();
+            let req = ResolveRequest {
+                url,
+                cookies: Vec::new(),
+                expected_id: None,
+            };
+            r.resolve(&req, &Proxy::Direct, &c).await
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !markers.iter().all(|m| m.is_file()) {
+            if let Some(idx) = handles
+                .iter()
+                .position(tokio::task::JoinHandle::is_finished)
+            {
+                let early = handles.swap_remove(idx).await.unwrap();
+                panic!("占槽 resolve 提前退出：{early:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("等待两个常驻 resolve 进程启动超时");
+
+    // 两个 resolve 进程都在运行中，此时调 claim 与 options 走快速槽立即完成
+    let cancel = CancellationToken::new();
+    let claim_ans = tokio::time::timeout(
+        Duration::from_secs(5),
+        runner.claim(&Url::parse("https://slow.test/ok/1").unwrap(), &cancel),
+    )
+    .await
+    .expect("claim 不应被慢 resolve 阻塞")
+    .unwrap();
+    assert_eq!(claim_ans, ClaimAnswer::Claim);
+
+    let opts = tokio::time::timeout(Duration::from_secs(5), runner.options("mode", &cancel))
+        .await
+        .expect("options 不应被慢 resolve 阻塞")
+        .unwrap();
+    assert_eq!(opts.len(), 1);
+    assert_eq!(opts[0].value, "fast");
+
+    // 取消两个慢请求，旧进程被销毁
+    occupy_cancel.cancel();
+    for h in handles {
+        let res = h.await.unwrap();
+        assert!(matches!(res, Err(PluginError::Cancelled)), "{res:?}");
+    }
+    runner.stop_workers().await;
+
+    // 单请求超时：1 秒超时返回 TimedOut(1)，随后新请求自动拉起健康进程完成解析
+    let short_runner = make_runner(&plugin_dir, &dir, None, Duration::from_secs(1));
+    let slow_req = ResolveRequest {
+        url: Url::parse("https://slow.test/ok/slow?sleep=10").unwrap(),
+        cookies: Vec::new(),
+        expected_id: None,
+    };
+    let timed_out = short_runner
+        .resolve(&slow_req, &Proxy::Direct, &cancel)
+        .await;
+    assert!(
+        matches!(timed_out, Err(PluginError::TimedOut(1))),
+        "{timed_out:?}"
+    );
+
+    let fast_req = ResolveRequest {
+        url: Url::parse("https://slow.test/ok/fast?sleep=0").unwrap(),
+        cookies: Vec::new(),
+        expected_id: None,
+    };
+    let out = short_runner
+        .resolve(&fast_req, &Proxy::Direct, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(out, ResolveOutput::Media(_)));
+
+    short_runner.wait_idle().await;
+    // wait_idle 关闭名额后，新请求返回 Replacing
+    let after_close = short_runner
+        .resolve(&fast_req, &Proxy::Direct, &cancel)
+        .await;
+    assert!(matches!(after_close, Err(PluginError::Replacing)));
+    short_runner.stop_workers().await;
+}
+
+/// 示例插件经 `Runner` 完整跑通一致性核对、`resolve`（媒体/重定向/播放列表）与 `download`（含进度回调与格式变化报错）。
+#[tokio::test(flavor = "multi_thread")]
+async fn example_plugin_conformance_resolve_and_download() {
+    let dir = test_dir("example");
+    let example_dir = workspace_root().join("plugins/example");
+
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(RuntimeKind::Python, dev_python());
+    let report = run_check(&CheckOptions {
+        plugin_dir: example_dir.clone(),
+        runtimes,
+        site_dir: None,
+        claims_tests: None,
+        max_ask: Some(5),
+        static_claims_only: false,
+        timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.plugin_id, "example");
+    assert_eq!(report.tested_urls, 9);
+    assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
+
+    let payload = b"0123456789abcdef".repeat(2048);
+    let body = payload.clone();
+    let app = axum::Router::new().route("/media.mp4", get(move || async move { body.clone() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream_url = format!("http://{}/media.mp4", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let runner = make_runner(&example_dir, &dir, None, Duration::from_secs(30));
+    let page_url = Url::parse(&format!(
+        "https://example.test/v/demo1?by=plugin&src={}",
+        stream_url
+    ))
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let out = runner
+        .resolve(
+            &ResolveRequest {
+                url: page_url.clone(),
+                cookies: Vec::new(),
+                expected_id: None,
+            },
+            &Proxy::Direct,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let ResolveOutput::Media(media) = out else {
+        panic!("预期返回 Media：{out:?}");
+    };
+    assert_eq!(media.id, "demo1");
+    assert_eq!(media.formats.len(), 1);
+    let key = media.formats[0].key();
+
+    let out_file = dir.join("downloads/demo1.mp4");
+    std::fs::create_dir_all(out_file.parent().unwrap()).unwrap();
+    let progress_calls = AtomicUsize::new(0);
+    runner
+        .download(
+            &DownloadRequest {
+                url: page_url.clone(),
+                cookies: Vec::new(),
+            },
+            &key,
+            &out_file,
+            &Proxy::Direct,
+            &|_bytes, _total| {
+                progress_calls.fetch_add(1, Ordering::SeqCst);
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(progress_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(std::fs::read(&out_file).unwrap(), payload);
+
+    // 格式编号不匹配时报 Changed
+    let bad_key = FormatKey {
+        id: "missing".to_owned(),
+        ext: Some("mp4".to_owned()),
+        video: Track::Absent,
+        audio: Track::Absent,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let err = runner
+        .download(
+            &DownloadRequest {
+                url: page_url,
+                cookies: Vec::new(),
+            },
+            &bad_key,
+            &dir.join("downloads/other.mp4"),
+            &Proxy::Direct,
+            &|_, _| {},
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PluginError::Changed(_)), "{err:?}");
+    runner.stop_workers().await;
+}
+
+/// 缺失运行时可执行文件时，`Runner` 直接返回 `PluginError::Broken`。
+#[tokio::test]
+async fn missing_runtime_binary_reports_broken() {
+    let dir = test_dir("missing-runtime");
+    let loaded = LoadedPlugin::load(&workspace_root().join("plugins/example")).unwrap();
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(RuntimeKind::Python, dir.join("no-such-python"));
+    let runner = Runner::new(RunnerConfig {
+        plugin: loaded,
+        runtimes,
+        site_dir: None,
+        data_dir: dir.join("data"),
+        cache_dir: dir.join("cache"),
+        sdk_dir: dir.join("sdk"),
+        settings: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+    });
+    let err = runner
+        .hello_check(&CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PluginError::Broken(_)), "{err:?}");
+}
+
+/// 对 `plugins/yt-dlp/claims.json` 用真实已装 `yt-dlp` 的全部 `_TESTS` 测试网址（约 5800 条）逐个比对：
+/// 断言零不一致，且标 `ask: true` 的规则不超过 20 条。
+#[tokio::test(flavor = "multi_thread")]
+async fn ytdlp_claims_match_all_upstream_extractor_test_urls() {
+    let dir = test_dir("ytdlp-all-tests");
+    let python = dev_python();
+    let ytdlp_plugin = workspace_root().join("plugins/yt-dlp");
+    let tests_json = dir.join("claims.tests.json");
+
+    let dump_script = format!(
+        "import json, sys; sys.path.insert(0, {:?}); sys.path.insert(0, {:?}); import build; \
+         _, cases, _ = build.collect_extractors(); \
+         open({:?}, 'w', encoding='utf-8').write(json.dumps(cases))",
+        dev_site_packages().to_string_lossy(),
+        ytdlp_plugin.to_string_lossy(),
+        tests_json.to_string_lossy()
+    );
+    let ok = tokio::process::Command::new(&python)
+        .args(["-I", "-X", "utf8", "-c", &dump_script])
+        .status()
+        .await
+        .unwrap();
+    assert!(ok.success(), "导出 yt-dlp _TESTS 失败");
+
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(RuntimeKind::Python, python);
+    runtimes.insert(RuntimeKind::QuickJs, quickjs_for_test(&dir));
+
+    let report = run_check(&CheckOptions {
+        plugin_dir: ytdlp_plugin,
+        runtimes,
+        site_dir: Some(dev_site_packages()),
+        claims_tests: Some(tests_json),
+        max_ask: Some(20),
+        static_claims_only: false,
+        timeout: Duration::from_secs(30),
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        report.tested_urls > 5000,
+        "预期至少 5000 条测试网址，实际 {}",
+        report.tested_urls
+    );
+    assert_eq!(
+        report.mismatches,
+        Vec::new(),
+        "发现不一致的认领规则：{:?}",
+        report.mismatches
+    );
+    assert!(
+        report.ask_rules <= 20,
+        "ask 规则数过多：{}",
+        report.ask_rules
+    );
+}
+
+/// 真实运行 `plugin-check` 命令行工具：验证默认输出、`--json`、`--static-claims`、`--max-ask` 超限、认领不一致与非法参数退出码。
+#[test]
+fn plugin_check_cli_verifies_example_and_flags_mismatches_and_bad_args() {
+    let bin = env!("CARGO_BIN_EXE_plugin-check");
+    let python = dev_python();
+    let example_dir = workspace_root().join("plugins/example");
+    let dir = test_dir("cli-check");
+    let qjs = quickjs_for_test(&dir);
+
+    let ok_text = std::process::Command::new(bin)
+        .arg(&example_dir)
+        .arg("--python")
+        .arg(&python)
+        .arg("--quickjs")
+        .arg(&qjs)
+        .output()
+        .unwrap();
+    assert!(
+        ok_text.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_text.stdout);
+    assert!(stdout.contains("插件 example 1.0.0"), "stdout: {stdout}");
+
+    let ok_json = std::process::Command::new(bin)
+        .arg(&example_dir)
+        .arg("--python")
+        .arg(&python)
+        .arg("--max-ask")
+        .arg("5")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(ok_json.status.success());
+    let parsed: CheckReport = serde_json::from_slice(&ok_json.stdout).unwrap();
+    assert_eq!(parsed.plugin_id, "example");
+    assert!(parsed.mismatches.is_empty());
+
+    let static_json = std::process::Command::new(bin)
+        .arg(&example_dir)
+        .arg("--python")
+        .arg(&python)
+        .arg("--static-claims")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(static_json.status.code(), Some(1));
+    let static_report: CheckReport = serde_json::from_slice(&static_json.stdout).unwrap();
+    assert_eq!(static_report.asked_urls, 0);
+    assert!(!static_report.mismatches.is_empty());
+
+    let over_ask = std::process::Command::new(bin)
+        .arg(&example_dir)
+        .arg("--python")
+        .arg(&python)
+        .arg("--max-ask")
+        .arg("0")
+        .output()
+        .unwrap();
+    assert_eq!(over_ask.status.code(), Some(1));
+
+    let bad_tests = dir.join("mismatch.tests.json");
+    std::fs::write(
+        &bad_tests,
+        r#"[
+            { "url": "https://example.test/about", "expect": "drm" },
+            { "url": "not a valid url", "expect": "claim" }
+        ]"#,
+    )
+    .unwrap();
+    let mismatch = std::process::Command::new(bin)
+        .arg(&example_dir)
+        .arg("--python")
+        .arg(&python)
+        .arg("--claims-tests")
+        .arg(&bad_tests)
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("不一致"));
+
+    let empty_args = std::process::Command::new(bin).output().unwrap();
+    assert_eq!(empty_args.status.code(), Some(2));
+    let bad_flag = std::process::Command::new(bin)
+        .arg("--no-such-flag")
+        .output()
+        .unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+    let bad_max = std::process::Command::new(bin)
+        .args(["plugins/example", "--max-ask", "abc"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_max.status.code(), Some(2));
+}
+
+/// 清单与外置认领文件的写入侧校验：覆盖五种设置项默认值合并、`follow` 包名规范化、以及各类非法字段拒绝。
+#[test]
+fn manifest_validation_and_effective_settings_enforce_contracts() {
+    let dir = test_dir("manifest-contracts");
+    let pdir = dir.join("full");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("main.py"), "pass\n").unwrap();
+    std::fs::write(
+        pdir.join("claims.json"),
+        r#"[
+            { "hosts": ["example.com"], "refuse": "drm" },
+            { "any_host": true, "pattern": "^https://[^/]+/watch/\\d+" }
+        ]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "full_plugin-1",
+            "name": "完整清单测试",
+            "version": "1.2.0+2026.11",
+            "description": "测试全部设置种类与外置认领",
+            "author": "solen",
+            "entry": "main.py",
+            "ops": ["resolve", "options"],
+            "runtimes": ["python", "quickjs"],
+            "permissions": ["any-host", "browser-cookies"],
+            "requires": ["yt-dlp[default,curl-cffi]>=2026.1"],
+            "channels": { "stable": { "prerelease": false }, "nightly": { "prerelease": true } },
+            "build": "build.py",
+            "follow": "yt_dlp",
+            "claims": "claims.json",
+            "settings": [
+                { "key": "api_base", "title": "接口地址", "type": "string", "default": "https://a" },
+                { "key": "token", "title": "访问令牌", "type": "secret" },
+                { "key": "fast", "title": "快速模式", "type": "bool", "default": true },
+                {
+                    "key": "fmt",
+                    "title": "偏好容器",
+                    "type": "enum",
+                    "default": "mp4",
+                    "options": [
+                        { "value": "mp4", "label": "MP4" },
+                        { "value": "mkv", "label": "MKV" }
+                    ]
+                },
+                { "key": "browser", "title": "浏览器", "type": "choice" }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let loaded = LoadedPlugin::load(&pdir).unwrap();
+    assert_eq!(loaded.rules.len(), 2);
+    assert!(loaded.entry_path().ends_with("main.py"));
+
+    let mut stored = BTreeMap::new();
+    stored.insert("token".to_owned(), serde_json::json!("sec-1"));
+    stored.insert("stale_key".to_owned(), serde_json::json!(123));
+    let eff = loaded.manifest.effective_settings(&stored);
+    assert_eq!(eff.len(), 5);
+    assert_eq!(eff["api_base"], serde_json::json!("https://a"));
+    assert_eq!(eff["token"], serde_json::json!("sec-1"));
+    assert_eq!(eff["fast"], serde_json::json!(true));
+    assert_eq!(eff["fmt"], serde_json::json!("mp4"));
+    assert_eq!(eff["browser"], serde_json::json!(""));
+
+    let invalid_cases = [
+        r#"{"protocol":2,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"]}"#,
+        r#"{"protocol":1,"id":"BadUpper","name":"A","version":"1.0","entry":"m.py","ops":["resolve"]}"#,
+        r#"{"protocol":1,"id":"a","name":" ","version":"1.0","entry":"m.py","ops":["resolve"]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0/bad","entry":"m.py","ops":["resolve"]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.sh","ops":["resolve"]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":[]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve","resolve"]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"],"runtimes":["quickjs"]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"],"follow":"missing"}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"],"settings":[{"key":"k","title":"T","type":"enum","default":"x","options":[{"value":"y","label":"Y"}]}]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"],"settings":[{"key":"k","title":"T","type":"bool"},{"key":"k","title":"T2","type":"bool"}]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"],"permissions":["any-host"],"claims":[{"any_host":true,"hosts":["x.com"],"pattern":"^https://"}]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["resolve"],"claims":[{"hosts":[]}]}"#,
+        r#"{"protocol":1,"id":"a","name":"A","version":"1.0","entry":"m.py","ops":["claim"],"claims":[{"hosts":["x.com"]}]}"#,
+    ];
+    for (idx, raw) in invalid_cases.iter().enumerate() {
+        assert!(
+            Manifest::parse_json(raw).is_err(),
+            "第 {idx} 条非法清单未被拒绝：{raw}"
+        );
+    }
+    assert!(HostPattern::parse("*.127.0.0.1").is_err());
+    assert!(HostPattern::parse("*.[::1]").is_err());
+    assert!(HostPattern::parse("").is_err());
+}
+
+/// 真实插件子进程故障与协议错误映射：`hello` 自检失败/身份不符、请求期崩溃带 stderr、非 JSON 输出、协议归类错误（直连与代理）以及重定向/列表输出。
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_faults_and_error_kinds_translate_cleanly() {
+    let dir = test_dir("worker-faults");
+    let cancel = CancellationToken::new();
+
+    // 1. hello 自检抛错或返回身份不匹配 -> PluginError::Broken
+    let bad_hello_dir = dir.join("bad-hello");
+    std::fs::create_dir_all(&bad_hello_dir).unwrap();
+    std::fs::write(
+        bad_hello_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1, "id": "badhello", "name": "Bad", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bad_hello_dir.join("main.py"),
+        r#"from hs_dlx_plugin import Plugin, fail
+plugin = Plugin("wrong-id", "1.0.0")
+@plugin.on("resolve")
+def r(_c, _q): return {}
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    let bad_runner = make_runner(
+        &bad_hello_dir,
+        &dir.join("bh"),
+        None,
+        Duration::from_secs(5),
+    );
+    let hello_err = bad_runner.hello_check(&cancel).await.unwrap_err();
+    assert!(matches!(hello_err, PluginError::Broken(_)), "{hello_err:?}");
+
+    // 2. 运行期各种分支：崩溃（带 stderr）、非 JSON 行、cookies/reset 错误、redirect 与 entries、未声明操作
+    let fault_dir = dir.join("faulty");
+    std::fs::create_dir_all(&fault_dir).unwrap();
+    std::fs::write(
+        fault_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1, "id": "faulty", "name": "Faulty", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fault_dir.join("main.py"),
+        r#"import os, sys
+from hs_dlx_plugin import Plugin, fail
+
+plugin = Plugin("faulty", "1.0.0")
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    url = str(req.get("url") or "")
+    if "/crash" in url:
+        sys.stderr.write("fatal-worker-boom\n")
+        sys.stderr.flush()
+        os._exit(2)
+    if "/garbage" in url:
+        os.write(1, b"not-json-at-all\n")
+        os._exit(0)
+    if "/cookies" in url:
+        fail("cookies", "数据库已锁", reason="locked")
+    if "/reset" in url:
+        fail("reset", "连接被重置")
+    if "/redirect" in url:
+        return {"redirect": {"url": "https://cdn.test/v.m3u8", "headers": {"Referer": "https://faulty.test/"}}}
+    if "/entries" in url:
+        return {"entries": [{"url": "https://faulty.test/1", "id": "1", "title": "P1", "duration": 12.5}]}
+    fail("login", "需要登录")
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+
+    let runner = make_runner(&fault_dir, &dir.join("f"), None, Duration::from_secs(10));
+    let call = |path: &str, proxy: Proxy| {
+        let r = &runner;
+        let c = &cancel;
+        let url = Url::parse(&format!("https://faulty.test{path}")).unwrap();
+        async move {
+            r.resolve(
+                &ResolveRequest {
+                    url,
+                    cookies: Vec::new(),
+                    expected_id: None,
+                },
+                &proxy,
+                c,
+            )
+            .await
+        }
+    };
+
+    let crashed = call("/crash", Proxy::Direct).await.unwrap_err();
+    match crashed {
+        PluginError::Crashed(msg) => assert!(msg.contains("fatal-worker-boom"), "{msg}"),
+        other => panic!("预期 Crashed：{other:?}"),
+    }
+
+    // 崩溃后下一次调用自动重起新进程并正常返回协议结果
+    let garbage = call("/garbage", Proxy::Direct).await.unwrap_err();
+    assert!(matches!(garbage, PluginError::Crashed(_)), "{garbage:?}");
+
+    let cookie_err = call("/cookies", Proxy::Direct).await.unwrap_err();
+    assert!(
+        matches!(
+            cookie_err,
+            PluginError::Cookies {
+                reason: CookieReason::Locked,
+                ..
+            }
+        ),
+        "{cookie_err:?}"
+    );
+
+    let reset_direct = call("/reset", Proxy::Direct).await.unwrap_err();
+    assert!(
+        matches!(
+            reset_direct,
+            PluginError::Connection {
+                fault: ConnectionFault::Reset,
+                direct: true,
+                ..
+            }
+        ),
+        "{reset_direct:?}"
+    );
+
+    let via_proxy = Proxy::Url(Url::parse("http://127.0.0.1:7890").unwrap());
+    let reset_proxied = call("/reset", via_proxy).await.unwrap_err();
+    assert!(
+        matches!(
+            reset_proxied,
+            PluginError::Connection {
+                fault: ConnectionFault::Reset,
+                direct: false,
+                ..
+            }
+        ),
+        "{reset_proxied:?}"
+    );
+
+    let redir = call("/redirect", Proxy::Direct).await.unwrap();
+    assert!(matches!(redir, ResolveOutput::Redirect(_)), "{redir:?}");
+
+    let entries = call("/entries", Proxy::Direct).await.unwrap();
+    assert!(
+        matches!(entries, ResolveOutput::Entries(ref list) if list.len() == 1),
+        "{entries:?}"
+    );
+
+    let login = call("/login", Proxy::Direct).await.unwrap_err();
+    assert!(matches!(login, PluginError::Login(_)), "{login:?}");
+
+    // 未声明 download 操作时直接报 Unsupported
+    let dummy_key = FormatKey {
+        id: "1".to_owned(),
+        ext: None,
+        video: Track::Unknown,
+        audio: Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let dl_err = runner
+        .download(
+            &DownloadRequest {
+                url: Url::parse("https://faulty.test/v").unwrap(),
+                cookies: Vec::new(),
+            },
+            &dummy_key,
+            &dir.join("out.mp4"),
+            &Proxy::Direct,
+            &|_, _| {},
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(dl_err, PluginError::Unsupported(_)), "{dl_err:?}");
+    runner.stop_workers().await;
+}

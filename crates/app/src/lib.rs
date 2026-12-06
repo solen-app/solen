@@ -29,6 +29,7 @@ pub use error::Error;
 pub use failure::{Failure, FailureKind, maybe_a_page};
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use hs_dlx_cloud::pikpak;
+pub use hs_dlx_plugin as plugin;
 pub use hs_dlx_ytdlp as ytdlp;
 pub use intake::{Intake, Rejected};
 pub use naming::{file_name, task_title, title_of};

@@ -1,6 +1,7 @@
-//! 任务失败的种类：把核心的错误与网页视频的解析错误翻译成界面要分开处理的几类，随失败的状态存进存储。
+//! 任务失败的种类：把核心的错误与插件协议的错误翻译成界面要分开处理的几类，随失败的状态存进存储。
 
-use hs_dlx_ytdlp::{ConnectionFault, ExtractError};
+use hs_dlx_plugin::{ConnectionFault, CookieReason, PluginError};
+use hs_dlx_ytdlp::CookieSource;
 use hs_m3u8_core::remux::Error as RemuxError;
 use hs_m3u8_core::{
     Error as CoreError, FetchFailure, HttpErrorKind, RefreshReason, StallReason, Unsupported,
@@ -24,18 +25,26 @@ impl Failure {
         }
     }
 
-    /// 网页视频解析（或交回 yt-dlp 下载）报的错误；连接失败认得出细类的按走的是直连还是代理写说明。
-    pub fn of_extract(error: &ExtractError) -> Failure {
+    /// 插件解析或代下报的错误：`cookie_source` 用于生成面向具体浏览器与资料的提示，`builtin_components` 区分随附的 `yt-dlp`
+    /// 组件（报 [`FailureKind::WebComponents`]）与一般插件（报 [`FailureKind::Plugin`]）。
+    pub fn of_plugin(
+        error: &PluginError,
+        cookie_source: Option<&CookieSource>,
+        builtin_components: bool,
+    ) -> Failure {
         let message = match error {
-            ExtractError::Connection {
+            PluginError::Connection {
                 fault,
                 direct,
                 detail,
             } => Connection::from(*fault).explain(*direct, detail),
+            PluginError::Cookies { reason, message } => {
+                cookie_trouble(*reason, cookie_source, message)
+            }
             _ => error.to_string(),
         };
         Failure {
-            kind: FailureKind::of_extract(error),
+            kind: FailureKind::of_plugin(error, builtin_components),
             message,
         }
     }
@@ -59,6 +68,41 @@ impl Failure {
             kind: failure.kind,
             message: fault.explain(direct, &failure.message),
         }
+    }
+}
+
+/// 按 [`CookieReason`] 与可选的浏览器选择组装面向用户的 Cookie 读取失败说明。
+fn cookie_trouble(reason: CookieReason, source: Option<&CookieSource>, raw: &str) -> String {
+    let Some(source) = source else {
+        return raw.to_owned();
+    };
+    let name = source.browser.label();
+    let target = match &source.profile {
+        Some(dir) => format!("{name}（资料 {}）", dir.display()),
+        None => name.to_owned(),
+    };
+    match reason {
+        CookieReason::Missing => {
+            format!("未找到 {target} 的 Cookie 数据，请确认已用该浏览器打开过网站")
+        }
+        CookieReason::Denied if cfg!(target_os = "macos") => format!(
+            "系统未允许读取 {name} 的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试"
+        ),
+        CookieReason::Denied => format!("没有权限读取 {target} 的数据目录（{raw}）"),
+        CookieReason::Keychain => format!(
+            "未能取得解密 {name} Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试"
+        ),
+        CookieReason::Keyring => format!("未能从系统密钥环取得解密 {name} Cookie 的密钥（{raw}）"),
+        CookieReason::Encrypted => format!(
+            "Windows 上的 {name} 使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录"
+        ),
+        CookieReason::Locked => {
+            format!("{target} 的 Cookie 数据库正被占用，请先关闭 {name} 后重试")
+        }
+        CookieReason::Stalled => format!(
+            "等待系统授权读取 {name} 的 Cookie 超时：请查看是否有被遮挡的钥匙串或密钥环授权窗口，处理后重试"
+        ),
+        CookieReason::Other => raw.to_owned(),
     }
 }
 
@@ -287,30 +331,40 @@ impl FailureKind {
         }
     }
 
-    /// 网页视频解析（或交回 yt-dlp 下载）报的错误。取消算其余：任务里的取消即暂停，由调用方先分出去。
-    pub fn of_extract(error: &ExtractError) -> FailureKind {
+    /// 插件解析或代下报的错误对应的 [`FailureKind`]。取消算其余：任务里的取消即暂停，由调用方先分出去。
+    pub fn of_plugin(error: &PluginError, builtin_components: bool) -> FailureKind {
         match error {
-            ExtractError::Login(_) => FailureKind::WebLogin,
-            ExtractError::Geo(_) => FailureKind::WebGeo,
-            ExtractError::Unavailable(_) => FailureKind::WebGone,
-            ExtractError::Drm(_) => FailureKind::Unsupported,
-            ExtractError::Changed(_) => FailureKind::WebChanged,
-            ExtractError::RateLimited(_) => FailureKind::Status(429),
-            ExtractError::Blocked(_) => FailureKind::WebBlocked,
-            ExtractError::Cookies(_) => FailureKind::WebCookies,
-            ExtractError::Network(_)
-            | ExtractError::Connection { .. }
-            | ExtractError::TimedOut(_) => FailureKind::Network,
-            ExtractError::Broken(_) => FailureKind::WebComponents,
-            ExtractError::Disk(_) => FailureKind::Disk,
-            // 解析器认不出了、yt-dlp 内部出错：多为网站改版，要更新 yt-dlp
-            ExtractError::Unsupported(_) | ExtractError::Other(_) | ExtractError::Crashed(_) => {
-                FailureKind::WebExtract
+            PluginError::Login(_) => FailureKind::WebLogin,
+            PluginError::Geo(_) => FailureKind::WebGeo,
+            PluginError::Unavailable(_) => FailureKind::WebGone,
+            PluginError::Drm(_) => FailureKind::Unsupported,
+            PluginError::Changed(_) => FailureKind::WebChanged,
+            PluginError::RateLimited(_) => FailureKind::Status(429),
+            PluginError::Blocked(_) => FailureKind::WebBlocked,
+            PluginError::Cookies { .. } => FailureKind::WebCookies,
+            PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
+                FailureKind::Network
             }
-            ExtractError::Proxy(_)
-            | ExtractError::System(_)
-            | ExtractError::Replacing
-            | ExtractError::Cancelled => FailureKind::Other,
+            PluginError::Broken(_) => {
+                if builtin_components {
+                    FailureKind::WebComponents
+                } else {
+                    FailureKind::Plugin
+                }
+            }
+            PluginError::Crashed(_) => {
+                if builtin_components {
+                    FailureKind::WebExtract
+                } else {
+                    FailureKind::Plugin
+                }
+            }
+            PluginError::Disk(_) => FailureKind::Disk,
+            PluginError::Unsupported(_) | PluginError::Other(_) => FailureKind::WebExtract,
+            PluginError::Proxy(_)
+            | PluginError::System(_)
+            | PluginError::Replacing
+            | PluginError::Cancelled => FailureKind::Other,
         }
     }
 
@@ -670,20 +724,24 @@ mod tests {
         // 别的错误照原样
         let missing = http(HttpErrorKind::Status(404));
         assert_eq!(Failure::of_identify(&missing, true), Failure::of(&missing));
-        let reset = Failure::of_extract(&ExtractError::Connection {
-            fault: ConnectionFault::Reset,
-            direct: true,
-            detail: "EOF".to_owned(),
-        });
+        let reset = Failure::of_plugin(
+            &PluginError::Connection {
+                fault: ConnectionFault::Reset,
+                direct: true,
+                detail: "EOF".to_owned(),
+            },
+            None,
+            true,
+        );
         assert_eq!(reset.kind, FailureKind::Network);
         assert!(reset.message.contains("改用代理") && reset.message.contains("EOF"));
-        let rejected = ExtractError::Connection {
+        let rejected = PluginError::Connection {
             fault: ConnectionFault::Proxy,
             direct: false,
             detail: "407".to_owned(),
         };
         assert!(
-            Failure::of_extract(&rejected)
+            Failure::of_plugin(&rejected, None, true)
                 .message
                 .contains("用户名与密码")
         );

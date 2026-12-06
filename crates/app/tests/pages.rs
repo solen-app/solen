@@ -274,12 +274,7 @@ fn open_service(store: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
         },
         hs_dlx_app::pikpak::Endpoints::official(),
         // 没有解析组件：网页直接到内置网页里找流
-        hs_dlx_app::WebConfig {
-            root: std::env::temp_dir().join("hs-dlx-no-web"),
-            bundle: None,
-            sources: hs_dlx_app::ytdlp::Sources::official(),
-            update_every: None,
-        },
+        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
     )
     .unwrap()
 }

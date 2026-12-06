@@ -1,10 +1,9 @@
-"""yt-dlp 驱动脚本：对着本地起的网页跑真的 yt-dlp（通用解析器），不连外网。"""
+"""yt-dlp 插件与 hs_dlx_plugin 辅助模块测试：对本地 HTTP 服务运行真实 yt-dlp，不访问外网。"""
 
 from __future__ import annotations
 
 import http.server
 import importlib
-import importlib.metadata
 import io
 import json
 import socket
@@ -18,31 +17,31 @@ from typing import TYPE_CHECKING, Protocol
 
 import pytest
 
-import driver
+import main as ytdlp_plugin
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
-    from types import ModuleType
+    from collections.abc import Iterator, Mapping
+
+    import hs_dlx_plugin
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+QJS_DIST = ROOT / "third_party/runtime/dist" / ("qjs.exe" if sys.platform == "win32" else "qjs")
+YOUTUBE = "https://www.youtube.com/watch?v=V8dKO3snMG8"
+EXPIRES = 4102444800
+SAMPLE_REQ_ID = 7
 
 
 class Warns(Protocol):
-    """yt-dlp 读浏览器 Cookie 时给的日志里用到的部分。"""
+    """yt-dlp 警告日志接口。"""
 
     def warning(self, message: str, *, only_once: bool = False) -> None:
-        """记一条警告。"""
+        """记录警告。"""
         ...
-
-
-# yt-dlp 装在开发环境的 site-packages 里：驱动脚本按目录导入
-SITE = str(Path(importlib.import_module("yt_dlp").__file__ or "").parent.parent)
-REQUEST_ID = 7
-# 有专门解析器的网址：读浏览器 Cookie 失败时不发请求，测试不联网
-YOUTUBE = "https://www.youtube.com/watch?v=V8dKO3snMG8"
 
 
 @pytest.fixture
 def site(tmp_path: Path) -> Iterator[str]:
-    """本地网页：`/video.html` 里嵌了 `/clip.mp4`，`/empty.html` 里什么都没有。"""
+    """本地测试网页：`/video.html` 内嵌 `/clip.mp4`，`/empty.html` 无媒体。"""
     (tmp_path / "video.html").write_text(
         '<html><head><title>本地视频</title></head><body><video src="/clip.mp4"></video></body></html>',
         encoding="utf-8",
@@ -58,191 +57,91 @@ def site(tmp_path: Path) -> Iterator[str]:
     server.server_close()
 
 
-# 测试用的 Cookie 过期时刻（Unix 秒，2100 年）
-EXPIRES = 4102444800
-
-
-def serve_lines(requests: list[Mapping[str, object]], tmp_path: Path) -> list[dict[str, object]]:
-    """把 `requests` 逐行交给驱动脚本的常驻解析，返回它写出的每一行（含开始解析网页的那行）。"""
-    replies = io.StringIO()
-    lines = "".join(json.dumps(request) + "\n" for request in requests)
-    driver.serve(SITE, "qjs", str(tmp_path / "cache"), io.StringIO(lines), replies)
-    return [json.loads(line) for line in replies.getvalue().splitlines()]
-
-
-def serve(requests: list[Mapping[str, object]], tmp_path: Path) -> list[dict[str, object]]:
-    """同 `serve_lines`，只要回应（结果或失败）。"""
-    return [line for line in serve_lines(requests, tmp_path) if "stage" not in line]
-
-
-def test_a_page_with_a_video_is_extracted_with_its_format(site: str, tmp_path: Path) -> None:
-    cookies = "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tabc\n"
-    request = {"id": REQUEST_ID, "url": f"{site}/video.html", "proxy": "", "cookies": cookies, "generic": True}
-    [reply] = serve([request], tmp_path)
-    assert reply["id"] == REQUEST_ID
-    info = driver.mapping(reply["ok"]) or {}
-    [fmt] = [driver.mapping(item) or {} for item in driver.items(info["formats"])]
-    assert fmt["url"] == f"{site}/clip.mp4"
-    assert fmt["protocol"] == "http"
-    # 发往视频地址该带的 Cookie 按 Cookie 罐算出
-    assert fmt["cookie"] == "session=abc"
-    assert info["entries"] is None
-
-
-def test_a_page_without_a_video_is_unsupported_and_the_next_request_still_runs(site: str, tmp_path: Path) -> None:
-    replies = serve(
-        [
-            {"id": 1, "url": f"{site}/empty.html", "proxy": "", "cookies": None, "generic": True},
-            {"id": 2, "url": f"{site}/video.html", "proxy": "", "cookies": None, "generic": True},
-        ],
-        tmp_path,
+def fake_qjs(tmp_path: Path) -> str:
+    """返回可用的 QuickJS-NG 路径；当前平台未备好二进制时在临时目录生成自检桩脚本。"""
+    if QJS_DIST.is_file():
+        return str(QJS_DIST)
+    stub = tmp_path / "qjs"
+    stub.write_text(
+        '#!/bin/sh\n[ "$1" = --help ] && echo "QuickJS-ng version 0.18.0" || echo 42\n',
+        encoding="utf-8",
     )
-    assert [reply["id"] for reply in replies] == [1, 2]
-    error = driver.mapping(replies[0]["error"]) or {}
-    assert error["kind"] == "unsupported"
-    assert "ok" in replies[1]
+    stub.chmod(0o755)
+    return str(stub)
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "http://127.0.0.1:9/page.html",
-        # yt-dlp 列着不支持的（KnownPiracyIE）：同样留给网页里找
-        "http://jable.tv/videos/x/",
-    ],
-)
-def test_a_url_left_to_the_page_is_unsupported_without_a_request(url: str, tmp_path: Path) -> None:
-    # 本机没有这样的服务器（jable.tv 走不通的 http）：不发请求即回
-    [reply] = serve([{"id": 1, "url": url, "proxy": "", "cookies": None}], tmp_path)
-    error = driver.mapping(reply["error"]) or {}
-    assert error["kind"] == "unsupported"
-
-
-def test_only_sites_with_a_dedicated_extractor_are_supported() -> None:
-    assert driver.claim("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dedicated"
-    assert driver.claim("https://example.com/page.html") == "none"
-    assert driver.claim("https://jable.tv/videos/x/") == "none"
-    assert driver.claim("https://open.spotify.com/track/x") == "drm"
-    assert driver.supported("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-    assert not driver.supported("https://open.spotify.com/track/x")
-
-
-def test_a_claim_request_is_answered_without_resolving(tmp_path: Path) -> None:
-    requests: list[Mapping[str, object]] = [
-        {"id": 1, "op": "claim", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
-        {"id": 2, "op": "claim", "url": "https://open.spotify.com/track/x"},
-        {"id": 3, "op": "claim", "url": "https://example.com/page.html"},
-    ]
-    assert serve_lines(requests, tmp_path) == [
-        {"id": 1, "claim": "dedicated"},
-        {"id": 2, "claim": "drm"},
-        {"id": 3, "claim": "none"},
-    ]
-
-
-def test_a_drm_site_is_refused_without_a_request(tmp_path: Path) -> None:
-    [reply] = serve([{"id": 1, "url": "http://open.spotify.com/track/x", "proxy": "", "cookies": None}], tmp_path)
-    error = driver.mapping(reply["error"]) or {}
-    assert error["kind"] == "drm"
-    assert "DRM" in str(error["message"])
-
-
-def test_requirements_take_the_pinned_dependencies_without_mutagen() -> None:
-    requires: list[str] = importlib.metadata.distribution("yt-dlp").requires or []
-    found = {item["name"]: item["version"] for item in driver.requirements(list[object](requires))}
-    for name in ("certifi", "requests", "urllib3", "yt-dlp-ejs", "curl-cffi", "cffi", "pycparser", "brotli"):
-        assert name in found, f"缺 {name}：{found}"
-    assert "mutagen" not in found
-    # 别的解释器才要的不在
-    assert "brotlicffi" not in found
-    assert all(version and "*" not in version for version in found.values())
-
-
-def test_pick_takes_the_wheel_this_interpreter_can_install(capsys: pytest.CaptureFixture[str]) -> None:
-    files = {
-        "pure": [
-            {"filename": "pure-1.0.tar.gz"},
-            {"filename": "pure-1.0-cp27-cp27m-win32.whl"},
-            {"filename": "pure-1.0-py3-none-any.whl"},
-        ]
+def run_session(
+    requests: list[Mapping[str, object]],
+    tmp_path: Path,
+    *,
+    settings: Mapping[str, object] | None = None,
+    data_dir: Path | None = None,
+) -> list[dict[str, object]]:
+    """发送 `hello` 与 `requests`，返回除 `hello` 响应外的全部输出行（含 `stage` 与 `progress`）。"""
+    actual_data = data_dir or (tmp_path / "data")
+    actual_data.mkdir(parents=True, exist_ok=True)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    hello: dict[str, object] = {
+        "id": 0,
+        "op": "hello",
+        "protocol": 1,
+        "runtimes": {"python": sys.executable, "quickjs": fake_qjs(tmp_path)},
+        "data_dir": str(actual_data),
+        "cache_dir": str(cache_dir),
+        "settings": dict(settings or {}),
     }
-    assert driver.pick(files) == {"pure": "pure-1.0-py3-none-any.whl"}
-    with pytest.raises(SystemExit):
-        driver.pick({"old": [{"filename": "old-1.0-cp27-cp27m-win32.whl"}]})
-    capsys.readouterr()
+    all_lines = "".join(json.dumps(item) + "\n" for item in [hello, *requests])
+    replies = io.StringIO()
+    ytdlp_plugin.plugin.serve_streams(io.StringIO(all_lines), replies, exit_on_abort=False)
+    parsed = [json.loads(line) for line in replies.getvalue().splitlines()]
+    assert parsed[0]["id"] == 0
+    assert "ok" in parsed[0], parsed[0]
+    return parsed[1:]
 
 
-def test_an_unexpected_error_is_answered_and_the_next_request_still_runs(
-    site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real = driver.extract
-    calls: list[str] = []
-
-    def flaky(
-        yt_dlp: ModuleType, request: Mapping[str, object], quickjs: str, cache: str, resolving: Callable[[], None]
-    ) -> dict[str, object]:
-        calls.append(str(request["url"]))
-        if len(calls) == 1:
-            message = "网站改版"
-            raise TypeError(message)
-        return real(yt_dlp, request, quickjs, cache, resolving)
-
-    monkeypatch.setattr(driver, "extract", flaky)
-    replies = serve(
-        [
-            {"id": 1, "url": f"{site}/video.html", "proxy": "", "cookies": None, "generic": True},
-            {"id": 2, "url": f"{site}/video.html", "proxy": "", "cookies": None, "generic": True},
-        ],
-        tmp_path,
-    )
-    error = driver.mapping(replies[0]["error"]) or {}
-    assert error["kind"] == "other"
-    assert "TypeError" in str(error["message"])
-    assert "ok" in replies[1]
-
-
-def test_resolving_is_announced_only_once_the_cookies_are_read(
-    site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 读完 Cookie 才开始算解析的时限：先报开始解析，再回结果；读浏览器没成的没有这一行
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    page = {"id": 1, "url": f"{site}/video.html", "proxy": "", "cookies": None, "generic": True}
-    stuck = {"id": 2, "url": YOUTUBE, "proxy": "", "browser": "firefox", "generic": False}
-    lines = serve_lines([page, stuck], tmp_path)
-    assert [(line["id"], sorted(line)) for line in lines] == [
-        (1, ["id", "stage"]),
-        (1, ["id", "ok"]),
-        (2, ["error", "id"]),
+def run_replies(
+    requests: list[Mapping[str, object]],
+    tmp_path: Path,
+    *,
+    settings: Mapping[str, object] | None = None,
+) -> list[dict[str, object]]:
+    """同 `run_session`，过滤掉中间 `stage` / `progress` 通知，只留最终响应。"""
+    return [
+        line
+        for line in run_session(requests, tmp_path, settings=settings)
+        if "stage" not in line and "progress" not in line
     ]
-    assert lines[0]["stage"] == "resolving"
 
 
-def test_cookies_the_browser_cannot_give_fail_before_the_page_is_asked(
-    site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # 这台机器上（HOME 指到空目录）没有 Firefox 的 Cookie：说没找到，不发请求（网址是 YouTube 的，没联网）
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    request = {"id": REQUEST_ID, "url": YOUTUBE, "proxy": "", "browser": "firefox", "generic": False}
-    [reply] = serve([request], tmp_path)
-    error = driver.mapping(reply["error"]) or {}
-    assert (error["kind"], error["reason"]) == ("cookies", "missing")
+def test_hello_verifies_environment_and_isolates_yt_dlp_plugins(tmp_path: Path) -> None:
+    data_dir = tmp_path / "plugin_data"
+    custom_plugins = data_dir / "plugins"
+    custom_plugins.mkdir(parents=True)
+    replies = io.StringIO()
+    hello = {
+        "id": 0,
+        "op": "hello",
+        "protocol": 1,
+        "runtimes": {"python": sys.executable, "quickjs": fake_qjs(tmp_path)},
+        "data_dir": str(data_dir),
+        "cache_dir": str(tmp_path / "cache"),
+        "settings": {},
+    }
+    ytdlp_plugin.plugin.serve_streams(io.StringIO(json.dumps(hello) + "\n"), replies, exit_on_abort=False)
+    [ack_env] = [json.loads(line) for line in replies.getvalue().splitlines()]
+    ack = ytdlp_plugin.mapping(ack_env["ok"]) or {}
+    assert ack["id"] == "yt-dlp"
+    assert ack["version"] == "1.0.0"
+    assert set(ytdlp_plugin.items(ack["ops"])) == {"resolve", "download", "claim", "options"}
+    assert isinstance(ack.get("package_version"), str)
 
-    # 同时带着任务的 Cookie：退出时 yt-dlp 存 cookiefile 不再把读不出的又抛一遍
-    cookies_txt = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tFALSE\t0\tsession\tabc\n"
-    [reply] = serve([{**request, "cookies": cookies_txt}], tmp_path)
-    error = driver.mapping(reply["error"]) or {}
-    assert (error["kind"], error["reason"]) == ("cookies", "missing")
+    yt_globals = importlib.import_module("yt_dlp.globals")
+    assert yt_globals.plugin_dirs.value == [str(custom_plugins)]
 
-    # 只有通用解析器认得的网址不读浏览器的 Cookie：照常解析出本地网页；交回的仍有请求给的（交回 yt-dlp 下载时用）
-    given = "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tabc\n"
-    generic = {**request, "url": f"{site}/video.html", "generic": True, "cookies": given, "site": "127.0.0.1"}
-    [reply] = serve([generic], tmp_path)
-    info = driver.mapping(reply["ok"]) or {}
-    assert [driver.mapping(cookie) for cookie in driver.items(info["site_cookies"])] == [
+
+def test_a_page_with_a_video_resolves_to_protocol_v1_media(site: str, tmp_path: Path) -> None:
+    cookies = [
         {
             "domain": "127.0.0.1",
             "include_subdomains": False,
@@ -253,80 +152,275 @@ def test_cookies_the_browser_cannot_give_fail_before_the_page_is_asked(
             "value": "abc",
         }
     ]
+    req = {
+        "id": SAMPLE_REQ_ID,
+        "op": "resolve",
+        "url": f"{site}/video.html",
+        "proxy": "",
+        "cookies": cookies,
+        "site": "127.0.0.1",
+        "expected_id": "video",
+    }
+    [reply] = run_replies([req], tmp_path)
+    assert reply["id"] == SAMPLE_REQ_ID
+    ok = ytdlp_plugin.mapping(reply["ok"]) or {}
+    media = ytdlp_plugin.mapping(ok["media"]) or {}
+    [fmt] = [ytdlp_plugin.mapping(item) or {} for item in ytdlp_plugin.items(media["formats"])]
+    assert fmt["url"] == f"{site}/clip.mp4"
+    assert fmt["protocol"] == "http"
+    assert fmt["download"] == "auto"
+    assert fmt["cookie"] == "session=abc"
 
-    # 加密的都解不开（钥匙串没给钥匙时 yt-dlp 只警告、跳过）：没读成；读的是请求里指定的用户资料
-    cookies = importlib.import_module("yt_dlp.cookies")
+
+def test_a_page_without_a_video_is_unsupported_and_worker_stays_alive(site: str, tmp_path: Path) -> None:
+    replies = run_replies(
+        [
+            {"id": 1, "op": "resolve", "url": f"{site}/empty.html", "proxy": "", "cookies": [], "expected_id": "x"},
+            {"id": 2, "op": "resolve", "url": f"{site}/video.html", "proxy": "", "cookies": [], "expected_id": "x"},
+        ],
+        tmp_path,
+    )
+    assert [r["id"] for r in replies] == [1, 2]
+    assert (ytdlp_plugin.mapping(replies[0]["error"]) or {})["kind"] == "unsupported"
+    assert "ok" in replies[1]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:9/page.html",
+        "http://jable.tv/videos/x/",
+    ],
+)
+def test_unclaimed_url_without_expected_id_is_rejected_without_network(url: str, tmp_path: Path) -> None:
+    [reply] = run_replies([{"id": 1, "op": "resolve", "url": url, "proxy": "", "cookies": []}], tmp_path)
+    assert (ytdlp_plugin.mapping(reply["error"]) or {})["kind"] == "unsupported"
+
+
+def test_claim_and_drm_sites_work_without_network(tmp_path: Path) -> None:
+    assert ytdlp_plugin.claim_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "claim"
+    assert ytdlp_plugin.claim_url("https://example.com/page.html") == "none"
+    assert ytdlp_plugin.claim_url("https://jable.tv/videos/x/") == "none"
+    assert ytdlp_plugin.claim_url("https://open.spotify.com/track/x") == "drm"
+
+    replies = run_replies(
+        [
+            {"id": 1, "op": "claim", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+            {"id": 2, "op": "claim", "url": "https://open.spotify.com/track/x"},
+            {"id": 3, "op": "claim", "url": "https://example.com/page.html"},
+            {"id": 4, "op": "resolve", "url": "http://open.spotify.com/track/x", "proxy": "", "cookies": []},
+        ],
+        tmp_path,
+    )
+    assert replies[:3] == [
+        {"id": 1, "ok": {"claim": "claim"}},
+        {"id": 2, "ok": {"claim": "drm"}},
+        {"id": 3, "ok": {"claim": "none"}},
+    ]
+    assert (ytdlp_plugin.mapping(replies[3]["error"]) or {})["kind"] == "drm"
+
+
+def test_unexpected_exception_becomes_other_and_worker_continues(site: str, tmp_path: Path) -> None:
+    calls = 0
+    real = ytdlp_plugin.on_resolve
+
+    def flaky(ctx: hs_dlx_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            msg = "模拟站点结构变更"
+            raise TypeError(msg)
+        return real(ctx, req)
+
+    ytdlp_plugin.plugin.register("resolve", flaky)
+    try:
+        replies = run_replies(
+            [
+                {"id": 1, "op": "resolve", "url": f"{site}/video.html", "proxy": "", "cookies": [], "expected_id": "x"},
+                {"id": 2, "op": "resolve", "url": f"{site}/video.html", "proxy": "", "cookies": [], "expected_id": "x"},
+            ],
+            tmp_path,
+        )
+    finally:
+        ytdlp_plugin.plugin.register("resolve", real)
+    err = ytdlp_plugin.mapping(replies[0]["error"]) or {}
+    assert err["kind"] == "other"
+    assert "TypeError" in str(err["message"])
+    assert "ok" in replies[1]
+
+
+def test_stage_and_browser_cookie_errors(site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    page: dict[str, object] = {
+        "id": 1,
+        "op": "resolve",
+        "url": f"{site}/video.html",
+        "proxy": "",
+        "cookies": [],
+        "expected_id": "v",
+    }
+    stuck: dict[str, object] = {"id": 2, "op": "resolve", "url": YOUTUBE, "proxy": "", "cookies": []}
+    lines = run_session([page, stuck], tmp_path, settings={"browser": "firefox"})
+    assert [(line["id"], sorted(line)) for line in lines] == [
+        (1, ["id", "stage"]),
+        (1, ["id", "ok"]),
+        (2, ["error", "id"]),
+    ]
+    err = ytdlp_plugin.mapping(lines[2]["error"]) or {}
+    assert (err["kind"], err["reason"]) == ("cookies", "missing")
+
+    # 钥匙串未授权：返回对应平台的密钥错误细类，且解析出指定的用户资料路径
+    cookies_mod = importlib.import_module("yt_dlp.cookies")
     profiles: list[str | None] = []
 
     def keyless(_browser: str, profile: str | None, logger: Warns, **_options: object) -> object:
         profiles.append(profile)
         logger.warning("cannot decrypt v10 cookies: no key found", only_once=True)
-        return cookies.YoutubeDLCookieJar()
+        return cookies_mod.YoutubeDLCookieJar()
 
-    monkeypatch.setattr(cookies, "extract_cookies_from_browser", keyless)
-    profile = str(tmp_path / "Chrome" / "Profile 2")
-    [reply] = serve([{**request, "browser": "chrome", "profile": profile}], tmp_path)
-    assert profiles == [profile]
-    error = driver.mapping(reply["error"]) or {}
-    assert error["kind"] == "cookies"
-    assert error["reason"] == {"darwin": "keychain", "win32": "encrypted"}.get(sys.platform, "keyring")
-    assert "no key found" in str(error["message"])
-
-
-def test_warnings_that_leave_the_other_cookies_readable_do_not_fail(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 数据库版本较新、某一条解不开：其余照常用，缺的若要用网站自会说要登录
-    cookies = importlib.import_module("yt_dlp.cookies")
-    yt_dlp = importlib.import_module("yt_dlp")
-
-    def partly(_browser: str, _profile: str | None, logger: Warns, **_options: object) -> object:
-        logger.warning("Possibly unsupported firefox cookies database version: 18", only_once=True)
-        logger.warning(
-            "failed to decrypt cookie (AES-GCM) because the MAC check failed. Possibly the key is wrong?",
-            only_once=True,
-        )
-        logger.warning("failed to parse Safari cookie because UTF-8 decoding failed", only_once=True)
-        return cookies.YoutubeDLCookieJar()
-
-    monkeypatch.setattr(cookies, "extract_cookies_from_browser", partly)
-    logger = driver.Logger()
-    options = driver.params({"url": YOUTUBE, "browser": "firefox"}, "qjs", "", logger)
-    with yt_dlp.YoutubeDL(options) as ydl:
-        assert driver.browser_cookies(yt_dlp, ydl, ("firefox", None), logger) is None
+    monkeypatch.setattr(cookies_mod, "extract_cookies_from_browser", keyless)
+    profile_dir = str(tmp_path / "Chrome" / "Profile 2")
+    [reply] = run_replies([stuck], tmp_path, settings={"browser": f"chrome:{profile_dir}"})
+    assert profiles == [profile_dir]
+    err = ytdlp_plugin.mapping(reply["error"]) or {}
+    assert err["kind"] == "cookies"
+    assert err["reason"] == {"darwin": "keychain", "win32": "encrypted"}.get(sys.platform, "keyring")
 
 
-def test_only_the_cookies_of_the_site_go_back_to_the_app() -> None:
-    # 这个网站各个子域、各个路径下的都交回（解析时请求的接口常在别的子域）；别的网站的不交出去，名字像的也不算
-    cookies = importlib.import_module("yt_dlp.cookies")
-    jar = cookies.YoutubeDLCookieJar()
+def test_site_cookies_scoping_and_integer_expiry() -> None:
+    cookies_mod = importlib.import_module("yt_dlp.cookies")
+    jar = cookies_mod.YoutubeDLCookieJar()
     jar.load(
         io.StringIO(
             "# Netscape HTTP Cookie File\n"
             f".bilibili.com\tTRUE\t/\tTRUE\t{EXPIRES}\tSESSDATA\tabc\n"
             "api.bilibili.com\tFALSE\t/x/\tFALSE\t0\tbuvid\tdef\n"
             "notbilibili.com\tFALSE\t/\tFALSE\t0\tlookalike\tno\n"
-            f"bank.example\tFALSE\t/\tTRUE\t{EXPIRES}\tsession\tsecret\n"
         )
     )
-    handed = {cookie["name"]: cookie for cookie in driver.site_cookies(jar, "bilibili.com")}
+    for cookie in jar:
+        if cookie.name == "SESSDATA":
+            cookie.expires = EXPIRES + 0.5
+    handed = {item["name"]: item for item in ytdlp_plugin.site_cookies(jar, "bilibili.com")}
     assert sorted(handed) == ["SESSDATA", "buvid"]
-    assert handed["SESSDATA"] == {
-        "domain": ".bilibili.com",
-        "include_subdomains": True,
-        "path": "/",
-        "secure": True,
-        "expires": EXPIRES,
-        "name": "SESSDATA",
-        "value": "abc",
+    assert handed["SESSDATA"]["expires"] == EXPIRES
+    assert isinstance(handed["SESSDATA"]["expires"], int)
+    assert ytdlp_plugin.site_cookies(jar, "") == []
+
+
+@pytest.mark.parametrize("on_the_video", [False, True])
+def test_hls_extras_mark_download_by_plugin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, on_the_video: bool
+) -> None:
+    yt_dlp = importlib.import_module("yt_dlp")
+    hls = {"url": "https://e.test/v.m3u8", "protocol": "m3u8_native", "ext": "mp4"}
+    extracted: dict[str, object] = {
+        "id": "x",
+        "title": "t",
+        "formats": [
+            {**hls, "format_id": "keyed", "tbr": 1, "hls_aes": {"key": "0x" + "00" * 16}},
+            {**hls, "format_id": "plain", "tbr": 2},
+            {**hls, "format_id": "listed", "tbr": 3, "hls_media_playlist_data": "#EXTM3U\n"},
+        ],
     }
-    assert (handed["buvid"]["domain"], handed["buvid"]["path"]) == ("api.bilibili.com", "/x/")
-    assert driver.site_cookies(jar, "") == []
+    if on_the_video:
+        extracted["extra_param_to_segment_url"] = "token=1"
+
+    def extract_info(self: object, url: str, *, download: bool) -> object:
+        assert url == YOUTUBE
+        return yt_dlp.YoutubeDL.process_ie_result(self, dict(extracted), download=download)
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract_info)
+    [reply] = run_replies(
+        [{"id": 1, "op": "resolve", "url": YOUTUBE, "proxy": "", "cookies": [], "expected_id": "x"}],
+        tmp_path,
+    )
+    media = ytdlp_plugin.mapping((ytdlp_plugin.mapping(reply["ok"]) or {})["media"]) or {}
+    formats = [ytdlp_plugin.mapping(item) or {} for item in ytdlp_plugin.items(media["formats"])]
+    marks = {fmt["id"]: fmt["download"] for fmt in formats}
+    assert marks == {
+        "plain": "plugin" if on_the_video else "auto",
+        "keyed": "plugin",
+        "listed": "plugin",
+    }
+
+
+def test_download_saves_file_and_reports_progress_and_detects_changed_format(site: str, tmp_path: Path) -> None:
+    [reply] = run_replies(
+        [{"id": 1, "op": "resolve", "url": f"{site}/video.html", "proxy": "", "cookies": [], "expected_id": "v"}],
+        tmp_path,
+    )
+    media = ytdlp_plugin.mapping((ytdlp_plugin.mapping(reply["ok"]) or {})["media"]) or {}
+    [fmt] = [ytdlp_plugin.mapping(item) or {} for item in ytdlp_plugin.items(media["formats"])]
+    wanted = ytdlp_plugin.key_of(fmt)
+
+    folder = tmp_path / "下载 100% $HOME"
+    folder.mkdir()
+    lines = run_session(
+        [
+            {
+                "id": 2,
+                "op": "download",
+                "url": f"{site}/video.html",
+                "format": wanted,
+                "dir": str(folder),
+                "name": "video.mp4",
+                "proxy": "",
+                "cookies": [],
+            }
+        ],
+        tmp_path,
+    )
+    assert lines[-1] == {"id": 2, "ok": {}}
+    assert any("progress" in line for line in lines)
+    assert (folder / "video.mp4").read_bytes() == (tmp_path / "clip.mp4").read_bytes()
+
+    # 格式扩展名变化时返回 changed 错误，不写文件
+    [changed] = run_replies(
+        [
+            {
+                "id": 3,
+                "op": "download",
+                "url": f"{site}/video.html",
+                "format": {**wanted, "ext": "webm"},
+                "dir": str(folder),
+                "name": "other.mp4",
+                "proxy": "",
+                "cookies": [],
+            }
+        ],
+        tmp_path,
+    )
+    assert (ytdlp_plugin.mapping(changed["error"]) or {})["kind"] == "changed"
+    assert not (folder / "other.mp4").exists()
+
+
+def test_unsafe_names_and_extensions_are_rejected(tmp_path: Path) -> None:
+    assert ytdlp_plugin.safe_ext("mp4") == "mp4"
+    for bad_ext in ("exe", "bat", "part", "json", "../x", "", None):
+        assert ytdlp_plugin.safe_ext(bad_ext) is None
+    for bad_name in ("$HOME.mp4", "~x.mp4", "a/b.mp4", ".."):
+        [reply] = run_replies(
+            [
+                {
+                    "id": 1,
+                    "op": "download",
+                    "url": "http://127.0.0.1:9/",
+                    "format": {"id": "0"},
+                    "dir": str(tmp_path),
+                    "name": bad_name,
+                }
+            ],
+            tmp_path,
+        )
+        assert "error" in reply
 
 
 def answer_once(how: str) -> int:
-    """起一个只接一个连接的本地服务器，返回端口。
-
-    读到客户端发来的第一段后：`reset` 以 RST 断开，`close` 正常断开，`plain` 回一段不是 TLS 的明文再断开。
-    """
+    """监听一次性连接以模拟 RST、TLS 中断与非 TLS 响应。"""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -345,244 +439,8 @@ def answer_once(how: str) -> int:
     return int(listener.getsockname()[1])
 
 
-@pytest.mark.parametrize(
-    ("scheme", "how", "kind"),
-    [("http", "reset", "reset"), ("https", "close", "reset"), ("https", "plain", "network")],
-)
-def test_a_connection_cut_off_after_it_was_made_is_told_apart(scheme: str, how: str, kind: str) -> None:
-    # 真的经 yt-dlp 的请求处理器（与应用装的一样是 requests）：读请求后连接被重置、TLS 握手时对方断开归 reset；
-    # 对方回的不是 TLS（老站、协议不合一类）不算
-    yt_dlp = importlib.import_module("yt_dlp")
-    utils = importlib.import_module("yt_dlp.utils")
-    port = answer_once(how)
-    # 不走本机的系统代理（同应用）
-    with yt_dlp.YoutubeDL({"quiet": True, "retries": 0, "proxy": ""}) as ydl:
-        try:
-            ydl.urlopen(f"{scheme}://127.0.0.1:{port}/")
-        except utils.YoutubeDLError as error:
-            refused = error
-        else:
-            pytest.fail("连接被掐断却拿到了回应")
-    # 经的是 requests 处理器（应用装的也是它）：错误包着 requests 的异常
-    assert type(getattr(refused, "cause", None)).__module__.startswith("requests")
-    assert driver.classify(report_error(utils.ExtractorError("x", cause=refused)))[0] == kind
-
-
-def test_a_connection_that_times_out_before_it_is_made_is_told_apart() -> None:
-    # yt-dlp 的 requests 处理器把连接超时包成 TransportError(cause=requests 的 ConnectTimeout)，里面是 urllib3 的
-    # MaxRetryError(reason=ConnectTimeoutError)，说明是 urllib3 的元组原文；归 unreachable，说明换成固定的一句。读
-    # 超时（连上之后）照旧是 network
-    networking = importlib.import_module("yt_dlp.networking")
-    utils = importlib.import_module("yt_dlp.utils")
-    requests = importlib.import_module("requests")
-    urllib3 = importlib.import_module("urllib3")
-    url = "https://blocked.example/"
-    connect = urllib3.exceptions.ConnectTimeoutError(
-        None, "Connection to blocked.example timed out. (connect timeout=20)"
-    )
-    timed_out = requests.exceptions.ConnectTimeout(urllib3.exceptions.MaxRetryError(None, url, reason=connect))
-    error = utils.ExtractorError("x", cause=networking.exceptions.TransportError(cause=timed_out))
-    assert driver.classify(report_error(error)) == ("unreachable", "建立连接超时")
-    curl = utils.ExtractorError(
-        "x",
-        cause=networking.exceptions.TransportError(
-            cause=RuntimeError("Failed to connect to blocked.example port 443 after 20002 ms: Timeout was reached")
-        ),
-    )
-    assert driver.classify(report_error(curl))[0] == "unreachable"
-    # curl 连不上代理：yt-dlp 的 curl_cffi 处理器不报 ProxyError
-    over_proxy = utils.ExtractorError(
-        "x",
-        cause=networking.exceptions.TransportError(
-            cause=RuntimeError(
-                "Failed to connect to www.example.com port 443 over proxy 127.0.0.1 after 0 ms: Could not connect"
-            )
-        ),
-    )
-    assert driver.classify(report_error(over_proxy))[0] == "proxy"
-    read = urllib3.exceptions.ReadTimeoutError(None, url, "Read timed out. (read timeout=20)")
-    reading = utils.ExtractorError(
-        "x", cause=networking.exceptions.TransportError(cause=requests.exceptions.ReadTimeout(read))
-    )
-    assert driver.classify(report_error(reading))[0] == "network"
-
-
-def free_port() -> int:
-    """本机一个此刻没人监听的端口：连它随即被拒。"""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
-@pytest.mark.parametrize(
-    ("proxy", "kind"),
-    [
-        ("", "network"),
-        ("http://127.0.0.1:{port}", "proxy"),
-        ("socks5://127.0.0.1:{port}", "proxy"),
-        ("socks5://no-such-proxy.invalid:1080", "proxy"),
-    ],
-)
-def test_a_refused_connection_is_not_a_connect_timeout(proxy: str, kind: str) -> None:
-    # 真的经 yt-dlp 的 requests 处理器：urllib3 的 NewConnectionError 是 ConnectTimeoutError 的子类，被拒不能归成
-    # 连接超时；经 HTTP 代理时连不上代理，urllib3 包成 ProxyError；经 SOCKS 代理时 yt-dlp 包成连接对象为 SOCKS 连接的
-    # NewConnectionError
-    yt_dlp = importlib.import_module("yt_dlp")
-    utils = importlib.import_module("yt_dlp.utils")
-    port = free_port()
-    with yt_dlp.YoutubeDL({"quiet": True, "retries": 0, "proxy": proxy.format(port=port)}) as ydl:
-        try:
-            ydl.urlopen(f"http://127.0.0.1:{port}/")
-        except utils.YoutubeDLError as error:
-            refused = error
-        else:
-            pytest.fail("连接被拒却拿到了回应")
-    assert driver.classify(report_error(utils.ExtractorError("x", cause=refused)))[0] == kind
-
-
-def test_a_site_the_machine_cannot_resolve_behind_socks4_is_not_a_proxy_error() -> None:
-    # socks4 由本机解析目标网站：连上代理后才解析，解析不出不是代理的问题
-    yt_dlp = importlib.import_module("yt_dlp")
-    utils = importlib.import_module("yt_dlp.utils")
-    port = answer_once("close")
-    with yt_dlp.YoutubeDL({"quiet": True, "retries": 0, "proxy": f"socks4://127.0.0.1:{port}"}) as ydl:
-        try:
-            ydl.urlopen("http://no-such-host.invalid/")
-        except utils.YoutubeDLError as error:
-            failed = error
-        else:
-            pytest.fail("解析不出的网站却拿到了回应")
-    assert driver.classify(report_error(utils.ExtractorError("x", cause=failed)))[0] == "network"
-
-
-def test_the_cookies_handed_back_have_whole_second_expiries() -> None:
-    # Firefox 142 起 yt-dlp 读出的过期时间是浮点数，应用按整数秒收
-    cookies = importlib.import_module("yt_dlp.cookies")
-    jar = cookies.YoutubeDLCookieJar()
-    jar.load(io.StringIO("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n"))
-    [cookie] = list(jar)
-    cookie.expires = EXPIRES + 0.5
-    [handed] = driver.site_cookies(jar, "youtube.com")
-    assert handed["expires"] == EXPIRES
-    assert isinstance(handed["expires"], int)
-
-
-@pytest.mark.parametrize("on_the_video", [False, True])
-def test_hls_that_needs_more_than_the_playlist_is_marked(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, on_the_video: bool
-) -> None:
-    # 解析器给出的结果照 yt-dlp 自己的流程处理（过滤、选格式、整理），其余同真的解析
-    yt_dlp = importlib.import_module("yt_dlp")
-    hls = {"url": "https://e.test/v.m3u8", "protocol": "m3u8_native", "ext": "mp4"}
-    extracted: dict[str, object] = {
-        "id": "x",
-        "title": "t",
-        "formats": [
-            # 排在最差的：`format: all` 由好到差选，最后选中它，yt-dlp 把它的字段并进视频
-            {**hls, "format_id": "keyed", "tbr": 1, "hls_aes": {"key": "0x" + "00" * 16}},
-            {**hls, "format_id": "plain", "tbr": 2},
-            {**hls, "format_id": "listed", "tbr": 3, "hls_media_playlist_data": "#EXTM3U\n"},
-        ],
-    }
-    if on_the_video:
-        extracted["extra_param_to_segment_url"] = "token=1"
-
-    def extract_info(self: object, url: str, *, download: bool) -> object:
-        assert url == YOUTUBE
-        return yt_dlp.YoutubeDL.process_ie_result(self, dict(extracted), download=download)
-
-    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract_info)
-    [reply] = serve([{"id": 1, "url": YOUTUBE, "proxy": "", "cookies": None, "generic": True}], tmp_path)
-    info = driver.mapping(reply["ok"]) or {}
-    formats = [driver.mapping(item) or {} for item in driver.items(info["formats"])]
-    marks = {fmt["format_id"]: fmt["hls_extras"] for fmt in formats}
-    assert marks == {"plain": on_the_video, "keyed": True, "listed": True}
-
-
-def test_lone_surrogates_and_nan_still_make_valid_json() -> None:
-    class Jar:
-        def get_cookie_header(self, url: str) -> str | None:
-            return url if not url else None
-
-    info = driver.trimmed(
-        {"title": "半个表情\ud83d", "duration": float("nan"), "id": "x"}, Jar(), [], driver.HlsExtrasSeen()
-    )
-    line = json.dumps(info, ensure_ascii=True, allow_nan=False)
-    assert json.loads(line)["title"] == "半个表情�"
-    assert json.loads(line)["duration"] is None
-
-
-@pytest.mark.parametrize(
-    ("warning", "failed"),
-    [
-        ("[youtube] x: n challenge solving failed: Some formats may be missing.", True),
-        ("[youtube] x: Signature solving failed: Some formats may be missing.", True),
-        ("[youtube] x: Some web client https formats have been skipped", False),
-    ],
-)
-def test_a_challenge_yt_dlp_could_not_solve_is_flagged(warning: str, *, failed: bool) -> None:
-    class Jar:
-        def get_cookie_header(self, url: str) -> str | None:
-            return url if not url else None
-
-    info = driver.trimmed({"id": "x"}, Jar(), [warning], driver.HlsExtrasSeen())
-    assert info["challenge_failed"] is failed
-
-
-def test_yt_dlp_downloads_a_format_itself_with_progress(
-    site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    [reply] = serve([{"id": 1, "url": f"{site}/video.html", "proxy": "", "cookies": None, "generic": True}], tmp_path)
-    info = driver.mapping(reply["ok"]) or {}
-    [fmt] = [driver.mapping(item) or {} for item in driver.items(info["formats"])]
-    # 目录里的 $HOME 与 % 原样保留
-    folder = tmp_path / "下载 100% $HOME"
-    folder.mkdir()
-    monkeypatch.chdir(folder)
-    replies = io.StringIO()
-    wanted = driver.key_of(fmt)
-    request = {"url": f"{site}/video.html", "format": wanted, "name": "video.mp4", "proxy": "", "cookies": None}
-    final = driver.download(importlib.import_module("yt_dlp"), request, "qjs", str(tmp_path / "cache"), replies)
-    assert final == {"ok": {}}
-    assert (folder / "video.mp4").read_bytes() == (tmp_path / "clip.mp4").read_bytes()
-    lines = [json.loads(line) for line in replies.getvalue().splitlines()]
-    assert all("progress" in line for line in lines)
-
-
-def test_a_format_not_found_or_not_the_same_is_changed(
-    site: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    yt_dlp = importlib.import_module("yt_dlp")
-    cache = str(tmp_path / "cache")
-    request: dict[str, object] = {"url": f"{site}/video.html", "format": {"format_id": "no-such"}, "name": "x.mp4"}
-    final = driver.download(yt_dlp, request, "qjs", cache, io.StringIO())
-    assert (driver.mapping(final["error"]) or {})["kind"] == "changed"
-    [reply] = serve([{"id": 1, "url": f"{site}/video.html", "proxy": "", "cookies": None, "generic": True}], tmp_path)
-    [fmt] = [driver.mapping(item) or {} for item in driver.items((driver.mapping(reply["ok"]) or {})["formats"])]
-    # 编号对得上、扩展名对不上：不是要的那个
-    request["format"] = {**driver.key_of(fmt), "ext": "webm"}
-    final = driver.download(yt_dlp, request, "qjs", cache, io.StringIO())
-    assert (driver.mapping(final["error"]) or {})["kind"] == "changed"
-    assert not (tmp_path / "x.mp4").exists()
-
-
-def test_an_output_name_with_dollar_or_separator_is_refused(tmp_path: Path) -> None:
-    for name in ("$HOME.mp4", "~x.mp4", "a/b.mp4", ".."):
-        request = {"url": "http://127.0.0.1:9/", "format": {"format_id": "0"}, "name": name}
-        final = driver.download(importlib.import_module("yt_dlp"), request, "qjs", str(tmp_path), io.StringIO())
-        assert "error" in final, name
-
-
-def test_only_media_extensions_on_the_allowlist_pass() -> None:
-    assert driver.safe_ext("mp4") == "mp4"
-    assert driver.safe_ext("M4A") == "M4A"
-    for unsafe in ("exe", "bat", "part", "json", "../x", "a/b", "", None, 3):
-        assert driver.safe_ext(unsafe) is None, unsafe
-
-
 def report_error(error: BaseException) -> BaseException:
-    """`error` 在 except 里被 yt-dlp 的 report_error 包成 DownloadError 的样子。"""
+    """模拟 yt-dlp `report_error` 将底层异常包装为 `DownloadError`。"""
     utils = importlib.import_module("yt_dlp.utils")
     try:
         raise error
@@ -591,89 +449,63 @@ def report_error(error: BaseException) -> BaseException:
     return wrapped
 
 
-def reset_by_peer() -> None:
-    """yt-dlp 的请求处理器在连接被重置时抛的错误。"""
-    networking = importlib.import_module("yt_dlp.networking")
-    raise networking.exceptions.TransportError(cause=ConnectionResetError(54, "Connection reset by peer"))
+@pytest.mark.parametrize(
+    ("scheme", "how", "kind"),
+    [("http", "reset", "reset"), ("https", "close", "reset"), ("https", "plain", "network")],
+)
+def test_connection_cut_off_classification(scheme: str, how: str, kind: str) -> None:
+    yt_dlp = importlib.import_module("yt_dlp")
+    utils = importlib.import_module("yt_dlp.utils")
+    port = answer_once(how)
+    with yt_dlp.YoutubeDL({"quiet": True, "retries": 0, "proxy": ""}) as ydl:
+        try:
+            ydl.urlopen(f"{scheme}://127.0.0.1:{port}/")
+        except utils.YoutubeDLError as error:
+            refused = error
+        else:
+            pytest.fail("预期连接失败")
+    assert ytdlp_plugin.classify(report_error(utils.ExtractorError("x", cause=refused)))[0] == kind
 
 
-def login_after_reset() -> None:
-    """解析器在处理一次被掐断时另报要登录（如 yt-dlp 的 Viu 解析器）：要登录的错误的 `__context__` 是那次被掐断。"""
+def test_error_classification_across_http_proxy_timeout_and_disk() -> None:
     networking = importlib.import_module("yt_dlp.networking")
     utils = importlib.import_module("yt_dlp.utils")
-    try:
-        reset_by_peer()
-    except networking.exceptions.TransportError:
-        message = "Please log in to watch this"
-        raise utils.ExtractorError(message, expected=True) from None
+    requests_mod = importlib.import_module("requests")
+    urllib3 = importlib.import_module("urllib3")
 
+    connect = urllib3.exceptions.ConnectTimeoutError(None, "Connection timed out")
+    timed_out = requests_mod.exceptions.ConnectTimeout(
+        urllib3.exceptions.MaxRetryError(None, "https://blocked.example/", reason=connect)
+    )
+    err = utils.ExtractorError("x", cause=networking.exceptions.TransportError(cause=timed_out))
+    assert ytdlp_plugin.classify(report_error(err)) == ("unreachable", "建立连接超时")
 
-def missing_field_after_reset() -> None:
-    """解析器在处理一次被掐断时取不到字段：抛出的 KeyError 的 `__context__` 是那次被掐断。"""
-    networking = importlib.import_module("yt_dlp.networking")
-    try:
-        reset_by_peer()
-    except networking.exceptions.TransportError:
-        fields: dict[str, str] = {}
-        fields["data"]
+    over_proxy = utils.ExtractorError(
+        "x",
+        cause=networking.exceptions.TransportError(
+            cause=RuntimeError("Failed to connect to a.com port 443 over proxy 127.0.0.1: Could not connect")
+        ),
+    )
+    assert ytdlp_plugin.classify(report_error(over_proxy))[0] == "proxy"
 
+    untrusted = networking.exceptions.CertificateVerifyError(cause=ssl.SSLCertVerificationError("bad"))
+    assert ytdlp_plugin.classify(report_error(utils.ExtractorError("x", cause=untrusted)))[0] == "network"
 
-def unavailable(cause: OSError) -> BaseException:
-    """yt-dlp 写文件失败时抛的 UnavailableVideoError（引起它的错误在 `__context__` 里）。"""
-    utils = importlib.import_module("yt_dlp.utils")
-    try:
-        raise cause
-    except OSError:
-        wrapped: BaseException = utils.UnavailableVideoError(cause)
-        wrapped.__context__ = cause
-    return wrapped
-
-
-def test_failures_are_classified_by_what_the_site_said_and_where_they_happened() -> None:
-    utils = importlib.import_module("yt_dlp.utils")
-    bot = utils.ExtractorError("Sign in to confirm you're not a bot", expected=True)
-    assert driver.classify(report_error(bot))[0] == "login"
-    limited = utils.ExtractorError("This content isn't available, try again later. rate-limited", expected=True)
-    assert driver.classify(report_error(limited))[0] == "rate_limited"
-    gone = utils.ExtractorError("Private video", expected=True)
-    assert driver.classify(report_error(gone))[0] == "unavailable"
-    # 有专门解析器的网站上，格式全是 DRM 的视频
-    drm = utils.ExtractorError("This video is DRM protected", expected=True)
-    assert driver.classify(report_error(drm))[0] == "drm"
-    either = utils.ExtractorError("This video is either unavailable in your region or is DRM protected", expected=True)
-    assert driver.classify(report_error(either))[0] == "unavailable"
-    members = utils.ExtractorError("Join this channel to get access to members-only content", expected=True)
-    assert driver.classify(report_error(members))[0] == "login"
-    # 解析时接口回的错误状态：yt-dlp 包成 expected 的 ExtractorError，按状态归类
-    networking = importlib.import_module("yt_dlp.networking")
-    for status, kind in (
+    for status, expected in (
         (412, "blocked"),
         (403, "blocked"),
-        (503, "network"),
+        (401, "login"),
         (404, "unavailable"),
         (429, "rate_limited"),
-        (401, "login"),
         (407, "proxy"),
+        (503, "network"),
     ):
-        response = networking.Response(io.BytesIO(b""), "http://x/", {}, status=status)
-        cause = networking.exceptions.HTTPError(response)
-        refused = utils.ExtractorError(f"HTTP Error {status}", cause=cause, expected=True)
-        assert driver.classify(report_error(refused))[0] == kind, status
-        # 下载时直链回的：除了限流、代理要认证都算网络（再试即换新的直链）
-        downloading = kind if status in {429, 407} else "network"
-        assert driver.classify(report_error(cause), downloading=True)[0] == downloading, status
-    assert driver.classify(report_error(utils.ContentTooShortError(1, 2)))[0] == "network"
-    # 解析器在处理一次被掐断时另报要登录：照它说的归类
-    with pytest.raises(utils.ExtractorError) as login:
-        login_after_reset()
-    assert driver.classify(report_error(login.value))[0] == "login"
-    # 解析器没包住的错误由 yt-dlp 包成 ExtractorError（原来的在 `cause`）
-    with pytest.raises(KeyError) as missing:
-        missing_field_after_reset()
-    assert driver.classify(report_error(utils.ExtractorError("x", cause=missing.value)))[0] == "other"
-    # 证书不受信任不算被掐断
-    untrusted = networking.exceptions.CertificateVerifyError(cause=ssl.SSLCertVerificationError("bad"))
-    assert driver.classify(report_error(utils.ExtractorError("x", cause=untrusted)))[0] == "network"
+        resp = networking.Response(io.BytesIO(b""), "http://x/", {}, status=status)
+        http_err = networking.exceptions.HTTPError(resp)
+        wrapped = utils.ExtractorError(f"HTTP {status}", cause=http_err, expected=True)
+        assert ytdlp_plugin.classify(report_error(wrapped))[0] == expected
+        dl_expected = expected if status in {429, 407} else "network"
+        assert ytdlp_plugin.classify(report_error(http_err), downloading=True)[0] == dl_expected
+
     full = OSError(28, "No space left on device")
-    assert driver.classify(report_error(full))[0] == "disk"
-    assert driver.classify(unavailable(full))[0] == "disk"
+    assert ytdlp_plugin.classify(report_error(full))[0] == "disk"

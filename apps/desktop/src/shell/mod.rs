@@ -422,8 +422,9 @@ impl Shell {
     /// 重读剪贴板：是认得的链接（见 [`clipboard_link`]）、还不是任务时记下，提示用它。
     fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let service = self.tasks.read(cx).service().clone();
         self.clipboard = text.and_then(|text| {
-            let url = clipboard_link(&text)?;
+            let url = clipboard_link(&text, |url| service.is_claimed(url))?;
             Some(Clip { text, url })
         });
         self.drop_used_clipboard(cx);
@@ -534,8 +535,8 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
 }
 
 /// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 m3u8 链接（路径以 `.m3u8` 结尾的 http(s)
-/// 地址）、磁力链接（带 `xt` 参数）。别的 http 链接不算：剪贴板里常有与下载无关的网址。是时为它的地址。
-fn clipboard_link(text: &str) -> Option<Url> {
+/// 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。其余普通网址不提示。
+fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
     let text = text.trim();
     if curl::is_command(text) {
         return curl::parse(text).ok().map(|request| request.url);
@@ -546,7 +547,7 @@ fn clipboard_link(text: &str) -> Option<Url> {
     let url = Url::parse(text).ok()?;
     let taken = match url.scheme() {
         "magnet" => url.query_pairs().any(|(name, _)| name == "xt"),
-        "http" | "https" => url.path().to_ascii_lowercase().ends_with(".m3u8"),
+        "http" | "https" => url.path().to_ascii_lowercase().ends_with(".m3u8") || claimed(&url),
         _ => false,
     };
     taken.then_some(url)
@@ -640,17 +641,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_streams_magnets_and_curl_commands_are_offered_from_the_clipboard() {
+    fn only_streams_magnets_claimed_pages_and_curl_commands_are_offered_from_the_clipboard() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n").is_some());
-        assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}")).is_some());
+        let none = |_: &Url| false;
+        let only_video = |url: &Url| url.host_str() == Some("video.example");
+        assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
+        assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
         assert!(
-            clipboard_link("curl 'https://a.example/v.mp4' -H 'Referer: https://a.example/'")
-                .is_some()
+            clipboard_link(
+                "curl 'https://a.example/v.mp4' -H 'Referer: https://a.example/'",
+                none
+            )
+            .is_some()
         );
-        assert!(clipboard_link("https://a.example/watch?v=1").is_none());
-        assert!(clipboard_link("magnet:?dn=a").is_none());
-        assert!(clipboard_link("https://a.example/a.m3u8\nhttps://a.example/b.m3u8").is_none());
+        assert!(clipboard_link("https://a.example/watch?v=1", only_video).is_none());
+        assert!(clipboard_link("https://video.example/watch?v=1", only_video).is_some());
+        assert!(clipboard_link("magnet:?dn=a", none).is_none());
+        assert!(
+            clipboard_link("https://a.example/a.m3u8\nhttps://a.example/b.m3u8", none).is_none()
+        );
     }
 
     #[test]

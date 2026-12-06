@@ -1,7 +1,7 @@
 //! 任务存储：一个 SQLite 文件。表结构的版本记在 `PRAGMA user_version`，打开时按版本迁移；读写函数接受调用方
 //! 开好的事务，事务边界由服务层定。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use crate::{
     TaskSpec, Theme, TorrentSpec, WebSpec, naming,
 };
 use hs_dlx_cloud::pikpak::Account;
-use hs_dlx_ytdlp::{FormatKey, Track};
+use hs_dlx_plugin::{FormatKey, Track};
 use std::num::{NonZeroU16, NonZeroU32};
 
 /// 一次迁移：在给定的事务里把表结构升一个版本。
@@ -1040,6 +1040,28 @@ pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option
         .map(TaskId))
 }
 
+/// 读出 `site_plugin` 表中重合主机的插件分配（主机模式 -> 插件编号）。
+pub fn site_plugins(tx: &Transaction<'_>) -> Result<BTreeMap<String, String>, Error> {
+    let mut stmt = tx.prepare("SELECT host, plugin FROM site_plugin")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (host, plugin) = row?;
+        out.insert(host, plugin);
+    }
+    Ok(out)
+}
+
+/// 记录重合主机模式 `host` 由插件 `plugin` 认领。
+pub fn set_site_plugin(tx: &Transaction<'_>, host: &str, plugin: &str) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO site_plugin (host, plugin) VALUES (?1, ?2)
+         ON CONFLICT(host) DO UPDATE SET plugin = excluded.plugin",
+        params![host, plugin],
+    )?;
+    Ok(())
+}
+
 /// 任务在表里各种类特有的列与任务目录的值（种类为 [`Columns::kind`]，只属于别的种类的列为 None：表上的 CHECK 按
 /// 种类核对），由 [`settle`] 写进表。
 struct Columns<'a> {
@@ -1402,6 +1424,30 @@ pub fn set_fetched_torrent(
     if tx.execute(
         "UPDATE task SET torrent_info_hash = ?2, pending_torrent = ?3 WHERE id = ?1 AND kind = 'pending'",
         params![id.0, info_hash, resume],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 记下还没定下的任务由插件重定向到了磁力链接 `url`（信息哈希 `info_hash`，小写十六进制）：清空请求头并记下
+/// `torrent_info_hash`。种子已在别的任务里时报 [`Error::TorrentTaken`]。
+pub fn set_redirected_magnet(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    url: &Url,
+    info_hash: &str,
+) -> Result<(), Error> {
+    if let Some(existing) = task_with_torrent(tx, info_hash)?
+        && existing != id
+    {
+        return Err(Error::TorrentTaken(existing));
+    }
+    if tx.execute(
+        "UPDATE task SET url = ?2, headers = '[]', torrent_info_hash = ?3, pending_torrent = NULL
+         WHERE id = ?1 AND kind = 'pending'",
+        params![id.0, url.as_str(), info_hash],
     )? == 0
     {
         return Err(Error::NotFound(id));

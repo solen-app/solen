@@ -72,12 +72,13 @@ impl Rig {
             NonZeroUsize::new(32).unwrap(),
             TorrentNetwork::Internet,
             hs_dlx_app::pikpak::Endpoints::official(),
-            WebConfig {
-                root: dir.join("components"),
-                bundle: Some(bundle()),
-                sources: Sources::official(),
-                update_every: Some(WebConfig::UPDATE_EVERY),
-            },
+            WebConfig::for_ytdlp(
+                dir.join("components"),
+                Some(bundle()),
+                Sources::official(),
+                Some(WebConfig::UPDATE_EVERY),
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp"),
+            ),
         )
         .unwrap();
         service.set_proxy(&Proxy::System).unwrap();
@@ -325,7 +326,7 @@ fn youtube_downloads_pauses_resumes_and_plays() {
     let choice = at_most(&resolved, 360);
     println!(
         "{}：选 {:?}",
-        resolved.info.title, resolved.choices[choice].height
+        resolved.media.title, resolved.choices[choice].height
     );
     let folder = rig.out();
     rig.service
@@ -338,7 +339,7 @@ fn youtube_downloads_pauses_resumes_and_plays() {
     assert_eq!(paused, Status::Paused);
     rig.service.resume(id).unwrap();
     assert_eq!(rig.ended(id, |_| false), Status::Done);
-    let duration = resolved.info.duration.expect("YouTube 给时长");
+    let duration = resolved.media.duration.expect("YouTube 给时长");
     plays(&only_file(&rig.out()), duration);
 
     rig.service.set_web_preference(Preference::Quality).unwrap();
@@ -385,7 +386,7 @@ fn bilibili_downloads_over_a_direct_connection() {
         .expect("有视频的画质");
     println!(
         "{}：选 {:?}",
-        resolved.info.title, resolved.choices[choice].height
+        resolved.media.title, resolved.choices[choice].height
     );
     let folder = rig.out();
     rig.service
@@ -394,7 +395,7 @@ fn bilibili_downloads_over_a_direct_connection() {
     assert_eq!(rig.ended(id, |_| false), Status::Done);
     plays(
         &only_file(&rig.out()),
-        resolved.info.duration.expect("B 站给时长"),
+        resolved.media.duration.expect("B 站给时长"),
     );
 }
 

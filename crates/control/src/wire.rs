@@ -142,9 +142,9 @@ fn offer(offer: &Offer) -> Value {
         Offer::Quality(probe) => json!({ "kind": "quality", "hls": self::probe(probe) }),
         Offer::WebQuality(resolved) => json!({
             "kind": "web-quality",
-            "title": resolved.info.title,
+            "title": resolved.media.title,
             "duration": resolved
-                .info
+                .media
                 .duration
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                 .map(millis),

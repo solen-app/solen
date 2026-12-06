@@ -489,6 +489,7 @@ impl Service {
         let tx = store.transaction()?;
         store::pause_interrupted(&tx)?;
         let settings = store::settings(&tx)?;
+        let site_plugins = store::site_plugins(&tx)?;
         let tasks = store::list(&tx)?;
         let seeding: Vec<TaskId> = tasks
             .iter()
@@ -518,7 +519,12 @@ impl Service {
         let events = Outbox::default();
         let receiver = events.subscribe();
         let update_every = web.update_every;
-        let web = web::Web::new(web, engine.clone());
+        let web = web::Web::new(
+            web,
+            engine.clone(),
+            settings.web_browser.clone(),
+            site_plugins,
+        )?;
         let shared = Arc::new(Shared {
             engine,
             store: Mutex::new(store),
@@ -2136,14 +2142,12 @@ impl Shared {
                 Some(info)
             }
             DraftKind::Hls { .. } | DraftKind::File { .. } => None,
-            DraftKind::Web {
-                video, audio, ext, ..
-            } => {
+            DraftKind::Web(web) => {
                 // 扩展名拼进输出与任务目录里各路的文件名
-                let exts = [Some(ext.as_str())]
+                let exts = [Some(web.ext.as_str())]
                     .into_iter()
                     .chain(
-                        [video, audio]
+                        [&web.video, &web.audio]
                             .into_iter()
                             .flatten()
                             .map(|key| key.ext.as_deref()),
@@ -2174,8 +2178,8 @@ impl Shared {
             (DraftKind::Torrent { .. }, Some(info)) => info.name.clone(),
             (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
             (DraftKind::Cloud { .. }, _) => unreachable!("云离线的草稿上面已交给 create_cloud"),
-            (DraftKind::Web { title, ext, .. }, _) => {
-                format!("{}.{ext}", naming::clean_title(title))
+            (DraftKind::Web(web), _) => {
+                format!("{}.{}", naming::clean_title(&web.title), web.ext)
             }
         };
         let preference = match &draft.kind {
@@ -2183,7 +2187,7 @@ impl Shared {
             DraftKind::File { .. }
             | DraftKind::Torrent { .. }
             | DraftKind::Cloud { .. }
-            | DraftKind::Web { .. } => None,
+            | DraftKind::Web(_) => None,
         };
         // 取名与插入之间别的新建可能插入了占用同一路径的任务，插入时报 PathTaken，就重新取名：每重来一次存储里就多了
         // 一个这次取名时没见过的任务。冲突的路径取名时已见过，即两处算出的路径不一致，是不变量被破坏，照原样报出
@@ -2247,27 +2251,20 @@ impl Shared {
                     (root_name, None, Some(placed), kind)
                 }
                 DraftKind::Cloud { .. } => unreachable!("云离线的草稿上面已交给 create_cloud"),
-                DraftKind::Web {
-                    extractor,
-                    video_id,
-                    video,
-                    audio,
-                    container,
-                    ..
-                } => {
+                DraftKind::Web(web) => {
                     let (name, path) = named(&draft.folder, move || {
                         naming::file_output_for(&folder, &base, &taken)
                     })
                     .await?;
                     let work_dir = naming::file_work_dir(&path);
                     let kind = Kind::Web(WebSpec {
-                        extractor: extractor.clone(),
-                        video_id: video_id.clone(),
-                        video: video.clone(),
-                        audio: audio.clone(),
-                        container: *container,
+                        extractor: web.extractor.clone(),
+                        video_id: web.video_id.clone(),
+                        video: web.video.clone(),
+                        audio: web.audio.clone(),
+                        container: web.container,
                         path,
-                        plugin: WebSpec::YT_DLP.to_owned(),
+                        plugin: web.plugin.clone(),
                     });
                     (name, Some(work_dir), None, kind)
                 }

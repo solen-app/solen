@@ -173,11 +173,16 @@ fn publish_with(server: &Server, base: &Url, version: &str, internals: bool) {
     let mut files = vec![
         ("yt_dlp/__init__.py".to_owned(), FAKE_YT_DLP.to_owned()),
         (
+            "yt_dlp/globals.py".to_owned(),
+            "import types\nplugin_dirs = types.SimpleNamespace(value=['default'])\n".to_owned(),
+        ),
+        (
             "yt_dlp/version.py".to_owned(),
             "__version__ = 'not-the-pypi-spelling'\n".to_owned(),
         ),
     ];
     if internals {
+        files.push(("yt_dlp/cookies.py".to_owned(), String::new()));
         files.push(("yt_dlp/utils/__init__.py".to_owned(), String::new()));
         files.push((
             "yt_dlp/utils/_utils.py".to_owned(),
@@ -296,6 +301,7 @@ fn components(root: &Path, bundle: Bundle, base: &Url) -> Components {
             api: base.join("pypi/").unwrap(),
         },
         Engine::new(NonZeroUsize::new(4).unwrap()),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp"),
     )
 }
 
@@ -370,9 +376,6 @@ async fn components_install_from_nothing() {
         install(&components, Channel::Stable).await.unwrap(),
         installed
     );
-    std::fs::remove_file(&installed.driver).unwrap();
-    assert_eq!(components.installed().unwrap(), Some(installed.clone()));
-    assert!(installed.driver.exists());
 }
 
 /// 下到的 wheel 与 PyPI 给的哈希不符：报出（可重试）、删掉，不装。

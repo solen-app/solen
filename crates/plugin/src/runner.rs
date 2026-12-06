@@ -1,0 +1,931 @@
+//! 插件进程生命周期管理：启动引导、`hello` 握手与自检、常驻解析池、轻量查询槽与独占下载进程。
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hs_m3u8_core::{CancellationToken, Proxy, Url};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Semaphore;
+
+use crate::manifest::{LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
+use crate::protocol::{
+    ClaimAnswer, CookieReason, DownloadRequest, FormatKey, HelloAck, OptionItem, PluginError,
+    ResolveOutput, ResolveRequest, WireError, WireResolveOk, format_key_wire,
+};
+
+/// 随应用分发的 Python 辅助与引导模块源码。
+pub const PYTHON_SDK: &str = include_str!("hs_dlx_plugin.py");
+
+/// 单个插件同时运行的最大常驻 `resolve` 进程数。
+pub const WORKERS: usize = 2;
+/// 标准错误输出保留的末尾字节数。
+const STDERR_TAIL: usize = 8192;
+/// 单行协议消息的最大字节数（64 MiB）。
+const REPLY_LIMIT: usize = 64 << 20;
+/// `hello` 握手与自检的最长等待时间。
+const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
+/// 声明了 `browser-cookies` 权限的插件在发出首个 `stage` 前的最长等待时间（等待钥匙串或密钥环授权）。
+const COOKIE_WAIT: Duration = Duration::from_secs(3 * 60);
+/// 交由插件执行 `download` 时允许无进度输出的最长时间。
+const STALL: Duration = Duration::from_secs(5 * 60);
+/// 进程退出后等待读取完标准错误管道的时限。
+const STDERR_WAIT: Duration = Duration::from_secs(1);
+/// 发送强制终止信号后等待进程退出的时限。
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// 创建 [`Runner`] 所需的运行环境配置。
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    pub plugin: LoadedPlugin,
+    /// 运行时可执行文件路径（须覆盖清单 `runtimes` 声明的全部项）。
+    pub runtimes: BTreeMap<RuntimeKind, PathBuf>,
+    /// 插件第三方 Python 依赖目录（`pip --target` 装出的目录）；无依赖时为 `None`。
+    pub site_dir: Option<PathBuf>,
+    /// 插件专属可读写数据目录（同时作为子进程工作目录）。
+    pub data_dir: PathBuf,
+    /// 插件专属缓存目录。
+    pub cache_dir: PathBuf,
+    /// 存放按内容哈希命名的 `hs_dlx_plugin-<hash>.py` 的目录。
+    pub sdk_dir: PathBuf,
+    /// 用户保存的插件设置项值（缺省项自动按清单默认值填充）。
+    pub settings: BTreeMap<String, serde_json::Value>,
+    /// 单次 `resolve`、`claim`、`options` 的超时时间。
+    pub timeout: Duration,
+}
+
+/// 一个已通过 `hello` 握手的常驻插件子进程。
+struct Worker {
+    child: Option<Child>,
+    dying: Arc<Mutex<Vec<Child>>>,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: Arc<Mutex<String>>,
+    reading: tokio::task::JoinHandle<()>,
+    next_id: u64,
+}
+
+impl Worker {
+    /// 终止进程及其整个进程组/进程树并等待退出（至多 [`STOP_WAIT`]），确保文件句柄已释放。
+    async fn stop(mut self) {
+        let Some(pid) = self.child.as_ref().and_then(Child::id) else {
+            return;
+        };
+        let killed = tokio::process::Command::from(killer(pid)).status().await;
+        if !killed.is_ok_and(|status| status.success())
+            && let Some(child) = self.child.as_mut()
+        {
+            let _signalled = child.start_kill();
+        }
+        if let Some(child) = self.child.as_mut()
+            && tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok()
+        {
+            self.child = None;
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let Some(pid) = child.id() else {
+            return;
+        };
+        let mut child = child;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _spawned = tokio::process::Command::from(killer(pid)).spawn();
+            let _signalled = child.start_kill();
+            let mut dying = self.dying.lock().expect("dying 锁不会中毒");
+            dying.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            dying.push(child);
+        } else {
+            let killed = killer(pid).status();
+            if !killed.is_ok_and(|status| status.success()) {
+                let _signalled = child.start_kill();
+            }
+        }
+    }
+}
+
+fn killer(pid: u32) -> std::process::Command {
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("kill");
+        cmd.args(["-KILL", "--", &format!("-{pid}")]);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt as _;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(NO_WINDOW);
+        cmd
+    };
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    cmd
+}
+
+/// 单个插件的进程管理器。
+pub struct Runner {
+    config: RunnerConfig,
+    effective_settings: BTreeMap<String, serde_json::Value>,
+    idle: Mutex<VecDeque<Worker>>,
+    slots: Semaphore,
+    dying: Arc<Mutex<Vec<Child>>>,
+    /// 专供 `claim`、`options` 等快速无网络请求使用的独立进程槽，不被耗时解析阻塞。
+    quick: tokio::sync::Mutex<Option<Worker>>,
+}
+
+impl Runner {
+    /// 创建插件运行器（子进程在首次请求时按需启动；相对路径按当前工作目录规整为绝对路径，不受子进程切换 `data_dir` 影响）。
+    pub fn new(mut config: RunnerConfig) -> Self {
+        let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
+        config.plugin.dir = abs(config.plugin.dir);
+        for path in config.runtimes.values_mut() {
+            if path.components().count() > 1 || path.is_relative() && path.exists() {
+                *path = abs(path.clone());
+            }
+        }
+        config.site_dir = config.site_dir.map(abs);
+        config.data_dir = abs(config.data_dir);
+        config.cache_dir = abs(config.cache_dir);
+        config.sdk_dir = abs(config.sdk_dir);
+
+        let effective_settings = config.plugin.manifest.effective_settings(&config.settings);
+        Runner {
+            config,
+            effective_settings,
+            idle: Mutex::new(VecDeque::new()),
+            slots: Semaphore::new(WORKERS),
+            dying: Arc::new(Mutex::new(Vec::new())),
+            quick: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn plugin(&self) -> &LoadedPlugin {
+        &self.config.plugin
+    }
+
+    pub fn id(&self) -> &str {
+        &self.config.plugin.manifest.id
+    }
+
+    pub fn config(&self) -> &RunnerConfig {
+        &self.config
+    }
+
+    /// 等待所有在跑和排队的 `resolve` 请求完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；更换或重装插件前调用。
+    pub async fn wait_idle(&self) {
+        if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
+            self.slots.close();
+            drop(all);
+        }
+    }
+
+    /// 停止所有空闲的解析进程与快速查询进程，并等待已终止进程退出释放文件锁。
+    pub async fn stop_workers(&self) {
+        if let Some(worker) = self.quick.lock().await.take() {
+            worker.stop().await;
+        }
+        let idle: Vec<Worker> = self
+            .idle
+            .lock()
+            .expect("idle 锁不会中毒")
+            .drain(..)
+            .collect();
+        for worker in idle {
+            worker.stop().await;
+        }
+        let dying: Vec<Child> = self
+            .dying
+            .lock()
+            .expect("dying 锁不会中毒")
+            .drain(..)
+            .collect();
+        for mut child in dying {
+            let _exited = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+        }
+    }
+
+    /// 独立启动一次插件进程完成 `hello` 握手与自检后立即关闭进程，返回插件报告的握手信息。
+    pub async fn hello_check(&self, cancel: &CancellationToken) -> Result<HelloAck, PluginError> {
+        let (worker, ack) = self.spawn_and_greet(cancel).await?;
+        worker.stop().await;
+        Ok(ack)
+    }
+
+    /// 调用插件的 `claim` 操作（不占解析名额）。
+    pub async fn claim(
+        &self,
+        url: &Url,
+        cancel: &CancellationToken,
+    ) -> Result<ClaimAnswer, PluginError> {
+        self.ensure_op(Op::Claim)?;
+        let req = serde_json::json!({
+            "op": "claim",
+            "url": url.as_str(),
+        });
+        let ok = self.call_quick(req, cancel).await?;
+        #[derive(Deserialize)]
+        struct ClaimOk {
+            claim: ClaimAnswer,
+        }
+        serde_json::from_value::<ClaimOk>(ok)
+            .map(|res| res.claim)
+            .map_err(|error| PluginError::Crashed(format!("claim 响应格式错误：{error}")))
+    }
+
+    /// 调用插件的 `options` 操作查询 `choice` 类型设置项的可选项（不占解析名额）。
+    pub async fn options(
+        &self,
+        key: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<OptionItem>, PluginError> {
+        self.ensure_op(Op::Options)?;
+        let req = serde_json::json!({
+            "op": "options",
+            "key": key,
+        });
+        let ok = self.call_quick(req, cancel).await?;
+        #[derive(Deserialize)]
+        struct OptionsOk {
+            options: Vec<OptionItem>,
+        }
+        serde_json::from_value::<OptionsOk>(ok)
+            .map(|res| res.options)
+            .map_err(|error| PluginError::Crashed(format!("options 响应格式错误：{error}")))
+    }
+
+    /// 经代理 `proxy` 调用插件的 `resolve` 操作解析网址。
+    pub async fn resolve(
+        &self,
+        request: &ResolveRequest,
+        proxy: &Proxy,
+        cancel: &CancellationToken,
+    ) -> Result<ResolveOutput, PluginError> {
+        self.ensure_op(Op::Resolve)?;
+        let proxy_url = proxy_for(proxy, &request.url)?.map_or_else(String::new, |p| p.to_string());
+        let direct = proxy_url.is_empty();
+
+        let _slot = tokio::select! {
+            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
+            () = cancel.cancelled() => return Err(PluginError::Cancelled),
+        };
+        let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
+        let alive = idle.and_then(|mut w| w.alive().then_some(w));
+        let mut worker = match alive {
+            Some(w) => w,
+            None => self.spawn_and_greet(cancel).await?.0,
+        };
+
+        let id = worker.next_id;
+        worker.next_id += 1;
+        let payload = serde_json::json!({
+            "id": id,
+            "op": "resolve",
+            "url": request.url.as_str(),
+            "proxy": proxy_url,
+            "cookies": request.cookies,
+            "site": site_of(&request.url),
+            "expected_id": request.expected_id,
+        });
+
+        let has_browser_perm = self
+            .config
+            .plugin
+            .manifest
+            .permissions
+            .contains(&Permission::BrowserCookies);
+        let mut wait_limit = if has_browser_perm {
+            COOKIE_WAIT
+        } else {
+            self.config.timeout
+        };
+        let mut waiting_cookies = has_browser_perm;
+
+        if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
+            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            return Err(PluginError::Crashed(with_stderr(&reason, &worker)));
+        }
+
+        let (envelope, worker) = loop {
+            let waited = wait_line(&mut worker, wait_limit, cancel).await;
+            let on_timeout = if waiting_cookies {
+                PluginError::Cookies {
+                    reason: CookieReason::Stalled,
+                    message: format!("等待读取浏览器 Cookie 超过 {} 秒", COOKIE_WAIT.as_secs()),
+                }
+            } else {
+                PluginError::TimedOut(self.config.timeout.as_secs())
+            };
+            let (env, next_worker) = parse_envelope(waited, worker, id, on_timeout).await?;
+            worker = next_worker;
+            if env.ok.is_none()
+                && env.error.is_none()
+                && (env.stage.is_some() || env.progress.is_some())
+            {
+                waiting_cookies = false;
+                wait_limit = self.config.timeout;
+                continue;
+            }
+            break (env, worker);
+        };
+
+        match (envelope.ok, envelope.error) {
+            (Some(raw_ok), None) => {
+                let wire: WireResolveOk = serde_json::from_value(raw_ok).map_err(|error| {
+                    PluginError::Crashed(with_stderr(
+                        &format!("resolve 响应解析失败：{error}"),
+                        &worker,
+                    ))
+                })?;
+                let output = wire
+                    .into_output(self.id())
+                    .map_err(|msg| PluginError::Crashed(with_stderr(&msg, &worker)))?;
+                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+
+                if let ResolveOutput::Media(media) = &output
+                    && media.incomplete
+                {
+                    self.check_runtimes_present()?;
+                }
+                Ok(output)
+            }
+            (None, Some(err)) => {
+                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                Err(err.into_plugin_error(direct))
+            }
+            _ => Err(PluginError::Crashed(with_stderr(
+                "响应须恰好包含 ok 或 error 之一",
+                &worker,
+            ))),
+        }
+    }
+
+    /// 另起独占插件进程把 `format` 指定的格式下载到 `output`，进度回调 `(bytes, total)`。
+    ///
+    /// `output` 的文件名须仅含安全字符（不含 `$`、`~`、路径分隔符），结束、出错或取消后均等待整个进程组退出释放文件句柄。
+    pub async fn download(
+        &self,
+        request: &DownloadRequest,
+        format: &FormatKey,
+        output: &Path,
+        proxy: &Proxy,
+        progress: &(dyn Fn(u64, Option<u64>) + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<(), PluginError> {
+        self.ensure_op(Op::Download)?;
+        let proxy_url = proxy_for(proxy, &request.url)?.map_or_else(String::new, |p| p.to_string());
+        let direct = proxy_url.is_empty();
+        let (Some(dir), Some(name)) = (output.parent(), output.file_name()) else {
+            return Err(PluginError::Other(format!(
+                "输出路径缺少目录或文件名：{}",
+                output.display()
+            )));
+        };
+
+        let (mut worker, _) = self.spawn_and_greet(cancel).await?;
+        let id = worker.next_id;
+        worker.next_id += 1;
+        let payload = serde_json::json!({
+            "id": id,
+            "op": "download",
+            "url": request.url.as_str(),
+            "format": format_key_wire(format),
+            "dir": dir.to_string_lossy(),
+            "name": name.to_string_lossy(),
+            "proxy": proxy_url,
+            "cookies": request.cookies,
+            "site": site_of(&request.url),
+        });
+
+        if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
+            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            let err = PluginError::Crashed(with_stderr(&reason, &worker));
+            worker.stop().await;
+            return Err(err);
+        }
+
+        let result = loop {
+            let waited = wait_line(&mut worker, STALL, cancel).await;
+            let line = match waited {
+                Waited::Line(Ok(line)) => line,
+                Waited::Line(Err(reason)) => {
+                    let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+                    break Err(PluginError::Crashed(with_stderr(&reason, &worker)));
+                }
+                Waited::TimedOut => break Err(PluginError::TimedOut(STALL.as_secs())),
+                Waited::Cancelled => break Err(PluginError::Cancelled),
+            };
+            let env: Envelope = match serde_json::from_str(&line) {
+                Ok(env) => env,
+                Err(error) => {
+                    break Err(PluginError::Crashed(with_stderr(
+                        &format!("download 响应解析失败：{error}"),
+                        &worker,
+                    )));
+                }
+            };
+            if env.id != id {
+                break Err(PluginError::Crashed(format!(
+                    "响应编号 {} 与请求编号 {id} 不一致",
+                    env.id
+                )));
+            }
+            if let Some(prog) = env.progress {
+                progress(
+                    prog.bytes.unwrap_or(0.0).max(0.0) as u64,
+                    prog.total.map(|t| t.max(0.0) as u64),
+                );
+                continue;
+            }
+            if env.stage.is_some() && env.ok.is_none() && env.error.is_none() {
+                continue;
+            }
+            match (env.ok, env.error) {
+                (Some(_), None) => break Ok(()),
+                (None, Some(err)) => break Err(err.into_plugin_error(direct)),
+                _ => {
+                    break Err(PluginError::Crashed(with_stderr(
+                        "download 最终响应须包含 ok 或 error",
+                        &worker,
+                    )));
+                }
+            }
+        };
+
+        worker.stop().await;
+        result
+    }
+
+    async fn call_quick(
+        &self,
+        mut req_obj: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, PluginError> {
+        let mut slot = tokio::select! {
+            slot = self.quick.lock() => slot,
+            () = cancel.cancelled() => return Err(PluginError::Cancelled),
+        };
+        if self.slots.is_closed() {
+            return Err(PluginError::Replacing);
+        }
+        let alive = slot.take().and_then(|mut w| w.alive().then_some(w));
+        let mut worker = match alive {
+            Some(w) => w,
+            None => self.spawn_and_greet(cancel).await?.0,
+        };
+        let id = worker.next_id;
+        worker.next_id += 1;
+        req_obj
+            .as_object_mut()
+            .expect("内部构造为 JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
+
+        let waited = match send_line(&mut worker, &req_obj.to_string()).await {
+            Ok(()) => wait_line(&mut worker, self.config.timeout, cancel).await,
+            Err(reason) => Waited::Line(Err(reason)),
+        };
+        let timed_out = PluginError::TimedOut(self.config.timeout.as_secs());
+        let (env, worker) = parse_envelope(waited, worker, id, timed_out).await?;
+        match (env.ok, env.error) {
+            (Some(ok), None) => {
+                *slot = Some(worker);
+                Ok(ok)
+            }
+            (None, Some(err)) => {
+                *slot = Some(worker);
+                Err(err.into_plugin_error(true))
+            }
+            _ => Err(PluginError::Crashed(with_stderr(
+                "响应须恰好包含 ok 或 error 之一",
+                &worker,
+            ))),
+        }
+    }
+
+    fn ensure_op(&self, op: Op) -> Result<(), PluginError> {
+        if self.config.plugin.manifest.ops.contains(&op) {
+            Ok(())
+        } else {
+            Err(PluginError::Unsupported(format!(
+                "插件 {} 未声明 {} 操作",
+                self.id(),
+                op
+            )))
+        }
+    }
+
+    fn check_runtimes_present(&self) -> Result<(), PluginError> {
+        for kind in &self.config.plugin.manifest.runtimes {
+            let Some(path) = self.config.runtimes.get(kind) else {
+                return Err(PluginError::Broken(format!("缺少运行时 {kind}")));
+            };
+            if !path.is_file() {
+                return Err(PluginError::Broken(format!(
+                    "运行时 {kind} 文件不存在：{}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn spawn_and_greet(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(Worker, HelloAck), PluginError> {
+        self.check_runtimes_present()?;
+        let sdk_path = self.prepare_dirs_and_sdk()?;
+        let python = self
+            .config
+            .runtimes
+            .get(&RuntimeKind::Python)
+            .expect("上方已核对 Python 运行时在列");
+
+        let mut command = clean_command(python);
+        #[cfg(unix)]
+        command.process_group(0);
+        command
+            .current_dir(&self.config.data_dir)
+            .arg("-I")
+            .arg("-X")
+            .arg("utf8")
+            .arg(&sdk_path)
+            .arg("--boot")
+            .arg(&self.config.plugin.dir)
+            .arg(&self.config.plugin.manifest.entry);
+        if let Some(site_dir) = &self.config.site_dir {
+            command.arg(site_dir);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().map_err(classify_spawn_error)?;
+        let stdin = child.stdin.take().expect("stdin 已设为 piped");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout 已设为 piped"));
+        let mut stderr_pipe = child.stderr.take().expect("stderr 已设为 piped");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let tail = stderr.clone();
+        let reading = tokio::spawn(async move {
+            let mut buffer = vec![0u8; 4096];
+            while let Ok(read) = stderr_pipe.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+                let mut tail = tail.lock().expect("stderr 锁不会中毒");
+                tail.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                if tail.len() > STDERR_TAIL {
+                    let cut = tail.len() - STDERR_TAIL;
+                    let cut = (cut..tail.len())
+                        .find(|index| tail.is_char_boundary(*index))
+                        .unwrap_or(tail.len());
+                    tail.drain(..cut);
+                }
+            }
+        });
+
+        let mut worker = Worker {
+            child: Some(child),
+            dying: self.dying.clone(),
+            stdin,
+            stdout,
+            stderr,
+            reading,
+            next_id: 1,
+        };
+
+        let runtimes_wire: BTreeMap<&str, String> = self
+            .config
+            .plugin
+            .manifest
+            .runtimes
+            .iter()
+            .filter_map(|kind| {
+                self.config
+                    .runtimes
+                    .get(kind)
+                    .map(|p| (kind.as_str(), p.to_string_lossy().into_owned()))
+            })
+            .collect();
+
+        let hello = serde_json::json!({
+            "id": 0,
+            "op": "hello",
+            "protocol": PROTOCOL_VERSION,
+            "runtimes": runtimes_wire,
+            "data_dir": self.config.data_dir.to_string_lossy(),
+            "cache_dir": self.config.cache_dir.to_string_lossy(),
+            "settings": self.effective_settings,
+        });
+
+        if let Err(reason) = send_line(&mut worker, &hello.to_string()).await {
+            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Broken(detail));
+        }
+
+        let waited = wait_line(&mut worker, HELLO_TIMEOUT, cancel).await;
+        let (env, worker) = match parse_envelope(
+            waited,
+            worker,
+            0,
+            PluginError::Broken(format!(
+                "hello 自检超过 {} 秒未响应",
+                HELLO_TIMEOUT.as_secs()
+            )),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(PluginError::Crashed(detail)) => return Err(PluginError::Broken(detail)),
+            Err(other) => return Err(other),
+        };
+
+        let ack: HelloAck = match (env.ok, env.error) {
+            (Some(ok), None) => match serde_json::from_value::<HelloAck>(ok) {
+                Ok(ack) => ack,
+                Err(error) => {
+                    let detail = with_stderr(&format!("hello 响应格式错误：{error}"), &worker);
+                    worker.stop().await;
+                    return Err(PluginError::Broken(detail));
+                }
+            },
+            (None, Some(err)) => {
+                worker.stop().await;
+                return Err(PluginError::Broken(err.message));
+            }
+            _ => {
+                let detail = with_stderr("hello 响应须包含 ok 或 error", &worker);
+                worker.stop().await;
+                return Err(PluginError::Broken(detail));
+            }
+        };
+
+        let manifest = &self.config.plugin.manifest;
+        if ack.id != manifest.id || ack.version != manifest.version {
+            worker.stop().await;
+            return Err(PluginError::Broken(format!(
+                "hello 返回的身份（{} {}）与清单（{} {}）不一致",
+                ack.id, ack.version, manifest.id, manifest.version
+            )));
+        }
+        let implemented: BTreeSet<Op> = ack.ops.iter().copied().collect();
+        for required in &manifest.ops {
+            if !implemented.contains(required) {
+                worker.stop().await;
+                return Err(PluginError::Broken(format!(
+                    "清单声明了操作 {required}，但插件 hello 未实现它"
+                )));
+            }
+        }
+
+        Ok((worker, ack))
+    }
+
+    fn prepare_dirs_and_sdk(&self) -> Result<PathBuf, PluginError> {
+        for dir in [
+            &self.config.data_dir,
+            &self.config.cache_dir,
+            &self.config.sdk_dir,
+        ] {
+            std::fs::create_dir_all(dir).map_err(|error| {
+                PluginError::Broken(format!("创建目录 {} 失败：{error}", dir.display()))
+            })?;
+        }
+        materialize_sdk(&self.config.sdk_dir)
+    }
+}
+
+/// 将内嵌的 `hs_dlx_plugin.py` 原子写出为 `<sdk_dir>/sdk-<hash>/hs_dlx_plugin.py` 并返回其路径。
+///
+/// 按内容哈希单独建子目录：加入 `sys.path` 时不会把 `sdk_dir` 下的其他文件暴露给模块导入，且应用升级时不会覆盖在跑进程正读取的脚本。
+pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
+    let mut hasher = Sha256::new();
+    hasher.update(PYTHON_SDK.as_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        });
+    let versioned_dir = sdk_dir.join(format!("sdk-{}", &hex[..12]));
+    let target = versioned_dir.join("hs_dlx_plugin.py");
+    if target.is_file() {
+        return Ok(target);
+    }
+    std::fs::create_dir_all(&versioned_dir).map_err(|error| {
+        PluginError::Broken(format!(
+            "创建辅助模块目录 {} 失败：{error}",
+            versioned_dir.display()
+        ))
+    })?;
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = versioned_dir.join(format!("hs_dlx_plugin.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&temp, PYTHON_SDK.as_bytes()).map_err(|error| {
+        PluginError::Broken(format!("写入辅助模块 {} 失败：{error}", temp.display()))
+    })?;
+    if let Err(error) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        // 目录名含 PYTHON_SDK 的 SHA-256 且只由写完的临时文件改名而来；Windows 上并发线程已先放置并被子进程打开时改名会被拒
+        if !target.is_file() {
+            return Err(PluginError::Broken(format!(
+                "放置辅助模块 {} 失败：{error}",
+                target.display()
+            )));
+        }
+    }
+    Ok(target)
+}
+
+/// 构造干净的子进程命令：移除代理环境变量，Windows 下隐藏控制台窗口。
+pub fn clean_command(program: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        command.env_remove(name);
+        command.env_remove(name.to_ascii_lowercase());
+    }
+    #[cfg(windows)]
+    {
+        const NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(NO_WINDOW);
+    }
+    command
+}
+
+fn classify_spawn_error(error: std::io::Error) -> PluginError {
+    let unusable: &[i32] = if cfg!(windows) {
+        &[193, 216, 225, 226]
+    } else {
+        &[8]
+    };
+    let broken = matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| unusable.contains(&code));
+    if broken {
+        PluginError::Broken(format!("启动失败：{error}"))
+    } else {
+        PluginError::System(error.to_string())
+    }
+}
+
+fn proxy_for(proxy: &Proxy, url: &Url) -> Result<Option<Url>, PluginError> {
+    match proxy {
+        Proxy::Direct => Ok(None),
+        Proxy::Url(proxy) => Ok(Some(proxy.clone())),
+        Proxy::System => match hs_m3u8_core::system_proxy() {
+            Ok(Some(system)) => Ok(system.proxy_for(url).cloned()),
+            Ok(None) => Ok(None),
+            Err(error) => Err(PluginError::Proxy(error.to_string())),
+        },
+    }
+}
+
+/// 网址所在的可注册域名（如 `www.bilibili.com` 为 `bilibili.com`）。
+pub fn site_of(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(psl::domain_str(host).unwrap_or(host).to_owned())
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    id: u64,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default)]
+    progress: Option<WireProgress>,
+    #[serde(default)]
+    ok: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<WireError>,
+}
+
+#[derive(Deserialize)]
+struct WireProgress {
+    #[serde(default)]
+    bytes: Option<f64>,
+    #[serde(default)]
+    total: Option<f64>,
+}
+
+enum Waited {
+    Line(Result<String, String>),
+    TimedOut,
+    Cancelled,
+}
+
+async fn send_line(worker: &mut Worker, line: &str) -> Result<(), String> {
+    worker
+        .stdin
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .map_err(|error| format!("写入请求失败：{error}"))?;
+    worker
+        .stdin
+        .flush()
+        .await
+        .map_err(|error| format!("刷新请求失败：{error}"))
+}
+
+async fn wait_line(worker: &mut Worker, limit: Duration, cancel: &CancellationToken) -> Waited {
+    tokio::select! {
+        line = tokio::time::timeout(limit, read_line(worker)) => match line {
+            Ok(line) => Waited::Line(line),
+            Err(_elapsed) => Waited::TimedOut,
+        },
+        () = cancel.cancelled() => Waited::Cancelled,
+    }
+}
+
+async fn read_line(worker: &mut Worker) -> Result<String, String> {
+    let mut reply = String::new();
+    let read = (&mut worker.stdout)
+        .take(REPLY_LIMIT as u64)
+        .read_line(&mut reply)
+        .await
+        .map_err(|error| format!("读取响应失败：{error}"))?;
+    if read == 0 {
+        return Err("进程意外退出".to_owned());
+    }
+    if !reply.ends_with('\n') {
+        return Err(format!("单行响应超过 {REPLY_LIMIT} 字节"));
+    }
+    Ok(reply)
+}
+
+async fn parse_envelope(
+    waited: Waited,
+    mut worker: Worker,
+    expected_id: u64,
+    on_timeout: PluginError,
+) -> Result<(Envelope, Worker), PluginError> {
+    let line = match waited {
+        Waited::Line(Ok(line)) => line,
+        Waited::Line(Err(reason)) => {
+            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
+        }
+        Waited::TimedOut => {
+            worker.stop().await;
+            return Err(on_timeout);
+        }
+        Waited::Cancelled => {
+            worker.stop().await;
+            return Err(PluginError::Cancelled);
+        }
+    };
+    let parsed: Envelope = match serde_json::from_str(&line) {
+        Ok(env) => env,
+        Err(error) => {
+            let detail = with_stderr(&format!("响应不是合法的协议 JSON：{error}"), &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
+        }
+    };
+    if parsed.id != expected_id {
+        worker.stop().await;
+        return Err(PluginError::Crashed(format!(
+            "响应编号 {} 与请求编号 {expected_id} 不一致",
+            parsed.id
+        )));
+    }
+    Ok((parsed, worker))
+}
+
+fn with_stderr(reason: &str, worker: &Worker) -> String {
+    let tail = worker.stderr.lock().expect("stderr 锁不会中毒").clone();
+    let tail = tail.trim();
+    if tail.is_empty() {
+        reason.to_owned()
+    } else {
+        format!("{reason}；{tail}")
+    }
+}

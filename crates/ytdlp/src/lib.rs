@@ -1,13 +1,10 @@
-//! yt-dlp 的组件与解析：第一次用到时把随应用带的 Python（python-build-standalone）与 QuickJS-NG 解出来、从 PyPI 下载
-//! yt-dlp，装进应用的组件目录（见 [`Components`]）；在常驻的 Python 进程里解析网页地址（见 [`Extractor`]）。不知道
-//! 任务、存储与界面。
+//! yt-dlp 的运行组件管理：第一次用到时把随应用带的 Python（python-build-standalone）与 QuickJS-NG 解出来、从 PyPI 下载
+//! yt-dlp 及其锁定依赖，离线装进应用的组件目录并通过插件 `hello` 自检（见 [`Components`]）。不知道任务、存储与界面。
 
 mod archive;
 mod browser;
 mod bundle;
 mod components;
-mod extractor;
-mod info;
 
 use std::path::Path;
 
@@ -16,10 +13,6 @@ pub use crate::bundle::{Bundle, Bundled};
 pub use crate::components::{
     Channel, Components, InstallProgress, Installed, Sources, Stage, is_newer,
 };
-pub use crate::extractor::{
-    Claim, ConnectionFault, Cookie, ExtractError, Extractor, Request, WORKERS,
-};
-pub use crate::info::{Entry, Format, FormatKey, Info, Live, Protocol, Size, Track};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

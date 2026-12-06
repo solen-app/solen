@@ -1,7 +1,7 @@
 [package]
 name = "hs-dlx-ytdlp"
 version.workspace = true
-description = "yt-dlp for hs-dlx: unpacks the bundled Python and QuickJS-NG, installs yt-dlp on demand and extracts web pages in a resident process, without tasks, storage or UI"
+description = "yt-dlp component installer for hs-dlx: unpacks the bundled Python and QuickJS-NG and installs yt-dlp wheels offline"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,12 +11,11 @@ publish = false
 [dependencies]
 # 组件经核心下载，与任务共用代理、证书、重试与续传；PyPI 的接口经核心的 call 请求
 hs-m3u8-core.workspace = true
+hs-dlx-plugin = { path = "../plugin" }
 # 找浏览器的数据目录（见 browser.rs）
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# 交回 yt-dlp 下载时带的 Cookie 按网页的可注册域名取（见 Request::for_download）
-psl.workspace = true
 # 解开随应用带的 Python（tar 经 zstd 压缩）：纯 Rust 的解码器，不用编译 C 的 zstd
 ruzstd = "0.9.1"
 # 核对下载的 wheel

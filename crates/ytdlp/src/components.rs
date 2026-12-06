@@ -13,7 +13,8 @@
 //! - `downloads/wheels/`：下载中与下好了的 wheel 与核心的任务目录（续传用），用过即删
 //! - `staging/`：解包与 pip 安装的临时目录，每次安装前清空
 //! - `trash-<名>-<纳秒>/`：换下来的组件目录（见 [`Components::replace_dir`]），应用启动时删掉
-//! - `driver-<摘要>.py`：解析进程的驱动脚本，按内容命名，内容变了另写一个
+//! - `picker-<摘要>.py`：按本机解释器与平台解析锁定依赖、挑 wheel 的辅助脚本，按内容命名
+//! - `sdk/`：插件启动引导模块目录（自检时由 [`hs_dlx_plugin::Runner`] 写出）
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,12 +29,60 @@ use crate::Error;
 use crate::archive;
 use crate::bundle::{Bundle, Bundled};
 
-/// 解析进程的驱动脚本：列依赖、挑 wheel、自检、解析。
-pub(crate) const DRIVER: &str = include_str!("driver.py");
-/// pip 离线安装、驱动脚本列依赖与挑 wheel 最多多久：不联网，只解包。
+/// 按本机解释器与平台解析 PEP 508 锁定依赖（`requirements`）与按 PEP 425 标签挑选 wheel（`pick`）的辅助脚本。
+const PICKER: &str = r#"import importlib, json, sys
+PIN_EXTRAS = ("pin", "pin-curl-cffi", *(("pin-secretstorage",) if sys.platform.startswith("linux") else ()))
+EXCLUDED = frozenset({"mutagen"})
+
+def requirements(lines):
+    req_mod = importlib.import_module("pip._vendor.packaging.requirements")
+    utils = importlib.import_module("pip._vendor.packaging.utils")
+    found = {}
+    for line in lines:
+        if not isinstance(line, str):
+            continue
+        req = req_mod.Requirement(line)
+        marker = req.marker
+        wanted = marker is not None and any(marker.evaluate({"extra": ex}) for ex in PIN_EXTRAS)
+        name = str(utils.canonicalize_name(req.name))
+        if not wanted or name in EXCLUDED:
+            continue
+        specs = list(req.specifier)
+        if len(specs) != 1 or specs[0].operator != "==":
+            sys.exit(f"{line} 的版本没写死")
+        found[name] = str(specs[0].version)
+    return [{"name": k, "version": v} for k, v in sorted(found.items())]
+
+def pick(files):
+    tags = importlib.import_module("pip._vendor.packaging.tags")
+    utils = importlib.import_module("pip._vendor.packaging.utils")
+    order = {str(tag): rank for rank, tag in enumerate(tags.sys_tags())}
+    chosen = {}
+    for name, listed in files.items():
+        best = None
+        for item in listed if isinstance(listed, list) else []:
+            fn = item.get("filename") if isinstance(item, dict) else ""
+            if not isinstance(fn, str) or not fn.endswith(".whl"):
+                continue
+            ranks = [order[str(t)] for t in utils.parse_wheel_filename(fn)[3] if str(t) in order]
+            if ranks and (best is None or min(ranks) < best[0]):
+                best = (min(ranks), fn)
+        if best is None:
+            sys.exit(f"{name} 没有本机能装的预编译包")
+        chosen[name] = best[1]
+    return chosen
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+data = json.load(sys.stdin)
+if cmd == "requirements":
+    json.dump(requirements(data if isinstance(data, list) else []), sys.stdout)
+elif cmd == "pick":
+    json.dump(pick(data if isinstance(data, dict) else {}), sys.stdout)
+else:
+    sys.exit(f"未知命令：{cmd}")
+"#;
+/// pip 离线安装、列依赖与挑 wheel 最多多久：不联网，只解包。
 const PIP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// 自检最多多久：只导入模块、核对 yt-dlp 认得 QuickJS-NG、让它算一个式子。
-const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// 换下来的组件目录挪到的名字的前缀（见 [`Components::replace_dir`]）。
 const TRASH: &str = "trash-";
 /// 组件目录被别的进程暂时占着、改不了名时最多等多久（见 [`rename_dir`]）：杀毒软件扫完刚写出的文件就放开，虚拟机里
@@ -87,7 +136,7 @@ pub struct Installed {
     pub python: PathBuf,
     /// QuickJS-NG：yt-dlp 解 YouTube 的 JavaScript 挑战用
     pub quickjs: PathBuf,
-    /// yt-dlp 与依赖所在的目录（pip 的 `--target`），由驱动脚本加进 `sys.path`
+    /// yt-dlp 与依赖所在的目录（pip 的 `--target`），由插件启动引导加进 `sys.path`
     pub site: PathBuf,
     /// yt-dlp 的版本，PEP 440 规范化的写法（与 PyPI 上的一致）
     pub version: String,
@@ -96,7 +145,6 @@ pub struct Installed {
     /// 用户换回上一个版本时换下的那个：嫌它有问题，自动更新不再装它；没换回过、或之后换成过别的版本时为 None（重装同一
     /// 版本时照旧）
     pub skipped: Option<String>,
-    pub driver: PathBuf,
 }
 
 /// 随应用带的运行时。
@@ -186,24 +234,37 @@ pub struct Components {
     bundle: Bundle,
     sources: Sources,
     engine: Engine,
+    plugin_dir: PathBuf,
     /// 安装与更新一次只做一个
     busy: tokio::sync::Mutex<()>,
 }
 
 impl Components {
-    /// 组件放在 `root` 下（不存在时第一次安装时建）；`engine` 下载组件、请求 PyPI 的接口。
-    pub fn new(root: PathBuf, bundle: Bundle, sources: Sources, engine: Engine) -> Components {
+    /// 组件放在 `root` 下（不存在时第一次安装时建）；`engine` 下载组件、请求 PyPI 的接口；`plugin_dir` 为 `yt-dlp` 插件目录。
+    pub fn new(
+        root: PathBuf,
+        bundle: Bundle,
+        sources: Sources,
+        engine: Engine,
+        plugin_dir: PathBuf,
+    ) -> Components {
         Components {
             root,
             bundle,
             sources,
             engine,
+            plugin_dir,
             busy: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// 装全了的组件；缺哪一样（含装 yt-dlp 时的 Python 的 ABI 与这一版应用带的不同）时为 None。驱动脚本按内容命名，应用升级后换了内容时
-    /// 在这里写出新的。状态文件读不出、内容认不出、驱动脚本写不出时报 [`Error::Disk`]（[`Components::install`] 能修好）。
+    /// `yt-dlp` 插件所在的目录。
+    pub fn plugin_dir(&self) -> &Path {
+        &self.plugin_dir
+    }
+
+    /// 装全了的组件；缺哪一样（含装 yt-dlp 时的 Python 的 ABI 与这一版应用带的不同）时为 None。状态文件读不出、内容认不出时报
+    /// [`Error::Disk`]（[`Components::install`] 能修好）。
     pub fn installed(&self) -> Result<Option<Installed>, Error> {
         let Some(state) = self.state()? else {
             return Ok(None);
@@ -218,9 +279,6 @@ impl Components {
             .all(|path| path.exists());
         if !present {
             return Ok(None);
-        }
-        if !installed.driver.exists() {
-            write_atomically_blocking(&installed.driver, DRIVER.as_bytes())?;
         }
         Ok(Some(installed))
     }
@@ -324,14 +382,9 @@ impl Components {
         if !back.site.is_dir() {
             return Err(Error::NoPrevious);
         }
-        let found = self_test(
-            &back.python,
-            &back.driver,
-            &back.site,
-            &back.quickjs,
-            cancel,
-        )
-        .await?;
+        let found = self
+            .self_test(&back.python, &back.site, &back.quickjs, cancel)
+            .await?;
         if found != previous {
             return Err(Error::SelfTest(format!(
                 "要换回的是 {previous}，那个目录里装的是 {found}"
@@ -368,7 +421,7 @@ impl Components {
             ]),
             Ok(None) | Err(_) => None,
         };
-        let driver = self.driver_path();
+        let picker = self.picker_path();
         for name in &names {
             let path = self.root.join(name);
             let trash = name.starts_with(TRASH) && !pending.contains(name);
@@ -378,11 +431,12 @@ impl Components {
                     .any(|prefix| name.starts_with(prefix))
                     && !keep.contains(name)
             });
-            let stale_driver = keep.is_some() && name.starts_with("driver-") && path != driver;
+            let stale_script = keep.is_some()
+                && (name.starts_with("driver-") || (name.starts_with("picker-") && path != picker));
             // 清理失败不影响已装好的，下次启动时再删
             if trash || stale_dir {
                 let _left = tokio::fs::remove_dir_all(&path).await;
-            } else if stale_driver {
+            } else if stale_script {
                 let _left = tokio::fs::remove_file(&path).await;
             }
         }
@@ -446,14 +500,14 @@ impl Components {
                 bytes: 0,
                 total: None,
             });
-            match self_test(
-                &installed.python,
-                &installed.driver,
-                &installed.site,
-                &installed.quickjs,
-                cancel,
-            )
-            .await
+            match self
+                .self_test(
+                    &installed.python,
+                    &installed.site,
+                    &installed.quickjs,
+                    cancel,
+                )
+                .await
             {
                 Ok(_) => return Ok(installed),
                 Err(Error::SelfTest(_)) => {}
@@ -544,7 +598,6 @@ impl Components {
             version: version.to_owned(),
             previous,
             skipped,
-            driver: self.driver_path(),
         }
     }
 
@@ -612,9 +665,9 @@ impl Components {
         .await
     }
 
-    fn driver_path(&self) -> PathBuf {
-        let digest = archive::sha256_bytes(DRIVER.as_bytes());
-        self.root.join(format!("driver-{}.py", &digest[..12]))
+    fn picker_path(&self) -> PathBuf {
+        let digest = archive::sha256_bytes(PICKER.as_bytes());
+        self.root.join(format!("picker-{}.py", &digest[..12]))
     }
 
     fn state(&self) -> Result<Option<State>, Error> {
@@ -691,9 +744,9 @@ impl Components {
                 .await
                 .map_err(|error| Error::disk(dir, &error))?;
         }
-        let driver = self.driver_path();
-        if !driver.exists() {
-            write_atomically(&driver, DRIVER.as_bytes()).await?;
+        let picker = self.picker_path();
+        if !picker.exists() {
+            write_atomically(&picker, PICKER.as_bytes()).await?;
         }
         Ok(())
     }
@@ -841,13 +894,13 @@ impl Components {
         };
         at(Stage::Resolving);
         let python = executable(&self.root, "python", &self.bundle.python);
-        let driver = self.driver_path();
+        let picker = self.picker_path();
         // yt-dlp 这个版本与它锁定的依赖，各自在 PyPI 上的文件
         let release = self.release(proxy, PROJECT, version, cancel).await?;
         let requires = release.info.requires_dist.clone().unwrap_or_default();
-        let listed = run_driver(&python, &driver, "requirements", &requires, cancel).await?;
+        let listed = run_picker(&python, &picker, "requirements", &requires, cancel).await?;
         let requirements: Vec<Requirement> = serde_json::from_slice(&listed)
-            .map_err(|error| Error::Command(format!("驱动脚本列出的依赖认不出：{error}")))?;
+            .map_err(|error| Error::Command(format!("列出的依赖认不出：{error}")))?;
         let mut files: BTreeMap<String, Vec<ReleaseFile>> = BTreeMap::new();
         files.insert(PROJECT.to_owned(), release.urls);
         for requirement in &requirements {
@@ -856,14 +909,14 @@ impl Components {
                 .await?;
             files.insert(requirement.name.clone(), release.urls);
         }
-        let picked = run_driver(&python, &driver, "pick", &files, cancel)
+        let picked = run_picker(&python, &picker, "pick", &files, cancel)
             .await
             .map_err(|error| match error {
                 Error::Exited(reason) => Error::Unsupported(reason),
                 error => error,
             })?;
         let picked: BTreeMap<String, String> = serde_json::from_slice(&picked)
-            .map_err(|error| Error::Command(format!("驱动脚本挑的包认不出：{error}")))?;
+            .map_err(|error| Error::Command(format!("挑出的包认不出：{error}")))?;
         let chosen: Vec<ReleaseFile> = picked
             .iter()
             .map(|(name, filename)| {
@@ -871,7 +924,7 @@ impl Components {
                     .get(name)
                     .and_then(|listed| listed.iter().find(|file| file.filename == *filename))
                     .cloned()
-                    .ok_or_else(|| Error::Command(format!("驱动脚本挑了不在列的 {filename}")))
+                    .ok_or_else(|| Error::Command(format!("挑了不在列的 {filename}")))
             })
             .collect::<Result<_, _>>()?;
         // 逐个下载，进度按字节合计
@@ -916,7 +969,7 @@ impl Components {
             total: None,
         });
         let quickjs = executable(&self.root, "quickjs", &self.bundle.quickjs);
-        let found = self_test(&python, &driver, &staging, &quickjs, cancel).await?;
+        let found = self.self_test(&python, &staging, &quickjs, cancel).await?;
         if found != version {
             return Err(Error::SelfTest(format!(
                 "要装的是 {version}，装上的是 {found}"
@@ -958,6 +1011,45 @@ impl Components {
             .await?;
         serde_json::from_slice(&body)
             .map_err(|error| Error::Index(format!("PyPI 回的 {name} {version} 认不出：{error}")))
+    }
+
+    /// 经插件协议第 1 版 `hello` 启动 `yt-dlp` 插件完成自检，返回安装元数据中规范化的 `yt-dlp` 版本号。
+    async fn self_test(
+        &self,
+        python: &Path,
+        site: &Path,
+        quickjs: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<String, Error> {
+        let plugin = hs_dlx_plugin::LoadedPlugin::load(&self.plugin_dir)
+            .map_err(|error| Error::SelfTest(format!("载入 yt-dlp 插件清单失败：{error}")))?;
+        let mut runtimes = BTreeMap::new();
+        runtimes.insert(hs_dlx_plugin::RuntimeKind::Python, python.to_path_buf());
+        runtimes.insert(hs_dlx_plugin::RuntimeKind::QuickJs, quickjs.to_path_buf());
+        let runner = hs_dlx_plugin::Runner::new(hs_dlx_plugin::RunnerConfig {
+            plugin,
+            runtimes,
+            site_dir: Some(site.to_path_buf()),
+            data_dir: self.root.join("staging").join("selftest-data"),
+            cache_dir: self.root.join("staging").join("selftest-cache"),
+            sdk_dir: self.root.join("sdk"),
+            settings: BTreeMap::new(),
+            timeout: Duration::from_secs(60),
+        });
+        let ack = runner
+            .hello_check(cancel)
+            .await
+            .map_err(|error| match error {
+                hs_dlx_plugin::PluginError::Cancelled => Error::Cancelled,
+                hs_dlx_plugin::PluginError::System(reason) => Error::Command(reason),
+                hs_dlx_plugin::PluginError::TimedOut(secs) => {
+                    Error::Command(format!("自检超过 {secs} 秒未完成"))
+                }
+                hs_dlx_plugin::PluginError::Broken(reason) => Error::SelfTest(reason),
+                other => Error::SelfTest(other.to_string()),
+            })?;
+        ack.package_version
+            .ok_or_else(|| Error::SelfTest("插件 hello 未报出 yt-dlp 版本号".to_owned()))
     }
 }
 
@@ -1039,24 +1131,9 @@ async fn remove(path: &Path) -> Result<(), Error> {
         .map_err(|error| Error::disk(path, &error))
 }
 
-/// 访问 `url` 时经的代理；直连时为 None。系统代理读不了时报 [`Error::Proxy`]。
-pub(crate) fn proxy_for(proxy: &Proxy, url: &Url) -> Result<Option<Url>, Error> {
-    match proxy {
-        Proxy::Direct => Ok(None),
-        Proxy::Url(proxy) => Ok(Some(proxy.clone())),
-        Proxy::System => match hs_m3u8_core::system_proxy() {
-            Ok(Some(system)) => Ok(system.proxy_for(url).cloned()),
-            Ok(None) => Ok(None),
-            Err(error) => Err(Error::Proxy(error.to_string())),
-        },
-    }
-}
-
-/// 起子进程的命令：不读环境变量里的代理（代理只照应用的设置给）、yt-dlp 不加载本机装的插件（`YTDLP_NO_PLUGINS`，
-/// `-I` 挡不住它的插件目录）；Windows 上不弹控制台窗口。
-pub(crate) fn command(program: &Path) -> tokio::process::Command {
+/// 起子进程的命令：不读环境变量里的代理（代理只照应用的设置给）；Windows 上不弹控制台窗口。
+fn command(program: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    command.env("YTDLP_NO_PLUGINS", "1");
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
         command.env_remove(name);
         command.env_remove(name.to_ascii_lowercase());
@@ -1095,66 +1172,22 @@ fn pip_args(target: &Path) -> Vec<String> {
     args
 }
 
-/// 运行驱动脚本的命令 `name`，标准输入为 `input` 的 JSON，返回标准输出。
-async fn run_driver(
+/// 运行辅助脚本的命令 `name`，标准输入为 `input` 的 JSON，返回标准输出。
+async fn run_picker(
     python: &Path,
-    driver: &Path,
+    picker: &Path,
     name: &str,
     input: &impl Serialize,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, Error> {
     let mut script = command(python);
-    script.arg("-I").arg("-X").arg("utf8").arg(driver).arg(name);
-    let input = serde_json::to_vec(input).expect("驱动脚本的输入总能写成 JSON");
+    script.arg("-I").arg("-X").arg("utf8").arg(picker).arg(name);
+    let input = serde_json::to_vec(input).expect("辅助脚本的输入总能写成 JSON");
     run_with(script, Some(input), PIP_TIMEOUT, cancel).await
 }
 
-/// 自检：驱动脚本导入 `site` 里的 yt-dlp 与解 JavaScript 挑战的 yt-dlp-ejs、核对 yt-dlp 认得 `quickjs`，`quickjs` 算出
-/// 一个式子；返回 yt-dlp 规范化的版本。
-async fn self_test(
-    python: &Path,
-    driver: &Path,
-    site: &Path,
-    quickjs: &Path,
-    cancel: &CancellationToken,
-) -> Result<String, Error> {
-    let mut selftest = command(python);
-    selftest
-        .arg("-I")
-        .arg("-X")
-        .arg("utf8")
-        .arg(driver)
-        .arg("selftest")
-        .arg(site)
-        .arg(quickjs);
-    let out = run(selftest, SELF_TEST_TIMEOUT, cancel)
-        .await
-        .map_err(|error| match error {
-            Error::Exited(reason) => Error::SelfTest(reason),
-            error => error,
-        })?;
-    #[derive(Deserialize)]
-    struct Report {
-        yt_dlp: String,
-    }
-    let report: Report = serde_json::from_slice(&out)
-        .map_err(|error| Error::SelfTest(format!("驱动脚本的输出认不出：{error}")))?;
-    let mut sum = command(quickjs);
-    sum.args(["-e", "print(6 * 7)"]);
-    let out = run(sum, SELF_TEST_TIMEOUT, cancel)
-        .await
-        .map_err(|error| match error {
-            Error::Exited(reason) => Error::SelfTest(format!("QuickJS-NG 运行不了：{reason}")),
-            error => error,
-        })?;
-    if String::from_utf8_lossy(&out).trim() != "42" {
-        return Err(Error::SelfTest("QuickJS-NG 算错了式子".to_owned()));
-    }
-    Ok(report.yt_dlp)
-}
-
 /// 运行 `command` 到结束，返回标准输出（见 [`run_with`]）。
-pub(crate) async fn run(
+async fn run(
     command: tokio::process::Command,
     timeout: Duration,
     cancel: &CancellationToken,

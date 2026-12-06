@@ -9,7 +9,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hs_dlx_ytdlp::{Bundle, Bundled, ExtractError, FormatKey, Sources, Track};
+use hs_dlx_plugin::{FormatKey, PluginError, Track};
+use hs_dlx_ytdlp::{Bundle, Bundled, Sources};
 use hs_m3u8_core::Url;
 use tokio::sync::mpsc;
 
@@ -17,10 +18,11 @@ use super::prepare::Entry;
 use super::{Answer, Event, Offer, Service, Stage, Step, WebConfig, WebState, lock};
 use crate::page::{Page, PageEvent, PageHost, PageSession};
 use crate::store::{self, NewPending};
-use crate::task::{Draft, DraftKind};
+use crate::task::{Draft, DraftKind, WebDraft};
 use crate::web::Container;
 use crate::{
     Action, Ask, Error, Failure, FailureKind, PagePace, Status, Store, TaskId, TorrentNetwork,
+    WebSpec,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -67,7 +69,16 @@ fn lay_out(root: &Path) {
     std::fs::create_dir_all(root.join("python-test/python/bin")).unwrap();
     std::os::unix::fs::symlink(python, root.join("python-test/python/bin/python3")).unwrap();
     std::fs::create_dir_all(root.join("quickjs-test")).unwrap();
-    std::fs::write(root.join("quickjs-test/qjs"), "").unwrap();
+    let qjs = root.join("quickjs-test/qjs");
+    std::fs::write(
+        &qjs,
+        b"#!/bin/sh\n[ \"$1\" = --help ] && echo 'QuickJS-ng version 0.18.0' || echo 42\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&qjs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::os::unix::fs::symlink(site, root.join("yt-dlp-dev")).unwrap();
     std::fs::write(
         root.join("state.json"),
@@ -88,12 +99,13 @@ fn with_events(dir: &Path, root: PathBuf) -> (Service, mpsc::UnboundedReceiver<E
             public_trackers: Vec::new(),
         },
         crate::pikpak::Endpoints::official(),
-        WebConfig {
+        WebConfig::for_ytdlp(
             root,
-            bundle: Some(bundle()),
-            sources: Sources::official(),
-            update_every: None,
-        },
+            Some(bundle()),
+            Sources::official(),
+            None,
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp"),
+        ),
     )
     .unwrap();
     service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
@@ -112,12 +124,16 @@ fn components_that_cannot_start_are_marked_broken() {
     std::fs::write(&python, b"").unwrap();
     let service = service(&dir, root);
     let page = Url::parse("https://www.youtube.com/watch?v=x").unwrap();
-    let resolving = service.handle.shared.resolving(page.clone(), &[]).unwrap();
+    let resolving = service
+        .handle
+        .shared
+        .resolving(WebSpec::YT_DLP, page.clone(), &[])
+        .unwrap();
     let result = service.handle.shared.runtime.block_on(resolving);
-    assert!(matches!(result, Err(ExtractError::Broken(_))), "{result:?}");
+    assert!(matches!(result, Err(PluginError::Broken(_))), "{result:?}");
     assert!(matches!(*service.web_state().borrow(), WebState::Broken(_)));
     assert!(matches!(
-        service.handle.shared.resolving(page, &[]),
+        service.handle.shared.resolving(WebSpec::YT_DLP, page, &[]),
         Err(Error::WebNotReady)
     ));
 }
@@ -198,7 +214,8 @@ fn web_draft(
         url: base.join("page").unwrap(),
         headers: Vec::new(),
         folder,
-        kind: DraftKind::Web {
+        kind: DraftKind::Web(Box::new(WebDraft {
+            plugin: WebSpec::YT_DLP.to_owned(),
             title: "两路".to_owned(),
             extractor: "HTML5MediaEmbed".to_owned(),
             video_id: "page-1".to_owned(),
@@ -206,7 +223,7 @@ fn web_draft(
             audio,
             container,
             ext: ext.to_owned(),
-        },
+        })),
     }
 }
 

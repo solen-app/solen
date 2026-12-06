@@ -211,12 +211,7 @@ fn service(store: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
         },
         hs_dlx_app::pikpak::Endpoints::official(),
         // 网页视频不在这里测：不给组件
-        hs_dlx_app::WebConfig {
-            root: std::env::temp_dir().join("hs-dlx-no-web"),
-            bundle: None,
-            sources: hs_dlx_app::ytdlp::Sources::official(),
-            update_every: None,
-        },
+        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
     )
     .unwrap()
 }

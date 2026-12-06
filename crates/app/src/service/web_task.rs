@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hs_dlx_ytdlp::{
-    Cookie, CookieSource, ExtractError, Extractor, Format, FormatKey, Info, Protocol, Request,
+use hs_dlx_plugin::{
+    Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
     Track,
 };
+use hs_dlx_ytdlp::CookieSource;
 use hs_m3u8_core::remux::{FileInput, Streams, WriteProgress};
 use hs_m3u8_core::{
     CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, OutputOptions, Proxy,
@@ -85,10 +86,14 @@ impl Stop {
         }
     }
 
-    fn extract(error: &ExtractError) -> Stop {
+    fn plugin(
+        error: &PluginError,
+        cookie_source: Option<&CookieSource>,
+        builtin_components: bool,
+    ) -> Stop {
         match error {
-            ExtractError::Cancelled => Stop::Paused,
-            error => Stop::Failed(Failure::of_extract(error)),
+            PluginError::Cancelled => Stop::Paused,
+            error => Stop::Failed(Failure::of_plugin(error, cookie_source, builtin_components)),
         }
     }
 
@@ -147,15 +152,22 @@ fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
     }
 }
 
+struct WebPlugin<'a> {
+    runner: &'a Runner,
+    browser: Option<&'a CookieSource>,
+    builtin_components: bool,
+}
 /// 一次运行里各步共用的。
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
     id: TaskId,
     spec: &'a WebSpec,
-    /// 重新解析用的（网页地址、Cookie）；交回 yt-dlp 下时它再解析一次
-    request: &'a Request,
+    /// 重新解析用的（网页地址、Cookie、期望的视频编号）
+    request: &'a ResolveRequest,
+    browser: Option<&'a CookieSource>,
+    builtin_components: bool,
     work_dir: &'a Path,
-    extractor: &'a Extractor,
+    runner: &'a Runner,
     proxy: &'a Proxy,
     cancel: &'a CancellationToken,
     leftovers: &'a Mutex<Vec<Leftover>>,
@@ -182,23 +194,39 @@ impl Shared {
         proxy: Proxy,
         browser: Option<CookieSource>,
     ) -> Result<WebRun, crate::Error> {
-        let extractor = lock(&self.web.extractor)
-            .clone()
-            .ok_or(crate::Error::WebNotReady)?;
+        let spec = task.spec.web().expect("只为网页视频任务开始");
+        let (runner, ytdlp_active) = if spec.plugin == WebSpec::YT_DLP {
+            let active = lock(&self.web.ytdlp)
+                .clone()
+                .ok_or(crate::Error::WebNotReady)?;
+            (active.runner.clone(), Some(active))
+        } else {
+            let runner = self.web.runner_for(&spec.plugin).ok_or_else(|| {
+                crate::Error::InvalidInput(format!("插件 {} 未安装", spec.plugin))
+            })?;
+            (runner, None)
+        };
         let cancel = CancellationToken::new();
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
             let leftovers = Mutex::new(Vec::new());
+            let target = WebPlugin {
+                runner: &runner,
+                browser: browser.as_ref(),
+                builtin_components: ytdlp_active.is_some(),
+            };
             let outcome = match shared
-                .run_web(&task, &extractor, &proxy, browser, &token, &leftovers)
+                .run_web(&task, target, &proxy, &token, &leftovers)
                 .await
             {
                 Ok(finished) => Outcome::Finished(finished),
                 Err(Stop::Paused) => Outcome::Paused,
                 Err(Stop::Failed(failure)) => {
-                    if failure.kind == FailureKind::WebComponents {
-                        shared.web.broken(&extractor, failure.message.clone());
+                    if failure.kind == FailureKind::WebComponents
+                        && let Some(active) = &ytdlp_active
+                    {
+                        shared.web.broken(active, failure.message.clone());
                     }
                     Outcome::Failed(failure)
                 }
@@ -213,9 +241,8 @@ impl Shared {
     async fn run_web(
         self: &Arc<Self>,
         task: &Task,
-        extractor: &Extractor,
+        target: WebPlugin<'_>,
         proxy: &Proxy,
-        browser: Option<CookieSource>,
         cancel: &CancellationToken,
         leftovers: &Mutex<Vec<Leftover>>,
     ) -> Result<Finished, Stop> {
@@ -251,13 +278,10 @@ impl Shared {
         tokio::fs::create_dir_all(&work_dir)
             .await
             .map_err(|error| Stop::disk(&work_dir, &error))?;
-        // 任务是照专门的解析器建的；网址仍归它时 yt-dlp 照样先用它，归不了了（新版的 yt-dlp 去掉了它）时通用解析器
-        // 找到的也接得上：是不是同一个视频由视频编号核对
-        let request = Request {
+        let request = ResolveRequest {
             url: task.spec.url.clone(),
             cookies: cookies(&task.spec.url, &task.spec.headers),
-            generic: true,
-            browser,
+            expected_id: Some(spec.video_id.clone()),
         };
         // 系统代理按网页地址定下一个，解析与下载都走它：直链与出口绑定，而格式地址的主机可能在系统代理的例外里
         let proxy = match proxy {
@@ -271,8 +295,10 @@ impl Shared {
             id: task.id,
             spec,
             request: &request,
+            browser: target.browser,
+            builtin_components: target.builtin_components,
             work_dir: &work_dir,
-            extractor,
+            runner: target.runner,
             proxy: &proxy,
             cancel,
             leftovers,
@@ -294,23 +320,29 @@ impl Shared {
     }
 
     /// 解析网页，核对还是同一个视频（视频编号）。
-    async fn resolve_web(&self, ctx: Ctx<'_>) -> Result<Info, Stop> {
+    async fn resolve_web(&self, ctx: Ctx<'_>) -> Result<Media, Stop> {
         self.web_progress(ctx.id, WebProgress::Resolving);
-        let info = ctx
-            .extractor
-            .extract(ctx.request, ctx.proxy, ctx.cancel)
+        let output = ctx
+            .runner
+            .resolve(ctx.request, ctx.proxy, ctx.cancel)
             .await
-            .map_err(|error| Stop::extract(&error))?;
-        if info.id != ctx.spec.video_id {
+            .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
+        let ResolveOutput::Media(media) = output else {
+            return Err(Stop::failed(
+                FailureKind::WebGone,
+                "网页返回的内容已不再是单个视频",
+            ));
+        };
+        if media.id != ctx.spec.video_id {
             return Err(Stop::failed(
                 FailureKind::WebGone,
                 format!(
                     "网页中的视频已更换（{}，原为 {}）",
-                    info.id, ctx.spec.video_id
+                    media.id, ctx.spec.video_id
                 ),
             ));
         }
-        Ok(info)
+        Ok(*media)
     }
 
     /// 下没下完的各路（`files` 与 `lanes` 一一对应）；都下完了时不解析网页。直链被拒或没了（过期、与出口绑定）时
@@ -344,7 +376,7 @@ impl Shared {
                 // 交回 yt-dlp 的那一路由它重新解析后自己等
                 if let Some(until) = format
                     .available_at
-                    .filter(|_| route(format) != Route::YtDlp)
+                    .filter(|_| route(format) != Route::Plugin)
                 {
                     self.web_progress(ctx.id, WebProgress::Waiting { until });
                     wait_until(until, ctx.cancel).await?;
@@ -399,7 +431,7 @@ impl Shared {
         ctx: Ctx<'_>,
         at: Position,
         lane: &Lane<'_>,
-        info: &Info,
+        media: &Media,
         format: &Format,
         file: &Path,
     ) -> Result<u64, Stop> {
@@ -413,11 +445,11 @@ impl Shared {
                 FailureKind::Unsupported,
                 format!("格式 {} {reason}", format.id),
             )),
-            Route::YtDlp => {
-                // yt-dlp 报的已下字节含 `.part` 里原有的：以第一次报的为起点
+            Route::Plugin => {
+                // 插件报的已下字节含 `.part` 里原有的：以第一次报的为起点
                 let read = Mutex::new(None::<(u64, u64)>);
-                let request = ctx.request.for_download(info);
-                ctx.extractor
+                let request = ctx.request.for_download(media);
+                ctx.runner
                     .download(
                         &request,
                         lane.key,
@@ -432,7 +464,7 @@ impl Shared {
                         ctx.cancel,
                     )
                     .await
-                    .map_err(|error| Stop::extract(&error))?;
+                    .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
                 let read = *lock(&read);
                 Ok(read.map_or(0, |(start, now)| now.saturating_sub(start)))
             }
@@ -756,8 +788,8 @@ impl Reporter {
 }
 
 /// `key` 在这次解析的 `info` 里认出的格式；认不出时以格式变了报出（不拿编号相同、属性不同的顶上）。
-fn find<'a>(info: &'a Info, key: &FormatKey) -> Result<&'a Format, Stop> {
-    info.find(key).ok_or_else(|| {
+fn find<'a>(media: &'a Media, key: &FormatKey) -> Result<&'a Format, Stop> {
+    media.find(key).ok_or_else(|| {
         Stop::failed(
             FailureKind::WebChanged,
             format!(

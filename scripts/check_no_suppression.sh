@@ -36,8 +36,8 @@ check "用了注释压制检查" git grep --untracked -niE \
   -e '#[[:space:]]*type[[:space:]]*:[[:space:]]*ignore' \
   -e '#[[:space:]]*(pyright|mypy)[[:space:]]*:' \
   -e '#[[:space:]]*(fmt[[:space:]]*:[[:space:]]*(off|skip)|isort[[:space:]]*:[[:space:]]*skip)' -- \
-  'scripts/*.py' 'tests/*.py'
+  'scripts/*.py' 'tests/*.py' 'crates/*.py' 'plugins/*.py'
 check "压掉了警告" git grep --untracked -nE \
   -e '(mark|warnings)\.(filterwarnings|simplefilter)[[:space:]]*\(' -- \
-  'scripts/*.py' 'tests/*.py'
+  'scripts/*.py' 'tests/*.py' 'crates/*.py' 'plugins/*.py'
 exit "$found"
