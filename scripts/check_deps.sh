@@ -17,6 +17,8 @@ rules=(
   "hs-dlx-torrent hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay"
   # 云离线只管与网盘的接口（经 core 发请求），不知道任务、存储、插件与界面
   "hs-dlx-cloud hs-dlx-app hs-dlx-plugin gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent rusqlite"
+  # 子进程隔离只封装操作系统沙盒原语，不知道任何业务、下载核心与界面
+  "hs-dlx-sandbox hs-m3u8-core hs-dlx-app hs-dlx-plugin hs-dlx-ytdlp hs-dlx-control gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
   # 插件只管清单、认领、协议与进程，不知道任务、存储、控制协议与界面
   "hs-dlx-plugin hs-dlx-app hs-dlx-ytdlp hs-dlx-control gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
   # yt-dlp 只管组件安装（经 core 下载、经 plugin 自检），不知道任务、存储与界面

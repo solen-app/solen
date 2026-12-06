@@ -112,6 +112,49 @@ impl fmt::Display for Permission {
     }
 }
 
+/// 插件进程不启用操作系统沙盒隔离的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnisolatedReason {
+    /// 清单声明了 `browser-cookies` 权限，需访问本机浏览器数据目录与系统钥匙串/密钥环。
+    BrowserCookiesPermission,
+    /// 当前运行环境不支持子进程沙盒隔离。
+    Platform(hs_dlx_sandbox::UnsupportedReason),
+}
+
+impl fmt::Display for UnisolatedReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnisolatedReason::BrowserCookiesPermission => f.write_str("需读取本机浏览器的登录信息"),
+            UnisolatedReason::Platform(reason) => reason.fmt(f),
+        }
+    }
+}
+
+/// 插件子进程在当前机器上的隔离运行状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// 在沙盒与责任链隔离下运行（只读运行时与插件包、只写专属数据目录与下载任务目录、仅允许联网）。
+    Isolated(hs_dlx_sandbox::Backend),
+    /// 未启用沙盒隔离及具体原因。
+    Unisolated(UnisolatedReason),
+}
+
+impl Isolation {
+    /// 是否在操作系统沙盒隔离下运行。
+    pub fn is_isolated(self) -> bool {
+        matches!(self, Isolation::Isolated(_))
+    }
+}
+
+impl fmt::Display for Isolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Isolation::Isolated(_) => f.write_str("隔离 · 只能联网"),
+            Isolation::Unisolated(reason) => write!(f, "未隔离 · {reason}"),
+        }
+    }
+}
+
 /// 更新渠道的依赖解析规则。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -596,6 +639,19 @@ impl Manifest {
                 (def.key.clone(), value)
             })
             .collect()
+    }
+
+    /// 该插件在当前机器上启动子进程时的隔离方式：未声明 `browser-cookies` 且当前系统支持沙盒时一律隔离。
+    pub fn isolation(&self) -> Isolation {
+        if self.permissions.contains(&Permission::BrowserCookies) {
+            return Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission);
+        }
+        match hs_dlx_sandbox::support() {
+            hs_dlx_sandbox::Support::Supported(backend) => Isolation::Isolated(backend),
+            hs_dlx_sandbox::Support::Unsupported(reason) => {
+                Isolation::Unisolated(UnisolatedReason::Platform(reason))
+            }
+        }
     }
 }
 

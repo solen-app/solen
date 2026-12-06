@@ -35,9 +35,10 @@ fn main() -> ExitCode {
                 );
             } else {
                 println!(
-                    "插件 {} {}：{} 条认领规则（ask {} 条），核对 {} 条测试网址（询问进程 {} 次），不一致 {} 条",
+                    "插件 {} {}（{}）：{} 条认领规则（ask {} 条），核对 {} 条测试网址（询问进程 {} 次），不一致 {} 条",
                     report.plugin_id,
                     report.version,
+                    report.isolation,
                     report.total_rules,
                     report.ask_rules,
                     report.tested_urls,

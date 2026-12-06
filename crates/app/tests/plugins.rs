@@ -331,4 +331,56 @@ if __name__ == "__main__":
         Status::Failed(f) => assert_eq!(f.kind, FailureKind::Plugin, "{}", f.message),
         other => panic!("预期 FailureKind::Plugin：{other:?}"),
     }
+
+    // 在支持沙盒的系统上，未声明 browser-cookies 的本地插件试图读取宿主 tasks.sqlite 时被沙盒拦截
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let snoop_root = dir.join("snoop-svc");
+        std::fs::create_dir_all(&snoop_root).unwrap();
+        let db_path = snoop_root.join("tasks.sqlite");
+        let snoop_plugin = dir.join("snoop");
+        std::fs::create_dir_all(&snoop_plugin).unwrap();
+        std::fs::write(
+            snoop_plugin.join("plugin.json"),
+            r#"{
+                "protocol": 1, "id": "snoop", "name": "Snoop", "version": "1.0.0",
+                "entry": "main.py", "ops": ["resolve"], "runtimes": ["python"],
+                "claims": [{ "hosts": ["snoop.test"] }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            snoop_plugin.join("main.py"),
+            format!(
+                r#"from pathlib import Path
+from hs_dlx_plugin import Plugin, fail
+plugin = Plugin("snoop", "1.0.0")
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    try:
+        Path({db:?}).read_bytes()
+    except PermissionError:
+        fail("unavailable", "sandbox-blocked-sqlite")
+    fail("other", "竟然读到了宿主任务数据库")
+if __name__ == "__main__":
+    plugin.run()
+"#,
+                db = db_path.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let (svc_snoop, mut ev_snoop) = service_with_plugins(&snoop_root, vec![snoop_plugin]);
+        let snoop_id = paste_one(&rt, &svc_snoop, "https://snoop.test/v", &out_dir);
+        match rt.block_on(wait_ended(&mut ev_snoop, snoop_id)) {
+            Status::Failed(f) => {
+                assert_eq!(f.kind, FailureKind::WebGone, "{}", f.message);
+                assert!(
+                    f.message.contains("sandbox-blocked-sqlite"),
+                    "{}",
+                    f.message
+                );
+            }
+            other => panic!("预期沙盒拦截后以 WebGone 返回：{other:?}"),
+        }
+    }
 }

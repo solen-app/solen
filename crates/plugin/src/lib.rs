@@ -11,9 +11,9 @@ pub use crate::claims::{
     RuleTrace,
 };
 pub use crate::manifest::{
-    ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, LoadedPlugin, Manifest,
-    ManifestError, Op, PROTOCOL_VERSION, Permission, Refuse, RuntimeKind, SettingDef, SettingKind,
-    validate_rel_path,
+    ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadedPlugin,
+    Manifest, ManifestError, Op, PROTOCOL_VERSION, Permission, Refuse, RuntimeKind, SettingDef,
+    SettingKind, UnisolatedReason, validate_rel_path,
 };
 pub use crate::protocol::{
     ClaimAnswer, ConnectionFault, Cookie, CookieReason, DownloadBy, DownloadRequest, Entry, Format,
@@ -22,4 +22,8 @@ pub use crate::protocol::{
 };
 pub use crate::runner::{
     PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command, materialize_sdk, site_of,
+};
+pub use hs_dlx_sandbox::{
+    Backend as SandboxBackend, Support as SandboxSupport,
+    UnsupportedReason as SandboxUnsupportedReason, support as sandbox_support,
 };

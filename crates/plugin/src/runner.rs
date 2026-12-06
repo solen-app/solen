@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
 
-use crate::manifest::{LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
+use crate::manifest::{Isolation, LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
 use crate::protocol::{
     ClaimAnswer, CookieReason, DownloadBy, DownloadRequest, FormatKey, HelloAck, OptionItem,
     PluginError, ResolveOutput, ResolveRequest, WireError, WireResolveOk, format_key_wire,
@@ -196,6 +196,11 @@ impl Runner {
         &self.config
     }
 
+    /// 该插件在当前机器上的子进程隔离状态。
+    pub fn isolation(&self) -> Isolation {
+        self.config.plugin.manifest.isolation()
+    }
+
     /// 等待所有在跑和排队的 `resolve` 请求完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；更换或重装插件前调用。
     pub async fn wait_idle(&self) {
         if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
@@ -231,7 +236,7 @@ impl Runner {
 
     /// 独立启动一次插件进程完成 `hello` 握手与自检后立即关闭进程，返回插件报告的握手信息。
     pub async fn hello_check(&self, cancel: &CancellationToken) -> Result<HelloAck, PluginError> {
-        let (worker, ack) = self.spawn_and_greet(cancel).await?;
+        let (worker, ack) = self.spawn_and_greet(&[], cancel).await?;
         worker.stop().await;
         Ok(ack)
     }
@@ -297,7 +302,7 @@ impl Runner {
         let alive = idle.and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
-            None => self.spawn_and_greet(cancel).await?.0,
+            None => self.spawn_and_greet(&[], cancel).await?.0,
         };
 
         let id = worker.next_id;
@@ -446,7 +451,10 @@ impl Runner {
             )));
         }
 
-        let (mut worker, _) = self.spawn_and_greet(cancel).await?;
+        let abs_dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let (mut worker, _) = self
+            .spawn_and_greet(std::slice::from_ref(&abs_dir), cancel)
+            .await?;
         let id = worker.next_id;
         worker.next_id += 1;
         let payload = serde_json::json!({
@@ -454,7 +462,7 @@ impl Runner {
             "op": "download",
             "url": request.url.as_str(),
             "format": format_key_wire(format),
-            "dir": dir.to_string_lossy(),
+            "dir": abs_dir.to_string_lossy(),
             "name": name_str,
             "proxy": proxy_url,
             "cookies": request.cookies,
@@ -535,7 +543,7 @@ impl Runner {
         let alive = slot.take().and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
-            None => self.spawn_and_greet(cancel).await?.0,
+            None => self.spawn_and_greet(&[], cancel).await?.0,
         };
         let id = worker.next_id;
         worker.next_id += 1;
@@ -601,10 +609,11 @@ impl Runner {
 
     async fn spawn_and_greet(
         &self,
+        extra_rw_dirs: &[PathBuf],
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
         self.check_runtimes_present()?;
-        let sdk_path = self.prepare_dirs_and_sdk()?;
+        let (sdk_path, tmp_dir) = self.prepare_dirs_and_sdk()?;
         let python = self
             .config
             .runtimes
@@ -616,6 +625,9 @@ impl Runner {
         command.process_group(0);
         command
             .current_dir(&self.config.data_dir)
+            .env("TMPDIR", &tmp_dir)
+            .env("TEMP", &tmp_dir)
+            .env("TMP", &tmp_dir)
             .arg("-I")
             .arg("-X")
             .arg("utf8")
@@ -631,6 +643,27 @@ impl Runner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+
+        if !self
+            .config
+            .plugin
+            .manifest
+            .permissions
+            .contains(&Permission::BrowserCookies)
+        {
+            for name in [
+                "SSH_AUTH_SOCK",
+                "GPG_AGENT_INFO",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ] {
+                command.env_remove(name);
+            }
+            if hs_dlx_sandbox::support().is_supported() {
+                let policy = self.build_sandbox_policy(python, &sdk_path, extra_rw_dirs)?;
+                hs_dlx_sandbox::apply(&mut command, &policy)
+                    .map_err(|err| PluginError::Broken(format!("配置插件沙盒失败：{err}")))?;
+            }
+        }
 
         let mut child = command.spawn().map_err(classify_spawn_error)?;
         let stdin = child.stdin.take().expect("stdin 已设为 piped");
@@ -751,17 +784,60 @@ impl Runner {
         Ok((worker, ack))
     }
 
-    fn prepare_dirs_and_sdk(&self) -> Result<PathBuf, PluginError> {
+    fn prepare_dirs_and_sdk(&self) -> Result<(PathBuf, PathBuf), PluginError> {
+        let tmp_dir = self.config.cache_dir.join("tmp");
         for dir in [
             &self.config.data_dir,
             &self.config.cache_dir,
+            &tmp_dir,
             &self.config.sdk_dir,
         ] {
             std::fs::create_dir_all(dir).map_err(|error| {
                 PluginError::Broken(format!("创建目录 {} 失败：{error}", dir.display()))
             })?;
         }
-        materialize_sdk(&self.config.sdk_dir)
+        let sdk = materialize_sdk(&self.config.sdk_dir)?;
+        Ok((sdk, tmp_dir))
+    }
+
+    fn build_sandbox_policy(
+        &self,
+        python: &Path,
+        sdk_path: &Path,
+        extra_rw_dirs: &[PathBuf],
+    ) -> Result<hs_dlx_sandbox::Policy, PluginError> {
+        let mut policy = hs_dlx_sandbox::Policy::new();
+        policy
+            .allow_python_runtime(python)
+            .map_err(|err| PluginError::Broken(format!("解析 Python 沙盒路径失败：{err}")))?;
+        for kind in &self.config.plugin.manifest.runtimes {
+            if *kind == RuntimeKind::Python {
+                continue;
+            }
+            if let Some(rt_path) = self.config.runtimes.get(kind) {
+                policy.allow_exec_file(rt_path);
+                if let Ok(real_rt) = std::fs::canonicalize(rt_path)
+                    && real_rt != *rt_path
+                {
+                    policy.allow_exec_file(real_rt);
+                }
+            }
+        }
+        policy.allow_read_only_dir(&self.config.plugin.dir);
+        let sdk_version_dir = sdk_path
+            .parent()
+            .expect("materialize_sdk 始终写出到 sdk-<hash> 子目录下");
+        policy.allow_read_only_dir(sdk_version_dir);
+        if let Some(site_dir) = &self.config.site_dir {
+            policy.allow_read_map_dir(site_dir);
+        }
+        policy
+            .allow_read_write_dir(&self.config.data_dir)
+            .allow_read_write_dir(&self.config.cache_dir);
+        for dir in extra_rw_dirs {
+            policy.allow_read_write_dir(dir);
+        }
+        Ok(policy)
     }
 }
 

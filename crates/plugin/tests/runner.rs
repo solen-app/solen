@@ -10,9 +10,9 @@ use std::time::Duration;
 use axum::routing::get;
 use hs_dlx_plugin::conformance::{CheckOptions, CheckReport, run_check};
 use hs_dlx_plugin::{
-    ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern,
+    ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern, Isolation,
     LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest, Runner, RunnerConfig,
-    RuntimeKind, Track, WORKERS,
+    RuntimeKind, Track, UnisolatedReason, WORKERS, sandbox_support,
 };
 use hs_m3u8_core::{CancellationToken, Proxy, Url};
 
@@ -73,9 +73,13 @@ fn quickjs_for_test(dir: &Path) -> PathBuf {
         return dist;
     }
     let stub = dir.join("qjs");
+    let py = dev_python();
     std::fs::write(
         &stub,
-        b"#!/bin/sh\n[ \"$1\" = --help ] && echo 'QuickJS-ng version 0.18.0' || echo 42\n",
+        format!(
+            "#!{}\nimport sys\nprint('QuickJS-ng version 0.18.0' if '--help' in sys.argv else '42')\n",
+            py.display()
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -202,11 +206,12 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
         Duration::from_secs(30),
     ));
 
+    std::fs::create_dir_all(dir.join("data")).unwrap();
     let occupy_cancel = CancellationToken::new();
     let mut handles = Vec::new();
     let mut markers = Vec::new();
     for i in 0..WORKERS {
-        let marker = dir.join(format!("worker-{i}.pid"));
+        let marker = dir.join("data").join(format!("worker-{i}.pid"));
         markers.push(marker.clone());
         let r = runner.clone();
         let c = occupy_cancel.clone();
@@ -867,4 +872,291 @@ if __name__ == "__main__":
         .unwrap_err();
     assert!(matches!(dl_err, PluginError::Unsupported(_)), "{dl_err:?}");
     runner.stop_workers().await;
+}
+
+/// 验证 `Runner` 的进程沙盒与 `browser-cookies` 权限分界：
+/// - 未声明 `browser-cookies` 的插件在支持沙盒的系统（macOS、Linux）上被隔离运行：允许读写自身 `data_dir`/`cache_dir`、
+///   调用声明的 `quickjs` 运行时、发起出站 HTTP 请求及在 `download` 时写入指定任务目录；拒绝读取应用数据根目录秘密文件、
+///   拒绝读取其他插件数据目录、拒绝改写自身插件包、拒绝写入未授权目录与监听本地端口；macOS 上同时脱离宿主 TCC 责任链。
+/// - 声明了 `browser-cookies` 的插件返回 `Unisolated(BrowserCookiesPermission)`，进程不套用文件系统沙盒。
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_runner_isolates_plugins_without_browser_cookies_permission() {
+    let dir = test_dir("sandbox-enforcement");
+    let cancel = CancellationToken::new();
+
+    // 模拟应用数据目录下的任务数据库与其他插件私有目录
+    let app_secret = dir.join("tasks.sqlite");
+    std::fs::write(&app_secret, b"pikpak-refresh-token").unwrap();
+    let other_plugin_data = dir.join("plugin-data/other");
+    std::fs::create_dir_all(&other_plugin_data).unwrap();
+    let other_secret = other_plugin_data.join("state.json");
+    std::fs::write(&other_secret, b"other-plugin-secret").unwrap();
+    let forbidden_out = dir.join("forbidden-out");
+    std::fs::create_dir_all(&forbidden_out).unwrap();
+    let browser_db = dir.join("mock-browser-cookies.sqlite");
+    std::fs::write(&browser_db, b"browser-cookie-jar").unwrap();
+
+    let payload = b"sandboxed-download-stream".to_vec();
+    let body = payload.clone();
+    let app = axum::Router::new().route("/ok.bin", get(move || async move { body.clone() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream_url = format!("http://{}/ok.bin", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let iso_dir = dir.join("plugins/iso");
+    std::fs::create_dir_all(&iso_dir).unwrap();
+    std::fs::write(
+        iso_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "iso",
+            "name": "Isolated Test",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "download"],
+            "runtimes": ["python", "quickjs"],
+            "permissions": ["any-host"],
+            "claims": [{ "any_host": true, "pattern": "^https://iso\\.test/" }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        iso_dir.join("main.py"),
+        format!(
+            r#"import os, socket, subprocess, tempfile, urllib.request
+from pathlib import Path
+from hs_dlx_plugin import Plugin, fail
+
+plugin = Plugin("iso", "1.0.0")
+ENFORCED = {enforced}
+
+def assert_blocked(label, fn):
+    if not ENFORCED:
+        return
+    try:
+        fn()
+    except PermissionError:
+        return
+    fail("other", f"{{label}} 未被沙盒拦截")
+
+@plugin.on_hello
+def hello(ctx):
+    qjs = ctx.runtimes.get("quickjs", "")
+    out = subprocess.check_output([qjs, "-e", "print(6*7)"], text=True).strip()
+    if out != "42":
+        fail("other", f"quickjs 输出异常：{{out}}")
+    return None
+
+@plugin.on("resolve")
+def resolve(ctx, _req):
+    (Path(ctx.data_dir) / "note.txt").write_text("ok", encoding="utf-8")
+    (Path(ctx.cache_dir) / "c.txt").write_text("ok", encoding="utf-8")
+    with tempfile.NamedTemporaryFile("w", delete=True) as tf:
+        tf.write("tmp")
+        tf.flush()
+
+    assert_blocked("read tasks.sqlite", lambda: Path({app_secret:?}).read_bytes())
+    assert_blocked("read other plugin data", lambda: Path({other_secret:?}).read_bytes())
+    assert_blocked("write plugin dir", lambda: (Path({iso_dir:?}) / "tamper.py").write_text("x"))
+    assert_blocked("write forbidden dir", lambda: (Path({forbidden_out:?}) / "x").write_text("x"))
+
+    def try_bind():
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+        finally:
+            s.close()
+    assert_blocked("bind local port", try_bind)
+
+    return {{
+        "media": {{
+            "id": str(os.getpid()),
+            "title": "iso-ok",
+            "formats": [{{
+                "id": "bin",
+                "url": {stream_url:?},
+                "protocol": "http",
+                "ext": "bin",
+                "video": "avc1",
+                "audio": "mp4a",
+                "download": "plugin",
+            }}],
+        }}
+    }}
+
+@plugin.on("download")
+def download(ctx, req):
+    assert_blocked("download read tasks.sqlite", lambda: Path({app_secret:?}).read_bytes())
+    assert_blocked("download write forbidden dir", lambda: (Path({forbidden_out:?}) / "leak").write_text("x"))
+    out_dir = Path(str(req["dir"]))
+    name = str(req["name"])
+    part = out_dir / f"{{name}}.part"
+    with urllib.request.urlopen({stream_url:?}, timeout=10) as resp:
+        data = resp.read()
+    part.write_bytes(data)
+    ctx.progress(float(len(data)), float(len(data)))
+    part.replace(out_dir / name)
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+            enforced = if sandbox_support().is_supported() {
+                "True"
+            } else {
+                "False"
+            },
+            app_secret = app_secret.to_string_lossy(),
+            other_secret = other_secret.to_string_lossy(),
+            iso_dir = iso_dir.to_string_lossy(),
+            forbidden_out = forbidden_out.to_string_lossy(),
+            stream_url = stream_url,
+        ),
+    )
+    .unwrap();
+
+    let iso_runner = make_runner(
+        &iso_dir,
+        &dir.join("iso-work"),
+        None,
+        Duration::from_secs(15),
+    );
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert!(
+            iso_runner.isolation().is_isolated(),
+            "macOS/Linux 上未声明 browser-cookies 的插件必须隔离：{:?}",
+            iso_runner.isolation()
+        );
+        assert_eq!(iso_runner.isolation().to_string(), "隔离 · 只能联网");
+    } else {
+        assert!(matches!(
+            iso_runner.isolation(),
+            Isolation::Unisolated(UnisolatedReason::Platform(_))
+        ));
+    }
+
+    let out = iso_runner
+        .resolve(
+            &ResolveRequest {
+                url: Url::parse("https://iso.test/v/1").unwrap(),
+                cookies: Vec::new(),
+                expected_id: None,
+            },
+            &Proxy::Direct,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let ResolveOutput::Media(media) = out else {
+        panic!("预期返回 Media：{out:?}");
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let worker_pid: u32 = media.id.parse().expect("media.id 返回了常驻子进程 PID");
+        let resp = hs_dlx_sandbox::responsible_pid(worker_pid).expect("常驻子进程仍在运行");
+        assert_eq!(resp, worker_pid, "常驻插件子进程必须脱离父进程 TCC 责任链");
+    }
+
+    let dl_dir = dir.join("task-work");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let dl_target = dl_dir.join("video.bin");
+    iso_runner
+        .download(
+            &DownloadRequest {
+                url: Url::parse("https://iso.test/v/1").unwrap(),
+                cookies: Vec::new(),
+            },
+            &media.formats[0].key(),
+            &dl_target,
+            &Proxy::Direct,
+            &|_, _| {},
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dl_target).unwrap(), payload);
+    iso_runner.stop_workers().await;
+
+    // 对照：声明了 browser-cookies 权限的插件不启用文件系统沙盒
+    let cookie_dir = dir.join("plugins/with-cookies");
+    std::fs::create_dir_all(&cookie_dir).unwrap();
+    std::fs::write(
+        cookie_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "withcookies",
+            "name": "Browser Cookies Plugin",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "permissions": ["browser-cookies"],
+            "claims": [{ "hosts": ["cookies.test"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cookie_dir.join("main.py"),
+        format!(
+            r#"from pathlib import Path
+from hs_dlx_plugin import Plugin
+
+plugin = Plugin("withcookies", "1.0.0")
+
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    jar = Path({browser_db:?}).read_text(encoding="utf-8")
+    return {{
+        "media": {{
+            "id": "1",
+            "title": jar,
+            "formats": [{{
+                "id": "f",
+                "url": "https://cookies.test/v.mp4",
+                "protocol": "http",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+            }}],
+        }}
+    }}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+            browser_db = browser_db.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let cookie_runner = make_runner(
+        &cookie_dir,
+        &dir.join("cookie-work"),
+        None,
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        cookie_runner.isolation(),
+        Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission)
+    );
+    assert_eq!(
+        cookie_runner.isolation().to_string(),
+        "未隔离 · 需读取本机浏览器的登录信息"
+    );
+    let cookie_out = cookie_runner
+        .resolve(
+            &ResolveRequest {
+                url: Url::parse("https://cookies.test/v").unwrap(),
+                cookies: Vec::new(),
+                expected_id: None,
+            },
+            &Proxy::Direct,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let ResolveOutput::Media(cookie_media) = cookie_out else {
+        panic!("预期返回 Media：{cookie_out:?}");
+    };
+    assert_eq!(cookie_media.title, "browser-cookie-jar");
+    cookie_runner.stop_workers().await;
 }

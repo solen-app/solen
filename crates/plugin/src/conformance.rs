@@ -62,6 +62,8 @@ pub struct CheckReport {
     pub plugin_id: String,
     pub version: String,
     pub package_version: Option<String>,
+    pub isolated: bool,
+    pub isolation: String,
     pub total_rules: usize,
     pub ask_rules: usize,
     pub tested_urls: usize,
@@ -228,10 +230,13 @@ async fn check_with_runner(
         }
     }
 
+    let isolation = runner.isolation();
     Ok(CheckReport {
         plugin_id: ack.id,
         version: ack.version,
         package_version: ack.package_version,
+        isolated: isolation.is_isolated(),
+        isolation: isolation.to_string(),
         total_rules: plugin.rules.len(),
         ask_rules: index.ask_rule_count(),
         tested_urls,
