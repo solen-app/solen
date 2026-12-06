@@ -6,8 +6,8 @@ use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Styled as _, div,
     point, px,
 };
-use hs_dlx_app::{Answer, TaskId};
-use hs_dlx_scene::Mode;
+use solen_app::{Answer, TaskId};
+use solen_scene::Mode;
 
 use super::Shell;
 use super::skeleton::Layout;

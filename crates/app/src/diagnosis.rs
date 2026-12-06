@@ -149,7 +149,7 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
             ProxyCheck::Silent(why) if why == crate::netcheck::RESTART_AFTER_FAKE_IP => check(
                 CheckItem::Listen,
                 CheckLevel::Bad,
-                format!("BT 代理 {address} 可用，但 DHT 引导节点的地址需要重新解析，请重启 hs-dlx"),
+                format!("BT 代理 {address} 可用，但 DHT 引导节点的地址需要重新解析，请重启 Solen"),
             ),
             ProxyCheck::Unreachable(why) | ProxyCheck::Refused(why) | ProxyCheck::Silent(why) => {
                 check(

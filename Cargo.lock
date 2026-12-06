@@ -3567,214 +3567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hs-dlx"
-version = "0.5.1"
-dependencies = [
- "dirs 7.0.0",
- "embed-resource",
- "fs4",
- "gpui-kit",
- "hs-dlx-app",
- "hs-dlx-control",
- "hs-dlx-instance",
- "hs-dlx-macos",
- "hs-dlx-relay",
- "hs-dlx-scene",
- "hs-dlx-webview",
- "hs-m3u8-core",
- "image",
- "jiff",
- "percent-encoding",
- "serde",
- "serde_json",
- "tokio",
- "tray-icon",
- "url",
- "wry",
-]
-
-[[package]]
-name = "hs-dlx-app"
-version = "0.5.1"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "hs-dlx-cloud",
- "hs-dlx-plugin",
- "hs-dlx-torrent",
- "hs-dlx-ytdlp",
- "hs-m3u8-core",
- "icu_normalizer",
- "minisign-verify",
- "percent-encoding",
- "psl",
- "rusqlite",
- "same-file",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "hs-dlx-cloud"
-version = "0.5.1"
-dependencies = [
- "axum",
- "getrandom 0.4.3",
- "hs-m3u8-core",
- "md-5 0.11.0",
- "serde",
- "serde_json",
- "sha1 0.11.0",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "hs-dlx-control"
-version = "0.5.1"
-dependencies = [
- "axum",
- "futures-util",
- "getrandom 0.4.3",
- "hs-dlx-app",
- "hs-m3u8-core",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "hs-dlx-fuzz"
-version = "0.5.1"
-dependencies = [
- "hs-dlx-app",
- "hs-dlx-control",
- "libfuzzer-sys",
-]
-
-[[package]]
-name = "hs-dlx-instance"
-version = "0.5.1"
-dependencies = [
- "dirs 7.0.0",
- "getrandom 0.4.3",
- "interprocess",
- "thiserror 2.0.21",
- "tokio",
- "widestring",
-]
-
-[[package]]
-name = "hs-dlx-macos"
-version = "0.5.1"
-dependencies = [
- "objc2 0.6.5",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "hs-dlx-plugin"
-version = "0.5.1"
-dependencies = [
- "axum",
- "fancy-regex",
- "hs-dlx-sandbox",
- "hs-m3u8-core",
- "psl",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "hs-dlx-relay"
-version = "0.5.1"
-dependencies = [
- "base64 0.23.1",
- "percent-encoding",
- "rustls",
- "rustls-platform-verifier",
- "tokio",
- "tokio-rustls",
- "tokio-socks",
- "url",
-]
-
-[[package]]
-name = "hs-dlx-sandbox"
-version = "0.5.1"
-dependencies = [
- "landlock",
- "libc",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "hs-dlx-scene"
-version = "0.5.1"
-dependencies = [
- "image",
- "pollster 1.0.1",
- "thiserror 2.0.21",
- "wgpu",
-]
-
-[[package]]
-name = "hs-dlx-torrent"
-version = "0.5.1"
-dependencies = [
- "cxx",
- "cxx-build",
-]
-
-[[package]]
-name = "hs-dlx-webview"
-version = "0.5.1"
-dependencies = [
- "block2 0.6.2",
- "gpui-kit",
- "gtk",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "objc2-web-kit",
- "soup3",
- "tokio",
- "url",
- "webkit2gtk",
- "webview2-com",
- "windows 0.62.2",
- "wry",
-]
-
-[[package]]
-name = "hs-dlx-ytdlp"
-version = "0.5.1"
-dependencies = [
- "axum",
- "dirs 7.0.0",
- "hs-dlx-plugin",
- "hs-m3u8-core",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tar",
- "thiserror 2.0.21",
- "tokio",
- "zip",
-]
-
-[[package]]
 name = "hs-m3u8-core"
 version = "1.0.0"
 source = "git+https://github.com/x-haose/hs-m3u8?rev=08046bb758128e20426db14ef8a884a2f9864697#08046bb758128e20426db14ef8a884a2f9864697"
@@ -7710,6 +7502,214 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "solen"
+version = "0.5.1"
+dependencies = [
+ "dirs 7.0.0",
+ "embed-resource",
+ "fs4",
+ "gpui-kit",
+ "hs-m3u8-core",
+ "image",
+ "jiff",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "solen-app",
+ "solen-control",
+ "solen-instance",
+ "solen-macos",
+ "solen-relay",
+ "solen-scene",
+ "solen-webview",
+ "tokio",
+ "tray-icon",
+ "url",
+ "wry",
+]
+
+[[package]]
+name = "solen-app"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "hs-m3u8-core",
+ "icu_normalizer",
+ "minisign-verify",
+ "percent-encoding",
+ "psl",
+ "rusqlite",
+ "same-file",
+ "serde",
+ "serde_json",
+ "solen-cloud",
+ "solen-plugin",
+ "solen-torrent",
+ "solen-ytdlp",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "solen-cloud"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "getrandom 0.4.3",
+ "hs-m3u8-core",
+ "md-5 0.11.0",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "solen-control"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hs-m3u8-core",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "solen-app",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "solen-fuzz"
+version = "0.5.1"
+dependencies = [
+ "libfuzzer-sys",
+ "solen-app",
+ "solen-control",
+]
+
+[[package]]
+name = "solen-instance"
+version = "0.5.1"
+dependencies = [
+ "dirs 7.0.0",
+ "getrandom 0.4.3",
+ "interprocess",
+ "thiserror 2.0.21",
+ "tokio",
+ "widestring",
+]
+
+[[package]]
+name = "solen-macos"
+version = "0.5.1"
+dependencies = [
+ "objc2 0.6.5",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solen-plugin"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "fancy-regex",
+ "hs-m3u8-core",
+ "psl",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "solen-sandbox",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "solen-relay"
+version = "0.5.1"
+dependencies = [
+ "base64 0.23.1",
+ "percent-encoding",
+ "rustls",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
+ "tokio-socks",
+ "url",
+]
+
+[[package]]
+name = "solen-sandbox"
+version = "0.5.1"
+dependencies = [
+ "landlock",
+ "libc",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "solen-scene"
+version = "0.5.1"
+dependencies = [
+ "image",
+ "pollster 1.0.1",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
+name = "solen-torrent"
+version = "0.5.1"
+dependencies = [
+ "cxx",
+ "cxx-build",
+]
+
+[[package]]
+name = "solen-webview"
+version = "0.5.1"
+dependencies = [
+ "block2 0.6.2",
+ "gpui-kit",
+ "gtk",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "soup3",
+ "tokio",
+ "url",
+ "webkit2gtk",
+ "webview2-com",
+ "windows 0.62.2",
+ "wry",
+]
+
+[[package]]
+name = "solen-ytdlp"
+version = "0.5.1"
+dependencies = [
+ "axum",
+ "dirs 7.0.0",
+ "hs-m3u8-core",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "solen-plugin",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "zip",
 ]
 
 [[package]]

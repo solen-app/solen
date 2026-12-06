@@ -1,7 +1,7 @@
 [package]
-name = "hs-dlx-control"
+name = "solen-control"
 version.workspace = true
-description = "Local control protocol of the hs-dlx desktop app: JSON-RPC 2.0 over WebSocket on 127.0.0.1, on top of the application layer"
+description = "Local control protocol of the Solen desktop app: JSON-RPC 2.0 over WebSocket on 127.0.0.1, on top of the application layer"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ publish = false
 axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 getrandom.workspace = true
-hs-dlx-app = { path = "../app" }
+solen-app = { path = "../app" }
 hs-m3u8-core.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

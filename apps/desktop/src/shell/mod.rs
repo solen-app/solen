@@ -30,9 +30,9 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window, div,
     px,
 };
-use hs_dlx_app::{Settings, Status, TaskId, curl};
-use hs_dlx_instance::Handoff;
 use hs_m3u8_core::Url;
+use solen_app::{Settings, Status, TaskId, curl};
+use solen_instance::Handoff;
 
 use self::keys::PasteLink;
 pub use self::list::{By, waiting};

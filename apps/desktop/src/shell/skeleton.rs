@@ -14,8 +14,8 @@ use gpui_kit::{
     Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle,
     canvas, div, point, px, uniform_list,
 };
-use hs_dlx_app::{Check, Status, TaskId};
-use hs_dlx_scene::Mode;
+use solen_app::{Check, Status, TaskId};
+use solen_scene::Mode;
 
 use super::Shell;
 use crate::backdrop;
@@ -966,12 +966,12 @@ fn rings_around(
 fn title(row: &Row, layout: Layout) -> Div {
     let spec = &row.task.spec;
     let kind = match &spec.kind {
-        hs_dlx_app::Kind::Pending(_) => None,
-        hs_dlx_app::Kind::Hls(_) => Some("HLS"),
-        hs_dlx_app::Kind::File(_) => Some("文件"),
-        hs_dlx_app::Kind::Torrent(_) => Some("BT"),
-        hs_dlx_app::Kind::Cloud(_) => Some("PikPak 云离线"),
-        hs_dlx_app::Kind::Web(_) => Some("网页视频"),
+        solen_app::Kind::Pending(_) => None,
+        solen_app::Kind::Hls(_) => Some("HLS"),
+        solen_app::Kind::File(_) => Some("文件"),
+        solen_app::Kind::Torrent(_) => Some("BT"),
+        solen_app::Kind::Cloud(_) => Some("PikPak 云离线"),
+        solen_app::Kind::Web(_) => Some("网页视频"),
     };
     let source = format::source(&spec.url);
     let (top, width, lines) = if layout.single {

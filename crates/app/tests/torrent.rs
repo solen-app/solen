@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hs_dlx_app::{
+use hs_m3u8_core::{Proxy, Url};
+use solen_app::{
     Answer, Ask, CheckItem, CheckLevel, Error, Event, MetadataProgress, Offer, SeedEnd, Seeding,
     Service, Stage, Status, Step, Store, Task, TaskId, TorrentInfo, TorrentNetwork, TorrentPhase,
     TorrentProgress,
 };
-use hs_dlx_torrent::{
+use solen_torrent::{
     AddOptions, CreateOptions, Session, SessionConfig, State, TorrentId, create_torrent,
 };
-use hs_m3u8_core::{Proxy, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -73,8 +73,8 @@ fn seed_with(
     if without_b {
         std::fs::remove_file(album.join("b.bin")).unwrap();
     }
-    let resume = hs_dlx_torrent::resume_from_torrent_file(&torrent).unwrap();
-    let id = hs_dlx_torrent::describe(&resume).unwrap().id;
+    let resume = solen_torrent::resume_from_torrent_file(&torrent).unwrap();
+    let id = solen_torrent::describe(&resume).unwrap().id;
     let seeder = Session::new(&SessionConfig {
         listen_interfaces: "127.0.0.1:0".into(),
         dht: false,
@@ -82,8 +82,8 @@ fn seed_with(
         upnp: false,
         natpmp: false,
         lsd: false,
-        user_agent: "hs-dlx-test-seeder".into(),
-        peer_fingerprint: "-HD0000-".into(),
+        user_agent: "solen-test-seeder".into(),
+        peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
         proxy: Default::default(),
         state: Vec::new(),
@@ -129,9 +129,9 @@ fn service_with(
         Store::open(store).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         TorrentNetwork::Loopback { public_trackers },
-        hs_dlx_app::pikpak::Endpoints::official(),
+        solen_app::pikpak::Endpoints::official(),
         // 网页视频不在这里测：不给组件
-        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
+        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
     )
     .unwrap()
 }

@@ -1,5 +1,5 @@
 //! 桌面应用的业务层：任务与设置的存储、任务的生命周期与节流后的进度，建在 hs-m3u8-core（HLS 与单个文件）与
-//! hs-dlx-torrent（BT）之上，不依赖界面框架。
+//! solen-torrent（BT）之上，不依赖界面框架。
 
 mod actions;
 pub mod curl;
@@ -27,10 +27,6 @@ pub use actions::{Action, Plan, Situation, plan};
 pub use diagnosis::{Check, CheckItem, CheckLevel};
 pub use error::Error;
 pub use failure::{Failure, FailureKind, maybe_a_page};
-/// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
-pub use hs_dlx_cloud::pikpak;
-pub use hs_dlx_plugin as plugin;
-pub use hs_dlx_ytdlp as ytdlp;
 pub use intake::{Intake, Rejected};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport};
@@ -43,6 +39,10 @@ pub use service::{
     WebConfig, WebProgress, WebState,
 };
 pub use settings::{Seeding, Settings, Theme};
+/// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
+pub use solen_cloud::pikpak;
+pub use solen_plugin as plugin;
+pub use solen_ytdlp as ytdlp;
 pub use store::Store;
 pub use task::{
     Ask, CloudFile, CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind,

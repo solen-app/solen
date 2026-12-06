@@ -54,7 +54,7 @@ use crate::{
     SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, TorrentNetwork,
     TorrentProgress, TorrentSpec, WebSpec, naming,
 };
-use hs_dlx_cloud::pikpak::{self, Session};
+use solen_cloud::pikpak::{self, Session};
 
 /// 同一任务两次进度事件之间至少隔多久：界面每秒最多重画十次进度。
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -505,7 +505,7 @@ impl Service {
         tx.commit()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .thread_name("hs-dlx-engine")
+            .thread_name("solen-engine")
             .build()
             .map_err(|cause| Error::Io {
                 action: "启动",

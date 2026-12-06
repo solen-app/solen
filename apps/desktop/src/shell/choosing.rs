@@ -2,7 +2,7 @@
 //! 保存后任务从头准备。
 
 use gpui_kit::{Context, PathPromptOptions, Window};
-use hs_dlx_app::{Answer, Status, TaskId};
+use solen_app::{Answer, Status, TaskId};
 
 use super::Shell;
 use super::operations::resumes_after_headers;
@@ -14,7 +14,7 @@ impl Shell {
         &mut self,
         id: TaskId,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Picks, &hs_dlx_app::Offer),
+        change: impl FnOnce(&mut Picks, &solen_app::Offer),
     ) {
         let tasks = self.tasks.read(cx);
         let Some(row) = tasks.row(id) else {

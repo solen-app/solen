@@ -116,7 +116,7 @@ impl Renderer {
         }))
         .map_err(|error| Error::NoAdapter(error.to_string()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("hs-dlx-scene"),
+            label: Some("solen-scene"),
             ..Default::default()
         }))
         .map_err(|error| Error::NoDevice(error.to_string()))?;

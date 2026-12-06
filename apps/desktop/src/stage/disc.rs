@@ -5,7 +5,7 @@ use gpui_kit::{
     App, Div, FontWeight, Hsla, IntoElement, ParentElement as _, Pixels, Point, SharedString,
     Styled as _, canvas, div, point, px,
 };
-use hs_dlx_scene::Mode;
+use solen_scene::Mode;
 
 use crate::{backdrop, theme};
 

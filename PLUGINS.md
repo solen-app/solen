@@ -1,6 +1,6 @@
-# hs-dlx 插件协议（第 1 版）
+# Solen 插件协议（第 1 版）
 
-插件是由 `hs-dlx` 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、HLS 密钥与分片回调以及资源搜索能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
+插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、HLS 密钥与分片回调以及资源搜索能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
 
 ---
 
@@ -129,14 +129,14 @@
 使用本仓库编译的 `plugin-check` 命令行工具核对清单、真实进程协议握手及全部测试网址：
 
 ```bash
-cargo run -p hs-dlx-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
+cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 ```
 
 ---
 
 ## 3. 进程生命周期与消息信封
 
-- **启动方式**：宿主在插件专属的 `data_dir` 工作目录下以 Python 隔离模式（`-I -X utf8`）启动入口脚本，等价于命令行参数 `<entry> serve`。模块搜索路径仅含 Python 标准库、随应用分发的 `hs_dlx_plugin` 辅助模块目录、插件包目录与该插件的 `site-packages` 目录（工作目录 `data_dir` 不加入 `sys.path`）。环境变量中的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`（含小写）已由宿主清除，`TMPDIR` / `TEMP` / `TMP` 指向 `<cache_dir>/tmp`，网络请求一律只走请求体里的 `proxy` 字段。
+- **启动方式**：宿主在插件专属的 `data_dir` 工作目录下以 Python 隔离模式（`-I -X utf8`）启动入口脚本，等价于命令行参数 `<entry> serve`。模块搜索路径仅含 Python 标准库、随应用分发的 `solen_plugin` 辅助模块目录、插件包目录与该插件的 `site-packages` 目录（工作目录 `data_dir` 不加入 `sys.path`）。环境变量中的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`（含小写）已由宿主清除，`TMPDIR` / `TEMP` / `TMP` 指向 `<cache_dir>/tmp`，网络请求一律只走请求体里的 `proxy` 字段。
 - **进程沙盒隔离**：未声明 `browser-cookies` 权限的插件在支持的操作系统上（macOS：`responsibility_spawnattrs_setdisclaim` 脱离宿主 TCC 责任链 + Seatbelt；Linux：Landlock）运行于沙盒中——仅可只读访问声明的运行时、插件包与第三方依赖目录，仅可读写自身 `data_dir`、`cache_dir` 以及 `download` 操作显式传入的任务目录 `dir`（禁止执行可写目录中的文件或调用未声明的系统命令），允许出站 IP 网络连接与系统 DNS 解析，禁止监听本地端口或连接其他本地 Unix 域套接字。
 - **流约定**：
   - `stdout` 专用于输出协议消息：每行一个 JSON 对象，仅含 ASCII 字符（非 ASCII 字符写成 `\uXXXX` 转义，禁止 `NaN` / `Infinity`），以 `\n` 结尾并立即 `flush`，单行上限 64 MiB。第三方库往 `sys.stdout` 的打印必须重定向到 `sys.stderr`。
@@ -392,13 +392,13 @@ cargo run -p hs-dlx-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ---
 
-## 6. Python 辅助模块（`hs_dlx_plugin`）
+## 6. Python 辅助模块（`solen_plugin`）
 
-应用运行时自动注入 `hs_dlx_plugin` 模块，封装了 `stdout` 重定向、EOF 守护、`hello` 握手、JSON 编码与异常兜底。最小完整插件（参见仓库 `plugins/example/`）：
+应用运行时自动注入 `solen_plugin` 模块，封装了 `stdout` 重定向、EOF 守护、`hello` 握手、JSON 编码与异常兜底。最小完整插件（参见仓库 `plugins/example/`）：
 
 ```python
 from collections.abc import Mapping
-from hs_dlx_plugin import Context, Plugin, fail
+from solen_plugin import Context, Plugin, fail
 
 plugin = Plugin("example", "1.0.0")
 

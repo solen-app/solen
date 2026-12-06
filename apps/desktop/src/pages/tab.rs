@@ -4,10 +4,10 @@
 use std::rc::Rc;
 
 use gpui_kit::{App, Entity, Task};
-use hs_dlx_app::page::Stream;
-use hs_dlx_app::{PageEvent, TaskId, Verdict};
-use hs_dlx_webview::WebView;
 use hs_m3u8_core::Url;
+use solen_app::page::Stream;
+use solen_app::{PageEvent, TaskId, Verdict};
+use solen_webview::WebView;
 
 use super::Reports;
 use super::http_url;

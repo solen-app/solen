@@ -6,7 +6,7 @@ use gpui_kit::{
     Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Styled as _, Window, div, px,
 };
-use hs_dlx_app::{Stage, Status, Step};
+use solen_app::{Stage, Status, Step};
 
 use super::Shell;
 use crate::tasks::{Asked, Departure, Quit, Row, Tasks};

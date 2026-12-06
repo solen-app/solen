@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn file_outputs_skip_names_and_work_dirs() {
         let dir =
-            std::env::temp_dir().join(format!("hs-dlx-app-file-naming-{}", std::process::id()));
+            std::env::temp_dir().join(format!("solen-app-file-naming-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn torrent_roots_skip_names_and_keep_dots_in_directories() {
         let dir =
-            std::env::temp_dir().join(format!("hs-dlx-app-torrent-naming-{}", std::process::id()));
+            std::env::temp_dir().join(format!("solen-app-torrent-naming-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn stems_skip_names_on_disk_and_in_the_store() {
-        let dir = std::env::temp_dir().join(format!("hs-dlx-app-naming-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solen-app-naming-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }

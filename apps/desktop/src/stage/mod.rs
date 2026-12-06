@@ -29,8 +29,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use gpui_kit::{Hsla, SharedString};
-use hs_dlx_app::{Kind, Offer, Seeding, Stage, Status};
-use hs_dlx_scene::Mode;
+use solen_app::{Kind, Offer, Seeding, Stage, Status};
+use solen_scene::Mode;
 
 pub use self::acts::{Act, Rank};
 use self::acts::{DISCARD, planned};

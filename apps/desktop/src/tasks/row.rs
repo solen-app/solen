@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hs_dlx_app::{
+use hs_m3u8_core::{FileCount, FileProgress, Progress, Saved, Stage};
+use solen_app::{
     Ask, CloudFile, CloudProgress, Finished, Kind, Offer, OutputSpec, SavedTorrent,
     Stage as Preparation, Status, Step, Task, TaskSpec, TorrentProgress, WebProgress,
 };
-use hs_m3u8_core::{FileCount, FileProgress, Progress, Saved, Stage};
 
 use crate::format;
 use crate::rate::Rate;
@@ -177,7 +177,7 @@ impl Row {
         }
     }
 
-    /// 换上服务报来的准备进展（[`hs_dlx_app::Event::Stage`]），走到的一步记进 [`Row::trail`]。
+    /// 换上服务报来的准备进展（[`solen_app::Event::Stage`]），走到的一步记进 [`Row::trail`]。
     pub fn set_preparation(&mut self, stage: Option<Preparation>) {
         if let Some(walked) = stage.as_ref().and_then(Walked::of) {
             // 用户在网页里弄好了、接着找流：找流排到它后面
@@ -191,7 +191,7 @@ impl Row {
         self.preparation = stage;
     }
 
-    /// 换上服务报来的任务（[`hs_dlx_app::Event::Changed`]），显示的文件名随之更新。
+    /// 换上服务报来的任务（[`solen_app::Event::Changed`]），显示的文件名随之更新。
     pub fn set_task(&mut self, task: Task) {
         self.file_name = file_name(&task.spec);
         self.task = task;
@@ -202,7 +202,7 @@ impl Row {
         signals::push(&mut self.signals, at, level, text);
     }
 
-    /// 定下的任务正到网页里登录（[`hs_dlx_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
+    /// 定下的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
     /// 正要继续。任务的状态仍是失败。
     pub fn logging_in(&self) -> bool {
         self.task.spec.pending().is_none() && self.preparation.is_some()
@@ -571,9 +571,9 @@ pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
 /// 测试用的行与任务目录里的内容。
 #[cfg(test)]
 pub mod sample {
-    use hs_dlx_app::{HlsSpec, Kind, OutputSpec, Status, StoredPreference, Task, TaskId, TaskSpec};
     use hs_m3u8_core::hls::Preference;
     use hs_m3u8_core::{HlsSaved, Saved};
+    use solen_app::{HlsSpec, Kind, OutputSpec, Status, StoredPreference, Task, TaskId, TaskSpec};
     use std::time::{Duration, Instant};
 
     use super::Row;
@@ -616,8 +616,8 @@ pub mod sample {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_app::Status;
     use hs_m3u8_core::{Progress, Stage};
+    use solen_app::Status;
 
     use super::sample::row;
 

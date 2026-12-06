@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use hs_dlx_app::{CloudPhase, CloudProgress, TorrentPhase, TorrentProgress, WebProgress};
 use hs_m3u8_core::{
     FetchErrorKind, FetchFailure, FileProgress, HttpErrorKind, Progress, Purpose, Retrying, Stage,
 };
+use solen_app::{CloudPhase, CloudProgress, TorrentPhase, TorrentProgress, WebProgress};
 
 use crate::format;
 

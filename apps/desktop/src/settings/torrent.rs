@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 use gpui_kit::{Context, Div, FontWeight, ParentElement as _, Styled as _, Window, div, px};
-use hs_dlx_app::Seeding;
+use solen_app::Seeding;
 
 use super::{SettingsView, row};
 use crate::widgets::{self, Button, Kind, Toward};

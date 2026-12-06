@@ -1,4 +1,4 @@
-"""yt-dlp 插件与 hs_dlx_plugin 辅助模块测试：对本地 HTTP 服务运行真实 yt-dlp，不访问外网。"""
+"""yt-dlp 插件与 solen_plugin 辅助模块测试：对本地 HTTP 服务运行真实 yt-dlp，不访问外网。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import main as ytdlp_plugin
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
-    import hs_dlx_plugin
+    import solen_plugin
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 QJS_DIST = ROOT / "third_party/runtime/dist" / ("qjs.exe" if sys.platform == "win32" else "qjs")
@@ -224,7 +224,7 @@ def test_unexpected_exception_becomes_other_and_worker_continues(site: str, tmp_
     calls = 0
     real = ytdlp_plugin.on_resolve
 
-    def flaky(ctx: hs_dlx_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    def flaky(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
         nonlocal calls
         calls += 1
         if calls == 1:

@@ -1,4 +1,4 @@
-//! 内置网页：服务为任务开的网页（[`hs_dlx_app::PageHost`]）由主窗口里的 wry 网页实现。
+//! 内置网页：服务为任务开的网页（[`solen_app::PageHost`]）由主窗口里的 wry 网页实现。
 //!
 //! 网页只能在界面线程上建与操作，服务在它自己的线程上要：[`Host`] 把要做的事经通道交给主窗口的 [`Pages`]，由它建出
 //! 网页（[`Tab`]）、把网页引擎报来的事换成 [`PageEvent`] 发回去。主窗口关着时没有人收，[`Host`] 开不了
@@ -19,10 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gpui_kit::{Context, Entity, Subscription, Task, Window};
-use hs_dlx_app::page::Cookie;
-use hs_dlx_app::{Page, PageEvent, PageHost, PageSession, TaskId};
-use hs_dlx_webview::cookies::cookies_for;
 use hs_m3u8_core::{Proxy, Url};
+use solen_app::page::Cookie;
+use solen_app::{Page, PageEvent, PageHost, PageSession, TaskId};
+use solen_webview::cookies::cookies_for;
 use tokio::sync::{mpsc, oneshot};
 
 pub use self::tab::{Blocked, Tab};
@@ -292,7 +292,7 @@ impl Pages {
 }
 
 /// 网页引擎给的 Cookie 换成服务用的写法。
-pub fn for_service(cookies: Vec<hs_dlx_webview::cookies::Cookie>) -> Vec<Cookie> {
+pub fn for_service(cookies: Vec<solen_webview::cookies::Cookie>) -> Vec<Cookie> {
     cookies
         .into_iter()
         .map(|cookie| Cookie {

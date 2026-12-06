@@ -1,12 +1,12 @@
 //! 任务失败的种类：把核心的错误与插件协议的错误翻译成界面要分开处理的几类，随失败的状态存进存储。
 
-use hs_dlx_plugin::{ConnectionFault, CookieReason, PluginError};
-use hs_dlx_ytdlp::CookieSource;
 use hs_m3u8_core::remux::Error as RemuxError;
 use hs_m3u8_core::{
     Error as CoreError, FetchFailure, HttpErrorKind, RefreshReason, StallReason, Unsupported,
     WorkDirProblem,
 };
+use solen_plugin::{ConnectionFault, CookieReason, PluginError};
+use solen_ytdlp::CookieSource;
 
 /// 任务以失败结束：种类与说明。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +124,7 @@ fn cookie_trouble(reason: CookieReason, source: Option<&CookieSource>, raw: &str
         CookieReason::Locked => {
             format!("{target} 的 Cookie 数据库正被占用，请先关闭 {name} 后重试")
         }
-        CookieReason::Stalled if source.browser == hs_dlx_ytdlp::Browser::Firefox => {
+        CookieReason::Stalled if source.browser == solen_ytdlp::Browser::Firefox => {
             format!("读取 {target} 的 Cookie 超时：请先关闭 {name} 或稍后重试")
         }
         CookieReason::Stalled => format!(

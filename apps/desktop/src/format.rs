@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::widgets::Step;
-use hs_dlx_app::FailureKind;
-use hs_dlx_app::ytdlp::{InstallProgress, Stage};
 use hs_m3u8_core::{Probe, VariantInfo};
+use solen_app::FailureKind;
+use solen_app::ytdlp::{InstallProgress, Stage};
 
 /// 在运行的任务数 `running` 与合计速度 `speed`（字节每秒）：「2 个进行中 · ↓ 18.4 MB/s」；没有在运行的任务时为 None。
 pub fn activity(running: usize, speed: f64) -> Option<String> {
@@ -332,11 +332,11 @@ pub fn probe_duration(probe: &Probe) -> Duration {
 }
 
 /// 输出种类的写法。
-pub fn output(kind: hs_dlx_app::OutputKind) -> &'static str {
+pub fn output(kind: solen_app::OutputKind) -> &'static str {
     match kind {
-        hs_dlx_app::OutputKind::Mp4 => "MP4",
-        hs_dlx_app::OutputKind::Hls => "本地 HLS",
-        hs_dlx_app::OutputKind::Both => "两者",
+        solen_app::OutputKind::Mp4 => "MP4",
+        solen_app::OutputKind::Hls => "本地 HLS",
+        solen_app::OutputKind::Both => "两者",
     }
 }
 

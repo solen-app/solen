@@ -1,8 +1,8 @@
 //! 「网页视频」一组：yt-dlp 的组件（安装、版本与更新）、更新走的渠道、从哪个浏览器读登录信息。
 
 use gpui_kit::{Context, Div, ParentElement as _, Styled as _, Task, div, px};
-use hs_dlx_app::WebState;
-use hs_dlx_app::ytdlp::{Browser, Channel, CookieSource, InstallProgress, Profile};
+use solen_app::WebState;
+use solen_app::ytdlp::{Browser, Channel, CookieSource, InstallProgress, Profile};
 use std::path::PathBuf;
 
 use super::{SettingsView, row};
@@ -34,7 +34,7 @@ pub(super) struct WebSettings {
     pub previous: Option<String>,
     /// 最近一次操作没成的原因
     pub error: Option<String>,
-    /// 后台最近一次查新版没成的原因（见 [`hs_dlx_app::Handle::web_auto_check`]）
+    /// 后台最近一次查新版没成的原因（见 [`solen_app::Handle::web_auto_check`]）
     pub auto_check: Option<String>,
 }
 
@@ -358,7 +358,7 @@ impl SettingsView {
             )
         });
         let platform = if cfg!(target_os = "macos") {
-            "读取 Chrome、Edge 等时，需要在系统的钥匙串提示中选择「允许」；Safari 需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中打开 hs-dlx"
+            "读取 Chrome、Edge 等时，需要在系统的钥匙串提示中选择「允许」；Safari 需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中打开 Solen"
         } else if cfg!(windows) {
             "Chrome、Edge、Brave 的 Cookie 由浏览器加密，无法读取，未列出"
         } else {

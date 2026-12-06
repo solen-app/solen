@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="apps/desktop/assets/icons/128@2x.png" width="112" alt="hs-dlx">
+  <img src="apps/desktop/assets/icons/128@2x.png" width="112" alt="Solen">
 </p>
 
-<h1 align="center">hs-dlx</h1>
+<h1 align="center">Solen</h1>
 
 <p align="center">以视频为中心的桌面下载器：贴一个地址或网页，挑清晰度，下点播、录直播。</p>
 
 <p align="center">
-  <a href="https://github.com/x-haose/hs-dlx/releases/latest"><img src="https://img.shields.io/github/v/release/x-haose/hs-dlx?style=flat-square&label=release" alt="Release"></a>
-  <a href="https://github.com/x-haose/hs-dlx/actions/workflows/check.yml"><img src="https://img.shields.io/github/actions/workflow/status/x-haose/hs-dlx/check.yml?branch=main&style=flat-square&label=check" alt="check"></a>
+  <a href="https://github.com/solen-app/solen/releases/latest"><img src="https://img.shields.io/github/v/release/solen-app/solen?style=flat-square&label=release" alt="Release"></a>
+  <a href="https://github.com/solen-app/solen/actions/workflows/check.yml"><img src="https://img.shields.io/github/actions/workflow/status/solen-app/solen/check.yml?branch=main&style=flat-square&label=check" alt="check"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-555?style=flat-square" alt="macOS | Windows | Linux">
   <img src="https://img.shields.io/badge/Rust-GPUI-dea584?style=flat-square&logo=rust&logoColor=white" alt="Rust + GPUI">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT"></a>
@@ -24,7 +24,7 @@
   <a href="CONTRIBUTING.md">参与开发</a>
 </p>
 
-hs-dlx 是用 Rust 写的原生桌面应用，界面用 GPUI 直接绘制，不是 Electron，也不是套在网页里的壳。现在支持 HLS（m3u8）
+Solen 是用 Rust 写的原生桌面应用，界面用 GPUI 直接绘制，不是 Electron，也不是套在网页里的壳。现在支持 HLS（m3u8）
 的点播与直播录制、YouTube、B 站等网站的视频（经 yt-dlp 解析）、在网页里找视频流、多连接分段下载文件、磁力链接与种子
 文件（含做种、诊断与网络检测），都能断点续传；HLS 输出 MP4 或可直接播放的本地 HLS；磁力链接也能交给你自己的 PikPak
 账号云离线，再取回本机。HLS 与文件的下载引擎是 [hs-m3u8](https://github.com/x-haose/hs-m3u8) 的核心库，BT 用
@@ -47,21 +47,21 @@ libtorrent。接下来会加入更多网盘、边下边播，见[路线图](#路
 
 ## 下载安装
 
-到 [Releases](https://github.com/x-haose/hs-dlx/releases/latest) 下载对应平台的安装包：
+到 [Releases](https://github.com/solen-app/solen/releases/latest) 下载对应平台的安装包：
 
 | 平台 | 安装包 | 要求 |
 |---|---|---|
-| macOS | `hs-dlx_<版本>_aarch64.dmg` | macOS 11 及以上，Apple 芯片 |
-| Windows | `hs-dlx_<版本>_x64-setup.exe` | Windows 10 / 11 x64；装在当前用户下，不要管理员。内置网页用系统的 WebView2 |
-| Linux | `hs-dlx_<版本>_amd64.deb` | 在 Ubuntu 24.04 上构建；依赖 WebKitGTK 4.1、GTK 3 |
+| macOS | `Solen_<版本>_aarch64.dmg` | macOS 11 及以上，Apple 芯片 |
+| Windows | `solen_<版本>_x64-setup.exe` | Windows 10 / 11 x64；装在当前用户下，不要管理员。内置网页用系统的 WebView2 |
+| Linux | `solen_<版本>_amd64.deb` | 在 Ubuntu 24.04 上构建；依赖 WebKitGTK 4.1、GTK 3 |
 
 安装包没有代码签名，第一次打开时：
 
 - **macOS**：提示「已损坏」或「无法验证开发者」时，把应用拖进「应用程序」后执行
-  `xattr -dr com.apple.quarantine /Applications/hs-dlx.app`。网页视频要从浏览器读登录信息时，要在「系统设置 → 隐私与
-  安全性 → 完全磁盘访问权限」里打开 hs-dlx；没有签名，每次更新后要在那里重新打开一次。
+  `xattr -dr com.apple.quarantine /Applications/Solen.app`。网页视频要从浏览器读登录信息时，要在「系统设置 → 隐私与
+  安全性 → 完全磁盘访问权限」里打开 Solen；没有签名，每次更新后要在那里重新打开一次。
 - **Windows**：SmartScreen 拦下时点「更多信息 → 仍要运行」。
-- **Linux**：`sudo apt install ./hs-dlx_<版本>_amd64.deb`。托盘图标走 StatusNotifierItem，纯 GNOME 要装
+- **Linux**：`sudo apt install ./solen_<版本>_amd64.deb`。托盘图标走 StatusNotifierItem，纯 GNOME 要装
   AppIndicator 扩展才显示。
 
 每个版本附 `SHA256SUMS`，下载后可校验：`shasum -a 256 -c SHA256SUMS --ignore-missing`。
@@ -145,7 +145,7 @@ libtorrent。接下来会加入更多网盘、边下边播，见[路线图](#路
 **桌面集成**
 
 - 关窗后在托盘里继续下载；任务都停下前退出会先问。
-- 单实例：从别处再打开带链接的 hs-dlx，链接交给已打开的窗口。
+- 单实例：从别处再打开带链接的 Solen，链接交给已打开的窗口。
 - 顶栏显示保存目录所在盘的可用空间。
 - 自动更新（macOS 与 Windows）：启动时与之后每天查一次新版本，安装包验过发布签名（minisign）才装，装好后退出并打开新
   版本；Linux 提示到下载页。
@@ -183,24 +183,35 @@ libtorrent。接下来会加入更多网盘、边下边播，见[路线图](#路
 ```mermaid
 flowchart TD
     desktop["apps/desktop<br/>GPUI 界面"]
+    control["crates/control<br/>本地 WebSocket 控制协议"]
     app["crates/app<br/>任务存储与生命周期，不依赖界面"]
     webview["crates/webview<br/>嵌入网页与 Cookie"]
     relay["crates/relay<br/>网页的本地代理中转"]
     instance["crates/instance<br/>单实例与链接转交"]
     macos["crates/macos<br/>macOS 应用钩子"]
+    scene["crates/scene<br/>日冕动态背景（wgpu）"]
     core["hs-m3u8-core<br/>HLS 与文件的引擎"]
     torrent["crates/torrent<br/>libtorrent 的绑定"]
     cloud["crates/cloud<br/>网盘（PikPak）的接口"]
-    ytdlp["crates/ytdlp<br/>yt-dlp 组件与解析"]
+    ytdlp["crates/ytdlp<br/>yt-dlp 组件安装"]
+    plugin["crates/plugin<br/>插件清单、认领与进程"]
+    sandbox["crates/sandbox<br/>插件子进程沙盒隔离"]
+    desktop --> control
     desktop --> app
     desktop --> webview
     desktop --> relay
     desktop --> instance
     desktop --> macos
+    desktop --> scene
+    control --> app
     app --> core
     app --> torrent
     app --> cloud
     app --> ytdlp
+    app --> plugin
+    ytdlp --> plugin
+    plugin --> sandbox
+    plugin --> core
     cloud --> core
 ```
 
@@ -216,7 +227,7 @@ WebKitGTK 4.1、GTK 3、xkbcommon 与 fontconfig 的开发包。
 make ffmpeg          # 编译静态链接的精简 FFmpeg（只需一次）
 make libtorrent      # 编译 BT 引擎用的 libtorrent 与 OpenSSL（只需一次，要 CMake、Ninja、Perl）
 make runtime         # 备好随应用带的 Python 与 QuickJS-NG（只需一次）
-cargo run -p hs-dlx  # 运行
+cargo run -p solen   # 运行
 make check           # 全部检查
 make package         # 本机平台的安装包
 ```
@@ -225,7 +236,7 @@ make package         # 本机平台的安装包
 
 ## 使用须知
 
-请只下载你有权下载的内容，并遵守所在地的法律与网站的服务条款。hs-dlx 不提供任何资源，也不内置资源搜索。云离线以第三方
+请只下载你有权下载的内容，并遵守所在地的法律与网站的服务条款。Solen 不提供任何资源，也不内置资源搜索。云离线以第三方
 客户端的方式接入（用 PikPak 安卓客户端的公开参数调它的接口），用的是你自己的账号，与这些服务没有关联。网页视频的解析器
 yt-dlp 在第一次用时从 PyPI 下载，不随安装包分发；用自己的账号（浏览器的登录信息）下载 YouTube 等网站的视频，账号可能被
 暂时或永久封禁。

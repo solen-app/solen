@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle as ThreadHandle;
 use std::time::Duration;
 
-use hs_dlx_torrent::{
+use hs_m3u8_core::Url;
+use solen_torrent::{
     AddOptions, Alert, AlertKind, Removal, Session, SessionConfig, State, TorrentId,
 };
-use hs_m3u8_core::Url;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -97,7 +97,7 @@ pub struct TorrentInfo {
 impl TorrentInfo {
     /// 读出续传数据里的种子信息；读不出（不是续传数据、没有种子信息）时报 [`Error::InvalidInput`]。
     pub fn of(resume: &[u8]) -> Result<TorrentInfo, Error> {
-        let metadata = hs_dlx_torrent::describe(resume)
+        let metadata = solen_torrent::describe(resume)
             .map_err(|error| Error::InvalidInput(format!("无法读取种子信息：{error}")))?;
         Ok(TorrentInfo {
             info_hash: metadata.id.as_str().to_owned(),
@@ -141,16 +141,16 @@ pub struct SavedTorrent {
     pub trusted: bool,
 }
 
-/// 新建任务前定下内容放哪、下哪些（见 [`hs_dlx_torrent::place`]）；定不下（根名不是一个路径段、序号不是种子里的文件、
+/// 新建任务前定下内容放哪、下哪些（见 [`solen_torrent::place`]）；定不下（根名不是一个路径段、序号不是种子里的文件、
 /// 读不出种子信息）时报 [`Error::InvalidInput`]。
 pub(crate) fn place(resume: &[u8], root: &str, wanted: &[i32]) -> Result<Vec<u8>, Error> {
-    hs_dlx_torrent::place(resume, root, wanted)
+    solen_torrent::place(resume, root, wanted)
         .map_err(|error| Error::InvalidInput(format!("定不下种子的根名与要下的文件：{error}")))
 }
 
 /// 种子文件（bencode 写的内容）转成续传数据；不是种子文件时报 [`Error::InvalidInput`]。
 pub(crate) fn torrent_from_file(torrent: &[u8]) -> Result<Vec<u8>, Error> {
-    hs_dlx_torrent::resume_from_torrent_file(torrent)
+    solen_torrent::resume_from_torrent_file(torrent)
         .map_err(|error| Error::InvalidInput(format!("不是种子文件：{error}")))
 }
 
@@ -159,7 +159,7 @@ pub(crate) fn torrent_from_file(torrent: &[u8]) -> Result<Vec<u8>, Error> {
 pub struct MetadataProgress {
     /// 连着的节点数
     pub peers: u32,
-    /// 最近一次 tracker 报的错，「tracker 的地址：原因」（见 [`hs_dlx_torrent::AlertKind::TrackerError`]）；没报过，或这次
+    /// 最近一次 tracker 报的错，「tracker 的地址：原因」（见 [`solen_torrent::AlertKind::TrackerError`]）；没报过，或这次
     /// 取已连上过节点（连不上的 tracker 不妨碍找节点）时为 None
     pub tracker_error: Option<String>,
     /// 磁力链接没带 tracker、要补公共 tracker，而列表这次没取到时为原因（隔一阵再取）；别的时候为 None
@@ -231,7 +231,7 @@ pub struct TorrentProgress {
 }
 
 impl TorrentProgress {
-    fn of(status: &hs_dlx_torrent::Status) -> TorrentProgress {
+    fn of(status: &solen_torrent::Status) -> TorrentProgress {
         let count = |value: i32| u32::try_from(value).expect("libtorrent 的计数不为负");
         let bytes = |value: i64| u64::try_from(value).expect("libtorrent 的字节数不为负");
         let phase = match status.state() {
@@ -469,7 +469,7 @@ impl Owner {
         &self.engine.session
     }
 
-    fn libtorrent(&self, what: &str) -> impl FnOnce(hs_dlx_torrent::Error) -> Error + use<> {
+    fn libtorrent(&self, what: &str) -> impl FnOnce(solen_torrent::Error) -> Error + use<> {
         let what = format!("{what}（种子 {}）", self.id);
         move |error| Error::Torrent(format!("{what}：{error}"))
     }
@@ -663,7 +663,7 @@ impl Bt {
             proxy_reconnect: AtomicBool::new(false),
             proxy_fake_ip: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            probe_dir: std::env::temp_dir().join("hs-dlx-magnet"),
+            probe_dir: std::env::temp_dir().join("solen-magnet"),
             public_sources,
             public: watch::Sender::new(public),
             running: Mutex::new(None),
@@ -721,7 +721,7 @@ impl Bt {
             upnp: discovery,
             natpmp: discovery,
             lsd: discovery,
-            user_agent: format!("hs-dlx/{version}"),
+            user_agent: format!("Solen/{version}"),
             peer_fingerprint: fingerprint(version),
             upload_limit: limit_of(upload_limit),
             proxy,
@@ -741,7 +741,7 @@ impl Bt {
         });
         let pumped = engine.clone();
         let pump = std::thread::Builder::new()
-            .name("hs-dlx-bt-alerts".into())
+            .name("solen-bt-alerts".into())
             .spawn(move || pumped.pump())
             .map_err(|cause| Error::Io {
                 action: "启动",
@@ -972,7 +972,7 @@ fn limit_of(limit: Option<NonZeroU32>) -> i32 {
     limit.map_or(0, |limit| i32::try_from(limit.get()).unwrap_or(0))
 }
 
-/// 节点 ID 的前缀（Azureus 的写法）：`-HD` + 版本号的主、次、修订各一位 + `0-`，超过 9 的写 9。
+/// 节点 ID 的前缀（Azureus 的写法）：`-SL` + 版本号的主、次、修订各一位 + `0-`，超过 9 的写 9。
 fn fingerprint(version: &str) -> String {
     let digit = |part: Option<&str>| {
         part.and_then(|part| part.parse::<u32>().ok())
@@ -984,7 +984,7 @@ fn fingerprint(version: &str) -> String {
         digit(parts.next()),
         digit(parts.next()),
     );
-    format!("-HD{major}{minor}{patch}0-")
+    format!("-SL{major}{minor}{patch}0-")
 }
 
 /// 磁力链接 `uri` 取到种子信息，返回它的续传数据；其间把连着的节点数报进 `progress`。同一个种子之前的移除还没做完
@@ -999,9 +999,9 @@ pub(crate) async fn fetch_metadata(
 ) -> Result<Vec<u8>, Error> {
     let save_path = utf8(&probe_dir)?;
     let not_added =
-        |error: hs_dlx_torrent::Error| Error::Torrent(format!("加不进磁力链接：{error}"));
+        |error: solen_torrent::Error| Error::Torrent(format!("加不进磁力链接：{error}"));
     // 同一个磁力链接刚取消或取完、还在移除时，等它移除完再加
-    let pending = hs_dlx_torrent::magnet_id(&uri).map_err(not_added)?;
+    let pending = solen_torrent::magnet_id(&uri).map_err(not_added)?;
     engine.settled(&pending).await?;
     let mut owner = slot.add(&engine, || {
         engine
@@ -1715,7 +1715,7 @@ pub(crate) async fn diagnose(
     }
     let network = engine.session.network();
     let (added, own): (Vec<_>, Vec<_>) = trackers.iter().partition(|tracker| tracker.added);
-    let fact = |tracker: &hs_dlx_torrent::TrackerState| Tracker {
+    let fact = |tracker: &solen_torrent::TrackerState| Tracker {
         working: tracker.working,
         failed: tracker.failed,
         message: tracker.message.clone(),
@@ -1881,7 +1881,7 @@ mod tests {
 
     #[test]
     fn fingerprints_take_one_digit_per_part() {
-        assert_eq!(fingerprint("0.2.0"), "-HD0200-");
-        assert_eq!(fingerprint("1.12.3"), "-HD1930-");
+        assert_eq!(fingerprint("0.2.0"), "-SL0200-");
+        assert_eq!(fingerprint("1.12.3"), "-SL1930-");
     }
 }

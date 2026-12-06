@@ -684,7 +684,7 @@ def main() -> int:
     claims_path = PLUGIN_DIR / "claims.json"
     write_claims(claims_path, rules)
 
-    with tempfile.TemporaryDirectory(prefix="hs-dlx-ytdlp-build-") as temp_str:
+    with tempfile.TemporaryDirectory(prefix="solen-ytdlp-build-") as temp_str:
         qjs = args.quickjs or default_quickjs()
         tests_path = Path(args.tests_out) if args.tests_out else (Path(temp_str) / "claims.tests.json")
         tests_path.write_text(json.dumps(test_cases, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

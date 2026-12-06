@@ -1,6 +1,6 @@
 //! 打开的地址是不是网页：按网页引擎打开它后的第一个顶层文档判断，只定一次，之后的换页不改。
 
-use hs_dlx_app::Verdict;
+use solen_app::Verdict;
 
 /// 网页引擎当作网页显示的顶层文档类型。
 const PAGE_TYPES: [&str; 2] = ["text/html", "application/xhtml+xml"];

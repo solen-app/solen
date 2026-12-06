@@ -9,9 +9,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hs_dlx_plugin::{FormatKey, PluginError, Track};
-use hs_dlx_ytdlp::{Bundle, Bundled, Sources};
 use hs_m3u8_core::Url;
+use solen_plugin::{FormatKey, PluginError, Track};
+use solen_ytdlp::{Bundle, Bundled, Sources};
 use tokio::sync::mpsc;
 
 use super::prepare::Entry;
@@ -26,7 +26,7 @@ use crate::{
 };
 
 fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("hs-dlx-web-tests").join(name);
+    let dir = std::env::temp_dir().join("solen-web-tests").join(name);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }

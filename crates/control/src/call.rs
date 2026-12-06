@@ -3,10 +3,10 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use hs_dlx_app::OutputKind;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use solen_app::OutputKind;
 
 use crate::rpc::{Fault, Request};
 
@@ -81,7 +81,7 @@ pub struct Choose {
     pub answer: Answer,
 }
 
-/// 对可选项的选择，同 [`hs_dlx_app::Answer`]；`folder` 不写时为建任务时给的。
+/// 对可选项的选择，同 [`solen_app::Answer`]；`folder` 不写时为建任务时给的。
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Answer {

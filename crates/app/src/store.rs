@@ -18,8 +18,8 @@ use crate::{
     Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding, Settings, Status, Task, TaskId,
     TaskSpec, Theme, TorrentSpec, WebSpec, naming,
 };
-use hs_dlx_cloud::pikpak::Account;
-use hs_dlx_plugin::{FormatKey, Track};
+use solen_cloud::pikpak::Account;
+use solen_plugin::{FormatKey, Track};
 use std::num::{NonZeroU16, NonZeroU32};
 
 /// 一次迁移：在给定的事务里把表结构升一个版本。
@@ -526,7 +526,7 @@ fn add_torrent_proxy(tx: &Transaction<'_>) -> Result<(), Error> {
 /// - 云离线任务的文件（`cloud_file`，见 [`crate::CloudFile`]）：按任务与序号（列出时的次序，从 0 起），路径不重复；
 ///   下完（`done`）的一定已取回到输出位置（`fetched`）。不用外键：迁移在事务里跑，关不了外键检查，之后重建任务表时
 ///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete`] 一起删。
-/// - 网盘账号（`cloud_account`，见 [`hs_dlx_cloud::pikpak::Account`]）：每个网盘至多一个。
+/// - 网盘账号（`cloud_account`，见 [`solen_cloud::pikpak::Account`]）：每个网盘至多一个。
 fn rebuild_with_cloud(tx: &Transaction<'_>) -> Result<(), Error> {
     let counter = task_counter(tx)?;
     tx.execute_batch(
@@ -2559,8 +2559,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         check_updates,
         torrent_proxy,
         web_channel: match web_channel.as_str() {
-            "stable" => hs_dlx_ytdlp::Channel::Stable,
-            "nightly" => hs_dlx_ytdlp::Channel::Nightly,
+            "stable" => solen_ytdlp::Channel::Stable,
+            "nightly" => solen_ytdlp::Channel::Nightly,
             _ => return Err(Error::Corrupt("设置里的 yt-dlp 渠道".to_owned())),
         },
         web_preference: match web_preference.as_str() {
@@ -2570,9 +2570,9 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         },
         web_browser: web_browser
             .map(|code| {
-                let browser = hs_dlx_ytdlp::Browser::from_code(&code)
+                let browser = solen_ytdlp::Browser::from_code(&code)
                     .ok_or_else(|| Error::Corrupt("设置里读 Cookie 的浏览器".to_owned()))?;
-                Ok::<_, Error>(hs_dlx_ytdlp::CookieSource {
+                Ok::<_, Error>(solen_ytdlp::CookieSource {
                     browser,
                     profile: web_browser_profile.map(PathBuf::from),
                 })
@@ -2643,7 +2643,7 @@ pub fn set_confirm_before_start(tx: &Transaction<'_>, confirm: bool) -> Result<(
 /// [`Error::InvalidInput`]。
 pub fn set_web_browser(
     tx: &Transaction<'_>,
-    source: Option<&hs_dlx_ytdlp::CookieSource>,
+    source: Option<&solen_ytdlp::CookieSource>,
 ) -> Result<(), Error> {
     let profile = source
         .and_then(|source| source.profile.as_ref())
@@ -2661,10 +2661,10 @@ pub fn set_web_browser(
 }
 
 /// 记下网页视频的 yt-dlp 渠道。
-pub fn set_web_channel(tx: &Transaction<'_>, channel: hs_dlx_ytdlp::Channel) -> Result<(), Error> {
+pub fn set_web_channel(tx: &Transaction<'_>, channel: solen_ytdlp::Channel) -> Result<(), Error> {
     let code = match channel {
-        hs_dlx_ytdlp::Channel::Stable => "stable",
-        hs_dlx_ytdlp::Channel::Nightly => "nightly",
+        solen_ytdlp::Channel::Stable => "stable",
+        solen_ytdlp::Channel::Nightly => "nightly",
     };
     tx.execute("UPDATE settings SET web_channel = ?1 WHERE id = 1", [code])?;
     Ok(())
@@ -3922,7 +3922,7 @@ mod tests {
 
     /// 测试用的空目录，名字带进程号。
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hs-dlx-app-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solen-app-{name}-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -4092,8 +4092,8 @@ mod tests {
         set_torrent_proxy(&tx, None).unwrap();
         assert_eq!(settings(&tx).unwrap().torrent_proxy, None);
         // 读 Cookie 的浏览器与用户资料一起存、一起清；有用户资料没有浏览器的由表拦下
-        let source = hs_dlx_ytdlp::CookieSource {
-            browser: hs_dlx_ytdlp::Browser::Chrome,
+        let source = solen_ytdlp::CookieSource {
+            browser: solen_ytdlp::Browser::Chrome,
             profile: Some(m("Chrome/Profile 2")),
         };
         set_web_browser(&tx, Some(&source)).unwrap();

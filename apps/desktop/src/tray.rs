@@ -4,12 +4,12 @@
 //! Linux 上左键点图标即打开窗口。
 //!
 //! Linux 上桌面没有托盘宿主（如没装扩展的 GNOME）时图标建得起却看不见，所以它不是回到窗口的唯一入口：再次打开应用
-//! 也会回到窗口（见 hs-dlx-instance）。
+//! 也会回到窗口（见 solen-instance）。
 
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Rgba, Subscription, Task};
-use hs_dlx_app::TaskId;
+use solen_app::TaskId;
 use tokio::sync::mpsc;
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -155,7 +155,7 @@ impl Tray {
             &MenuItem::with_id(PASTE, "粘贴剪贴板中的链接", true, None),
             &pausing,
             &PredefinedMenuItem::separator(),
-            &MenuItem::with_id(QUIT, "退出 hs-dlx", true, None),
+            &MenuItem::with_id(QUIT, "退出 Solen", true, None),
         ])
         .map_err(|error| format!("无法创建托盘菜单：{error}"))?;
         let logo = ring_icon(LOGO_ARC, false)?;
@@ -166,7 +166,7 @@ impl Tray {
         let builder = TrayIconBuilder::new().with_icon(logo);
         let icon = builder
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("hs-dlx")
+            .with_tooltip("Solen")
             // macOS 上点图标照例弹菜单；别处左键打开窗口、右键弹菜单
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build()
@@ -330,8 +330,8 @@ impl Tray {
             self.list_head(&shown.head)?;
         }
         let tooltip = |shown: &Shown| match shown.head.waiting.len() {
-            0 => format!("hs-dlx · {}", shown.status),
-            waiting => format!("hs-dlx · {} · {waiting} 个等你处理", shown.status),
+            0 => format!("Solen · {}", shown.status),
+            waiting => format!("Solen · {} · {waiting} 个等你处理", shown.status),
         };
         if was.is_none_or(|was| tooltip(was) != tooltip(shown)) {
             self.icon

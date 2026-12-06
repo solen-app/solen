@@ -1,8 +1,8 @@
 //! 网页视频（插件解析出的）的画质选项：每档清晰度挑一个视频、配一条音轨，另有只要音频的；每一路定下由谁下载。
 
-use hs_dlx_plugin::{DownloadBy, Format, FormatKey, Media, Protocol, Size, Track};
-use hs_dlx_ytdlp::Channel;
 use hs_m3u8_core::Url;
+use solen_plugin::{DownloadBy, Format, FormatKey, Media, Protocol, Size, Track};
+use solen_ytdlp::Channel;
 
 /// 视频的编码。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,7 +231,7 @@ pub enum Freshness {
     /// 在用的不比渠道上最新的旧（查过，或刚换上最新的仍解不出）；`.0` 为在用的构建出自哪个渠道（见
     /// [`Channel::of`]），不是设置里的
     Latest(Channel),
-    /// 渠道上最新的是用户换回时换下的（见 [`hs_dlx_ytdlp::Installed::skipped`]）：不自动装它
+    /// 渠道上最新的是用户换回时换下的（见 [`solen_ytdlp::Installed::skipped`]）：不自动装它
     Skipped(String),
     /// 查不了或没换成：原因
     Unknown(String),
@@ -417,7 +417,7 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_plugin::Live;
+    use solen_plugin::Live;
 
     use super::*;
 

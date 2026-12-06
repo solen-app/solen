@@ -71,7 +71,7 @@ pub async fn start(
         .append_pair("client_id", ANDROID.client_id)
         .append_pair("scope", SCOPE)
         .append_pair("user_code", &code.user_code)
-        .append_pair("platform", "hs-dlx");
+        .append_pair("platform", "solen");
     let interval = code.interval.unwrap_or(5).max(MIN_INTERVAL);
     Ok(Login {
         device_code: code.device_code,

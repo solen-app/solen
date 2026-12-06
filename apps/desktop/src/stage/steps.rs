@@ -2,7 +2,7 @@
 //! 这种任务下载的各步。
 
 use gpui_kit::SharedString;
-use hs_dlx_app::{Ask, FailureKind, Kind, OutputSpec, PageAsk, Status};
+use solen_app::{Ask, FailureKind, Kind, OutputSpec, PageAsk, Status};
 
 use crate::tasks::{Disk, Row, Walked};
 use crate::widgets::Step;
@@ -205,7 +205,7 @@ pub fn sequence(names: &[&'static str], at: usize) -> Vec<(&'static str, Step)> 
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_app::Status;
+    use solen_app::Status;
 
     use super::*;
     use crate::tasks::sample;

@@ -6,5 +6,5 @@ use std::path::Path;
 
 libfuzzer_sys::fuzz_target!(|text: &str| {
     // 收不收都行
-    let _split = hs_dlx_app::intake::split(text, Path::new("/downloads"));
+    let _split = solen_app::intake::split(text, Path::new("/downloads"));
 });

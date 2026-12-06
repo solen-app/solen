@@ -9,16 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hs_dlx_plugin::{
-    Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
-    Track,
-};
-use hs_dlx_ytdlp::CookieSource;
 use hs_m3u8_core::remux::{FileInput, Streams, WriteProgress};
 use hs_m3u8_core::{
     CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, OutputOptions, Proxy,
     Source, Target, Url,
 };
+use solen_plugin::{
+    Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
+    Track,
+};
+use solen_ytdlp::CookieSource;
 
 use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
 use crate::web::{Container, Route, route};
@@ -1012,10 +1012,8 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hs-dlx-app-web-place-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("solen-app-web-place-{name}-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }

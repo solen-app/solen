@@ -13,9 +13,9 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use hs_dlx_ytdlp::{Bundle, Bundled, Channel, Components, Error, Installed, Sources, Stage};
 use hs_m3u8_core::{CancellationToken, Engine, Proxy, Url};
 use sha2::{Digest as _, Sha256};
+use solen_ytdlp::{Bundle, Bundled, Channel, Components, Error, Installed, Sources, Stage};
 
 /// 服务器：路径（不带开头的 `/`）到内容，与各路径被请求的次数。
 #[derive(Clone, Default)]
@@ -111,7 +111,7 @@ fn wheel(dist: &str, version: &str, files: &[(String, String)]) -> (String, Vec<
     ));
     all.push((
         format!("{info}/WHEEL"),
-        "Wheel-Version: 1.0\nGenerator: hs-dlx-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        "Wheel-Version: 1.0\nGenerator: solen-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
             .to_owned(),
     ));
     let mut record = String::new();

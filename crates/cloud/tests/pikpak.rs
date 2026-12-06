@@ -9,10 +9,10 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use hs_dlx_cloud::pikpak::login::{self, Poll};
-use hs_dlx_cloud::pikpak::{Account, Client, Endpoints, Error, Phase, Reason, Session};
 use hs_m3u8_core::{Engine, HttpOptions, Proxy, Url};
 use serde_json::{Value, json};
+use solen_cloud::pikpak::login::{self, Poll};
+use solen_cloud::pikpak::{Account, Client, Endpoints, Error, Phase, Reason, Session};
 
 /// 模拟接口的状态。
 #[derive(Default)]

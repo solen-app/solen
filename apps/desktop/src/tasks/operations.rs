@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::Context;
-use hs_dlx_app::{Error, Kind, Status, TaskId};
 use hs_m3u8_core::Saved;
+use solen_app::{Error, Kind, Status, TaskId};
 use tokio::sync::oneshot;
 
 use super::Tasks;
@@ -59,7 +59,7 @@ pub fn resume_label(failed: bool, write_only: bool) -> &'static str {
 }
 
 impl Tasks {
-    /// 粘贴：把 `text` 拆成一条或多条（见 [`hs_dlx_app::intake::split`]），每条建一个任务、存到默认保存目录并开始
+    /// 粘贴：把 `text` 拆成一条或多条（见 [`solen_app::intake::split`]），每条建一个任务、存到默认保存目录并开始
     /// 准备；建出的任务经服务的事件加进列表。退出中不新建，系统时钟早于 1970 年时记不了创建时间，这两种立即为原因。
     /// 结果送进返回的接收端，由发起的窗口显示。
     pub fn paste(
@@ -416,19 +416,19 @@ impl Tasks {
 
     /// 把还没定下的磁力任务交给 PikPak 云离线（整包离线，存到建任务时给的保存目录）；没成时提示原因（任务照旧准备）。
     pub fn offload(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        if let Err(error) = self.service.offload(id, hs_dlx_app::CloudProvider::PikPak) {
+        if let Err(error) = self.service.offload(id, solen_app::CloudProvider::PikPak) {
             let title = self.title(id);
             self.add_notice(format!("「{title}」无法交给 PikPak 云离线：{error}"));
         }
         cx.notify();
     }
 
-    /// 交上用户对停下等用户的任务 `id` 的选择（见 [`hs_dlx_app::Handle::choose`]）：任务回到准备中接着走。没成时提示
+    /// 交上用户对停下等用户的任务 `id` 的选择（见 [`solen_app::Handle::choose`]）：任务回到准备中接着走。没成时提示
     /// 原因（任务照旧等用户），返回 false。
     pub fn choose(
         &mut self,
         id: TaskId,
-        answer: hs_dlx_app::Answer,
+        answer: solen_app::Answer,
         cx: &mut Context<Self>,
     ) -> bool {
         let chosen = match self.service.choose(id, answer) {
@@ -443,7 +443,7 @@ impl Tasks {
         chosen
     }
 
-    /// 因网站要登录而失败的任务 `id` 到网页里登录（见 [`hs_dlx_app::Handle::open_page`]）；开不了时提示原因。
+    /// 因网站要登录而失败的任务 `id` 到网页里登录（见 [`solen_app::Handle::open_page`]）；开不了时提示原因。
     pub fn open_page(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if self.quitting() {
             self.tell("正在退出，无法打开网页".to_owned(), cx);

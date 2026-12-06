@@ -2,8 +2,8 @@
 //! 窗口底部一行写新任务存到哪、经哪里走、PikPak 登录了没有。有了第一个任务，圆盘滑到右边，列表出现。
 
 use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, Window, div, point, px};
-use hs_dlx_scene::Mode;
 use hs_m3u8_core::Proxy;
+use solen_scene::Mode;
 
 use super::Shell;
 use super::column::clipboard_hint;

@@ -1,5 +1,5 @@
 //! 设置：占满顶栏以下；左边是分组（窗口窄时在上面），右边只列当前一组的各行。改了即存进任务存储（见
-//! [`hs_dlx_app::Settings`]），存进了界面才换。
+//! [`solen_app::Settings`]），存进了界面才换。
 
 mod about;
 mod appearance;
@@ -21,8 +21,8 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
-use hs_dlx_app::{Seeding, Settings};
 use hs_m3u8_core::Proxy;
+use solen_app::{Seeding, Settings};
 
 use self::proxy_editor::{ProxyEditor, ProxyEditorEvent};
 use crate::route::Route;
@@ -149,7 +149,7 @@ pub struct SettingsView {
     torrent_proxy_error: Option<String>,
     /// 网络检测：在做时有（释放即取消），做完的结果或没做成的原因
     network_check: Option<Task<()>>,
-    network_report: Option<Result<hs_dlx_app::NetworkReport, String>>,
+    network_report: Option<Result<solen_app::NetworkReport, String>>,
     _torrent_typed: Subscription,
     /// 正显示的一组
     section: Section,

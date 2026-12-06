@@ -541,7 +541,7 @@ fn os_to_cstring(value: &OsStr, label: &str) -> Result<CString, Error> {
 /// 标准库 `CommandEnv` 在 `clear == true` 时调用 `env_remove` 不会在 `get_envs()` 中留下 `(key, None)` 记录，
 /// 而在 `clear == false` 时会记录 `(key, None)` 以屏蔽继承的同名父进程环境变量。
 fn command_cleared_env(cmd: &mut std::process::Command) -> bool {
-    let mut probe = String::from("__HS_DLX_SANDBOX_ENV_PROBE__");
+    let mut probe = String::from("__SOLEN_SANDBOX_ENV_PROBE__");
     while cmd.get_envs().any(|(k, _)| k == OsStr::new(&probe)) {
         probe.push('_');
     }
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn nested_symlinks_under_tmp_record_physical_ancestors_and_reject_self_growing_loops() {
         // `/tmp` 在 macOS 上本身是 `/tmp -> private/tmp` 符号链接，验证外层目录软链接与内层相对软链接逐跳解析
-        let root = PathBuf::from(format!("/tmp/hs-dlx-sbx-links-{}", std::process::id()));
+        let root = PathBuf::from(format!("/tmp/solen-sbx-links-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("real_base/target_dir")).unwrap();
         let target_file = root.join("real_base/target_dir/tool");

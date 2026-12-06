@@ -3,5 +3,5 @@
 #![no_main]
 
 libfuzzer_sys::fuzz_target!(|text: &str| {
-    hs_dlx_control::parses(text);
+    solen_control::parses(text);
 });

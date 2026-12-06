@@ -4,9 +4,9 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hs_dlx_ytdlp::{Channel, CookieSource};
 use hs_m3u8_core::{Proxy, Url};
 use rusqlite::Transaction;
+use solen_ytdlp::{Channel, CookieSource};
 
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
@@ -200,7 +200,7 @@ impl Handle {
         self.configure(vec![Setting::WebPages(pages)])
     }
 
-    /// 记下打开应用时开不开控制协议；开与关由应用做（见 hs-dlx-control）。
+    /// 记下打开应用时开不开控制协议；开与关由应用做（见 solen-control）。
     pub fn set_control_enabled(&self, enabled: bool) -> Result<(), Error> {
         self.configure(vec![Setting::ControlEnabled(enabled)])
     }

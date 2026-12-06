@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use hs_dlx_app::web::Container;
-use hs_dlx_app::{Failure, FailureKind, Kind, Status};
-use hs_dlx_scene::Mode;
+use solen_app::web::Container;
+use solen_app::{Failure, FailureKind, Kind, Status};
+use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, Trouble, files, stats, steps};
 use crate::tasks::{Amount, Disk, FileAmount, Row};

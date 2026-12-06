@@ -1,7 +1,7 @@
-//! 操作一行里的操作：服务排定的（[`hs_dlx_app::plan`]）按先后分成主、次与「更多」，最左是放弃或从列表移除；等用户的
+//! 操作一行里的操作：服务排定的（[`solen_app::plan`]）按先后分成主、次与「更多」，最左是放弃或从列表移除；等用户的
 //! 舞台自己列出。
 
-use hs_dlx_app::{Action, Situation, Status, plan};
+use solen_app::{Action, Situation, Status, plan};
 
 use crate::tasks::Row;
 
@@ -92,7 +92,7 @@ pub(super) fn planned(row: &Row) -> Vec<Act> {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_app::{Failure, FailureKind};
+    use solen_app::{Failure, FailureKind};
 
     use super::*;
     use crate::tasks::{Present, sample::row};

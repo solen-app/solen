@@ -1,7 +1,7 @@
 [package]
-name = "hs-dlx-plugin"
+name = "solen-plugin"
 version.workspace = true
-description = "Plugin manifest, declarative URL claims, protocol v1 types, process runner and conformance checker for hs-dlx"
+description = "Plugin manifest, declarative URL claims, protocol v1 types, process runner and conformance checker for Solen"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 fancy-regex.workspace = true
-hs-dlx-sandbox = { path = "../sandbox" }
+solen-sandbox = { path = "../sandbox" }
 hs-m3u8-core.workspace = true
 psl.workspace = true
 serde.workspace = true

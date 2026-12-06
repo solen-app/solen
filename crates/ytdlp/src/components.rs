@@ -14,7 +14,7 @@
 //! - `staging/`：解包与 pip 安装的临时目录，每次安装前清空
 //! - `trash-<名>-<纳秒>/`：换下来的组件目录（见 [`Components::replace_dir`]），应用启动时删掉
 //! - `picker-<摘要>.py`：按本机解释器与平台解析锁定依赖、挑 wheel 的辅助脚本，按内容命名
-//! - `sdk/`：插件启动引导模块目录（自检时由 [`hs_dlx_plugin::Runner`] 写出）
+//! - `sdk/`：插件启动引导模块目录（自检时由 [`solen_plugin::Runner`] 写出）
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1021,12 +1021,12 @@ impl Components {
         quickjs: &Path,
         cancel: &CancellationToken,
     ) -> Result<String, Error> {
-        let plugin = hs_dlx_plugin::LoadedPlugin::load(&self.plugin_dir)
+        let plugin = solen_plugin::LoadedPlugin::load(&self.plugin_dir)
             .map_err(|error| Error::SelfTest(format!("载入 yt-dlp 插件清单失败：{error}")))?;
         let mut runtimes = BTreeMap::new();
-        runtimes.insert(hs_dlx_plugin::RuntimeKind::Python, python.to_path_buf());
-        runtimes.insert(hs_dlx_plugin::RuntimeKind::QuickJs, quickjs.to_path_buf());
-        let runner = hs_dlx_plugin::Runner::new(hs_dlx_plugin::RunnerConfig {
+        runtimes.insert(solen_plugin::RuntimeKind::Python, python.to_path_buf());
+        runtimes.insert(solen_plugin::RuntimeKind::QuickJs, quickjs.to_path_buf());
+        let runner = solen_plugin::Runner::new(solen_plugin::RunnerConfig {
             plugin,
             runtimes,
             site_dir: Some(site.to_path_buf()),
@@ -1040,12 +1040,12 @@ impl Components {
             .hello_check(cancel)
             .await
             .map_err(|error| match error {
-                hs_dlx_plugin::PluginError::Cancelled => Error::Cancelled,
-                hs_dlx_plugin::PluginError::System(reason) => Error::Command(reason),
-                hs_dlx_plugin::PluginError::TimedOut(secs) => {
+                solen_plugin::PluginError::Cancelled => Error::Cancelled,
+                solen_plugin::PluginError::System(reason) => Error::Command(reason),
+                solen_plugin::PluginError::TimedOut(secs) => {
                     Error::Command(format!("自检超过 {secs} 秒未完成"))
                 }
-                hs_dlx_plugin::PluginError::Broken(reason) => Error::SelfTest(reason),
+                solen_plugin::PluginError::Broken(reason) => Error::SelfTest(reason),
                 other => Error::SelfTest(other.to_string()),
             })?;
         ack.package_version
@@ -1447,7 +1447,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn renaming_a_held_dir_waits_until_released() {
-        let root = std::env::temp_dir().join(format!("hs-dlx-ytdlp-held-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("solen-ytdlp-held-{}", std::process::id()));
         let _fresh = std::fs::remove_dir_all(&root);
         let (from, to) = (root.join("staging"), root.join("target"));
         std::fs::create_dir_all(&from).expect("建得了临时目录");

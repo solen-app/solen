@@ -1,7 +1,7 @@
 //! 选文件（稿 C6）：种子里有两个以上文件。圆盘让到左边，盘里是选了的总大小；文件列表在它右边。下面两组：下载方式
 //! （本机 BT 或交给 PikPak 云离线，来源是磁力链接、登录了 PikPak 时才有）与保存到。
 
-use hs_dlx_app::{Ask, TorrentInfo};
+use solen_app::{Ask, TorrentInfo};
 
 use super::choose::{self, Chip, Choosing, FileItem, Group, GroupBody, Options};
 use super::{Act, Around, Big, DISCARD, DiscAt, Note, Pick, Picks, Readout, Scene, steps, tone};

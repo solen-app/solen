@@ -12,13 +12,13 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use hs_dlx_app::pikpak::gcid::Gcid;
-use hs_dlx_app::{
+use hs_m3u8_core::Url;
+use serde_json::{Value, json};
+use solen_app::pikpak::gcid::Gcid;
+use solen_app::{
     CloudProgress, CloudProvider, Error, Event, FailureKind, Kind, Service, Status, Step, Store,
     Task, TaskId,
 };
-use hs_m3u8_core::Url;
-use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 
@@ -448,12 +448,12 @@ fn service(dir: &Path, base: &Url) -> (Service, mpsc::UnboundedReceiver<Event>) 
     let service = Service::new(
         Store::open(&dir.join("tasks.sqlite")).unwrap(),
         NonZeroUsize::new(8).unwrap(),
-        hs_dlx_app::TorrentNetwork::Loopback {
+        solen_app::TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
-        hs_dlx_app::pikpak::Endpoints::at(base.clone()),
+        solen_app::pikpak::Endpoints::at(base.clone()),
         // 网页视频不在这里测：不给组件
-        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
+        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
     )
     .unwrap();
     service.0.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
@@ -620,7 +620,7 @@ fn offloading_needs_a_login_and_an_unsettled_magnet() {
     assert_eq!(task.status, Status::Preparing);
     assert!(matches!(
         service.stage(id).unwrap(),
-        Some(hs_dlx_app::Stage::Working(Step::Metadata(_)))
+        Some(solen_app::Stage::Working(Step::Metadata(_)))
     ));
     // 同一条磁力链接已在这个任务里
     let again = rt

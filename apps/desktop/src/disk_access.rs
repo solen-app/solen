@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, Div, ParentElement as _, Styled as _, div, px};
-use hs_dlx_app::ytdlp::Browser;
+use solen_app::ytdlp::Browser;
 
 use crate::widgets::{self, Button, Kind};
 
@@ -39,7 +39,7 @@ pub fn button() -> Option<Div> {
                 ),
             )
             .child(widgets::caption(
-                "同时在 Finder 里选中 hs-dlx：列表里没有它时，把它拖进列表",
+                "同时在 Finder 里选中 Solen：列表里没有它时，把它拖进列表",
             ))
     })
 }

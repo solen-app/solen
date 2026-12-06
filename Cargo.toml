@@ -22,7 +22,7 @@ version = "0.5.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-repository = "https://github.com/x-haose/hs-dlx"
+repository = "https://github.com/solen-app/solen"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use hs_dlx_plugin::RuntimeKind;
-use hs_dlx_plugin::conformance::{CheckOptions, run_check};
+use solen_plugin::RuntimeKind;
+use solen_plugin::conformance::{CheckOptions, run_check};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

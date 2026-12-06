@@ -8,8 +8,8 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, TitlebarOptions,
     WeakEntity, Window, WindowBounds, WindowOptions, point, px, size,
 };
-use hs_dlx_app::Settings;
-use hs_dlx_instance::Handoff;
+use solen_app::Settings;
+use solen_instance::Handoff;
 
 use crate::pages::Host;
 use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
@@ -41,7 +41,7 @@ pub fn options(cx: &App) -> WindowOptions {
         ))),
         window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
         titlebar: Some(TitlebarOptions {
-            title: Some("hs-dlx".into()),
+            title: Some("Solen".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(20.), px(TITLE_HEIGHT / 2. - 6.))),
         }),
@@ -267,15 +267,15 @@ pub fn quit(cx: &mut App) {
 /// macOS 的程序坞、菜单、注销、关机要退出时先问（见 [`may_quit`]）：要问时先不答复，问完、等完由
 /// [`Tasks::leave`] 或 [`Tasks::stay`] 答复，注销、关机随之接着进行或取消。启动时没装上询问的方法时为原因。
 #[cfg(target_os = "macos")]
-pub fn ask_before_terminate(cx: &mut App) -> Result<(), hs_dlx_macos::Error> {
+pub fn ask_before_terminate(cx: &mut App) -> Result<(), solen_macos::Error> {
     let app = cx.to_async();
     // 系统在主线程的事件循环里调，不在 GPUI 持有应用状态时：GPUI 的退出是异步发出的
-    hs_dlx_macos::ask_before_terminate(move || {
+    solen_macos::ask_before_terminate(move || {
         app.update(|cx| {
             if may_quit(cx) {
-                hs_dlx_macos::Reply::Now
+                solen_macos::Reply::Now
             } else {
-                hs_dlx_macos::Reply::Later
+                solen_macos::Reply::Later
             }
         })
     })

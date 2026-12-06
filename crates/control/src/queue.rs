@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use hs_dlx_app::TaskId;
+use solen_app::TaskId;
 use tokio::sync::Notify;
 
 /// 待发的通知最多多少条；客户端收得太慢、超过时断开。

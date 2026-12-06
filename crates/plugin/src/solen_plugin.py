@@ -1,4 +1,4 @@
-"""hs-dlx 插件协议第 1 版的 Python 辅助模块与隔离启动引导。
+"""Solen 插件协议第 1 版的 Python 辅助模块与隔离启动引导。
 
 随桌面应用分发，供插件导入使用：
 - 把插件与第三方库写向 `sys.stdout` 的杂散输出重定向到 `sys.stderr`，确保标准输出仅含逐行纯 ASCII 的协议 JSON。
@@ -370,7 +370,7 @@ def _boot(argv: list[str]) -> None:
         case [raw_plugin_dir, entry_rel, raw_site]:
             pass
         case _:
-            sys.stderr.write("用法：hs_dlx_plugin.py --boot <plugin_dir> <entry_rel> [<site_dir>]\n")
+            sys.stderr.write("用法：solen_plugin.py --boot <plugin_dir> <entry_rel> [<site_dir>]\n")
             raise SystemExit(2)
 
     plugin_dir = str(Path(raw_plugin_dir).resolve())
@@ -385,7 +385,7 @@ def _boot(argv: list[str]) -> None:
         sys.path.insert(0, plugin_dir)
     if sdk_dir not in sys.path:
         sys.path.insert(0, sdk_dir)
-    sys.modules.setdefault("hs_dlx_plugin", sys.modules["__main__"])
+    sys.modules.setdefault("solen_plugin", sys.modules["__main__"])
 
     sys.argv = [entry_path, "serve"]
     runpy.run_path(entry_path, run_name="__main__")
@@ -396,5 +396,5 @@ if __name__ == "__main__":
         case ["--boot", *rest]:
             _boot(rest)
         case _:
-            sys.stderr.write("hs_dlx_plugin 是辅助模块，请由插件脚本导入或以 --boot 调用\n")
+            sys.stderr.write("solen_plugin 是辅助模块，请由插件脚本导入或以 --boot 调用\n")
             raise SystemExit(2)

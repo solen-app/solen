@@ -1,5 +1,5 @@
 [package]
-name = "hs-dlx-sandbox"
+name = "solen-sandbox"
 version.workspace = true
 description = "Process sandboxing for untrusted plugin subprocesses (macOS disclaim + Seatbelt, Linux Landlock)"
 edition.workspace = true

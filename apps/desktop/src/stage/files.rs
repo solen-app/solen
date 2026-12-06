@@ -1,6 +1,6 @@
 //! 云离线任务的文件：取回到哪了。
 
-use hs_dlx_app::{CloudFile, CloudProgress, Status};
+use solen_app::{CloudFile, CloudProgress, Status};
 
 use crate::format;
 use crate::tasks::{Disk, Row};

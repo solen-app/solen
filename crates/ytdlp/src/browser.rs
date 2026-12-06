@@ -122,7 +122,7 @@ impl Browser {
         let name = self.label();
         if cfg!(target_os = "macos") {
             format!(
-                "macOS 不让 hs-dlx 读 {name} 的数据：在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里打开 hs-dlx，再重开 hs-dlx"
+                "macOS 不让 Solen 读 {name} 的数据：在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里打开 Solen，再重开 Solen"
             )
         } else {
             format!("没有权限读 {name} 的数据目录")
@@ -474,7 +474,7 @@ mod tests {
         }
         assert_eq!(Browser::from_code("unknown"), None);
 
-        let dir = std::env::temp_dir().join(format!("hs-dlx-browser-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solen-browser-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let roots = Roots {

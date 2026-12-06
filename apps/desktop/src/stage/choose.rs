@@ -1,8 +1,8 @@
 //! 停下等用户选的舞台共用的：可点的各档、文件或流与下面几组选项（[`Choosing`]）；按可选项分到各状态的模块；可选项
 //! 已不在（重开应用后）时的样子。
 
-use hs_dlx_app::{Action, Ask, Offer, PageAsk, Status};
-use hs_dlx_scene::Mode;
+use solen_app::{Action, Ask, Offer, PageAsk, Status};
+use solen_scene::Mode;
 
 use super::{
     Act, Around, Big, DISCARD, Pick, Picks, Rank, Readout, Scene, choose_files, choose_quality,

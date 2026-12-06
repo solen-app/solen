@@ -1,8 +1,8 @@
 //! 下载中 · HLS（点播）：盘里写百分比与片数、已下的大小；读数为速度、剩余、分片与保存到；下完写出 MP4 或本地 HLS
 //! （不联网），写出时按写了的文件数。
 
-use hs_dlx_scene::Mode;
 use hs_m3u8_core::Stage;
+use solen_scene::Mode;
 
 use super::{Around, Big, Readout, Scene, stats, steps, tone};
 use crate::format;
@@ -17,8 +17,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let last = match writing
         .map(|(output, _)| output)
         .or(row.task.spec.hls().map(|hls| match hls.output {
-            hs_dlx_app::OutputSpec::Hls(_) => Output::Hls,
-            hs_dlx_app::OutputSpec::Mp4(_) | hs_dlx_app::OutputSpec::Both { .. } => Output::Mp4,
+            solen_app::OutputSpec::Hls(_) => Output::Hls,
+            solen_app::OutputSpec::Mp4(_) | solen_app::OutputSpec::Both { .. } => Output::Mp4,
         })) {
         Some(Output::Hls) => "写出本地 HLS",
         Some(Output::Mp4) | None => "写出 MP4",
@@ -104,8 +104,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_app::Status;
     use hs_m3u8_core::{FileCount, Progress, SegmentCounts, Stage, Writing};
+    use solen_app::Status;
 
     use super::*;
     use crate::stage::testing::around;

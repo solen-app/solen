@@ -1,7 +1,7 @@
 //! 开始前确认：没有要选的（单个文件、只有一档的 HLS、单文件种子），设置里开了「开始前先停下确认」。盘里是识别出的是
 //! 什么与大小；下面是输出（HLS）与保存到。
 
-use hs_dlx_app::{Ask, Recognized};
+use solen_app::{Ask, Recognized};
 
 use super::choose::{self, Choosing, Options};
 use super::choose_quality::outputs;

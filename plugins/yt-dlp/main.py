@@ -1,4 +1,4 @@
-"""hs-dlx 的 yt-dlp 插件（协议第 1 版实现）。"""
+"""Solen 的 yt-dlp 插件（协议第 1 版实现）。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-from hs_dlx_plugin import Context, Plugin, clean_str, fail
+from solen_plugin import Context, Plugin, clean_str, fail
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sized

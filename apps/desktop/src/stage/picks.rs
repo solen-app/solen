@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use hs_dlx_app::{Answer, Offer, OutputKind, Recognized, StreamOption};
 use hs_m3u8_core::Probe;
 use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
+use solen_app::{Answer, Offer, OutputKind, Recognized, StreamOption};
 
 /// 一个等用户的任务此刻的选择。
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +200,7 @@ fn tiers(offer: &Offer) -> usize {
 mod tests {
     use std::path::PathBuf;
 
-    use hs_dlx_app::{Answer, Offer, TorrentFile, TorrentInfo};
+    use solen_app::{Answer, Offer, TorrentFile, TorrentInfo};
 
     use super::{Pick, Picks};
 

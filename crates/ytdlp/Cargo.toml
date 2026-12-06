@@ -1,7 +1,7 @@
 [package]
-name = "hs-dlx-ytdlp"
+name = "solen-ytdlp"
 version.workspace = true
-description = "yt-dlp component installer for hs-dlx: unpacks the bundled Python and QuickJS-NG and installs yt-dlp wheels offline"
+description = "yt-dlp component installer for Solen: unpacks the bundled Python and QuickJS-NG and installs yt-dlp wheels offline"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 # 组件经核心下载，与任务共用代理、证书、重试与续传；PyPI 的接口经核心的 call 请求
 hs-m3u8-core.workspace = true
-hs-dlx-plugin = { path = "../plugin" }
+solen-plugin = { path = "../plugin" }
 # 找浏览器的数据目录（见 browser.rs）
 dirs.workspace = true
 serde.workspace = true

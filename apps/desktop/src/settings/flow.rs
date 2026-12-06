@@ -1,8 +1,8 @@
 //! 「下载」一组里管粘贴之后怎么走的几行：开始前先停下确认、内置网页同时开几个、画质怎么排。
 
 use gpui_kit::{Context, Div, ParentElement as _, Styled as _, div, px};
-use hs_dlx_app::web::Preference;
-use hs_dlx_app::{Error, Service};
+use solen_app::web::Preference;
+use solen_app::{Error, Service};
 
 use super::{SettingsView, row};
 use crate::widgets::{self, Toward};
@@ -88,7 +88,7 @@ impl SettingsView {
 
     pub(super) fn render_pages(&self, cx: &mut Context<Self>) -> Div {
         let pages = self.tasks.read(cx).web_pages();
-        let chips = hs_dlx_app::Settings::WEB_PAGES
+        let chips = solen_app::Settings::WEB_PAGES
             .map(|count| {
                 widgets::chip(
                     ("web-pages", usize::from(count)),

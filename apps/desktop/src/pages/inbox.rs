@@ -19,18 +19,18 @@ pub enum Engine {
     /// 开始显示这个地址（导航已提交）：之前找到的都属于上一个页面
     Started(String),
     Finished(String),
-    /// 顶层导航没成：网页引擎给的原因（见 [`hs_dlx_webview::Event`]）
+    /// 顶层导航没成：网页引擎给的原因（见 [`solen_webview::Event`]）
     LoadFailed(String),
-    /// 顶层收到了 HTTP 响应（见 [`hs_dlx_webview::Event::Responded`]）：地址与状态码
+    /// 顶层收到了 HTTP 响应（见 [`solen_webview::Event::Responded`]）：地址与状态码
     Responded {
         url: String,
         status: u16,
     },
-    /// 顶层文档加载完时网页引擎给的状态码（见 [`hs_dlx_webview::Event::Completed`]）
+    /// 顶层文档加载完时网页引擎给的状态码（见 [`solen_webview::Event::Completed`]）
     Completed(u16),
     /// 网页进程退出或卡死了
     Crashed,
-    /// 脚本发回的消息与发它的框架的地址（网页引擎给的，见 [`hs_dlx_webview::ipc_frame`]）
+    /// 脚本发回的消息与发它的框架的地址（网页引擎给的，见 [`solen_webview::ipc_frame`]）
     Message {
         body: String,
         frame: Option<String>,

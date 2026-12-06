@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use hs_dlx_app::{Seeding, TorrentPhase};
-use hs_dlx_scene::Mode;
+use solen_app::{Seeding, TorrentPhase};
+use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, stats, steps, stopped};
 use crate::tasks::{Disk, Row, finished_text, main_output};
@@ -166,7 +166,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::time::Duration;
 
-    use hs_dlx_app::{Finished, Status};
+    use solen_app::{Finished, Status};
 
     use super::*;
     use crate::stage::testing::{around, number};

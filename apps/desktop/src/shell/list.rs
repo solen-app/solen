@@ -9,7 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, list,
     px,
 };
-use hs_dlx_app::{
+use solen_app::{
     Ask, CloudProgress, Kind, Offer, PageAsk, Stage, Status, Step, TaskId, TorrentPhase,
 };
 
@@ -927,7 +927,7 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_app::{Failure, FailureKind, Status, TaskId};
+    use solen_app::{Failure, FailureKind, Status, TaskId};
 
     use super::*;
     use crate::tasks::sample;

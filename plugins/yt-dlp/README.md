@@ -1,6 +1,6 @@
 # yt-dlp 插件（`yt-dlp`）
 
-基于 `yt-dlp` 与 `yt-dlp-ejs` 实现 `hs-dlx` 插件协议第 1 版，支持上千个视频与音频网站的多档清晰度选择、直播流地址提取、专有分片协议代下以及本机浏览器登录态读取。
+基于 `yt-dlp` 与 `yt-dlp-ejs` 实现 Solen 插件协议第 1 版，支持上千个视频与音频网站的多档清晰度选择、直播流地址提取、专有分片协议代下以及本机浏览器登录态读取。
 
 ## 设置项
 
@@ -15,6 +15,6 @@
 发布或升级 `yt-dlp` 版本时运行 `build.py`，自动从启用的解析器生成 `claims.json` 并用 `plugin-check` 对全部解析器的 `_TESTS` 网址逐条核对：
 
 ```bash
-cargo build -p hs-dlx-plugin --bin plugin-check
+cargo build -p solen-plugin --bin plugin-check
 uv run --no-sync python plugins/yt-dlp/build.py --plugin-check target/debug/plugin-check
 ```

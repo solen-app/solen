@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
-use hs_dlx_app::plugin::RuntimeKind;
-use hs_dlx_app::ytdlp::Sources;
-use hs_dlx_app::{
+use hs_m3u8_core::{Proxy, Url};
+use solen_app::plugin::RuntimeKind;
+use solen_app::ytdlp::Sources;
+use solen_app::{
     Event, Events, FailureKind, Kind, Service, Status, Store, TaskId, TorrentNetwork, WebConfig,
 };
-use hs_m3u8_core::{Proxy, Url};
 use tokio::runtime::Runtime;
 
 fn workspace_root() -> PathBuf {
@@ -56,7 +56,7 @@ fn service_with_plugins(dir: &Path, local_plugins: Vec<PathBuf>) -> (Service, Ev
         TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
-        hs_dlx_app::pikpak::Endpoints::official(),
+        solen_app::pikpak::Endpoints::official(),
         WebConfig {
             root: dir.join("web"),
             bundle: None,
@@ -225,7 +225,7 @@ fn write_simple_plugin(parent: &Path, id: &str, host: &str, media_url: &str) -> 
     });
     std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
     let script = format!(
-        r#"from hs_dlx_plugin import Plugin
+        r#"from solen_plugin import Plugin
 plugin = Plugin({id:?}, "1.0.0")
 
 @plugin.on("resolve")
@@ -313,7 +313,7 @@ fn overlapping_host_requires_site_plugin_and_routes_to_chosen_plugin() {
     .unwrap();
     std::fs::write(
         broken_dir.join("main.py"),
-        r#"from hs_dlx_plugin import Plugin
+        r#"from solen_plugin import Plugin
 plugin = Plugin("nodl", "1.0.0")
 @plugin.on("resolve")
 def resolve(_ctx, _req):
@@ -353,7 +353,7 @@ if __name__ == "__main__":
             snoop_plugin.join("main.py"),
             format!(
                 r#"from pathlib import Path
-from hs_dlx_plugin import Plugin, fail
+from solen_plugin import Plugin, fail
 plugin = Plugin("snoop", "1.0.0")
 @plugin.on("resolve")
 def resolve(_ctx, _req):

@@ -9,8 +9,8 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
     div, px,
 };
-use hs_dlx_app::curl;
 use hs_m3u8_core::Url;
+use solen_app::curl;
 
 use crate::tasks::{Refusal, Tasks};
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};

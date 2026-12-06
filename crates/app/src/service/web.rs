@@ -1,4 +1,4 @@
-//! 网页视频与解析插件管理：随附 `yt-dlp` 组件的安装、更新与回退（见 [`hs_dlx_ytdlp::Components`]），本地目录插件的
+//! 网页视频与解析插件管理：随附 `yt-dlp` 组件的安装、更新与回退（见 [`solen_ytdlp::Components`]），本地目录插件的
 //! 载入，多插件声明式认领索引（[`ClaimIndex`]）汇总与查询，以及常驻插件进程池（[`Runner`]）调度。
 
 use std::collections::BTreeMap;
@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use hs_dlx_plugin::{
+use hs_m3u8_core::{CancellationToken, Engine, Proxy, Url};
+use solen_plugin::{
     ClaimAnswer, ClaimDecision, ClaimIndex, LoadedPlugin, LookupError, Media, PluginClaims,
     PluginError, ResolveOutput, ResolveRequest, Runner, RunnerConfig, RuntimeKind,
 };
-use hs_dlx_ytdlp::{
+use solen_ytdlp::{
     Browser, Bundle, Channel, Components, CookieSource, InstallProgress, Installed, Sources, Stage,
     is_newer,
 };
-use hs_m3u8_core::{CancellationToken, Engine, Proxy, Url};
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -121,8 +121,8 @@ pub struct Resolved {
 #[derive(Debug)]
 pub(super) enum PluginResolved {
     Media(Box<Resolved>),
-    Redirect(hs_dlx_plugin::Redirect),
-    Entries(Vec<hs_dlx_plugin::Entry>),
+    Redirect(solen_plugin::Redirect),
+    Entries(Vec<solen_plugin::Entry>),
 }
 
 /// 已就绪的 `yt-dlp` 组件与其运行器。
@@ -160,7 +160,7 @@ fn browser_setting_value(browser: Option<&CookieSource>) -> String {
 enum Newer {
     /// 在用的不比最新的旧
     None,
-    /// 最新的是换回时换下的（见 [`hs_dlx_ytdlp::Installed::skipped`]）
+    /// 最新的是换回时换下的（见 [`solen_ytdlp::Installed::skipped`]）
     Skipped(String),
     Version(String),
 }
@@ -561,7 +561,7 @@ impl super::Shared {
                     web.activate_ytdlp(installed);
                     WebState::Ready(version)
                 }
-                Err(hs_dlx_ytdlp::Error::Cancelled) => WebState::Missing,
+                Err(solen_ytdlp::Error::Cancelled) => WebState::Missing,
                 Err(error) => WebState::Failed(error.to_string()),
             };
             web.settle(next);
@@ -615,7 +615,7 @@ impl super::Shared {
                     web.activate_ytdlp(installed);
                     WebState::Ready(version)
                 }
-                Err(hs_dlx_ytdlp::Error::Cancelled) => before,
+                Err(solen_ytdlp::Error::Cancelled) => before,
                 Err(error) => {
                     if error.version_unusable() {
                         *lock(&web.failed_update) = Some((version, error.to_string()));
@@ -805,7 +805,7 @@ impl super::Shared {
                         }
                         Ok(_) | Err(_) => None,
                     };
-                    let cancelled = matches!(error, hs_dlx_ytdlp::Error::Cancelled);
+                    let cancelled = matches!(error, solen_ytdlp::Error::Cancelled);
                     let next = match (kept, &before) {
                         (Some(installed), _) => {
                             let version = installed.version.clone();
@@ -838,7 +838,7 @@ impl super::Shared {
                     web.activate_ytdlp(installed);
                     WebState::Ready(version)
                 }
-                Err(hs_dlx_ytdlp::Error::Cancelled) => before,
+                Err(solen_ytdlp::Error::Cancelled) => before,
                 Err(error) => WebState::Failed(error.to_string()),
             };
             web.settle(next);
@@ -1102,7 +1102,7 @@ impl Handle {
 
     /// 记录重合主机模式 `host`（如 `example.com` 或 `*.example.com`）由插件 `plugin` 处理，并立即刷新认领索引。
     pub fn set_site_plugin(&self, host: &str, plugin: &str) -> Result<(), Error> {
-        let pattern = hs_dlx_plugin::HostPattern::parse(host)
+        let pattern = solen_plugin::HostPattern::parse(host)
             .map_err(|err| Error::InvalidInput(err.to_string()))?;
         let normalized = pattern.as_pattern_str();
         self.shared
@@ -1121,7 +1121,7 @@ impl Handle {
     /// 经设置里的代理查设置里的渠道上最新的 yt-dlp。
     pub fn check_web_update(
         &self,
-    ) -> Result<AbortOnDropHandle<Result<Option<String>, hs_dlx_ytdlp::Error>>, Error> {
+    ) -> Result<AbortOnDropHandle<Result<Option<String>, solen_ytdlp::Error>>, Error> {
         let web = &self.shared.web;
         let current = web.version().ok_or(Error::WebNotReady)?;
         let settings = self.settings()?;
@@ -1136,7 +1136,7 @@ impl Handle {
                 )
                 .await?;
             let newer = is_newer(&latest, &current).ok_or_else(|| {
-                hs_dlx_ytdlp::Error::Index(format!(
+                solen_ytdlp::Error::Index(format!(
                     "认不出版本号：渠道上最新的是 {latest}，在用的是 {current}"
                 ))
             })?;
@@ -1175,7 +1175,7 @@ impl Handle {
                     web.activate_ytdlp(installed);
                     WebState::Ready(version)
                 }
-                Err(hs_dlx_ytdlp::Error::Cancelled) => before,
+                Err(solen_ytdlp::Error::Cancelled) => before,
                 Err(error) => WebState::UpdateFailed {
                     version: current,
                     reason: format!("恢复失败：{error}"),
@@ -1223,7 +1223,7 @@ mod tests {
 
     /// 没有组件的 [`Web`]，摆上一个在用的 yt-dlp `version`（建 [`Runner`] 不起子进程）。
     fn web_using(version: &str) -> (Web, Arc<YtdlpActive>) {
-        let root = std::env::temp_dir().join("hs-dlx-web-state");
+        let root = std::env::temp_dir().join("solen-web-state");
         let plugin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp");
         let web = Web::new(
             WebConfig::for_ytdlp(

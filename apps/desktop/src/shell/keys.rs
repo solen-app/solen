@@ -2,7 +2,7 @@
 //! 输入框里、任务的舞台没被设置或面板盖着时用。
 
 use gpui_kit::{App, Context, KeyBinding, Window, actions};
-use hs_dlx_app::Action;
+use solen_app::Action;
 
 use super::Shell;
 use crate::stage::{Act, Choosing, Options, Pick, Rank};

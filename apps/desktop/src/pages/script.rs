@@ -23,8 +23,8 @@ use super::http_url;
 ///   自己的请求失败。
 pub const SCRIPT: &str = r#"
 (function () {
-  if (window.__hsM3u8Sniff) return;
-  Object.defineProperty(window, '__hsM3u8Sniff', { value: true });
+  if (window.__solenSniff) return;
+  Object.defineProperty(window, '__solenSniff', { value: true });
   var handlers = window.webkit && window.webkit.messageHandlers;
   var webkit = handlers && handlers.ipc;
   if (!webkit && window !== window.top) return;

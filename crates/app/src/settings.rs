@@ -23,17 +23,17 @@ pub struct Settings {
     /// 为直连。与 `proxy` 无关：那个只管 HTTP 的请求
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
     /// 网页视频的 yt-dlp 装与更新走的渠道
-    pub web_channel: hs_dlx_ytdlp::Channel,
+    pub web_channel: solen_ytdlp::Channel,
     /// 网页视频的画质选项按什么挑（见 [`crate::web::choices`]）
     pub web_preference: crate::web::Preference,
     /// 解析网页视频时另从这个浏览器的这个用户资料读登录后的 Cookie；None 为不读
-    pub web_browser: Option<hs_dlx_ytdlp::CookieSource>,
+    pub web_browser: Option<solen_ytdlp::CookieSource>,
     /// 没有要选的任务（单个文件、只有一档的 HLS、直播、单文件种子）开始前先停下确认（[`crate::Ask::Confirm`]）；为否
     /// 时它们粘贴后直接开始，存到建任务时给的保存目录
     pub confirm_before_start: bool,
     /// 同时最多开几个内置网页（在网页里找视频流的任务各占一个），1 到 3
     pub web_pages: u8,
-    /// 打开应用时开控制协议（见 hs-dlx-control）
+    /// 打开应用时开控制协议（见 solen-control）
     pub control_enabled: bool,
     /// 控制协议监听的端口
     pub control_port: NonZeroU16,
@@ -56,7 +56,7 @@ impl Default for Settings {
             upload_limit: None,
             check_updates: true,
             torrent_proxy: None,
-            web_channel: hs_dlx_ytdlp::Channel::Stable,
+            web_channel: solen_ytdlp::Channel::Stable,
             web_preference: crate::web::Preference::Compatible,
             web_browser: None,
             confirm_before_start: false,

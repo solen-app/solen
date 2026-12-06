@@ -2,7 +2,7 @@
 //! 请求头编辑框的开关）。
 
 use gpui_kit::{AppContext as _, Context, Window};
-use hs_dlx_app::{Situation, TaskId, plan};
+use solen_app::{Situation, TaskId, plan};
 
 use super::Shell;
 use crate::headers::HeadersEditor;

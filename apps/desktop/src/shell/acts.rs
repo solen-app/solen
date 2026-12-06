@@ -5,7 +5,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, px,
 };
-use hs_dlx_app::{Action, Answer, Status, TaskId};
+use solen_app::{Action, Answer, Status, TaskId};
 
 use super::Shell;
 use crate::stage::{Act, Rank};
@@ -122,7 +122,7 @@ impl Shell {
             .into_any_element()
     }
 
-    /// 服务排定的一个操作（[`hs_dlx_app::plan`]）。
+    /// 服务排定的一个操作（[`solen_app::plan`]）。
     fn action(&self, row: &Row, action: Action, rank: Rank, cx: &Context<Self>) -> Button {
         let id = row.task.id;
         let failed = matches!(row.task.status, Status::Failed(_));

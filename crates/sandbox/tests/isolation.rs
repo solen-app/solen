@@ -6,7 +6,7 @@ mod unix_isolation {
     use std::process::Stdio;
     use std::time::Duration;
 
-    use hs_dlx_sandbox::{Policy, Support, apply, support};
+    use solen_sandbox::{Policy, Support, apply, support};
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
     fn workspace_root() -> PathBuf {
@@ -67,7 +67,7 @@ mod unix_isolation {
         });
 
         let unix_sock_path =
-            std::env::temp_dir().join(format!("hs-dlx-sbx-{}.sock", std::process::id()));
+            std::env::temp_dir().join(format!("solen-sbx-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&unix_sock_path);
         let _unix_listener = std::os::unix::net::UnixListener::bind(&unix_sock_path).unwrap();
 
@@ -189,7 +189,7 @@ print("SANDBOX_OK", flush=True)
             let child_pid = child.id().expect("子进程仍在运行");
             let parent_pid = std::process::id();
             // 等待 sandbox-exec 完成原地 exec 进入 Python，核对子进程责任链已脱离父进程并指向自身
-            let resp = hs_dlx_sandbox::responsible_pid(child_pid).expect("可查询子进程责任 PID");
+            let resp = solen_sandbox::responsible_pid(child_pid).expect("可查询子进程责任 PID");
             assert_eq!(
                 resp, child_pid,
                 "子进程应自己承担 TCC 责任（parent={parent_pid}, child={child_pid}, resp={resp}）"

@@ -9,8 +9,8 @@ use gpui_kit::{
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
-use hs_dlx_app::curl;
 use hs_m3u8_core::{Url, check_option_header};
+use solen_app::curl;
 
 use crate::theme;
 use crate::widgets;

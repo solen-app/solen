@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::routing::get;
-use hs_dlx_plugin::conformance::{CheckOptions, CheckReport, run_check};
-use hs_dlx_plugin::{
+use hs_m3u8_core::{CancellationToken, Proxy, Url};
+use solen_plugin::conformance::{CheckOptions, CheckReport, run_check};
+use solen_plugin::{
     ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern, Isolation,
     LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest, Runner, RunnerConfig,
     RuntimeKind, Track, UnisolatedReason, WORKERS, sandbox_support,
 };
-use hs_m3u8_core::{CancellationToken, Proxy, Url};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -144,7 +144,7 @@ fn write_slow_plugin(dir: &Path) -> PathBuf {
 import time
 import urllib.parse
 from pathlib import Path
-from hs_dlx_plugin import Plugin
+from solen_plugin import Plugin
 
 plugin = Plugin("slow", "1.0.0")
 
@@ -704,7 +704,7 @@ async fn worker_faults_and_error_kinds_translate_cleanly() {
     .unwrap();
     std::fs::write(
         bad_hello_dir.join("main.py"),
-        r#"from hs_dlx_plugin import Plugin, fail
+        r#"from solen_plugin import Plugin, fail
 plugin = Plugin("wrong-id", "1.0.0")
 @plugin.on("resolve")
 def r(_c, _q): return {}
@@ -736,7 +736,7 @@ if __name__ == "__main__":
     std::fs::write(
         fault_dir.join("main.py"),
         r#"import os, sys
-from hs_dlx_plugin import Plugin, fail
+from solen_plugin import Plugin, fail
 
 plugin = Plugin("faulty", "1.0.0")
 
@@ -925,7 +925,7 @@ async fn plugin_runner_isolates_plugins_without_browser_cookies_permission() {
         format!(
             r#"import os, socket, subprocess, tempfile, urllib.request
 from pathlib import Path
-from hs_dlx_plugin import Plugin, fail
+from solen_plugin import Plugin, fail
 
 plugin = Plugin("iso", "1.0.0")
 ENFORCED = {enforced}
@@ -1053,7 +1053,7 @@ if __name__ == "__main__":
     #[cfg(target_os = "macos")]
     {
         let worker_pid: u32 = media.id.parse().expect("media.id 返回了常驻子进程 PID");
-        let resp = hs_dlx_sandbox::responsible_pid(worker_pid).expect("常驻子进程仍在运行");
+        let resp = solen_sandbox::responsible_pid(worker_pid).expect("常驻子进程仍在运行");
         assert_eq!(resp, worker_pid, "常驻插件子进程必须脱离父进程 TCC 责任链");
     }
 
@@ -1099,7 +1099,7 @@ if __name__ == "__main__":
         cookie_dir.join("main.py"),
         format!(
             r#"from pathlib import Path
-from hs_dlx_plugin import Plugin
+from solen_plugin import Plugin
 
 plugin = Plugin("withcookies", "1.0.0")
 

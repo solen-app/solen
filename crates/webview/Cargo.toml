@@ -1,5 +1,5 @@
 [package]
-name = "hs-dlx-webview"
+name = "solen-webview"
 version.workspace = true
 description = "Native web views (wry) embedded in GPUI windows, with the web engine's cookie store"
 edition.workspace = true

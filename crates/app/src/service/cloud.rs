@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hs_dlx_cloud::pikpak::{self, Client, Entry, Phase, Reason, Session, gcid::Gcid};
 use hs_m3u8_core::{
     CancellationToken, FileOutputOptions, FileProgress, FileRequest, HttpErrorKind, HttpOptions,
     Leftover, Proxy, Source, WorkDirProblem,
 };
+use solen_cloud::pikpak::{self, Client, Entry, Phase, Reason, Session, gcid::Gcid};
 
 use super::{Event, Shared, Work, lock, throttled};
 use crate::naming::{self, CloudPlace};

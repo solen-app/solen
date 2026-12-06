@@ -11,14 +11,14 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, SplitSink};
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
-use hs_dlx_app::web::Preference;
-use hs_dlx_app::{
-    Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting, Stage,
-    TaskId, Theme,
-};
 use hs_m3u8_core::hls::{AudioChoice, Preference as Tracks, VariantChoice};
 use hs_m3u8_core::{Probe, Proxy, Url};
 use serde_json::{Value, json};
+use solen_app::web::Preference;
+use solen_app::{
+    Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting, Stage,
+    TaskId, Theme,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 
@@ -193,7 +193,7 @@ async fn write(mut sink: SplitSink<WebSocket, Message>, queue: Arc<Queue>) {
     let _closed = sink.close().await;
 }
 
-fn forward(queue: &Queue, event: &hs_dlx_app::Event) -> Result<(), Full> {
+fn forward(queue: &Queue, event: &solen_app::Event) -> Result<(), Full> {
     match wire::event(event) {
         Notice::Progress(id, params) => {
             queue.progress(id, rpc::notification("task.progress", &params))

@@ -1,5 +1,5 @@
 //! 桌面应用的入口：打开任务存储、启动任务服务、建托盘、开主窗口；任务存储已被开着的应用占着时，把启动参数里的链接
-//! 转交给它后退出（见 hs-dlx-instance）。有任务在跑时关掉主窗口可以让它们在后台继续，应用只在明确退出时退出（见
+//! 转交给它后退出（见 solen-instance）。有任务在跑时关掉主窗口可以让它们在后台继续，应用只在明确退出时退出（见
 //! main_window）。
 
 // Windows 上按图形界面程序链接，不带控制台窗口。起控制台程序（python、taskkill、powershell 等）的子进程要带
@@ -40,8 +40,8 @@ use gpui_kit::{
     AppContext as _, Bounds, FontWeight, ParentElement as _, QuitMode, Render, SharedString,
     Styled as _, WindowBounds, WindowOptions, div, px, size,
 };
-use hs_dlx_app::{PagePace, Service, Store, TorrentNetwork};
-use hs_dlx_instance::HandOverError;
+use solen_app::{PagePace, Service, Store, TorrentNetwork};
+use solen_instance::HandOverError;
 
 use crate::control::Control;
 use crate::tasks::Tasks;
@@ -66,26 +66,26 @@ const FONTS: [&[u8]; 6] = [
 /// 随应用带的 Python 与 QuickJS-NG（make runtime 备好、build.rs 交来，见 scripts/runtime.py）：第一次用网页视频时解进
 /// 组件目录。
 #[cfg(bundled_runtime)]
-fn bundle() -> Option<hs_dlx_app::ytdlp::Bundle> {
+fn bundle() -> Option<solen_app::ytdlp::Bundle> {
     use std::borrow::Cow;
-    Some(hs_dlx_app::ytdlp::Bundle {
-        python: hs_dlx_app::ytdlp::Bundled {
-            id: env!("HS_DLX_RUNTIME_PYTHON_ID").to_owned(),
-            bytes: Cow::Borrowed(include_bytes!(env!("HS_DLX_RUNTIME_PYTHON_PATH"))),
-            executable: env!("HS_DLX_RUNTIME_PYTHON_EXECUTABLE").to_owned(),
+    Some(solen_app::ytdlp::Bundle {
+        python: solen_app::ytdlp::Bundled {
+            id: env!("SOLEN_RUNTIME_PYTHON_ID").to_owned(),
+            bytes: Cow::Borrowed(include_bytes!(env!("SOLEN_RUNTIME_PYTHON_PATH"))),
+            executable: env!("SOLEN_RUNTIME_PYTHON_EXECUTABLE").to_owned(),
         },
-        python_abi: env!("HS_DLX_RUNTIME_PYTHON_ABI").to_owned(),
-        quickjs: hs_dlx_app::ytdlp::Bundled {
-            id: env!("HS_DLX_RUNTIME_QUICKJS_ID").to_owned(),
-            bytes: Cow::Borrowed(include_bytes!(env!("HS_DLX_RUNTIME_QUICKJS_PATH"))),
-            executable: env!("HS_DLX_RUNTIME_QUICKJS_FILE").to_owned(),
+        python_abi: env!("SOLEN_RUNTIME_PYTHON_ABI").to_owned(),
+        quickjs: solen_app::ytdlp::Bundled {
+            id: env!("SOLEN_RUNTIME_QUICKJS_ID").to_owned(),
+            bytes: Cow::Borrowed(include_bytes!(env!("SOLEN_RUNTIME_QUICKJS_PATH"))),
+            executable: env!("SOLEN_RUNTIME_QUICKJS_FILE").to_owned(),
         },
     })
 }
 
 /// 应用不发布的平台没有随带的运行时：网页视频用不了。
 #[cfg(not(bundled_runtime))]
-fn bundle() -> Option<hs_dlx_app::ytdlp::Bundle> {
+fn bundle() -> Option<solen_app::ytdlp::Bundle> {
     None
 }
 
@@ -116,9 +116,9 @@ fn ytdlp_plugin_dir() -> Result<PathBuf, String> {
     }
 }
 
-/// 任务存储的位置：系统给应用放数据的目录（macOS 为 ~/Library/Application Support）下的 hs-dlx/tasks.sqlite。
+/// 任务存储的位置：系统给应用放数据的目录（macOS 为 ~/Library/Application Support）下的 solen/tasks.sqlite。
 fn store_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|dir| dir.join("hs-dlx").join("tasks.sqlite"))
+    dirs::data_dir().map(|dir| dir.join("solen").join("tasks.sqlite"))
 }
 
 /// 设置里没有保存位置时，新建任务默认保存到哪：影片目录，没有时下载目录，再没有时主目录。
@@ -169,17 +169,17 @@ fn application() -> gpui_kit::Application {
 fn main() {
     // panic 是不变量被破坏：照常打印后中止进程，不让界面带着坏掉的状态继续，也不让任务服务里的任务悄悄消失；存储里
     // 还标着运行中的任务下次打开时按暂停处理。背景渲染器等 GPU 画完与释放的那一刻除外：wgpu 把设备丢失等外部故障当 panic
-    // 报，渲染器收住后只停掉背景（见 hs_dlx_scene::panics_contained）
+    // 报，渲染器收住后只停掉背景（见 solen_scene::panics_contained）
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         report(info);
-        if !hs_dlx_scene::panics_contained() {
+        if !solen_scene::panics_contained() {
             std::process::abort();
         }
     }));
     // 程序坞、注销、关机时先问：在 GPUI 设好应用代理之前给它加上询问的方法（回调见 main_window）
     #[cfg(target_os = "macos")]
-    hs_dlx_macos::install();
+    solen_macos::install();
     let app = application().with_assets(gpui_kit::assets::Assets);
     // 点程序坞里的图标：回到窗口（关着时重新打开）
     app.on_reopen(main_window::reopen);
@@ -208,17 +208,17 @@ fn main() {
                     let store = match Store::open(&path) {
                         Ok(store) => store,
                         // 已经开着一个：把链接交给它（或请它到前台）就退出
-                        Err(hs_dlx_app::Error::InUse(_)) if control_port.is_some() => {
+                        Err(solen_app::Error::InUse(_)) if control_port.is_some() => {
                             return Err(Failure::new(
-                                "hs-dlx 已经在运行",
+                                "Solen 已经在运行",
                                 format!("{CONTROL_PORT} 只在启动应用时有效，请先退出已打开的应用"),
                             ));
                         }
-                        Err(hs_dlx_app::Error::InUse(_)) => {
-                            return match hs_dlx_instance::hand_over(&path, link.as_deref()) {
+                        Err(solen_app::Error::InUse(_)) => {
+                            return match solen_instance::hand_over(&path, link.as_deref()) {
                                 Ok(()) => Ok(None),
                                 Err(HandOverError::Leaving) => Err(Failure::new(
-                                    "hs-dlx 正在退出",
+                                    "Solen 正在退出",
                                     match &link {
                                         Some(link) => {
                                             format!("请在退出后重新打开这个链接：{link}")
@@ -227,7 +227,7 @@ fn main() {
                                     },
                                 )),
                                 Err(HandOverError::Failed(reason)) => Err(Failure::new(
-                                    "hs-dlx 已经在运行",
+                                    "Solen 已经在运行",
                                     match &link {
                                         Some(link) => format!(
                                             "无法把链接交给已打开的窗口（{reason}），请在该窗口中粘贴 {link}"
@@ -243,18 +243,18 @@ fn main() {
                     };
                     let ytdlp_plugin = ytdlp_plugin_dir()
                         .map_err(|reason| Failure::new("启动失败", reason))?;
-                    let handoffs = hs_dlx_instance::listen(&path);
+                    let handoffs = solen_instance::listen(&path);
                     let (service, events) = Service::new(
                         store,
                         MAX_REQUESTS,
                         TorrentNetwork::Internet,
-                        hs_dlx_app::pikpak::Endpoints::official(),
+                        solen_app::pikpak::Endpoints::official(),
                         // 网页视频的组件放在任务存储旁的 components 下
-                        hs_dlx_app::WebConfig::for_ytdlp(
+                        solen_app::WebConfig::for_ytdlp(
                             path.with_file_name("components"),
                             bundle(),
-                            hs_dlx_app::ytdlp::Sources::official(),
-                            Some(hs_dlx_app::WebConfig::UPDATE_EVERY),
+                            solen_app::ytdlp::Sources::official(),
+                            Some(solen_app::WebConfig::UPDATE_EVERY),
                             ytdlp_plugin,
                         ),
                     )
@@ -306,10 +306,10 @@ fn main() {
                     Control::install(tasks.clone(), control_file, control_port, cx);
                     let mut problems = Vec::new();
                     let downloads = updates::feed().dir;
-                    if let Some(reason) = hs_dlx_app::take_update_failure(&downloads) {
+                    if let Some(reason) = solen_app::take_update_failure(&downloads) {
                         problems.push(format!("上次更新失败：{reason}"));
                     }
-                    if let Err(left) = hs_dlx_app::sweep_update(&downloads) {
+                    if let Err(left) = solen_app::sweep_update(&downloads) {
                         problems.push(left);
                     }
                     #[cfg(target_os = "macos")]

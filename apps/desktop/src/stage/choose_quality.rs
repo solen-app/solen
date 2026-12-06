@@ -1,9 +1,9 @@
 //! 选清晰度（HLS，稿 C2）与选画质（网页视频）：各档列在圆盘右边；HLS 的各档另画成圆盘外的细环，圆盘的大小即选中的
 //! 那一档。下面几组：音轨与输出（HLS）、保存到。
 
-use hs_dlx_app::web::{AudioCodec, Choice, Container, VideoCodec};
-use hs_dlx_app::{Ask, OutputKind, Resolved};
 use hs_m3u8_core::Probe;
+use solen_app::web::{AudioCodec, Choice, Container, VideoCodec};
+use solen_app::{Ask, OutputKind, Resolved};
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Item, Options};
 use super::{Act, Around, Big, DISCARD, DiscAt, Pick, Picks, Readout, Scene, steps, tone};

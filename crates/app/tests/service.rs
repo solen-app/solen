@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
-use hs_dlx_app::{
+use hs_m3u8_core::hls::{AudioChoice, Preference};
+use hs_m3u8_core::{Saved, Url};
+use solen_app::{
     Answer, Ask, Error, Event, FailureKind, Kind, Offer, OutputKind, OutputSpec, Recognized,
     Service, Stage, Status, Step, Store, Task, TaskId,
 };
-use hs_m3u8_core::hls::{AudioChoice, Preference};
-use hs_m3u8_core::{Saved, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
 
@@ -206,12 +206,12 @@ fn service(store: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
     Service::new(
         Store::open(store).unwrap(),
         NonZeroUsize::new(8).unwrap(),
-        hs_dlx_app::TorrentNetwork::Loopback {
+        solen_app::TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
-        hs_dlx_app::pikpak::Endpoints::official(),
+        solen_app::pikpak::Endpoints::official(),
         // 网页视频不在这里测：不给组件
-        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
+        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
     )
     .unwrap()
 }

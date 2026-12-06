@@ -1,4 +1,4 @@
-//! 控制协议（见 hs-dlx-control）的开关：设置里开着时随应用开，启动参数 `--control-port` 只对这一次运行开、不受设置影响。
+//! 控制协议（见 solen-control）的开关：设置里开着时随应用开，启动参数 `--control-port` 只对这一次运行开、不受设置影响。
 //! 外部程序要退出应用时在这里照界面上的规矩办。
 
 use std::num::NonZeroU16;
@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
-use hs_dlx_app::Handle;
-use hs_dlx_control::{Host, Options, Quitting, Server};
+use solen_app::Handle;
+use solen_control::{Host, Options, Quitting, Server};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::tasks::{Departure, Quit, Tasks};
@@ -103,7 +103,7 @@ impl Control {
 
     fn open(&mut self, port: Option<u16>, cx: &mut Context<Self>) -> Result<(), String> {
         // 上次异常退出留下的，里面的端口已连不上
-        hs_dlx_control::forget(&self.file)
+        solen_control::forget(&self.file)
             .map_err(|error| format!("无法删除 {}：{error}", self.file.display()))?;
         let settings = self
             .service(cx)
@@ -133,7 +133,7 @@ impl Control {
 
     /// 生成新令牌并存进去。
     fn renew(&self, cx: &App) -> Result<String, String> {
-        let token = hs_dlx_control::new_token()?;
+        let token = solen_control::new_token()?;
         self.service(cx)
             .set_control_token(&token)
             .map_err(|error| error.to_string())?;

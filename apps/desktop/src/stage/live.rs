@@ -1,6 +1,6 @@
 //! 录制直播：盘里写已录的时长，日冕为这一小时走到哪，圆盘外缘的细环标出这一小时里断在哪里。
 
-use hs_dlx_scene::Mode;
+use solen_scene::Mode;
 
 use super::{Around, Readout, Scene, stats, steps, stopped};
 use crate::tasks::{Amount, Row, hour_share};

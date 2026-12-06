@@ -131,8 +131,8 @@ impl SettingsView {
             .children(line)
             .children(self.proxy_error.clone().map(widgets::error_text))
             .child(widgets::caption(
-                match hs_dlx_webview::custom_proxy_supported() {
-                    Ok(()) if hs_dlx_webview::PROXY_FIXED_FOR_PROCESS => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需重启应用".to_owned(),
+                match solen_webview::custom_proxy_supported() {
+                    Ok(()) if solen_webview::PROXY_FIXED_FOR_PROCESS => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需重启应用".to_owned(),
                     Ok(()) => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需全部关闭后重新打开".to_owned(),
                     Err(reason) => format!(
                         "下载中的任务暂停再继续后生效；{reason}，直连或指定代理时内置网页无法打开"

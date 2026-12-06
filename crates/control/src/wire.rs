@@ -2,15 +2,15 @@
 
 use std::time::Duration;
 
-use hs_dlx_app::web::{AudioCodec, Choice, Preference, VideoCodec};
-use hs_dlx_app::ytdlp::InstallProgress;
-use hs_dlx_app::{
+use hs_m3u8_core::{FileProgress, Probe, Progress, Proxy, Stage as JobStage};
+use serde_json::{Value, json};
+use solen_app::web::{AudioCodec, Choice, Preference, VideoCodec};
+use solen_app::ytdlp::InstallProgress;
+use solen_app::{
     Action, CloudPhase, CloudProgress, Event, Kind, Offer, Recognized, SeedEnd, Seeding, Settings,
     Snapshot, Stage, Status, Step, StreamOption, Task, TaskId, Theme, TorrentInfo, TorrentPhase,
     TorrentProgress, WebProgress, WebState,
 };
-use hs_m3u8_core::{FileProgress, Probe, Progress, Proxy, Stage as JobStage};
-use serde_json::{Value, json};
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -184,7 +184,7 @@ fn offer(offer: &Offer) -> Value {
             json!({ "kind": "components", "state": state, "reason": reason })
         }
         Offer::Streams(options) => json!({ "kind": "streams", "streams": streams(options) }),
-        Offer::Page(ask) => json!({ "kind": "page", "for": hs_dlx_app::Ask::Page(*ask).code() }),
+        Offer::Page(ask) => json!({ "kind": "page", "for": solen_app::Ask::Page(*ask).code() }),
         Offer::Browsing(options) => json!({ "kind": "browsing", "streams": streams(options) }),
     }
 }

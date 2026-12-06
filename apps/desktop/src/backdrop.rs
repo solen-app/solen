@@ -1,4 +1,4 @@
-//! 窗口的动态背景：日冕（着色器、各状态的样子与过渡见 hs-dlx-scene）。
+//! 窗口的动态背景：日冕（着色器、各状态的样子与过渡见 solen-scene）。
 //!
 //! 一个后台线程持有 GPU 渲染器，按界面送来的最新参数画一帧、读回成图；界面每隔 [`FRAME`] 送一次参数、取走画好的
 //! 图，铺在窗口最底层（[`layer`]）。日冕的圆与它代表的状态不另写一份：圆盘在布局时报上来（[`report_disc`]），下一次
@@ -15,7 +15,7 @@ use gpui_kit::{
     App, Bounds, Corners, Global, IntoElement, Pixels, Point, RenderImage, Size, Styled as _,
     canvas, fill, px,
 };
-use hs_dlx_scene::{Mode, Motion, Params, Renderer, Target, Theme};
+use solen_scene::{Mode, Motion, Params, Renderer, Target, Theme};
 
 use crate::theme;
 
@@ -299,7 +299,7 @@ fn work(shared: &Shared) {
                 }))
             }
             // 窗口比 GPU 允许的纹理边长还大：这一帧不画，窗口改小后照常
-            Err(hs_dlx_scene::Error::Size { .. }) => Ok(None),
+            Err(solen_scene::Error::Size { .. }) => Ok(None),
             Err(error) => Err(error.to_string()),
         };
         let mut state = shared.lock();

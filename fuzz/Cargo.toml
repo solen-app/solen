@@ -1,7 +1,7 @@
 [package]
-name = "hs-dlx-fuzz"
+name = "solen-fuzz"
 version.workspace = true
-description = "Fuzz targets for input that reaches hs-dlx from outside (make fuzz)"
+description = "Fuzz targets for input that reaches Solen from outside (make fuzz)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,8 +16,8 @@ cargo-fuzz = true
 targets = ["dep:libfuzzer-sys"]
 
 [dependencies]
-hs-dlx-app = { path = "../crates/app" }
-hs-dlx-control = { path = "../crates/control" }
+solen-app = { path = "../crates/app" }
+solen-control = { path = "../crates/control" }
 libfuzzer-sys = { version = "0.4", optional = true }
 
 [[bin]]

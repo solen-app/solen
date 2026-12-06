@@ -1,5 +1,5 @@
 //! 发版前的验收（make acceptance_app）：在空的主目录下起打包好的应用，经控制协议对真实网站走一遍，要联网；期间会打开应用
-//! 的窗口。`HS_DLX_APP` 为应用的程序文件。只在 macOS 与 Linux 上有：Windows 的应用数据目录不随环境变量走，隔离不了。
+//! 的窗口。`SOLEN_APP` 为应用的程序文件。只在 macOS 与 Linux 上有：Windows 的应用数据目录不随环境变量走，隔离不了。
 #![cfg(unix)]
 
 mod client;
@@ -19,7 +19,7 @@ const HLS: &str = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 const FILE: &str = "https://download.blender.org/release/Blender2.79/blender-2.79b-windows64.zip";
 const LARGE: &str =
     "https://download.blender.org/release/Blender4.2/blender-4.2.0-linux-x64.tar.xz";
-/// 网页视频（Big Buck Bunny）：不按出口的地区与 IP 限制。按出口限制的 YouTube 与 B 站见 hs-dlx-app 的验收。
+/// 网页视频（Big Buck Bunny）：不按出口的地区与 IP 限制。按出口限制的 YouTube 与 B 站见 solen-app 的验收。
 const VIDEO: &str = "https://archive.org/details/BigBuckBunny_124";
 
 /// 空的主目录，用完删掉。
@@ -27,7 +27,7 @@ struct Home(PathBuf);
 
 impl Home {
     fn new(name: &str) -> Home {
-        let home = std::env::temp_dir().join(format!("hs-dlx-app-{name}-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("solen-app-{name}-{}", std::process::id()));
         std::fs::create_dir_all(home.join("Downloads")).unwrap();
         Home(home)
     }
@@ -47,7 +47,7 @@ struct App {
 
 impl App {
     fn start(home: &Path) -> App {
-        let program = std::env::var_os("HS_DLX_APP").expect("HS_DLX_APP 为应用的程序文件");
+        let program = std::env::var_os("SOLEN_APP").expect("SOLEN_APP 为应用的程序文件");
         let process = Command::new(program)
             .args(["--control-port", "0"])
             .env("HOME", home)
@@ -67,7 +67,7 @@ impl App {
         } else {
             ".local/share"
         };
-        self.home.join(data).join("hs-dlx/control.json")
+        self.home.join(data).join("solen/control.json")
     }
 
     async fn client(&self) -> Client {

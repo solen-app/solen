@@ -5,31 +5,31 @@ set -euo pipefail
 
 # 每行：<包> <不得依赖的包>...，含传递依赖
 rules=(
-  "hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-control"
+  "solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-control"
   # 控制协议建在业务层上，不知道界面
-  "hs-dlx-control gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay"
-  # 桌面应用的平台 crate 互不依赖，只由 hs-dlx 组合
-  "hs-dlx-webview hs-m3u8-core hs-dlx-app hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent"
-  "hs-dlx-instance hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-macos hs-dlx-relay hs-dlx-torrent"
-  "hs-dlx-macos hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-relay hs-dlx-torrent"
-  "hs-dlx-relay hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-torrent"
+  "solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay"
+  # 桌面应用的平台 crate 互不依赖，只由 solen 组合
+  "solen-webview hs-m3u8-core solen-app solen-instance solen-macos solen-relay solen-torrent"
+  "solen-instance hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-macos solen-relay solen-torrent"
+  "solen-macos hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-relay solen-torrent"
+  "solen-relay hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-torrent"
   # BT 引擎只包一层 libtorrent，不知道任务、界面与 HLS
-  "hs-dlx-torrent hs-m3u8-core hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay"
+  "solen-torrent hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay"
   # 云离线只管与网盘的接口（经 core 发请求），不知道任务、存储、插件与界面
-  "hs-dlx-cloud hs-dlx-app hs-dlx-plugin gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent rusqlite"
+  "solen-cloud solen-app solen-plugin gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent rusqlite"
   # 子进程隔离只封装操作系统沙盒原语，不知道任何业务、下载核心与界面
-  "hs-dlx-sandbox hs-m3u8-core hs-dlx-app hs-dlx-plugin hs-dlx-ytdlp hs-dlx-control gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
+  "solen-sandbox hs-m3u8-core solen-app solen-plugin solen-ytdlp solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite"
   # 插件只管清单、认领、协议与进程，不知道任务、存储、控制协议与界面
-  "hs-dlx-plugin hs-dlx-app hs-dlx-ytdlp hs-dlx-control gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
+  "solen-plugin solen-app solen-ytdlp solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite"
   # yt-dlp 只管组件安装（经 core 下载、经 plugin 自检），不知道任务、存储与界面
-  "hs-dlx-ytdlp hs-dlx-app gpui-kit gpui-pre wry hs-dlx-webview hs-dlx-instance hs-dlx-macos hs-dlx-relay hs-dlx-torrent hs-dlx-cloud rusqlite"
+  "solen-ytdlp solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite"
 )
 
 # 每行：<包> <不得直接依赖的包>...：只经由 core 的再导出（core::hls、core::remux）使用
 direct_rules=(
-  "hs-dlx-app hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
-  "hs-dlx-plugin hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
-  "hs-dlx hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
+  "solen-app hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
+  "solen-plugin hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
+  "solen hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
 )
 
 tree() {

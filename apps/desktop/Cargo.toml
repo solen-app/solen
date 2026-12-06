@@ -1,5 +1,5 @@
 [package]
-name = "hs-dlx"
+name = "solen"
 version.workspace = true
 description = "Desktop downloader built with GPUI"
 edition.workspace = true
@@ -13,14 +13,14 @@ dirs.workspace = true
 fs4.workspace = true
 gpui-kit.workspace = true
 jiff.workspace = true
-hs-dlx-app = { path = "../../crates/app" }
+solen-app = { path = "../../crates/app" }
 hs-m3u8-core.workspace = true
-hs-dlx-control = { path = "../../crates/control" }
-hs-dlx-instance = { path = "../../crates/instance" }
-hs-dlx-macos = { path = "../../crates/macos" }
-hs-dlx-relay = { path = "../../crates/relay" }
-hs-dlx-webview = { path = "../../crates/webview" }
-hs-dlx-scene = { path = "../../crates/scene" }
+solen-control = { path = "../../crates/control" }
+solen-instance = { path = "../../crates/instance" }
+solen-macos = { path = "../../crates/macos" }
+solen-relay = { path = "../../crates/relay" }
+solen-webview = { path = "../../crates/webview" }
+solen-scene = { path = "../../crates/scene" }
 # 背景的每一帧交给 GPUI 时用它的帧类型；与 gpui-pre 用的同一版，不另编一份
 image = { version = "0.25.10", default-features = false }
 percent-encoding.workspace = true
@@ -42,17 +42,17 @@ workspace = true
 
 # 安装包（cargo-packager，版本见 .github/workflows/desktop.yml）：macOS 出 .app 与 .dmg，Windows 出 NSIS 安装程序（装在
 # 当前用户下，不要管理员），Linux 出 deb（按平台指定格式，见 Makefile 的 PACKAGE_FORMATS）。第三方声明当作资源放进去（各平台的位置见
-# settings.rs 的 installed_notices）
+# about.rs 的 installed_notices）
 [package.metadata.packager]
-product-name = "hs-dlx"
-identifier = "io.github.x-haose.hs-dlx"
-description = "HLS（m3u8）视频下载器：点播、直播录制、在网页里找视频流"
-before-packaging-command = "cargo build --release --locked -p hs-dlx"
+product-name = "Solen"
+identifier = "io.github.solen-app.solen"
+description = "桌面下载器：HLS、BT 种子与磁力、直链、网盘云离线与网页视频"
+before-packaging-command = "cargo build --release --locked -p solen"
 # macOS 上打 dmg 之前给 .app 签名、公证（设了签名身份时，见 scripts/macos_sign.py）；别的格式与平台什么也不做。脚本只用
 # 标准库，不依赖项目的虚拟环境建没建；Python 版本同 pyproject.toml 的 requires-python
-before-each-package-command = { script = "uv run --no-project --python 3.12 python -I scripts/macos_sign.py hook target/release/hs-dlx.app", dir = "../.." }
+before-each-package-command = { script = "uv run --no-project --python 3.12 python -I scripts/macos_sign.py hook target/release/Solen.app", dir = "../.." }
 out-dir = "../../target/release"
-binaries = [{ path = "hs-dlx", main = true }]
+binaries = [{ path = "solen", main = true }]
 icons = [
   "assets/icons/32.png",
   "assets/icons/32@2x.png",

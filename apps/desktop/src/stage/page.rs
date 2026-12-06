@@ -2,8 +2,8 @@
 //! （[`Heading`]）；用户收起网页时是普通的舞台。定下的任务到网页里登录时还有网页打开之前与登录好了之后的样子
 //! （[`logging_in`]）。
 
-use hs_dlx_app::{Ask, Offer, PageAsk, Step, StreamOption};
-use hs_dlx_scene::Mode;
+use solen_app::{Ask, Offer, PageAsk, Step, StreamOption};
+use solen_scene::Mode;
 
 use super::{Act, Big, DISCARD, Readout, Scene, choose, steps, tone};
 use crate::tasks::Row;

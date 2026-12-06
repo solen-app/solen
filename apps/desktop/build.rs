@@ -34,7 +34,7 @@ fn runtime() {
         .join("../..");
     let dist = root.join("third_party/runtime/dist");
     let script = root.join("scripts/runtime.py");
-    let marker = dist.join(".hs-dlx-runtime");
+    let marker = dist.join(".solen-runtime");
     let env_file = dist.join("bundle.env");
     for path in [&script, &marker, &env_file] {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -75,11 +75,11 @@ fn runtime() {
     }
     // include_bytes! 直接用这两个完整路径（Path::join 拼的，各平台的分隔符都对）
     println!(
-        "cargo:rustc-env=HS_DLX_RUNTIME_PYTHON_PATH={}",
+        "cargo:rustc-env=SOLEN_RUNTIME_PYTHON_PATH={}",
         python.display()
     );
     println!(
-        "cargo:rustc-env=HS_DLX_RUNTIME_QUICKJS_PATH={}",
+        "cargo:rustc-env=SOLEN_RUNTIME_QUICKJS_PATH={}",
         quickjs.display()
     );
     for key in [
@@ -89,7 +89,7 @@ fn runtime() {
         "QUICKJS_ID",
         "QUICKJS_FILE",
     ] {
-        println!("cargo:rustc-env=HS_DLX_RUNTIME_{key}={}", get(key));
+        println!("cargo:rustc-env=SOLEN_RUNTIME_{key}={}", get(key));
     }
     println!("cargo:rustc-cfg=bundled_runtime");
 }

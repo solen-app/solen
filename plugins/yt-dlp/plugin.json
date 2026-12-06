@@ -4,7 +4,7 @@
   "name": "yt-dlp",
   "version": "1.0.0",
   "description": "解析视频与音频网站的多档格式、直播流与登录状态",
-  "author": "hs-dlx",
+  "author": "solen",
   "entry": "main.py",
   "ops": ["resolve", "download", "claim", "options"],
   "runtimes": ["python", "quickjs"],

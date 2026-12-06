@@ -1,8 +1,8 @@
 //! 选一条视频流：网页里找到几条流。各条写地址的主机与路径末段、几档清晰度、时长或直播；没探测成的
 //! 排在后面，写原因、不能选。
 
-use hs_dlx_app::{Ask, StreamOption};
 use hs_m3u8_core::Url;
+use solen_app::{Ask, StreamOption};
 
 use super::choose::{self, Choosing, Item, Options};
 use super::{Act, Big, DISCARD, Picks, Readout, Scene, steps, tone};

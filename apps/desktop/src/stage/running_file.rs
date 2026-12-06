@@ -1,8 +1,8 @@
 //! 下载中 · 文件：盘里写百分比与已下 / 总量（服务器没给出大小时只写已下）；读数为速度、剩余、连接数与保存到；
 //! 最后把下好的内容装成输出文件（不联网）。
 
-use hs_dlx_scene::Mode;
 use hs_m3u8_core::Stage;
+use solen_scene::Mode;
 
 use super::{Around, Big, Readout, Scene, stats, steps, tone};
 use crate::format;

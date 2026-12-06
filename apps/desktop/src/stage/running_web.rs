@@ -1,8 +1,8 @@
 //! 下载中 · 网页视频：先重新解析（取新的直链），网站要求时等到它允许的时刻；再一路一路地下（视频与音频分开时各一
 //! 路），最后合并（不联网）。盘里按各路字节的合计；读数为速度、剩余、在下哪一路与保存到。
 
-use hs_dlx_app::WebProgress;
-use hs_dlx_scene::Mode;
+use solen_app::WebProgress;
+use solen_scene::Mode;
 
 use super::{Around, Big, Readout, Scene, stats, steps, tone};
 use crate::format;

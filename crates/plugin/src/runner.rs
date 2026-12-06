@@ -21,7 +21,7 @@ use crate::protocol::{
 };
 
 /// 随应用分发的 Python 辅助与引导模块源码。
-pub const PYTHON_SDK: &str = include_str!("hs_dlx_plugin.py");
+pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
 
 /// 单个插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
@@ -52,7 +52,7 @@ pub struct RunnerConfig {
     pub data_dir: PathBuf,
     /// 插件专属缓存目录。
     pub cache_dir: PathBuf,
-    /// 存放按内容哈希命名的 `hs_dlx_plugin-<hash>.py` 的目录。
+    /// 存放按内容哈希命名的 `sdk-<hash>/solen_plugin.py` 的目录。
     pub sdk_dir: PathBuf,
     /// 用户保存的插件设置项值（缺省项自动按清单默认值填充）。
     pub settings: BTreeMap<String, serde_json::Value>,
@@ -658,9 +658,9 @@ impl Runner {
             ] {
                 command.env_remove(name);
             }
-            if hs_dlx_sandbox::support().is_supported() {
+            if solen_sandbox::support().is_supported() {
                 let policy = self.build_sandbox_policy(python, &sdk_path, extra_rw_dirs)?;
-                hs_dlx_sandbox::apply(&mut command, &policy)
+                solen_sandbox::apply(&mut command, &policy)
                     .map_err(|err| PluginError::Broken(format!("配置插件沙盒失败：{err}")))?;
             }
         }
@@ -805,8 +805,8 @@ impl Runner {
         python: &Path,
         sdk_path: &Path,
         extra_rw_dirs: &[PathBuf],
-    ) -> Result<hs_dlx_sandbox::Policy, PluginError> {
-        let mut policy = hs_dlx_sandbox::Policy::new();
+    ) -> Result<solen_sandbox::Policy, PluginError> {
+        let mut policy = solen_sandbox::Policy::new();
         policy
             .allow_python_runtime(python)
             .map_err(|err| PluginError::Broken(format!("解析 Python 沙盒路径失败：{err}")))?;
@@ -841,7 +841,7 @@ impl Runner {
     }
 }
 
-/// 将内嵌的 `hs_dlx_plugin.py` 原子写出为 `<sdk_dir>/sdk-<hash>/hs_dlx_plugin.py` 并返回其路径。
+/// 将内嵌的 `solen_plugin.py` 原子写出为 `<sdk_dir>/sdk-<hash>/solen_plugin.py` 并返回其路径。
 ///
 /// 按内容哈希单独建子目录：加入 `sys.path` 时不会把 `sdk_dir` 下的其他文件暴露给模块导入，且应用升级时不会覆盖在跑进程正读取的脚本。
 pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
@@ -856,7 +856,7 @@ pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
             out
         });
     let versioned_dir = sdk_dir.join(format!("sdk-{}", &hex[..12]));
-    let target = versioned_dir.join("hs_dlx_plugin.py");
+    let target = versioned_dir.join("solen_plugin.py");
     if target.is_file() {
         return Ok(target);
     }
@@ -868,7 +868,7 @@ pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
     })?;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = versioned_dir.join(format!("hs_dlx_plugin.{}.{seq}.tmp", std::process::id()));
+    let temp = versioned_dir.join(format!("solen_plugin.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&temp, PYTHON_SDK.as_bytes()).map_err(|error| {
         PluginError::Broken(format!("写入辅助模块 {} 失败：{error}", temp.display()))
     })?;

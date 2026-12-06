@@ -23,7 +23,7 @@ pub use crate::protocol::{
 pub use crate::runner::{
     PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command, materialize_sdk, site_of,
 };
-pub use hs_dlx_sandbox::{
+pub use solen_sandbox::{
     Backend as SandboxBackend, Support as SandboxSupport,
     UnsupportedReason as SandboxUnsupportedReason, support as sandbox_support,
 };

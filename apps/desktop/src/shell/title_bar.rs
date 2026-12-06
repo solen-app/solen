@@ -78,7 +78,7 @@ impl Shell {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::BOLD)
-                            .child("hs-dlx"),
+                            .child("Solen"),
                     ),
             )
             .child(

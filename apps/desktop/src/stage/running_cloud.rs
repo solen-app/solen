@@ -1,8 +1,8 @@
 //! 下载中 · 云离线：提交给网盘、网盘下载、列出文件、取回本机、按 GCID 校验。网盘在下时盘里是网盘报的百分比（状态
 //! 小字暗一档，与之后本机的百分比分开），取回与校验时是本机按字节的百分比；取回时的读数同文件任务。
 
-use hs_dlx_app::{CloudPhase, CloudProgress};
-use hs_dlx_scene::Mode;
+use solen_app::{CloudPhase, CloudProgress};
+use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, files, stats, steps, tone};
 use crate::tasks::{FileAmount, Row};

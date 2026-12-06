@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use hs_dlx_app::{Action, MetadataProgress, Stage, Step};
-use hs_dlx_scene::Mode;
+use solen_app::{Action, MetadataProgress, Stage, Step};
+use solen_scene::Mode;
 
 use super::steps::{self, Doing};
 use super::{Act, Around, Big, DISCARD, Note, Rank, Readout, Scene, tone};

@@ -173,13 +173,13 @@ pub(crate) const DROPS_UDP: &str = "代理未能转发 UDP，请更换节点或�
 pub(crate) static PROXY_FAKE_IP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let hosts: Vec<&str> = DHT_BOOTSTRAP.iter().map(|(host, _)| *host).collect();
     format!(
-        "DHT 引导节点被系统中的 TUN 代理解析为虚假地址（198.18.0.0/15），使用此代理时无响应。请在 TUN 代理中把 {} 排除出 fake-ip 并重启 hs-dlx，或改用 TUN 代理的 SOCKS 端口；已使用该端口时，请更换节点或开启 UDP",
+        "DHT 引导节点被系统中的 TUN 代理解析为虚假地址（198.18.0.0/15），使用此代理时无响应。请在 TUN 代理中把 {} 排除出 fake-ip 并重启 Solen，或改用 TUN 代理的 SOCKS 端口；已使用该端口时，请更换节点或开启 UDP",
         hosts.join("、")
     )
 });
 
 /// TUN 代理的 fake-ip 改好之后、BT 还拿着之前解析到的假地址时的说明（见 [`crate::torrent::Bt::set_proxy_check`]）。
-pub(crate) const RESTART_AFTER_FAKE_IP: &str = "DHT 引导节点的地址需要重新解析，请重启 hs-dlx";
+pub(crate) const RESTART_AFTER_FAKE_IP: &str = "DHT 引导节点的地址需要重新解析，请重启 Solen";
 
 /// 经代理问的引导节点解析得怎样；没量（握手没成）或一个都没解析出来时都为假。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -414,7 +414,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                 NetItem::Proxy,
                 CheckLevel::Bad,
                 format!(
-                    "BT 代理 {} 可用，但 DHT 引导节点的地址需要重新解析，请重启 hs-dlx",
+                    "BT 代理 {} 可用，但 DHT 引导节点的地址需要重新解析，请重启 Solen",
                     proxy.address
                 ),
             ),
@@ -503,7 +503,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
     let verdict = match &proxied {
         _ if dht.failure.is_some() => "直连的 DHT 检测未完成，请重新检测".to_owned(),
         Some((proxy, _)) if proxy.check.problem() == Some(RESTART_AFTER_FAKE_IP) => {
-            "请重启 hs-dlx，详见上方「BT 代理」".to_owned()
+            "请重启 Solen，详见上方「BT 代理」".to_owned()
         }
         Some((proxy, _)) if proxy.check.problem() == Some(PROXY_FAKE_IP.as_str()) => {
             "使用 BT 代理的 DHT 不通，与系统中的 TUN 代理有关，详见上方「BT 代理」".to_owned()

@@ -95,7 +95,7 @@ pub async fn run_check(options: &CheckOptions) -> Result<CheckReport, String> {
     static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = CHECK_SEQ.fetch_add(1, Ordering::Relaxed);
     let work_root = std::env::temp_dir().join(format!(
-        "hs-dlx-plugin-check-{}-{}-{seq}",
+        "solen-plugin-check-{}-{}-{seq}",
         plugin.manifest.id,
         std::process::id()
     ));

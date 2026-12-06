@@ -3,7 +3,7 @@
 //!
 //! - 网页视频的组件照真实安装：随应用带的 Python 与 QuickJS-NG 取 `make runtime` 备好的（third_party/runtime/dist），
 //!   yt-dlp 从 PyPI 装。
-//! - 代理照系统设置（[`Proxy::System`]），直连的另设；`HS_DLX_ACCEPT_PROXY_PORT` 为本机代理的端口，测只填端口的
+//! - 代理照系统设置（[`Proxy::System`]），直连的另设；`SOLEN_ACCEPT_PROXY_PORT` 为本机代理的端口，测只填端口的
 //!   代理设置。
 //! - 下载的东西留在 target 的临时目录 `acceptance/<测试名>/out` 下供核对，下一次跑同一项时清掉。下完的视频用本机的
 //!   ffprobe 读时长与流。
@@ -13,15 +13,15 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hs_dlx_app::web::{Preference, VideoCodec};
-use hs_dlx_app::ytdlp::{Bundle, Bundled, Channel, Sources};
-use hs_dlx_app::{
+use hs_m3u8_core::hls::{AudioChoice, Preference as TrackPreference};
+use hs_m3u8_core::{Proxy, Url};
+use solen_app::web::{Preference, VideoCodec};
+use solen_app::ytdlp::{Bundle, Bundled, Channel, Sources};
+use solen_app::{
     Answer, CloudProgress, CloudProvider, Event, Events, Offer, OutputKind, ProxyProtocol,
     ProxyWanted, Recognized, Resolved, Service, Stage, Status, Store, TaskId, TorrentNetwork,
     WebConfig, WebProgress, WebState,
 };
-use hs_m3u8_core::hls::{AudioChoice, Preference as TrackPreference};
-use hs_m3u8_core::{Proxy, Url};
 use tokio::runtime::Runtime;
 
 /// Blender 基金会的 Big Buck Bunny（CC BY 3.0），约 10 分钟。
@@ -71,7 +71,7 @@ impl Rig {
             Store::open(&dir.join("tasks.sqlite")).unwrap(),
             NonZeroUsize::new(32).unwrap(),
             TorrentNetwork::Internet,
-            hs_dlx_app::pikpak::Endpoints::official(),
+            solen_app::pikpak::Endpoints::official(),
             WebConfig::for_ytdlp(
                 dir.join("components"),
                 Some(bundle()),
@@ -403,8 +403,8 @@ fn bilibili_downloads_over_a_direct_connection() {
 #[test]
 #[ignore = "要联网，由 make acceptance 跑"]
 fn a_proxy_given_only_by_its_port_is_identified() {
-    let port: u16 = std::env::var("HS_DLX_ACCEPT_PROXY_PORT")
-        .expect("设 HS_DLX_ACCEPT_PROXY_PORT 为本机代理的端口")
+    let port: u16 = std::env::var("SOLEN_ACCEPT_PROXY_PORT")
+        .expect("设 SOLEN_ACCEPT_PROXY_PORT 为本机代理的端口")
         .parse()
         .unwrap();
     let rig = Rig::new("proxy");
@@ -454,13 +454,13 @@ fn an_hls_stream_downloads_and_plays() {
     assert!(duration > 590.0 && kinds.iter().any(|k| k == "video"));
 }
 
-/// 磁力链接：取到种子信息，下完全部文件，大小对得上。设了 `HS_DLX_ACCEPT_PROXY_PORT` 时 BT 经本机的 SOCKS5 代理（中国
+/// 磁力链接：取到种子信息，下完全部文件，大小对得上。设了 `SOLEN_ACCEPT_PROXY_PORT` 时 BT 经本机的 SOCKS5 代理（中国
 /// 大陆直连多半找不到节点）。
 #[test]
 #[ignore = "要联网，由 make acceptance 跑"]
 fn a_magnet_link_downloads() {
     let mut rig = Rig::new("magnet");
-    if let Ok(port) = std::env::var("HS_DLX_ACCEPT_PROXY_PORT") {
+    if let Ok(port) = std::env::var("SOLEN_ACCEPT_PROXY_PORT") {
         let proxy = Url::parse(&format!("socks5h://127.0.0.1:{port}")).unwrap();
         rig.service.set_torrent_proxy(Some(proxy)).unwrap();
     }

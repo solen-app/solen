@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hs_dlx_plugin::{Format, Live, PluginError, Protocol, Redirect};
-use hs_dlx_ytdlp::InstallProgress;
 use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
 use hs_m3u8_core::{
     CancellationToken, Error as CoreError, FileInfo, Probe, Proxy, Resource, Source, Url,
     check_option_header,
 };
 use rusqlite::Transaction;
+use solen_plugin::{Format, Live, PluginError, Protocol, Redirect};
+use solen_ytdlp::InstallProgress;
 use tokio::sync::mpsc;
 
 use super::web::{Claim, PluginResolved};
@@ -642,7 +642,7 @@ impl Shared {
             }
             Some(match url.scheme() {
                 "magnet" => {
-                    let id = hs_dlx_torrent::magnet_id(url.as_str())
+                    let id = solen_torrent::magnet_id(url.as_str())
                         .map_err(|error| Error::InvalidInput(format!("磁力链接无效：{error}")))?;
                     (id.as_str().to_owned(), None)
                 }
@@ -724,7 +724,7 @@ impl Shared {
             }
             Entry::Fresh | Entry::Unclaimed => Step::Identifying,
             Entry::Install => Step::Installing(InstallProgress {
-                stage: hs_dlx_ytdlp::Stage::Preparing,
+                stage: solen_ytdlp::Stage::Preparing,
                 bytes: 0,
                 total: None,
             }),
@@ -1471,7 +1471,7 @@ impl Shared {
             })?;
         }
         if target.scheme() == "magnet" {
-            let info_hash = hs_dlx_torrent::magnet_id(target.as_str()).map_err(|error| {
+            let info_hash = solen_torrent::magnet_id(target.as_str()).map_err(|error| {
                 Stop::failed(
                     FailureKind::Plugin,
                     format!("插件返回的磁力链接无效：{error}"),

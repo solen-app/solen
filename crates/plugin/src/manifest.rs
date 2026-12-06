@@ -118,7 +118,7 @@ pub enum UnisolatedReason {
     /// 清单声明了 `browser-cookies` 权限，需访问本机浏览器数据目录与系统钥匙串/密钥环。
     BrowserCookiesPermission,
     /// 当前运行环境不支持子进程沙盒隔离。
-    Platform(hs_dlx_sandbox::UnsupportedReason),
+    Platform(solen_sandbox::UnsupportedReason),
 }
 
 impl fmt::Display for UnisolatedReason {
@@ -134,7 +134,7 @@ impl fmt::Display for UnisolatedReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
     /// 在沙盒与责任链隔离下运行（只读运行时与插件包、只写专属数据目录与下载任务目录、仅允许联网）。
-    Isolated(hs_dlx_sandbox::Backend),
+    Isolated(solen_sandbox::Backend),
     /// 未启用沙盒隔离及具体原因。
     Unisolated(UnisolatedReason),
 }
@@ -646,9 +646,9 @@ impl Manifest {
         if self.permissions.contains(&Permission::BrowserCookies) {
             return Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission);
         }
-        match hs_dlx_sandbox::support() {
-            hs_dlx_sandbox::Support::Supported(backend) => Isolation::Isolated(backend),
-            hs_dlx_sandbox::Support::Unsupported(reason) => {
+        match solen_sandbox::support() {
+            solen_sandbox::Support::Supported(backend) => Isolation::Isolated(backend),
+            solen_sandbox::Support::Unsupported(reason) => {
                 Isolation::Unisolated(UnisolatedReason::Platform(reason))
             }
         }

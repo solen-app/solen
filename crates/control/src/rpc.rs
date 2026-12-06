@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 的信封：读出请求，写出结果、错误与通知。不支持批量请求。
 
-use hs_dlx_app::{Error, TaskId};
 use serde_json::{Value, json};
+use solen_app::{Error, TaskId};
 
 /// 一条请求。
 #[derive(Debug, Clone, PartialEq)]

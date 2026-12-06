@@ -12,9 +12,9 @@ use std::time::Duration;
 use axum::http::header;
 use axum::response::IntoResponse as _;
 use futures_util::SinkExt as _;
-use hs_dlx_app::{Service, Store, TaskId};
-use hs_dlx_control::{Host, Options, Quitting, Server, new_token};
 use serde_json::{Value, json};
+use solen_app::{Service, Store, TaskId};
+use solen_control::{Host, Options, Quitting, Server, new_token};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio_tungstenite::connect_async;
@@ -55,7 +55,7 @@ impl Rig {
     fn new() -> Rig {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "hs-dlx-control-{}-{}",
+            "solen-control-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -63,11 +63,11 @@ impl Rig {
         let (service, _events) = Service::new(
             Store::open(&dir.join("tasks.sqlite")).unwrap(),
             NonZeroUsize::new(8).unwrap(),
-            hs_dlx_app::TorrentNetwork::Loopback {
+            solen_app::TorrentNetwork::Loopback {
                 public_trackers: Vec::new(),
             },
-            hs_dlx_app::pikpak::Endpoints::official(),
-            hs_dlx_app::WebConfig::without_plugins(dir.join("web")),
+            solen_app::pikpak::Endpoints::official(),
+            solen_app::WebConfig::without_plugins(dir.join("web")),
         )
         .unwrap();
         service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
@@ -80,7 +80,7 @@ impl Rig {
         };
         std::fs::create_dir_all(&options.folder).unwrap();
         let server =
-            Server::start(hs_dlx_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+            Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
         Rig {
             server: Some(server),
             service,

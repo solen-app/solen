@@ -166,7 +166,7 @@
 - Windows 10 / 11 x64：`-setup.exe`，装在当前用户下
 - Linux：`.deb`（在 Ubuntu 24.04 上构建）
 
-安装包没有代码签名，macOS 与 Windows 第一次打开会被拦，办法见 [README 的「下载安装」](https://github.com/x-haose/hs-dlx#下载安装)。
+安装包没有代码签名，macOS 与 Windows 第一次打开会被拦，办法见 [README 的「下载安装」](https://github.com/solen-app/solen#下载安装)。
 下载后可用 `SHA256SUMS` 校验。从 0.2.0 升级时任务列表与设置照旧保留（存储在第一次打开时自动升级，升级后旧版本打不开）；这一版
 起 macOS 与 Windows 上能在应用里自动更新，0.2.0 要手动下载这一版。
 
@@ -204,7 +204,7 @@
 - Windows 10 / 11 x64：`-setup.exe`，装在当前用户下
 - Linux：`.deb`（在 Ubuntu 24.04 上构建）
 
-安装包没有签名，第一次打开的办法见 [README 的「下载安装」](https://github.com/x-haose/hs-dlx#下载安装)。下载后可用
+安装包没有签名，第一次打开的办法见 [README 的「下载安装」](https://github.com/solen-app/solen#下载安装)。下载后可用
 `SHA256SUMS` 校验。从 0.1.0 升级时任务列表与设置照旧保留（存储在第一次打开时自动升级）。
 
 ### 已知限制
@@ -234,7 +234,7 @@ hs-dlx 的首个预览版：以视频为中心的桌面下载器，这一版专�
 - Windows 10 / 11 x64：`-setup.exe`，装在当前用户下
 - Linux：`.deb`（在 Ubuntu 24.04 上构建）
 
-安装包没有签名，第一次打开的办法见 [README 的「下载安装」](https://github.com/x-haose/hs-dlx#下载安装)。下载后可用
+安装包没有签名，第一次打开的办法见 [README 的「下载安装」](https://github.com/solen-app/solen#下载安装)。下载后可用
 `SHA256SUMS` 校验。
 
 ### 已知限制

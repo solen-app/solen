@@ -1,11 +1,11 @@
 //! 按设计稿 0.6.0 方向 C 的布局把日冕的各个状态在两套主题下各渲染一帧，存成 PNG，并量连续渲染的耗时：
-//! `cargo run -p hs-dlx-scene --example frame -- <输出目录> [每点像素数]`。文件名为 `<主题>-<状态>.png`。用来在不开应用
+//! `cargo run -p solen-scene --example frame -- <输出目录> [每点像素数]`。文件名为 `<主题>-<状态>.png`。用来在不开应用
 //! 的情况下对着稿看着色器与各状态的参数；要有 GPU。
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use hs_dlx_scene::{Mode, Motion, Params, Renderer, Target, Theme};
+use solen_scene::{Mode, Motion, Params, Renderer, Target, Theme};
 
 /// 稿的画面大小（逻辑点）。
 const WIDTH: f32 = 1440.;

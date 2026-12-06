@@ -56,11 +56,11 @@ pub fn dot(color: Hsla, size: f32) -> Div {
 }
 
 /// 检测或诊断的一项：按结论着色的圆点与说明。
-pub fn check_line(level: hs_dlx_app::CheckLevel, text: &str) -> Div {
+pub fn check_line(level: solen_app::CheckLevel, text: &str) -> Div {
     let color = match level {
-        hs_dlx_app::CheckLevel::Ok => theme::accent(),
-        hs_dlx_app::CheckLevel::Warn => theme::alpha(theme::warn(), 0.55),
-        hs_dlx_app::CheckLevel::Bad => theme::warn(),
+        solen_app::CheckLevel::Ok => theme::accent(),
+        solen_app::CheckLevel::Warn => theme::alpha(theme::warn(), 0.55),
+        solen_app::CheckLevel::Bad => theme::warn(),
     };
     div()
         .flex()

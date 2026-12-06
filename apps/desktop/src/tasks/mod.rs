@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, EventEmitter, Subscription, Task};
-use hs_dlx_app::ytdlp::Browser;
-use hs_dlx_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
-use hs_dlx_instance::{Handoff, Handoffs, Received};
 use hs_m3u8_core::{Leftover, Stage};
+use solen_app::ytdlp::Browser;
+use solen_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
+use solen_instance::{Handoff, Handoffs, Received};
 
 pub use self::breaks::hour_share;
 pub use self::operations::{Pasted, Refusal, resume_label};
@@ -109,7 +109,7 @@ pub struct Tasks {
 impl EventEmitter<TasksEvent> for Tasks {}
 
 impl Tasks {
-    /// `web_pages` 为设置里内置网页同时最多开几个；`handoffs` 为后打开的实例转交来的（见 hs-dlx-instance），收不了
+    /// `web_pages` 为设置里内置网页同时最多开几个；`handoffs` 为后打开的实例转交来的（见 solen-instance），收不了
     /// 转交时为原因（提示一次，之后打开的实例各自报错）。
     pub fn new(
         service: Service,
@@ -291,8 +291,7 @@ impl Tasks {
                         .is_none_or(|was| cloud_step(was) != cloud_step(&progress))
                 });
                 if let Some(row) = self.row_mut(id) {
-                    if let hs_dlx_app::CloudProgress::Fetching { received, .. } = progress.as_ref()
-                    {
+                    if let solen_app::CloudProgress::Fetching { received, .. } = progress.as_ref() {
                         // 没有片数：剩余时间另按字节算
                         row.rate.update(Instant::now(), *received, 0);
                     }
@@ -309,7 +308,7 @@ impl Tasks {
             }
             Event::WebProgress { id, progress } => {
                 if let Some(row) = self.row_mut(id) {
-                    if let hs_dlx_app::WebProgress::Fetching { received, .. } = progress.as_ref() {
+                    if let solen_app::WebProgress::Fetching { received, .. } = progress.as_ref() {
                         row.rate.update(Instant::now(), *received, 0);
                     }
                     for (level, text) in
@@ -436,7 +435,7 @@ impl Tasks {
     }
 
     /// 建了任务（不论由谁建的）：加进列表；在退出时随即暂停（退出不开始新的运行）。
-    fn added(&mut self, task: hs_dlx_app::Task) {
+    fn added(&mut self, task: solen_app::Task) {
         if self.row(task.id).is_some() {
             return;
         }
@@ -453,7 +452,7 @@ impl Tasks {
     /// 任务在存储里的内容变了：换上新的。状态变了（等用户的换了要做的事也算）时记下进入的先后，在退出时又走起来的随即
     /// 暂停；不再准备、也不在等用户时准备的步骤作废；开始运行时进度与速度重新算起（见 [`Row::start_run`]）；定下了的任务换了
     /// 输出的文件名时写信号。
-    fn changed(&mut self, task: hs_dlx_app::Task) {
+    fn changed(&mut self, task: solen_app::Task) {
         let since = self.next_since;
         let Some(row) = self.row_mut(task.id) else {
             return;
@@ -676,7 +675,7 @@ impl Tasks {
         self.web_pages
     }
 
-    /// 换内置网页同时最多开几个（[`hs_dlx_app::Settings::WEB_PAGES`]）：存进了才换。存不进时为原因。
+    /// 换内置网页同时最多开几个（[`solen_app::Settings::WEB_PAGES`]）：存进了才换。存不进时为原因。
     pub fn set_web_pages(&mut self, pages: u8, cx: &mut Context<Self>) -> Result<(), String> {
         self.service
             .set_web_pages(pages)
@@ -760,12 +759,12 @@ impl Tasks {
 
 /// 云离线任务走到哪一步、哪个文件。
 fn cloud_step(
-    progress: &hs_dlx_app::CloudProgress,
+    progress: &solen_app::CloudProgress,
 ) -> (
-    std::mem::Discriminant<hs_dlx_app::CloudProgress>,
+    std::mem::Discriminant<solen_app::CloudProgress>,
     Option<usize>,
 ) {
-    use hs_dlx_app::CloudProgress::{Fetching, Listing, Remote, Skipped, Verifying};
+    use solen_app::CloudProgress::{Fetching, Listing, Remote, Skipped, Verifying};
     let index = match progress {
         Remote { .. } | Listing => None,
         Fetching { index, .. } | Skipped { index, .. } | Verifying { index, .. } => Some(*index),
@@ -776,7 +775,7 @@ fn cloud_step(
 /// 任务停下时的信号。
 fn ended_signal(
     status: &Status,
-    spec: &hs_dlx_app::TaskSpec,
+    spec: &solen_app::TaskSpec,
     result: Option<&Finished>,
 ) -> (Level, String) {
     match status {

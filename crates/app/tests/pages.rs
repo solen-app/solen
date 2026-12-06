@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
-use hs_dlx_app::page::{Cookie, Stream};
-use hs_dlx_app::{
+use hs_m3u8_core::hls::Preference;
+use hs_m3u8_core::{Proxy, Url};
+use solen_app::page::{Cookie, Stream};
+use solen_app::{
     Action, Answer, Ask, Error, Event, FailureKind, Kind, Offer, OutputKind, Page, PageAsk,
     PageEvent, PageHost, PagePace, PageSession, Service, Stage, Status, Step, Store, TaskId,
     Verdict,
 };
-use hs_m3u8_core::hls::Preference;
-use hs_m3u8_core::{Proxy, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -269,12 +269,12 @@ fn open_service(store: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
     Service::new(
         Store::open(store).unwrap(),
         NonZeroUsize::new(8).unwrap(),
-        hs_dlx_app::TorrentNetwork::Loopback {
+        solen_app::TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
-        hs_dlx_app::pikpak::Endpoints::official(),
+        solen_app::pikpak::Endpoints::official(),
         // 没有解析组件：网页直接到内置网页里找流
-        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
+        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
     )
     .unwrap()
 }

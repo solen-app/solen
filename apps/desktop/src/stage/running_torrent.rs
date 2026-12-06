@@ -1,8 +1,8 @@
 //! 下载中 · BT：校验磁盘上已有的、下载、下完收尾（存续传数据、转去做种）。盘里写百分比与已下 / 要下的；读数为下载
 //! 与上传的速度、节点、在线的节点能凑齐多少；资源不足与 tracker、BT 代理的问题写在读数下面；内容区里有「诊断」。
 
-use hs_dlx_app::TorrentPhase;
-use hs_dlx_scene::Mode;
+use solen_app::TorrentPhase;
+use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, stats, steps, tone};
 use crate::format;

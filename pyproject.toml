@@ -1,6 +1,6 @@
 # 只为仓库里的 Python 脚本（scripts/：第三方声明、图标）与它们的测试提供开发工具；本项目不是 Python 包
 [project]
-name = "hs-dlx-tools"
+name = "solen-tools"
 version = "0"
 requires-python = ">=3.12"
 dependencies = []
@@ -60,7 +60,7 @@ ignore = [
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
 # 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主，使进程继续服务后续请求
-"crates/plugin/src/hs_dlx_plugin.py" = ["BLE001"]
+"crates/plugin/src/solen_plugin.py" = ["BLE001"]
 # 示例插件：download 在校验 http/https 协议后经标准库 urllib 请求测试流地址
 "plugins/example/main.py" = ["S310"]
 # yt-dlp 插件与构建脚本：自检运行宿主传入的 QuickJS-NG 路径；扩展名白名单与解析器内部属性取自 yt-dlp 私有字段（hello 自检核对存在）；构建脚本运行调用方指定的 plugin-check

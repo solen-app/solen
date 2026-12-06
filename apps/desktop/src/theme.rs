@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui_kit::{Hsla, rgb};
-pub use hs_dlx_app::Theme;
+pub use solen_app::Theme;
 
 /// 当前主题：0 为日蚀，1 为血月。
 static CURRENT: AtomicU8 = AtomicU8::new(0);

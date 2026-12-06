@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, Entity, Window};
-use hs_dlx_webview::{WebProxy, WebView};
 use hs_m3u8_core::Url;
+use solen_webview::{WebProxy, WebView};
 use tokio::sync::mpsc;
 
 use super::inbox::{Engine, Inbox};
@@ -34,7 +34,7 @@ pub fn build(
         .with_ipc_handler({
             let inbox = inbox.clone();
             move |request| {
-                let frame = hs_dlx_webview::ipc_frame(&request);
+                let frame = solen_webview::ipc_frame(&request);
                 let body = request.into_body();
                 inbox.offer(Engine::Message { body, frame });
             }
@@ -66,8 +66,8 @@ pub fn build(
                 });
             }
         });
-    // macOS 上报 Safari 的标识（见 hs_dlx_webview::user_agent），网站的人机验证才把它当浏览器
-    let builder = match hs_dlx_webview::user_agent() {
+    // macOS 上报 Safari 的标识（见 solen_webview::user_agent），网站的人机验证才把它当浏览器
+    let builder = match solen_webview::user_agent() {
         Some(agent) => builder.with_user_agent(&agent),
         None => builder,
     };
@@ -75,12 +75,12 @@ pub fn build(
         let inbox = inbox.clone();
         move |event| {
             inbox.offer(match event {
-                hs_dlx_webview::Event::LoadFailed(reason) => Engine::LoadFailed(reason),
-                hs_dlx_webview::Event::ProcessGone => Engine::Crashed,
-                hs_dlx_webview::Event::Responded { url, status } => {
+                solen_webview::Event::LoadFailed(reason) => Engine::LoadFailed(reason),
+                solen_webview::Event::ProcessGone => Engine::Crashed,
+                solen_webview::Event::Responded { url, status } => {
                     Engine::Responded { url, status }
                 }
-                hs_dlx_webview::Event::Completed(status) => Engine::Completed(status),
+                solen_webview::Event::Completed(status) => Engine::Completed(status),
             });
         }
     };

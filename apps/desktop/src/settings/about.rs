@@ -139,7 +139,7 @@ impl SettingsView {
             }
             UpdateState::Installed(version) => {
                 lines.push(
-                    widgets::caption(match (restarting, hs_dlx_app::INSTALLED_BEFORE_RESTART) {
+                    widgets::caption(match (restarting, solen_app::INSTALLED_BEFORE_RESTART) {
                         (true, _) => format!("{version}：退出后打开新版本"),
                         (false, true) => format!("{version} 已安装，重启后生效"),
                         (false, false) => format!("{version} 已下载并校验，重启时安装"),
@@ -219,7 +219,7 @@ impl SettingsView {
                         .child(
                             div()
                                 .text_size(px(15.))
-                                .child(concat!("hs-dlx ", env!("CARGO_PKG_VERSION"))),
+                                .child(concat!("Solen ", env!("CARGO_PKG_VERSION"))),
                         )
                         .child(
                             Button::new("settings-notices", "第三方声明", Kind::Secondary)

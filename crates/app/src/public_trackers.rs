@@ -1,6 +1,6 @@
 //! BT 的公共 tracker 列表（ngosang/trackerslist 的 trackers_best_ip.txt）：补给不是私有的种子，多一条找节点的路，DHT
 //! 不通的网络里尤其要紧。列表在 BT 会话建起时开始取，取不到隔一阵再取，取到为止；补的不随种子存下（见
-//! [`hs_dlx_torrent::Session::add_trackers`]），每次加入会话时补当时的列表。
+//! [`solen_torrent::Session::add_trackers`]），每次加入会话时补当时的列表。
 
 use std::num::NonZeroU32;
 use std::sync::Arc;

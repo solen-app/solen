@@ -253,7 +253,7 @@ mod tests {
 
     fn temp_test_dir(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("hs-dlx-sandbox-py-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("solen-sandbox-py-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

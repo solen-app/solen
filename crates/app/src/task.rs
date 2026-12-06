@@ -80,12 +80,12 @@ pub(crate) struct WebDraft {
     pub plugin: String,
     /// 解析出的标题：任务的标题与输出的主名照它取
     pub title: String,
-    /// 来源站点标识与视频编号（见 [`hs_dlx_plugin::Media`]）
+    /// 来源站点标识与视频编号（见 [`solen_plugin::Media`]）
     pub extractor: String,
     pub video_id: String,
     /// 选中的画质（[`crate::web::Choice`] 里的）：视频与另配的音频的格式、合并后的容器与扩展名
-    pub video: Option<hs_dlx_plugin::FormatKey>,
-    pub audio: Option<hs_dlx_plugin::FormatKey>,
+    pub video: Option<solen_plugin::FormatKey>,
+    pub audio: Option<solen_plugin::FormatKey>,
     pub container: crate::web::Container,
     pub ext: String,
 }
@@ -177,9 +177,9 @@ pub struct WebSpec {
     /// 视频在这个网站上的编号
     pub video_id: String,
     /// 视频的格式（重新解析后按它认出同一个）；只要音频时为 None
-    pub video: Option<hs_dlx_plugin::FormatKey>,
+    pub video: Option<solen_plugin::FormatKey>,
     /// 另配的音频（或只要音频时那一路）的格式；视频自带音频时为 None。`video` 与 `audio` 至少有一个
-    pub audio: Option<hs_dlx_plugin::FormatKey>,
+    pub audio: Option<solen_plugin::FormatKey>,
     pub container: crate::web::Container,
     /// 输出：以文件名结尾的绝对路径
     pub path: PathBuf,
@@ -207,7 +207,7 @@ pub struct CloudFile {
     pub path: String,
     /// 字节数
     pub size: u64,
-    /// 网盘给的 GCID（见 [`hs_dlx_cloud::pikpak::gcid`]），40 位小写十六进制
+    /// 网盘给的 GCID（见 [`solen_cloud::pikpak::gcid`]），40 位小写十六进制
     pub gcid: String,
     /// 已取回、核心装到了输出位置（还没校验）：输出位置上的东西是这个任务的，可以校验、不符时删
     pub fetched: bool,

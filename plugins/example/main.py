@@ -7,7 +7,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from hs_dlx_plugin import Context, Plugin, as_list, as_mapping, fail
+from solen_plugin import Context, Plugin, as_list, as_mapping, fail
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

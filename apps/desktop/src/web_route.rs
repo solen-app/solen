@@ -3,11 +3,11 @@
 //! 的照用它们的。
 //!
 //! - 跟随系统：交给网页引擎自己照系统代理走（含自动代理配置 PAC 与自动发现）。
-//! - 直连、指定代理：网页指向本机的中转（hs-dlx-relay），由它直连或经上游代理（可带口令）出去。中转在第一个这样的
+//! - 直连、指定代理：网页指向本机的中转（solen-relay），由它直连或经上游代理（可带口令）出去。中转在第一个这样的
 //!   网页建出时开，之后开到应用退出、端口不变（WebView2 同时开着的网页要同样的启动参数，网页关掉后它的浏览器进程还会
 //!   留一会儿，换了端口的新网页就建不出来）；没有网页开着时中转没有上游，一律回 502。网页开着时设置在直连与指定代理
 //!   之间改了，之后的连接立即照新的走（见 [`WebRoute::setting_changed`]）；与跟随系统之间改的，网页都关掉后才换，
-//!   Windows 上要重启应用才换（见 [`hs_dlx_webview::PROXY_FIXED_FOR_PROCESS`]），之前建网页时报原因。
+//!   Windows 上要重启应用才换（见 [`solen_webview::PROXY_FIXED_FOR_PROCESS`]），之前建网页时报原因。
 //!
 //! 平台不能单独设代理而设置是直连或指定代理时，不建网页（照系统代理走就违背了设置）。
 
@@ -16,9 +16,9 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, RwLock};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
-use hs_dlx_relay::{Relay, Target, Upstream};
-use hs_dlx_webview::WebProxy;
 use hs_m3u8_core::Proxy;
+use solen_relay::{Relay, Target, Upstream};
+use solen_webview::WebProxy;
 use tokio::sync::mpsc;
 
 /// 中转报来、还没分发的连不过去的最多积多少条：网页能让中转连不过去任意多次，再多的丢掉。
@@ -107,7 +107,7 @@ impl WebRoute {
 
     /// 给一个要建的网页：网页该设的代理，网页开着期间持有。`setting` 为此刻设置里的代理。有网页开着时照它们的；
     /// 设置与它们照的在跟随系统与另两种之间不同时，附上说明。平台不能单独设代理而设置要求、开不了中转、Windows 上
-    /// 设置与进程里第一个网页照的在跟随系统与另两种之间不同（见 [`hs_dlx_webview::PROXY_FIXED_FOR_PROCESS`]）时为原因。
+    /// 设置与进程里第一个网页照的在跟随系统与另两种之间不同（见 [`solen_webview::PROXY_FIXED_FOR_PROCESS`]）时为原因。
     pub fn acquire(&mut self, setting: &Proxy) -> Result<(Rc<Lease>, Option<String>), String> {
         let system = *setting == Proxy::System;
         if let Some(open) = self.open.upgrade() {
@@ -115,7 +115,7 @@ impl WebRoute {
                 .then(|| "代理设置已更改，内置网页全部关闭后再次打开时生效".to_owned());
             return Ok((open, note));
         }
-        if hs_dlx_webview::PROXY_FIXED_FOR_PROCESS
+        if solen_webview::PROXY_FIXED_FOR_PROCESS
             && self.first_system.is_some_and(|first| first != system)
         {
             return Err("代理设置已更改，重启应用后才能打开内置网页".to_owned());
@@ -126,7 +126,7 @@ impl WebRoute {
                 upstream: None,
             },
             Some(upstream) => {
-                hs_dlx_webview::custom_proxy_supported()
+                solen_webview::custom_proxy_supported()
                     .map_err(|reason| format!("{reason}，将代理改为跟随系统后才能打开内置网页"))?;
                 let (port, current) = self.relay()?;
                 *current.write().expect(POISON) = Some(upstream);
@@ -162,7 +162,7 @@ impl WebRoute {
             return Ok((relay.port(), current.clone()));
         }
         let current: Current = Arc::new(RwLock::new(None));
-        let route: hs_dlx_relay::Route = {
+        let route: solen_relay::Route = {
             let current = current.clone();
             Arc::new(move |_: &Target| {
                 current
@@ -173,7 +173,7 @@ impl WebRoute {
             })
         };
         let failed = self.failed.clone();
-        let report: hs_dlx_relay::Report = Arc::new(move |target, reason| {
+        let report: solen_relay::Report = Arc::new(move |target, reason| {
             // 积满了（网页一下连不过去很多次）时丢掉
             let _dropped = failed.try_send(RelayFailure {
                 target: target.clone(),

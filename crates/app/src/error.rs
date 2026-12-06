@@ -63,7 +63,7 @@ pub enum Error {
     #[error("{0}的放弃未完成，需要再次放弃")]
     DiscardUnfinished(TaskId),
     /// 任务存储已被另一个运行中的应用打开；两个应用同时改同一份任务会互相覆盖状态
-    #[error("任务存储已被另一个运行中的 hs-dlx 打开：{}", .0.display())]
+    #[error("任务存储已被另一个运行中的 Solen 打开：{}", .0.display())]
     InUse(std::path::PathBuf),
     /// 核心库报的错误
     #[error(transparent)]
@@ -103,7 +103,7 @@ pub enum Error {
     WebInUse,
     /// 调网盘的接口失败（提交、登录等不在任务里做的）
     #[error(transparent)]
-    PikPak(#[from] hs_dlx_cloud::pikpak::Error),
+    PikPak(#[from] solen_cloud::pikpak::Error),
     /// 文件系统或系统资源的操作失败：建存储所在的目录、设权限、给存储加锁、取名时检查路径是否已存在、启动 tokio
     /// 运行时；照原样报出
     #[error("{action} {path} 失败：{cause}")]

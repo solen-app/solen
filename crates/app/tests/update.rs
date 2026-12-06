@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use axum::extract::{Path as Segment, State};
 use axum::http::StatusCode;
-use hs_dlx_app::{Error, Service, Store, TorrentNetwork, UpdateFeed};
 use hs_m3u8_core::{Proxy, Url};
+use solen_app::{Error, Service, Store, TorrentNetwork, UpdateFeed};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/update");
-const NAMES: [&str; 2] = ["hs-dlx_99.0.0_aarch64.dmg", "hs-dlx_99.0.0_x64-setup.exe"];
+const NAMES: [&str; 2] = ["Solen_99.0.0_aarch64.dmg", "solen_99.0.0_x64-setup.exe"];
 
 type Files = Arc<HashMap<String, Vec<u8>>>;
 
@@ -111,9 +111,9 @@ fn updates_are_found_downloaded_and_verified() {
         TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
-        hs_dlx_app::pikpak::Endpoints::official(),
+        solen_app::pikpak::Endpoints::official(),
         // 网页视频不在这里测：不给组件
-        hs_dlx_app::WebConfig::without_plugins(std::env::temp_dir().join("hs-dlx-no-web")),
+        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
     )
     .unwrap();
     // 系统代理可能不放过回环地址

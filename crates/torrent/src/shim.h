@@ -15,7 +15,7 @@
 
 #include "rust/cxx.h"
 
-namespace hsdlx {
+namespace solen {
 
 struct SessionConfig;
 struct Status;
@@ -141,4 +141,4 @@ rust::Vec<std::uint8_t> place(rust::Slice<std::uint8_t const> resume, rust::Str 
 // 照 `options` 为 `path`（文件或目录）建种子文件，返回 bencode 写出的种子文件。
 rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& options);
 
-} // namespace hsdlx
+} // namespace solen

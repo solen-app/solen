@@ -1,5 +1,5 @@
 [package]
-name = "hs-dlx-app"
+name = "solen-app"
 version.workspace = true
 description = "Desktop application domain: task storage, task lifecycle and throttled progress over hs-m3u8-core and the BitTorrent engine, without any UI framework"
 edition.workspace = true
@@ -10,11 +10,11 @@ publish = false
 
 [dependencies]
 base64.workspace = true
-hs-dlx-cloud = { path = "../cloud" }
-hs-dlx-plugin = { path = "../plugin" }
+solen-cloud = { path = "../cloud" }
+solen-plugin = { path = "../plugin" }
 # 网页视频：yt-dlp 的组件安装
-hs-dlx-ytdlp = { path = "../ytdlp" }
-hs-dlx-torrent = { path = "../torrent" }
+solen-ytdlp = { path = "../ytdlp" }
+solen-torrent = { path = "../torrent" }
 hs-m3u8-core.workspace = true
 icu_normalizer.workspace = true
 minisign-verify.workspace = true

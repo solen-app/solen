@@ -1,7 +1,7 @@
 //! 安装插件：网页要交给 yt-dlp 解析，yt-dlp 没装好（没装、上次没装成、装坏了）。点了安装即回到准备中，安装的进度在
 //! 准备中的舞台上。
 
-use hs_dlx_app::{Ask, WebState};
+use solen_app::{Ask, WebState};
 
 use super::choose;
 use super::{Act, Big, DISCARD, Note, Readout, Scene, steps, tone};

@@ -1,7 +1,7 @@
 name: desktop
 
 # 桌面应用的安装包：macOS 出 .dmg，Windows 出 NSIS 安装程序，Linux 出 deb（配置见 apps/desktop/Cargo.toml 的
-# package.metadata.packager），作为本次运行的构建产物上传，名为 hs-dlx-<系统>-<架构>。没有签名与公证。不出 AppImage：
+# package.metadata.packager），作为本次运行的构建产物上传，名为 solen-<系统>-<架构>。没有签名与公证。不出 AppImage：
 # 它会带上打包机器的 WebKitGTK，而 WebKitGTK 按编译时写死的路径起辅助进程，在别的发行版上网页起不来。
 on:
   # 手动试打包：打所选分支的最新提交
@@ -89,7 +89,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hs-dlx-${{ runner.os }}-${{ runner.arch }}
+          name: solen-${{ runner.os }}-${{ runner.arch }}
           if-no-files-found: error
           path: |
             target/release/*.dmg

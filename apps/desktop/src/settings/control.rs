@@ -7,7 +7,7 @@ use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Div, Entity, ParentElement as _, Styled as _,
     Subscription, Window, div, px,
 };
-use hs_dlx_app::Settings;
+use solen_app::Settings;
 
 use super::{SettingsView, row};
 use crate::control::Control;
