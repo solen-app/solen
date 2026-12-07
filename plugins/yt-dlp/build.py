@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -672,11 +673,25 @@ def _as_int(value: object) -> int:
 def main() -> int:
     """生成 `claims.json`，通过 `plugin-check` 定位静态差异并自动标上 `ask: true` 后完成全量复核。"""
     parser = argparse.ArgumentParser(description="生成并核对 yt-dlp 插件的 claims.json")
-    parser.add_argument("--plugin-check", required=True, help="plugin-check 可执行文件路径")
-    parser.add_argument("--quickjs", default=None, help="QuickJS-NG 可执行文件路径")
-    parser.add_argument("--tests-out", default=None, help="可选：保存生成的 claims.tests.json 的路径")
+    parser.add_argument(
+        "--plugin-check",
+        default=os.environ.get("SOLEN_PLUGIN_CHECK"),
+        help="plugin-check 可执行文件路径（默认取 SOLEN_PLUGIN_CHECK）",
+    )
+    parser.add_argument(
+        "--quickjs",
+        default=os.environ.get("SOLEN_RUNTIME_QUICKJS"),
+        help="QuickJS-NG 可执行文件路径（默认取 SOLEN_RUNTIME_QUICKJS）",
+    )
+    parser.add_argument(
+        "--tests-out",
+        default=os.environ.get("SOLEN_CLAIMS_TESTS_OUT"),
+        help="可选：保存生成的 claims.tests.json 的路径（默认取 SOLEN_CLAIMS_TESTS_OUT）",
+    )
     parser.add_argument("--max-ask", type=int, default=30, help="允许标记 ask: true 的规则数上限")
     args = parser.parse_args()
+    if not args.plugin_check:
+        parser.error("必须通过 --plugin-check 或环境变量 SOLEN_PLUGIN_CHECK 指定 plugin-check 路径")
 
     yt_dlp_mod = importlib.import_module("yt_dlp")
     site_dir = str(Path(yt_dlp_mod.__file__ or "").resolve().parent.parent)

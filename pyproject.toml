@@ -51,16 +51,16 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# 测试用 assert 断言；测试函数的名字即说明
-"tests/scripts/**" = ["S101", "D103"]
+# 测试用 assert 断言并调用当前 sys.executable 验证命令行入口；测试函数的名字即说明
+"tests/scripts/**" = ["S101", "S603", "D103"]
 # 运行 PATH 里的 cargo（与 Makefile 一样），参数是写死的与 deny.toml 里的平台
 "scripts/hs_m3u8.py" = ["S603", "S607"]
 # 运行系统的 codesign、xcrun、ditto、hdiutil、spctl，参数是写死的与打包出的路径
 "scripts/macos_sign.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
-# 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主，使进程继续服务后续请求
-"crates/plugin/src/solen_plugin.py" = ["BLE001"]
+# 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主；lock/verify-lock 在校验 https（或回环测试地址）后请求 PyPI 索引并调用当前 sys.executable 执行离线 pip 安装
+"crates/plugin/src/solen_plugin.py" = ["BLE001", "S310", "S603"]
 # 示例插件：download 在校验 http/https 协议后经标准库 urllib 请求测试流地址
 "plugins/example/main.py" = ["S310"]
 # yt-dlp 插件与构建脚本：自检运行宿主传入的 QuickJS-NG 路径；扩展名白名单与解析器内部属性取自 yt-dlp 私有字段（hello 自检核对存在）；构建脚本运行调用方指定的 plugin-check

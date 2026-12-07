@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use hs_m3u8_core::Url;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::manifest::Op;
 

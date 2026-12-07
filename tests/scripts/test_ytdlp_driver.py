@@ -532,3 +532,121 @@ def test_error_classification_across_http_proxy_timeout_and_disk() -> None:
 
     full = OSError(28, "No space left on device")
     assert ytdlp_plugin.classify(report_error(full))[0] == "disk"
+
+
+def test_browser_and_profile_options_enumerate_order_corrupt_and_denied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+
+    # 1. Chromium 多用户资料：按 profiles_order 排序，未列项按目录名字母序接在后面，已删除目录过滤，空账号忽略
+    cr_root = ytdlp_plugin.browser_data_dirs("chromium")[0]
+    for sub in ("Default", "Profile 1", "Profile 2", "Profile 9"):
+        (cr_root / sub).mkdir(parents=True)
+    (cr_root / "Local State").write_text(
+        json.dumps(
+            {
+                "profile": {
+                    "info_cache": {
+                        "Default": {"name": "个人", "user_name": "a@example.com"},
+                        "Profile 2": {"name": "工作", "user_name": ""},
+                        "Profile 9": {"user_name": "c@example.com"},
+                        "Profile 1": {"name": "旧的"},
+                        "MissingDir": {"name": "不存在"},
+                    },
+                    "profiles_order": ["Profile 2", "Default", "Gone"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cr_profiles = ytdlp_plugin.chromium_profiles(cr_root)
+    assert [(p.name, label, acc) for p, label, acc in cr_profiles] == [
+        ("Profile 2", "工作", None),
+        ("Default", "个人", "a@example.com"),
+        ("Profile 1", "旧的", None),
+        ("Profile 9", "Profile 9", "c@example.com"),
+    ]
+
+    # 2. Firefox 用户资料：支持相对路径与绝对路径，忽略不存在的目录与非 Profile 节
+    ff_dir = ytdlp_plugin.browser_data_dirs("firefox")[0]
+    ff_dir.mkdir(parents=True)
+    ff_root = ff_dir.parent if ff_dir.name == "Profiles" else ff_dir
+    rel_prof = ff_root / "Profiles/a.default"
+    rel_prof.mkdir(parents=True, exist_ok=True)
+    abs_prof = tmp_path / "ext_ff_work"
+    abs_prof.mkdir()
+    (ff_root / "profiles.ini").write_text(
+        "[Install123]\nDefault=Profiles/a.default\n\n"
+        "[Profile1]\nName=默认\nIsRelative=1\nPath=Profiles/a.default\n\n"
+        f"[Profile0]\nName=外部\nIsRelative=0\nPath={abs_prof}\n\n"
+        "[Profile2]\nName=已删\nIsRelative=1\nPath=Profiles/gone\n",
+        encoding="utf-8",
+    )
+    ff_profiles = ytdlp_plugin.firefox_profiles(ff_dir)
+    assert ff_profiles == [(rel_prof, "默认", None), (abs_prof, "外部", None)]
+
+    # 3. Vivaldi 单用户资料与 Edge 损坏的 Local State（不静默吞错，标为 enabled: False）
+    viv_root = ytdlp_plugin.browser_data_dirs("vivaldi")[0]
+    (viv_root / "Default").mkdir(parents=True)
+    (viv_root / "Local State").write_text(
+        json.dumps({"profile": {"info_cache": {"Default": {"name": "主资料", "user_name": "v@example.com"}}}}),
+        encoding="utf-8",
+    )
+    if sys.platform != "win32":
+        edge_root = ytdlp_plugin.browser_data_dirs("edge")[0]
+        edge_root.mkdir(parents=True)
+        (edge_root / "Local State").write_text("{corrupted-json", encoding="utf-8")
+
+    # 4. 通过协议 op: options 查询 browser 设置项（以及未知 key 报错）
+    replies = run_replies(
+        [
+            {"id": 1, "op": "options", "key": "browser"},
+            {"id": 2, "op": "options", "key": "unknown"},
+        ],
+        tmp_path,
+    )
+    assert (ytdlp_plugin.mapping(replies[1]["error"]) or {})["kind"] == "unsupported"
+    opts = [
+        ytdlp_plugin.mapping(item) or {}
+        for item in ytdlp_plugin.items((ytdlp_plugin.mapping(replies[0]["ok"]) or {})["options"])
+    ]
+    by_val = {str(item["value"]): item for item in opts}
+    assert by_val[""]["label"] == "不读取"
+    assert by_val[""]["enabled"] is True
+    assert by_val[f"vivaldi:{viv_root / 'Default'}"]["label"] == "Vivaldi（v@example.com）"
+    assert by_val[f"chromium:{cr_root / 'Profile 2'}"]["label"] == "Chromium · 工作"
+    assert by_val[f"chromium:{cr_root / 'Default'}"]["label"] == "Chromium · 个人 · a@example.com"
+    assert by_val[f"firefox:{rel_prof}"]["label"] == "Firefox · 默认"
+    if sys.platform != "win32":
+        assert by_val["edge"]["enabled"] is False
+        assert "无法读取 Edge 的用户资料" in str(by_val["edge"]["reason"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix 目录权限拒绝测试")
+def test_browser_options_report_disabled_when_directory_access_denied(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "")
+    whale_root = ytdlp_plugin.browser_data_dirs("whale")[0]
+    whale_root.mkdir(parents=True)
+    whale_root.chmod(0o000)
+    try:
+        probe_err = ytdlp_plugin.browser_access_denied("whale")
+        if probe_err is not None:
+            [denied_reply] = run_replies([{"id": 3, "op": "options", "key": "browser"}], tmp_path)
+            denied_opts = {
+                str((ytdlp_plugin.mapping(i) or {})["value"]): ytdlp_plugin.mapping(i) or {}
+                for i in ytdlp_plugin.items((ytdlp_plugin.mapping(denied_reply["ok"]) or {})["options"])
+            }
+            assert denied_opts["whale"]["enabled"] is False
+            assert denied_opts["whale"]["reason"]
+    finally:
+        whale_root.chmod(0o755)

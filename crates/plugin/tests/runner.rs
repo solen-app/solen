@@ -1,5 +1,4 @@
-//! `Runner` 进程池生命周期、并发与快速槽隔离、`download` 进度与续传、以及 `plugins/example` 与 `plugins/yt-dlp`
-//! 全量认领测试集（~5800 条 `_TESTS` 网址）核对。
+//! `Runner` 进程池生命周期、并发与快速槽隔离、`download` 进度与续传、`plugins/example` 一致性核对以及子进程沙盒隔离验证。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,13 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::routing::get;
-use hs_m3u8_core::{CancellationToken, Proxy, Url};
 use solen_plugin::conformance::{CheckOptions, CheckReport, run_check};
 use solen_plugin::{
     ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern, Isolation,
     LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest, Runner, RunnerConfig,
     RuntimeKind, Track, UnisolatedReason, WORKERS, sandbox_support,
 };
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,24 +36,6 @@ fn dev_python() -> PathBuf {
         candidate.display()
     );
     candidate
-}
-
-fn dev_site_packages() -> PathBuf {
-    let venv = workspace_root().join(".venv");
-    if cfg!(windows) {
-        return venv.join("Lib/site-packages");
-    }
-    std::fs::read_dir(venv.join("lib"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("python3")
-        })
-        .unwrap()
-        .join("site-packages")
 }
 
 fn test_dir(name: &str) -> PathBuf {
@@ -226,7 +208,7 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
                 cookies: Vec::new(),
                 expected_id: None,
             };
-            r.resolve(&req, &Proxy::Direct, &c).await
+            r.resolve(&req, None, &c).await
         }));
     }
 
@@ -278,9 +260,7 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
         cookies: Vec::new(),
         expected_id: None,
     };
-    let timed_out = short_runner
-        .resolve(&slow_req, &Proxy::Direct, &cancel)
-        .await;
+    let timed_out = short_runner.resolve(&slow_req, None, &cancel).await;
     assert!(
         matches!(timed_out, Err(PluginError::TimedOut(1))),
         "{timed_out:?}"
@@ -292,16 +272,14 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
         expected_id: None,
     };
     let out = short_runner
-        .resolve(&fast_req, &Proxy::Direct, &cancel)
+        .resolve(&fast_req, None, &cancel)
         .await
         .unwrap();
     assert!(matches!(out, ResolveOutput::Media(_)));
 
     short_runner.wait_idle().await;
     // wait_idle 关闭名额后，新请求返回 Replacing
-    let after_close = short_runner
-        .resolve(&fast_req, &Proxy::Direct, &cancel)
-        .await;
+    let after_close = short_runner.resolve(&fast_req, None, &cancel).await;
     assert!(matches!(after_close, Err(PluginError::Replacing)));
     short_runner.stop_workers().await;
 }
@@ -350,7 +328,7 @@ async fn example_plugin_conformance_resolve_and_download() {
                 cookies: Vec::new(),
                 expected_id: None,
             },
-            &Proxy::Direct,
+            None,
             &cancel,
         )
         .await
@@ -373,7 +351,7 @@ async fn example_plugin_conformance_resolve_and_download() {
             },
             &key,
             &out_file,
-            &Proxy::Direct,
+            None,
             &|_bytes, _total| {
                 progress_calls.fetch_add(1, Ordering::SeqCst);
             },
@@ -402,7 +380,7 @@ async fn example_plugin_conformance_resolve_and_download() {
             },
             &bad_key,
             &dir.join("downloads/other.mp4"),
-            &Proxy::Direct,
+            None,
             &|_, _| {},
             &cancel,
         )
@@ -434,64 +412,6 @@ async fn missing_runtime_binary_reports_broken() {
         .await
         .unwrap_err();
     assert!(matches!(err, PluginError::Broken(_)), "{err:?}");
-}
-
-/// 对 `plugins/yt-dlp/claims.json` 用真实已装 `yt-dlp` 的全部 `_TESTS` 测试网址（约 5800 条）逐个比对：
-/// 断言零不一致，且标 `ask: true` 的规则不超过 20 条。
-#[tokio::test(flavor = "multi_thread")]
-async fn ytdlp_claims_match_all_upstream_extractor_test_urls() {
-    let dir = test_dir("ytdlp-all-tests");
-    let python = dev_python();
-    let ytdlp_plugin = workspace_root().join("plugins/yt-dlp");
-    let tests_json = dir.join("claims.tests.json");
-
-    let dump_script = format!(
-        "import json, sys; sys.path.insert(0, {:?}); sys.path.insert(0, {:?}); import build; \
-         _, cases, _ = build.collect_extractors(); \
-         open({:?}, 'w', encoding='utf-8').write(json.dumps(cases))",
-        dev_site_packages().to_string_lossy(),
-        ytdlp_plugin.to_string_lossy(),
-        tests_json.to_string_lossy()
-    );
-    let ok = tokio::process::Command::new(&python)
-        .args(["-I", "-X", "utf8", "-c", &dump_script])
-        .status()
-        .await
-        .unwrap();
-    assert!(ok.success(), "导出 yt-dlp _TESTS 失败");
-
-    let mut runtimes = BTreeMap::new();
-    runtimes.insert(RuntimeKind::Python, python);
-    runtimes.insert(RuntimeKind::QuickJs, quickjs_for_test(&dir));
-
-    let report = run_check(&CheckOptions {
-        plugin_dir: ytdlp_plugin,
-        runtimes,
-        site_dir: Some(dev_site_packages()),
-        claims_tests: Some(tests_json),
-        max_ask: Some(20),
-        static_claims_only: false,
-        timeout: Duration::from_secs(30),
-    })
-    .await
-    .unwrap();
-
-    assert!(
-        report.tested_urls > 5000,
-        "预期至少 5000 条测试网址，实际 {}",
-        report.tested_urls
-    );
-    assert_eq!(
-        report.mismatches,
-        Vec::new(),
-        "发现不一致的认领规则：{:?}",
-        report.mismatches
-    );
-    assert!(
-        report.ask_rules <= 20,
-        "ask 规则数过多：{}",
-        report.ask_rules
-    );
 }
 
 /// 真实运行 `plugin-check` 命令行工具：验证默认输出、`--json`、`--static-claims`、`--max-ask` 超限、认领不一致与非法参数退出码。
@@ -767,7 +687,7 @@ if __name__ == "__main__":
     .unwrap();
 
     let runner = make_runner(&fault_dir, &dir.join("f"), None, Duration::from_secs(10));
-    let call = |path: &str, proxy: Proxy| {
+    let call = |path: &str, proxy: Option<Url>| {
         let r = &runner;
         let c = &cancel;
         let url = Url::parse(&format!("https://faulty.test{path}")).unwrap();
@@ -778,24 +698,24 @@ if __name__ == "__main__":
                     cookies: Vec::new(),
                     expected_id: None,
                 },
-                &proxy,
+                proxy.as_ref(),
                 c,
             )
             .await
         }
     };
 
-    let crashed = call("/crash", Proxy::Direct).await.unwrap_err();
+    let crashed = call("/crash", None).await.unwrap_err();
     match crashed {
         PluginError::Crashed(msg) => assert!(msg.contains("fatal-worker-boom"), "{msg}"),
         other => panic!("预期 Crashed：{other:?}"),
     }
 
     // 崩溃后下一次调用自动重起新进程并正常返回协议结果
-    let garbage = call("/garbage", Proxy::Direct).await.unwrap_err();
+    let garbage = call("/garbage", None).await.unwrap_err();
     assert!(matches!(garbage, PluginError::Crashed(_)), "{garbage:?}");
 
-    let cookie_err = call("/cookies", Proxy::Direct).await.unwrap_err();
+    let cookie_err = call("/cookies", None).await.unwrap_err();
     assert!(
         matches!(
             cookie_err,
@@ -807,7 +727,7 @@ if __name__ == "__main__":
         "{cookie_err:?}"
     );
 
-    let reset_direct = call("/reset", Proxy::Direct).await.unwrap_err();
+    let reset_direct = call("/reset", None).await.unwrap_err();
     assert!(
         matches!(
             reset_direct,
@@ -820,8 +740,8 @@ if __name__ == "__main__":
         "{reset_direct:?}"
     );
 
-    let via_proxy = Proxy::Url(Url::parse("http://127.0.0.1:7890").unwrap());
-    let reset_proxied = call("/reset", via_proxy).await.unwrap_err();
+    let via_proxy = Url::parse("http://127.0.0.1:7890").unwrap();
+    let reset_proxied = call("/reset", Some(via_proxy)).await.unwrap_err();
     assert!(
         matches!(
             reset_proxied,
@@ -834,16 +754,16 @@ if __name__ == "__main__":
         "{reset_proxied:?}"
     );
 
-    let redir = call("/redirect", Proxy::Direct).await.unwrap();
+    let redir = call("/redirect", None).await.unwrap();
     assert!(matches!(redir, ResolveOutput::Redirect(_)), "{redir:?}");
 
-    let entries = call("/entries", Proxy::Direct).await.unwrap();
+    let entries = call("/entries", None).await.unwrap();
     assert!(
         matches!(entries, ResolveOutput::Entries(ref list) if list.len() == 1),
         "{entries:?}"
     );
 
-    let login = call("/login", Proxy::Direct).await.unwrap_err();
+    let login = call("/login", None).await.unwrap_err();
     assert!(matches!(login, PluginError::Login(_)), "{login:?}");
 
     // 未声明 download 操作时直接报 Unsupported
@@ -864,7 +784,7 @@ if __name__ == "__main__":
             },
             &dummy_key,
             &dir.join("out.mp4"),
-            &Proxy::Direct,
+            None,
             &|_, _| {},
             &cancel,
         )
@@ -1042,7 +962,7 @@ if __name__ == "__main__":
                 cookies: Vec::new(),
                 expected_id: None,
             },
-            &Proxy::Direct,
+            None,
             &cancel,
         )
         .await
@@ -1068,7 +988,7 @@ if __name__ == "__main__":
             },
             &media.formats[0].key(),
             &dl_target,
-            &Proxy::Direct,
+            None,
             &|_, _| {},
             &cancel,
         )
@@ -1149,7 +1069,7 @@ if __name__ == "__main__":
                 cookies: Vec::new(),
                 expected_id: None,
             },
-            &Proxy::Direct,
+            None,
             &cancel,
         )
         .await

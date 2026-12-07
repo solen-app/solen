@@ -398,9 +398,10 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ```python
 from collections.abc import Mapping
+from pathlib import Path
 from solen_plugin import Context, Plugin, fail
 
-plugin = Plugin("example", "1.0.0")
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
 
 
 @plugin.on_hello
@@ -438,9 +439,9 @@ if __name__ == "__main__":
 
 ---
 
-## 7. 插件仓库目录与锁定文件格式
+## 7. 插件仓库、锁定文件、打包与索引规范
 
-公开插件仓库采用统一结构，应用不区分官方维护与第三方贡献的插件：
+公开插件仓库（官方默认仓库为 `solen-app/plugins`）与主仓库分离，采用统一目录结构，应用与仓库 CI 不区分官方维护与社区贡献的插件：
 
 ```text
 plugins/
@@ -448,14 +449,16 @@ plugins/
     plugin.json
     main.py
     README.md
-    build.py                # 可选：打包前生成 claims.json 与 claims.tests.json
+    CHANGELOG.md            # 可选：版本记录（`## [<version>] - YYYY-MM-DD` 加一句话摘要）
+    build.py                # 可选：打包前在装好依赖的环境中运行，生成 claims.json 与 claims.tests.json
     locks/
-      stable.json           # 可选：各渠道的平台 wheel 锁定表，打包时写入包内 requirements.lock.json
+      stable.json           # 可选：各渠道的跨平台 wheel 锁定表，打包时写入包内 requirements.lock.json
+      nightly.json
 ```
 
-### 依赖锁定文件（`requirements.lock.json`）
+### 7.1 依赖锁定文件（`requirements.lock.json`）的生成与核对
 
-有第三方依赖的插件按发布目标平台锁定全部预编译 wheel 的下载地址、字节数与 SHA-256（跨平台通用的纯 Python wheel 归入 `"any"`，平台专用扩展归入对应目标三元组如 `"aarch64-apple-darwin"`、`"aarch64-unknown-linux-gnu"`、`"x86_64-unknown-linux-gnu"`、`"x86_64-pc-windows-msvc"`）：
+有第三方依赖的插件按应用发布目标平台锁定全部预编译 wheel 的下载地址、字节数与 SHA-256（跨平台共用的纯 Python wheel 归入 `"any"`，平台专用 wheel 归入对应目标三元组 `"aarch64-apple-darwin"`、`"x86_64-unknown-linux-gnu"`、`"x86_64-pc-windows-msvc"`）：
 
 ```json
 {
@@ -469,8 +472,121 @@ plugins/
       "sha256": "..."
     }
   ],
-  "aarch64-apple-darwin": []
+  "aarch64-apple-darwin": [],
+  "x86_64-unknown-linux-gnu": [],
+  "x86_64-pc-windows-msvc": []
 }
 ```
 
+使用 `solen_plugin.py` 按清单的 `requires` 与 `channels` 生成并核对锁定文件：
+
+```bash
+# 为清单声明的全部渠道生成 locks/<渠道>.json（或加 --channel stable --output requirements.lock.json）
+python solen_plugin.py lock plugins/<id>
+
+# 核对来源白名单（仅限 files.pythonhosted.org 的 .whl）、PyPI SHA-256、三平台 PEP 425 标签与依赖闭合性
+python solen_plugin.py verify-lock plugins/<id> --channel stable
+```
+
 应用安装插件时只下载 `"any"` 与当前平台的条目，逐个核对大小与 SHA-256 后以 `pip install --no-index --no-deps --target` 离线解包到插件私有目录，随后执行 `hello` 自检；任一步骤失败即整体清理，不触碰已有版本。
+
+### 7.2 构建（`build`）、跟随上游发版（`follow`）与确定性打包
+
+- **构建脚本（`build`）**：若清单声明了 `"build": "build.py"`，仓库 CI 在打包该渠道前先将插件目录复制到隔离暂存目录并离线装好该渠道依赖，再在暂存目录中以随带 Python 执行该脚本（通过环境变量提供 `SOLEN_PLUGIN_CHECK`、`SOLEN_RUNTIME_PYTHON`、`SOLEN_RUNTIME_QUICKJS`、`SOLEN_SITE_PACKAGES` 与 `SOLEN_CLAIMS_TESTS_OUT`），生成包内运行文件（如 `claims.json`）与校验测试集（`claims.tests.json`）；生成物不提交进 Git 仓库。从本地目录或 GitHub 标签直接安装的插件不运行构建脚本，生成物须已在目录中。
+- **跟随上游发版（`follow`）**：若清单声明了 `"follow": "<包名>"`（须在 `requires` 中），插件仓库定时 CI 对各渠道重新解析依赖；当该上游包版本变化时，自动更新 `locks/<渠道>.json`、执行构建与全套一致性检查，通过后自动提交并以 `<清单 version>+<上游包版本>`（如 `1.0.0+2026.12.6`）上架；检查未通过时自动创建告警 Issue，该渠道保留上一版。新增或修改 `follow` 的 PR 会在检查报告中显著标出。
+- **确定性 `.zip` 包**：每个渠道独立打包。包内剔除 `locks/`、`tests/`、`claims.tests.json`、`__pycache__/` 与隐藏文件；若存在 `locks/<渠道>.json` 则写入包内根部 `requirements.lock.json`；包内 `plugin.json` 的 `version` 写为实际上架版本号；所有条目按 POSIX 相对路径字典序排列、时间戳与权限固定，同一提交连续打包两次产出的字节与 SHA-256 完全一致。
+
+### 7.3 仓库索引（`index.json`）
+
+合并入主干或 `follow` 自动更新后，仓库 CI 将各渠道 `.zip` 上传至 GitHub Release，并重新生成 `index.json` 发布到固定标签 `index` 的 Release（直链 `https://github.com/<owner>/<repo>/releases/download/index/index.json`）：
+
+```json
+{
+  "version": 1,
+  "repository": "solen-app/plugins",
+  "generated_at": 1796616000,
+  "plugins": [
+    {
+      "id": "yt-dlp",
+      "name": "yt-dlp",
+      "author": "solen",
+      "description": "解析视频与音频网站的多档格式、直播流与登录状态",
+      "ops": ["resolve", "download", "claim", "options"],
+      "runtimes": ["python", "quickjs"],
+      "permissions": ["browser-cookies", "any-host"],
+      "follow": "yt-dlp",
+      "has_settings": true,
+      "default_channel": "stable",
+      "claims": [],
+      "readme_url": "https://raw.githubusercontent.com/solen-app/plugins/<commit>/plugins/yt-dlp/README.md",
+      "channels": {
+        "stable": {
+          "version": "1.0.0+2026.12.6",
+          "package_version": "2026.12.6",
+          "prerelease": false,
+          "commit": "<40位提交哈希>",
+          "url": "https://github.com/solen-app/plugins/releases/download/.../yt-dlp-stable-1.0.0--2026.12.6.zip",
+          "size": 52400,
+          "sha256": "<64位小写十六进制>",
+          "wheels": {
+            "aarch64-apple-darwin": { "count": 12, "size": 14800000 },
+            "x86_64-unknown-linux-gnu": { "count": 16, "size": 19200000 },
+            "x86_64-pc-windows-msvc": { "count": 12, "size": 15100000 }
+          },
+          "updated_at": 1796616000
+        }
+      },
+      "history": [
+        {
+          "version": "1.0.0+2026.12.6",
+          "channel": "stable",
+          "published_at": 1796616000,
+          "summary": "跟随 yt-dlp 2026.12.6 发布"
+        }
+      ]
+    }
+  ]
+}
+```
+
+### 7.4 自建插件仓库与复用官方 CI 工作流
+
+任何遵循上述目录结构的公开 GitHub 仓库均可作为第三方插件仓库在应用中添加，并可直接引用 `solen-app/plugins` 的可复用工作流而无需维护构建脚本：
+
+- **PR 与只读校验（`.github/workflows/verify.yml`）**：无需任何密钥，校验清单、锁定文件与 PyPI 哈希，在 macOS（Seatbelt + disclaim）与 Linux（Landlock）真实沙盒隔离下运行 `plugin-check`、双打确定性 `.zip` 并在 PR 中输出包文件差异：
+  ```yaml
+  name: verify
+  on: [pull_request]
+  permissions:
+    contents: read
+    pull-requests: write
+  jobs:
+    verify:
+      uses: solen-app/plugins/.github/workflows/verify.yml@main
+  ```
+- **合并发布与索引更新（`.github/workflows/publish.yml`）**：推送 `main` 时上传版本 `.zip` 并更新固定 `index` Release 下的 `index.json`：
+  ```yaml
+  name: publish
+  on:
+    push:
+      branches: [main]
+  permissions:
+    contents: write
+  jobs:
+    publish:
+      uses: solen-app/plugins/.github/workflows/publish.yml@main
+  ```
+- **定时跟随上游发版（`.github/workflows/follow.yml`）**：对声明了 `follow` 的插件定时重解依赖、校验通过后自动提交并触发上架，失败时自动开 Issue：
+  ```yaml
+  name: follow
+  on:
+    schedule:
+      - cron: "17 */6 * * *"
+    workflow_dispatch:
+  permissions:
+    contents: write
+    issues: write
+  jobs:
+    follow:
+      uses: solen-app/plugins/.github/workflows/follow.yml@main
+  ```

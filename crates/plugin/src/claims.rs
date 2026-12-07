@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 
-use hs_m3u8_core::Url;
+use url::Url;
 
 use crate::manifest::{ClaimRule, HostPattern, ManifestError, Refuse};
 use crate::protocol::ClaimAnswer;

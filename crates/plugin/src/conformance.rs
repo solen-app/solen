@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use hs_m3u8_core::{CancellationToken, Url};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::claims::{ClaimDecision, ClaimIndex, PluginClaims};
 use crate::manifest::{LoadedPlugin, Op, RuntimeKind, SettingKind};

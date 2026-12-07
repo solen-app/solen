@@ -322,9 +322,11 @@ impl Shared {
     /// 解析网页，核对还是同一个视频（视频编号）。
     async fn resolve_web(&self, ctx: Ctx<'_>) -> Result<Media, Stop> {
         self.web_progress(ctx.id, WebProgress::Resolving);
+        let proxy_url = super::web::proxy_url_for(ctx.proxy, &ctx.request.url)
+            .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
         let output = ctx
             .runner
-            .resolve(ctx.request, ctx.proxy, ctx.cancel)
+            .resolve(ctx.request, proxy_url.as_ref(), ctx.cancel)
             .await
             .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
         let ResolveOutput::Media(media) = output else {
@@ -449,12 +451,14 @@ impl Shared {
                 // 插件报的已下字节含 `.part` 里原有的：以第一次报的为起点
                 let read = Mutex::new(None::<(u64, u64)>);
                 let request = ctx.request.for_download(media);
+                let proxy_url = super::web::proxy_url_for(ctx.proxy, &request.url)
+                    .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
                 ctx.runner
                     .download(
                         &request,
                         lane.key,
                         file,
-                        ctx.proxy,
+                        proxy_url.as_ref(),
                         &|bytes, _total| {
                             let mut read = lock(&read);
                             let (start, _) = *read.get_or_insert((bytes, bytes));

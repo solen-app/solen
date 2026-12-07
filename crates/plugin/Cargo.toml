@@ -11,13 +11,14 @@ publish = false
 [dependencies]
 fancy-regex.workspace = true
 solen-sandbox = { path = "../sandbox" }
-hs-m3u8-core.workspace = true
 psl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

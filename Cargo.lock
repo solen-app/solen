@@ -7623,7 +7623,6 @@ version = "0.5.1"
 dependencies = [
  "axum",
  "fancy-regex",
- "hs-m3u8-core",
  "psl",
  "serde",
  "serde_json",
@@ -7631,6 +7630,8 @@ dependencies = [
  "solen-sandbox",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hs_m3u8_core::{CancellationToken, Proxy, Url};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::manifest::{Isolation, LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
 use crate::protocol::{
@@ -283,15 +284,15 @@ impl Runner {
             .map_err(|error| PluginError::Crashed(format!("options 响应格式错误：{error}")))
     }
 
-    /// 经代理 `proxy` 调用插件的 `resolve` 操作解析网址。
+    /// 经可选的代理地址 `proxy`（`None` 为直连）调用插件的 `resolve` 操作解析网址。
     pub async fn resolve(
         &self,
         request: &ResolveRequest,
-        proxy: &Proxy,
+        proxy: Option<&Url>,
         cancel: &CancellationToken,
     ) -> Result<ResolveOutput, PluginError> {
         self.ensure_op(Op::Resolve)?;
-        let proxy_url = proxy_for(proxy, &request.url)?.map_or_else(String::new, |p| p.to_string());
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
         let direct = proxy_url.is_empty();
 
         let _slot = tokio::select! {
@@ -413,7 +414,7 @@ impl Runner {
         }
     }
 
-    /// 另起独占插件进程把 `format` 指定的格式下载到 `output`，进度回调 `(bytes, total)`。
+    /// 另起独占插件进程把 `format` 指定的格式下载到 `output`（`proxy` 为 `None` 表示直连），进度回调 `(bytes, total)`。
     ///
     /// `output` 的文件名须仅含安全字符（不含 `$`、`~`、路径分隔符），结束、出错或取消后均等待整个进程组退出释放文件句柄。
     pub async fn download(
@@ -421,12 +422,12 @@ impl Runner {
         request: &DownloadRequest,
         format: &FormatKey,
         output: &Path,
-        proxy: &Proxy,
+        proxy: Option<&Url>,
         progress: &(dyn Fn(u64, Option<u64>) + Sync),
         cancel: &CancellationToken,
     ) -> Result<(), PluginError> {
         self.ensure_op(Op::Download)?;
-        let proxy_url = proxy_for(proxy, &request.url)?.map_or_else(String::new, |p| p.to_string());
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
         let direct = proxy_url.is_empty();
         let (Some(dir), Some(raw_name)) = (output.parent(), output.file_name()) else {
             return Err(PluginError::Other(format!(
@@ -916,18 +917,6 @@ fn classify_spawn_error(error: std::io::Error) -> PluginError {
         PluginError::Broken(format!("启动失败：{error}"))
     } else {
         PluginError::System(error.to_string())
-    }
-}
-
-fn proxy_for(proxy: &Proxy, url: &Url) -> Result<Option<Url>, PluginError> {
-    match proxy {
-        Proxy::Direct => Ok(None),
-        Proxy::Url(proxy) => Ok(Some(proxy.clone())),
-        Proxy::System => match hs_m3u8_core::system_proxy() {
-            Ok(Some(system)) => Ok(system.proxy_for(url).cloned()),
-            Ok(None) => Ok(None),
-            Err(error) => Err(PluginError::Proxy(error.to_string())),
-        },
     }
 }
 

@@ -145,6 +145,19 @@ fn version_of(state: &WebState) -> Option<String> {
     }
 }
 
+/// 按应用的代理配置计算访问 `url` 时传给插件子进程的代理地址（`None` 为直连）。
+pub(super) fn proxy_url_for(proxy: &Proxy, url: &Url) -> Result<Option<Url>, PluginError> {
+    match proxy {
+        Proxy::Direct => Ok(None),
+        Proxy::Url(proxy) => Ok(Some(proxy.clone())),
+        Proxy::System => match hs_m3u8_core::system_proxy() {
+            Ok(Some(system)) => Ok(system.proxy_for(url).cloned()),
+            Ok(None) => Ok(None),
+            Err(error) => Err(PluginError::Proxy(error.to_string())),
+        },
+    }
+}
+
 /// 将浏览器选择编码为 `yt-dlp` 插件清单 `settings["browser"]` 的字符串格式。
 fn browser_setting_value(browser: Option<&CookieSource>) -> String {
     match browser {
@@ -959,20 +972,21 @@ impl super::Shared {
 
         let shared = self.clone();
         Ok(async move {
+            let proxy_url = proxy_url_for(&proxy, &request.url)?;
             match target {
                 ResolveTarget::Local(runner) => {
                     let output = runner
-                        .resolve(&request, &proxy, &CancellationToken::new())
+                        .resolve(&request, proxy_url.as_ref(), &CancellationToken::new())
                         .await?;
                     Ok(into_plugin_resolved(plugin, output, preference, None))
                 }
                 ResolveTarget::YtDlp(active) => {
                     let run_once = |act: Arc<YtdlpActive>| {
-                        let (shared, request, proxy) =
-                            (shared.clone(), request.clone(), proxy.clone());
+                        let (shared, request, proxy_url) =
+                            (shared.clone(), request.clone(), proxy_url.clone());
                         async move {
                             act.runner
-                                .resolve(&request, &proxy, &CancellationToken::new())
+                                .resolve(&request, proxy_url.as_ref(), &CancellationToken::new())
                                 .await
                                 .inspect_err(|error| {
                                     if let PluginError::Broken(reason) = error {

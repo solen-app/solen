@@ -9,7 +9,10 @@
   "ops": ["resolve", "download", "claim", "options"],
   "runtimes": ["python", "quickjs"],
   "permissions": ["browser-cookies", "any-host"],
-  "requires": ["yt-dlp[default,curl-cffi]"],
+  "requires": [
+    "yt-dlp[default,curl-cffi]",
+    "yt-dlp[secretstorage]; sys_platform == 'linux'"
+  ],
   "channels": {
     "stable": { "prerelease": false },
     "nightly": { "prerelease": true }

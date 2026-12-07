@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 MIN_PATH_PARTS = 2
 HTTP_PARTIAL_CONTENT = 206
 
-plugin = Plugin("example", "1.0.0")
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
 
 
 @plugin.on_hello

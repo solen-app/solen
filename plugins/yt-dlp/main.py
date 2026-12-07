@@ -63,7 +63,7 @@ BROWSERS: tuple[tuple[str, str], ...] = (
     ("whale", "Whale"),
 )
 
-plugin = Plugin("yt-dlp", "1.0.0")
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
 
 
 class CookieJar(Protocol):
@@ -552,10 +552,13 @@ def remember_keychain() -> None:
 
 def browser_data_dirs(browser_code: str) -> list[Path]:
     """返回 `browser_code` 在当前系统上的用户数据目录列表。"""
-    home = Path.home()
+    env_home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    home = Path(env_home) if env_home else Path.home()
     if sys.platform == "win32":
-        local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
-        roaming = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
+        local_env = os.environ.get("LOCALAPPDATA")
+        roaming_env = os.environ.get("APPDATA")
+        local = Path(local_env) if local_env else (home / "AppData/Local")
+        roaming = Path(roaming_env) if roaming_env else (home / "AppData/Roaming")
         table: dict[str, list[Path]] = {
             "firefox": [
                 roaming / "Mozilla/Firefox/Profiles",
@@ -587,7 +590,8 @@ def browser_data_dirs(browser_code: str) -> list[Path]:
             "whale": [support / "Naver/Whale"],
         }
         return table.get(browser_code, [])
-    config = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    xdg_env = os.environ.get("XDG_CONFIG_HOME")
+    config = Path(xdg_env) if xdg_env else (home / ".config")
     table = {
         "firefox": [
             config / "mozilla/firefox",
@@ -819,51 +823,62 @@ def firefox_profiles(dir_path: Path) -> list[tuple[Path, str, str | None]]:
     return results
 
 
+def _format_profile_options(
+    code: str,
+    label: str,
+    profiles: list[tuple[Path, str, str | None]],
+) -> list[InfoDict]:
+    if not profiles:
+        return [{"value": code, "label": label, "enabled": True, "reason": None}]
+    if len(profiles) == 1:
+        p_dir, p_name, account = profiles[0]
+        suffix = f"（{account}）" if account else f"（{p_name}）"
+        return [{"value": f"{code}:{p_dir}", "label": f"{label}{suffix}", "enabled": True, "reason": None}]
+    return [
+        {
+            "value": f"{code}:{p_dir}",
+            "label": f"{label} · {p_name} · {account}" if account else f"{label} · {p_name}",
+            "enabled": True,
+            "reason": None,
+        }
+        for p_dir, p_name, account in profiles
+    ]
+
+
+def _options_for_browser(code: str, label: str) -> list[InfoDict]:
+    if sys.platform == "win32" and code in ("chrome", "edge", "brave"):
+        return []
+    dirs = browser_data_dirs(code)
+    present = (sys.platform == "darwin") if code == "safari" else any(safe_is_dir(d) for d in dirs)
+    if not present:
+        return []
+    if browser_access_denied(code) is not None:
+        reason = (
+            "需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许访问后重试"
+            if sys.platform == "darwin"
+            else f"无权访问 {label} 数据目录"
+        )
+        return [{"value": code, "label": label, "enabled": False, "reason": reason}]
+    if code in ("safari", "opera"):
+        return [{"value": code, "label": label, "enabled": True, "reason": None}]
+
+    try:
+        profiles = (
+            [p for d in dirs for p in firefox_profiles(d)]
+            if code == "firefox"
+            else [p for d in dirs for p in chromium_profiles(d)]
+        )
+    except (OSError, ValueError) as error:
+        reason = f"无法读取 {label} 的用户资料：{clean_str(str(error))}"
+        return [{"value": code, "label": label, "enabled": False, "reason": reason}]
+    return _format_profile_options(code, label, profiles)
+
+
 def discover_browser_options() -> list[InfoDict]:
     """枚举当前系统上可读取登录信息的浏览器与用户资料候选项。"""
     options: list[InfoDict] = [{"value": "", "label": "不读取", "enabled": True, "reason": None}]
     for code, label in BROWSERS:
-        if sys.platform == "win32" and code in ("chrome", "edge", "brave"):
-            continue
-        dirs = browser_data_dirs(code)
-        present = (sys.platform == "darwin") if code == "safari" else any(safe_is_dir(d) for d in dirs)
-        if not present:
-            continue
-        denied = browser_access_denied(code)
-        if denied is not None:
-            reason = (
-                "需要在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中允许访问后重试"
-                if sys.platform == "darwin"
-                else f"无权访问 {label} 数据目录"
-            )
-            options.append({"value": code, "label": label, "enabled": False, "reason": reason})
-            continue
-
-        if code in ("safari", "opera"):
-            options.append({"value": code, "label": label, "enabled": True, "reason": None})
-            continue
-
-        try:
-            profiles = (
-                [p for d in dirs for p in firefox_profiles(d)]
-                if code == "firefox"
-                else [p for d in dirs for p in chromium_profiles(d)]
-            )
-        except (OSError, ValueError):
-            profiles = []
-
-        if not profiles:
-            options.append({"value": code, "label": label, "enabled": True, "reason": None})
-        elif len(profiles) == 1:
-            p_dir, p_name, account = profiles[0]
-            suffix = f"（{account}）" if account else f"（{p_name}）"
-            options.append({"value": f"{code}:{p_dir}", "label": f"{label}{suffix}", "enabled": True, "reason": None})
-        else:
-            for p_dir, p_name, account in profiles:
-                detail = f"{p_name} · {account}" if account else p_name
-                options.append(
-                    {"value": f"{code}:{p_dir}", "label": f"{label} · {detail}", "enabled": True, "reason": None}
-                )
+        options.extend(_options_for_browser(code, label))
     return options
 
 

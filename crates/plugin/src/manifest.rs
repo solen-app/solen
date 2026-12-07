@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use hs_m3u8_core::Url;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use url::Url;
 
 /// 当前支持的插件协议版本。
 pub const PROTOCOL_VERSION: u32 = 1;
