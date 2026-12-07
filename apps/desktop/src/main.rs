@@ -38,8 +38,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AppContext as _, Bounds, FontWeight, ParentElement as _, QuitMode, Render, SharedString,
-    Styled as _, WindowBounds, WindowOptions, div, px, size,
+    AppContext as _, AssetSource, Bounds, FontWeight, ParentElement as _, QuitMode, Render,
+    SharedString, Styled as _, WindowBounds, WindowOptions, div, px, size,
 };
 use solen_app::{PagePace, Service, Store, TorrentNetwork};
 use solen_instance::HandOverError;
@@ -129,6 +129,27 @@ fn arguments(given: impl Iterator<Item = OsString>) -> Result<Arguments, String>
     Ok(arguments)
 }
 
+// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏插件图标（只嵌用到的，不引入整套全量目录）。
+gpui_kit::assets::icon_assets!(ExtraIcons, [Blocks]);
+
+/// 应用的资源源：优先查额外嵌入的图标，再回退到组件库默认图标集。
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(data) = ExtraIcons.load(path)? {
+            return Ok(Some(data));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut items = gpui_kit::assets::Assets.list(path)?;
+        items.extend(ExtraIcons.list(path)?);
+        Ok(items)
+    }
+}
+
 /// 打开平台。Linux 上有 X11（含 Wayland 会话里的 XWayland）时只用它：内置网页只能嵌进 X11 窗口；没有时照默认选，
 /// 打开网页时说明原因。
 fn application() -> gpui_kit::Application {
@@ -153,7 +174,7 @@ fn main() {
     // 程序坞、注销、关机时先问：在 GPUI 设好应用代理之前给它加上询问的方法（回调见 main_window）
     #[cfg(target_os = "macos")]
     solen_macos::install();
-    let app = application().with_assets(gpui_kit::assets::Assets);
+    let app = application().with_assets(AppAssets);
     // 点程序坞里的图标：回到窗口（关着时重新打开）
     app.on_reopen(main_window::reopen);
     app.run(|cx| {
@@ -384,6 +405,23 @@ impl Render for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_assets_load_default_and_plugin_icons() {
+        use gpui_kit::assets::IconNamed as _;
+        assert!(
+            AppAssets
+                .load(&gpui_kit::assets::IconName::Blocks.path())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            AppAssets
+                .load(&gpui_kit::component::IconName::Settings.path())
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn the_port_may_come_before_or_after_the_link() {
