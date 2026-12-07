@@ -40,9 +40,9 @@ embed-resource = "=3.0.12"
 [lints]
 workspace = true
 
-# 安装包（cargo-packager，版本见 .github/workflows/desktop.yml）：macOS 出 .app 与 .dmg，Windows 出 NSIS 安装程序（装在
-# 当前用户下，不要管理员），Linux 出 deb（按平台指定格式，见 Makefile 的 PACKAGE_FORMATS）。第三方声明当作资源放进去（各平台的位置见
-# about.rs 的 installed_notices）
+# 安装包（cargo-packager，版本见 .github/workflows/desktop.yml）：macOS 出 .app 与 .dmg，Linux 出 deb（按平台指定格式，
+# 见 Makefile 的 PACKAGE_FORMATS）；Windows 改由 Inno Setup 7 打包（packaging/windows/solen.iss）。第三方声明当作资源
+# 放进去（各平台的位置见 about.rs 的 installed_notices）
 [package.metadata.packager]
 product-name = "Solen"
 identifier = "io.github.solen-app.solen"
@@ -70,9 +70,6 @@ resources = [
 # 与 hs-m3u8 的 FFmpeg 构建脚本（third_party/ffmpeg/build.sh）的 MACOSX_DEPLOYMENT_TARGET 一致：随带的 FFmpeg 按它编译
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
-
-[package.metadata.packager.nsis]
-installer-icon = "assets/icons/icon.ico"
 
 [package.metadata.packager.deb]
 # 网页嵌入（WebKitGTK）与窗口（GTK、xkbcommon）用到的系统库

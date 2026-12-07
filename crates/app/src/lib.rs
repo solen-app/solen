@@ -3,6 +3,7 @@
 
 mod actions;
 pub mod curl;
+mod data_dir;
 mod diagnosis;
 mod error;
 mod failure;
@@ -26,6 +27,7 @@ mod update;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
+pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
 pub use error::Error;
 pub use failure::{Failure, FailureKind, maybe_a_page};

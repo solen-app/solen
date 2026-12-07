@@ -201,6 +201,43 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// 在访达（资源管理器、文件管理器）里打开应用数据目录；不存在时写明原因。
+    fn open_data_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = self.tasks.read(cx).data_dir().to_path_buf();
+        if dir.is_dir() {
+            self.data_dir_error = None;
+            cx.open_with_system(&dir);
+        } else {
+            self.data_dir_error = Some(format!("数据目录不存在：{}", dir.display()));
+        }
+        cx.notify();
+    }
+
+    /// 「数据目录」一行：显示任务库、插件与内置网页数据所在目录并提供打开按钮。
+    pub(super) fn render_data_dir(&self, cx: &mut Context<Self>) -> Div {
+        let path = crate::format::path(self.tasks.read(cx).data_dir(), self.home.as_deref());
+        row(
+            "数据目录",
+            Some("任务库、插件与内置网页数据存放于此"),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(widgets::field(path).flex_1())
+                        .child(
+                            Button::new("settings-data-dir", "打开", Kind::Secondary)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_data_dir(cx))),
+                        ),
+                )
+                .children(self.data_dir_error.clone().map(widgets::error_text)),
+        )
+    }
+
     /// 「关于」一行：版本与第三方声明。
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> Div {
         row(

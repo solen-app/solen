@@ -1,0 +1,552 @@
+//! 应用数据根目录解析与 Windows 旧版数据迁移。
+//!
+//! - macOS / Linux：沿用系统应用数据目录（`dirs::data_dir()/solen`）。
+//! - Windows：遵循「数据跟着安装目录走」：
+//!   1. 程序所在目录下存在 `data` 目录时（安装程序会创建，免安装版自建即可），全部应用数据写入其中；
+//!   2. 否则回退到当前用户的本地应用数据目录（`%LOCALAPPDATA%\solen`）；
+//!   3. 目标目录尚未建立任务库、且旧版 Roaming 目录（`%APPDATA%\solen` 或 `%APPDATA%\hs-dlx`）里有
+//!      `tasks.sqlite` 时，首次启动将其整体迁入目标目录（同盘原子改名，跨盘复制并核对后再清理；
+//!      迁不成时回滚并继续使用原目录，同时返回提示给界面报出）。
+
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// 应用数据根目录的解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDir {
+    /// 实际使用的数据根目录
+    pub root: PathBuf,
+    /// 是否为 Windows 程序旁 `data/` 模式（非 Windows 恒为 false）
+    pub portable: bool,
+    /// 迁移失败回退旧目录或旧目录残留清理提示；正常时为 None
+    pub notice: Option<String>,
+}
+
+impl DataDir {
+    /// 按当前平台解析应用数据根目录；Windows 上必要时完成旧版 Roaming 数据迁移。
+    ///
+    /// - `exe_dir`：当前可执行文件所在目录；
+    /// - `local_data_dir`：系统本地应用数据目录（Windows 为 `%LOCALAPPDATA%`）；
+    /// - `roaming_data_dir`：系统应用数据目录（macOS 为 `~/Library/Application Support`，Linux 为 XDG 数据目录，
+    ///   Windows 为 `%APPDATA%`，供迁移 0.5.x 旧数据）。
+    ///
+    /// 找不到可用目录时返回 `None`。
+    pub fn resolve(
+        exe_dir: Option<&Path>,
+        local_data_dir: Option<&Path>,
+        roaming_data_dir: Option<&Path>,
+    ) -> Option<DataDir> {
+        if cfg!(target_os = "windows") {
+            resolve_windows(exe_dir, local_data_dir, roaming_data_dir)
+        } else {
+            resolve_unix(roaming_data_dir)
+        }
+    }
+
+    /// 任务存储文件路径（`<root>/tasks.sqlite`）。
+    pub fn store(&self) -> PathBuf {
+        self.root.join("tasks.sqlite")
+    }
+
+    /// 插件目录（`<root>/plugins`）。
+    pub fn plugins(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
+
+    /// 0.5.x 旧版组件目录（`<root>/components`），供首次启动迁移后清理。
+    pub fn legacy_components(&self) -> PathBuf {
+        self.root.join("components")
+    }
+
+    /// 控制协议运行信息文件（`<root>/control.json`）。
+    pub fn control(&self) -> PathBuf {
+        self.root.join("control.json")
+    }
+
+    /// 应用更新下载目录（`<root>/update`）。
+    pub fn update(&self) -> PathBuf {
+        self.root.join("update")
+    }
+
+    /// 内置网页用户数据目录（`<root>/webview`，Windows 上交给 WebView2 使用）。
+    pub fn webview(&self) -> PathBuf {
+        self.root.join("webview")
+    }
+}
+
+/// 非 Windows 平台：沿用系统应用数据目录下的 `solen`。
+fn resolve_unix(data_dir: Option<&Path>) -> Option<DataDir> {
+    data_dir.map(|dir| DataDir {
+        root: dir.join("solen"),
+        portable: false,
+        notice: None,
+    })
+}
+
+/// Windows 平台：优先 `<exe_dir>/data`，否则 `<local_data_dir>/solen`，首次启动迁移旧版 Roaming 数据。
+fn resolve_windows(
+    exe_dir: Option<&Path>,
+    local_data_dir: Option<&Path>,
+    roaming_data_dir: Option<&Path>,
+) -> Option<DataDir> {
+    resolve_windows_with(exe_dir, local_data_dir, roaming_data_dir, MoveMode::Auto)
+}
+
+#[derive(Clone, Copy)]
+enum MoveMode {
+    Auto,
+    /// 仅测试用：跳过 `rename` 直接走跨盘复制+核对路径
+    #[cfg(test)]
+    ForceCopy,
+}
+
+fn resolve_windows_with(
+    exe_dir: Option<&Path>,
+    local_data_dir: Option<&Path>,
+    roaming_data_dir: Option<&Path>,
+    mode: MoveMode,
+) -> Option<DataDir> {
+    let (target, portable) = match exe_dir
+        .map(|dir| dir.join("data"))
+        .filter(|dir| dir.is_dir())
+    {
+        Some(dir) => (dir, true),
+        None => (local_data_dir?.join("solen"), false),
+    };
+    if target.join("tasks.sqlite").exists() {
+        return Some(DataDir {
+            root: target,
+            portable,
+            notice: None,
+        });
+    }
+    let Some(roaming) = roaming_data_dir else {
+        return Some(DataDir {
+            root: target,
+            portable,
+            notice: None,
+        });
+    };
+    let legacy = ["solen", "hs-dlx"]
+        .into_iter()
+        .map(|name| roaming.join(name))
+        .find(|candidate| {
+            candidate.join("tasks.sqlite").is_file() && !same_dir(candidate, &target)
+        });
+    let Some(legacy) = legacy else {
+        return Some(DataDir {
+            root: target,
+            portable,
+            notice: None,
+        });
+    };
+    // 旧目录若正被另一个运行中的实例锁着，不动文件，直接交回旧目录让 Store::open 走单实例转交
+    if is_store_locked(&legacy.join("tasks.sqlite")) {
+        return Some(DataDir {
+            root: legacy,
+            portable: false,
+            notice: None,
+        });
+    }
+    match migrate_directory(&legacy, &target, mode) {
+        Ok(cleanup_warning) => Some(DataDir {
+            root: target,
+            portable,
+            notice: cleanup_warning,
+        }),
+        Err(reason) => Some(DataDir {
+            root: legacy.clone(),
+            portable: false,
+            notice: Some(format!(
+                "无法将旧数据从 {} 迁移到 {}（{reason}），将继续使用原目录",
+                legacy.display(),
+                target.display()
+            )),
+        }),
+    }
+}
+
+/// 两个路径是否指向同一个已存在的目录（规范化失败时退回文本比较）。
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => a == b,
+    }
+}
+
+/// 检查 `store_path` 旁的 `.lock` 是否正被其他进程排他锁定。
+fn is_store_locked(store_path: &Path) -> bool {
+    let mut lock_path = store_path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = File::options().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// 将 `src` 目录中的全部有效条目搬入 `dst`：
+/// - 跳过旧锁文件与单实例地址文件；
+/// - 非数据库文件先搬，`tasks.sqlite` 及其 WAL/SHM/journal 最后搬；
+/// - 若任意一步失败则回滚已搬入 `dst` 的条目，确保 `src` 完整无损；
+/// - 成功时返回旧目录清理告警（若有）。
+fn migrate_directory(src: &Path, dst: &Path, mode: MoveMode) -> Result<Option<String>, String> {
+    fs::create_dir_all(dst).map_err(|error| format!("无法创建目标目录：{error}"))?;
+    let mut regular = Vec::new();
+    let mut database = Vec::new();
+    for entry in fs::read_dir(src).map_err(|error| format!("无法读取旧目录：{error}"))? {
+        let entry = entry.map_err(|error| format!("无法遍历旧目录：{error}"))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            "tasks.sqlite.lock" | "tasks.sqlite.instance" | "control.json"
+        ) {
+            continue;
+        }
+        if matches!(
+            name_str.as_ref(),
+            "tasks.sqlite" | "tasks.sqlite-wal" | "tasks.sqlite-shm" | "tasks.sqlite-journal"
+        ) {
+            database.push(name);
+        } else {
+            regular.push(name);
+        }
+    }
+    regular.sort();
+    database.sort();
+    let entries: Vec<_> = regular.into_iter().chain(database).collect();
+    for name in &entries {
+        if dst.join(name).exists() {
+            return Err(format!("目标目录已存在 {}", name.to_string_lossy()));
+        }
+    }
+
+    let mut moved: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    for name in &entries {
+        let from = src.join(name);
+        let to = dst.join(name);
+        match move_entry(&from, &to, mode) {
+            Ok(copied) => moved.push((from, to, copied)),
+            Err(error) => {
+                rollback_moved(&moved);
+                return Err(format!("迁移 {} 失败：{error}", name.to_string_lossy()));
+            }
+        }
+    }
+
+    // 全部条目已在目标目录就位且校验完毕：删除跨盘复制留下的源条目与可忽略运行时文件
+    let mut leftovers = Vec::new();
+    for (from, _, copied) in &moved {
+        if *copied && let Err(error) = remove_entry(from) {
+            leftovers.push(format!("{}（{error}）", from.display()));
+        }
+    }
+    for ignored in ["tasks.sqlite.lock", "tasks.sqlite.instance", "control.json"] {
+        let path = src.join(ignored);
+        if path.exists()
+            && let Err(error) = remove_entry(&path)
+        {
+            leftovers.push(format!("{}（{error}）", path.display()));
+        }
+    }
+    if leftovers.is_empty()
+        && let Err(error) = fs::remove_dir(src)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        leftovers.push(format!("{}（{error}）", src.display()));
+    }
+    if leftovers.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!(
+            "旧数据已迁移至 {}，但部分旧文件未能清理：{}",
+            dst.display(),
+            leftovers.join("、")
+        )))
+    }
+}
+
+/// 移动单个条目；返回 `Ok(false)` 表示同盘 `rename`，`Ok(true)` 表示跨盘复制并核对完成（源文件待整体完成后统一删除）。
+fn move_entry(from: &Path, to: &Path, mode: MoveMode) -> Result<bool, String> {
+    let try_rename = match mode {
+        MoveMode::Auto => true,
+        #[cfg(test)]
+        MoveMode::ForceCopy => false,
+    };
+    if try_rename {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(false),
+            Err(error) if is_cross_device(&error) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    copy_and_verify(from, to)?;
+    Ok(true)
+}
+
+/// 跨盘复制普通文件或目录并核对文件数与各文件字节数；拒绝符号链接以防越界复制。
+fn copy_and_verify(from: &Path, to: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(from).map_err(|error| format!("读取元数据失败：{error}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("遇到符号链接，无法安全跨盘迁移".to_owned());
+    }
+    if meta.is_file() {
+        let expected = meta.len();
+        let copied = fs::copy(from, to).map_err(|error| format!("复制文件失败：{error}"))?;
+        let actual = fs::metadata(to)
+            .map_err(|error| format!("核对目标文件失败：{error}"))?
+            .len();
+        if copied != expected || actual != expected {
+            let _cleaned = fs::remove_file(to);
+            return Err(format!(
+                "文件大小核对不符（期望 {expected} 字节，实际 {actual} 字节）"
+            ));
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir(to).map_err(|error| format!("创建目录失败：{error}"))?;
+        let result: Result<(), String> = (|| {
+            for entry in fs::read_dir(from).map_err(|error| format!("读取目录失败：{error}"))?
+            {
+                let entry = entry.map_err(|error| format!("遍历目录失败：{error}"))?;
+                copy_and_verify(&entry.path(), &to.join(entry.file_name()))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _cleaned = fs::remove_dir_all(to);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    Err("不支持迁移特殊文件".to_owned())
+}
+
+fn rollback_moved(moved: &[(PathBuf, PathBuf, bool)]) {
+    for (from, to, copied) in moved.iter().rev() {
+        if *copied {
+            let _cleaned = remove_entry(to);
+        } else {
+            let _restored = fs::rename(to, from);
+        }
+    }
+}
+
+fn remove_entry(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// 跨文件系统/磁盘移动错误（Unix `EXDEV` 与 Windows `ERROR_NOT_SAME_DEVICE = 17`）。
+fn is_cross_device(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::CrossesDevices || error.raw_os_error() == Some(17)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("solen-data-dir-{name}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unix_uses_system_data_dir_solen() {
+        let base = PathBuf::from("/tmp/example-data");
+        let resolved = resolve_unix(Some(&base)).unwrap();
+        assert_eq!(resolved.root, base.join("solen"));
+        assert!(!resolved.portable);
+        assert!(resolved.notice.is_none());
+        assert_eq!(resolved.store(), base.join("solen/tasks.sqlite"));
+        assert_eq!(resolved.plugins(), base.join("solen/plugins"));
+        assert_eq!(resolved.update(), base.join("solen/update"));
+        assert_eq!(resolved.webview(), base.join("solen/webview"));
+        assert!(resolve_unix(None).is_none());
+    }
+
+    #[test]
+    fn windows_prefers_portable_data_dir_next_to_exe() {
+        let root = temp_dir("portable");
+        let exe_dir = root.join("app");
+        let portable = exe_dir.join("data");
+        let local = root.join("local");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let resolved = resolve_windows(Some(&exe_dir), Some(&local), None).unwrap();
+        assert_eq!(resolved.root, portable);
+        assert!(resolved.portable);
+        assert!(resolved.notice.is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_falls_back_to_local_appdata_without_portable_dir() {
+        let root = temp_dir("local-fallback");
+        let exe_dir = root.join("app");
+        let local = root.join("local");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        let resolved = resolve_windows(Some(&exe_dir), Some(&local), None).unwrap();
+        assert_eq!(resolved.root, local.join("solen"));
+        assert!(!resolved.portable);
+        assert!(resolved.notice.is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_migrates_legacy_hs_dlx_roaming_to_portable_dir() {
+        let root = temp_dir("migrate-rename");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("hs-dlx");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(legacy.join("components/nested")).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"sqlite-bytes").unwrap();
+        fs::write(legacy.join("components/nested/state.json"), b"{}").unwrap();
+        fs::write(legacy.join("tasks.sqlite.lock"), b"").unwrap();
+
+        let resolved =
+            resolve_windows(Some(&exe_dir), Some(&root.join("local")), Some(&roaming)).unwrap();
+        assert_eq!(resolved.root, portable);
+        assert!(resolved.portable);
+        assert!(resolved.notice.is_none());
+        assert_eq!(
+            fs::read(portable.join("tasks.sqlite")).unwrap(),
+            b"sqlite-bytes"
+        );
+        assert_eq!(
+            fs::read(portable.join("components/nested/state.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!portable.join("tasks.sqlite.lock").exists());
+        assert!(!legacy.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_cross_device_copy_and_verify_migrates_cleanly() {
+        let root = temp_dir("migrate-copy");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("solen");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(legacy.join("plugins/demo")).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"db-v13").unwrap();
+        fs::write(legacy.join("plugins/demo/data.txt"), b"hello").unwrap();
+
+        let resolved = resolve_windows_with(
+            Some(&exe_dir),
+            Some(&root.join("local")),
+            Some(&roaming),
+            MoveMode::ForceCopy,
+        )
+        .unwrap();
+        assert_eq!(resolved.root, portable);
+        assert!(resolved.portable);
+        assert!(resolved.notice.is_none());
+        assert_eq!(fs::read(portable.join("tasks.sqlite")).unwrap(), b"db-v13");
+        assert_eq!(
+            fs::read(portable.join("plugins/demo/data.txt")).unwrap(),
+            b"hello"
+        );
+        assert!(!legacy.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_migration_failure_keeps_legacy_and_reports_notice() {
+        let root = temp_dir("migrate-conflict");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("hs-dlx");
+        fs::create_dir_all(portable.join("plugins")).unwrap();
+        fs::create_dir_all(legacy.join("plugins")).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"keep-me").unwrap();
+        fs::write(legacy.join("plugins/a.txt"), b"old").unwrap();
+
+        let resolved =
+            resolve_windows(Some(&exe_dir), Some(&root.join("local")), Some(&roaming)).unwrap();
+        assert_eq!(resolved.root, legacy);
+        assert!(!resolved.portable);
+        let notice = resolved.notice.as_deref().unwrap();
+        assert!(notice.contains("无法将旧数据从"), "{notice}");
+        assert!(notice.contains("plugins"), "{notice}");
+        // 旧数据完好无损，目标目录未被写入 tasks.sqlite
+        assert_eq!(fs::read(legacy.join("tasks.sqlite")).unwrap(), b"keep-me");
+        assert!(!portable.join("tasks.sqlite").exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_skips_migration_when_target_already_has_store() {
+        let root = temp_dir("target-exists");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("hs-dlx");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(portable.join("tasks.sqlite"), b"new-db").unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"old-db").unwrap();
+
+        let resolved =
+            resolve_windows(Some(&exe_dir), Some(&root.join("local")), Some(&roaming)).unwrap();
+        assert_eq!(resolved.root, portable);
+        assert!(resolved.notice.is_none());
+        assert_eq!(fs::read(portable.join("tasks.sqlite")).unwrap(), b"new-db");
+        assert_eq!(fs::read(legacy.join("tasks.sqlite")).unwrap(), b"old-db");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_keeps_locked_legacy_store_untouched() {
+        let root = temp_dir("legacy-locked");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("hs-dlx");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"live-db").unwrap();
+        let lock = File::create(legacy.join("tasks.sqlite.lock")).unwrap();
+        lock.try_lock().unwrap();
+
+        let resolved =
+            resolve_windows(Some(&exe_dir), Some(&root.join("local")), Some(&roaming)).unwrap();
+        assert_eq!(resolved.root, legacy);
+        assert!(resolved.notice.is_none());
+        assert!(!portable.join("tasks.sqlite").exists());
+
+        drop(lock);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

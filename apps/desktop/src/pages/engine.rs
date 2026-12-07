@@ -1,5 +1,6 @@
 //! 建网页：注入脚本、不放行新窗口与下载，网页引擎报来的事都交给收件箱。
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, Entity, Window};
@@ -17,60 +18,20 @@ pub struct Built {
     pub events: mpsc::UnboundedReceiver<Engine>,
 }
 
-/// 在 `window` 里建网页、经 `proxy` 加载 `url`，不显示；建不出时为原因。
+/// 在 `window` 里建网页、经 `proxy` 加载 `url`，不显示；`data_dir` 为自定义网页数据目录（Windows 上放进应用数据根
+/// 目录）；建不出时为原因。
 pub fn build(
+    data_dir: Option<PathBuf>,
     url: &Url,
     proxy: &WebProxy,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<Built, String> {
+    if let Some(dir) = &data_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("无法创建内置网页数据目录 {}：{error}", dir.display()))?;
+    }
     let (inbox, events) = Inbox::new();
-    let builder = wry::WebViewBuilder::new()
-        .with_visible(false)
-        // 不放开自动播放（各引擎照默认）；视频与音频另由网页引擎暂停或静音（WebView::silence_media）
-        .with_autoplay(false)
-        // 播放器常在嵌入的框架里：每一层框架都注入，脚本自己决定在哪层跑（见 script::SCRIPT）
-        .with_initialization_script_for_main_only(script::SCRIPT, false)
-        .with_ipc_handler({
-            let inbox = inbox.clone();
-            move |request| {
-                let frame = solen_webview::ipc_frame(&request);
-                let body = request.into_body();
-                inbox.offer(Engine::Message { body, frame });
-            }
-        })
-        .with_document_title_changed_handler({
-            let inbox = inbox.clone();
-            move |title| inbox.offer(Engine::Title(title))
-        })
-        .with_new_window_req_handler({
-            let inbox = inbox.clone();
-            move |url, _| {
-                inbox.offer(Engine::Popup(script::address(&url)));
-                wry::NewWindowResponse::Deny
-            }
-        })
-        .with_download_started_handler({
-            let inbox = inbox.clone();
-            move |url, _| {
-                inbox.offer(Engine::Download(script::address(&url)));
-                false
-            }
-        })
-        .with_on_page_load_handler({
-            let inbox = inbox.clone();
-            move |event, url| {
-                inbox.offer(match event {
-                    wry::PageLoadEvent::Started => Engine::Started(url),
-                    wry::PageLoadEvent::Finished => Engine::Finished(url),
-                });
-            }
-        });
-    // macOS 上报 Safari 的标识（见 solen_webview::user_agent），网站的人机验证才把它当浏览器
-    let builder = match solen_webview::user_agent() {
-        Some(agent) => builder.with_user_agent(&agent),
-        None => builder,
-    };
     let on_event = {
         let inbox = inbox.clone();
         move |event| {
@@ -84,8 +45,66 @@ pub fn build(
             });
         }
     };
-    let webview = WebView::build(builder, url.as_str(), proxy, on_event, window, cx)
-        .map_err(|error| format!("无法创建网页：{error}"))?;
+    let webview = WebView::build(
+        data_dir,
+        {
+            let inbox = inbox.clone();
+            move |builder| {
+                let builder = builder
+                    .with_visible(false)
+                    // 不放开自动播放（各引擎照默认）；视频与音频另由网页引擎暂停或静音（WebView::silence_media）
+                    .with_autoplay(false)
+                    // 播放器常在嵌入的框架里：每一层框架都注入，脚本自己决定在哪层跑（见 script::SCRIPT）
+                    .with_initialization_script_for_main_only(script::SCRIPT, false)
+                    .with_ipc_handler({
+                        let inbox = inbox.clone();
+                        move |request| {
+                            let frame = solen_webview::ipc_frame(&request);
+                            let body = request.into_body();
+                            inbox.offer(Engine::Message { body, frame });
+                        }
+                    })
+                    .with_document_title_changed_handler({
+                        let inbox = inbox.clone();
+                        move |title| inbox.offer(Engine::Title(title))
+                    })
+                    .with_new_window_req_handler({
+                        let inbox = inbox.clone();
+                        move |url, _| {
+                            inbox.offer(Engine::Popup(script::address(&url)));
+                            wry::NewWindowResponse::Deny
+                        }
+                    })
+                    .with_download_started_handler({
+                        let inbox = inbox.clone();
+                        move |url, _| {
+                            inbox.offer(Engine::Download(script::address(&url)));
+                            false
+                        }
+                    })
+                    .with_on_page_load_handler({
+                        let inbox = inbox.clone();
+                        move |event, url| {
+                            inbox.offer(match event {
+                                wry::PageLoadEvent::Started => Engine::Started(url),
+                                wry::PageLoadEvent::Finished => Engine::Finished(url),
+                            });
+                        }
+                    });
+                // macOS 上报 Safari 的标识（见 solen_webview::user_agent），网站的人机验证才把它当浏览器
+                match solen_webview::user_agent() {
+                    Some(agent) => builder.with_user_agent(&agent),
+                    None => builder,
+                }
+            }
+        },
+        url.as_str(),
+        proxy,
+        on_event,
+        window,
+        cx,
+    )
+    .map_err(|error| format!("无法创建网页：{error}"))?;
     Ok(Built {
         webview: cx.new(|_| webview),
         inbox,

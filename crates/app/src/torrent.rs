@@ -638,11 +638,12 @@ pub(crate) struct SessionState {
 }
 
 impl Bt {
-    /// `upload_limit` 与 `proxy` 为设置里的上传限速与 BT 代理。
+    /// `upload_limit` 与 `proxy` 为设置里的上传限速与 BT 代理；`probe_dir` 为磁力取种子信息的临时目录。
     pub fn new(
         network: TorrentNetwork,
         upload_limit: Option<NonZeroU32>,
         proxy: Option<Url>,
+        probe_dir: PathBuf,
     ) -> Bt {
         let public_sources = network.public_trackers();
         let public = if public_sources.is_empty() {
@@ -663,7 +664,7 @@ impl Bt {
             proxy_reconnect: AtomicBool::new(false),
             proxy_fake_ip: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            probe_dir: std::env::temp_dir().join("solen-magnet"),
+            probe_dir,
             public_sources,
             public: watch::Sender::new(public),
             running: Mutex::new(None),
@@ -1810,6 +1811,7 @@ mod tests {
             },
             None,
             Some(url.clone()),
+            std::env::temp_dir().join("solen-magnet"),
         );
         let recorded = |bt: &Bt| bt.proxy().unwrap().1;
         bt.set_proxy_check(

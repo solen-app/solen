@@ -54,6 +54,8 @@ ignore = [
 "scripts/hs_m3u8.py" = ["S603", "S607"]
 # 运行系统的 codesign、xcrun、ditto、hdiutil、spctl，参数是写死的与打包出的路径
 "scripts/macos_sign.py" = ["S603", "S607"]
+# 运行 PATH 里的 cargo 与核对过版本的 Inno Setup ISCC.exe
+"scripts/windows_installer.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
 # 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主；lock/verify-lock 在校验 https（或回环测试地址）后请求 PyPI 索引并调用当前 sys.executable 执行离线 pip 安装

@@ -90,8 +90,8 @@ pub struct Package {
     pub size: u64,
 }
 
-/// 本平台的安装包的文件名在版本号前后的部分（见 cargo-packager：macOS `.dmg` 用 `product-name`，Windows NSIS 用二进制名）；
-/// None 为本平台不能自动装。
+/// 本平台的安装包的文件名在版本号前后的部分（macOS `.dmg` 为 cargo-packager 的 `product-name`，Windows 为 Inno Setup
+/// 产出的 `solen_<版本>_x64-setup.exe`）；None 为本平台不能自动装。
 const PACKAGE_SHAPE: Option<(&str, &str)> =
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some(("Solen_", "_aarch64.dmg"))
@@ -276,7 +276,14 @@ fn failure_file(dir: &Path) -> PathBuf {
 
 /// 记下退出之后没做成的事（下次启动时由 [`take_failure`] 读出）；写不进时为原因。
 pub fn record_failure(dir: &Path, reason: &str) -> Result<(), String> {
-    std::fs::write(failure_file(dir), reason)
+    let file = failure_file(dir);
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("记不下更新没做成的原因（{reason}）：{error}"))?;
+    }
+    std::fs::write(&file, reason)
         .map_err(|error| format!("记不下更新没做成的原因（{reason}）：{error}"))
 }
 
@@ -342,6 +349,21 @@ pub fn sweep(dir: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("上次更新留下的没删掉：{}", left.join("、")))
+    }
+}
+
+/// 规整 Windows 安装目录以安全放进 Inno Setup 的 `/DIR="..."` 参数：
+/// 非盘符根路径去掉末尾的反斜杠，避免末尾 `\"` 被 Windows 命令行解析器误当成转义引号；
+/// 盘符根（如 `C:\`）加倍为 `C:\\`，在双引号内还原为 `C:\`。
+#[cfg(any(target_os = "windows", test))]
+fn windows_dir_param(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{trimmed}\\\\")
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -538,17 +560,16 @@ mod platform {
     /// 不弹控制台窗口、不随本进程的控制台结束（CREATE_NO_WINDOW | DETACHED_PROCESS）。
     const DETACHED: u32 = 0x0800_0000 | 0x0000_0008;
 
-    /// 等本进程退出再装（安装程序见到应用还在运行会直接结束它，等于强退）；装完（或没装上）再打开应用（不用安装程序的
-    /// /R：它在自己退出之前打开，新版本启动时清理删不掉还在运行的安装程序）。退出码不是 0（或拿不到）时把它写进结果
-    /// 文件。路径都经环境变量传入，脚本里没有要转义的文字。
+    /// 等本进程退出再装（安装程序见到应用还在运行会尝试关闭它）；装完（或没装上）再打开应用（不用安装程序自动启动：
+    /// 新版本启动时清理可能会撞上尚未退出的安装程序）。退出码不是 0（或拿不到）时把它写进结果文件。路径都经环境变量传入，
+    /// 脚本里没有要转义的文字。
     ///
-    /// 运行的是新版本的安装程序，NSIS 与 Inno Setup 打的都可能，两套参数都带，各自跳过不认识的：NSIS 认 /S（静默）、
-    /// /NS（不重建快捷方式）；Inno Setup 认 /VERYSILENT（不显示进度）、/SUPPRESSMSGBOXES（不弹消息框）、/NORESTART（要
-    /// 重启时不重启；不带时完全静默下会不问就重启系统）。NSIS 模板按前缀、不分大小写认 /P、/R、/NS，其余参数都不以
-    /// 它们开头。
+    /// 新版本的安装包由 Inno Setup 生成：`/VERYSILENT`（不显示界面）、`/SUPPRESSMSGBOXES`（不弹消息框）、`/NORESTART`
+    /// （不自动重启系统）、`/CLOSEAPPLICATIONS`（必要时关闭占用进程）、`/NS`（脚本自识别参数，不重建桌面快捷方式）、
+    /// `/DIR="..."`（原地升级到当前安装目录，含自定义目录与挪动过的目录）。
     const SCRIPT: &str = "Wait-Process -Id $env:SOLEN_PID -ErrorAction SilentlyContinue; \
         try { $code = (Start-Process -FilePath $env:SOLEN_SETUP \
-        -ArgumentList '/S','/NS','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru).ExitCode } \
+        -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/NS',(\"/DIR=`\"$env:SOLEN_DIR`\"\") -Wait -PassThru).ExitCode } \
         catch { $code = $_.Exception.Message }; \
         if (-not ($code -is [int] -and $code -eq 0)) { [IO.File]::WriteAllText($env:SOLEN_FAILED, \"installer: $code\") }; \
         Start-Process -FilePath $env:SOLEN_EXE";
@@ -564,6 +585,10 @@ mod platform {
     pub(super) fn install(package: &Path, dir: &Path) -> Result<Restart, Error> {
         let exe = std::env::current_exe()
             .map_err(|error| Error::Update(format!("找不到程序所在的位置：{error}")))?;
+        let install_dir = exe
+            .parent()
+            .ok_or_else(|| Error::Update("程序没有所在的目录".to_owned()))?;
+        let install_dir = super::windows_dir_param(install_dir);
         let mut command = Command::new("powershell.exe");
         command
             .args([
@@ -577,6 +602,7 @@ mod platform {
             .env("SOLEN_PID", std::process::id().to_string())
             .env("SOLEN_SETUP", package)
             .env("SOLEN_EXE", exe)
+            .env("SOLEN_DIR", install_dir)
             .env("SOLEN_FAILED", super::failure_file(dir))
             .creation_flags(DETACHED);
         Ok(Restart(command))
@@ -738,5 +764,18 @@ mod tests {
                 .contains("与签名不符")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_dir_param_handles_trailing_slashes_and_drive_roots() {
+        assert_eq!(
+            windows_dir_param(Path::new(r"C:\Users\Alice Smith\Solen")),
+            r"C:\Users\Alice Smith\Solen"
+        );
+        assert_eq!(
+            windows_dir_param(Path::new(r"C:\Users\Alice\Solen\")),
+            r"C:\Users\Alice\Solen"
+        );
+        assert_eq!(windows_dir_param(Path::new(r"D:\")), r"D:\\");
     }
 }

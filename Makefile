@@ -1,4 +1,4 @@
-.PHONY: acceptance acceptance_app check fuzz ffmpeg ffmpeg_present libtorrent libtorrent_present icons licenses package \
+.PHONY: acceptance acceptance_app check fuzz ffmpeg ffmpeg_present libtorrent libtorrent_present icons installer_bg licenses package \
 	rs_check rs_fmt rs_lint rs_clippy rs_doc rs_test rs_cov py_env py_check py_test
 
 FFMPEG_DIST := third_party/ffmpeg/dist
@@ -43,14 +43,21 @@ icons: py_env
 	done
 	uv run --no-sync python scripts/ico.py apps/desktop/assets/icons/icon.ico $(ICO_SIDES:%=target/icons/%.png)
 
-# 桌面应用的安装包（配置见 apps/desktop/Cargo.toml 的 package.metadata.packager），放在 target/release。各平台的
+# Windows Inno Setup 安装程序的日蚀背景图（994×720），由 crates/scene 的着色器渲染；改了着色器或配色后运行。
+installer_bg:
+	cargo run -p solen-scene --example installer_bg -- packaging/windows/installer-bg.png
+
+# 桌面应用的安装包：macOS 出 .app 与 .dmg、Linux 出 deb（cargo-packager，配置见 apps/desktop/Cargo.toml）；Windows 由
+# Inno Setup 7 编译 packaging/windows/solen.iss（scripts/windows_installer.py）。产物放在 target/release。各平台的
 # 格式与 .github/workflows/desktop.yml 的矩阵一致：Linux 只打 deb，不打 AppImage（它带上打包机器的 WebKitGTK，在别的
-# 发行版上网页起不来）。cargo-packager 在哪个平台上都能打 .app 与 NSIS，所以格式要按平台指定
+# 发行版上网页起不来）。
 # macOS 上设了 SOLEN_SIGN_IDENTITY（签名身份）时签名、按 SOLEN_NOTARY_PROFILE（notarytool 存进钥匙串的凭据名）公证
 # 并钉上票据，见 scripts/macos_sign.py：.app 在打 dmg 之前（packager 的 before-each-package-command），dmg 在打完之后
 ifeq ($(OS),Windows_NT)
-PACKAGE_FORMATS := nsis
-else ifeq ($(shell uname -s),Darwin)
+package: ffmpeg_present libtorrent_present runtime_present py_env
+	uv run --no-sync python scripts/windows_installer.py
+else
+ifeq ($(shell uname -s),Darwin)
 PACKAGE_FORMATS := app,dmg
 PACKAGE_SIGN := uv run --no-project --python 3.12 python -I scripts/macos_sign.py dmg target/release
 else
@@ -60,6 +67,7 @@ package: ffmpeg_present libtorrent_present runtime_present
 	@cargo packager --version >/dev/null 2>&1 || { echo "缺少 cargo-packager，版本见 .github/workflows/desktop.yml"; exit 1; }
 	cd apps/desktop && cargo packager --release --formats $(PACKAGE_FORMATS)
 	$(PACKAGE_SIGN)
+endif
 
 rs_clippy: ffmpeg_present libtorrent_present runtime_present
 	cargo clippy --workspace --all-targets -- -D warnings

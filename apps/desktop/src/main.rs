@@ -41,7 +41,7 @@ use gpui_kit::{
     AppContext as _, AssetSource, Bounds, FontWeight, ParentElement as _, QuitMode, Render,
     SharedString, Styled as _, WindowBounds, WindowOptions, div, px, size,
 };
-use solen_app::{PagePace, Service, Store, TorrentNetwork};
+use solen_app::{DataDir, PagePace, Service, Store, TorrentNetwork};
 use solen_instance::HandOverError;
 
 use crate::control::Control;
@@ -89,9 +89,15 @@ fn bundle() -> Option<solen_app::plugin::Bundle> {
     None
 }
 
-/// 任务存储的位置：系统给应用放数据的目录（macOS 为 ~/Library/Application Support）下的 solen/tasks.sqlite。
-fn store_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|dir| dir.join("solen").join("tasks.sqlite"))
+/// 解析应用数据根目录：macOS / Linux 为系统应用数据目录下的 `solen`，Windows 优先使用程序旁的 `data/` 目录（否则回退
+/// `%LOCALAPPDATA%\solen`）并在首次启动时迁移旧版 Roaming 目录数据。
+fn resolve_data_dir() -> Option<DataDir> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    let local = dirs::data_local_dir();
+    let roaming = dirs::data_dir();
+    DataDir::resolve(exe_dir.as_deref(), local.as_deref(), roaming.as_deref())
 }
 
 /// 设置里没有保存位置时，新建任务默认保存到哪：影片目录，没有时下载目录，再没有时主目录。
@@ -194,11 +200,12 @@ fn main() {
             let started = arguments(std::env::args_os().skip(1))
                 .map_err(|reason| Failure::new("启动失败", reason))
                 .and_then(|arguments| {
-                    let path = store_path()
+                    let data_dir = resolve_data_dir()
                         .ok_or_else(|| Failure::new("启动失败", "找不到应用数据目录"))?;
-                    Ok((arguments, path))
+                    Ok((arguments, data_dir))
                 })
-                .and_then(|(Arguments { link, control_port }, path)| {
+                .and_then(|(Arguments { link, control_port }, data_dir)| {
+                    let path = data_dir.store();
                     let store = match Store::open(&path) {
                         Ok(store) => store,
                         // 已经开着一个：把链接交给它（或请它到前台）就退出
@@ -241,17 +248,15 @@ fn main() {
                         MAX_REQUESTS,
                         TorrentNetwork::Internet,
                         solen_app::pikpak::Endpoints::official(),
-                        // 插件放在任务存储旁的 plugins 下；旧版本的 components 存在时启动后自动迁移并清理
+                        // 插件放在数据根目录的 plugins 下；旧版本的 components 存在时启动后自动迁移并清理
                         solen_app::PluginConfig {
-                            legacy: Some(path.with_file_name("components")),
-                            ..solen_app::PluginConfig::official(
-                                path.with_file_name("plugins"),
-                                bundle(),
-                            )
+                            legacy: Some(data_dir.legacy_components()),
+                            ..solen_app::PluginConfig::official(data_dir.plugins(), bundle())
                         },
                     )
                         .map_err(|error| Failure::new("启动失败", error.to_string()))?;
-                    let pages = Arc::new(pages::Host::default());
+                    let webview_dir = cfg!(target_os = "windows").then(|| data_dir.webview());
+                    let pages = Arc::new(pages::Host::new(webview_dir));
                     service.set_page_host(pages.clone(), PagePace::default());
                     let settings = service
                         .settings()
@@ -266,11 +271,11 @@ fn main() {
                         pages,
                         events,
                         folder,
+                        data_dir,
                         settings.web_pages,
                         handoffs,
                         settings.check_updates,
                         link,
-                        path.with_file_name("control.json"),
                         control_port,
                     )))
                 });
@@ -281,27 +286,39 @@ fn main() {
                     pages,
                     events,
                     folder,
+                    data_dir,
                     web_pages,
                     handoffs,
                     check_updates,
                     link,
-                    control_file,
                     control_port,
                 ))) => {
                     // 最后一个窗口关掉不自动退出：在后台继续时窗口关着、应用照跑；退出由 main_window 发出
                     cx.set_quit_mode(QuitMode::Explicit);
-                    let tasks = cx.new(|cx| Tasks::new(service, events, folder, web_pages, handoffs, cx));
+                    let update_dir = data_dir.update();
+                    let control_file = data_dir.control();
+                    let migration_notice = data_dir.notice;
+                    let tasks = cx.new(|cx| {
+                        Tasks::new(service, events, folder, data_dir.root, web_pages, handoffs, cx)
+                    });
                     let updates = cx.new(|cx| {
-                        Updates::new(tasks.clone(), updates::feed(), check_updates, cx)
+                        Updates::new(
+                            tasks.clone(),
+                            updates::feed(update_dir.clone()),
+                            check_updates,
+                            cx,
+                        )
                     });
                     main_window::install(tasks.clone(), pages, updates, cx);
                     Control::install(tasks.clone(), control_file, control_port, cx);
                     let mut problems = Vec::new();
-                    let downloads = updates::feed().dir;
-                    if let Some(reason) = solen_app::take_update_failure(&downloads) {
+                    if let Some(notice) = migration_notice {
+                        problems.push(notice);
+                    }
+                    if let Some(reason) = solen_app::take_update_failure(&update_dir) {
                         problems.push(format!("上次更新失败：{reason}"));
                     }
-                    if let Err(left) = solen_app::sweep_update(&downloads) {
+                    if let Err(left) = solen_app::sweep_update(&update_dir) {
                         problems.push(left);
                     }
                     #[cfg(target_os = "macos")]

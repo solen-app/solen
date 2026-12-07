@@ -991,6 +991,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 /// 打开的任务存储。
 pub struct Store {
     conn: Connection,
+    /// 文件存储的路径；内存里的存储为 None
+    path: Option<PathBuf>,
     /// 文件存储旁的锁文件，持有期间别的进程打不开同一份存储；内存里的存储为 None
     _lock: Option<File>,
 }
@@ -1021,17 +1023,27 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         let mut store = Store {
             conn,
+            path: Some(path.to_path_buf()),
             _lock: Some(lock),
         };
         store.migrate()?;
         Ok(store)
     }
 
+    /// 文件存储的路径；内存里的存储为 None。
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// 内存里的存储，用于测试。
     pub fn in_memory() -> Result<Store, Error> {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        let mut store = Store { conn, _lock: None };
+        let mut store = Store {
+            conn,
+            path: None,
+            _lock: None,
+        };
         store.migrate()?;
         Ok(store)
     }

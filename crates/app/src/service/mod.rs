@@ -529,6 +529,11 @@ impl Service {
         let events = Outbox::default();
         let receiver = events.subscribe();
         let plugins = plugins::Plugins::new(plugins, plugin_rows, site_plugins, plugin_repos)?;
+        let probe_dir = store
+            .path()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("tmp").join("magnet"))
+            .unwrap_or_else(|| std::env::temp_dir().join("solen-magnet"));
         let shared = Arc::new(Shared {
             engine,
             store: Mutex::new(store),
@@ -546,6 +551,7 @@ impl Service {
                 network,
                 settings.upload_limit,
                 settings.torrent_proxy.clone(),
+                probe_dir,
             ),
             public_fetch: Mutex::new(None),
             plugin_startup: Mutex::new(None),

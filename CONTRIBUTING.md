@@ -9,8 +9,7 @@
 - 编译 libtorrent 与 OpenSSL：CMake、Ninja、Perl。
 - Windows：带 VC 工具的 Visual Studio 与 MSYS2（`make`、编译 FFmpeg 与 libtorrent 用），OpenSSL 的配置要 Windows 原生的
   Perl（Strawberry Perl），做法见 `.github/actions/msvc-env` 与 `.github/workflows/check.yml`。
-- `make check` 另要 cargo-deny 与 cargo-llvm-cov，`make fuzz` 另要 cargo-fuzz，`make package` 另要 cargo-packager；版本
-  分别见 `check.yml` 与 `desktop.yml`。
+- `make check` 另要 cargo-deny 与 cargo-llvm-cov，`make fuzz` 另要 cargo-fuzz，`make package` 在 macOS / Linux 上另要 cargo-packager、在 Windows 上另要 Inno Setup 7.1+；版本分别见 `check.yml` 与 `desktop.yml`。
 
 FFmpeg 用 hs-m3u8（`Cargo.lock` 固定的提交）里的构建脚本编译成静态库，装到 `third_party/ffmpeg/dist`。第一次与升级
 hs-m3u8 之后运行 `make ffmpeg`；装的不是当前那份脚本编出来的时，构建前的检查会失败并提示。

@@ -2,6 +2,7 @@
 //! 验签、装上，再照常退出（有任务在运行时问）。这次退出不可撤回时起接着更新的进程（见 [`solen_app::Restart`]），由它
 //! 打开新版本；退出被取消时停在「已装好」，可再点重启。窗口关着时照常进行。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{Context, Entity, Subscription, Task};
@@ -14,10 +15,10 @@ const FIRST_CHECK: Duration = Duration::from_secs(10);
 /// 之后多久查一次。
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 发布的更新在哪：GitHub 上本仓库的最新 Release，安装包的签名用 update.pub 里的公钥验。调试构建里同时设了环境变量
-/// `SOLEN_UPDATE_FEED`（最新 Release 的地址）与 `SOLEN_UPDATE_KEY`（minisign 公钥）时换成它们，用于在本机走一遍
-/// 更新；发布构建只认这里写死的。
-pub fn feed() -> UpdateFeed {
+/// 发布的更新在哪：GitHub 上本仓库的最新 Release，安装包的签名用 update.pub 里的公钥验，下载目录放在应用数据根目录下的
+/// `dir`。调试构建里同时设了环境变量 `SOLEN_UPDATE_FEED`（最新 Release 的地址）与 `SOLEN_UPDATE_KEY`（minisign 公钥）
+/// 时换成它们，用于在本机走一遍更新；发布构建只认这里写死的。
+pub fn feed(dir: PathBuf) -> UpdateFeed {
     #[cfg(debug_assertions)]
     if let (Ok(latest), Ok(public_key)) = (
         std::env::var("SOLEN_UPDATE_FEED"),
@@ -26,7 +27,7 @@ pub fn feed() -> UpdateFeed {
         return UpdateFeed {
             latest: hs_m3u8_core::Url::parse(&latest).expect("SOLEN_UPDATE_FEED 要是地址"),
             public_key,
-            dir: download_dir(),
+            dir,
         };
     }
     UpdateFeed {
@@ -39,13 +40,8 @@ pub fn feed() -> UpdateFeed {
             .nth(1)
             .expect("minisign 公钥文件的第二行是公钥")
             .to_owned(),
-        dir: download_dir(),
+        dir,
     }
-}
-
-/// 下载的安装包放在系统的临时目录下。
-fn download_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("solen-update")
 }
 
 /// 更新进行到哪一步。

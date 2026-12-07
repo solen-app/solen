@@ -28,6 +28,7 @@ pub fn ipc_frame(request: &wry::http::Request<String>) -> Option<String> {
 #[cfg(target_os = "linux")]
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -64,6 +65,8 @@ pub struct WebView {
     _gtk: linux::GtkUser,
     /// 接着网页引擎事件的东西（见 [`events::Hooks`]）：放在网页之后，网页先释放
     _hooks: events::Hooks,
+    /// 自定义用户数据目录对应的上下文（如 Windows WebView2 的 `<data_root>/webview`）：放在 `webview` 之后保证后释放
+    _context: Option<wry::WebContext>,
 }
 
 impl Drop for WebView {
@@ -75,12 +78,14 @@ impl Drop for WebView {
 }
 
 impl WebView {
-    /// 按 `builder`（不带地址）在 `window` 里建网页，做好各平台 wry 要的准备，设好代理 `proxy` 后加载 `url`；网页引擎有
-    /// wry 不报的事件（见 [`Event`]）时在界面线程上调 `on_event`。`proxy` 要是这个平台设得了的
-    /// （[`custom_proxy_supported`]），否则是调用方的缺陷，中止。Linux 上窗口要跑在 X11（含 XWayland）上，Wayland 窗口
-    /// 报错；GTK 在这里初始化，有网页期间由 GPUI 驱动它的主循环。
+    /// 经 `configure` 配置 `WebViewBuilder`（不带地址）后在 `window` 里建网页，做好各平台 wry 要的准备，设好代理
+    /// `proxy` 后加载 `url`；`data_dir` 为 Some 时通过 [`wry::WebContext`] 指定网页引擎的用户数据目录（Windows 上放进
+    /// 应用的数据根目录，避免落到程序旁 `<程序名>.WebView2`）。网页引擎有 wry 不报的事件（见 [`Event`]）时在界面线程上
+    /// 调 `on_event`。`proxy` 要是这个平台设得了的（[`custom_proxy_supported`]），否则是调用方的缺陷，中止。Linux 上窗口
+    /// 要跑在 X11（含 XWayland）上，Wayland 窗口报错；GTK 在这里初始化，有网页期间由 GPUI 驱动它的主循环。
     pub fn build(
-        builder: wry::WebViewBuilder,
+        data_dir: Option<PathBuf>,
+        configure: impl for<'a> FnOnce(wry::WebViewBuilder<'a>) -> wry::WebViewBuilder<'a>,
         url: &str,
         proxy: &WebProxy,
         on_event: impl Fn(Event) + 'static,
@@ -90,6 +95,12 @@ impl WebView {
         if let Err(reason) = proxy::supported(proxy) {
             panic!("调用方要先确认网页代理受支持：{reason}");
         }
+        let mut context = data_dir.map(|dir| wry::WebContext::new(Some(dir)));
+        let builder = match context.as_mut() {
+            Some(context) => wry::WebViewBuilder::new_with_web_context(context),
+            None => wry::WebViewBuilder::new(),
+        };
+        let builder = configure(builder);
         let report: events::Report = Rc::new(on_event);
         let builder = events::before_build(builder, &report);
         let builder = proxy::before_build(builder, proxy);
@@ -125,6 +136,7 @@ impl WebView {
             #[cfg(target_os = "linux")]
             _gtk: gtk,
             _hooks: hooks,
+            _context: context,
         })
     }
 

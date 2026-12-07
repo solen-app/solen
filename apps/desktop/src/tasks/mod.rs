@@ -86,6 +86,8 @@ pub struct Tasks {
     web_pages: u8,
     /// 新建任务默认保存到的目录
     folder: PathBuf,
+    /// 应用数据根目录（任务库、插件、更新与内置网页数据均在其下）
+    data_dir: PathBuf,
     notices: Vec<Notice>,
     next_notice: u64,
     quit: Quit,
@@ -115,6 +117,7 @@ impl Tasks {
         service: Service,
         mut events: Events,
         folder: PathBuf,
+        data_dir: PathBuf,
         web_pages: u8,
         handoffs: Result<Handoffs, String>,
         cx: &mut Context<Self>,
@@ -188,6 +191,7 @@ impl Tasks {
             rows,
             web_pages,
             folder,
+            data_dir,
             notices: Vec::new(),
             next_notice: 0,
             quit: Quit::Staying,
@@ -675,6 +679,11 @@ impl Tasks {
 
     pub fn folder(&self) -> &PathBuf {
         &self.folder
+    }
+
+    /// 应用数据根目录（任务库、插件与内置网页数据均在其下）。
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
     }
 
     /// 内置网页同时最多开几个（设置里的）。

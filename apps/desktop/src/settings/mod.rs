@@ -127,6 +127,8 @@ pub struct SettingsView {
     seeding_error: Option<String>,
     /// 第三方声明打不开的原因
     notices_error: Option<String>,
+    /// 数据目录打不开的原因
+    data_dir_error: Option<String>,
     updates: Entity<Updates>,
     /// 「自动检查更新」最近一次没存进去的原因
     updates_error: Option<String>,
@@ -249,6 +251,7 @@ impl SettingsView {
             upload_limit: settings.upload_limit,
             seeding_error: None,
             notices_error: None,
+            data_dir_error: None,
             updates,
             updates_error: None,
             _system: system,
@@ -332,7 +335,11 @@ impl Render for SettingsView {
             Section::Cloud => vec![self.render_pikpak(cx)],
             Section::Appearance => vec![self.render_theme(cx)],
             Section::Control => self.render_control(cx),
-            Section::About => vec![self.render_updates(cx), self.render_about(cx)],
+            Section::About => vec![
+                self.render_updates(cx),
+                self.render_data_dir(cx),
+                self.render_about(cx),
+            ],
         };
         let items = Section::ALL.map(|section| {
             nav_item(

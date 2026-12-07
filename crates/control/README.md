@@ -10,7 +10,7 @@
 solen --control-port 0    # 0 为由系统分配端口
 ```
 
-开启期间，应用数据目录的 `solen/control.json` 写着 `port`、`token` 与 `pid`，仅本人可读写，关闭时删除。数据目录：macOS 为 `~/Library/Application Support`，Linux 为 `~/.local/share`，Windows 为 `%APPDATA%`。
+开启期间，应用数据根目录下的 `control.json` 写着 `port`、`token` 与 `pid`，仅本人可读写，关闭时删除。数据根目录：macOS 为 `~/Library/Application Support/solen`，Linux 为 `~/.local/share/solen`，Windows 在程序旁存在 `data/` 时为 `<安装目录>\data`（安装包默认创建），否则为 `%LOCALAPPDATA%\solen`。
 
 1. 连接 `ws://127.0.0.1:<port>/v1`。带 `Origin` 头的连接（网页发起的）一律拒绝（403）。
 2. 服务端发通知 `hello`：`{ "protocol": 1, "version": "0.6.0" }`。`protocol` 只在不兼容时加一；字段与通知可能增加，认不出的应忽略。

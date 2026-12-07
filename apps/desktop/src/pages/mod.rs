@@ -14,6 +14,7 @@ mod tab;
 pub mod verdict;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -63,11 +64,22 @@ impl Drop for Reports {
 }
 
 /// 服务开网页的一端，应用运行期间一个。
-#[derive(Default)]
 pub struct Host {
     /// 开着的主窗口收命令的一端；窗口关掉后发不进去
     window: Mutex<Option<mpsc::UnboundedSender<Command>>>,
     next: AtomicU64,
+    /// 内置网页引擎的自定义用户数据目录（Windows 上放进应用数据根目录；macOS/Linux 用系统默认位置）
+    data_dir: Option<PathBuf>,
+}
+
+impl Host {
+    pub fn new(data_dir: Option<PathBuf>) -> Host {
+        Host {
+            window: Mutex::new(None),
+            next: AtomicU64::new(0),
+            data_dir,
+        }
+    }
 }
 
 impl PageHost for Host {
@@ -133,6 +145,7 @@ pub struct Pages {
     tabs: Vec<Tab>,
     /// 在屏幕上的网页：同时最多一个
     on_screen: Option<u64>,
+    data_dir: Option<PathBuf>,
     _relay: Subscription,
     _commands: Task<()>,
 }
@@ -168,6 +181,7 @@ impl Pages {
         Pages {
             tabs: Vec::new(),
             on_screen: None,
+            data_dir: host.data_dir.clone(),
             _relay: relay,
             _commands: receiving,
         }
@@ -191,10 +205,11 @@ impl Pages {
             proxy,
             reports,
         } = opening;
+        let data_dir = self.data_dir.clone();
         let built = WebRoute::get(cx)
             .update(cx, |route, _| route.acquire(&proxy))
             .and_then(|(lease, note)| {
-                let built = engine::build(&url, &lease.proxy, window, cx)?;
+                let built = engine::build(data_dir, &url, &lease.proxy, window, cx)?;
                 Ok((lease, note, built))
             });
         let (lease, note, built) = match built {
