@@ -17,7 +17,7 @@
 
 [Setup]
 ; 固定 AppId：注册表卸载键为 io.github.solen-app.solen_is1，与旧 NSIS 的 Uninstall\Solen、Uninstall\hs-dlx 互不冲突
-AppId={{io.github.solen-app.solen}}
+AppId=io.github.solen-app.solen
 AppName=Solen
 AppVersion={#AppVersion}
 AppVerName=Solen {#AppVersion}
@@ -237,18 +237,42 @@ end;
 
 function CanWriteToDirectory(const Dir: String): Boolean;
 var
+  Normalized: String;
   Ancestor: String;
+  ProbeDir: String;
   ProbeFile: String;
 begin
   Result := False;
-  Ancestor := FindExistingAncestor(Dir);
+  Normalized := RemoveBackslashUnlessRoot(Trim(Dir));
+  if Normalized = '' then
+    Exit;
+  if DirExists(Normalized) then
+  begin
+    ProbeFile := GenerateUniqueName(Normalized, '.tmp');
+    if SaveStringToFile(ProbeFile, 'ok', False) then
+    begin
+      DeleteFile(ProbeFile);
+      Result := True;
+    end;
+    Exit;
+  end;
+  { 目标目录尚未创建（如 C:\Solen）：Windows 根目录默认允许建文件夹但禁止直接建文件，
+    改在最近已存在父目录下探测创建子目录并在其内读写文件，避免误拦 }
+  Ancestor := FindExistingAncestor(Normalized);
   if Ancestor = '' then
     Exit;
-  ProbeFile := AddBackslash(Ancestor) + '.solen-install-probe-' + IntToStr(GetTickCount) + '.tmp';
-  if SaveStringToFile(ProbeFile, 'ok', False) then
-  begin
-    DeleteFile(ProbeFile);
-    Result := True;
+  ProbeDir := GenerateUniqueName(Ancestor, '.tmp');
+  if not CreateDir(ProbeDir) then
+    Exit;
+  try
+    ProbeFile := GenerateUniqueName(ProbeDir, '.tmp');
+    if SaveStringToFile(ProbeFile, 'ok', False) then
+    begin
+      DeleteFile(ProbeFile);
+      Result := True;
+    end;
+  finally
+    RemoveDir(ProbeDir);
   end;
 end;
 
@@ -283,6 +307,7 @@ var
   Ancestor: String;
   FreeBytes: Int64;
   TotalBytes: Int64;
+  IsInPlaceUpgrade: Boolean;
 begin
   Result := True;
   if CurPageID <> wpSelectDir then
@@ -295,15 +320,19 @@ begin
     Result := False;
     Exit;
   end;
-  Ancestor := FindExistingAncestor(TargetDir);
-  if (Ancestor <> '') and GetSpaceOnDisk64(Ancestor, FreeBytes, TotalBytes) then
+  { 静默原地升级或目标目录已有 solen.exe 时仅覆盖少量程序文件，不做 256 MiB 首次安装空间门槛拦截 }
+  IsInPlaceUpgrade := WizardSilent or FileExists(AddBackslash(TargetDir) + 'solen.exe');
+  if not IsInPlaceUpgrade then
   begin
-    if FreeBytes < MIN_FREE_BYTES then
+    Ancestor := FindExistingAncestor(TargetDir);
+    if (Ancestor <> '') and GetSpaceOnDisk64(Ancestor, FreeBytes, TotalBytes) then
     begin
-      if not WizardSilent then
+      if FreeBytes < MIN_FREE_BYTES then
+      begin
         SuppressibleMsgBox(CustomMessage('DiskSpaceLow'), mbError, MB_OK, IDOK);
-      Result := False;
-      Exit;
+        Result := False;
+        Exit;
+      end;
     end;
   end;
 end;
@@ -321,18 +350,21 @@ var
   OldDir: String;
   CurrentDir: String;
   MenuFolder: String;
+  ChangedDir: Boolean;
 begin
   OldDir := ReadNsisInstallDir(ProductName);
   if OldDir = '' then
     Exit;
 
-  { 删掉旧 NSIS 的卸载程序、旧二进制与旧快捷方式；不递归删目录，避免误删用户文件 }
+  CurrentDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  ChangedDir := CompareText(OldDir, CurrentDir) <> 0;
+
+  { 删掉旧 NSIS 的卸载程序、已迁出或改名的旧二进制与旧快捷方式；不递归删目录，避免误删用户文件 }
   DeleteFile(AddBackslash(OldDir) + 'uninstall.exe');
-  if not SameProduct then
-  begin
+  if (not SameProduct) or ChangedDir then
     DeleteFile(AddBackslash(OldDir) + BinaryName);
+  if (not SameProduct) or (ChangedDir and (not ShouldCreateDesktopIcon)) then
     DeleteFile(ExpandConstant('{userdesktop}\') + ProductName + '.lnk');
-  end;
 
   MenuFolder := ExpandConstant('{userprograms}\') + ProductName;
   DeleteFile(AddBackslash(MenuFolder) + ProductName + '.lnk');
@@ -340,8 +372,7 @@ begin
   if not SameProduct then
     DeleteFile(ExpandConstant('{userprograms}\') + ProductName + '.lnk');
 
-  CurrentDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
-  if CompareText(OldDir, CurrentDir) <> 0 then
+  if ChangedDir then
     RemoveDir(OldDir);
 
   RegDeleteKeyIncludingSubkeys(

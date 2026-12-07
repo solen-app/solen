@@ -353,15 +353,15 @@ pub fn sweep(dir: &Path) -> Result<(), String> {
 }
 
 /// 规整 Windows 安装目录以安全放进 Inno Setup 的 `/DIR="..."` 参数：
-/// 非盘符根路径去掉末尾的反斜杠，避免末尾 `\"` 被 Windows 命令行解析器误当成转义引号；
-/// 盘符根（如 `C:\`）加倍为 `C:\\`，在双引号内还原为 `C:\`。
+/// Inno Setup 自带的命令行解析器只认 `"` 作引号开关、不把 `\` 当作转义符，
+/// 因此盘符根（如 `D:\`）保持单反斜杠 `D:\`，非盘符根去掉末尾多余斜杠。
 #[cfg(any(target_os = "windows", test))]
 fn windows_dir_param(dir: &Path) -> String {
     let raw = dir.to_string_lossy();
     let trimmed = raw.trim_end_matches(['\\', '/']);
     let bytes = trimmed.as_bytes();
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        format!("{trimmed}\\\\")
+        format!("{trimmed}\\")
     } else {
         trimmed.to_owned()
     }
@@ -776,6 +776,6 @@ mod tests {
             windows_dir_param(Path::new(r"C:\Users\Alice\Solen\")),
             r"C:\Users\Alice\Solen"
         );
-        assert_eq!(windows_dir_param(Path::new(r"D:\")), r"D:\\");
+        assert_eq!(windows_dir_param(Path::new(r"D:\")), r"D:\");
     }
 }

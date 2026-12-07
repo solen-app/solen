@@ -48,7 +48,7 @@ def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
     text = wi.SCRIPT.read_text(encoding="utf-8")
     # 强制深色 + 日蚀底色 + 背景图 + 简繁英三语 + 当前用户免管理员 + 禁网络盘与 UNC
     for required in [
-        "AppId={{io.github.solen-app.solen}}",
+        "AppId=io.github.solen-app.solen",
         "OutputBaseFilename=solen_{#AppVersion}_x64-setup",
         "WizardStyle=modern dark hidebevels includetitlebar",
         "WizardBackColor=#04060A",
@@ -65,12 +65,15 @@ def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
         r'MessagesFile: "compiler:Languages\ChineseTraditional.isl"',
         'MessagesFile: "compiler:Default.isl"',
         'Name: "{app}\\data"',
+        "GenerateUniqueName(",
+        "CreateDir(ProbeDir)",
         "HasCommandLineSwitch('/NS')",
         "MB_YESNO or MB_DEFBUTTON2",
         "CleanupLegacyNsis('Solen', 'solen.exe', True)",
         "CleanupLegacyNsis('hs-dlx', 'hs-dlx.exe', False)",
     ]:
         assert required in text, f"solen.iss 缺少必要配置：{required}"
+    assert "GetTickCount" not in text, "solen.iss 不得调用未声明的外部函数 GetTickCount"
 
 
 def test_installer_background_png_dimensions() -> None:

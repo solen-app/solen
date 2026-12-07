@@ -141,15 +141,15 @@ fn resolve_windows_with(
             notice: None,
         });
     };
-    // 旧目录若正被另一个运行中的实例锁着，不动文件，直接交回旧目录让 Store::open 走单实例转交
-    if is_store_locked(&legacy.join("tasks.sqlite")) {
+    // 迁移全程持有旧目录锁，避免并发启动的两个实例互相抢搬或干扰已运行的旧实例
+    let Some(legacy_lock) = acquire_legacy_lock(&legacy.join("tasks.sqlite")) else {
         return Some(DataDir {
             root: legacy,
             portable: false,
             notice: None,
         });
-    }
-    match migrate_directory(&legacy, &target, mode) {
+    };
+    match migrate_directory(&legacy, &target, legacy_lock, mode) {
         Ok(cleanup_warning) => Some(DataDir {
             root: target,
             portable,
@@ -175,29 +175,41 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// 检查 `store_path` 旁的 `.lock` 是否正被其他进程排他锁定。
-fn is_store_locked(store_path: &Path) -> bool {
+/// 以非阻塞排他锁占用 `store_path` 旁的 `.lock`，供迁移全程持有。
+/// 锁已被其他实例占用，或打开/加锁遇到共享冲突、权限错误时一律返回 `None`（不做迁移）。
+fn acquire_legacy_lock(store_path: &Path) -> Option<File> {
     let mut lock_path = store_path.as_os_str().to_owned();
     lock_path.push(".lock");
     let lock_path = PathBuf::from(lock_path);
-    if !lock_path.exists() {
-        return false;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(TryLockError::WouldBlock | TryLockError::Error(_)) => None,
     }
-    let Ok(file) = File::options().read(true).write(true).open(&lock_path) else {
-        return false;
-    };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
-/// 将 `src` 目录中的全部有效条目搬入 `dst`：
+/// 将 `src` 目录中的全部有效条目搬入 `dst`（调用期间持续持有 `legacy_lock`）：
 /// - 跳过旧锁文件与单实例地址文件；
-/// - 非数据库文件先搬，`tasks.sqlite` 及其 WAL/SHM/journal 最后搬；
-/// - 若任意一步失败则回滚已搬入 `dst` 的条目，确保 `src` 完整无损；
-/// - 成功时返回旧目录清理告警（若有）。
-fn migrate_directory(src: &Path, dst: &Path, mode: MoveMode) -> Result<Option<String>, String> {
+/// - 搬迁顺序：普通条目 → SQLite 附属文件（`-wal`/`-shm`/`-journal`）→ 主库 `tasks.sqlite`（作为最后提交点，
+///   确保不会出现主库已入新目录而 WAL 留在旧目录的分裂状态）；
+/// - 任意一步失败则回滚已搬入 `dst` 的条目（回滚失败的项如实拼入错误说明），确保不静默吞错；
+/// - 全部条目在 `dst` 就位后释放锁并清理源目录，返回旧目录清理告警（若有）。
+fn migrate_directory(
+    src: &Path,
+    dst: &Path,
+    legacy_lock: File,
+    mode: MoveMode,
+) -> Result<Option<String>, String> {
     fs::create_dir_all(dst).map_err(|error| format!("无法创建目标目录：{error}"))?;
     let mut regular = Vec::new();
-    let mut database = Vec::new();
+    let mut db_sidecars = Vec::new();
+    let mut main_db = None;
     for entry in fs::read_dir(src).map_err(|error| format!("无法读取旧目录：{error}"))? {
         let entry = entry.map_err(|error| format!("无法遍历旧目录：{error}"))?;
         let name = entry.file_name();
@@ -208,20 +220,27 @@ fn migrate_directory(src: &Path, dst: &Path, mode: MoveMode) -> Result<Option<St
         ) {
             continue;
         }
-        if matches!(
+        if name_str == "tasks.sqlite" {
+            main_db = Some(name);
+        } else if matches!(
             name_str.as_ref(),
-            "tasks.sqlite" | "tasks.sqlite-wal" | "tasks.sqlite-shm" | "tasks.sqlite-journal"
+            "tasks.sqlite-wal" | "tasks.sqlite-shm" | "tasks.sqlite-journal"
         ) {
-            database.push(name);
+            db_sidecars.push(name);
         } else {
             regular.push(name);
         }
     }
     regular.sort();
-    database.sort();
-    let entries: Vec<_> = regular.into_iter().chain(database).collect();
+    db_sidecars.sort();
+    let entries: Vec<_> = regular
+        .into_iter()
+        .chain(db_sidecars)
+        .chain(main_db)
+        .collect();
     for name in &entries {
-        if dst.join(name).exists() {
+        // 使用 symlink_metadata 识别包含悬空符号链接在内的任意已存在条目
+        if fs::symlink_metadata(dst.join(name)).is_ok() {
             return Err(format!("目标目录已存在 {}", name.to_string_lossy()));
         }
     }
@@ -233,13 +252,21 @@ fn migrate_directory(src: &Path, dst: &Path, mode: MoveMode) -> Result<Option<St
         match move_entry(&from, &to, mode) {
             Ok(copied) => moved.push((from, to, copied)),
             Err(error) => {
-                rollback_moved(&moved);
-                return Err(format!("迁移 {} 失败：{error}", name.to_string_lossy()));
+                let rollback_errors = rollback_moved(&moved);
+                if rollback_errors.is_empty() {
+                    return Err(format!("迁移 {} 失败：{error}", name.to_string_lossy()));
+                }
+                return Err(format!(
+                    "迁移 {} 失败：{error}；且回滚未完全成功：{}",
+                    name.to_string_lossy(),
+                    rollback_errors.join("、")
+                ));
             }
         }
     }
 
-    // 全部条目已在目标目录就位且校验完毕：删除跨盘复制留下的源条目与可忽略运行时文件
+    // 全部条目已在目标目录就位且校验完毕：先释放旧目录锁，再删除跨盘复制源条目与可忽略运行时文件
+    drop(legacy_lock);
     let mut leftovers = Vec::new();
     for (from, _, copied) in &moved {
         if *copied && let Err(error) = remove_entry(from) {
@@ -328,14 +355,19 @@ fn copy_and_verify(from: &Path, to: &Path) -> Result<(), String> {
     Err("不支持迁移特殊文件".to_owned())
 }
 
-fn rollback_moved(moved: &[(PathBuf, PathBuf, bool)]) {
+fn rollback_moved(moved: &[(PathBuf, PathBuf, bool)]) -> Vec<String> {
+    let mut errors = Vec::new();
     for (from, to, copied) in moved.iter().rev() {
-        if *copied {
-            let _cleaned = remove_entry(to);
+        let result = if *copied {
+            remove_entry(to)
         } else {
-            let _restored = fs::rename(to, from);
+            fs::rename(to, from)
+        };
+        if let Err(error) = result {
+            errors.push(format!("{}（{error}）", to.display()));
         }
     }
+    errors
 }
 
 fn remove_entry(path: &Path) -> io::Result<()> {
@@ -547,6 +579,69 @@ mod tests {
         assert!(!portable.join("tasks.sqlite").exists());
 
         drop(lock);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn windows_migrates_wal_sidecars_with_database_and_rolls_back_on_error() {
+        let root = temp_dir("wal-and-rollback");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("solen");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"main-db").unwrap();
+        fs::write(legacy.join("tasks.sqlite-wal"), b"wal-bytes").unwrap();
+        fs::write(legacy.join("tasks.sqlite-shm"), b"shm-bytes").unwrap();
+
+        let resolved = resolve_windows_with(
+            Some(&exe_dir),
+            Some(&root.join("local")),
+            Some(&roaming),
+            MoveMode::ForceCopy,
+        )
+        .unwrap();
+        assert_eq!(resolved.root, portable);
+        assert!(resolved.notice.is_none());
+        assert_eq!(fs::read(portable.join("tasks.sqlite")).unwrap(), b"main-db");
+        assert_eq!(
+            fs::read(portable.join("tasks.sqlite-wal")).unwrap(),
+            b"wal-bytes"
+        );
+        assert_eq!(
+            fs::read(portable.join("tasks.sqlite-shm")).unwrap(),
+            b"shm-bytes"
+        );
+        assert!(!legacy.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_migration_detects_dangling_symlink_conflict_in_target() {
+        let root = temp_dir("dangling-symlink");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("hs-dlx");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(legacy.join("plugins")).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"keep").unwrap();
+        std::os::unix::fs::symlink(root.join("missing-target"), portable.join("plugins")).unwrap();
+
+        let resolved =
+            resolve_windows(Some(&exe_dir), Some(&root.join("local")), Some(&roaming)).unwrap();
+        assert_eq!(resolved.root, legacy);
+        assert!(
+            resolved
+                .notice
+                .as_deref()
+                .is_some_and(|text| text.contains("plugins"))
+        );
+        assert_eq!(fs::read(legacy.join("tasks.sqlite")).unwrap(), b"keep");
+
         fs::remove_dir_all(&root).unwrap();
     }
 }
