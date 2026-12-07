@@ -157,6 +157,13 @@ impl Index {
                         "渠道 {channel} 的 SHA-256 不合法"
                     ))));
                 }
+                for (target, wheels) in &release.wheels {
+                    if release.size.checked_add(wheels.size).is_none() {
+                        return Err(at(ManifestError(format!(
+                            "渠道 {channel} 在 {target} 上的包与依赖大小总和超出范围"
+                        ))));
+                    }
+                }
             }
             validate_claim_rules(&listing.claims, &listing.permissions, &listing.ops)
                 .map_err(at)?;
@@ -223,11 +230,16 @@ mod tests {
 
     #[test]
     fn bad_listings_are_refused() {
-        let mutations: [fn(&mut serde_json::Value); 4] = [
+        let mutations: [fn(&mut serde_json::Value); 5] = [
             |l| l["default_channel"] = "nightly".into(),
             |l| l["channels"]["stable"]["url"] = "http://h/x.zip".into(),
             |l| l["channels"]["stable"]["sha256"] = "zz".into(),
             |l| l["claims"] = serde_json::json!([{ "any_host": true, "pattern": "x" }]),
+            |l| {
+                l["channels"]["stable"]["size"] = serde_json::json!(u64::MAX);
+                l["channels"]["stable"]["wheels"] =
+                    serde_json::json!({ "aarch64-apple-darwin": { "count": 1, "size": 10 } });
+            },
         ];
         for mutate in mutations {
             let mut bad = listing();

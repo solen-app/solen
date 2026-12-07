@@ -615,6 +615,18 @@ impl ClaimIndex {
             })
             .collect()
     }
+
+    /// 插件 `plugin_id` 在本索引中是否按主机模式完整覆盖 `target`（不含 `any_host` 规则）。
+    pub fn covers_pattern(&self, target: &HostPattern, plugin_id: &str) -> bool {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .is_some_and(|plugin| {
+                plugin.rules.iter().any(|rule| {
+                    !rule.any_host && rule.hosts.iter().any(|h| pattern_covers(h, target))
+                })
+            })
+    }
 }
 
 /// 模式 `superset` 是否完整覆盖 `subset` 的全部主机。

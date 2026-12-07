@@ -510,8 +510,10 @@ impl Home {
         let wheels = staged.wheels()?;
         let site = staged.dir.join("site");
         if !wheels.is_empty() {
-            let total: u64 = wheels.iter().map(|wheel| wheel.size).sum();
-            let mut done = 0;
+            let total: u64 = wheels
+                .iter()
+                .fold(0u64, |acc, wheel| acc.saturating_add(wheel.size));
+            let mut done: u64 = 0;
             let mut files = Vec::with_capacity(wheels.len());
             for wheel in &wheels {
                 let file = self
@@ -522,7 +524,7 @@ impl Home {
                 let report = |bytes: u64, _total: Option<u64>| {
                     progress(InstallProgress {
                         stage: InstallStage::Dependencies,
-                        bytes: done + bytes,
+                        bytes: done.saturating_add(bytes),
                         total: Some(total),
                     });
                 };
@@ -535,7 +537,7 @@ impl Home {
                     what: &wheel.filename,
                 };
                 self.fetch_checked(fetch, download, &report, cancel).await?;
-                done += wheel.size;
+                done = done.saturating_add(wheel.size);
                 files.push(file);
             }
             progress(InstallProgress::at(InstallStage::Setup));

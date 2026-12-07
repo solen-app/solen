@@ -61,6 +61,7 @@ impl Lock {
     pub fn parse(text: &str) -> Result<Lock, ManifestError> {
         let groups: BTreeMap<String, Vec<Wheel>> = serde_json::from_str(text)
             .map_err(|error| ManifestError(format!("{LOCK_FILE} 解析失败：{error}")))?;
+        let mut total_size: u64 = 0;
         for wheel in groups.values().flatten() {
             let named = !wheel.filename.is_empty()
                 && !wheel.filename.contains(['/', '\\'])
@@ -84,6 +85,9 @@ impl Lock {
                     wheel.filename
                 )));
             }
+            total_size = total_size
+                .checked_add(wheel.size)
+                .ok_or_else(|| ManifestError(format!("{LOCK_FILE} 中的依赖大小总和超出范围")))?;
         }
         Ok(Lock { groups })
     }
@@ -179,5 +183,9 @@ mod tests {
             let text = serde_json::json!({ "any": [bad] }).to_string();
             assert!(Lock::parse(&text).is_err(), "{text}");
         }
+        let mut huge = wheel("a.whl", "https://h/a.whl", &sha);
+        huge["size"] = serde_json::json!(u64::MAX);
+        let overflow = serde_json::json!({ "any": [huge.clone(), huge] }).to_string();
+        assert!(Lock::parse(&overflow).is_err());
     }
 }

@@ -167,6 +167,8 @@ struct ActiveJob {
     cancel: CancellationToken,
     /// 开始前的状态（取消时回到它）
     before: PluginState,
+    /// 任务协程完全退出（不再读写磁盘与内存注册表）时置为 true
+    done: watch::Receiver<bool>,
 }
 
 /// 一个插件在内存里的样子。
@@ -202,6 +204,8 @@ struct Registry {
     sites: BTreeMap<String, String>,
     claims: Arc<ClaimIndex>,
     index: Option<(Instant, Arc<IndexView>)>,
+    /// 正在异步清理磁盘目录的已卸载插件：同一编号再次安装或换版本前须等它删完
+    removing: BTreeMap<String, watch::Receiver<bool>>,
 }
 
 impl Registry {
@@ -260,13 +264,23 @@ impl Registry {
             let key = overlap.pattern.as_pattern_str();
             let candidate =
                 |id: Option<&String>| id.filter(|id| overlap.plugins.contains(id)).cloned();
+            let same_candidates = overlap
+                .plugins
+                .iter()
+                .all(|id| self.claims.covers_pattern(&overlap.pattern, id));
             let pick = candidate(chosen.get(&key))
                 .or_else(|| candidate(self.sites.get(&key)))
+                .or_else(|| {
+                    same_candidates
+                        .then(|| candidate(parent_site(&self.sites, &overlap.pattern)))
+                        .flatten()
+                })
                 .or_else(|| {
                     favored
                         .map(str::to_owned)
                         .filter(|id| overlap.plugins.contains(id))
                 })
+                .or_else(|| candidate(parent_site(&self.sites, &overlap.pattern)))
                 .or_else(|| overlap.plugins.first().cloned())
                 .expect("重合的主机至少有两个候选");
             sites.insert(key, pick);
@@ -359,6 +373,7 @@ impl Plugins {
             sites,
             claims: Arc::new(ClaimIndex::empty()),
             index: None,
+            removing: BTreeMap::new(),
         };
         let claims = registry.claims_of(None);
         // 启动时不改存储：记录对不上（之前的版本写的、或读不出的插件不再参与）时照现有的建，粘贴到那些主机时报出
@@ -723,7 +738,7 @@ impl Shared {
             permissions: listing.permissions.clone(),
             isolation: Isolation::of(&listing.permissions),
             follow: listing.follow.clone(),
-            size: release.map(|release| release.size + wheels),
+            size: release.map(|release| release.size.saturating_add(wheels)),
             state,
         }
     }
@@ -926,8 +941,9 @@ impl Shared {
             return Err(Error::Closed);
         }
         let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
         let job_id = self.plugins.job_ids.fetch_add(1, Ordering::Relaxed);
-        {
+        let wait_removed = {
             let mut registry = lock(&self.plugins.registry);
             if let Job::Rollback = job {
                 let entry = registry
@@ -938,6 +954,14 @@ impl Shared {
                     return Err(Error::InvalidInput(format!("插件 {id} 没有可换回的上一版")));
                 }
             }
+            let wait_removed = match registry.removing.get(id) {
+                Some(rx) if *rx.borrow() => {
+                    registry.removing.remove(id);
+                    None
+                }
+                Some(rx) => Some(rx.clone()),
+                None => None,
+            };
             let entry = registry
                 .entries
                 .entry(id.to_owned())
@@ -964,29 +988,40 @@ impl Shared {
                 id: job_id,
                 cancel: cancel.clone(),
                 before,
+                done: done_rx,
             });
-        }
+            wait_removed
+        };
         self.plugin_changed(id);
         let (shared, id) = (self.clone(), id.to_owned());
         let _entered = self.runtime.enter();
         self.tracker.spawn(async move {
             let _not_sweeping = shared.plugins.sweeping.read().await;
-            let done = match job {
-                Job::Install {
-                    from,
-                    accept,
-                    again,
-                } => {
-                    let spec = InstallSpec {
+            tokio::select! {
+                () = wait_done(wait_removed) => {}
+                () = cancel.cancelled() => {}
+            }
+            let done = if cancel.is_cancelled() {
+                Err(InstallError::Cancelled.into())
+            } else {
+                match job {
+                    Job::Install {
                         from,
                         accept,
                         again,
-                    };
-                    shared.install(&id, job_id, spec, &cancel).await
+                    } => {
+                        let spec = InstallSpec {
+                            from,
+                            accept,
+                            again,
+                        };
+                        shared.install(&id, job_id, spec, &cancel).await
+                    }
+                    Job::Rollback => shared.roll_back(&id, job_id, &cancel).await,
                 }
-                Job::Rollback => shared.roll_back(&id, job_id, &cancel).await,
             };
             shared.finish_job(&id, job_id, done, &cancel);
+            let _ = done_tx.send(true);
         });
         Ok(())
     }
@@ -1759,10 +1794,21 @@ fn available(registry: &Registry, id: &str, index: &Index) -> Option<Available> 
         .iter()
         .any(|permission| !granted.contains(permission));
     // 新版的认领与已启用的别的插件新出现的重合（索引里的认领是默认渠道那一版的）
-    let claims = registry.claims_of(Some((id, Some(listing.claims.as_slice()))));
-    let overlapping = ClaimIndex::build(&claims, registry.sites.clone())
-        .map(|index| index.check_invariants().is_err())
-        .unwrap_or(true);
+    let overlapping = if row.enabled {
+        let claims = registry.claims_of(Some((id, Some(listing.claims.as_slice()))));
+        match ClaimIndex::build(&claims, registry.sites.clone()) {
+            Ok(next) => {
+                next.check_invariants().is_err()
+                    || next.overlaps().iter().any(|overlap| {
+                        overlap.plugins.iter().any(|candidate| candidate == id)
+                            && !registry.claims.covers_pattern(&overlap.pattern, id)
+                    })
+            }
+            Err(_) => true,
+        }
+    } else {
+        false
+    };
     Some(Available {
         version: release.version.clone(),
         confirm: more || overlapping,
@@ -1972,44 +2018,62 @@ impl Handle {
 
     /// 卸载插件 `id`：删掉记录、指向它的重合主机的记录与它的各版本、数据目录；在装的随之取消。
     pub fn uninstall_plugin(&self, id: &str) -> Result<(), Error> {
-        let had_row = {
-            let registry = lock(&self.shared.plugins.registry);
-            registry
+        let (done_tx, done_rx) = watch::channel(false);
+        let (old_runner, cancelled_job, prev_removing, other_changed) = {
+            let mut store = lock(&self.shared.store);
+            let mut registry = lock(&self.shared.plugins.registry);
+            let had_row = registry
                 .entries
                 .get(id)
                 .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?
                 .row
-                .is_some()
-        };
-        let old_runner = if had_row {
-            self.shared
-                .change_plugins(id, &BTreeMap::new(), None, |row| {
-                    *row = None;
-                    Ok(())
-                })?
-        } else {
-            // 还没装上（在装或没装成）：只在内存里
-            let removed = lock(&self.shared.plugins.registry).entries.remove(id);
-            if let Some(mut entry) = removed {
-                if let Some(job) = entry.job {
-                    job.cancel.cancel();
-                }
-                entry.runner.take()
+                .is_some();
+            let other_changed = if had_row {
+                let claims = registry.claims_of(Some((id, None)));
+                let (sites, index) = registry.plan_sites(&claims, &BTreeMap::new(), None)?;
+                self.shared.write_in(&mut store, |tx| {
+                    store::delete_plugin(tx, id)?;
+                    store::set_site_plugins(tx, &sites)
+                })?;
+                registry.sites = sites;
+                registry.claims = Arc::new(index);
+                true
             } else {
-                None
-            }
+                false
+            };
+            let mut entry = registry.entries.remove(id).expect("上面取到过");
+            let cancelled_job = entry.job.take().map(|job| {
+                job.cancel.cancel();
+                job.done
+            });
+            let old_runner = entry.runner.take();
+            let other_changed = if other_changed {
+                registry.refresh_updates()
+            } else {
+                Vec::new()
+            };
+            let prev_removing = registry.removing.insert(id.to_owned(), done_rx);
+            (old_runner, cancelled_job, prev_removing, other_changed)
         };
+        for other in other_changed {
+            if other != id {
+                self.shared.plugin_changed(&other);
+            }
+        }
+        self.shared.plugin_changed(id);
         let (shared, id) = (self.shared.clone(), id.to_owned());
         let _entered = self.runtime().enter();
         self.shared.tracker.spawn(async move {
             let _not_sweeping = shared.plugins.sweeping.read().await;
+            wait_done(prev_removing).await;
+            wait_done(cancelled_job).await;
             if let Some(runner) = old_runner {
                 runner.wait_idle().await;
                 runner.stop_workers().await;
                 drop(runner);
             }
             shared.plugins.home.remove(&id).await;
-            shared.plugin_changed(&id);
+            let _ = done_tx.send(true);
         });
         Ok(())
     }
@@ -2334,11 +2398,43 @@ fn staged_inspection(
         isolation: manifest.isolation(),
         dependencies: Some((
             wheels.len() as u64,
-            wheels.iter().map(|wheel| wheel.size).sum(),
+            wheels
+                .iter()
+                .fold(0u64, |acc, wheel| acc.saturating_add(wheel.size)),
         )),
         overlaps: Vec::new(),
         installed,
     })
+}
+
+/// 在 `sites` 中查找覆盖 `pattern` 的最近一级父域通配记录（`*.父域`）。
+fn parent_site<'a>(
+    sites: &'a BTreeMap<String, String>,
+    pattern: &HostPattern,
+) -> Option<&'a String> {
+    let mut rest = match pattern {
+        HostPattern::Exact(host) => host.as_str(),
+        HostPattern::Subdomains(domain) => domain.as_str(),
+    };
+    while let Some((_, parent)) = rest.split_once('.') {
+        if let Some(plugin) = sites.get(&format!("*.{parent}")) {
+            return Some(plugin);
+        }
+        rest = parent;
+    }
+    None
+}
+
+/// 等待前序任务或目录清理结束（发送端已释放视为结束）。
+async fn wait_done(rx: Option<watch::Receiver<bool>>) {
+    let Some(mut rx) = rx else {
+        return;
+    };
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 /// 插件编号的写法（清单的规则）；不合时报 [`Error::InvalidInput`]。

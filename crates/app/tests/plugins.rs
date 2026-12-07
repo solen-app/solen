@@ -1087,20 +1087,96 @@ if __name__ == "__main__":
         "用户主动停用的插件不得把『安装并重试』当作主操作"
     );
 
-    // 卸载 repo-vid：插件记录与 data/state.db 一并彻底删除
+    // 仓库中的 repo-vid 新版 3.0.0 新增认领已有通配重合（*.shared.test -> w1）下的子域 vip.shared.test：必须标为 confirm = true
+    let w1 = write_claims_plugin(
+        &dir,
+        "w1",
+        "1.0.0",
+        &["*.shared.test"],
+        "http://127.0.0.1:9/x",
+    );
+    let w2 = write_claims_plugin(
+        &dir,
+        "w2",
+        "1.0.0",
+        &["*.shared.test"],
+        "http://127.0.0.1:9/x",
+    );
+    service
+        .install_plugin("w1", InstallFrom::Local(w1), Accept::default())
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "w1");
+    service
+        .install_plugin(
+            "w2",
+            InstallFrom::Local(w2),
+            Accept {
+                permissions: Vec::new(),
+                sites: BTreeMap::from([("*.shared.test".to_owned(), "w1".to_owned())]),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "w2");
+    let mut idx_v3: serde_json::Value = serde_json::from_str(&build_index(
+        "3.0.0",
+        "/pkg/v21.zip",
+        v21_bytes.len(),
+        &v21_sha,
+    ))
+    .unwrap();
+    idx_v3["plugins"][0]["claims"] =
+        serde_json::json!([{ "hosts": ["repovid.test", "vip.shared.test"] }]);
+    *index_doc.lock().unwrap() = idx_v3.to_string();
+    rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    let v3_avail = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "repo-vid")
+        .unwrap()
+        .update
+        .expect("应检测到 3.0.0 新版");
+    assert_eq!(v3_avail.version, "3.0.0");
+    assert!(
+        v3_avail.confirm,
+        "新介入已有父域重合的子域时必须要求用户确认"
+    );
+
+    // 卸载 repo-vid 并立即原地重装同一编号：后台删目录不会误删紧随其后的新装版本，旧 data/state.db 已被清理
     let data_file = dir.join("plugins/installed/repo-vid/data/state.db");
     assert!(data_file.is_file());
     service.uninstall_plugin("repo-vid").unwrap();
-    rt.block_on(async {
-        loop {
-            if let Some(Event::Plugin { id }) = events.recv().await
-                && id == "repo-vid"
-                && !service.plugins().iter().any(|p| p.id == "repo-vid")
-            {
-                break;
-            }
-        }
-    });
+    assert!(!service.plugins().iter().any(|p| p.id == "repo-vid"));
+    service
+        .install_plugin(
+            "repo-vid",
+            InstallFrom::Repo {
+                id: "repo-vid".to_owned(),
+                channel: Some("stable".to_owned()),
+            },
+            Accept {
+                permissions: vec![Permission::BrowserCookies],
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let reinstalled = wait_plugin_settled(&rt, &service, &mut events, "repo-vid");
+    assert_eq!(reinstalled.state, PluginState::Ready);
+    assert_eq!(reinstalled.version.as_deref(), Some("1.0.0"));
+    assert!(
+        !data_file.exists(),
+        "前序卸载应在新版本就位前清掉旧 data/state.db"
+    );
+    let t_re = paste_one(
+        &rt,
+        &service,
+        "https://repovid.test/v/after-reinstall",
+        &out_dir,
+    );
+    assert_eq!(rt.block_on(wait_ended(&mut events, t_re)), Status::Done);
+
+    // 再次卸载并关闭服务后，磁盘上的 installed/repo-vid 完全不存在
+    service.uninstall_plugin("repo-vid").unwrap();
+    service.close().unwrap();
     assert!(!dir.join("plugins/installed/repo-vid").exists());
 }
 
@@ -1292,6 +1368,26 @@ fn three_plugins_overlapping_exact_and_wildcard_hosts_preserve_site_plugin_invar
     assert_eq!(
         route_of(&service, &mut events, "https://sub.multi.test/5"),
         "p1"
+    );
+
+    // 用户将 *.multi.test 指定给 p1 后，p2 更新为 2.1.0 细分 vip.multi.test：候选集未引入新插件，继承父域 *.multi.test -> p1 的用户选择，不被 p2 篡改
+    service.set_site_plugin("*.multi.test", "p1").unwrap();
+    let p2_v21 = write_claims_plugin(
+        &dir,
+        "p2",
+        "2.1.0",
+        &["vip.multi.test", "*.multi.test"],
+        &stream_url,
+    );
+    service
+        .install_plugin("p2", InstallFrom::Local(p2_v21), Accept::default())
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "p2");
+    check_invariant(&service);
+    assert_eq!(
+        route_of(&service, &mut events, "https://vip.multi.test/1"),
+        "p1",
+        "既有候选细分同域子规则时必须继承父域通配 *.multi.test -> p1 的用户选择"
     );
 
     // 依次卸载 p1、p3，最后只剩 p2，重合主机全部消退为空

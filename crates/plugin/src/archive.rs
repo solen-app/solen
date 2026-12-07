@@ -2,7 +2,7 @@
 //! （zip）与本地目录的复制。解包与复制只放普通文件与目录：绝对路径、`..`、链接与别的特殊文件一律拒绝。
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -161,20 +161,32 @@ pub(crate) fn unpack_zip(archive: &Path, into: &Path) -> Result<(), UnpackError>
                 }
             })?;
         let left = UNPACKED_LIMIT - written;
-        // 多读一个字节看是不是超了：条目头里写的大小不可信
-        let copied =
-            std::io::copy(&mut (&mut entry).take(left + 1), &mut out).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::InvalidData {
-                    UnpackError::Content(format!("条目 {name:?} 解不开：{error}"))
+        // 多读一个字节看是不是超了：条目头里写的大小不可信；解压读错与目标写盘错分开归类（flate2 对损坏/截断的
+        // Deflate 流报 InvalidInput / UnexpectedEof，只有底层携带系统错误码才算磁盘故障）
+        let mut limited = (&mut entry).take(left + 1);
+        let mut copied: u64 = 0;
+        let mut buf = [0u8; 64 << 10];
+        loop {
+            let read = limited.read(&mut buf).map_err(|error| {
+                let (described, os) = chain(&error);
+                if os {
+                    UnpackError::Disk(format!("{}：{described}", archive.display()))
                 } else {
-                    disk(&target, &error)
+                    UnpackError::Content(format!("条目 {name:?} 解不开：{described}"))
                 }
             })?;
-        if copied > left {
-            return Err(UnpackError::Content(format!(
-                "解开后超过 {} MiB",
-                UNPACKED_LIMIT >> 20
-            )));
+            if read == 0 {
+                break;
+            }
+            copied += read as u64;
+            if copied > left {
+                return Err(UnpackError::Content(format!(
+                    "解开后超过 {} MiB",
+                    UNPACKED_LIMIT >> 20
+                )));
+            }
+            out.write_all(&buf[..read])
+                .map_err(|error| disk(&target, &error))?;
         }
         written += copied;
     }
@@ -257,8 +269,6 @@ fn chain(error: &std::io::Error) -> (String, bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
@@ -402,6 +412,20 @@ mod tests {
         std::fs::create_dir(&into).unwrap();
         assert!(matches!(
             unpack_zip(&not_zip, &into),
+            Err(UnpackError::Content(_))
+        ));
+
+        // 中心目录合法但条目 Deflate 比特流损坏：归为包内容错误而非本机磁盘错误
+        let mut corrupted_bytes = std::fs::read(&good).unwrap();
+        let data_offset = 30 + "plugin.json".len();
+        corrupted_bytes[data_offset] = 0xff;
+        corrupted_bytes[data_offset + 1] = 0xff;
+        let corrupt_deflate = dir.join("corrupt-deflate.zip");
+        std::fs::write(&corrupt_deflate, corrupted_bytes).unwrap();
+        let corrupt_into = dir.join("corrupt-deflate-out");
+        std::fs::create_dir(&corrupt_into).unwrap();
+        assert!(matches!(
+            unpack_zip(&corrupt_deflate, &corrupt_into),
             Err(UnpackError::Content(_))
         ));
     }
