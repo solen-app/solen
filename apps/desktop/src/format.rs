@@ -86,8 +86,11 @@ pub fn variant(v: &VariantInfo) -> String {
     }
 }
 
-/// 路径：在主目录 `home` 下的写成 `~/…`。
+/// 路径：在 Unix 上把主目录 `home` 下的路径写成 `~/…`，Windows 上保留完整原生路径。
 pub fn path(path: &Path, home: Option<&Path>) -> String {
+    if cfg!(windows) {
+        return path.display().to_string();
+    }
     match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
@@ -358,10 +361,19 @@ mod tests {
 
     #[test]
     fn paths_under_home_are_shortened() {
-        let home = Path::new("/Users/a");
-        assert_eq!(path(Path::new("/Users/a/Movies"), Some(home)), "~/Movies");
-        assert_eq!(path(Path::new("/Users/a"), Some(home)), "~");
-        assert_eq!(path(Path::new("/Volumes/x"), Some(home)), "/Volumes/x");
-        assert_eq!(path(Path::new("/Users/a/Movies"), None), "/Users/a/Movies");
+        if cfg!(windows) {
+            let home = Path::new(r"C:\Users\a");
+            assert_eq!(
+                path(Path::new(r"C:\Users\a\Solen\data"), Some(home)),
+                r"C:\Users\a\Solen\data"
+            );
+            assert_eq!(path(Path::new(r"D:\Videos"), Some(home)), r"D:\Videos");
+        } else {
+            let home = Path::new("/Users/a");
+            assert_eq!(path(Path::new("/Users/a/Movies"), Some(home)), "~/Movies");
+            assert_eq!(path(Path::new("/Users/a"), Some(home)), "~");
+            assert_eq!(path(Path::new("/Volumes/x"), Some(home)), "/Volumes/x");
+            assert_eq!(path(Path::new("/Users/a/Movies"), None), "/Users/a/Movies");
+        }
     }
 }
