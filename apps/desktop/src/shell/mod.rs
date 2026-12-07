@@ -361,6 +361,11 @@ impl Shell {
             unix: crate::clock::unix_now(),
             home: self.home.as_deref(),
             pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
+            plugin_installable: row
+                .task
+                .spec
+                .web()
+                .is_some_and(|web| tasks.service().can_install_for_task(&web.plugin)),
             seeding: self
                 .configured
                 .as_ref()

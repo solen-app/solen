@@ -144,6 +144,8 @@ pub struct Around<'a> {
     pub home: Option<&'a Path>,
     /// PikPak 登录着
     pub pikpak: bool,
+    /// 定下的网页视频任务所需的插件此刻可安装或重装
+    pub plugin_installable: bool,
     /// 设置里的做种条件；读不出设置时为 None
     pub seeding: Option<Seeding>,
 }
@@ -188,7 +190,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         Status::Done => done::scene(row, around),
     };
     if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) && offer(row).is_none() {
-        scene.acts = planned(row);
+        scene.acts = planned(row, around.plugin_installable);
     }
     if row.discarding {
         scene.readout.state = "放弃中".into();
@@ -263,6 +265,7 @@ mod testing {
             unix: 0,
             home: None,
             pikpak: false,
+            plugin_installable: false,
             seeding: Some(Seeding::default()),
         }
     }

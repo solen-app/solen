@@ -714,7 +714,7 @@ fn step_text(step: &Step) -> String {
     match step {
         Step::Identifying => "正在识别地址".to_owned(),
         Step::Resolving { .. } => "正在解析网页".to_owned(),
-        Step::Installing(_) => "正在安装 yt-dlp".to_owned(),
+        Step::Installing { name, .. } => format!("正在安装 {name}"),
         Step::Metadata(progress) => format!("正在获取种子信息 · {} 个节点", progress.peers),
         Step::PageQueued { ahead: 0, .. } => "等待网页".to_owned(),
         Step::PageQueued { ahead, .. } => format!("等待网页 · 前面 {ahead} 个"),
@@ -750,7 +750,8 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         (Ask::Page(PageAsk::Challenge), _) => "网站要求人机验证".to_owned(),
         (Ask::Page(PageAsk::Login), _) => "网站要求登录".to_owned(),
         (Ask::Page(PageAsk::Play), _) => "网页中未找到视频，需要点击播放".to_owned(),
-        (Ask::Components, _) => "需要安装 yt-dlp".to_owned(),
+        (Ask::Components, Some(Offer::Components(offer))) => format!("需要安装 {}", offer.name),
+        (Ask::Components, _) => "需要安装插件".to_owned(),
     }
 }
 

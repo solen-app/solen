@@ -86,17 +86,17 @@ fn trouble(row: &Row, failure: &Failure, text: format::FailureText) -> Trouble {
             Container::Mp4 | Container::Matroska => "可以改用 MKV，已下载的内容保留",
         }),
         (Kind::Web(_), FailureKind::WebLogin) => Some(
-            "在网页中登录后自动继续；也可以把 Cookie 加入请求头，或在设置的「网页视频」中选择已登录的浏览器",
+            "在网页中登录后自动继续；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
         ),
         (Kind::Pending(_), FailureKind::WebLogin) => Some(
-            "重试时会打开网页供登录；也可以把 Cookie 加入请求头，或在设置的「网页视频」中选择已登录的浏览器",
+            "重试时会打开网页供登录；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
         ),
         _ => text.advice,
     };
     Trouble {
         reason: text.reason,
         advice: advice.map_or_else(|| failure.message.clone(), str::to_owned),
-        cookies: failure.kind == FailureKind::WebCookies,
+        cookies: failure.kind == FailureKind::WebCookiesDenied,
     }
 }
 

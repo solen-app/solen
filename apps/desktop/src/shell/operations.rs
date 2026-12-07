@@ -17,6 +17,7 @@ pub(super) fn resumes_after_headers(row: &Row) -> bool {
             offered: false,
             logging_in: row.logging_in(),
             pages: true,
+            plugin_installable: false,
         },
     )
     .resume_after_headers
@@ -26,6 +27,16 @@ impl Shell {
     /// 继续：开始了就关掉请求头编辑框（没开始时编辑框里填的留着）。
     pub(super) fn resume(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if self.tasks.update(cx, |tasks, cx| tasks.resume(id, cx)) {
+            self.editing_headers = None;
+        }
+    }
+
+    /// 安装或重装网页视频任务所需的插件并继续：开始了就关掉请求头编辑框。
+    pub(super) fn install_task_plugin(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self
+            .tasks
+            .update(cx, |tasks, cx| tasks.install_task_plugin(id, cx))
+        {
             self.editing_headers = None;
         }
     }

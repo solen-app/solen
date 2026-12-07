@@ -2,7 +2,6 @@
 
 use hs_m3u8_core::Url;
 use solen_plugin::{DownloadBy, Format, FormatKey, Media, Protocol, Size, Track};
-use solen_ytdlp::Channel;
 
 /// 视频的编码。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,7 +10,7 @@ pub enum VideoCodec {
     Hevc,
     Vp9,
     Av1,
-    /// 其余，yt-dlp 的写法
+    /// 其余，插件给的写法
     Other(String),
     /// 网站没说
     Unknown,
@@ -122,7 +121,7 @@ fn web_address(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-/// 输出的容器：两路时合并成它，一路时转封装成它（交回 yt-dlp 下的 HLS 写出的是各分片接起来的）或保持原样。
+/// 输出的容器：两路时合并成它，一路时转封装成它（交回插件下的 HLS 写出的是各分片接起来的）或保持原样。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     Mp4,
@@ -225,14 +224,16 @@ pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
     found
 }
 
-/// 解不出 JavaScript 挑战（[`Media::incomplete`]）、没有能下的格式时，换新的 yt-dlp 为什么没换成。
+/// 插件给出不全的媒体（[`Media::incomplete`]：网站改版、播放器的验证没过）、没有能下的格式时，换插件的新版为什么没
+/// 换成。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Freshness {
-    /// 在用的不比渠道上最新的旧（查过，或刚换上最新的仍解不出）；`.0` 为在用的构建出自哪个渠道（见
-    /// [`Channel::of`]），不是设置里的
-    Latest(Channel),
-    /// 渠道上最新的是用户换回时换下的（见 [`solen_ytdlp::Installed::skipped`]）：不自动装它
+    /// 在用的已是插件渠道上的最新版（查过，或刚换上最新的仍不全）：渠道名
+    Latest(String),
+    /// 渠道上最新的是用户换回上一版时换下的：自动更新不装它
     Skipped(String),
+    /// 渠道上最新的多出了权限或新出现了重合主机：要用户确认后更新
+    Confirm(String),
     /// 查不了或没换成：原因
     Unknown(String),
 }
@@ -250,19 +251,16 @@ pub fn no_choice_reason(media: &Media, freshness: Option<&Freshness>) -> String 
     if media.incomplete {
         let unsolved = "无法通过网站播放器的验证，未取得视频地址";
         return warnings(&match freshness {
-            Some(Freshness::Latest(Channel::Stable)) => format!(
-                "{unsolved}；yt-dlp 已是最新的稳定版，可在设置「网页视频」中切换到每日构建，或稍后重试"
+            Some(Freshness::Latest(channel)) => format!(
+                "{unsolved}；插件已是「{channel}」渠道上的最新版本，可切换到更新更快的渠道，或稍后重试"
             ),
-            Some(Freshness::Latest(Channel::Nightly)) => {
-                format!("{unsolved}；yt-dlp 已是最新的每日构建，请稍后重试")
+            Some(Freshness::Skipped(version)) | Some(Freshness::Confirm(version)) => {
+                format!("{unsolved}；请将插件更新到 {version} 后重试")
             }
-            Some(Freshness::Skipped(version)) => {
-                format!("{unsolved}；请在设置「网页视频」中更新到 {version} 后重试")
+            Some(Freshness::Unknown(why)) => {
+                format!("{unsolved}；插件未能更新（{why}），请检查插件更新后重试")
             }
-            Some(Freshness::Unknown(why)) => format!(
-                "{unsolved}；yt-dlp 更新失败（{why}），请在设置「网页视频」中检查更新后重试"
-            ),
-            None => format!("{unsolved}，请在设置「网页视频」中检查更新后重试"),
+            None => format!("{unsolved}，请检查插件更新后重试"),
         });
     }
     if media.has_drm {
@@ -298,7 +296,7 @@ fn mergeable(format: &Format) -> bool {
     }
 }
 
-/// 同一档清晰度里比较视频的分数：自己下的先于交回 yt-dlp 的；兼容优先时 H.264、SDR 在前；再比帧率与码率。
+/// 同一档清晰度里比较视频的分数：自己下的先于交回插件的；兼容优先时 H.264、SDR 在前；再比帧率与码率。
 fn video_rank(format: &Format, preference: Preference) -> f64 {
     let own = if route(format) == Route::Own {
         1e12
@@ -330,7 +328,7 @@ fn video_rank(format: &Format, preference: Preference) -> f64 {
 }
 
 /// 配给 `video` 编码的音频（`video` 为 None 时为只要音频的选项）：本来的语言在前；配 H.264、HEVC 或只要音频时 AAC 在前
-/// （MP4 与各平台的播放器都认），配 VP9、AV1 时 Opus 在前（同码率下音质好）；自己下的先于交回 yt-dlp 的；再比码率。
+/// （MP4 与各平台的播放器都认），配 VP9、AV1 时 Opus 在前（同码率下音质好）；自己下的先于交回插件的；再比码率。
 fn best_audio<'a>(audio: &[&'a Format], video: Option<&VideoCodec>) -> Option<&'a Format> {
     let wants_aac = !matches!(video, Some(VideoCodec::Vp9 | VideoCodec::Av1));
     let rank = |format: &Format| {
@@ -386,8 +384,8 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
                 (Container::Matroska, "mkv".to_owned())
             }
         }
-        // HLS 下完的内容随下载方式不同：自己的引擎写 MP4，交回 yt-dlp 的是各分片接起来的（多为 TS）；下载方式每次运行
-        // 按重新解析的结果定，建任务时定不下来，所以一律转封装成 MP4（yt-dlp 给 HLS 的扩展名可能是 `m3u8`）
+        // HLS 下完的内容随下载方式不同：自己的引擎写 MP4，交回插件的是各分片接起来的（多为 TS）；下载方式每次运行
+        // 按重新解析的结果定，建任务时定不下来，所以一律转封装成 MP4（插件给 HLS 的扩展名可能是 `m3u8`）
         None if main.protocol == Protocol::Hls => (Container::Mp4, "mp4".to_owned()),
         None => (
             Container::Original,
@@ -507,10 +505,8 @@ mod tests {
         let mut unsolved = info(Vec::new());
         unsolved.incomplete = true;
         unsolved.warnings = vec!["n challenge solving failed".to_owned()];
-        let latest = no_choice_reason(&unsolved, Some(&Freshness::Latest(Channel::Stable)));
-        assert!(latest.contains("切换到每日构建"), "{latest}");
-        let nightly = no_choice_reason(&unsolved, Some(&Freshness::Latest(Channel::Nightly)));
-        assert!(!nightly.contains("切换到每日构建"), "{nightly}");
+        let latest = no_choice_reason(&unsolved, Some(&Freshness::Latest("stable".to_owned())));
+        assert!(latest.contains("「stable」渠道上的最新版本"), "{latest}");
         assert!(
             latest.ends_with("插件警告：n challenge solving failed"),
             "{latest}"
@@ -522,9 +518,9 @@ mod tests {
         assert!(skipped.contains("更新到 2026.11.23"), "{skipped}");
         let unknown = no_choice_reason(
             &unsolved,
-            Some(&Freshness::Unknown("连不上 PyPI".to_owned())),
+            Some(&Freshness::Unknown("连不上 GitHub".to_owned())),
         );
-        assert!(unknown.contains("（连不上 PyPI）"), "{unknown}");
+        assert!(unknown.contains("（连不上 GitHub）"), "{unknown}");
 
         let mut locked = info(Vec::new());
         locked.has_drm = true;

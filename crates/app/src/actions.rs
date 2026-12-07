@@ -28,6 +28,8 @@ pub enum Action {
     LogIn,
     /// 到网页里登录（[`crate::Handle::open_page`]）：定下的网页视频任务因网站要登录而失败之后
     OpenPage,
+    /// 安装或重装解析它的插件后重试（[`crate::Handle::install_task_plugin`]）：定下的网页视频任务因插件未装或已损坏而失败之后
+    InstallPlugin,
     /// 不用网盘了，把磁力链接交给本机的 BT（云离线的种种失败之后）：用同一条磁力另建一个任务
     LocalTorrent,
     /// 暂停
@@ -69,6 +71,8 @@ pub struct Situation {
     pub logging_in: bool,
     /// 注册了网页宿主：开得了内置网页
     pub pages: bool,
+    /// 定下的网页视频任务所需的插件此刻可安装或重装（本机带了插件运行时且该插件未被主动停用）
+    pub plugin_installable: bool,
 }
 
 /// 任务 `task` 此刻的操作。
@@ -193,6 +197,12 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
         && matches!(task.spec.kind, Kind::Web(_));
     if login {
         plan.actions.insert(0, Action::OpenPage);
+    }
+    let install_plugin = failure == Some(FailureKind::Plugin)
+        && situation.plugin_installable
+        && matches!(task.spec.kind, Kind::Web(_));
+    if install_plugin {
+        plan.actions.insert(0, Action::InstallPlugin);
     }
     plan.actions.push(Action::Discard);
     plan
@@ -440,6 +450,7 @@ mod tests {
             offered,
             logging_in: false,
             pages: true,
+            plugin_installable: false,
         };
         plan(task, situation).actions
     }
@@ -529,6 +540,42 @@ mod tests {
         assert_eq!(
             of(&failed(FailureKind::Network), false, false),
             [Resume, EditHeaders, Discard]
+        );
+
+        let web_failed = task(
+            Kind::Web(crate::WebSpec {
+                extractor: "Example".into(),
+                video_id: "1".into(),
+                video: Some(solen_plugin::FormatKey {
+                    id: "v".into(),
+                    ext: Some("mp4".into()),
+                    video: solen_plugin::Track::Unknown,
+                    audio: solen_plugin::Track::Unknown,
+                    height: None,
+                    language: None,
+                    size: None,
+                }),
+                audio: None,
+                container: Container::Mp4,
+                path: "/m/v.mp4".into(),
+                plugin: "example".into(),
+            }),
+            page,
+            Status::Failed(Failure {
+                kind: FailureKind::Plugin,
+                message: "未安装".into(),
+            }),
+        );
+        let installable = Situation {
+            recording: false,
+            offered: false,
+            logging_in: false,
+            pages: true,
+            plugin_installable: true,
+        };
+        assert_eq!(
+            plan(&web_failed, installable).actions,
+            [InstallPlugin, Resume, EditHeaders, Discard]
         );
     }
 }

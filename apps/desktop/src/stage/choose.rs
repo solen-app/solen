@@ -86,7 +86,7 @@ pub(super) fn scene(row: &Row, offer: &Offer, picks: &Picks, around: &Around<'_>
         }
         Offer::Streams(streams) => choose_stream::scene(row, streams, picks),
         Offer::Confirm(recognized) => confirm::scene(row, recognized, picks, around),
-        Offer::Components(state) => components::scene(row, state),
+        Offer::Components(offer) => components::scene(row, offer),
         Offer::Page(_) | Offer::Browsing(_) => page::folded(row, offer),
     }
 }
@@ -101,7 +101,7 @@ pub(super) fn stale(row: &Row) -> Scene {
         Ask::Files => "选择文件",
         Ask::Stream => "选择视频流",
         Ask::Confirm => "开始前确认",
-        Ask::Components => "安装 yt-dlp",
+        Ask::Components => "安装插件",
         Ask::Page(PageAsk::Challenge) => "人机验证",
         Ask::Page(PageAsk::Login) => "登录网站",
         Ask::Page(PageAsk::Play) => "播放视频",

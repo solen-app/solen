@@ -6,7 +6,6 @@ members = [
     "crates/cloud",
     "crates/control",
     "crates/plugin",
-    "crates/ytdlp",
     "crates/instance",
     "crates/macos",
     "crates/relay",

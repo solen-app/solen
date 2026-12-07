@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use hs_m3u8_core::{Proxy, Url};
 
+use crate::plugins::PluginSource;
 use crate::preference::StoredPreference;
 use crate::torrent::{Resume, SessionState};
 use crate::web::Container;
@@ -19,7 +20,7 @@ use crate::{
     TaskSpec, Theme, TorrentSpec, WebSpec, naming,
 };
 use solen_cloud::pikpak::Account;
-use solen_plugin::{FormatKey, Track};
+use solen_plugin::{FormatKey, Permission, Track};
 use std::num::{NonZeroU16, NonZeroU32};
 
 /// 一次迁移：在给定的事务里把表结构升一个版本。
@@ -772,12 +773,16 @@ fn rebuild_with_web(tx: &Transaction<'_>) -> Result<(), Error> {
 ///   （`ask`，[`crate::Ask`] 在存储里的写法）必有，别的状态为 NULL。
 /// - 完成的时刻（`finished_at`，Unix 秒）与处于运行中的累计毫秒数（`active_ms`）：已有的行为 NULL 与 0。
 /// - 网页视频任务加解析它的插件的编号（`web_plugin`，必有且只用于它）：已有的行为 `yt-dlp`。
-/// - 失败的种类加 `plugin`。其余约束不变，已有的行原样搬过来。
+/// - 失败的种类加 `plugin` 与 `web-cookies-denied`（读浏览器的登录信息时系统不让读），去掉 `web-components`（解析组件
+///   并进插件，已有的改写为 `plugin`）。其余约束不变，已有的行原样搬过来。
 /// - 设置加：开始前先停下确认（`confirm_before_start`，没设过为否）、同时开着的内置网页数（`web_pages`，1 到 3，没设
 ///   过为 2）、控制协议开没开（`control_enabled`，没设过为否）与它的端口（`control_port`）、令牌（`control_token`，
 ///   64 个小写十六进制数字），后两项没设过为 NULL。
-/// - 装了的插件（`plugin`：编号、版本、来源、是否启用、装的时刻）与按网站记下的用哪个插件（`site_plugin`：主机 →
-///   插件编号）。
+/// - 装了的插件（`plugin`，各列见 [`PluginRow`]）与按网站记下的用哪个插件（`site_plugin`：主机模式 → 插件编号）。
+/// - 0.5.x 的旧数据（应用里唯一提到 yt-dlp 之处）：设置去掉网页视频的 yt-dlp 渠道与读 Cookie 的浏览器两项，带进
+///   `plugin` 表里一条 `legacy` 状态的 `yt-dlp`（默认仓库，渠道照旧，已同意过的 `browser-cookies` 与 `any-host`
+///   两项权限照带，浏览器写成它的设置项 `browser` 的值 `<浏览器>[:<用户资料的目录>]`）。0.5.x 装没装过 yt-dlp 要看
+///   它的组件目录，迁移看不到：服务启动时照组件目录把它改为待安装或删掉（见 `crate::legacy`）。
 fn rebuild_with_pending(tx: &Transaction<'_>) -> Result<(), Error> {
     let counter = task_counter(tx)?;
     tx.execute_batch(
@@ -833,8 +838,8 @@ fn rebuild_with_pending(tx: &Transaction<'_>) -> Result<(), Error> {
                                     'malformed', 'stalled', 'nothing-to-write', 'mp4-unsupported', 'unsupported',
                                     'unrecoverable', 'cloud-login', 'cloud-quota', 'cloud-failed', 'cloud-api',
                                     'integrity', 'web-login', 'web-geo', 'web-extract', 'web-gone',
-                                    'web-changed', 'web-denied', 'web-blocked', 'web-cookies', 'web-components',
-                                    'plugin', 'other')
+                                    'web-changed', 'web-denied', 'web-blocked', 'web-cookies',
+                                    'web-cookies-denied', 'plugin', 'other')
                      OR failure GLOB 'status:[0-9][0-9][0-9]')
             ),
             created_at INTEGER NOT NULL,
@@ -894,7 +899,8 @@ fn rebuild_with_pending(tx: &Transaction<'_>) -> Result<(), Error> {
                    torrent_trusted, torrent_seeding, cloud_provider, cloud_user, cloud_job, cloud_before,
                    cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
                    web_container, web_path, CASE WHEN kind = 'web' THEN 'yt-dlp' END, work_dir, status, error,
-                   failure, created_at, total, duration_ms, bytes, width, height, write_only
+                   CASE failure WHEN 'web-components' THEN 'plugin' ELSE failure END, created_at, total, duration_ms,
+                   bytes, width, height, write_only
             FROM task;
         DROP TABLE task;
         ALTER TABLE task_v13 RENAME TO task;
@@ -908,15 +914,47 @@ fn rebuild_with_pending(tx: &Transaction<'_>) -> Result<(), Error> {
             CHECK (length(control_token) = 64 AND control_token NOT GLOB '*[^0-9a-f]*');
         CREATE TABLE plugin (
             id TEXT PRIMARY KEY CHECK (id != ''),
-            version TEXT NOT NULL CHECK (version != ''),
-            source TEXT NOT NULL CHECK (source != ''),
+            state TEXT NOT NULL CHECK (state IN ('legacy', 'pending', 'installed')),
+            source TEXT NOT NULL CHECK (source IN ('repo', 'github', 'local')),
+            repository TEXT CHECK (repository != ''),
+            channel TEXT CHECK (channel != ''),
+            tag TEXT CHECK (tag != ''),
+            path TEXT,
+            version TEXT CHECK (version != ''),
+            commit_hash TEXT CHECK (commit_hash != ''),
+            slot TEXT CHECK (slot != ''),
+            previous_version TEXT CHECK (previous_version != ''),
+            previous_slot TEXT CHECK (previous_slot != ''),
+            skipped TEXT CHECK (skipped != ''),
             enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-            installed_at INTEGER NOT NULL
+            auto_update INTEGER NOT NULL DEFAULT 1 CHECK (auto_update IN (0, 1)),
+            permissions TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(permissions) AND json_type(permissions) = 'array'),
+            settings TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(settings) AND json_type(settings) = 'object'),
+            installed_at INTEGER NOT NULL,
+            CHECK ((state = 'installed') = (version IS NOT NULL AND slot IS NOT NULL)),
+            CHECK ((previous_version IS NULL) = (previous_slot IS NULL)),
+            CHECK (state = 'installed' OR previous_slot IS NULL),
+            CHECK ((source IN ('repo', 'github')) = (repository IS NOT NULL)),
+            CHECK ((source = 'repo') = (channel IS NOT NULL)),
+            CHECK ((source = 'github') = (tag IS NOT NULL)),
+            CHECK ((source IN ('github', 'local')) = (path IS NOT NULL)),
+            CHECK (source != 'local' OR path != ''),
+            CHECK (state != 'legacy' OR source = 'repo')
         ) STRICT;
         CREATE TABLE site_plugin (
             host TEXT PRIMARY KEY CHECK (host != ''),
-            plugin TEXT NOT NULL CHECK (plugin != '')
-        ) STRICT;",
+            plugin TEXT NOT NULL REFERENCES plugin (id) ON DELETE CASCADE
+        ) STRICT;
+        INSERT INTO plugin (id, state, source, repository, channel, permissions, settings, installed_at)
+            SELECT 'yt-dlp', 'legacy', 'repo', 'solen-app/plugins', web_channel,
+                   json_array('browser-cookies', 'any-host'),
+                   CASE WHEN web_browser IS NULL THEN '{}'
+                        ELSE json_object('browser', web_browser || COALESCE(':' || web_browser_profile, '')) END,
+                   unixepoch()
+            FROM settings WHERE id = 1;
+        ALTER TABLE settings DROP COLUMN web_browser_profile;
+        ALTER TABLE settings DROP COLUMN web_browser;
+        ALTER TABLE settings DROP COLUMN web_channel;",
     )?;
     keep_task_counter(tx, counter)
 }
@@ -987,10 +1025,9 @@ impl Store {
 
     /// 内存里的存储，用于测试。
     pub fn in_memory() -> Result<Store, Error> {
-        let mut store = Store {
-            conn: Connection::open_in_memory()?,
-            _lock: None,
-        };
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let mut store = Store { conn, _lock: None };
         store.migrate()?;
         Ok(store)
     }
@@ -1040,8 +1077,226 @@ pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option
         .map(TaskId))
 }
 
-/// 读出 `site_plugin` 表中重合主机的插件分配（主机模式 -> 插件编号）。
-pub fn site_plugins(tx: &Transaction<'_>) -> Result<BTreeMap<String, String>, Error> {
+/// `plugin` 表的一行：一个装上的、等着装的或 0.5.x 带过来待定的插件。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PluginRow {
+    pub id: String,
+    pub state: RowState,
+    pub source: PluginSource,
+    /// 在用的版本与它的版本目录（见 [`solen_plugin::Home::slot_dir`]）：只在装好了时有
+    pub installed: Option<Slot>,
+    /// 留着的上一版：只在装好了时可能有
+    pub previous: Option<Slot>,
+    /// 在用的那一版出自哪个提交（仓库与 GitHub 的）
+    pub commit: Option<String>,
+    /// 换回上一版时换下的版本：自动更新不再装它
+    pub skipped: Option<String>,
+    pub enabled: bool,
+    pub auto_update: bool,
+    /// 已授予的权限
+    pub permissions: Vec<Permission>,
+    /// 设置项的值（JSON 对象）
+    pub settings: BTreeMap<String, serde_json::Value>,
+    /// 装（或记下待装）的时刻，Unix 秒：任意主机的认领与重合主机的默认选择按它排先后
+    pub installed_at: i64,
+}
+
+/// 一个装好的版本。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Slot {
+    pub version: String,
+    /// 版本目录的名字
+    pub dir: String,
+}
+
+/// 插件在表里的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowState {
+    /// 0.5.x 带过来的、还不知道装没装过（见 `crate::legacy`）
+    Legacy,
+    /// 等着从仓库装
+    Pending,
+    /// 装好了
+    Installed,
+}
+
+/// 读出 `plugin` 表的各行，按装的先后（同一时刻按编号）。
+pub(crate) fn plugins(tx: &Transaction<'_>) -> Result<Vec<PluginRow>, Error> {
+    let mut statement = tx.prepare(
+        "SELECT id, state, source, repository, channel, tag, path, version, commit_hash, slot, previous_version,
+                previous_slot, skipped, enabled, auto_update, permissions, settings, installed_at
+         FROM plugin ORDER BY installed_at, id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ),
+            (
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, bool>(13)?,
+                row.get::<_, bool>(14)?,
+                row.get::<_, String>(15)?,
+                row.get::<_, String>(16)?,
+                row.get::<_, i64>(17)?,
+            ),
+        ))
+    })?;
+    let mut read = Vec::new();
+    for row in rows {
+        let (
+            (id, state, source, repository, channel, tag, path),
+            (
+                version,
+                commit,
+                slot,
+                previous_version,
+                previous_slot,
+                skipped,
+                enabled,
+                auto_update,
+                permissions,
+                settings,
+                at,
+            ),
+        ) = row?;
+        let corrupt = |what: &str| Error::Corrupt(format!("插件 {id} 的{what}"));
+        let state = match state.as_str() {
+            "legacy" => RowState::Legacy,
+            "pending" => RowState::Pending,
+            "installed" => RowState::Installed,
+            _ => return Err(corrupt("状态")),
+        };
+        let source = match (source.as_str(), repository, channel, tag, path) {
+            ("repo", Some(repository), Some(channel), None, None) => PluginSource::Repo {
+                repository,
+                channel,
+            },
+            ("github", Some(repository), None, Some(tag), Some(path)) => PluginSource::GitHub {
+                repository,
+                tag,
+                path,
+            },
+            ("local", None, None, None, Some(dir)) => PluginSource::Local {
+                dir: PathBuf::from(dir),
+            },
+            _ => return Err(corrupt("来源")),
+        };
+        let slot_of = |version: Option<String>, dir: Option<String>| match (version, dir) {
+            (Some(version), Some(dir)) => Ok(Some(Slot { version, dir })),
+            (None, None) => Ok(None),
+            _ => Err(corrupt("版本")),
+        };
+        let permissions: Vec<Permission> =
+            serde_json::from_str(&permissions).map_err(|_| corrupt("权限"))?;
+        let settings: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&settings).map_err(|_| corrupt("设置项"))?;
+        read.push(PluginRow {
+            installed: slot_of(version, slot)?,
+            previous: slot_of(previous_version, previous_slot)?,
+            id,
+            state,
+            source,
+            commit,
+            skipped,
+            enabled,
+            auto_update,
+            permissions,
+            settings,
+            installed_at: at,
+        });
+    }
+    Ok(read)
+}
+
+/// 写进（没有时插入、有时整行换掉）插件 `row`；表上的 CHECK 核对状态、来源与版本各列的搭配。本地目录不是 UTF-8
+/// 时报 [`Error::InvalidInput`]。
+pub(crate) fn put_plugin(tx: &Transaction<'_>, row: &PluginRow) -> Result<(), Error> {
+    let state = match row.state {
+        RowState::Legacy => "legacy",
+        RowState::Pending => "pending",
+        RowState::Installed => "installed",
+    };
+    let (source, repository, channel, tag, path) = match &row.source {
+        PluginSource::Repo {
+            repository,
+            channel,
+        } => (
+            "repo",
+            Some(repository.as_str()),
+            Some(channel.as_str()),
+            None,
+            None,
+        ),
+        PluginSource::GitHub {
+            repository,
+            tag,
+            path,
+        } => (
+            "github",
+            Some(repository.as_str()),
+            None,
+            Some(tag.as_str()),
+            Some(path.clone()),
+        ),
+        PluginSource::Local { dir } => ("local", None, None, None, Some(utf8(dir)?)),
+    };
+    let permissions = serde_json::to_string(&row.permissions).expect("JSON 值总能写成文字");
+    let settings = serde_json::to_string(&row.settings).expect("JSON 值总能写成文字");
+    tx.execute(
+        "INSERT INTO plugin (id, state, source, repository, channel, tag, path, version, commit_hash, slot,
+                             previous_version, previous_slot, skipped, enabled, auto_update, permissions, settings,
+                             installed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         ON CONFLICT (id) DO UPDATE SET state = excluded.state, source = excluded.source,
+             repository = excluded.repository, channel = excluded.channel, tag = excluded.tag, path = excluded.path,
+             version = excluded.version, commit_hash = excluded.commit_hash, slot = excluded.slot,
+             previous_version = excluded.previous_version, previous_slot = excluded.previous_slot,
+             skipped = excluded.skipped, enabled = excluded.enabled, auto_update = excluded.auto_update,
+             permissions = excluded.permissions, settings = excluded.settings, installed_at = excluded.installed_at",
+        params![
+            row.id,
+            state,
+            source,
+            repository,
+            channel,
+            tag,
+            path,
+            row.installed.as_ref().map(|slot| &slot.version),
+            row.commit,
+            row.installed.as_ref().map(|slot| &slot.dir),
+            row.previous.as_ref().map(|slot| &slot.version),
+            row.previous.as_ref().map(|slot| &slot.dir),
+            row.skipped,
+            row.enabled,
+            row.auto_update,
+            permissions,
+            settings,
+            row.installed_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// 删掉插件 `id` 的记录（指向它的 `site_plugin` 记录随之删掉）。
+pub(crate) fn delete_plugin(tx: &Transaction<'_>, id: &str) -> Result<(), Error> {
+    tx.execute("DELETE FROM plugin WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// 读出 `site_plugin` 表：重合的主机（主机模式的写法）用哪个插件。
+pub(crate) fn site_plugins(tx: &Transaction<'_>) -> Result<BTreeMap<String, String>, Error> {
     let mut stmt = tx.prepare("SELECT host, plugin FROM site_plugin")?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let mut out = BTreeMap::new();
@@ -1052,13 +1307,16 @@ pub fn site_plugins(tx: &Transaction<'_>) -> Result<BTreeMap<String, String>, Er
     Ok(out)
 }
 
-/// 记录重合主机模式 `host` 由插件 `plugin` 认领。
-pub fn set_site_plugin(tx: &Transaction<'_>, host: &str, plugin: &str) -> Result<(), Error> {
-    tx.execute(
-        "INSERT INTO site_plugin (host, plugin) VALUES (?1, ?2)
-         ON CONFLICT(host) DO UPDATE SET plugin = excluded.plugin",
-        params![host, plugin],
-    )?;
+/// 把 `site_plugin` 表整个换成 `sites`；指向表里没有的插件时违反外键。
+pub(crate) fn set_site_plugins(
+    tx: &Transaction<'_>,
+    sites: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    tx.execute("DELETE FROM site_plugin", [])?;
+    let mut insert = tx.prepare("INSERT INTO site_plugin (host, plugin) VALUES (?1, ?2)")?;
+    for (host, plugin) in sites {
+        insert.execute(params![host, plugin])?;
+    }
     Ok(())
 }
 
@@ -2458,9 +2716,6 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         bool,
         Option<String>,
         String,
-        String,
-        Option<String>,
-        Option<String>,
         bool,
         u8,
         bool,
@@ -2476,18 +2731,15 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         upload,
         check_updates,
         torrent_proxy,
-        web_channel,
         web_preference,
-        web_browser,
-        web_browser_profile,
         confirm_before_start,
         web_pages,
         control_enabled,
         control_port,
     ): Columns = tx.query_row(
             "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
-                    torrent_proxy, web_channel, web_preference, web_browser, web_browser_profile,
-                    confirm_before_start, web_pages, control_enabled, control_port
+                    torrent_proxy, web_preference, confirm_before_start, web_pages, control_enabled,
+                    control_port
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -2506,9 +2758,6 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                     row.get(11)?,
                     row.get(12)?,
                     row.get(13)?,
-                    row.get(14)?,
-                    row.get(15)?,
-                    row.get(16)?,
                 ))
             },
         )?;
@@ -2558,26 +2807,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         upload_limit,
         check_updates,
         torrent_proxy,
-        web_channel: match web_channel.as_str() {
-            "stable" => solen_ytdlp::Channel::Stable,
-            "nightly" => solen_ytdlp::Channel::Nightly,
-            _ => return Err(Error::Corrupt("设置里的 yt-dlp 渠道".to_owned())),
-        },
         web_preference: match web_preference.as_str() {
             "compatible" => crate::web::Preference::Compatible,
             "quality" => crate::web::Preference::Quality,
             _ => return Err(Error::Corrupt("设置里的画质取向".to_owned())),
         },
-        web_browser: web_browser
-            .map(|code| {
-                let browser = solen_ytdlp::Browser::from_code(&code)
-                    .ok_or_else(|| Error::Corrupt("设置里读 Cookie 的浏览器".to_owned()))?;
-                Ok::<_, Error>(solen_ytdlp::CookieSource {
-                    browser,
-                    profile: web_browser_profile.map(PathBuf::from),
-                })
-            })
-            .transpose()?,
         confirm_before_start,
         web_pages,
         control_enabled,
@@ -2636,37 +2870,6 @@ pub fn set_confirm_before_start(tx: &Transaction<'_>, confirm: bool) -> Result<(
         "UPDATE settings SET confirm_before_start = ?1 WHERE id = 1",
         params![confirm],
     )?;
-    Ok(())
-}
-
-/// 记下解析网页视频时从哪个浏览器的哪个用户资料读 Cookie（None 为不读）。用户资料的目录不是 UTF-8 时报
-/// [`Error::InvalidInput`]。
-pub fn set_web_browser(
-    tx: &Transaction<'_>,
-    source: Option<&solen_ytdlp::CookieSource>,
-) -> Result<(), Error> {
-    let profile = source
-        .and_then(|source| source.profile.as_ref())
-        .map(|dir| {
-            dir.to_str().map(str::to_owned).ok_or_else(|| {
-                Error::InvalidInput(format!("用户资料的目录不是 UTF-8：{}", dir.display()))
-            })
-        })
-        .transpose()?;
-    tx.execute(
-        "UPDATE settings SET web_browser = ?1, web_browser_profile = ?2 WHERE id = 1",
-        rusqlite::params![source.map(|source| source.browser.code()), profile],
-    )?;
-    Ok(())
-}
-
-/// 记下网页视频的 yt-dlp 渠道。
-pub fn set_web_channel(tx: &Transaction<'_>, channel: solen_ytdlp::Channel) -> Result<(), Error> {
-    let code = match channel {
-        solen_ytdlp::Channel::Stable => "stable",
-        solen_ytdlp::Channel::Nightly => "nightly",
-    };
-    tx.execute("UPDATE settings SET web_channel = ?1 WHERE id = 1", [code])?;
     Ok(())
 }
 
@@ -3705,7 +3908,7 @@ mod tests {
                 }),
                 container: Container::Mp4,
                 path: m("节目.mp4"),
-                plugin: WebSpec::YT_DLP.into(),
+                plugin: "yt-dlp".into(),
             }),
         }
     }
@@ -3749,7 +3952,8 @@ mod tests {
             FailureKind::WebDenied,
             FailureKind::WebBlocked,
             FailureKind::WebCookies,
-            FailureKind::WebComponents,
+            FailureKind::WebCookiesDenied,
+            FailureKind::Plugin,
         ] {
             let failure = Failure {
                 kind,
@@ -4091,22 +4295,6 @@ mod tests {
         );
         set_torrent_proxy(&tx, None).unwrap();
         assert_eq!(settings(&tx).unwrap().torrent_proxy, None);
-        // 读 Cookie 的浏览器与用户资料一起存、一起清；有用户资料没有浏览器的由表拦下
-        let source = solen_ytdlp::CookieSource {
-            browser: solen_ytdlp::Browser::Chrome,
-            profile: Some(m("Chrome/Profile 2")),
-        };
-        set_web_browser(&tx, Some(&source)).unwrap();
-        assert_eq!(settings(&tx).unwrap().web_browser, Some(source));
-        set_web_browser(&tx, None).unwrap();
-        assert_eq!(settings(&tx).unwrap().web_browser, None);
-        assert!(
-            tx.execute(
-                "UPDATE settings SET web_browser_profile = '/p' WHERE id = 1",
-                []
-            )
-            .is_err()
-        );
         // 做种：改成不做种再改回时分享率与时长照旧；只按时长
         assert_eq!(read.seeding, Seeding::default());
         set_seeding(&tx, Seeding::Off).unwrap();
@@ -4306,8 +4494,16 @@ mod tests {
             )
             .unwrap();
             tx.execute(
+                "INSERT INTO task (kind, title, url, headers, web_extractor, web_video_id, web_video, web_container,
+                                   web_path, work_dir, status, error, failure, created_at)
+                 VALUES ('web', '组件坏了.mp4', 'https://www.youtube.com/watch?v=y', '[]', 'Youtube',
+                         'y', ?1, 'mp4', ?2, ?3, 'failed', '未安装', 'web-components', 14)",
+                params![format, text("组件坏了.mp4"), text("组件坏了.mp4.hsdl")],
+            )
+            .unwrap();
+            tx.execute(
                 "INSERT INTO task (kind, title, url, headers, file_path, file_accepts_ranges, status, created_at)
-                 VALUES ('file', '删了', 'https://a.example/x', '[]', ?1, 0, 'paused', 14)",
+                 VALUES ('file', '删了', 'https://a.example/x', '[]', ?1, 0, 'paused', 15)",
                 params![text("删了")],
             )
             .unwrap();
@@ -4323,7 +4519,7 @@ mod tests {
             tx.execute(
                 "UPDATE settings SET folder = ?1, proxy = 'direct', theme = 'blood-moon', seed = 0, upload_limit = 9,
                                      check_updates = 0, torrent_port = 51413, web_channel = 'nightly',
-                                     web_preference = 'quality', web_browser = 'chrome'",
+                                     web_preference = 'quality', web_browser = 'chrome', web_browser_profile = '/p'",
                 params![text("影片")],
             )
             .unwrap();
@@ -4336,13 +4532,26 @@ mod tests {
                 ("cloud_account", "provider"),
             ]
             .into_iter()
-            .map(|(table, order)| (table, columns(&conn, table), order))
+            .map(|(table, order)| {
+                let cols = columns(&conn, table)
+                    .into_iter()
+                    .filter(|col| {
+                        !(table == "settings"
+                            && matches!(
+                                col.as_str(),
+                                "web_channel" | "web_browser" | "web_browser_profile"
+                            ))
+                            && !(table == "task" && col == "failure")
+                    })
+                    .collect();
+                (table, cols, order)
+            })
             .collect();
             let before: Vec<_> = tables
                 .iter()
                 .map(|(table, columns, order)| dump(&conn, table, columns, order))
                 .collect();
-            assert_eq!(before[0].len(), 11);
+            assert_eq!(before[0].len(), 12);
             (before, tables)
         };
 
@@ -4377,7 +4586,18 @@ mod tests {
         }
         let tx = store.transaction().unwrap();
         let tasks = list(&tx).unwrap();
-        assert_eq!(tasks.len(), 11);
+        assert_eq!(tasks.len(), 12);
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|task| task.spec.title == "组件坏了.mp4")
+                .unwrap()
+                .status,
+            Status::Failed(Failure {
+                kind: FailureKind::Plugin,
+                message: "未安装".into(),
+            })
+        );
         assert_eq!(
             tasks
                 .iter()
@@ -4399,17 +4619,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(defaults, (2, 0, None, None));
-        for table in ["plugin", "site_plugin"] {
-            let rows: i64 = tx
-                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(rows, 0, "{table}");
-        }
+        let migrated_plugins = plugins(&tx).unwrap();
+        assert_eq!(migrated_plugins.len(), 1);
+        assert_eq!(migrated_plugins[0].id, "yt-dlp");
+        assert_eq!(migrated_plugins[0].state, RowState::Legacy);
+        assert_eq!(
+            migrated_plugins[0].source,
+            PluginSource::Repo {
+                repository: "solen-app/plugins".into(),
+                channel: "nightly".into(),
+            }
+        );
+        assert_eq!(
+            migrated_plugins[0].permissions,
+            vec![
+                solen_plugin::Permission::BrowserCookies,
+                solen_plugin::Permission::AnyHost
+            ]
+        );
+        assert_eq!(
+            migrated_plugins[0].settings.get("browser"),
+            Some(&serde_json::json!("chrome:/p"))
+        );
+        assert!(site_plugins(&tx).unwrap().is_empty());
         // 删掉的任务的编号不再用
-        let id = insert_pending(&tx, &pending(&m(""), None), 15).unwrap();
-        assert_eq!(id, TaskId(13));
+        let id = insert_pending(&tx, &pending(&m(""), None), 16).unwrap();
+        assert_eq!(id, TaskId(14));
         drop(tx);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4794,5 +5029,99 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn plugin_and_site_plugin_tables_round_trip_and_enforce_checks() {
+        let mut store = Store::in_memory().unwrap();
+        let tx = store.transaction().unwrap();
+        // 新建的内存库在迁移后含一条 legacy 记录，清掉测通用的读写
+        delete_plugin(&tx, "yt-dlp").unwrap();
+        assert!(plugins(&tx).unwrap().is_empty());
+
+        let repo_row = PluginRow {
+            id: "alpha".into(),
+            state: RowState::Installed,
+            source: PluginSource::Repo {
+                repository: "solen-app/plugins".into(),
+                channel: "stable".into(),
+            },
+            installed: Some(Slot {
+                version: "1.2.0".into(),
+                dir: "v1.2.0-1".into(),
+            }),
+            previous: Some(Slot {
+                version: "1.1.0".into(),
+                dir: "v1.1.0-0".into(),
+            }),
+            commit: Some("a".repeat(40)),
+            skipped: Some("1.3.0".into()),
+            enabled: true,
+            auto_update: true,
+            permissions: vec![Permission::AnyHost],
+            settings: BTreeMap::from([("api_key".into(), serde_json::json!("secret"))]),
+            installed_at: 10,
+        };
+        put_plugin(&tx, &repo_row).unwrap();
+        let local_row = PluginRow {
+            id: "beta".into(),
+            state: RowState::Installed,
+            source: PluginSource::Local {
+                dir: m("plugins/beta"),
+            },
+            installed: Some(Slot {
+                version: "0.1.0".into(),
+                dir: "v0.1.0-2".into(),
+            }),
+            previous: None,
+            commit: None,
+            skipped: None,
+            enabled: false,
+            auto_update: false,
+            permissions: Vec::new(),
+            settings: BTreeMap::new(),
+            installed_at: 20,
+        };
+        put_plugin(&tx, &local_row).unwrap();
+        assert_eq!(plugins(&tx).unwrap(), vec![repo_row, local_row]);
+
+        let sites = BTreeMap::from([
+            ("example.com".to_owned(), "alpha".to_owned()),
+            ("*.example.org".to_owned(), "beta".to_owned()),
+        ]);
+        set_site_plugins(&tx, &sites).unwrap();
+        assert_eq!(site_plugins(&tx).unwrap(), sites);
+        tx.commit().unwrap();
+
+        // 指向不存在插件的外键被拦下（失败事务不提交、回滚）
+        {
+            let bad_tx = store.transaction().unwrap();
+            assert!(
+                set_site_plugins(
+                    &bad_tx,
+                    &BTreeMap::from([("bad.example".to_owned(), "missing".to_owned())])
+                )
+                .is_err()
+            );
+        }
+
+        // 删插件时级联删除指向它的 site_plugin
+        let tx = store.transaction().unwrap();
+        delete_plugin(&tx, "alpha").unwrap();
+        assert_eq!(
+            site_plugins(&tx).unwrap(),
+            BTreeMap::from([("*.example.org".to_owned(), "beta".to_owned())])
+        );
+
+        // 状态与版本槽位、来源与字段不自洽的写入被 CHECK 拦下
+        for bad_sql in [
+            "INSERT INTO plugin (id, state, source, repository, channel, installed_at) VALUES ('p1', 'installed', 'repo', 'a/b', 'stable', 1)",
+            "INSERT INTO plugin (id, state, source, repository, channel, version, slot, installed_at) VALUES ('p2', 'pending', 'repo', 'a/b', 'stable', '1.0', 's', 1)",
+            "INSERT INTO plugin (id, state, source, path, installed_at) VALUES ('p3', 'pending', 'repo', '/x', 1)",
+            "INSERT INTO plugin (id, state, source, repository, installed_at) VALUES ('p4', 'pending', 'github', 'a/b', 1)",
+            "INSERT INTO plugin (id, state, source, path, installed_at) VALUES ('p5', 'legacy', 'local', '/x', 1)",
+        ] {
+            assert!(tx.execute(bad_sql, []).is_err(), "{bad_sql}");
+        }
     }
 }

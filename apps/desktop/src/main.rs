@@ -63,19 +63,18 @@ const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/GeistMono-Medium.ttf"),
 ];
 
-/// 随应用带的 Python 与 QuickJS-NG（make runtime 备好、build.rs 交来，见 scripts/runtime.py）：第一次用网页视频时解进
-/// 组件目录。
+/// 随应用带的 Python 与 QuickJS-NG（make runtime 备好、build.rs 交来，见 scripts/runtime.py）：第一次安装或启动插件时解进
+/// 插件目录。
 #[cfg(bundled_runtime)]
-fn bundle() -> Option<solen_app::ytdlp::Bundle> {
+fn bundle() -> Option<solen_app::plugin::Bundle> {
     use std::borrow::Cow;
-    Some(solen_app::ytdlp::Bundle {
-        python: solen_app::ytdlp::Bundled {
+    Some(solen_app::plugin::Bundle {
+        python: solen_app::plugin::Bundled {
             id: env!("SOLEN_RUNTIME_PYTHON_ID").to_owned(),
             bytes: Cow::Borrowed(include_bytes!(env!("SOLEN_RUNTIME_PYTHON_PATH"))),
             executable: env!("SOLEN_RUNTIME_PYTHON_EXECUTABLE").to_owned(),
         },
-        python_abi: env!("SOLEN_RUNTIME_PYTHON_ABI").to_owned(),
-        quickjs: solen_app::ytdlp::Bundled {
+        quickjs: solen_app::plugin::Bundled {
             id: env!("SOLEN_RUNTIME_QUICKJS_ID").to_owned(),
             bytes: Cow::Borrowed(include_bytes!(env!("SOLEN_RUNTIME_QUICKJS_PATH"))),
             executable: env!("SOLEN_RUNTIME_QUICKJS_FILE").to_owned(),
@@ -83,37 +82,10 @@ fn bundle() -> Option<solen_app::ytdlp::Bundle> {
     })
 }
 
-/// 应用不发布的平台没有随带的运行时：网页视频用不了。
+/// 应用不发布的平台没有随带的运行时：插件装不了。
 #[cfg(not(bundled_runtime))]
-fn bundle() -> Option<solen_app::ytdlp::Bundle> {
+fn bundle() -> Option<solen_app::plugin::Bundle> {
     None
-}
-
-/// 随安装包附上的 `yt-dlp` 插件目录（位置规则与 `about.rs` 的 `installed_notices` 一致）；直接运行未打包的构建产物时回退到源码树下的 `plugins/yt-dlp`。
-fn ytdlp_plugin_dir() -> Result<PathBuf, String> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(beside) = exe.parent()
-    {
-        let packaged = if cfg!(target_os = "macos") {
-            Some(beside.join("../Resources/plugins/yt-dlp"))
-        } else if cfg!(target_os = "windows") {
-            Some(beside.join("plugins/yt-dlp"))
-        } else {
-            exe.file_name()
-                .map(|name| beside.join("../lib").join(name).join("plugins/yt-dlp"))
-        };
-        if let Some(dir) = packaged
-            && dir.join("plugin.json").is_file()
-        {
-            return Ok(dir);
-        }
-    }
-    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp");
-    if dev.join("plugin.json").is_file() {
-        Ok(dev)
-    } else {
-        Err("找不到随应用分发的 yt-dlp 插件目录".to_owned())
-    }
 }
 
 /// 任务存储的位置：系统给应用放数据的目录（macOS 为 ~/Library/Application Support）下的 solen/tasks.sqlite。
@@ -241,22 +213,20 @@ fn main() {
                         }
                         Err(error) => return Err(Failure::new("启动失败", error.to_string())),
                     };
-                    let ytdlp_plugin = ytdlp_plugin_dir()
-                        .map_err(|reason| Failure::new("启动失败", reason))?;
                     let handoffs = solen_instance::listen(&path);
                     let (service, events) = Service::new(
                         store,
                         MAX_REQUESTS,
                         TorrentNetwork::Internet,
                         solen_app::pikpak::Endpoints::official(),
-                        // 网页视频的组件放在任务存储旁的 components 下
-                        solen_app::WebConfig::for_ytdlp(
-                            path.with_file_name("components"),
-                            bundle(),
-                            solen_app::ytdlp::Sources::official(),
-                            Some(solen_app::WebConfig::UPDATE_EVERY),
-                            ytdlp_plugin,
-                        ),
+                        // 插件放在任务存储旁的 plugins 下；旧版本的 components 存在时启动后自动迁移并清理
+                        solen_app::PluginConfig {
+                            legacy: Some(path.with_file_name("components")),
+                            ..solen_app::PluginConfig::official(
+                                path.with_file_name("plugins"),
+                                bundle(),
+                            )
+                        },
                     )
                         .map_err(|error| Failure::new("启动失败", error.to_string()))?;
                     let pages = Arc::new(pages::Host::default());

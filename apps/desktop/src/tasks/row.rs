@@ -49,9 +49,9 @@ pub struct Present {
 pub enum Walked {
     /// 认地址
     Identify,
-    /// 插件或 yt-dlp 解析网页
+    /// 插件解析网页
     Resolve,
-    /// 安装 yt-dlp
+    /// 安装插件
     Install,
     /// 磁力链接取种子信息
     Metadata,
@@ -72,7 +72,7 @@ impl Walked {
             Preparation::Working(step) => match step {
                 Step::Identifying => Walked::Identify,
                 Step::Resolving { .. } => Walked::Resolve,
-                Step::Installing(_) => Walked::Install,
+                Step::Installing { .. } => Walked::Install,
                 Step::Metadata(_) => Walked::Metadata,
                 Step::PageQueued { .. } => Walked::PageQueue,
                 Step::Page { .. } => Walked::Page,

@@ -4,12 +4,16 @@ use std::time::Duration;
 
 use hs_m3u8_core::{FileProgress, Probe, Progress, Proxy, Stage as JobStage};
 use serde_json::{Value, json};
+use solen_app::plugin::{
+    HostOverlap, Index, InstallProgress, InstallStage, Isolation, Listing, OptionItem, Release,
+    SettingKind,
+};
 use solen_app::web::{AudioCodec, Choice, Preference, VideoCodec};
-use solen_app::ytdlp::InstallProgress;
 use solen_app::{
-    Action, CloudPhase, CloudProgress, Event, Kind, Offer, Recognized, SeedEnd, Seeding, Settings,
-    Snapshot, Stage, Status, Step, StreamOption, Task, TaskId, Theme, TorrentInfo, TorrentPhase,
-    TorrentProgress, WebProgress, WebState,
+    Action, Available, CloudPhase, CloudProgress, Event, Inspection, Kind, Offer, OfferState,
+    PluginInfo, PluginSource, PluginState, Recognized, SeedEnd, Seeding, SettingValue, Settings,
+    SiteChoice, Snapshot, Stage, Status, Step, StreamOption, Task, TaskId, Theme, TorrentInfo,
+    TorrentPhase, TorrentProgress, WebProgress,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -37,6 +41,7 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::SwitchToHls => Some("switch-to-hls"),
         Action::SwitchToMatroska => Some("switch-to-matroska"),
         Action::Resume => Some("resume"),
+        Action::InstallPlugin => Some("install-plugin"),
         Action::Pause => Some("pause"),
         Action::Stop => Some("stop"),
         Action::Discard => Some("discard"),
@@ -111,8 +116,17 @@ fn step(step: &Step) -> Value {
     match step {
         Step::Identifying => json!({ "kind": "identifying" }),
         Step::Resolving { plugin } => json!({ "kind": "resolving", "plugin": plugin }),
-        Step::Installing(progress) => {
-            json!({ "kind": "installing", "progress": install(*progress) })
+        Step::Installing {
+            plugin,
+            name,
+            progress,
+        } => {
+            json!({
+                "kind": "installing",
+                "plugin": plugin,
+                "name": name,
+                "progress": install(*progress),
+            })
         }
         Step::Metadata(progress) => json!({
             "kind": "metadata",
@@ -132,8 +146,23 @@ fn step(step: &Step) -> Value {
     }
 }
 
+fn install_stage(stage: InstallStage) -> &'static str {
+    match stage {
+        InstallStage::Preparing => "preparing",
+        InstallStage::Runtime => "runtime",
+        InstallStage::Package => "package",
+        InstallStage::Dependencies => "dependencies",
+        InstallStage::Setup => "setup",
+        InstallStage::Checking => "checking",
+    }
+}
+
 fn install(progress: InstallProgress) -> Value {
-    json!({ "bytes": progress.bytes, "total": progress.total })
+    json!({
+        "stage": install_stage(progress.stage),
+        "bytes": progress.bytes,
+        "total": progress.total,
+    })
 }
 
 /// 停下等用户时的可选项；`kind` 与 `tasks.choose` 的 `answer` 怎么对应见 README.md。
@@ -170,18 +199,25 @@ fn offer(offer: &Offer) -> Value {
             }
             value
         }
-        Offer::Components(state) => {
-            let (state, reason) = match state {
-                WebState::Unavailable => ("unavailable", None),
-                WebState::Missing => ("missing", None),
-                WebState::Installing(_) => ("installing", None),
-                WebState::Ready(_) => ("ready", None),
-                WebState::Updating { .. } => ("updating", None),
-                WebState::UpdateFailed { reason, .. } => ("update-failed", Some(reason)),
-                WebState::Failed(reason) => ("failed", Some(reason)),
-                WebState::Broken(reason) => ("broken", Some(reason)),
+        Offer::Components(offer) => {
+            let (state, reason) = match &offer.state {
+                OfferState::Missing => ("missing", None),
+                OfferState::Failed(reason) => ("failed", Some(reason.as_str())),
+                OfferState::Broken(reason) => ("broken", Some(reason.as_str())),
             };
-            json!({ "kind": "components", "state": state, "reason": reason })
+            json!({
+                "kind": "components",
+                "id": offer.id,
+                "name": offer.name,
+                "version": offer.version,
+                "repository": offer.repository,
+                "permissions": offer.permissions,
+                "isolation": isolation(offer.isolation),
+                "follow": offer.follow,
+                "size": offer.size,
+                "state": state,
+                "reason": reason,
+            })
         }
         Offer::Streams(options) => json!({ "kind": "streams", "streams": streams(options) }),
         Offer::Page(ask) => json!({ "kind": "page", "for": solen_app::Ask::Page(*ask).code() }),
@@ -425,6 +461,7 @@ pub fn event(event: &Event) -> Notice {
             )
         }
         Event::SettingsChanged => plain(None, "settings.changed", json!({})),
+        Event::Plugin { id } => plain(None, "plugin.changed", json!({ "id": id })),
     }
 }
 
@@ -564,4 +601,211 @@ fn web_progress(progress: &WebProgress) -> Value {
             "total": total,
         }),
     }
+}
+
+fn isolation(iso: Isolation) -> Value {
+    json!({
+        "isolated": iso.is_isolated(),
+        "text": iso.to_string(),
+    })
+}
+
+fn plugin_source(source: &PluginSource) -> Value {
+    match source {
+        PluginSource::Repo {
+            repository,
+            channel,
+        } => json!({
+            "kind": "repo",
+            "repository": repository,
+            "channel": channel,
+        }),
+        PluginSource::GitHub {
+            repository,
+            tag,
+            path,
+        } => json!({
+            "kind": "github",
+            "repository": repository,
+            "tag": tag,
+            "path": path,
+        }),
+        PluginSource::Local { dir } => json!({
+            "kind": "local",
+            "dir": dir,
+        }),
+    }
+}
+
+fn plugin_state(state: &PluginState) -> Value {
+    match state {
+        PluginState::Pending => json!({ "kind": "pending" }),
+        PluginState::Installing(progress) => {
+            json!({ "kind": "installing", "progress": install(*progress) })
+        }
+        PluginState::Ready => json!({ "kind": "ready" }),
+        PluginState::Updating(progress) => {
+            json!({ "kind": "updating", "progress": install(*progress) })
+        }
+        PluginState::Failed(reason) => json!({ "kind": "failed", "reason": reason }),
+        PluginState::UpdateFailed(reason) => json!({ "kind": "update-failed", "reason": reason }),
+        PluginState::Broken(reason) => json!({ "kind": "broken", "reason": reason }),
+    }
+}
+
+fn setting_value(item: &SettingValue) -> Value {
+    let mut value = match &item.def.kind {
+        SettingKind::String { default } => json!({
+            "type": "string",
+            "default": default,
+        }),
+        SettingKind::Secret => json!({
+            "type": "secret",
+        }),
+        SettingKind::Bool { default } => json!({
+            "type": "bool",
+            "default": default,
+        }),
+        SettingKind::Enum { options, default } => json!({
+            "type": "enum",
+            "default": default,
+            "options": options,
+        }),
+        SettingKind::Choice { default } => json!({
+            "type": "choice",
+            "default": default,
+        }),
+    };
+    value["key"] = json!(item.def.key);
+    value["title"] = json!(item.def.title);
+    value["value"] = item.value.clone();
+    value
+}
+
+fn available_update(available: &Available) -> Value {
+    json!({
+        "version": available.version,
+        "confirm": available.confirm,
+        "skipped": available.skipped,
+    })
+}
+
+pub fn plugin_info(info: &PluginInfo) -> Value {
+    json!({
+        "id": info.id,
+        "name": info.name,
+        "version": info.version,
+        "source": info.source.as_ref().map(plugin_source),
+        "commit": info.commit,
+        "enabled": info.enabled,
+        "autoUpdate": info.auto_update,
+        "previous": info.previous,
+        "state": plugin_state(&info.state),
+        "isolation": info.isolation.map(isolation),
+        "ops": info.ops,
+        "permissions": info.permissions,
+        "settings": info.settings.iter().map(setting_value).collect::<Vec<_>>(),
+        "update": info.update.as_ref().map(available_update),
+    })
+}
+
+pub fn site_choice(site: &SiteChoice) -> Value {
+    json!({
+        "host": site.host,
+        "chosen": site.chosen,
+        "plugins": site.plugins,
+    })
+}
+
+fn host_overlap(overlap: &HostOverlap) -> Value {
+    json!({
+        "host": overlap.pattern.as_pattern_str(),
+        "plugins": overlap.plugins,
+    })
+}
+
+pub fn inspection(info: &Inspection) -> Value {
+    json!({
+        "id": info.id,
+        "name": info.name,
+        "version": info.version,
+        "author": info.author,
+        "description": info.description,
+        "source": plugin_source(&info.source),
+        "commit": info.commit,
+        "ops": info.ops,
+        "permissions": info.permissions,
+        "follow": info.follow,
+        "isolation": isolation(info.isolation),
+        "dependencies": info.dependencies.map(|(count, size)| json!({ "count": count, "size": size })),
+        "overlaps": info.overlaps.iter().map(host_overlap).collect::<Vec<_>>(),
+        "installed": info.installed,
+    })
+}
+
+fn release(rel: &Release) -> Value {
+    let wheels: serde_json::Map<String, Value> = rel
+        .wheels
+        .iter()
+        .map(|(target, w)| (target.clone(), json!({ "count": w.count, "size": w.size })))
+        .collect();
+    json!({
+        "version": rel.version,
+        "packageVersion": rel.package_version,
+        "prerelease": rel.prerelease,
+        "commit": rel.commit,
+        "url": rel.url.as_str(),
+        "size": rel.size,
+        "sha256": rel.sha256,
+        "wheels": wheels,
+        "updatedAt": rel.updated_at,
+    })
+}
+
+fn listing(item: &Listing) -> Value {
+    let channels: serde_json::Map<String, Value> = item
+        .channels
+        .iter()
+        .map(|(ch, rel)| (ch.clone(), release(rel)))
+        .collect();
+    let history: Vec<Value> = item
+        .history
+        .iter()
+        .map(|h| {
+            json!({
+                "version": h.version,
+                "channel": h.channel,
+                "publishedAt": h.published_at,
+                "summary": h.summary,
+            })
+        })
+        .collect();
+    json!({
+        "id": item.id,
+        "name": item.name,
+        "author": item.author,
+        "description": item.description,
+        "ops": item.ops,
+        "runtimes": item.runtimes,
+        "permissions": item.permissions,
+        "follow": item.follow,
+        "hasSettings": item.has_settings,
+        "defaultChannel": item.default_channel,
+        "readmeUrl": item.readme_url,
+        "channels": channels,
+        "history": history,
+    })
+}
+
+pub fn plugin_index(index: &Index) -> Value {
+    json!({
+        "version": index.version,
+        "repository": index.repository,
+        "generatedAt": index.generated_at,
+        "plugins": index.plugins.iter().map(listing).collect::<Vec<_>>(),
+    })
+}
+
+pub fn option_items(items: &[OptionItem]) -> Value {
+    json!({ "options": items })
 }

@@ -6,7 +6,6 @@ use hs_m3u8_core::{
     WorkDirProblem,
 };
 use solen_plugin::{ConnectionFault, CookieReason, PluginError};
-use solen_ytdlp::CookieSource;
 
 /// 任务以失败结束：种类与说明。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,26 +24,20 @@ impl Failure {
         }
     }
 
-    /// 插件解析或代下报的错误：`cookie_source` 用于生成面向具体浏览器与资料的提示，`builtin_components` 区分随附的 `yt-dlp`
-    /// 组件（报 [`FailureKind::WebComponents`]）与一般插件（报 [`FailureKind::Plugin`]）。
-    pub fn of_plugin(
-        error: &PluginError,
-        cookie_source: Option<&CookieSource>,
-        builtin_components: bool,
-    ) -> Failure {
+    /// 插件解析或代下报的错误：连接失败的说明照 [`Connection::explain`] 写，读浏览器的登录信息失败的照细类写怎么办（插件
+    /// 给的原文里有读的是哪个浏览器）。
+    pub(crate) fn of_plugin(error: &PluginError) -> Failure {
         let message = match error {
             PluginError::Connection {
                 fault,
                 direct,
                 detail,
             } => Connection::from(*fault).explain(*direct, detail),
-            PluginError::Cookies { reason, message } => {
-                cookie_trouble(*reason, cookie_source, message)
-            }
+            PluginError::Cookies { reason, message } => cookie_trouble(*reason, message),
             _ => error.to_string(),
         };
         Failure {
-            kind: FailureKind::of_plugin(error, builtin_components),
+            kind: FailureKind::of_plugin(error),
             message,
         }
     }
@@ -71,64 +64,28 @@ impl Failure {
     }
 }
 
-/// 按 [`CookieReason`] 与可选的浏览器选择组装面向用户的 Cookie 读取失败说明。
-fn cookie_trouble(reason: CookieReason, source: Option<&CookieSource>, raw: &str) -> String {
-    let Some(source) = source else {
-        return match reason {
-            CookieReason::Missing => {
-                "未找到所选浏览器的 Cookie 数据，请确认已用该浏览器打开过网站".to_owned()
-            }
-            CookieReason::Denied if cfg!(target_os = "macos") => {
-                "系统未允许读取浏览器的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试"
-                    .to_owned()
-            }
-            CookieReason::Denied => format!("没有权限读取浏览器的数据目录（{raw}）"),
-            CookieReason::Keychain => {
-                "未能取得解密浏览器 Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试"
-                    .to_owned()
-            }
-            CookieReason::Keyring => {
-                format!("未能从系统密钥环取得解密浏览器 Cookie 的密钥（{raw}）")
-            }
-            CookieReason::Encrypted => {
-                "Windows 上的该浏览器使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录"
-                    .to_owned()
-            }
-            CookieReason::Locked => "浏览器的 Cookie 数据库正被占用，请先关闭该浏览器后重试".to_owned(),
-            CookieReason::Stalled => {
-                "等待读取浏览器 Cookie 超时：请查看是否有被遮挡的系统授权窗口，或关闭浏览器后重试".to_owned()
-            }
-            CookieReason::Other => raw.to_owned(),
-        };
-    };
-    let name = source.browser.label();
-    let target = match &source.profile {
-        Some(dir) => format!("{name}（资料 {}）", dir.display()),
-        None => name.to_owned(),
-    };
+/// 读浏览器的登录信息失败时给用户看的说明：按细类 `reason` 写怎么办，`raw` 为插件给的原文。
+fn cookie_trouble(reason: CookieReason, raw: &str) -> String {
     match reason {
         CookieReason::Missing => {
-            format!("未找到 {target} 的 Cookie 数据，请确认已用该浏览器打开过网站")
+            format!("未找到所选浏览器的 Cookie 数据，请确认已用该浏览器打开过网站（{raw}）")
         }
         CookieReason::Denied if cfg!(target_os = "macos") => format!(
-            "系统未允许读取 {name} 的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试"
+            "系统未允许读取浏览器的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试（{raw}）"
         ),
-        CookieReason::Denied => format!("没有权限读取 {target} 的数据目录（{raw}）"),
+        CookieReason::Denied => format!("没有权限读取浏览器的数据目录（{raw}）"),
         CookieReason::Keychain => format!(
-            "未能取得解密 {name} Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试"
+            "未能取得解密浏览器 Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试（{raw}）"
         ),
-        CookieReason::Keyring => format!("未能从系统密钥环取得解密 {name} Cookie 的密钥（{raw}）"),
+        CookieReason::Keyring => format!("未能从系统密钥环取得解密浏览器 Cookie 的密钥（{raw}）"),
         CookieReason::Encrypted => format!(
-            "Windows 上的 {name} 使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录"
+            "Windows 上的该浏览器使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录（{raw}）"
         ),
         CookieReason::Locked => {
-            format!("{target} 的 Cookie 数据库正被占用，请先关闭 {name} 后重试")
-        }
-        CookieReason::Stalled if source.browser == solen_ytdlp::Browser::Firefox => {
-            format!("读取 {target} 的 Cookie 超时：请先关闭 {name} 或稍后重试")
+            format!("浏览器的 Cookie 数据库正被占用，请先关闭该浏览器后重试（{raw}）")
         }
         CookieReason::Stalled => format!(
-            "等待系统授权读取 {name} 的 Cookie 超时：请查看是否有被遮挡的钥匙串或密钥环授权窗口，处理后重试"
+            "等待读取浏览器 Cookie 超时：请查看是否有被遮挡的系统授权窗口，或关闭浏览器后重试（{raw}）"
         ),
         CookieReason::Other => raw.to_owned(),
     }
@@ -241,7 +198,7 @@ pub enum FailureKind {
     WebLogin,
     /// 网页视频：网站按地区限制，换个代理（出口）后再继续
     WebGeo,
-    /// 网页视频：网页解析不了，多为网站改版了、yt-dlp 要更新，更新后再继续
+    /// 网页视频：网页解析不了，多为网站改版了、解析它的插件要更新，更新后再继续
     WebExtract,
     /// 网页视频：网站说视频不可用了（删了、转为私密等），或网页现在是另一个视频：只能放弃或另建
     WebGone,
@@ -254,12 +211,12 @@ pub enum FailureKind {
     /// 网页视频：解析时网站拦下了这个出口（网页或接口回 403、412：多为出口 IP 被风控，如 B 站对境外代理）。换直连或
     /// 别的出口、登录后再继续
     WebBlocked,
-    /// 网页视频：设置里选的浏览器的 Cookie 没读出或没读全（没装、系统不让读、钥匙串没给钥匙、Windows 上加密了等），还没
-    /// 向网站发请求。照说明处理或改选浏览器后再继续
+    /// 网页视频：插件设置里选的浏览器的 Cookie 没读出或没读全（没装、钥匙串没给钥匙、Windows 上加密了等），还没向网站
+    /// 发请求。照说明处理或改选浏览器后再继续
     WebCookies,
-    /// 网页视频：解析组件没装好或坏了，重新安装后再继续
-    WebComponents,
-    /// 插件的进程起不来，或它的回应不合协议：停用这个插件（第三方的）或重装组件（yt-dlp）后再继续
+    /// 网页视频：同上，系统不让读浏览器的数据目录（macOS 上缺完全磁盘访问权限）：给了权限后再继续
+    WebCookiesDenied,
+    /// 插件没装、停用了、进程起不来，或它的回应不合协议：装上或重装这个插件后再继续
     Plugin,
     /// 其余（任务目录正被别的任务或没做完的放弃占着、本机建不出 HTTP 客户端、不经暂停的取消）
     Other,
@@ -360,7 +317,7 @@ impl FailureKind {
     }
 
     /// 插件解析或代下报的错误对应的 [`FailureKind`]。取消算其余：任务里的取消即暂停，由调用方先分出去。
-    pub fn of_plugin(error: &PluginError, builtin_components: bool) -> FailureKind {
+    pub fn of_plugin(error: &PluginError) -> FailureKind {
         match error {
             PluginError::Login(_) => FailureKind::WebLogin,
             PluginError::Geo(_) => FailureKind::WebGeo,
@@ -369,24 +326,15 @@ impl FailureKind {
             PluginError::Changed(_) => FailureKind::WebChanged,
             PluginError::RateLimited(_) => FailureKind::Status(429),
             PluginError::Blocked(_) => FailureKind::WebBlocked,
+            PluginError::Cookies {
+                reason: CookieReason::Denied,
+                ..
+            } => FailureKind::WebCookiesDenied,
             PluginError::Cookies { .. } => FailureKind::WebCookies,
             PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
                 FailureKind::Network
             }
-            PluginError::Broken(_) => {
-                if builtin_components {
-                    FailureKind::WebComponents
-                } else {
-                    FailureKind::Plugin
-                }
-            }
-            PluginError::Crashed(_) => {
-                if builtin_components {
-                    FailureKind::WebExtract
-                } else {
-                    FailureKind::Plugin
-                }
-            }
+            PluginError::Broken(_) | PluginError::Crashed(_) => FailureKind::Plugin,
             PluginError::Disk(_) => FailureKind::Disk,
             PluginError::Unsupported(_) | PluginError::Other(_) => FailureKind::WebExtract,
             PluginError::Proxy(_)
@@ -433,8 +381,8 @@ impl FailureKind {
 
     /// 用户处理了外面的情况（网络恢复、腾出空间、挪走挡路的文件、重新登录网盘、等网盘额度恢复）后再试，有没有可能
     /// 成功；不需要处理什么的暂时性故障（408、429、5xx、超时、停滞、云端下载失败、校验不符）同样算，网页视频的要登录、
-    /// 地区限制、被拦截、浏览器的 Cookie 没读出、解析失败、被拒、组件坏了（登录、换代理出口、照说明处理或换浏览器、
-    /// 更新或重装组件之后）与认不出选中的画质（网站有时少给）也算。证书、内容不对、来源变了、放不进 MP4、没有可写出的、不支持、网盘接口变了、网页视频没了与其余再试也
+    /// 地区限制、被拦截、浏览器的 Cookie 没读出、解析失败、被拒、插件没装或坏了（登录、换代理出口、照说明处理或换浏览器、
+    /// 给了权限、装上、更新或重装插件之后）与认不出选中的画质（网站有时少给）也算。证书、内容不对、来源变了、放不进 MP4、没有可写出的、不支持、网盘接口变了、网页视频没了与其余再试也
     /// 一样的不算：它们要改请求头、换输出、改为续录、升级应用，或只能放弃。核心的 `Error::retryable` 只说「什么都不改」时，这里多算了要用户先处理的。
     pub fn retry_helps(self) -> bool {
         match self {
@@ -450,11 +398,11 @@ impl FailureKind {
             | FailureKind::WebLogin
             | FailureKind::WebGeo
             | FailureKind::WebExtract
-            | FailureKind::WebComponents
             | FailureKind::WebChanged
             | FailureKind::WebDenied
             | FailureKind::WebBlocked
             | FailureKind::WebCookies
+            | FailureKind::WebCookiesDenied
             | FailureKind::Plugin
             | FailureKind::Other => true,
             FailureKind::WebGone
@@ -487,11 +435,11 @@ impl FailureKind {
             | FailureKind::Other => true,
             FailureKind::Certificate
             | FailureKind::WebCookies
+            | FailureKind::WebCookiesDenied
             | FailureKind::WebGeo
             | FailureKind::WebExtract
             | FailureKind::WebGone
             | FailureKind::WebChanged
-            | FailureKind::WebComponents
             | FailureKind::Plugin
             | FailureKind::CloudLogin
             | FailureKind::CloudQuota
@@ -547,7 +495,7 @@ impl FailureKind {
             FailureKind::WebDenied => "web-denied".into(),
             FailureKind::WebBlocked => "web-blocked".into(),
             FailureKind::WebCookies => "web-cookies".into(),
-            FailureKind::WebComponents => "web-components".into(),
+            FailureKind::WebCookiesDenied => "web-cookies-denied".into(),
             FailureKind::Plugin => "plugin".into(),
             FailureKind::Other => "other".into(),
         }
@@ -581,7 +529,7 @@ impl FailureKind {
             "web-denied" => FailureKind::WebDenied,
             "web-blocked" => FailureKind::WebBlocked,
             "web-cookies" => FailureKind::WebCookies,
-            "web-components" => FailureKind::WebComponents,
+            "web-cookies-denied" => FailureKind::WebCookiesDenied,
             "plugin" => FailureKind::Plugin,
             "other" => FailureKind::Other,
             _ => FailureKind::Status(code.strip_prefix("status:")?.parse().ok()?),
@@ -620,7 +568,7 @@ pub(crate) fn every() -> Vec<FailureKind> {
         FailureKind::WebDenied,
         FailureKind::WebBlocked,
         FailureKind::WebCookies,
-        FailureKind::WebComponents,
+        FailureKind::WebCookiesDenied,
         FailureKind::Plugin,
         FailureKind::Other,
     ];
@@ -652,7 +600,7 @@ pub(crate) fn every() -> Vec<FailureKind> {
             | FailureKind::WebDenied
             | FailureKind::WebBlocked
             | FailureKind::WebCookies
-            | FailureKind::WebComponents
+            | FailureKind::WebCookiesDenied
             | FailureKind::Plugin
             | FailureKind::Other => {}
         }
@@ -752,15 +700,11 @@ mod tests {
         // 别的错误照原样
         let missing = http(HttpErrorKind::Status(404));
         assert_eq!(Failure::of_identify(&missing, true), Failure::of(&missing));
-        let reset = Failure::of_plugin(
-            &PluginError::Connection {
-                fault: ConnectionFault::Reset,
-                direct: true,
-                detail: "EOF".to_owned(),
-            },
-            None,
-            true,
-        );
+        let reset = Failure::of_plugin(&PluginError::Connection {
+            fault: ConnectionFault::Reset,
+            direct: true,
+            detail: "EOF".to_owned(),
+        });
         assert_eq!(reset.kind, FailureKind::Network);
         assert!(reset.message.contains("改用代理") && reset.message.contains("EOF"));
         let rejected = PluginError::Connection {
@@ -769,7 +713,7 @@ mod tests {
             detail: "407".to_owned(),
         };
         assert!(
-            Failure::of_plugin(&rejected, None, true)
+            Failure::of_plugin(&rejected)
                 .message
                 .contains("用户名与密码")
         );

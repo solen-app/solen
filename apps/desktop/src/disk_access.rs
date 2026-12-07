@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, Div, ParentElement as _, Styled as _, div, px};
-use solen_app::ytdlp::Browser;
 
 use crate::widgets::{self, Button, Kind};
 
@@ -15,17 +14,8 @@ const FULL_DISK_ACCESS: &str =
 /// 只受完全磁盘访问权限保护的目录（相对用户目录）：Safari 的数据
 const PROTECTED: &str = "Library/Safari";
 
-/// `browser` 的数据读不了时的警告：怎么办，macOS 上另有去开权限的按钮（见 [`button`]）。
-pub fn card(browser: Browser) -> Div {
-    widgets::note(browser.denied_hint(), true)
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .children(button())
-}
-
 /// 打开系统设置里「完全磁盘访问权限」那一页的按钮与它做了什么；不是 macOS 时为 None（没有这一页）。失败说明里已写了
-/// 怎么办时单用它。
+/// 怎么办时用它。
 pub fn button() -> Option<Div> {
     cfg!(target_os = "macos").then(|| {
         div()
@@ -45,8 +35,8 @@ pub fn button() -> Option<Div> {
 }
 
 /// 先列一次只受完全磁盘访问权限保护的目录（被拒时系统多会把本应用加进那一页的列表、开关关着；之前给过又删掉的不一定
-/// 再加），再打开那一页设置，并在 Finder 里选中本应用的 .app 供拖进列表。读的结果不用：有没有权限以
-/// [`Browser::access`] 为准。
+/// 再加），再打开那一页设置，并在 Finder 里选中本应用的 .app 供拖进列表。读的结果不用：有没有权限由运行插件时系统
+/// 是否放行决定。
 fn open_settings(cx: &mut App) {
     if let Some(home) = dirs::home_dir() {
         let _listed = std::fs::read_dir(home.join(PROTECTED));

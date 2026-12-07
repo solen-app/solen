@@ -12,8 +12,6 @@ publish = false
 base64.workspace = true
 solen-cloud = { path = "../cloud" }
 solen-plugin = { path = "../plugin" }
-# 网页视频：yt-dlp 的组件安装
-solen-ytdlp = { path = "../ytdlp" }
 solen-torrent = { path = "../torrent" }
 hs-m3u8-core.workspace = true
 icu_normalizer.workspace = true

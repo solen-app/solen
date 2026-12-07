@@ -7,9 +7,11 @@ mod diagnosis;
 mod error;
 mod failure;
 pub mod intake;
+mod legacy;
 mod naming;
 mod netcheck;
 pub mod page;
+mod plugins;
 mod preference;
 mod proxy_probe;
 mod public_trackers;
@@ -31,18 +33,21 @@ pub use intake::{Intake, Rejected};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport};
 pub use page::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
+pub use plugins::{
+    Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
+    PluginOffer, PluginSource, PluginState, SettingValue, SiteChoice,
+};
 pub use preference::StoredPreference;
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
-    Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, Handle, Offer, PikPakLogin,
-    Recognized, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, UpdateDownload,
-    WebConfig, WebProgress, WebState,
+    Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, GitHub, Handle, Offer,
+    PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting, Snapshot, Stage, Step,
+    StreamOption, UpdateDownload, WebProgress,
 };
 pub use settings::{Seeding, Settings, Theme};
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
-pub use solen_ytdlp as ytdlp;
 pub use store::Store;
 pub use task::{
     Ask, CloudFile, CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind,

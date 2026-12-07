@@ -85,7 +85,7 @@ fn pair(cookie: &Cookie) -> Option<String> {
     (!cookie.name.is_empty() && check_option_header("Cookie", &pair).is_ok()).then_some(pair)
 }
 
-/// 网页视频解析带的 Cookie 请求头（`cookies` 为网页引擎里会发往网页的）：合请求头要求、没有制表符（yt-dlp 的
+/// 网页视频解析带的 Cookie 请求头（`cookies` 为网页引擎里会发往网页的）：合请求头要求、没有制表符（Netscape
 /// cookies.txt 以它分列）的；一条都没有时为 None。
 pub fn cookie_header(cookies: &[Cookie]) -> Option<(String, String)> {
     let writable: Vec<Cookie> = cookies

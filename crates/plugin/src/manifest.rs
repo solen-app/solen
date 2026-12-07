@@ -564,64 +564,7 @@ impl Manifest {
 
     /// 校验认领规则集合与清单权限、操作声明的一致性，并编译检查每条正则。
     pub fn validate_rules(&self, rules: &[ClaimRule]) -> Result<(), ManifestError> {
-        let has_any_host = self.permissions.contains(&Permission::AnyHost);
-        let has_claim_op = self.ops.contains(&Op::Claim);
-        let has_resolve_op = self.ops.contains(&Op::Resolve);
-
-        for (index, rule) in rules.iter().enumerate() {
-            if rule.any_host {
-                if !has_any_host {
-                    return Err(ManifestError::new(format!(
-                        "第 {} 条认领规则使用了 any_host，但 permissions 未声明 any-host",
-                        index + 1
-                    )));
-                }
-                if !rule.hosts.is_empty() {
-                    return Err(ManifestError::new(format!(
-                        "第 {} 条认领规则同时指定了 any_host 与 hosts",
-                        index + 1
-                    )));
-                }
-                if rule.pattern.as_deref().is_none_or(str::is_empty) {
-                    return Err(ManifestError::new(format!(
-                        "第 {} 条认领规则使用 any_host 时必须提供非空 pattern",
-                        index + 1
-                    )));
-                }
-            } else if rule.hosts.is_empty() {
-                return Err(ManifestError::new(format!(
-                    "第 {} 条认领规则缺少 hosts",
-                    index + 1
-                )));
-            }
-            if rule.ask && !has_claim_op {
-                return Err(ManifestError::new(format!(
-                    "第 {} 条认领规则标记了 ask，但 ops 未声明 claim",
-                    index + 1
-                )));
-            }
-            if rule.refuse.is_none() && !has_resolve_op {
-                return Err(ManifestError::new(format!(
-                    "第 {} 条认领规则认领网址，但 ops 未声明 resolve",
-                    index + 1
-                )));
-            }
-            if let Some(pattern) = &rule.pattern {
-                if pattern.is_empty() {
-                    return Err(ManifestError::new(format!(
-                        "第 {} 条认领规则的 pattern 不能为空串（全站匹配请省略 pattern）",
-                        index + 1
-                    )));
-                }
-                fancy_regex::Regex::new(pattern).map_err(|error| {
-                    ManifestError::new(format!(
-                        "第 {} 条认领规则的正则无法编译：{error}",
-                        index + 1
-                    ))
-                })?;
-            }
-        }
-        Ok(())
+        validate_claim_rules(rules, &self.permissions, &self.ops)
     }
 
     /// 合并已存设置值（缺少的键按清单默认值补齐，多余的键忽略）为发给 `hello.settings` 的对象。
@@ -641,9 +584,17 @@ impl Manifest {
             .collect()
     }
 
-    /// 该插件在当前机器上启动子进程时的隔离方式：未声明 `browser-cookies` 且当前系统支持沙盒时一律隔离。
+    /// 该插件在当前机器上启动子进程时的隔离方式，见 [`Isolation::of`]。
     pub fn isolation(&self) -> Isolation {
-        if self.permissions.contains(&Permission::BrowserCookies) {
+        Isolation::of(&self.permissions)
+    }
+}
+
+impl Isolation {
+    /// 声明了权限 `permissions` 的插件在当前机器上启动子进程时的隔离方式：未声明 `browser-cookies` 且当前系统支持
+    /// 沙盒时一律隔离。
+    pub fn of(permissions: &[Permission]) -> Isolation {
+        if permissions.contains(&Permission::BrowserCookies) {
             return Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission);
         }
         match solen_sandbox::support() {
@@ -705,13 +656,79 @@ impl LoadedPlugin {
     }
 }
 
+/// 校验认领规则集合 `rules` 与声明的权限 `permissions`、操作 `ops` 一致，并编译检查每条正则（清单与仓库索引共用）。
+pub(crate) fn validate_claim_rules(
+    rules: &[ClaimRule],
+    permissions: &[Permission],
+    ops: &[Op],
+) -> Result<(), ManifestError> {
+    let has_any_host = permissions.contains(&Permission::AnyHost);
+    let has_claim_op = ops.contains(&Op::Claim);
+    let has_resolve_op = ops.contains(&Op::Resolve);
+
+    for (index, rule) in rules.iter().enumerate() {
+        if rule.any_host {
+            if !has_any_host {
+                return Err(ManifestError::new(format!(
+                    "第 {} 条认领规则使用了 any_host，但 permissions 未声明 any-host",
+                    index + 1
+                )));
+            }
+            if !rule.hosts.is_empty() {
+                return Err(ManifestError::new(format!(
+                    "第 {} 条认领规则同时指定了 any_host 与 hosts",
+                    index + 1
+                )));
+            }
+            if rule.pattern.as_deref().is_none_or(str::is_empty) {
+                return Err(ManifestError::new(format!(
+                    "第 {} 条认领规则使用 any_host 时必须提供非空 pattern",
+                    index + 1
+                )));
+            }
+        } else if rule.hosts.is_empty() {
+            return Err(ManifestError::new(format!(
+                "第 {} 条认领规则缺少 hosts",
+                index + 1
+            )));
+        }
+        if rule.ask && !has_claim_op {
+            return Err(ManifestError::new(format!(
+                "第 {} 条认领规则标记了 ask，但 ops 未声明 claim",
+                index + 1
+            )));
+        }
+        if rule.refuse.is_none() && !has_resolve_op {
+            return Err(ManifestError::new(format!(
+                "第 {} 条认领规则认领网址，但 ops 未声明 resolve",
+                index + 1
+            )));
+        }
+        if let Some(pattern) = &rule.pattern {
+            if pattern.is_empty() {
+                return Err(ManifestError::new(format!(
+                    "第 {} 条认领规则的 pattern 不能为空串（全站匹配请省略 pattern）",
+                    index + 1
+                )));
+            }
+            fancy_regex::Regex::new(pattern).map_err(|error| {
+                ManifestError::new(format!(
+                    "第 {} 条认领规则的正则无法编译：{error}",
+                    index + 1
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// 将经 [`validate_rel_path`] 校验过的 `/` 分隔相对路径拼到 `dir` 下。
 pub(crate) fn resolve_rel_path(dir: &Path, rel: &str) -> PathBuf {
     rel.split('/')
         .fold(dir.to_path_buf(), |acc, part| acc.join(part))
 }
 
-fn validate_identifier(value: &str, what: &str) -> Result<(), ManifestError> {
+pub(crate) fn validate_identifier(value: &str, what: &str) -> Result<(), ManifestError> {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return Err(ManifestError::new(format!("{what} 不能为空")));
@@ -727,7 +744,7 @@ fn validate_identifier(value: &str, what: &str) -> Result<(), ManifestError> {
     Ok(())
 }
 
-fn validate_version(version: &str) -> Result<(), ManifestError> {
+pub(crate) fn validate_version(version: &str) -> Result<(), ManifestError> {
     if version.is_empty()
         || version.len() > MAX_ID_LEN
         || !version

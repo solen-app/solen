@@ -9,7 +9,6 @@ mod flow;
 mod general;
 mod proxy_editor;
 mod torrent;
-mod web;
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -51,8 +50,6 @@ pub enum Section {
     Torrent,
     /// 云离线的网盘账号
     Cloud,
-    /// 网页视频的组件、更新渠道与登录信息
-    Web,
     Appearance,
     /// 控制协议的开关、端口与令牌
     Control,
@@ -61,11 +58,10 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 6] = [
         Section::Download,
         Section::Torrent,
         Section::Cloud,
-        Section::Web,
         Section::Appearance,
         Section::Control,
         Section::About,
@@ -76,7 +72,6 @@ impl Section {
             Section::Download => "下载",
             Section::Torrent => "BT",
             Section::Cloud => "网盘",
-            Section::Web => "网页视频",
             Section::Appearance => "外观",
             Section::Control => "外部控制",
             Section::About => "更新与关于",
@@ -88,7 +83,6 @@ impl Section {
             Section::Download => "settings-download",
             Section::Torrent => "settings-torrent",
             Section::Cloud => "settings-cloud",
-            Section::Web => "settings-web",
             Section::Appearance => "settings-appearance",
             Section::Control => "settings-control",
             Section::About => "settings-about",
@@ -157,11 +151,6 @@ pub struct SettingsView {
     control: control::ControlSettings,
     /// 设置被别处（控制协议）改了时换上新的
     _configured: Subscription,
-    web: web::WebSettings,
-    /// 看着网页视频组件的状态
-    _web: Task<()>,
-    /// 看着后台查新的 yt-dlp 的结果
-    _web_auto_check: Task<()>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -246,27 +235,6 @@ impl SettingsView {
             });
         });
         let mode = mode_of(&proxy);
-        let web_states = tasks.read(cx).service().web_state();
-        let web_auto = tasks.read(cx).service().web_auto_check();
-        let web = web::WebSettings {
-            state: web_states.borrow().clone(),
-            channel: settings.web_channel,
-            shown: settings.web_browser.as_ref().map(|source| source.browser),
-            listing: None,
-            listing_task: settings
-                .web_browser
-                .as_ref()
-                .map(|source| Self::list_profiles(source.browser, false, cx)),
-            browser: settings.web_browser,
-            browsers: tasks.read(cx).service().web_browsers(),
-            latest: None,
-            checking: None,
-            previous: tasks.read(cx).service().web_previous(),
-            error: None,
-            auto_check: web_auto.borrow().clone(),
-        };
-        let web_watch = Self::watch_web(cx, web_states);
-        let web_auto_watch = Self::watch_web_auto_check(cx, web_auto);
         SettingsView {
             tasks,
             home,
@@ -302,9 +270,6 @@ impl SettingsView {
             },
             control,
             _configured: configured,
-            web,
-            _web: web_watch,
-            _web_auto_check: web_auto_watch,
         }
     }
 
@@ -365,11 +330,6 @@ impl Render for SettingsView {
                 ]
             }
             Section::Cloud => vec![self.render_pikpak(cx)],
-            Section::Web => vec![
-                self.render_web_components(cx),
-                self.render_web_channel(cx),
-                self.render_web_browser(cx),
-            ],
             Section::Appearance => vec![self.render_theme(cx)],
             Section::Control => self.render_control(cx),
             Section::About => vec![self.render_updates(cx), self.render_about(cx)],

@@ -274,7 +274,7 @@ fn open_service(store: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
         },
         solen_app::pikpak::Endpoints::official(),
         // 没有解析组件：网页直接到内置网页里找流
-        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
+        solen_app::PluginConfig::without_plugins(std::env::temp_dir().join("solen-no-plugins")),
     )
     .unwrap()
 }

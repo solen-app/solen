@@ -273,6 +273,32 @@ impl Tasks {
         true
     }
 
+    /// 定下的网页视频任务因所需插件未装或损坏失败后，先安装插件再继续运行；退出中不开始。发起了时为 true，没成的
+    /// 原因写进提示。
+    pub fn install_task_plugin(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
+        let title = self.title(id);
+        if self.quitting() {
+            self.tell("正在退出，无法继续任务".to_owned(), cx);
+            return false;
+        }
+        if !self.row(id).is_some_and(Row::idle) {
+            return false;
+        }
+        let started = match self.service.install_task_plugin(id) {
+            Ok(_) => {
+                let row = self.row_mut(id).expect("上面刚找到这一行");
+                row.signal(Level::Info, "安装插件并重试".to_owned());
+                true
+            }
+            Err(error) => {
+                self.add_notice(format!("继续「{title}」失败：{error}"));
+                false
+            }
+        };
+        cx.notify();
+        started
+    }
+
     /// 不再续录，只把直播录制已录的写成输出；退出中不开始。开始写出了时为 true，没开始的原因写进提示。
     pub fn write_recorded(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         let title = self.title(id);

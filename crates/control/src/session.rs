@@ -16,8 +16,8 @@ use hs_m3u8_core::{Probe, Proxy, Url};
 use serde_json::{Value, json};
 use solen_app::web::Preference;
 use solen_app::{
-    Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting, Stage,
-    TaskId, Theme,
+    Accept, Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting,
+    Stage, TaskId, Theme,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
@@ -325,6 +325,77 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             configure(handle, *patch)?;
             Done::Now(json!({}))
         }
+        Call::Plugins => {
+            let plugins: Vec<Value> = handle.plugins().iter().map(wire::plugin_info).collect();
+            let sites: Vec<Value> = handle
+                .plugin_sites()
+                .iter()
+                .map(wire::site_choice)
+                .collect();
+            Done::Now(json!({ "plugins": plugins, "sites": sites }))
+        }
+        Call::PluginIndex(call::PluginIndex { refresh }) => {
+            later(handle.plugin_index(refresh), |index| {
+                wire::plugin_index(&index)
+            })
+        }
+        Call::InspectPlugin(from) => later(handle.inspect_plugin(from.into()), |info| {
+            wire::inspection(&info)
+        }),
+        Call::InstallPlugin(call::InstallPlugin {
+            id,
+            from,
+            permissions,
+            sites,
+        }) => {
+            handle.install_plugin(&id, from.into(), Accept { permissions, sites })?;
+            Done::Now(json!({}))
+        }
+        Call::UpdatePlugin(call::UpdatePlugin {
+            id,
+            permissions,
+            sites,
+        }) => {
+            handle.update_plugin(&id, Accept { permissions, sites })?;
+            Done::Now(json!({}))
+        }
+        Call::RollbackPlugin(call::PluginId { id }) => {
+            handle.rollback_plugin(&id)?;
+            Done::Now(json!({}))
+        }
+        Call::CancelPlugin(call::PluginId { id }) => {
+            handle.cancel_plugin_job(&id);
+            Done::Now(json!({}))
+        }
+        Call::SetPluginEnabled(call::SetPluginEnabled { id, enabled, sites }) => {
+            handle.set_plugin_enabled(&id, enabled, &sites)?;
+            Done::Now(json!({}))
+        }
+        Call::UninstallPlugin(call::PluginId { id }) => {
+            handle.uninstall_plugin(&id)?;
+            Done::Now(json!({}))
+        }
+        Call::SetPluginChannel(call::SetPluginChannel { id, channel }) => {
+            handle.set_plugin_channel(&id, &channel)?;
+            Done::Now(json!({}))
+        }
+        Call::SetPluginAutoUpdate(call::SetPluginAutoUpdate { id, auto_update }) => {
+            handle.set_plugin_auto_update(&id, auto_update)?;
+            Done::Now(json!({}))
+        }
+        Call::PluginOptions(call::PluginSettingKey { id, key }) => {
+            later(handle.plugin_options(&id, &key), |items| {
+                wire::option_items(&items)
+            })
+        }
+        Call::SetPluginSetting(call::SetPluginSetting { id, key, value }) => {
+            handle.set_plugin_setting(&id, &key, value)?;
+            Done::Now(json!({}))
+        }
+        Call::SetPluginSite(call::SetPluginSite { host, plugin }) => {
+            handle.set_site_plugin(&host, &plugin)?;
+            Done::Now(json!({}))
+        }
         Call::Info => Done::Now(json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
@@ -397,6 +468,7 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::Pause => handle.pause(id),
         call::Action::Stop => handle.stop(id),
         call::Action::Resume => drop(handle.resume(id)?),
+        call::Action::InstallPlugin => drop(handle.install_task_plugin(id)?),
         call::Action::Seed => handle.seed(id)?,
         call::Action::StopSeeding => handle.stop_seeding(id)?,
         call::Action::WriteRecorded => drop(handle.write_recorded(id)?),

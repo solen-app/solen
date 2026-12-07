@@ -1,12 +1,14 @@
 //! 各方法与它们的参数。参数里有认不出的字段时整条不收。
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use solen_app::OutputKind;
+use solen_app::plugin::Permission;
+use solen_app::{InstallFrom, OutputKind};
 
 use crate::rpc::{Fault, Request};
 
@@ -21,6 +23,20 @@ pub enum Call {
     SetHeaders(SetHeaders),
     Settings,
     SetSettings(Box<Patch>),
+    Plugins,
+    PluginIndex(PluginIndex),
+    InspectPlugin(FromSource),
+    InstallPlugin(InstallPlugin),
+    UpdatePlugin(UpdatePlugin),
+    RollbackPlugin(PluginId),
+    CancelPlugin(PluginId),
+    SetPluginEnabled(SetPluginEnabled),
+    UninstallPlugin(PluginId),
+    SetPluginChannel(SetPluginChannel),
+    SetPluginAutoUpdate(SetPluginAutoUpdate),
+    PluginOptions(PluginSettingKey),
+    SetPluginSetting(SetPluginSetting),
+    SetPluginSite(SetPluginSite),
     Info,
     Quit(Quit),
 }
@@ -37,6 +53,20 @@ impl Call {
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
+            "plugins.list" => read::<Nothing>(params).map(|_| Call::Plugins)?,
+            "plugins.index" => Call::PluginIndex(read(params)?),
+            "plugins.inspect" => Call::InspectPlugin(read(params)?),
+            "plugins.install" => Call::InstallPlugin(read(params)?),
+            "plugins.update" => Call::UpdatePlugin(read(params)?),
+            "plugins.rollback" => Call::RollbackPlugin(read(params)?),
+            "plugins.cancel" => Call::CancelPlugin(read(params)?),
+            "plugins.setEnabled" => Call::SetPluginEnabled(read(params)?),
+            "plugins.uninstall" => Call::UninstallPlugin(read(params)?),
+            "plugins.setChannel" => Call::SetPluginChannel(read(params)?),
+            "plugins.setAutoUpdate" => Call::SetPluginAutoUpdate(read(params)?),
+            "plugins.options" => Call::PluginOptions(read(params)?),
+            "plugins.setSetting" => Call::SetPluginSetting(read(params)?),
+            "plugins.setSite" => Call::SetPluginSite(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             method => return Err(Fault::unknown_method(method)),
@@ -145,6 +175,7 @@ pub struct Act {
 pub enum Action {
     Pause,
     Resume,
+    InstallPlugin,
     Stop,
     Discard,
     Forget,
@@ -229,4 +260,119 @@ pub struct Quit {
     /// 有任务在运行时也退出，它们暂停、下次打开后可继续
     #[serde(default)]
     pub force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIndex {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum FromSource {
+    Repo {
+        id: String,
+        channel: Option<String>,
+    },
+    Github {
+        repository: String,
+        tag: String,
+        #[serde(default)]
+        path: String,
+    },
+    Local {
+        dir: PathBuf,
+    },
+}
+
+impl From<FromSource> for InstallFrom {
+    fn from(from: FromSource) -> InstallFrom {
+        match from {
+            FromSource::Repo { id, channel } => InstallFrom::Repo { id, channel },
+            FromSource::Github {
+                repository,
+                tag,
+                path,
+            } => InstallFrom::GitHub {
+                repository,
+                tag,
+                path,
+            },
+            FromSource::Local { dir } => InstallFrom::Local(dir),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallPlugin {
+    pub id: String,
+    pub from: FromSource,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePlugin {
+    pub id: String,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginId {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginEnabled {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub sites: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginChannel {
+    pub id: String,
+    pub channel: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetPluginAutoUpdate {
+    pub id: String,
+    pub auto_update: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingKey {
+    pub id: String,
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginSetting {
+    pub id: String,
+    pub key: String,
+    pub value: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginSite {
+    pub host: String,
+    pub plugin: String,
 }

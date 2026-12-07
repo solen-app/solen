@@ -7549,7 +7549,6 @@ dependencies = [
  "solen-cloud",
  "solen-plugin",
  "solen-torrent",
- "solen-ytdlp",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -7624,14 +7623,17 @@ dependencies = [
  "axum",
  "fancy-regex",
  "psl",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "solen-sandbox",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "url",
+ "zip",
 ]
 
 [[package]]
@@ -7693,24 +7695,6 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "wry",
-]
-
-[[package]]
-name = "solen-ytdlp"
-version = "0.5.1"
-dependencies = [
- "axum",
- "dirs 7.0.0",
- "hs-m3u8-core",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "solen-plugin",
- "tar",
- "thiserror 2.0.21",
- "tokio",
- "zip",
 ]
 
 [[package]]
@@ -10683,12 +10667,13 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.6.1"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "953a376f4930ed5af88e1e65948385f76866b45e7f75b21ac275327d0eeb9b46"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.3",
  "indexmap",
  "libc",

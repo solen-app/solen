@@ -538,10 +538,10 @@ fn manifest_validation_and_effective_settings_enforce_contracts() {
             "ops": ["resolve", "options"],
             "runtimes": ["python", "quickjs"],
             "permissions": ["any-host", "browser-cookies"],
-            "requires": ["yt-dlp[default,curl-cffi]>=2026.1"],
+            "requires": ["sample-extractor[default]>=2026.1"],
             "channels": { "stable": { "prerelease": false }, "nightly": { "prerelease": true } },
             "build": "build.py",
-            "follow": "yt_dlp",
+            "follow": "sample_extractor",
             "claims": "claims.json",
             "settings": [
                 { "key": "api_base", "title": "接口地址", "type": "string", "default": "https://a" },

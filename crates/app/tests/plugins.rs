@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use hs_m3u8_core::{Proxy, Url};
-use solen_app::plugin::RuntimeKind;
-use solen_app::ytdlp::Sources;
+use solen_app::plugin::{Bundle, Bundled};
 use solen_app::{
-    Event, Events, FailureKind, Kind, Service, Status, Store, TaskId, TorrentNetwork, WebConfig,
+    Accept, Event, Events, FailureKind, GitHub, InstallFrom, Kind, PluginConfig, PluginState,
+    Service, Status, Store, TaskId, TorrentNetwork,
 };
 use tokio::runtime::Runtime;
 
@@ -23,52 +24,121 @@ fn workspace_root() -> PathBuf {
         .unwrap()
 }
 
-fn dev_python() -> PathBuf {
-    let venv = workspace_root().join(".venv");
-    let candidate = if cfg!(windows) {
-        venv.join("Scripts/python.exe")
-    } else {
-        venv.join("bin/python")
-    };
-    assert!(
-        candidate.is_file(),
-        "缺少 {}，请先运行 uv sync",
-        candidate.display()
-    );
-    candidate
+fn runtime_bundle() -> Bundle {
+    static BUNDLE: std::sync::OnceLock<Bundle> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let dist = workspace_root().join("third_party/runtime/dist");
+            let env = std::fs::read_to_string(dist.join("bundle.env"))
+                .expect("缺少 third_party/runtime/dist/bundle.env，请先运行 make runtime");
+            let get = |key: &str| {
+                env.lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                    .unwrap_or_else(|| panic!("bundle.env 缺少 {key}"))
+                    .to_owned()
+            };
+            let quickjs = get("QUICKJS_FILE");
+            Bundle {
+                python: Bundled {
+                    id: get("PYTHON_ID"),
+                    bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+                    executable: get("PYTHON_EXECUTABLE"),
+                },
+                quickjs: Bundled {
+                    id: get("QUICKJS_ID"),
+                    bytes: std::fs::read(dist.join(&quickjs)).unwrap().into(),
+                    executable: quickjs,
+                },
+            }
+        })
+        .clone()
 }
 
-fn test_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("app-plugins")
-        .join(name);
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_dir(name: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!("solen-app-plugins-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 
-fn service_with_plugins(dir: &Path, local_plugins: Vec<PathBuf>) -> (Service, Events) {
-    let mut local_runtimes = BTreeMap::new();
-    local_runtimes.insert(RuntimeKind::Python, dev_python());
-    let (service, events) = Service::new(
+fn wait_plugin_ready(rt: &Runtime, service: &Service, events: &mut Events, id: &str) {
+    rt.block_on(async {
+        loop {
+            if let Some(info) = service.plugins().into_iter().find(|p| p.id == id) {
+                match info.state {
+                    PluginState::Ready => return,
+                    PluginState::Installing(_) | PluginState::Updating(_) => {}
+                    other => panic!("插件 {id} 安装失败：{other:?}"),
+                }
+            }
+            match events.recv().await {
+                Some(_) => {}
+                None => panic!("事件通道已关闭"),
+            }
+        }
+    });
+}
+
+fn service_with_plugins(
+    rt: &Runtime,
+    dir: &Path,
+    local_plugins: Vec<(String, PathBuf)>,
+) -> (Service, Events) {
+    let (service, mut events) = Service::new(
         Store::open(&dir.join("tasks.sqlite")).unwrap(),
         NonZeroUsize::new(8).unwrap(),
         TorrentNetwork::Loopback {
             public_trackers: Vec::new(),
         },
         solen_app::pikpak::Endpoints::official(),
-        WebConfig {
-            root: dir.join("web"),
-            bundle: None,
-            sources: Sources::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
             update_every: None,
-            ytdlp_plugin: None,
-            local_plugins,
-            local_runtimes,
         },
     )
     .unwrap();
     service.set_proxy(&Proxy::Direct).unwrap();
+    for (id, path) in local_plugins {
+        let inspection = rt
+            .block_on(service.inspect_plugin(InstallFrom::Local(path.clone())))
+            .unwrap()
+            .unwrap();
+        service
+            .install_plugin(
+                &id,
+                InstallFrom::Local(path),
+                Accept {
+                    permissions: inspection.permissions,
+                    sites: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        wait_plugin_ready(rt, &service, &mut events, &id);
+    }
     (service, events)
 }
 
@@ -105,8 +175,9 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
     let out_dir = dir.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let example_dir = workspace_root().join("plugins/example");
-    let (service, mut events) = service_with_plugins(&dir, vec![example_dir]);
     let rt = Runtime::new().unwrap();
+    let (service, mut events) =
+        service_with_plugins(&rt, &dir, vec![("example".into(), example_dir)]);
 
     // 1. 同步剪贴板认领判定
     assert!(service.is_claimed(&Url::parse("https://example.test/v/1").unwrap()));
@@ -255,10 +326,9 @@ if __name__ == "__main__":
 }
 
 /// 两个已启用插件同时按主机认领 `overlap.test`：
-/// 未写入 `site_plugin` 时违反不变量，粘贴以 `FailureKind::Plugin` 失败并指明重合主机与两个插件名；
-/// 写入 `site_plugin` 后按选定插件路由并完成下载。
+/// 安装第二个插件时未传 `sites` 则默认选中新装的 `beta`；显式调用 `set_site_plugin` 切换为 `alpha` 后路由随之改变。
 #[test]
-fn overlapping_host_requires_site_plugin_and_routes_to_chosen_plugin() {
+fn overlapping_host_routes_to_chosen_plugin_and_enforces_invariant() {
     let dir = test_dir("overlap");
     let out_dir = dir.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -276,28 +346,25 @@ fn overlapping_host_requires_site_plugin_and_routes_to_chosen_plugin() {
 
     let alpha = write_simple_plugin(&dir, "alpha", "overlap.test", &stream_url);
     let beta = write_simple_plugin(&dir, "beta", "overlap.test", &stream_url);
-    let (service, mut events) = service_with_plugins(&dir, vec![alpha, beta]);
+    let (service, mut events) = service_with_plugins(
+        &rt,
+        &dir,
+        vec![("alpha".into(), alpha), ("beta".into(), beta)],
+    );
 
     let first = paste_one(&rt, &service, "https://overlap.test/watch/1", &out_dir);
-    match rt.block_on(wait_ended(&mut events, first)) {
-        Status::Failed(f) => {
-            assert_eq!(f.kind, FailureKind::Plugin);
-            assert!(f.message.contains("overlap.test"), "{}", f.message);
-            assert!(
-                f.message.contains("alpha") && f.message.contains("beta"),
-                "{}",
-                f.message
-            );
-        }
-        other => panic!("缺少 site_plugin 记录应以 Plugin 失败：{other:?}"),
-    }
+    assert_eq!(rt.block_on(wait_ended(&mut events, first)), Status::Done);
+    assert_eq!(
+        service.task(first).unwrap().spec.web().unwrap().plugin,
+        "beta"
+    );
 
-    service.set_site_plugin("overlap.test", "beta").unwrap();
+    service.set_site_plugin("overlap.test", "alpha").unwrap();
     let second = paste_one(&rt, &service, "https://overlap.test/watch/2", &out_dir);
     assert_eq!(rt.block_on(wait_ended(&mut events, second)), Status::Done);
     let settled = service.task(second).unwrap();
-    assert_eq!(settled.spec.web().unwrap().plugin, "beta");
-    assert_eq!(std::fs::read(out_dir.join("beta.mp4")).unwrap(), payload);
+    assert_eq!(settled.spec.web().unwrap().plugin, "alpha");
+    assert_eq!(std::fs::read(out_dir.join("alpha.mp4")).unwrap(), payload);
 
     // 未声明 download 操作的插件若返回 download: "plugin"，按协议违规报 FailureKind::Plugin
     let broken_dir = dir.join("undeclared-dl");
@@ -325,7 +392,8 @@ if __name__ == "__main__":
 "#,
     )
     .unwrap();
-    let (svc_bad, mut ev_bad) = service_with_plugins(&dir.join("bad-svc"), vec![broken_dir]);
+    let (svc_bad, mut ev_bad) =
+        service_with_plugins(&rt, &dir.join("bad-svc"), vec![("nodl".into(), broken_dir)]);
     let bad_id = paste_one(&rt, &svc_bad, "https://nodl.test/v", &out_dir);
     match rt.block_on(wait_ended(&mut ev_bad, bad_id)) {
         Status::Failed(f) => assert_eq!(f.kind, FailureKind::Plugin, "{}", f.message),
@@ -369,7 +437,8 @@ if __name__ == "__main__":
             ),
         )
         .unwrap();
-        let (svc_snoop, mut ev_snoop) = service_with_plugins(&snoop_root, vec![snoop_plugin]);
+        let (svc_snoop, mut ev_snoop) =
+            service_with_plugins(&rt, &snoop_root, vec![("snoop".into(), snoop_plugin)]);
         let snoop_id = paste_one(&rt, &svc_snoop, "https://snoop.test/v", &out_dir);
         match rt.block_on(wait_ended(&mut ev_snoop, snoop_id)) {
             Status::Failed(f) => {
@@ -383,4 +452,1499 @@ if __name__ == "__main__":
             other => panic!("预期沙盒拦截后以 WebGone 返回：{other:?}"),
         }
     }
+}
+
+fn dev_python() -> PathBuf {
+    let venv = workspace_root().join(".venv");
+    let candidate = if cfg!(windows) {
+        venv.join("Scripts/python.exe")
+    } else {
+        venv.join("bin/python")
+    };
+    assert!(
+        candidate.is_file(),
+        "缺少 {}，请先运行 uv sync",
+        candidate.display()
+    );
+    candidate
+}
+
+/// 用 `.venv` Python 生成 zip（返回字节与 SHA-256 十六进制字符串）。
+fn make_zip(out_zip: &Path, entries: &[(&str, &[u8])]) -> (Vec<u8>, String) {
+    let src_dir = out_zip.parent().unwrap().join("zip-stage");
+    let _ = std::fs::remove_dir_all(&src_dir);
+    for (rel, content) in entries {
+        let p = src_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+    let out = std::process::Command::new(dev_python())
+        .arg("-I")
+        .arg("-c")
+        .arg(
+            r#"
+import hashlib, sys, zipfile
+from pathlib import Path
+src, dest = Path(sys.argv[1]), Path(sys.argv[2])
+with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in sorted(src.rglob("*")):
+        if p.is_file():
+            zf.write(p, arcname=p.relative_to(src).as_posix())
+sys.stdout.write(hashlib.sha256(dest.read_bytes()).hexdigest())
+"#,
+        )
+        .arg(&src_dir)
+        .arg(out_zip)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sha = String::from_utf8(out.stdout).unwrap();
+    let bytes = std::fs::read(out_zip).unwrap();
+    let _ = std::fs::remove_dir_all(&src_dir);
+    (bytes, sha)
+}
+
+/// 生成合规纯 Python wheel（`helper_pkg-1.0.0-py3-none-any.whl`），返回（文件名、字节、SHA-256）。
+fn make_helper_wheel(dir: &Path) -> (String, Vec<u8>, String) {
+    let filename = "helper_pkg-1.0.0-py3-none-any.whl".to_owned();
+    let whl = dir.join(&filename);
+    let out = std::process::Command::new(dev_python())
+        .arg("-I")
+        .arg("-c")
+        .arg(
+            r#"
+import base64, hashlib, sys, zipfile
+from pathlib import Path
+dest = Path(sys.argv[1])
+files = {
+    "helper_pkg/__init__.py": b"TAG = 'dep1'\n",
+    "helper_pkg-1.0.0.dist-info/METADATA": b"Metadata-Version: 2.1\nName: helper-pkg\nVersion: 1.0.0\n",
+    "helper_pkg-1.0.0.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+}
+recs = []
+for name, data in files.items():
+    d = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+    recs.append(f"{name},sha256={d},{len(data)}")
+recs.append("helper_pkg-1.0.0.dist-info/RECORD,,")
+files["helper_pkg-1.0.0.dist-info/RECORD"] = ("\n".join(recs) + "\n").encode("utf-8")
+with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for name, data in files.items():
+        zf.writestr(name, data)
+sys.stdout.write(hashlib.sha256(dest.read_bytes()).hexdigest())
+"#,
+        )
+        .arg(&whl)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let sha = String::from_utf8(out.stdout).unwrap();
+    (filename, std::fs::read(&whl).unwrap(), sha)
+}
+
+/// 等待插件 `id` 完成安装或换版本（不再处于 `Pending`、`Installing` 或 `Updating`），返回最新状态。
+fn wait_plugin_settled(
+    rt: &Runtime,
+    service: &Service,
+    events: &mut Events,
+    id: &str,
+) -> solen_app::PluginInfo {
+    rt.block_on(async {
+        loop {
+            if let Some(info) = service.plugins().into_iter().find(|p| p.id == id)
+                && info.state != PluginState::Pending
+                && !info.state.busy()
+            {
+                return info;
+            }
+            assert!(events.recv().await.is_some(), "事件通道意外关闭");
+        }
+    })
+}
+
+/// 完整插件生命周期测试：
+/// 1. 仓库安装权限校验（未确认 `browser-cookies` 被拒、确认后装好带 wheel 的 `1.0.0`）；
+/// 2. 五类设置项（`secret` 读取只返布尔值不返明文、子进程实际收到明文，动态 `choice` 经 `plugin_options` 获取，非法 `enum` 值拒绝）；
+/// 3. 渠道切换（`stable` -> `nightly`）、手动更新到 `2.0.0`、离线回退到 `1.0.0`、以及自动更新跳过刚被回退的 `2.0.0`；
+/// 4. 解析遇到 `other` 错误时，开启自动更新的插件自动升级到新发布的 `2.1.0` 并重试解析成功完成下载；
+/// 5. 从模拟 GitHub 标签（annotated tag -> commit -> 归档子路径）安装插件；
+/// 6. 停用后已定下任务继续报 `FailureKind::Plugin`（不给 `InstallPlugin` 按钮），重新启用后恢复下载；卸载连同 `data/` 一并删除。
+#[test]
+fn plugin_lifecycle_repo_github_local_channels_rollback_autoupdate_settings_and_permissions() {
+    use solen_app::plugin::Permission;
+    use solen_app::{Action, Error};
+    use std::sync::{Arc, Mutex};
+
+    let Some(target) = solen_app::plugin::TARGET else {
+        return;
+    };
+    let dir = test_dir("lifecycle");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let media_bytes = b"ftypisom-lifecycle-video-payload".to_vec();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let index_doc: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let gh_commit = "0123456789abcdef0123456789abcdef01234567";
+
+    let base = rt.block_on(async {
+        let f_map = files.clone();
+        let idx_ref = index_doc.clone();
+        let clip = media_bytes.clone();
+        let app = axum::Router::new()
+            .route(
+                "/clip.mp4",
+                get(move || {
+                    let b = clip.clone();
+                    async move { ([("content-type", "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/index.json",
+                get(move || {
+                    let doc = idx_ref.lock().unwrap().clone();
+                    async move { ([("content-type", "application/json")], doc) }
+                }),
+            )
+            .route(
+                "/repos/org/third/commits/{tag}",
+                get(
+                    move |axum::extract::Path(tag): axum::extract::Path<String>| async move {
+                        if tag == "v0.3.0" {
+                            (
+                                StatusCode::OK,
+                                axum::Json(serde_json::json!({ "sha": gh_commit })),
+                            )
+                                .into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    },
+                ),
+            )
+            .fallback(get(move |uri: axum::http::Uri| {
+                let data = f_map.lock().unwrap().get(uri.path()).cloned();
+                async move {
+                    match data {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    let (whl_name, whl_bytes, whl_sha) = make_helper_wheel(&dir);
+    let whl_size = whl_bytes.len() as u64;
+    files
+        .lock()
+        .unwrap()
+        .insert(format!("/wheels/{whl_name}"), whl_bytes);
+
+    let lock_text = serde_json::json!({
+        target: [{
+            "name": "helper-pkg",
+            "version": "1.0.0",
+            "filename": whl_name,
+            "url": format!("{base}/wheels/{whl_name}"),
+            "size": whl_size,
+            "sha256": whl_sha,
+        }]
+    })
+    .to_string();
+
+    let make_repo_plugin = |ver: &str, supports_v21_page: bool| -> (Vec<u8>, String) {
+        let manifest = serde_json::json!({
+            "protocol": 1,
+            "id": "repo-vid",
+            "name": "Repo Video",
+            "version": ver,
+            "entry": "main.py",
+            "ops": ["resolve", "options"],
+            "runtimes": ["python"],
+            "permissions": ["browser-cookies"],
+            "requires": ["helper-pkg==1.0.0"],
+            "claims": [{ "hosts": ["repovid.test"] }],
+            "settings": [
+                { "key": "prefix", "title": "前缀", "type": "string", "default": "vid" },
+                { "key": "api_secret", "title": "密钥", "type": "secret" },
+                { "key": "hd", "title": "高清", "type": "bool", "default": true },
+                {
+                    "key": "container",
+                    "title": "封装",
+                    "type": "enum",
+                    "default": "mp4",
+                    "options": [{ "value": "mp4", "label": "MP4" }, { "value": "mkv", "label": "MKV" }]
+                },
+                { "key": "profile", "title": "配置集", "type": "choice", "default": "default" }
+            ]
+        })
+        .to_string();
+        let script = format!(
+            r#"from pathlib import Path
+import helper_pkg
+from solen_plugin import Plugin, fail
+
+plugin = Plugin("repo-vid", {ver:?})
+
+@plugin.on("options")
+def on_options(_ctx, req):
+    if req.get("key") == "profile":
+        return {{"options": [
+            {{"value": "default", "label": "默认配置", "enabled": True, "reason": None}},
+            {{"value": "pro", "label": "专业配置", "enabled": True, "reason": None}},
+        ]}}
+    return {{"options": []}}
+
+@plugin.on("resolve")
+def on_resolve(ctx, req):
+    Path(ctx.data_dir, "state.db").write_text("alive", encoding="utf-8")
+    url = str(req.get("url") or "")
+    if "/needs-v21" in url and not {supports}:
+        fail("other", "旧版解析器不认识新版页面结构")
+    sec = "hassec" if ctx.settings.get("api_secret") == "top-secret-99" else "nosec"
+    pref = ctx.settings.get("prefix", "vid")
+    prof = ctx.settings.get("profile", "default")
+    return {{
+        "media": {{
+            "id": "rv1",
+            "title": f"{{pref}}-{{sec}}-{{prof}}-{{helper_pkg.TAG}}-{ver}",
+            "formats": [{{
+                "id": "f1",
+                "url": "{base}/clip.mp4",
+                "protocol": "http",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+            }}],
+        }}
+    }}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+            supports = if supports_v21_page { "True" } else { "False" },
+        );
+        make_zip(
+            &dir.join(format!("repo-vid-{ver}.zip")),
+            &[
+                ("plugin.json", manifest.as_bytes()),
+                ("main.py", script.as_bytes()),
+                ("requirements.lock.json", lock_text.as_bytes()),
+            ],
+        )
+    };
+
+    let (v1_bytes, v1_sha) = make_repo_plugin("1.0.0", false);
+    let (v2_bytes, v2_sha) = make_repo_plugin("2.0.0", false);
+    let (v21_bytes, v21_sha) = make_repo_plugin("2.1.0", true);
+
+    // GitHub 源码归档：单顶层目录 third-<commit>/plugins/gh/
+    let gh_manifest = serde_json::json!({
+        "protocol": 1,
+        "id": "gh-plug",
+        "name": "GitHub Plugin",
+        "version": "0.3.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["ghplug.test"] }]
+    })
+    .to_string();
+    let gh_py = format!(
+        r#"from solen_plugin import Plugin
+plugin = Plugin("gh-plug", "0.3.0")
+@plugin.on("resolve")
+def r(_c, _q):
+    return {{"media": {{"id": "g1", "title": "from-gh", "formats": [
+        {{"id": "f1", "url": "{base}/clip.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
+    ]}}}}
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    let (gh_zip, _) = make_zip(
+        &dir.join("gh.zip"),
+        &[
+            ("third-0123/plugins/gh/plugin.json", gh_manifest.as_bytes()),
+            ("third-0123/plugins/gh/main.py", gh_py.as_bytes()),
+        ],
+    );
+
+    {
+        let mut f = files.lock().unwrap();
+        f.insert("/pkg/v1.zip".to_owned(), v1_bytes.clone());
+        f.insert("/pkg/v2.zip".to_owned(), v2_bytes.clone());
+        f.insert("/pkg/v21.zip".to_owned(), v21_bytes.clone());
+        f.insert(format!("/org/third/zip/{gh_commit}"), gh_zip);
+    }
+
+    let build_index =
+        |nightly_ver: &str, nightly_path: &str, nightly_len: usize, nightly_sha: &str| {
+            serde_json::json!({
+                "version": 1,
+                "repository": "solen-app/plugins",
+                "generated_at": 1_796_621_898,
+                "plugins": [{
+                    "id": "repo-vid",
+                    "name": "Repo Video",
+                    "ops": ["resolve", "options"],
+                    "runtimes": ["python"],
+                    "permissions": ["browser-cookies"],
+                    "has_settings": true,
+                    "default_channel": "stable",
+                    "claims": [{ "hosts": ["repovid.test"] }],
+                    "channels": {
+                        "stable": {
+                            "version": "1.0.0",
+                            "commit": "1111111111111111111111111111111111111111",
+                            "url": format!("{base}/pkg/v1.zip"),
+                            "size": v1_bytes.len(),
+                            "sha256": v1_sha,
+                            "wheels": { target: { "count": 1, "size": whl_size } },
+                            "updated_at": 1_796_621_898
+                        },
+                        "nightly": {
+                            "version": nightly_ver,
+                            "prerelease": true,
+                            "commit": "2222222222222222222222222222222222222222",
+                            "url": format!("{base}{nightly_path}"),
+                            "size": nightly_len,
+                            "sha256": nightly_sha,
+                            "wheels": { target: { "count": 1, "size": whl_size } },
+                            "updated_at": 1_796_621_999
+                        }
+                    },
+                    "history": []
+                }]
+            })
+            .to_string()
+        };
+    *index_doc.lock().unwrap() = build_index("2.0.0", "/pkg/v2.zip", v2_bytes.len(), &v2_sha);
+
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            github: GitHub {
+                api: Url::parse(&format!("{base}/")).unwrap(),
+                archive: Url::parse(&format!("{base}/")).unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 1. inspect_plugin 返回权限与依赖大小；未确认 browser-cookies 安装失败
+    let inspected = rt
+        .block_on(service.inspect_plugin(InstallFrom::Repo {
+            id: "repo-vid".to_owned(),
+            channel: None,
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inspected.version, "1.0.0");
+    assert_eq!(inspected.permissions, vec![Permission::BrowserCookies]);
+    assert_eq!(inspected.dependencies, Some((1, whl_size)));
+
+    service
+        .install_plugin(
+            "repo-vid",
+            InstallFrom::Repo {
+                id: "repo-vid".to_owned(),
+                channel: None,
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let failed_info = wait_plugin_settled(&rt, &service, &mut events, "repo-vid");
+    assert!(
+        matches!(failed_info.state, PluginState::Failed(ref msg) if msg.contains("browser-cookies")),
+        "{failed_info:?}"
+    );
+    assert!(failed_info.version.is_none());
+
+    // 确认权限后安装成功
+    service
+        .install_plugin(
+            "repo-vid",
+            InstallFrom::Repo {
+                id: "repo-vid".to_owned(),
+                channel: None,
+            },
+            Accept {
+                permissions: vec![Permission::BrowserCookies],
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let ready_info = wait_plugin_settled(&rt, &service, &mut events, "repo-vid");
+    assert_eq!(ready_info.state, PluginState::Ready);
+    assert_eq!(ready_info.version.as_deref(), Some("1.0.0"));
+
+    // 2. 设置项：secret 初始为 false，写入后读取仍为布尔 true（不泄漏明文），动态 choice options 可查，非法 enum 被拒
+    let sec_before = ready_info
+        .settings
+        .iter()
+        .find(|s| s.def.key == "api_secret")
+        .unwrap();
+    assert_eq!(sec_before.value, serde_json::Value::Bool(false));
+
+    assert!(matches!(
+        service.set_plugin_setting(
+            "repo-vid",
+            "container",
+            serde_json::Value::String("avi".to_owned())
+        ),
+        Err(Error::InvalidInput(_))
+    ));
+    let opts = rt
+        .block_on(service.plugin_options("repo-vid", "profile"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opts.len(), 2);
+    assert_eq!(opts[1].value, "pro");
+
+    service
+        .set_plugin_setting(
+            "repo-vid",
+            "api_secret",
+            serde_json::Value::String("top-secret-99".to_owned()),
+        )
+        .unwrap();
+    service
+        .set_plugin_setting(
+            "repo-vid",
+            "prefix",
+            serde_json::Value::String("my".to_owned()),
+        )
+        .unwrap();
+    service
+        .set_plugin_setting(
+            "repo-vid",
+            "profile",
+            serde_json::Value::String("pro".to_owned()),
+        )
+        .unwrap();
+    let updated_info = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "repo-vid")
+        .unwrap();
+    let sec_after = updated_info
+        .settings
+        .iter()
+        .find(|s| s.def.key == "api_secret")
+        .unwrap();
+    assert_eq!(sec_after.value, serde_json::Value::Bool(true));
+
+    let t1 = paste_one(&rt, &service, "https://repovid.test/v/1", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, t1)), Status::Done);
+    assert!(
+        out_dir.join("my-hassec-pro-dep1-1.0.0.mp4").is_file(),
+        "子进程应收到新设置与离线安装的依赖库"
+    );
+
+    // 3. 切换渠道到 nightly，更新到 2.0.0（无需重复传已授权限），再回退到 1.0.0，验证自动更新标记 skipped
+    assert!(matches!(
+        service.set_plugin_channel("repo-vid", "unknown-ch"),
+        Err(Error::InvalidInput(_))
+    ));
+    service.set_plugin_channel("repo-vid", "nightly").unwrap();
+    service
+        .update_plugin("repo-vid", Accept::default())
+        .unwrap();
+    let info_v2 = wait_plugin_settled(&rt, &service, &mut events, "repo-vid");
+    assert_eq!(info_v2.version.as_deref(), Some("2.0.0"));
+    assert_eq!(info_v2.previous.as_deref(), Some("1.0.0"));
+
+    service.rollback_plugin("repo-vid").unwrap();
+    let rolled = wait_plugin_settled(&rt, &service, &mut events, "repo-vid");
+    assert_eq!(rolled.version.as_deref(), Some("1.0.0"));
+    assert_eq!(rolled.previous.as_deref(), Some("2.0.0"));
+    let avail = rolled.update.expect("索引缓存中 nightly 有 2.0.0");
+    assert_eq!(avail.version, "2.0.0");
+    assert!(avail.skipped, "刚被回退换下的版本应标为 skipped");
+
+    // 开启自动更新后，遇到只支持 2.1.0 的页面：当前索引仍是 skipped 的 2.0.0，故不会升回 2.0.0，任务失败
+    service.set_plugin_auto_update("repo-vid", true).unwrap();
+    let t_fail = paste_one(&rt, &service, "https://repovid.test/needs-v21", &out_dir);
+    assert!(matches!(
+        rt.block_on(wait_ended(&mut events, t_fail)),
+        Status::Failed(_)
+    ));
+    assert_eq!(
+        service
+            .plugins()
+            .into_iter()
+            .find(|p| p.id == "repo-vid")
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("1.0.0"),
+        "自动更新必须跳过用户回退换下的 2.0.0"
+    );
+
+    // 4. 仓库 nightly 上架新版本 2.1.0：刷新索引后粘贴 /needs-v21，解析报 other 触发自动升级到 2.1.0 并重试成功！
+    *index_doc.lock().unwrap() = build_index("2.1.0", "/pkg/v21.zip", v21_bytes.len(), &v21_sha);
+    rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    let t_auto = paste_one(&rt, &service, "https://repovid.test/needs-v21", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, t_auto)), Status::Done);
+    assert_eq!(
+        service
+            .plugins()
+            .into_iter()
+            .find(|p| p.id == "repo-vid")
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("2.1.0")
+    );
+    assert!(out_dir.join("my-hassec-pro-dep1-2.1.0.mp4").is_file());
+
+    // 5. 从 GitHub 标签安装插件
+    let gh_from = InstallFrom::GitHub {
+        repository: "org/third".to_owned(),
+        tag: "v0.3.0".to_owned(),
+        path: "plugins/gh".to_owned(),
+    };
+    let gh_inspected = rt
+        .block_on(service.inspect_plugin(gh_from.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(gh_inspected.id, "gh-plug");
+    assert_eq!(gh_inspected.commit.as_deref(), Some(gh_commit));
+    service
+        .install_plugin("gh-plug", gh_from, Accept::default())
+        .unwrap();
+    let gh_ready = wait_plugin_settled(&rt, &service, &mut events, "gh-plug");
+    assert_eq!(gh_ready.version.as_deref(), Some("0.3.0"));
+    let t_gh = paste_one(&rt, &service, "https://ghplug.test/v/1", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, t_gh)), Status::Done);
+    assert_eq!(
+        std::fs::read(out_dir.join("from-gh.mp4")).unwrap(),
+        media_bytes
+    );
+
+    // 6. 停用插件后，已定下的 Web 任务继续运行以 FailureKind::Plugin 失败，且不提供 InstallPlugin 动作
+    service.set_confirm_before_start(false).unwrap();
+    let unreach_plug = write_simple_plugin(
+        &dir,
+        "toggle-vid",
+        "togglevid.test",
+        &format!("{base}/missing.mp4"),
+    );
+    service
+        .install_plugin(
+            "toggle-vid",
+            InstallFrom::Local(unreach_plug),
+            Accept::default(),
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "toggle-vid");
+    let t_settled = paste_one(&rt, &service, "https://togglevid.test/v/1", &out_dir);
+    assert!(matches!(
+        rt.block_on(wait_ended(&mut events, t_settled)),
+        Status::Failed(_)
+    ));
+    assert!(service.task(t_settled).unwrap().spec.web().is_some());
+
+    service
+        .set_plugin_enabled("toggle-vid", false, &BTreeMap::new())
+        .unwrap();
+    assert!(!service.can_install_for_task("toggle-vid"));
+    service.resume(t_settled).unwrap();
+    match rt.block_on(wait_ended(&mut events, t_settled)) {
+        Status::Failed(f) => {
+            assert_eq!(f.kind, FailureKind::Plugin);
+            assert!(f.message.contains("已停用"), "{}", f.message);
+        }
+        other => panic!("停用插件后应以 Plugin 失败：{other:?}"),
+    }
+    assert!(
+        !service
+            .actions(t_settled)
+            .unwrap()
+            .actions
+            .contains(&Action::InstallPlugin),
+        "用户主动停用的插件不得把『安装并重试』当作主操作"
+    );
+
+    // 卸载 repo-vid：插件记录与 data/state.db 一并彻底删除
+    let data_file = dir.join("plugins/installed/repo-vid/data/state.db");
+    assert!(data_file.is_file());
+    service.uninstall_plugin("repo-vid").unwrap();
+    rt.block_on(async {
+        loop {
+            if let Some(Event::Plugin { id }) = events.recv().await
+                && id == "repo-vid"
+                && !service.plugins().iter().any(|p| p.id == "repo-vid")
+            {
+                break;
+            }
+        }
+    });
+    assert!(!dir.join("plugins/installed/repo-vid").exists());
+}
+
+fn write_claims_plugin(
+    parent: &Path,
+    id: &str,
+    ver: &str,
+    hosts: &[&str],
+    media_url: &str,
+) -> PathBuf {
+    let dir = parent.join(format!("{id}-{ver}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": id,
+        "name": id,
+        "version": ver,
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": hosts }]
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    let script = format!(
+        r#"from solen_plugin import Plugin
+plugin = Plugin({id:?}, {ver:?})
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    return {{"media": {{"id": "1", "title": "{id}-{ver}", "formats": [
+        {{"id": "f", "url": {media_url:?}, "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
+    ]}}}}
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    std::fs::write(dir.join("main.py"), script).unwrap();
+    dir
+}
+
+/// 三个插件在精确主机（`sub.multi.test`）与通配主机（`*.multi.test`）上交叉重合：
+/// 经安装、更新（认领范围增减）、停用、重新启用、卸载的完整序列，每一步核对 `plugin_sites()` 不变量与实际网址路由。
+#[test]
+fn three_plugins_overlapping_exact_and_wildcard_hosts_preserve_site_plugin_invariant() {
+    let dir = test_dir("three-overlaps");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let payload = b"multi-overlap-payload".to_vec();
+    let stream_url = rt.block_on(async {
+        let b = payload.clone();
+        let app = axum::Router::new().route("/m.mp4", get(move || async move { b.clone() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/m.mp4")
+    });
+
+    // p1: *.multi.test
+    // p2: *.multi.test, sub.multi.test
+    // p3: sub.multi.test, extra.multi.test
+    let p1 = write_claims_plugin(&dir, "p1", "1.0.0", &["*.multi.test"], &stream_url);
+    let p2_v1 = write_claims_plugin(
+        &dir,
+        "p2",
+        "1.0.0",
+        &["*.multi.test", "sub.multi.test"],
+        &stream_url,
+    );
+    let p3 = write_claims_plugin(
+        &dir,
+        "p3",
+        "1.0.0",
+        &["sub.multi.test", "extra.multi.test"],
+        &stream_url,
+    );
+
+    let (service, mut events) = service_with_plugins(&rt, &dir, vec![("p1".into(), p1)]);
+    assert!(service.plugin_sites().is_empty());
+
+    // 装 p2，显式把 *.multi.test 指给 p1，sub.multi.test 未写则默认归新装的 p2
+    service
+        .install_plugin(
+            "p2",
+            InstallFrom::Local(p2_v1),
+            Accept {
+                permissions: Vec::new(),
+                sites: BTreeMap::from([("*.multi.test".to_owned(), "p1".to_owned())]),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "p2");
+
+    let check_invariant = |svc: &Service| {
+        for site in svc.plugin_sites() {
+            assert!(
+                site.plugins.len() >= 2,
+                "只有重合主机才应出现在 plugin_sites：{site:?}"
+            );
+            assert!(
+                site.plugins.contains(&site.chosen),
+                "chosen 必须在候选列表里：{site:?}"
+            );
+        }
+    };
+    check_invariant(&service);
+
+    let route_of = |svc: &Service, ev: &mut Events, url: &str| -> String {
+        let id = paste_one(&rt, svc, url, &out_dir);
+        assert_eq!(rt.block_on(wait_ended(ev, id)), Status::Done);
+        let plug = svc.task(id).unwrap().spec.web().unwrap().plugin.clone();
+        rt.block_on(svc.forget(id)).unwrap().unwrap();
+        plug
+    };
+
+    assert_eq!(
+        route_of(&service, &mut events, "https://other.multi.test/1"),
+        "p1"
+    );
+    assert_eq!(
+        route_of(&service, &mut events, "https://sub.multi.test/1"),
+        "p2"
+    );
+
+    // 装 p3（认 sub.multi.test 与 extra.multi.test，与 p1 的 *.multi.test 也在这两个子域上相交！）
+    // sub.multi.test 此前已在 site_plugin 记为 p2（已有重合保留原选择），extra.multi.test 是新出现的重合（默认归新装的 p3）
+    let inspected_p3 = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(p3.clone())))
+        .unwrap()
+        .unwrap();
+    assert!(!inspected_p3.overlaps.is_empty());
+    service
+        .install_plugin("p3", InstallFrom::Local(p3), Accept::default())
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "p3");
+    check_invariant(&service);
+    assert_eq!(
+        route_of(&service, &mut events, "https://sub.multi.test/2"),
+        "p2"
+    );
+    assert_eq!(
+        route_of(&service, &mut events, "https://extra.multi.test/2"),
+        "p3"
+    );
+
+    // 手动把 sub.multi.test 切给 p3，再切回 p2
+    service.set_site_plugin("sub.multi.test", "p3").unwrap();
+    check_invariant(&service);
+    assert_eq!(
+        route_of(&service, &mut events, "https://sub.multi.test/2b"),
+        "p3"
+    );
+    service.set_site_plugin("sub.multi.test", "p2").unwrap();
+    check_invariant(&service);
+    assert_eq!(
+        route_of(&service, &mut events, "https://sub.multi.test/3"),
+        "p2"
+    );
+
+    // 更新 p2 到 v2.0.0：不再认领 sub.multi.test，只认 *.multi.test -> sub.multi.test 原指向 p2（仍经 *.multi.test 覆盖，或候选仍含 p1/p2/p3）
+    let p2_v2 = write_claims_plugin(&dir, "p2", "2.0.0", &["*.multi.test"], &stream_url);
+    service
+        .install_plugin("p2", InstallFrom::Local(p2_v2), Accept::default())
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "p2");
+    check_invariant(&service);
+
+    // 停用 p2：原来指向 p2 的重合主机自动回退到仍在启用的候选（p1 或 p3），不变量保持成立
+    service
+        .set_plugin_enabled("p2", false, &BTreeMap::new())
+        .unwrap();
+    check_invariant(&service);
+    let chosen_after_disable = route_of(&service, &mut events, "https://sub.multi.test/4");
+    assert!(
+        chosen_after_disable == "p1" || chosen_after_disable == "p3",
+        "{chosen_after_disable}"
+    );
+
+    // 重新启用 p2 并指定 sub.multi.test 用 p1
+    service
+        .set_plugin_enabled(
+            "p2",
+            true,
+            &BTreeMap::from([("sub.multi.test".to_owned(), "p1".to_owned())]),
+        )
+        .unwrap();
+    check_invariant(&service);
+    assert_eq!(
+        route_of(&service, &mut events, "https://sub.multi.test/5"),
+        "p1"
+    );
+
+    // 依次卸载 p1、p3，最后只剩 p2，重合主机全部消退为空
+    for victim in ["p1", "p3"] {
+        service.uninstall_plugin(victim).unwrap();
+        rt.block_on(async {
+            loop {
+                if !service.plugins().iter().any(|p| p.id == victim) {
+                    break;
+                }
+                let _ = events.recv().await;
+            }
+        });
+        check_invariant(&service);
+    }
+    assert!(service.plugin_sites().is_empty());
+    assert_eq!(
+        route_of(&service, &mut events, "https://sub.multi.test/6"),
+        "p2"
+    );
+}
+
+/// 未安装任何插件时经仓库索引认领：
+/// 1. 索引里标为 `refuse: "drm"` 的主机直接以 `FailureKind::Unsupported` 失败；
+/// 2. 索引里有插件支持的主机停在 `Offer::Components`，回答 `Answer::Install` 后自动下载安装并接着完成视频下载；
+/// 3. 索引取不到时粘贴普通网页失败说明里写明「未能查询插件仓库」。
+#[test]
+fn uninstalled_plugin_suggested_from_index_installs_and_downloads_or_handles_offline_index() {
+    use solen_app::{Answer, Ask, Offer, OfferState, Stage};
+
+    let dir = test_dir("suggest-install");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let clip = b"ftypisom-suggested-video".to_vec();
+    let files: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let index_doc: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+
+    let base = rt.block_on(async {
+        let f_map = files.clone();
+        let idx = index_doc.clone();
+        let body = clip.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v.mp4",
+                get(move || {
+                    let b = body.clone();
+                    async move { ([("content-type", "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/index.json",
+                get(move || {
+                    let d = idx.lock().unwrap().clone();
+                    async move { ([("content-type", "application/json")], d) }
+                }),
+            )
+            .route(
+                "/page",
+                get(|| async {
+                    (
+                        [("content-type", "text/html")],
+                        "<html><body>plain</body></html>",
+                    )
+                }),
+            )
+            .fallback(get(move |uri: axum::http::Uri| {
+                let d = f_map.lock().unwrap().get(uri.path()).cloned();
+                async move {
+                    match d {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": "suggest-vid",
+        "name": "推荐视频插件",
+        "version": "1.2.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [
+            { "hosts": ["suggest.test"] },
+            { "hosts": ["drm-index.test"], "refuse": "drm" }
+        ]
+    })
+    .to_string();
+    let py = format!(
+        r#"from solen_plugin import Plugin
+plugin = Plugin("suggest-vid", "1.2.0")
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    return {{"media": {{"id": "s1", "title": "SuggestedOk", "formats": [
+        {{"id": "f1", "url": "{base}/v.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
+    ]}}}}
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    let (zip_bytes, zip_sha) = make_zip(
+        &dir.join("suggest.zip"),
+        &[
+            ("plugin.json", manifest.as_bytes()),
+            ("main.py", py.as_bytes()),
+        ],
+    );
+    files
+        .lock()
+        .unwrap()
+        .insert("/suggest.zip".to_owned(), zip_bytes.clone());
+
+    *index_doc.lock().unwrap() = serde_json::json!({
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": 1_796_621_898,
+        "plugins": [{
+            "id": "suggest-vid",
+            "name": "推荐视频插件",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "permissions": [],
+            "default_channel": "stable",
+            "claims": [
+                { "hosts": ["suggest.test"] },
+                { "hosts": ["drm-index.test"], "refuse": "drm" }
+            ],
+            "channels": {
+                "stable": {
+                    "version": "1.2.0",
+                    "commit": "3333333333333333333333333333333333333333",
+                    "url": format!("{base}/suggest.zip"),
+                    "size": zip_bytes.len(),
+                    "sha256": zip_sha,
+                    "wheels": {},
+                    "updated_at": 1_796_621_898
+                }
+            }
+        }]
+    })
+    .to_string();
+
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 1. 索引里的 DRM 主机不安装插件直接以 Unsupported 失败
+    let drm_id = paste_one(&rt, &service, "https://drm-index.test/song/1", &out_dir);
+    match rt.block_on(wait_ended(&mut events, drm_id)) {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::Unsupported),
+        other => panic!("索引 DRM 应直接失败：{other:?}"),
+    }
+
+    // 2. 索引推荐安装 -> Answer::Install -> 自动安装插件并下载完成
+    let task_id = paste_one(&rt, &service, "https://suggest.test/watch/1", &out_dir);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, task_id)),
+        Status::Waiting(Ask::Components)
+    );
+    match service.stage(task_id).unwrap() {
+        Some(Stage::Asking(Offer::Components(offer))) => {
+            assert_eq!(offer.id, "suggest-vid");
+            assert_eq!(offer.name, "推荐视频插件");
+            assert_eq!(offer.version.as_deref(), Some("1.2.0"));
+            assert_eq!(offer.size, Some(zip_bytes.len() as u64));
+            assert_eq!(offer.state, OfferState::Missing);
+        }
+        other => panic!("预期 Offer::Components：{other:?}"),
+    }
+    service.choose(task_id, Answer::Install).unwrap();
+    assert_eq!(rt.block_on(wait_ended(&mut events, task_id)), Status::Done);
+    assert_eq!(
+        std::fs::read(out_dir.join("SuggestedOk.mp4")).unwrap(),
+        clip
+    );
+
+    // 3. 索引离线不可达时粘贴未认领网页：错误消息附带「未能查询插件仓库」
+    let offline_dir = dir.join("offline");
+    std::fs::create_dir_all(&offline_dir).unwrap();
+    let (offline_svc, mut offline_ev) = Service::new(
+        Store::open(&offline_dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: offline_dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/missing-index.json")).unwrap(),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+        },
+    )
+    .unwrap();
+    offline_svc.set_proxy(&Proxy::Direct).unwrap();
+    let off_id = paste_one(&rt, &offline_svc, &format!("{base}/page"), &out_dir);
+    match rt.block_on(wait_ended(&mut offline_ev, off_id)) {
+        Status::Failed(f) => {
+            assert!(
+                f.message.contains("未能查询插件仓库"),
+                "离线索引错误未告知用户：{}",
+                f.message
+            );
+        }
+        other => panic!("预期失败：{other:?}"),
+    }
+}
+
+/// 构造一个真实的第 12 版（0.5.x）`tasks.sqlite`：
+/// 包含 `web_channel = 'nightly'`、`web_browser = 'chrome'`、`web_browser_profile = '/Users/u/Profile 1'`，
+/// 一条因 `web-components` 失败的网页视频任务，以及一条暂停中的已定下网页视频任务。
+fn create_v12_database(db_path: &Path, out_dir: &Path, page_url: &str) -> (TaskId, TaskId) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            folder TEXT,
+            proxy TEXT NOT NULL DEFAULT 'direct',
+            theme TEXT NOT NULL DEFAULT 'eclipse',
+            torrent_port INTEGER,
+            torrent_dht BLOB,
+            seed INTEGER NOT NULL DEFAULT 1,
+            seed_ratio_percent INTEGER DEFAULT 100,
+            seed_minutes INTEGER DEFAULT 1440,
+            upload_limit INTEGER,
+            check_updates INTEGER NOT NULL DEFAULT 1,
+            torrent_proxy TEXT,
+            web_channel TEXT NOT NULL DEFAULT 'stable',
+            web_preference TEXT NOT NULL DEFAULT 'compatible',
+            web_browser TEXT,
+            web_browser_profile TEXT
+        ) STRICT;
+        INSERT INTO settings (id, proxy, check_updates, web_channel, web_browser, web_browser_profile)
+            VALUES (1, 'direct', 0, 'nightly', 'chrome', '/Users/u/Profile 1');
+        CREATE TABLE task (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            headers TEXT NOT NULL,
+            preference TEXT,
+            output_kind TEXT,
+            mp4_path TEXT,
+            hls_path TEXT,
+            live INTEGER,
+            file_path TEXT,
+            file_length INTEGER,
+            file_accepts_ranges INTEGER,
+            file_etag TEXT,
+            file_last_modified TEXT,
+            file_content_type TEXT,
+            chunk_size INTEGER,
+            torrent_info_hash TEXT UNIQUE,
+            torrent_root TEXT,
+            torrent_resume BLOB,
+            torrent_trusted INTEGER,
+            torrent_seeding INTEGER,
+            cloud_provider TEXT,
+            cloud_user TEXT,
+            cloud_job TEXT,
+            cloud_before TEXT,
+            cloud_folder TEXT,
+            cloud_root TEXT,
+            web_extractor TEXT,
+            web_video_id TEXT,
+            web_video TEXT,
+            web_audio TEXT,
+            web_container TEXT,
+            web_path TEXT,
+            work_dir TEXT,
+            status TEXT NOT NULL,
+            error TEXT,
+            failure TEXT,
+            created_at INTEGER NOT NULL,
+            total INTEGER,
+            duration_ms INTEGER,
+            bytes INTEGER,
+            width INTEGER,
+            height INTEGER,
+            write_only INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE cloud_file (
+            task_id INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            file_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            gcid TEXT NOT NULL,
+            fetched INTEGER NOT NULL DEFAULT 0,
+            done INTEGER NOT NULL DEFAULT 0,
+            skipped INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (task_id, seq)
+        ) STRICT;
+        CREATE TABLE cloud_account (
+            provider TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            refresh_token TEXT NOT NULL,
+            access_token TEXT NOT NULL,
+            access_expires_at INTEGER NOT NULL
+        ) STRICT;",
+    )
+    .unwrap();
+
+    let fmt_json = r#"{"id":"mp4","ext":"mp4","video":{"codec":"avc1"},"audio":{"codec":"mp4a"},"height":null,"language":null,"size":null}"#;
+    conn.execute(
+        "INSERT INTO task (kind, title, url, headers, web_extractor, web_video_id, web_video, web_container,
+                           web_path, work_dir, status, created_at)
+         VALUES ('web', 'LegacyPaused.mp4', ?1, '[]', 'LegacyExt', 'leg1', ?2, 'original', ?3, ?4, 'paused', 100)",
+        rusqlite::params![
+            page_url,
+            fmt_json,
+            out_dir.join("LegacyPaused.mp4").to_str().unwrap(),
+            out_dir.join("LegacyPaused.mp4.hsdl").to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    let paused_id = TaskId(conn.last_insert_rowid());
+
+    conn.execute(
+        "INSERT INTO task (kind, title, url, headers, web_extractor, web_video_id, web_video, web_container,
+                           web_path, work_dir, status, error, failure, created_at)
+         VALUES ('web', 'LegacyCompFail.mp4', ?1, '[]', 'LegacyExt', 'leg2', ?2, 'original', ?3, ?4,
+                 'failed', '组件坏了', 'web-components', 101)",
+        rusqlite::params![
+            page_url,
+            fmt_json,
+            out_dir.join("LegacyCompFail.mp4").to_str().unwrap(),
+            out_dir.join("LegacyCompFail.mp4.hsdl").to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    let failed_id = TaskId(conn.last_insert_rowid());
+
+    conn.pragma_update(None, "user_version", 12).unwrap();
+    (paused_id, failed_id)
+}
+
+/// 0.5.x 旧数据两阶段迁移与离线恢复测试：
+/// 1. 0.5.x 未装过组件（无 `components/state.json`）时，升到第 13 版产生的 `legacy` 记录在服务启动时直接清除；
+/// 2. 0.5.x 装过组件（有 `components/state.json`）时：
+///    - 旧 `web-components` 失败迁为 `FailureKind::Plugin` 且主操作为 `Action::InstallPlugin`；
+///    - 旧 `components/` 目录在启动时被删除，`legacy` 记录转为 `pending` 并保留 `nightly` 渠道与 `browser = "chrome:/Users/u/Profile 1"` 设置；
+///    - 若启动时离线未能自动装上，继续旧 `web` 任务报 `FailureKind::Plugin` 且主操作为 `Action::InstallPlugin`；
+///    - 仓库恢复可达后调用 `install_task_plugin`，服务自动从仓库的 `nightly` 渠道安装 `yt-dlp`（子进程收到迁移过来的 `browser` 设置）并把旧任务下载完成。
+#[test]
+fn legacy_05x_database_and_components_migrate_and_recover_offline_tasks() {
+    use solen_app::{Action, PluginSource};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = test_dir("legacy-05x");
+    let rt = Runtime::new().unwrap();
+
+    // 分支 A：0.5.x 未装过组件 -> 启动后 legacy 行直接删除
+    let clean_dir = dir.join("never-installed");
+    std::fs::create_dir_all(clean_dir.join("out")).unwrap();
+    create_v12_database(
+        &clean_dir.join("tasks.sqlite"),
+        &clean_dir.join("out"),
+        "https://legacy.test/v/1",
+    );
+    let (clean_svc, _) = Service::new(
+        Store::open(&clean_dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: clean_dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: Some(clean_dir.join("components")),
+            update_every: None,
+        },
+    )
+    .unwrap();
+    // 等启动任务扫完 legacy
+    rt.block_on(async {
+        for _ in 0..50 {
+            if clean_svc.plugins().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("未装过旧组件时应删掉 legacy 行：{:?}", clean_svc.plugins());
+    });
+    drop(clean_svc);
+
+    // 分支 B：0.5.x 装过组件，首次启动离线 -> 随后联网点 install_task_plugin 恢复下载
+    let mig_dir = dir.join("had-components");
+    let out_dir = mig_dir.join("out");
+    let comp_dir = mig_dir.join("components");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(comp_dir.join("runtime")).unwrap();
+    std::fs::write(
+        comp_dir.join("state.json"),
+        r#"{"yt_dlp": "2026.10.26", "python": "3.13"}"#,
+    )
+    .unwrap();
+    std::fs::write(comp_dir.join("runtime/old.bin"), b"old-runtime").unwrap();
+
+    let online = Arc::new(AtomicBool::new(false));
+    let clip = b"ftypisom-migrated-05x-video".to_vec();
+    let files: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let index_doc: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(String::new()));
+
+    let base = rt.block_on(async {
+        let gate = online.clone();
+        let idx = index_doc.clone();
+        let f_map = files.clone();
+        let body = clip.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v.mp4",
+                get(move || {
+                    let b = body.clone();
+                    async move { ([("content-type", "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/index.json",
+                get(move || {
+                    let on = gate.load(Ordering::SeqCst);
+                    let d = idx.lock().unwrap().clone();
+                    async move {
+                        if on {
+                            (StatusCode::OK, d)
+                        } else {
+                            (StatusCode::NOT_FOUND, String::new())
+                        }
+                    }
+                }),
+            )
+            .fallback(get(move |uri: axum::http::Uri| {
+                let d = f_map.lock().unwrap().get(uri.path()).cloned();
+                async move {
+                    match d {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    // 模拟仓库上的 yt-dlp nightly 包：校验自身收到了迁移过来的 browser 设置（chrome:/Users/u/Profile 1）！
+    let ytdlp_manifest = serde_json::json!({
+        "protocol": 1,
+        "id": "yt-dlp",
+        "name": "yt-dlp",
+        "version": "2026.12.07",
+        "entry": "main.py",
+        "ops": ["resolve", "options"],
+        "runtimes": ["python"],
+        "permissions": ["browser-cookies", "any-host"],
+        "claims": [{ "hosts": ["legacy.test"] }],
+        "settings": [
+            { "key": "browser", "title": "浏览器", "type": "choice", "default": "" }
+        ]
+    })
+    .to_string();
+    let ytdlp_py = format!(
+        r#"from solen_plugin import Plugin, fail
+plugin = Plugin("yt-dlp", "2026.12.07")
+@plugin.on("options")
+def on_options(_ctx, _req):
+    return {{"options": []}}
+@plugin.on("resolve")
+def resolve(ctx, _req):
+    if ctx.settings.get("browser") != "chrome:/Users/u/Profile 1":
+        fail("other", f"browser 设置未迁移成功：{{ctx.settings!r}}")
+    return {{"media": {{"id": "leg1", "title": "LegacyPaused", "formats": [
+        {{"id": "mp4", "url": "{base}/v.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
+    ]}}}}
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    let (nightly_zip, nightly_sha) = make_zip(
+        &dir.join("ytdlp-nightly.zip"),
+        &[
+            ("plugin.json", ytdlp_manifest.as_bytes()),
+            ("main.py", ytdlp_py.as_bytes()),
+        ],
+    );
+    files
+        .lock()
+        .unwrap()
+        .insert("/ytdlp-nightly.zip".to_owned(), nightly_zip.clone());
+
+    *index_doc.lock().unwrap() = serde_json::json!({
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": 1_796_621_898,
+        "plugins": [{
+            "id": "yt-dlp",
+            "name": "yt-dlp",
+            "ops": ["resolve", "options"],
+            "runtimes": ["python"],
+            "permissions": ["browser-cookies", "any-host"],
+            "has_settings": true,
+            "default_channel": "stable",
+            "claims": [{ "hosts": ["legacy.test"] }],
+            "channels": {
+                "stable": {
+                    "version": "2026.11.01",
+                    "commit": "4444444444444444444444444444444444444444",
+                    "url": format!("{base}/missing-stable.zip"),
+                    "size": 10,
+                    "sha256": "a".repeat(64),
+                    "wheels": {},
+                    "updated_at": 1_796_621_800
+                },
+                "nightly": {
+                    "version": "2026.12.07",
+                    "prerelease": true,
+                    "commit": "5555555555555555555555555555555555555555",
+                    "url": format!("{base}/ytdlp-nightly.zip"),
+                    "size": nightly_zip.len(),
+                    "sha256": nightly_sha,
+                    "wheels": {},
+                    "updated_at": 1_796_621_898
+                }
+            }
+        }]
+    })
+    .to_string();
+
+    let (paused_id, comp_fail_id) = create_v12_database(
+        &mig_dir.join("tasks.sqlite"),
+        &out_dir,
+        "https://legacy.test/watch/1",
+    );
+
+    let (service, mut events) = Service::new(
+        Store::open(&mig_dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: mig_dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: Some(comp_dir.clone()),
+            update_every: None,
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 旧 web-components 失败已迁移为 FailureKind::Plugin，主操作为 InstallPlugin
+    match service.task(comp_fail_id).unwrap().status {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::Plugin),
+        other => panic!("预期迁移为 FailureKind::Plugin：{other:?}"),
+    }
+    assert_eq!(
+        service.actions(comp_fail_id).unwrap().actions[0],
+        Action::InstallPlugin
+    );
+
+    // 等待启动时离线自动安装尝试结束：旧 components/ 目录已被删除，渠道保持 nightly
+    let offline_info = wait_plugin_settled(&rt, &service, &mut events, "yt-dlp");
+    assert!(
+        !comp_dir.exists(),
+        "迁移后旧 0.5.x components/ 目录应被删除"
+    );
+    assert!(matches!(offline_info.state, PluginState::Failed(_)));
+    assert_eq!(
+        offline_info.source,
+        Some(PluginSource::Repo {
+            repository: "solen-app/plugins".to_owned(),
+            channel: "nightly".to_owned(),
+        })
+    );
+
+    // 离线未装上时继续旧 paused 任务：以 FailureKind::Plugin 失败，主操作为 InstallPlugin
+    service.resume(paused_id).unwrap();
+    match rt.block_on(wait_ended(&mut events, paused_id)) {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::Plugin),
+        other => panic!("插件未装好时继续任务应报 Plugin：{other:?}"),
+    }
+    assert_eq!(
+        service.actions(paused_id).unwrap().actions[0],
+        Action::InstallPlugin
+    );
+
+    // 仓库恢复在线：调用 install_task_plugin 一键安装 nightly 渠道的 yt-dlp（保留迁移权限与 browser 设置）并完成下载！
+    online.store(true, Ordering::SeqCst);
+    service.install_task_plugin(paused_id).unwrap();
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, paused_id)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("LegacyPaused.mp4")).unwrap(),
+        clip
+    );
+    let final_info = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "yt-dlp")
+        .unwrap();
+    assert_eq!(final_info.state, PluginState::Ready);
+    assert_eq!(final_info.version.as_deref(), Some("2026.12.07"));
 }

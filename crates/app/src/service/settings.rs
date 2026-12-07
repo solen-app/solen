@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use hs_m3u8_core::{Proxy, Url};
 use rusqlite::Transaction;
-use solen_ytdlp::{Channel, CookieSource};
 
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
@@ -22,9 +21,7 @@ pub enum Setting {
     UploadLimit(Option<NonZeroU32>),
     CheckUpdates(bool),
     TorrentProxy(Option<Url>),
-    WebChannel(Channel),
     WebPreference(Preference),
-    WebBrowser(Option<CookieSource>),
     ConfirmBeforeStart(bool),
     WebPages(u8),
     ControlEnabled(bool),
@@ -64,9 +61,7 @@ impl Setting {
             Setting::UploadLimit(limit) => store::set_upload_limit(tx, *limit),
             Setting::CheckUpdates(check) => store::set_check_updates(tx, *check),
             Setting::TorrentProxy(proxy) => store::set_torrent_proxy(tx, proxy.as_ref()),
-            Setting::WebChannel(channel) => store::set_web_channel(tx, *channel),
             Setting::WebPreference(preference) => store::set_web_preference(tx, *preference),
-            Setting::WebBrowser(browser) => store::set_web_browser(tx, browser.as_ref()),
             Setting::ConfirmBeforeStart(confirm) => store::set_confirm_before_start(tx, *confirm),
             Setting::WebPages(pages) => store::set_web_pages(tx, *pages),
             Setting::ControlEnabled(enabled) => store::set_control_enabled(tx, *enabled),
@@ -105,14 +100,10 @@ impl Shared {
                         self.watch_torrent_proxy();
                     }
                 }
-                Setting::WebBrowser(browser) => {
-                    self.web.set_browser(browser);
-                }
                 // 用到时读存储里的，或在上面生效了
                 Setting::Folder(_)
                 | Setting::Theme(_)
                 | Setting::CheckUpdates(_)
-                | Setting::WebChannel(_)
                 | Setting::WebPreference(_)
                 | Setting::ConfirmBeforeStart(_)
                 | Setting::WebPages(_)
@@ -173,20 +164,9 @@ impl Handle {
         self.configure(vec![Setting::TorrentProxy(proxy)])
     }
 
-    /// 记下网页视频的 yt-dlp 渠道：之后的安装与更新照它。
-    pub fn set_web_channel(&self, channel: Channel) -> Result<(), Error> {
-        self.configure(vec![Setting::WebChannel(channel)])
-    }
-
     /// 记下网页视频的画质取向：之后的解析照它挑画质选项。
     pub fn set_web_preference(&self, preference: Preference) -> Result<(), Error> {
         self.configure(vec![Setting::WebPreference(preference)])
-    }
-
-    /// 记下解析时从哪个浏览器的哪个用户资料读 Cookie（None 为不读）：之后的解析与任务开始、继续照它。用户资料的目录
-    /// 不是 UTF-8 时报 [`Error::InvalidInput`]。
-    pub fn set_web_browser(&self, browser: Option<CookieSource>) -> Result<(), Error> {
-        self.configure(vec![Setting::WebBrowser(browser)])
     }
 
     /// 记下没有要选的任务开始前要不要先停下确认（见 [`Settings::confirm_before_start`]）：之后开始的准备照它。

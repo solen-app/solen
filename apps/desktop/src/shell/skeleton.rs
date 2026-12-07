@@ -711,8 +711,7 @@ impl Shell {
     }
 
     /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮。
-    fn trouble_section(&self, trouble: Trouble, cx: &Context<Self>) -> Div {
-        let denied = trouble.cookies && self.tasks.read(cx).cookies_denied().is_some();
+    fn trouble_section(&self, trouble: Trouble, _cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -731,7 +730,7 @@ impl Shell {
                     .text_color(theme::ink_2())
                     .child(trouble.advice),
             )
-            .children(denied.then(disk_access::button).flatten())
+            .children(trouble.cookies.then(disk_access::button).flatten())
     }
 
     /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。

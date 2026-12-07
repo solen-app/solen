@@ -15,7 +15,7 @@ fn label(walked: Walked) -> &'static str {
     match walked {
         Walked::Identify => "识别地址",
         Walked::Resolve => "解析网页",
-        Walked::Install => "安装 yt-dlp",
+        Walked::Install => "安装插件",
         Walked::Metadata => "获取种子信息",
         Walked::PageQueue => "等待网页",
         Walked::Page => "查找视频流",

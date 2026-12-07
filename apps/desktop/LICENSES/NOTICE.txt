@@ -38,11 +38,11 @@ Solen 桌面应用静态链接或随带了以下软件：
 8. Python 3.13.18（CPython，https://www.python.org，© Python Software Foundation），按 Python Software
    Foundation License Version 2 授权；取自 python-build-standalone 20261110
    （https://github.com/astral-sh/python-build-standalone），去掉了 Tcl/Tk、头文件、测试、idle 等不用的部分，其余未作
-   修改，网页视频用它运行 yt-dlp。它链入的 bzip2、OpenSSL、expat、libffi、liblzma（xz）、mpdecimal、SQLite、
+   修改，供网页视频解析插件作为运行时使用。它链入的 bzip2、OpenSSL、expat、libffi、liblzma（xz）、mpdecimal、SQLite、
    libuuid、zlib、zlib-ng（Linux 版另有 libedit、ncurses）的许可证全文与 CPython 的一起见 Python-LICENSES.txt；附带的
    pip 按 MIT 授权，许可证随它在包里。
 
 9. QuickJS-NG 0.18.0（https://github.com/quickjs-ng/quickjs，© Fabrice Bellard、Charlie Gordon、
-   Ben Noordhuis 等），按 MIT 许可证授权；随带的可执行文件取自它的发布，未作修改，yt-dlp 用它解 YouTube 的
-   JavaScript 挑战。它静态链入的 mimalloc（MIT）、musl（Linux 版，MIT）、mingw-w64 运行时（Windows 版）的许可证全文与
+   Ben Noordhuis 等），按 MIT 许可证授权；随带的可执行文件取自它的发布，未作修改，供声明了 quickjs 运行时的插件执行
+   JavaScript 脚本。它静态链入的 mimalloc（MIT）、musl（Linux 版，MIT）、mingw-w64 运行时（Windows 版）的许可证全文与
    QuickJS-NG 的一起见 QuickJS-NG-LICENSES.txt。

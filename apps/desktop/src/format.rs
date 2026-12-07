@@ -3,10 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::widgets::Step;
 use hs_m3u8_core::{Probe, VariantInfo};
 use solen_app::FailureKind;
-use solen_app::ytdlp::{InstallProgress, Stage};
+use solen_app::plugin::{InstallProgress, InstallStage};
 
 /// 在运行的任务数 `running` 与合计速度 `speed`（字节每秒）：「2 个进行中 · ↓ 18.4 MB/s」；没有在运行的任务时为 None。
 pub fn activity(running: usize, speed: f64) -> Option<String> {
@@ -96,21 +95,19 @@ pub fn path(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// 网页视频组件安装的这一步在做什么，下载的带字节进度，如「下载 Python · 12 MB / 30 MB（40%）」；还没收到字节时为
+/// 插件安装的这一步在做什么，下载的带字节进度，如「下载依赖库 · 12 MB / 30 MB（40%）」；还没收到字节时为
 /// 「正在连接」。
-pub fn web_install(progress: &InstallProgress) -> String {
+pub fn plugin_install(progress: &InstallProgress) -> String {
     let (doing, downloading) = match progress.stage {
-        Stage::Preparing => ("准备", false),
-        Stage::Waiting => ("等待正在进行的解析完成", false),
-        Stage::Python => ("解压 Python", false),
-        Stage::QuickJs => ("解压 QuickJS-NG", false),
-        Stage::Resolving => ("查询 yt-dlp 的版本与依赖", false),
-        Stage::YtDlp => ("下载 yt-dlp 与依赖", true),
-        Stage::Setup => ("安装 yt-dlp", false),
-        Stage::Checking => ("检查已安装的组件", false),
+        InstallStage::Preparing => ("准备", false),
+        InstallStage::Runtime => ("解压插件运行时", false),
+        InstallStage::Package => ("下载插件包", true),
+        InstallStage::Dependencies => ("下载依赖库", true),
+        InstallStage::Setup => ("安装依赖库", false),
+        InstallStage::Checking => ("检查插件", false),
     };
     let amount = match progress.total {
-        // 下载的还没收到字节：大小来自索引，先知道
+        // 下载的还没收到字节：大小来自索引或锁文件，先知道
         _ if downloading && progress.bytes == 0 => " · 正在连接…".to_owned(),
         Some(0) => String::new(),
         Some(total) => format!(
@@ -123,34 +120,6 @@ pub fn web_install(progress: &InstallProgress) -> String {
         None => "…".to_owned(),
     };
     format!("{doing}{amount}")
-}
-
-/// 网页视频组件安装的几步（解出随应用带的、下载 yt-dlp、安装、检查）各到了哪里：这一步之前的做完了、之后的还没做。
-pub fn web_install_steps(progress: &InstallProgress) -> Vec<(gpui_kit::SharedString, Step)> {
-    let at = match progress.stage {
-        Stage::Preparing | Stage::Waiting => None,
-        Stage::Python | Stage::QuickJs => Some(0),
-        Stage::Resolving | Stage::YtDlp => Some(1),
-        Stage::Setup => Some(2),
-        Stage::Checking => Some(3),
-    };
-    [
-        "解压 Python 与 QuickJS-NG",
-        "下载 yt-dlp",
-        "安装 yt-dlp",
-        "检查",
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, label)| {
-        let step = match at {
-            Some(at) if index < at => Step::Done,
-            Some(at) if index == at => Step::Now,
-            Some(_) | None => Step::Waiting,
-        };
-        (label.into(), step)
-    })
-    .collect()
 }
 
 /// 一类失败怎么写。
@@ -246,20 +215,21 @@ pub fn failure(kind: FailureKind) -> FailureText {
             "登录",
             "网站要求登录",
             Some(
-                "登录网站后把 Cookie 加入请求头，或在设置的「网页视频」中选择已登录的浏览器；使用代理时可更换节点",
+                "登录网站后把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器；使用代理时可更换节点",
             ),
         ),
         FailureKind::WebGeo => ("地区", "网站限制了访问地区", Some("更换代理节点后重试")),
         FailureKind::WebCookies => ("Cookie", "无法读取浏览器的登录信息", None),
+        FailureKind::WebCookiesDenied => ("权限", "没有权限读取浏览器的登录信息", None),
         FailureKind::WebBlocked => (
             "拦截",
             "网站拦截了请求",
-            Some("使用代理时请更换节点或改为直连；直连时可能需要登录，或在设置中更新 yt-dlp"),
+            Some("使用代理时请更换节点或改为直连；直连时可能需要登录，或更新解析插件后重试"),
         ),
         FailureKind::WebExtract => (
             "解析",
             "无法解析网页",
-            Some("网站可能已改版，请在设置中更新 yt-dlp 后重试"),
+            Some("网站可能已改版，请更新解析插件后重试"),
         ),
         FailureKind::WebGone => (
             "不可用",
@@ -276,16 +246,7 @@ pub fn failure(kind: FailureKind) -> FailureText {
             "网站不再提供所选的画质",
             Some("请重试；仍然失败时重新粘贴网页地址"),
         ),
-        FailureKind::WebComponents => (
-            "组件",
-            "网页视频的组件未安装或已损坏",
-            Some("在设置中重新安装后重试"),
-        ),
-        FailureKind::Plugin => (
-            "插件",
-            "插件无法运行",
-            Some("停用该插件或重新安装组件后重试"),
-        ),
+        FailureKind::Plugin => ("插件", "所需插件未就绪或无法运行", None),
         FailureKind::Other => ("失败", "发生错误", None),
     };
     FailureText {
@@ -343,31 +304,32 @@ pub fn output(kind: solen_app::OutputKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn web_install_says_what_it_is_doing_and_where_it_is() {
+    fn plugin_install_says_what_it_is_doing_and_where_it_is() {
         let at = |stage, bytes, total| InstallProgress {
             stage,
             bytes,
             total,
         };
         assert_eq!(
-            web_install(&at(Stage::YtDlp, 0, Some(12 << 20))),
-            "下载 yt-dlp 与依赖 · 正在连接…"
+            plugin_install(&at(InstallStage::Dependencies, 0, Some(12 << 20))),
+            "下载依赖库 · 正在连接…"
         );
-        assert_eq!(web_install(&at(Stage::Python, 0, None)), "解压 Python…");
         assert_eq!(
-            web_install(&at(Stage::YtDlp, 3 << 20, Some(12 << 20))),
+            plugin_install(&at(InstallStage::Runtime, 0, None)),
+            "解压插件运行时…"
+        );
+        assert_eq!(
+            plugin_install(&at(InstallStage::Dependencies, 3 << 20, Some(12 << 20))),
             format!(
-                "下载 yt-dlp 与依赖 · {} / {}（25%）",
+                "下载依赖库 · {} / {}（25%）",
                 bytes(3 << 20),
                 bytes(12 << 20)
             )
         );
-        assert_eq!(web_install(&at(Stage::Setup, 0, None)), "安装 yt-dlp…");
-        let marks: Vec<Step> = web_install_steps(&at(Stage::Resolving, 0, None))
-            .into_iter()
-            .map(|(_, step)| step)
-            .collect();
-        assert!(marks == [Step::Done, Step::Now, Step::Waiting, Step::Waiting]);
+        assert_eq!(
+            plugin_install(&at(InstallStage::Setup, 0, None)),
+            "安装依赖库…"
+        );
     }
 
     use super::*;

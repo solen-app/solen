@@ -41,7 +41,7 @@ pub enum Rank {
 pub(super) const DISCARD: Act = Act::Do(Action::Discard, Rank::Minor);
 
 /// 服务给任务 `row` 排定的操作，从左到右。
-pub(super) fn planned(row: &Row) -> Vec<Act> {
+pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
     let mut actions = plan(
         &row.task,
         Situation {
@@ -50,6 +50,7 @@ pub(super) fn planned(row: &Row) -> Vec<Act> {
             logging_in: row.logging_in(),
             // 应用启动时即注册了网页宿主
             pages: true,
+            plugin_installable,
         },
     )
     .actions;
@@ -109,7 +110,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            planned(&failed),
+            planned(&failed, false),
             [
                 DISCARD,
                 Act::Do(Action::EditHeaders, Rank::Minor),
@@ -119,7 +120,7 @@ mod tests {
         );
         failed.task.status = Status::Running;
         assert_eq!(
-            planned(&failed),
+            planned(&failed, false),
             [DISCARD, Act::Do(Action::Pause, Rank::Secondary)]
         );
     }
@@ -128,11 +129,14 @@ mod tests {
     #[test]
     fn a_finished_task_whose_output_is_gone_can_only_be_forgotten() {
         let mut done = row(Status::Done, false, None);
-        assert_eq!(planned(&done).len(), 3);
+        assert_eq!(planned(&done, false).len(), 3);
         done.present = Some(Present {
             playable: false,
             shown: None,
         });
-        assert_eq!(planned(&done), [Act::Do(Action::Forget, Rank::Primary)]);
+        assert_eq!(
+            planned(&done, false),
+            [Act::Do(Action::Forget, Rank::Primary)]
+        );
     }
 }

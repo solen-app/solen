@@ -2,7 +2,7 @@
 //! 出口绑定），各路（视频、另配的音频）分别下到任务目录里，再合并（两路时）或改名（一路时）成输出。
 //!
 //! 任务目录（输出旁的 `<输出>.hsdl`）里：每一路下完的文件 `<路>.<扩展名>`（在即这一路下完了）与它的核心任务目录
-//! `<路>.hsdl`（续传用；交回 yt-dlp 下的那一路是 yt-dlp 的 `.part`），合并出的 `merged.<扩展名>`（core 先写临时文件、写完
+//! `<路>.hsdl`（续传用；交回插件下载的那一路是插件的 `.part`），合并出的 `merged.<扩展名>`（core 先写临时文件、写完
 //! 才换上）。
 
 use std::path::{Path, PathBuf};
@@ -18,7 +18,6 @@ use solen_plugin::{
     Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
     Track,
 };
-use solen_ytdlp::CookieSource;
 
 use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
 use crate::web::{Container, Route, route};
@@ -86,14 +85,10 @@ impl Stop {
         }
     }
 
-    fn plugin(
-        error: &PluginError,
-        cookie_source: Option<&CookieSource>,
-        builtin_components: bool,
-    ) -> Stop {
+    fn plugin(error: &PluginError) -> Stop {
         match error {
             PluginError::Cancelled => Stop::Paused,
-            error => Stop::Failed(Failure::of_plugin(error, cookie_source, builtin_components)),
+            error => Stop::Failed(Failure::of_plugin(error)),
         }
     }
 
@@ -121,7 +116,7 @@ impl Lane<'_> {
     }
 
     /// 这一路下完的文件：`<路>.<扩展名>`（扩展名新建时校验过，只有字母与数字；没有时为 `bin`）。在即这一路下完了：
-    /// 核心与 yt-dlp 都是写完才装上。
+    /// 核心与插件都是写完才装上。
     fn file(&self, work_dir: &Path) -> PathBuf {
         let ext = self.key.ext.as_deref().unwrap_or("bin");
         work_dir.join(format!("{}.{ext}", self.role))
@@ -152,11 +147,6 @@ fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
     }
 }
 
-struct WebPlugin<'a> {
-    runner: &'a Runner,
-    browser: Option<&'a CookieSource>,
-    builtin_components: bool,
-}
 /// 一次运行里各步共用的。
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
@@ -164,10 +154,8 @@ struct Ctx<'a> {
     spec: &'a WebSpec,
     /// 重新解析用的（网页地址、Cookie、期望的视频编号）
     request: &'a ResolveRequest,
-    browser: Option<&'a CookieSource>,
-    builtin_components: bool,
     work_dir: &'a Path,
-    runner: &'a Runner,
+    runner: &'a Arc<Runner>,
     proxy: &'a Proxy,
     cancel: &'a CancellationToken,
     leftovers: &'a Mutex<Vec<Leftover>>,
@@ -186,54 +174,80 @@ struct Position {
 }
 
 impl Shared {
-    /// 备好网页视频任务 `task`（经代理 `proxy`，解析时另从 `browser` 读 Cookie，见 [`CookieSource`]）；解析组件没装好时报
-    /// [`crate::Error::WebNotReady`]。调用方须在运行时里。
+    /// 备好网页视频任务 `task`（经代理 `proxy`）；`install_first` 为真时先安装或重装它所需的插件再跑，否则插件未装、
+    /// 已停用或损坏时任务在运行中以 [`FailureKind::Plugin`] 结束。调用方须在运行时里。
     pub(super) fn launch_web(
         self: &Arc<Self>,
         task: &Task,
         proxy: Proxy,
-        browser: Option<CookieSource>,
-    ) -> Result<WebRun, crate::Error> {
-        let spec = task.spec.web().expect("只为网页视频任务开始");
-        let (runner, ytdlp_active) = if spec.plugin == WebSpec::YT_DLP {
-            let active = lock(&self.web.ytdlp)
-                .clone()
-                .ok_or(crate::Error::WebNotReady)?;
-            (active.runner.clone(), Some(active))
-        } else {
-            let runner = self.web.runner_for(&spec.plugin).ok_or_else(|| {
-                crate::Error::InvalidInput(format!("插件 {} 未安装", spec.plugin))
-            })?;
-            (runner, None)
-        };
+        install_first: bool,
+    ) -> WebRun {
         let cancel = CancellationToken::new();
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
-            let leftovers = Mutex::new(Vec::new());
-            let target = WebPlugin {
-                runner: &runner,
-                browser: browser.as_ref(),
-                builtin_components: ytdlp_active.is_some(),
-            };
+            let spec = task.spec.web().expect("只为网页视频任务开始");
             let outcome = match shared
-                .run_web(&task, target, &proxy, &token, &leftovers)
+                .prepare_web_runner(&spec.plugin, install_first, &token)
                 .await
             {
-                Ok(finished) => Outcome::Finished(finished),
-                Err(Stop::Paused) => Outcome::Paused,
-                Err(Stop::Failed(failure)) => {
-                    if failure.kind == FailureKind::WebComponents
-                        && let Some(active) = &ytdlp_active
+                Ok(runner) => {
+                    let leftovers = Mutex::new(Vec::new());
+                    let outcome = match shared
+                        .run_web(&task, runner, &proxy, &token, &leftovers)
+                        .await
                     {
-                        shared.web.broken(active, failure.message.clone());
-                    }
-                    Outcome::Failed(failure)
+                        Ok(finished) => Outcome::Finished(finished),
+                        Err(Stop::Paused) => Outcome::Paused,
+                        Err(Stop::Failed(failure)) => Outcome::Failed(failure),
+                    };
+                    return (outcome, lock(&leftovers).split_off(0));
                 }
+                Err(Stop::Paused) => Outcome::Paused,
+                Err(Stop::Failed(failure)) => Outcome::Failed(failure),
             };
-            (outcome, lock(&leftovers).split_off(0))
+            (outcome, Vec::new())
         });
-        Ok(WebRun { cancel, work })
+        WebRun { cancel, work }
+    }
+
+    async fn prepare_web_runner(
+        self: &Arc<Self>,
+        plugin: &str,
+        install_first: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Runner>, Stop> {
+        if install_first {
+            if let Err(reason) = self.install_for_web_task(plugin, cancel).await {
+                return if cancel.is_cancelled() {
+                    Err(Stop::Paused)
+                } else {
+                    Err(Stop::failed(FailureKind::Plugin, reason))
+                };
+            }
+        } else {
+            let mut changes = self.plugins.changes();
+            loop {
+                if !self.plugins.state(plugin).is_some_and(|state| state.busy()) {
+                    break;
+                }
+                tokio::select! {
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = cancel.cancelled() => return Err(Stop::Paused),
+                }
+            }
+        }
+        self.plugins
+            .ensure_runtimes()
+            .await
+            .map_err(|error| Stop::plugin(&error))?;
+        self.plugins.runner(plugin).ok_or_else(|| {
+            Stop::failed(FailureKind::Plugin, self.plugins.unavailable_reason(plugin))
+        })
     }
 
     /// 跑一次：上次已换上输出（换上后、写进存储前中断）的直接算完成；输出位置被占的先报出；有没下完的路时才解析网页、
@@ -241,7 +255,7 @@ impl Shared {
     async fn run_web(
         self: &Arc<Self>,
         task: &Task,
-        target: WebPlugin<'_>,
+        runner: Arc<Runner>,
         proxy: &Proxy,
         cancel: &CancellationToken,
         leftovers: &Mutex<Vec<Leftover>>,
@@ -291,23 +305,25 @@ impl Shared {
                 .map_or(Proxy::Direct, Proxy::Url),
             Proxy::Direct | Proxy::Url(_) => proxy.clone(),
         };
-        let ctx = Ctx {
-            id: task.id,
-            spec,
-            request: &request,
-            browser: target.browser,
-            builtin_components: target.builtin_components,
-            work_dir: &work_dir,
-            runner: target.runner,
-            proxy: &proxy,
-            cancel,
-            leftovers,
-        };
         let mut resolution = None;
         // 合并出的还在（上次合并完、换上前中断）时不再合并
         if !exists(&source).await? {
-            self.fetch_lanes(ctx, &lanes, &files).await?;
+            let initial = Ctx {
+                id: task.id,
+                spec,
+                request: &request,
+                work_dir: &work_dir,
+                runner: &runner,
+                proxy: &proxy,
+                cancel,
+                leftovers,
+            };
+            let runner = self.fetch_lanes(initial, &lanes, &files).await?;
             if source != files[0] {
+                let ctx = Ctx {
+                    runner: &runner,
+                    ..initial
+                };
                 resolution = self.merge(ctx, &lanes, &files, &source).await?;
             }
         }
@@ -319,29 +335,62 @@ impl Shared {
         })
     }
 
-    /// 解析网页，核对还是同一个视频（视频编号）。
-    async fn resolve_web(&self, ctx: Ctx<'_>) -> Result<Media, Stop> {
-        self.web_progress(ctx.id, WebProgress::Resolving);
-        let proxy_url = super::web::proxy_url_for(ctx.proxy, &ctx.request.url)
-            .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
-        let output = ctx
-            .runner
-            .resolve(ctx.request, proxy_url.as_ref(), ctx.cancel)
-            .await
-            .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
+    /// 解析网页，核对还是同一个视频（视频编号）；以多为插件过时的种类失败时，开着自动更新的先升到新版再试一次。
+    async fn resolve_web(
+        self: &Arc<Self>,
+        id: TaskId,
+        spec: &WebSpec,
+        request: &ResolveRequest,
+        proxy: &Proxy,
+        cancel: &CancellationToken,
+        runner: &mut Arc<Runner>,
+    ) -> Result<Media, Stop> {
+        self.web_progress(id, WebProgress::Resolving);
+        let proxy_url = super::resolve::proxy_url_for(proxy, &request.url)
+            .map_err(|error| Stop::plugin(&error))?;
+        let once = |using: Arc<Runner>| {
+            let (shared, plugin, request, proxy_url, cancel) = (
+                self.clone(),
+                spec.plugin.clone(),
+                request.clone(),
+                proxy_url.clone(),
+                cancel.clone(),
+            );
+            async move {
+                shared.plugins.ensure_runtimes().await?;
+                using
+                    .resolve(&request, proxy_url.as_ref(), &cancel)
+                    .await
+                    .inspect_err(|error| {
+                        if let PluginError::Broken(reason) = error {
+                            shared.plugin_broken(&plugin, &using, reason.clone());
+                        }
+                    })
+            }
+        };
+        let output = match once(runner.clone()).await {
+            Err(error) if super::resolve::outdated(&error) => {
+                let (newer, _) = self.bring_current(&spec.plugin, runner).await;
+                match newer {
+                    Some(newer) => {
+                        *runner = newer.clone();
+                        once(newer).await.map_err(|err| Stop::plugin(&err))?
+                    }
+                    None => return Err(Stop::plugin(&error)),
+                }
+            }
+            other => other.map_err(|error| Stop::plugin(&error))?,
+        };
         let ResolveOutput::Media(media) = output else {
             return Err(Stop::failed(
                 FailureKind::WebGone,
                 "网页返回的内容已不再是单个视频",
             ));
         };
-        if media.id != ctx.spec.video_id {
+        if media.id != spec.video_id {
             return Err(Stop::failed(
                 FailureKind::WebGone,
-                format!(
-                    "网页中的视频已更换（{}，原为 {}）",
-                    media.id, ctx.spec.video_id
-                ),
+                format!("网页中的视频已更换（{}，原为 {}）", media.id, spec.video_id),
             ));
         }
         Ok(*media)
@@ -350,11 +399,12 @@ impl Shared {
     /// 下没下完的各路（`files` 与 `lanes` 一一对应）；都下完了时不解析网页。直链被拒或没了（过期、与出口绑定）时
     /// 重新解析、换新的直链再下，至多 [`RELINKS`] 次。
     async fn fetch_lanes(
-        &self,
-        ctx: Ctx<'_>,
+        self: &Arc<Self>,
+        base: Ctx<'_>,
         lanes: &[Lane<'_>],
         files: &[PathBuf],
-    ) -> Result<(), Stop> {
+    ) -> Result<Arc<Runner>, Stop> {
+        let mut runner = base.runner.clone();
         let mut have = Vec::with_capacity(files.len());
         for file in files {
             have.push(if exists(file).await? {
@@ -364,9 +414,18 @@ impl Shared {
             });
         }
         if have.iter().all(Option::is_some) {
-            return Ok(());
+            return Ok(runner);
         }
-        let mut info = self.resolve_web(ctx).await?;
+        let mut info = self
+            .resolve_web(
+                base.id,
+                base.spec,
+                base.request,
+                base.proxy,
+                base.cancel,
+                &mut runner,
+            )
+            .await?;
         let mut received = 0;
         for (index, (lane, file)) in lanes.iter().zip(files).enumerate() {
             if have[index].is_some() {
@@ -375,13 +434,13 @@ impl Shared {
             let mut relinks = 0;
             loop {
                 let format = find(&info, lane.key)?;
-                // 交回 yt-dlp 的那一路由它重新解析后自己等
+                // 交回插件的那一路由它重新解析后自己等
                 if let Some(until) = format
                     .available_at
                     .filter(|_| route(format) != Route::Plugin)
                 {
-                    self.web_progress(ctx.id, WebProgress::Waiting { until });
-                    wait_until(until, ctx.cancel).await?;
+                    self.web_progress(base.id, WebProgress::Waiting { until });
+                    wait_until(until, base.cancel).await?;
                 }
                 // 已下完的按文件、没下完的按这次的格式给的大小
                 let total = lanes
@@ -402,6 +461,10 @@ impl Shared {
                     total,
                     received,
                 };
+                let ctx = Ctx {
+                    runner: &runner,
+                    ..base
+                };
                 match self.fetch_part(ctx, at, lane, &info, format, file).await {
                     Ok(read) => {
                         received += read;
@@ -415,19 +478,27 @@ impl Shared {
                             ));
                         }
                         relinks += 1;
-                        info = self.resolve_web(ctx).await?;
+                        info = self
+                            .resolve_web(
+                                base.id,
+                                base.spec,
+                                base.request,
+                                base.proxy,
+                                base.cancel,
+                                &mut runner,
+                            )
+                            .await?;
                     }
                     Err(stop) => return Err(stop),
                 }
             }
             have[index] = Some(size_of(file).await?);
         }
-        Ok(())
+        Ok(runner)
     }
 
-    /// 下一路 `lane`（这次解析的结果 `info` 里认出的格式为 `format`）到 `file`（这一路下完时由核心或 yt-dlp 装上），
-    /// 返回这次从网络读到的字节数（交回 yt-dlp 下时按它报的已下字节、减去开始时已有的算；它带这次解析从浏览器读到的
-    /// Cookie，不再读浏览器）。
+    /// 下一路 `lane`（这次解析的结果 `info` 里认出的格式为 `format`）到 `file`（这一路下完时由核心或插件装上），
+    /// 返回这次从网络读到的字节数（交回插件下时按它报的已下字节、减去开始时已有的算）。
     async fn fetch_part(
         &self,
         ctx: Ctx<'_>,
@@ -451,8 +522,12 @@ impl Shared {
                 // 插件报的已下字节含 `.part` 里原有的：以第一次报的为起点
                 let read = Mutex::new(None::<(u64, u64)>);
                 let request = ctx.request.for_download(media);
-                let proxy_url = super::web::proxy_url_for(ctx.proxy, &request.url)
-                    .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
+                let proxy_url = super::resolve::proxy_url_for(ctx.proxy, &request.url)
+                    .map_err(|error| Stop::plugin(&error))?;
+                self.plugins
+                    .ensure_runtimes()
+                    .await
+                    .map_err(|error| Stop::plugin(&error))?;
                 ctx.runner
                     .download(
                         &request,
@@ -468,7 +543,12 @@ impl Shared {
                         ctx.cancel,
                     )
                     .await
-                    .map_err(|error| Stop::plugin(&error, ctx.browser, ctx.builtin_components))?;
+                    .map_err(|error| {
+                        if let PluginError::Broken(reason) = &error {
+                            self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
+                        }
+                        Stop::plugin(&error)
+                    })?;
                 let read = *lock(&read);
                 Ok(read.map_or(0, |(start, now)| now.saturating_sub(start)))
             }
@@ -711,7 +791,7 @@ impl Shared {
 }
 
 /// 停着的网页视频任务 `spec` 在任务目录 `work_dir` 里已下的字节：下完的各路按文件，没下完的自己下的按核心记着的
-/// （[`hs_m3u8_core::Engine::inspect`]），交回 yt-dlp 下的按它的 `.part`。任务目录不在时为 0。
+/// （[`hs_m3u8_core::Engine::inspect`]），交回插件下的按它的 `.part`。任务目录不在时为 0。
 pub(super) async fn saved_web(
     engine: &hs_m3u8_core::Engine,
     spec: &WebSpec,
@@ -958,8 +1038,7 @@ async fn size_of(path: &Path) -> Result<u64, Stop> {
 }
 
 /// 网页视频任务的请求头（已过 `check_option_header`）：只带 Cookie（解析与下载时按网页所在的域名带上，别的请求头
-/// yt-dlp 自己定），值里没有制表符（交给 yt-dlp 的 Netscape cookies.txt 以它分列）。不合时报
-/// [`crate::Error::InvalidInput`]。
+/// 由插件自己定），值里没有制表符（Cookie 行以制表符分列）。不合时报 [`crate::Error::InvalidInput`]。
 pub(super) fn check_headers(headers: &[(String, String)]) -> Result<(), crate::Error> {
     for (name, value) in headers {
         if !name.eq_ignore_ascii_case("cookie") {

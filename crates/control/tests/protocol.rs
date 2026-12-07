@@ -67,7 +67,7 @@ impl Rig {
                 public_trackers: Vec::new(),
             },
             solen_app::pikpak::Endpoints::official(),
-            solen_app::WebConfig::without_plugins(dir.join("web")),
+            solen_app::PluginConfig::without_plugins(dir.join("plugins")),
         )
         .unwrap();
         service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
@@ -427,4 +427,153 @@ fn settings_change_together_or_not_at_all() {
         let changed = |(method, _): &&(String, Value)| method == "settings.changed";
         assert_eq!(client.notices.iter().filter(changed).count(), 1);
     });
+}
+
+#[test]
+fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
+    let dir = std::env::temp_dir().join(format!("solen-control-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dist = workspace.join("third_party/runtime/dist");
+    let env_text = std::fs::read_to_string(dist.join("bundle.env")).unwrap();
+    let get = |key: &str| {
+        env_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap()
+            .to_owned()
+    };
+    let qjs = get("QUICKJS_FILE");
+    let bundle = solen_app::plugin::Bundle {
+        python: solen_app::plugin::Bundled {
+            id: get("PYTHON_ID"),
+            bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+            executable: get("PYTHON_EXECUTABLE"),
+        },
+        quickjs: solen_app::plugin::Bundled {
+            id: get("QUICKJS_ID"),
+            bytes: std::fs::read(dist.join(&qjs)).unwrap().into(),
+            executable: qjs,
+        },
+    };
+
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig {
+            update_every: None,
+            ..solen_app::PluginConfig::official(dir.join("plugins"), Some(bundle))
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    let token = new_token().unwrap();
+    let options = Options {
+        port: 0,
+        token: token.clone(),
+        folder: dir.join("downloads"),
+        file: dir.join("control.json"),
+    };
+    let server =
+        Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+    let rt = Runtime::new().unwrap();
+    let example_dir = workspace.join("plugins/example");
+
+    rt.block_on(async {
+        let mut client = Client::connect(&format!("ws://127.0.0.1:{}/v1", server.port())).await;
+        client
+            .call("auth", json!({ "token": token }))
+            .await
+            .unwrap();
+
+        let initial = client.call("plugins.list", json!({})).await.unwrap();
+        assert_eq!(initial, json!({ "plugins": [], "sites": [] }));
+
+        let inspected = client
+            .call(
+                "plugins.inspect",
+                json!({ "kind": "local", "dir": example_dir }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspected["id"], "example");
+        assert_eq!(inspected["isolation"]["isolated"], cfg!(unix));
+
+        client
+            .call(
+                "plugins.install",
+                json!({
+                    "id": "example",
+                    "from": { "kind": "local", "dir": example_dir },
+                }),
+            )
+            .await
+            .unwrap();
+
+        loop {
+            client
+                .until(|method, params| method == "plugin.changed" && params["id"] == "example")
+                .await;
+            let listed = client.call("plugins.list", json!({})).await.unwrap();
+            let state = &listed["plugins"][0]["state"]["kind"];
+            if state == "ready" {
+                assert_eq!(listed["plugins"][0]["enabled"], true);
+                break;
+            }
+            assert!(
+                state == "installing" || state == "updating",
+                "安装失败：{listed}"
+            );
+        }
+
+        let opts = client
+            .call("plugins.options", json!({ "id": "example", "key": "line" }))
+            .await
+            .unwrap();
+        assert!(!opts["options"].as_array().unwrap().is_empty());
+
+        client
+            .call(
+                "plugins.setSetting",
+                json!({ "id": "example", "key": "line", "value": "backup" }),
+            )
+            .await
+            .unwrap();
+        client
+            .call(
+                "plugins.setEnabled",
+                json!({ "id": "example", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        let after_disable = client.call("plugins.list", json!({})).await.unwrap();
+        assert_eq!(after_disable["plugins"][0]["enabled"], false);
+
+        client
+            .call("plugins.uninstall", json!({ "id": "example" }))
+            .await
+            .unwrap();
+        loop {
+            let listed = client.call("plugins.list", json!({})).await.unwrap();
+            if listed["plugins"].as_array().unwrap().is_empty() {
+                break;
+            }
+            client
+                .until(|method, params| method == "plugin.changed" && params["id"] == "example")
+                .await;
+        }
+    });
+
+    drop(server);
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -28,18 +28,20 @@ mod cloud;
 mod in_page;
 mod login;
 mod pages;
+mod plugins;
 mod prepare;
+mod resolve;
 mod settings;
-mod web;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
 #[cfg(all(test, unix))]
 mod web_tests;
 
 pub use cloud::{CloudPhase, CloudProgress};
+pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{Answer, Offer, Recognized, Stage, Step, StreamOption};
+pub use resolve::Resolved;
 pub use settings::Setting;
-pub use web::{Resolved, WebConfig, WebState};
 pub use web_task::WebProgress;
 
 use crate::intake::{self, Intake, Rejected};
@@ -170,6 +172,8 @@ pub enum Event {
     Orphaned { paths: Vec<PathBuf>, reason: String },
     /// 设置改了（不论由谁改的）：新的见 [`Handle::settings`]
     SettingsChanged,
+    /// 插件 `id` 的状态、设置或记录变了（新的见 [`Handle::plugins`]）
+    Plugin { id: String },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -419,8 +423,8 @@ struct Shared {
     bt: Bt,
     /// 取公共 tracker 列表的任务（BT 会话建起时开始，取到为止）；关闭时取消
     public_fetch: Mutex<Option<AbortOnDropHandle<()>>>,
-    /// 定期把 yt-dlp 换成新版的任务（见 [`web::keep_web_current`]，启动时开始）；关闭时取消
-    web_updates: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// 启动后清扫旧插件文件、补装迁移插件与定期检查更新的后台任务；关闭时取消
+    plugin_startup: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 看着 BT 代理的任务与它看着的地址（BT 会话已建、设了代理时有，见 `Shared::watch_torrent_proxy`）；改了代理或
     /// 关闭时取消
     proxy_probe: Mutex<Option<(Url, AbortOnDropHandle<()>)>>,
@@ -437,8 +441,8 @@ struct Shared {
     pikpak: Mutex<Option<Arc<Session>>>,
     /// PikPak 的接口所在
     pikpak_endpoints: pikpak::Endpoints,
-    /// 网页视频的组件与解析
-    web: web::Web,
+    /// 插件的状态、安装与认领
+    plugins: plugins::Plugins,
 }
 
 /// 一个在做种的任务的控制。
@@ -484,11 +488,13 @@ impl Service {
         max_requests: NonZeroUsize,
         network: TorrentNetwork,
         pikpak: pikpak::Endpoints,
-        web: WebConfig,
+        plugins: PluginConfig,
     ) -> Result<(Service, Events), Error> {
         let tx = store.transaction()?;
         store::pause_interrupted(&tx)?;
+        let clean_legacy = crate::legacy::settle(&tx, plugins.legacy.as_deref())?;
         let settings = store::settings(&tx)?;
+        let plugin_rows = store::plugins(&tx)?;
         let site_plugins = store::site_plugins(&tx)?;
         let tasks = store::list(&tx)?;
         let seeding: Vec<TaskId> = tasks
@@ -518,13 +524,7 @@ impl Service {
         };
         let events = Outbox::default();
         let receiver = events.subscribe();
-        let update_every = web.update_every;
-        let web = web::Web::new(
-            web,
-            engine.clone(),
-            settings.web_browser.clone(),
-            site_plugins,
-        )?;
+        let plugins = plugins::Plugins::new(plugins, plugin_rows, site_plugins)?;
         let shared = Arc::new(Shared {
             engine,
             store: Mutex::new(store),
@@ -544,7 +544,7 @@ impl Service {
                 settings.torrent_proxy.clone(),
             ),
             public_fetch: Mutex::new(None),
-            web_updates: Mutex::new(None),
+            plugin_startup: Mutex::new(None),
             proxy_probe: Mutex::new(None),
             proxy_changed: Arc::new(Notify::new()),
             runtime: runtime.handle().clone(),
@@ -552,27 +552,17 @@ impl Service {
             seeders: Mutex::new(HashMap::new()),
             pikpak: Mutex::new(None),
             pikpak_endpoints: pikpak,
-            web,
+            plugins,
         });
         let service = Service {
             handle: Handle { shared },
             runtime: Some(runtime),
         };
-        // 上次更新 yt-dlp 换下来的旧版本：这时没有任务在用。完成了的网页视频任务留下的任务目录另删，不等前者（它等着
-        // 组件的锁，安装期间一直被占）
         {
             let _entered = service.runtime().enter();
-            let shared = service.shared.clone();
-            service
-                .shared
-                .tracker
-                .spawn(async move { shared.web.sweep().await });
-            service.shared.unpack_bundled_on_start();
-            if let Some(every) = update_every {
-                let updating = web::keep_web_current(Arc::downgrade(&service.shared), every);
-                *lock(&service.shared.web_updates) =
-                    Some(AbortOnDropHandle::new(service.runtime().spawn(updating)));
-            }
+            let startup = service.shared.clone().plugins_on_start(clean_legacy);
+            *lock(&service.shared.plugin_startup) =
+                Some(AbortOnDropHandle::new(service.runtime().spawn(startup)));
             let shared = service.shared.clone();
             service.shared.tracker.spawn(async move {
                 for work_dir in finished_web {
@@ -638,17 +628,22 @@ impl Service {
                 seeder.cancel.cancel();
             }
         }
-        // 安装中的网页视频组件：已下的组件包留着下次续传
-        self.shared.web.cancel_install();
-        // 取公共 tracker 列表、探 BT 代理、查新的 yt-dlp 的不改存储，不用等（在做的 yt-dlp 更新随上面的取消停下）
+        // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
+        self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
-        drop(lock(&self.shared.web_updates).take());
+        drop(lock(&self.shared.plugin_startup).take());
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
         let tracker = &self.shared.tracker;
         tracker.close();
         let _timed_out =
             runtime.block_on(async { tokio::time::timeout(CLOSE_TIMEOUT, tracker.wait()).await });
+        let runners = self.shared.plugins.take_runners();
+        runtime.block_on(async {
+            for runner in runners {
+                runner.stop_workers().await;
+            }
+        });
         // 在途的换令牌发出后旧的 refresh_token 即作废：等它收下、存好新的（一次接口请求的时限内）
         let session = lock(&self.shared.pikpak).clone();
         if let Some(session) = session {
@@ -1090,6 +1085,14 @@ impl Handle {
     pub fn resume(&self, id: TaskId) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
         self.shared.resume(id, Run::Resume)
+    }
+
+    /// 定下的网页视频任务 `id` 因插件未装或已损坏而失败之后，先安装或重装它所需的插件，装好即照新建时的请求继续下
+    /// （同 [`Handle::resume`]）。不是网页视频任务时报 [`Error::InvalidInput`]，此平台不支持插件时报
+    /// [`Error::PluginUnavailable`]；其余拒绝的情形同 [`Handle::resume`]。
+    pub fn install_task_plugin(&self, id: TaskId) -> Result<Task, Error> {
+        let _entered = self.runtime().enter();
+        self.shared.resume(id, Run::InstallPlugin)
     }
 
     /// 不再续录，只把停着的直播录制任务目录里已录的写成输出（见 [`Engine::merge_recorded`]）：用于来源变了、接不上，
@@ -1641,11 +1644,16 @@ impl Shared {
                     .map(|running| &running.control),
                 Some(Control::Prepare(_))
             );
+        let plugin_installable = task
+            .spec
+            .web()
+            .is_some_and(|web| self.plugins.can_install_for_task(&web.plugin));
         let situation = crate::Situation {
             recording,
             offered,
             logging_in,
             pages: self.pages.host().is_some(),
+            plugin_installable,
         };
         crate::plan(task, situation)
     }
@@ -2114,7 +2122,7 @@ impl Shared {
         draft: Draft,
         commit: impl Fn(&TaskSpec, Option<PathBuf>, Option<Vec<u8>>) -> Result<Task, Error>,
     ) -> Result<Task, Error> {
-        // 与换请求头时同样校验：网页视频的 Cookie 写进交给 yt-dlp 的 cookies.txt，不经核心
+        // 与换请求头时同样校验：网页视频的 Cookie 交给插件子进程，不经核心
         for (name, value) in &draft.headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
@@ -2321,7 +2329,12 @@ impl Shared {
 
     /// 照任务 `task` 备好下载或录制，经设置里的代理（BT 不经代理），设置与 BT 任务的续传数据从 `tx` 读；调用方须在
     /// 运行时里。
-    fn launch(self: &Arc<Self>, tx: &Transaction<'_>, task: &Task) -> Result<Launched, Error> {
+    fn launch(
+        self: &Arc<Self>,
+        tx: &Transaction<'_>,
+        task: &Task,
+        install_first: bool,
+    ) -> Result<Launched, Error> {
         Ok(match &task.spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务不下载：继续时重新准备"),
             Kind::Hls(_) => {
@@ -2339,7 +2352,7 @@ impl Shared {
             }
             Kind::Web(_) => {
                 let settings = store::settings(tx)?;
-                Launched::Web(self.launch_web(task, settings.proxy, settings.web_browser)?)
+                Launched::Web(self.launch_web(task, settings.proxy, install_first))
             }
         })
     }
@@ -2399,12 +2412,24 @@ impl Shared {
             return match run {
                 Run::Resume => self.begin_flow(tx, applied, task, prepare::Entry::Fresh, false),
                 Run::WriteRecorded => Err(Error::NotHls(id)),
+                Run::InstallPlugin => {
+                    Err(Error::InvalidInput(format!("{id}不是已定下的网页视频任务")))
+                }
             };
         }
         let job = match run {
-            Run::Resume => self.launch(&tx, &task)?,
+            Run::Resume => self.launch(&tx, &task, false)?,
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
+            }
+            Run::InstallPlugin => {
+                if task.spec.web().is_none() {
+                    return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
+                }
+                if !self.plugins.available() {
+                    return Err(Error::PluginUnavailable);
+                }
+                self.launch(&tx, &task, true)?
             }
         };
         task.status = Status::Running;
@@ -2991,6 +3016,8 @@ enum Run {
     Resume,
     /// 不联网，只把已录的直播写成输出
     WriteRecorded,
+    /// 先安装或重装解析它的插件，再续传（定下的网页视频任务）
+    InstallPlugin,
 }
 
 /// 加锁；持锁期间只做内存与 SQLite 的读写，不会 panic，锁中毒即不变量被破坏。

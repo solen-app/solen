@@ -89,18 +89,30 @@ pub enum Error {
     /// 用云离线前要先登录网盘
     #[error("未登录 PikPak")]
     NotLoggedIn,
-    /// 这个平台没有网页视频（yt-dlp）的组件
-    #[error("此平台不支持解析网页视频")]
-    WebUnavailable,
-    /// 网页视频的组件还没装好
-    #[error("网页视频的解析组件未安装")]
-    WebNotReady,
-    /// 网页视频的组件正在安装、更新或换回：等它做完
-    #[error("网页视频的组件正在安装或更新")]
-    WebInstalling,
-    /// 有网页视频任务在跑，重装组件要先暂停它们（在用的组件换不下）
-    #[error("有网页视频任务正在运行，请暂停后再重新安装")]
-    WebInUse,
+    /// 这个平台没有随应用带的插件运行时：插件装不了
+    #[error("此平台不支持插件")]
+    PluginUnavailable,
+    /// 没有这个插件（没装，或仓库里没有）
+    #[error("没有插件 {0}")]
+    PluginNotFound(String),
+    /// 插件正在安装或换版本：等它做完
+    #[error("插件 {0} 正在安装或更新")]
+    PluginBusy(String),
+    /// 插件仓库的索引取不到或认不出：原因；已装的插件不受影响
+    #[error("无法获取插件仓库的索引：{0}")]
+    PluginIndex(String),
+    /// 插件要的权限不在用户确认过的里面：那次安装什么也没留
+    #[error("插件 {id} 要的权限未经确认：{}", permissions(.missing))]
+    Permissions {
+        id: String,
+        missing: Vec<solen_plugin::Permission>,
+    },
+    /// 装插件没成（下载、核对、解包、依赖库、自检）
+    #[error(transparent)]
+    Install(#[from] solen_plugin::InstallError),
+    /// 改动之后重合主机的记录不成立（几个已启用的插件都认的主机没有指向其中之一的记录）：程序错误，那次改动什么也没写
+    #[error("重合主机的记录不成立：{0}")]
+    SitePlugin(solen_plugin::InvariantViolation),
     /// 调网盘的接口失败（提交、登录等不在任务里做的）
     #[error(transparent)]
     PikPak(#[from] solen_cloud::pikpak::Error),
@@ -123,6 +135,14 @@ impl Error {
                 if failure.code == rusqlite::ErrorCode::ConstraintViolation
         )
     }
+}
+
+fn permissions(missing: &[solen_plugin::Permission]) -> String {
+    missing
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 fn join(leftovers: &[hs_m3u8_core::Leftover]) -> String {

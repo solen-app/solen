@@ -36,6 +36,20 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
+| `plugins.list` | | `{ plugins, sites }` |
+| `plugins.index` | `refresh?` | 插件仓库索引 |
+| `plugins.inspect` | `kind: "repo" \| "github" \| "local"` 及来源参数 | 安装前需确认的清单、权限、依赖大小与重合主机 |
+| `plugins.install` | `id`，`from`，`permissions?`，`sites?` | |
+| `plugins.update` | `id`，`permissions?`，`sites?` | |
+| `plugins.rollback` | `id` | |
+| `plugins.cancel` | `id` | |
+| `plugins.setEnabled` | `id`，`enabled`，`sites?` | |
+| `plugins.uninstall` | `id` | |
+| `plugins.setChannel` | `id`，`channel` | |
+| `plugins.setAutoUpdate` | `id`，`autoUpdate` | |
+| `plugins.options` | `id`，`key` | `{ options }`：`choice` 设置项的可选项 |
+| `plugins.setSetting` | `id`，`key`，`value` | |
+| `plugins.setSite` | `host`，`plugin` | |
 | `app.info` | | `{ protocol, version, pid }` |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
@@ -43,7 +57,7 @@ solen --control-port 0    # 0 为由系统分配端口
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
-`action`：`pause`、`resume`、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+`action`：`pause`、`resume`、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
 
 `open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
 
@@ -75,6 +89,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `task.ended` | `id`，`status`，`leftovers`（未能删除的内容），`unsaved`（状态未能保存的原因） |
 | `task.removed` | `id` |
 | `settings.changed` | 用 `settings.get` 取新的 |
+| `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
 同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。

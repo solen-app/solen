@@ -2,10 +2,10 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, px,
 };
-use solen_app::{Action, Answer, Status, TaskId};
+use solen_app::{Action, Answer, PluginState, Status, TaskId};
 
 use super::Shell;
 use crate::stage::{Act, Rank};
@@ -138,43 +138,46 @@ impl Shell {
             Rank::Minor => Kind::Text,
         };
         let confirming = needs_confirm(row) && self.confirm_discard == Some(id);
-        let (key, label) = match action {
-            Action::PasteCurl => ("paste-curl", "粘贴 curl 并重试"),
-            Action::EditHeaders if row.task.spec.headers.is_empty() => ("headers", "添加请求头"),
-            Action::EditHeaders => ("headers", "修改请求头"),
+        let (key, label): (&'static str, SharedString) = match action {
+            Action::PasteCurl => ("paste-curl", "粘贴 curl 并重试".into()),
+            Action::EditHeaders if row.task.spec.headers.is_empty() => {
+                ("headers", "添加请求头".into())
+            }
+            Action::EditHeaders => ("headers", "修改请求头".into()),
             Action::WriteRecorded => {
                 detail = recorded();
-                ("write-recorded", "写出已录的内容")
+                ("write-recorded", "写出已录的内容".into())
             }
-            Action::SwitchToHls => ("switch-hls", "改存本地 HLS"),
-            Action::SwitchToMatroska => ("switch-mkv", "改用 MKV"),
+            Action::SwitchToHls => ("switch-hls", "改存本地 HLS".into()),
+            Action::SwitchToMatroska => ("switch-mkv", "改用 MKV".into()),
+            Action::InstallPlugin => ("install-plugin", self.install_plugin_label(row, cx)),
             Action::Resume if matches!(row.task.status, Status::Waiting(_)) => {
-                ("resume", "重新检测")
+                ("resume", "重新检测".into())
             }
-            Action::Resume => ("resume", resume_label(failed, row.task.write_only)),
-            Action::OpenFolder => ("open-folder", "打开保存目录"),
-            Action::LogIn => ("log-in", "重新登录 PikPak"),
-            Action::OpenPage => ("open-login", "在网页中登录"),
-            Action::LocalTorrent => ("local-torrent", "改用本机 BT"),
-            Action::Pause if row.logging_in() => ("pause", "取消登录"),
-            Action::Pause => ("pause", "暂停"),
+            Action::Resume => ("resume", resume_label(failed, row.task.write_only).into()),
+            Action::OpenFolder => ("open-folder", "打开保存目录".into()),
+            Action::LogIn => ("log-in", "重新登录 PikPak".into()),
+            Action::OpenPage => ("open-login", "在网页中登录".into()),
+            Action::LocalTorrent => ("local-torrent", "改用本机 BT".into()),
+            Action::Pause if row.logging_in() => ("pause", "取消登录".into()),
+            Action::Pause => ("pause", "暂停".into()),
             Action::Stop => {
                 detail = recorded();
-                ("stop", "停止并写出")
+                ("stop", "停止并写出".into())
             }
             Action::Discard if confirming => {
                 kind = Kind::Warn;
-                ("discard", "再次点击以删除已下载的内容")
+                ("discard", "再次点击以删除已下载的内容".into())
             }
             Action::Discard if row.task.status == Status::DiscardUnfinished => {
-                ("discard", "再次放弃")
+                ("discard", "再次放弃".into())
             }
-            Action::Discard => ("discard", "放弃任务"),
-            Action::Forget => ("forget", "从列表移除"),
-            Action::Seed => ("seed", "做种"),
-            Action::StopSeeding => ("stop-seeding", "停止做种"),
-            Action::Play => ("play", "播放"),
-            Action::Reveal => ("reveal", REVEAL),
+            Action::Discard => ("discard", "放弃任务".into()),
+            Action::Forget => ("forget", "从列表移除".into()),
+            Action::Seed => ("seed", "做种".into()),
+            Action::StopSeeding => ("stop-seeding", "停止做种".into()),
+            Action::Play => ("play", "播放".into()),
+            Action::Reveal => ("reveal", REVEAL.into()),
         };
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
@@ -198,6 +201,7 @@ impl Shell {
             Action::WriteRecorded => self.write_recorded(id, cx),
             Action::SwitchToHls => self.switch_to_hls(id, cx),
             Action::SwitchToMatroska => self.switch_to_matroska(id, cx),
+            Action::InstallPlugin => self.install_task_plugin(id, cx),
             Action::Resume => self.resume(id, cx),
             Action::OpenFolder => cx.open_with_system(&folder(spec)),
             Action::LogIn => self.log_in_pikpak(window, cx),
@@ -228,6 +232,26 @@ impl Shell {
                 });
                 cx.reveal_path(&path);
             }
+        }
+    }
+
+    fn install_plugin_label(&self, row: &Row, cx: &Context<Self>) -> SharedString {
+        let Some(web) = row.task.spec.web() else {
+            return "安装插件并重试".into();
+        };
+        let found = self
+            .tasks
+            .read(cx)
+            .service()
+            .plugins()
+            .into_iter()
+            .find(|info| info.id == web.plugin);
+        match found {
+            Some(info) if matches!(info.state, PluginState::Broken(_)) => {
+                format!("重新安装 {} 并重试", info.name).into()
+            }
+            Some(info) => format!("安装 {} 并重试", info.name).into(),
+            None => format!("安装 {} 并重试", web.plugin).into(),
         }
     }
 }

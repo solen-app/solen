@@ -76,7 +76,7 @@ pub(crate) enum DraftKind {
 /// 网页视频任务的定稿内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WebDraft {
-    /// 解析它的插件编号（如 [`WebSpec::YT_DLP`]）
+    /// 解析它的插件的编号
     pub plugin: String,
     /// 解析出的标题：任务的标题与输出的主名照它取
     pub title: String,
@@ -183,13 +183,8 @@ pub struct WebSpec {
     pub container: crate::web::Container,
     /// 输出：以文件名结尾的绝对路径
     pub path: PathBuf,
-    /// 解析它的插件的编号，重新解析时找同一个；随应用带的 yt-dlp 为 [`WebSpec::YT_DLP`]
+    /// 解析它的插件的编号，重新解析时找同一个
     pub plugin: String,
-}
-
-impl WebSpec {
-    /// 随应用带的 yt-dlp 作为解析插件的编号。
-    pub const YT_DLP: &'static str = "yt-dlp";
 }
 
 /// 提供云离线的网盘。
@@ -361,7 +356,7 @@ pub enum Ask {
     Confirm,
     /// 要用户在网页里动手
     Page(PageAsk),
-    /// 解析要用的组件没装好，等用户同意安装
+    /// 认这个网址的插件没装或坏了，等用户同意安装（见 [`crate::PluginOffer`]）
     Components,
 }
 

@@ -1,6 +1,6 @@
 //! 编到应用发布的平台时，读 make runtime 备好的随应用带的 Python 与 QuickJS-NG（third_party/runtime/dist），把两个文件
-//! 的完整路径与各项的 id、可执行文件、Python 的 ABI 交给编译（见 main.rs 的 `bundle`），并设 `bundled_runtime`；没备好、
-//! 备的不是这个目标或不是当前的 scripts/runtime.py 备的时构建失败，不发出用不了网页视频的程序。编到 Windows 时另把 app.rc（应用图标）编进程序，编不了资源（缺资源编译器）时
+//! 的完整路径与各项的 id、可执行文件交给编译（见 main.rs 的 `bundle`），并设 `bundled_runtime`；没备好、
+//! 备的不是这个目标或不是当前的 scripts/runtime.py 备的时构建失败，不发出装不了插件的程序。编到 Windows 时另把 app.rc（应用图标）编进程序，编不了资源（缺资源编译器）时
 //! 构建失败，不发出没有图标的程序。
 
 use std::collections::HashMap;
@@ -85,7 +85,6 @@ fn runtime() {
     for key in [
         "PYTHON_ID",
         "PYTHON_EXECUTABLE",
-        "PYTHON_ABI",
         "QUICKJS_ID",
         "QUICKJS_FILE",
     ] {

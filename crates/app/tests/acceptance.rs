@@ -1,35 +1,32 @@
-//! 发版前的验收：对真实网站、PyPI、BT 网络与 PikPak 跑主要流程。要联网、结果随网站与网络变，默认不跑（`#[ignore]`），
-//! 由 `make acceptance` 逐个串行跑。
+//! 发版前的验收：对真实网站、官方插件仓库、PyPI、BT 网络与 PikPak 跑主要流程。要联网、结果随网站与网络变，默认不跑
+//! （`#[ignore]`），由 `make acceptance` 逐个串行跑。
 //!
-//! - 网页视频的组件照真实安装：随应用带的 Python 与 QuickJS-NG 取 `make runtime` 备好的（third_party/runtime/dist），
-//!   yt-dlp 从 PyPI 装。
+//! - 插件照真实安装：随应用带的 Python 与 QuickJS-NG 取 `make runtime` 备好的（`third_party/runtime/dist`），插件从
+//!   官方插件仓库安装。
 //! - 代理照系统设置（[`Proxy::System`]），直连的另设；`SOLEN_ACCEPT_PROXY_PORT` 为本机代理的端口，测只填端口的
 //!   代理设置。
 //! - 下载的东西留在 target 的临时目录 `acceptance/<测试名>/out` 下供核对，下一次跑同一项时清掉。下完的视频用本机的
 //!   ffprobe 读时长与流。
 //! - PikPak 要真实账号：测试打出确认页的地址与登录码，在浏览器里确认后接着跑（最多等 10 分钟）。
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hs_m3u8_core::hls::{AudioChoice, Preference as TrackPreference};
 use hs_m3u8_core::{Proxy, Url};
+use solen_app::plugin::{Bundle, Bundled, ClaimDecision, ClaimIndex, PluginClaims};
 use solen_app::web::{Preference, VideoCodec};
-use solen_app::ytdlp::{Bundle, Bundled, Channel, Sources};
 use solen_app::{
-    Answer, CloudProgress, CloudProvider, Event, Events, Offer, OutputKind, ProxyProtocol,
-    ProxyWanted, Recognized, Resolved, Service, Stage, Status, Store, TaskId, TorrentNetwork,
-    WebConfig, WebProgress, WebState,
+    Accept, Answer, CloudProgress, CloudProvider, Event, Events, InstallFrom, Offer, OutputKind,
+    PluginConfig, PluginState, ProxyProtocol, ProxyWanted, Recognized, Resolved, Service, Stage,
+    Status, Store, TaskId, TorrentNetwork, WebProgress,
 };
 use tokio::runtime::Runtime;
 
 /// Blender 基金会的 Big Buck Bunny（CC BY 3.0），约 10 分钟。
 const YOUTUBE: &str = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-/// 解不出 YouTube 现在的播放器的 JavaScript 挑战的 yt-dlp 版本：YouTube 再换播放器、它又解得出时换成那时解不出的。
-const OUTDATED: &str = "2026.10.26";
-/// 比 [`OUTDATED`] 更早的一版：先换到它再换到 [`OUTDATED`]，上一个就不是最新的，解析时换新要真的下载安装
-const OLDER: &str = "2026.10.21";
 /// B 站上存在多年的公开视频。
 const BILIBILI: &str = "https://www.bilibili.com/video/BV1GJ411x7h7";
 /// Mux 的公开 HLS 测试流（Big Buck Bunny，多档清晰度）。
@@ -42,9 +39,8 @@ const SINTEL: &str = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a
 /// WebTorrent 的 Big Buck Bunny 示例种子。
 const BIG_BUCK_BUNNY: &str = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fbig-buck-bunny.torrent";
 
-/// 装组件、解析、下载各自最多等多久。
+/// 装插件、解析、下载各自最多等多久。
 const INSTALL: Duration = Duration::from_secs(10 * 60);
-/// 解析：含解不出 JavaScript 挑战时换新的 yt-dlp（下载安装）与再解析一次
 const RESOLVE: Duration = Duration::from_secs(10 * 60);
 const DOWNLOAD: Duration = Duration::from_secs(30 * 60);
 const LOGIN: Duration = Duration::from_secs(10 * 60);
@@ -72,13 +68,7 @@ impl Rig {
             NonZeroUsize::new(32).unwrap(),
             TorrentNetwork::Internet,
             solen_app::pikpak::Endpoints::official(),
-            WebConfig::for_ytdlp(
-                dir.join("components"),
-                Some(bundle()),
-                Sources::official(),
-                Some(WebConfig::UPDATE_EVERY),
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/yt-dlp"),
-            ),
+            PluginConfig::official(dir.join("plugins"), Some(bundle())),
         )
         .unwrap();
         service.set_proxy(&Proxy::System).unwrap();
@@ -91,7 +81,6 @@ impl Rig {
         }
     }
 
-    /// 在运行时里等 `future`，超过 `limit` 时以 `what` 失败。
     fn within<F: Future>(&self, limit: Duration, what: &str, future: F) -> F::Output {
         self.runtime.block_on(async {
             tokio::time::timeout(limit, future)
@@ -104,30 +93,77 @@ impl Rig {
         self.dir.join("out")
     }
 
-    /// 装网页视频的组件，返回装上的 yt-dlp 版本。
-    fn install(&self) -> String {
-        self.web_changed(|service| service.install_web().unwrap())
+    /// 从官方插件仓库中找出支持 `url` 的插件并安装，返回（插件编号、装上的版本号）。
+    fn install_for(&self, url: &str) -> (String, String) {
+        let index = self
+            .runtime
+            .block_on(self.service.plugin_index(true))
+            .unwrap()
+            .unwrap();
+        let target = Url::parse(url).unwrap();
+        let listing = index
+            .plugins
+            .iter()
+            .find(|p| {
+                let claims = PluginClaims {
+                    id: p.id.clone(),
+                    rules: p.claims.clone(),
+                };
+                ClaimIndex::build(&[claims], BTreeMap::new())
+                    .ok()
+                    .is_some_and(|idx| {
+                        matches!(idx.lookup_sync(&target), Ok(ClaimDecision::Plugin(_)))
+                    })
+            })
+            .unwrap_or_else(|| panic!("官方仓库中没有插件支持 {url}"));
+        let plugin_id = listing.id.clone();
+        let permissions = listing.permissions.clone();
+        let version = self.plugin_settled(&plugin_id, |service| {
+            service
+                .install_plugin(
+                    &plugin_id,
+                    InstallFrom::Repo {
+                        id: plugin_id.clone(),
+                        channel: None,
+                    },
+                    Accept {
+                        permissions,
+                        sites: BTreeMap::new(),
+                    },
+                )
+                .unwrap();
+        });
+        (plugin_id, version)
     }
 
-    /// 做 `change`（装、更新、换回组件）后等它有了结果：组件装好、换好（[`WebState::Ready`]）时返回版本，装不成或换
-    /// 不成时失败。
-    fn web_changed(&self, change: impl FnOnce(&Service)) -> String {
-        let mut state = self.service.web_state();
-        state.borrow_and_update();
+    /// 对插件 `plugin_id` 发起安装、更新或回退操作 `change`，等到它进入 `Ready` 并返回当前版本号。
+    fn plugin_settled(&self, plugin_id: &str, change: impl FnOnce(&Service)) -> String {
+        let mut events = self.service.subscribe();
         change(&self.service);
-        self.within(INSTALL, "装组件", async {
+        self.within(INSTALL, "等待插件操作完成", async {
             loop {
-                state.changed().await.unwrap();
-                match state.borrow_and_update().clone() {
-                    WebState::Ready(version) => return version,
-                    WebState::Installing(_) | WebState::Updating { .. } => {}
-                    other => panic!("组件没装好：{other:?}"),
+                match events.recv().await.expect("服务还在，事件通道不会关闭") {
+                    Event::Plugin { id } if id == plugin_id => {
+                        let info = self
+                            .service
+                            .plugins()
+                            .into_iter()
+                            .find(|p| p.id == plugin_id)
+                            .expect("插件应在列表里");
+                        match info.state {
+                            PluginState::Ready => {
+                                return info.version.expect("就绪插件必有版本号");
+                            }
+                            PluginState::Installing(_) | PluginState::Updating(_) => {}
+                            other => panic!("插件 {plugin_id} 未就绪：{other:?}"),
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
     }
 
-    /// 粘贴 `link`，返回任务的编号；没有要选的也先停下确认（见 [`Rig::new`]）。
     fn paste(&self, link: &str, folder: &Path) -> TaskId {
         let mut pasted = self
             .runtime
@@ -139,7 +175,6 @@ impl Rig {
         }
     }
 
-    /// 粘贴 `link`，等它准备好、停下等选择，返回任务的编号与可选项。
     fn offer(&self, link: &str) -> (TaskId, Offer) {
         let mut events = self.service.subscribe();
         let id = self.paste(link, &self.out());
@@ -162,7 +197,6 @@ impl Rig {
         }
     }
 
-    /// 粘贴网页 `url`，等它解析出画质。
     fn resolve(&self, url: &str) -> (TaskId, Resolved) {
         match self.offer(url) {
             (id, Offer::WebQuality(resolved)) => (id, *resolved),
@@ -170,7 +204,6 @@ impl Rig {
         }
     }
 
-    /// 等任务 `id` 停下（停下等选择的不算），返回状态；`watch` 看着途中的每个事件，返回 true 时暂停任务。
     fn ended(&mut self, id: TaskId, mut watch: impl FnMut(&Event) -> bool) -> Status {
         let (service, events) = (&self.service, &mut self.events);
         self.runtime.block_on(async {
@@ -218,7 +251,6 @@ fn bundle() -> Bundle {
             bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
             executable: get("PYTHON_EXECUTABLE"),
         },
-        python_abi: get("PYTHON_ABI"),
         quickjs: Bundled {
             id: get("QUICKJS_ID"),
             bytes: std::fs::read(dist.join(&quickjs)).unwrap().into(),
@@ -227,7 +259,6 @@ fn bundle() -> Bundle {
     }
 }
 
-/// 解析出的选项里高度不超过 `height`、有视频的最高的一档的下标（选项高的在前）。
 fn at_most(resolved: &Resolved, height: u32) -> usize {
     resolved
         .choices
@@ -236,7 +267,6 @@ fn at_most(resolved: &Resolved, height: u32) -> usize {
         .unwrap_or_else(|| panic!("没有不超过 {height} 的画质：{:?}", resolved.choices))
 }
 
-/// `folder` 里唯一的文件。
 fn only_file(folder: &Path) -> PathBuf {
     let files: Vec<PathBuf> = std::fs::read_dir(folder)
         .unwrap()
@@ -247,7 +277,6 @@ fn only_file(folder: &Path) -> PathBuf {
     files.into_iter().next().unwrap()
 }
 
-/// 本机的 ffprobe 读出的时长（秒）与各流的种类（video、audio）。
 fn ffprobe(path: &Path) -> (f64, Vec<String>) {
     let run = |args: &[&str]| {
         let output = std::process::Command::new("ffprobe")
@@ -270,7 +299,6 @@ fn ffprobe(path: &Path) -> (f64, Vec<String>) {
     (duration, kinds)
 }
 
-/// 下完的视频有视频与音频、时长与 `expected`（秒）相差不到 2 秒。
 fn plays(path: &Path, expected: f64) {
     let (duration, kinds) = ffprobe(path);
     println!("{}：{duration:.1} 秒，{kinds:?}", path.display());
@@ -281,37 +309,32 @@ fn plays(path: &Path, expected: f64) {
     );
 }
 
-/// 装上稳定版；查新版；换到每日构建、更新到它；换回上一个版本；重装；换回稳定版的渠道。
+/// 装上稳定版；换到每日构建渠道并更新；若有上一版可换回则测试换回与切回稳定版渠道，确认仍可正常解析。
 #[test]
 #[ignore = "要联网，由 make acceptance 跑"]
-fn components_install_update_roll_back_and_reinstall() {
-    let rig = Rig::new("components");
-    let stable = rig.install();
-    println!("装上 {stable}");
-    let latest = rig
-        .runtime
-        .block_on(rig.service.check_web_update().unwrap());
-    assert_eq!(latest.unwrap().unwrap(), None, "刚装的就是稳定版最新的");
+fn plugin_installs_switches_channel_and_resolves() {
+    let rig = Rig::new("plugin-lifecycle");
+    let (plugin_id, stable) = rig.install_for(YOUTUBE);
+    println!("装上 {plugin_id} {stable}");
 
-    rig.service.set_web_channel(Channel::Nightly).unwrap();
-    let nightly = rig
-        .runtime
-        .block_on(rig.service.check_web_update().unwrap())
-        .unwrap()
-        .unwrap()
-        .expect("每日构建与稳定版不同");
+    rig.service
+        .set_plugin_channel(&plugin_id, "nightly")
+        .unwrap();
+    let nightly = rig.plugin_settled(&plugin_id, |service| {
+        service
+            .update_plugin(&plugin_id, Accept::default())
+            .unwrap();
+    });
     println!("每日构建 {nightly}");
-    let updated = rig.web_changed(|service| service.update_web(nightly.clone()).unwrap());
-    assert_eq!(updated, nightly);
-    assert_eq!(rig.service.web_previous(), Some(stable.clone()));
-
-    let rolled_back = rig.web_changed(|service| service.rollback_web().unwrap());
-    assert_eq!(rolled_back, stable);
-
-    rig.service.set_web_channel(Channel::Stable).unwrap();
-    let reinstalled = rig.web_changed(|service| service.install_web().unwrap());
-    assert_eq!(reinstalled, stable);
-    // 重装后照样解析得了
+    if nightly != stable {
+        let rolled_back = rig.plugin_settled(&plugin_id, |service| {
+            service.rollback_plugin(&plugin_id).unwrap();
+        });
+        assert_eq!(rolled_back, stable);
+    }
+    rig.service
+        .set_plugin_channel(&plugin_id, "stable")
+        .unwrap();
     let (_, resolved) = rig.resolve(YOUTUBE);
     assert!(!resolved.choices.is_empty());
 }
@@ -321,7 +344,7 @@ fn components_install_update_roll_back_and_reinstall() {
 #[ignore = "要联网，由 make acceptance 跑"]
 fn youtube_downloads_pauses_resumes_and_plays() {
     let mut rig = Rig::new("youtube");
-    rig.install();
+    rig.install_for(YOUTUBE);
     let (id, resolved) = rig.resolve(YOUTUBE);
     let choice = at_most(&resolved, 360);
     println!(
@@ -351,32 +374,12 @@ fn youtube_downloads_pauses_resumes_and_plays() {
     ));
 }
 
-/// yt-dlp 旧到解不出 YouTube 的 JavaScript 挑战：解析时自动下载、换上渠道上最新的，再解析一次，出得了画质；换下的成了
-/// 上一个。
-#[test]
-#[ignore = "要联网，由 make acceptance 跑"]
-fn an_outdated_yt_dlp_is_updated_when_youtube_changes_its_player() {
-    let rig = Rig::new("outdated");
-    let latest = rig.install();
-    for version in [OLDER, OUTDATED] {
-        let changed = rig.web_changed(|service| service.update_web(version.to_owned()).unwrap());
-        assert_eq!(changed, version);
-    }
-    assert_eq!(rig.service.web_previous().as_deref(), Some(OLDER));
-    let (_, resolved) = rig.resolve(YOUTUBE);
-    println!("换上 {latest} 后：{} 档", resolved.choices.len());
-    assert!(!resolved.choices.is_empty());
-    assert_eq!(resolved.freshness, None);
-    assert_eq!(*rig.service.web_state().borrow(), WebState::Ready(latest));
-    assert_eq!(rig.service.web_previous().as_deref(), Some(OUTDATED));
-}
-
 /// B 站：直连解析、下载最低的一档，下完能播放。
 #[test]
 #[ignore = "要联网，由 make acceptance 跑"]
 fn bilibili_downloads_over_a_direct_connection() {
     let mut rig = Rig::new("bilibili");
-    rig.install();
+    rig.install_for(BILIBILI);
     rig.service.set_proxy(&Proxy::Direct).unwrap();
     let (id, resolved) = rig.resolve(BILIBILI);
     let choice = resolved
@@ -534,7 +537,6 @@ fn pikpak_offline_fetches_and_discards() {
     assert!(left.is_empty(), "本机没删干净：{left:?}");
 }
 
-/// `dir` 下的全部文件。
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {

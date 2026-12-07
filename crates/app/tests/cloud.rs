@@ -453,7 +453,7 @@ fn service(dir: &Path, base: &Url) -> (Service, mpsc::UnboundedReceiver<Event>) 
         },
         solen_app::pikpak::Endpoints::at(base.clone()),
         // 网页视频不在这里测：不给组件
-        solen_app::WebConfig::without_plugins(std::env::temp_dir().join("solen-no-web")),
+        solen_app::PluginConfig::without_plugins(std::env::temp_dir().join("solen-no-plugins")),
     )
     .unwrap();
     service.0.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();

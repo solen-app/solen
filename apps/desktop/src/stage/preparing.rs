@@ -23,23 +23,29 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     // 系统时钟被往回调过时按刚开始算
     let elapsed =
         Duration::from_secs(u64::try_from(around.unix - row.task.created_at).unwrap_or(0));
-    let (big, detail) = match step {
-        None => ("准备中", None),
-        Some(Step::Identifying) => ("识别地址", None),
-        Some(Step::Resolving { .. }) => ("解析网页", None),
-        Some(Step::Installing(progress)) => ("安装 yt-dlp", Some(format::web_install(progress))),
-        Some(Step::Metadata(progress)) => {
-            ("获取种子信息", Some(format!("{} 个节点", progress.peers)))
-        }
+    let (big, detail): (String, Option<String>) = match step {
+        None => ("准备中".to_owned(), None),
+        Some(Step::Identifying) => ("识别地址".to_owned(), None),
+        Some(Step::Resolving { .. }) => ("解析网页".to_owned(), None),
+        Some(Step::Installing { name, progress, .. }) => (
+            format!("安装 {name}"),
+            Some(format::plugin_install(progress)),
+        ),
+        Some(Step::Metadata(progress)) => (
+            "获取种子信息".to_owned(),
+            Some(format!("{} 个节点", progress.peers)),
+        ),
         Some(Step::PageQueued { away: true, .. }) => {
-            ("等待网页", Some("打开主窗口后继续".to_owned()))
+            ("等待网页".to_owned(), Some("打开主窗口后继续".to_owned()))
         }
-        Some(Step::PageQueued { ahead: 0, .. }) => ("等待网页", None),
-        Some(Step::PageQueued { ahead, .. }) => ("等待网页", Some(format!("前面 {ahead} 个"))),
-        Some(Step::Page { found: 0 }) => ("查找视频流", None),
-        Some(Step::Page { found }) => ("查找视频流", Some(format!("找到 {found} 条"))),
-        Some(Step::Probing) => ("检测视频流", None),
-        Some(Step::Starting) => ("开始下载", None),
+        Some(Step::PageQueued { ahead: 0, .. }) => ("等待网页".to_owned(), None),
+        Some(Step::PageQueued { ahead, .. }) => {
+            ("等待网页".to_owned(), Some(format!("前面 {ahead} 个")))
+        }
+        Some(Step::Page { found: 0 }) => ("查找视频流".to_owned(), None),
+        Some(Step::Page { found }) => ("查找视频流".to_owned(), Some(format!("找到 {found} 条"))),
+        Some(Step::Probing) => ("检测视频流".to_owned(), None),
+        Some(Step::Starting) => ("开始下载".to_owned(), None),
     };
     let line = [detail, Some(format!("已过 {}", format::duration(elapsed)))]
         .into_iter()
@@ -69,7 +75,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             Readout {
                 state: "准备中".into(),
                 tone: tone(),
-                big: Big::Phrase(big.to_owned()),
+                big: Big::Phrase(big),
                 line,
             },
             Mode::Preparing,
@@ -83,7 +89,7 @@ fn walked(step: &Step) -> Walked {
     match step {
         Step::Identifying => Walked::Identify,
         Step::Resolving { .. } => Walked::Resolve,
-        Step::Installing(_) => Walked::Install,
+        Step::Installing { .. } => Walked::Install,
         Step::Metadata(_) => Walked::Metadata,
         Step::PageQueued { .. } => Walked::PageQueue,
         Step::Page { .. } => Walked::Page,

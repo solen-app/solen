@@ -1,0 +1,1036 @@
+//! 插件的安装：插件目录的布局、包的取得与解开、依赖库的下载核对与离线安装、`hello` 自检、版本目录的放上与清扫。
+//! 不认识任何特定插件，不知道任务与存储；下载经调用方给的 [`Fetch`]（经应用的代理、能续传）。
+//!
+//! 插件目录（`root` 下）：
+//! - `runtime/<python|quickjs>-<id>/`：解出来的随应用带的运行时（见 [`Bundle`]）
+//! - `sdk/`：插件的 Python 辅助模块（见 [`crate::materialize_sdk`]）
+//! - `wheels/<SHA-256>/<文件名>`：核对过的依赖库（与下到一半的、续传用的），更新时没变的不重下
+//! - `packages/`：下到一半与下好了的插件包
+//! - `staging/<名>/`：装到一半的：`package/`（插件包解开的）、`site/`（依赖库装进的）、自检用的数据与缓存目录
+//! - `installed/<编号>/v<版本>-<纳秒>/`：一个装好的版本（`package/` 与有依赖时的 `site/`），放上之后不再改名、不再
+//!   改动：在跑的进程读的总是它自己那一版；`installed/<编号>/data/`、`cache/`：插件的数据与缓存目录，换版本时保留
+//!
+//! 哪些版本留着由调用方记（存储里）；[`Home::sweep`] 删掉别的、`staging/`、`packages/` 与不再用到的依赖库，在没有
+//! 插件进程在跑时（应用启动时）调。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt as _;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::archive::{self, UnpackError};
+use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
+use crate::manifest::{LoadedPlugin, ManifestError, RuntimeKind};
+use crate::protocol::{HelloAck, PluginError};
+use crate::runner::{Runner, RunnerConfig, clean_command};
+use crate::runtime::Bundle;
+
+/// pip 离线安装最多多久：不联网，只解包。
+const PIP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// 自检（`hello`）最多多久。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// 命令的错误输出最多留多少字节写进错误信息：出错时末尾是原因。
+const STDERR_TAIL: usize = 4096;
+/// 目录被别的进程暂时占着、改不了名时最多等多久（见 [`rename_dir`]）：杀毒软件扫完刚写出的文件就放开，虚拟机里
+/// 慢一些；过了这么久还占着当作一直被占，报错。
+const HELD_PATIENCE: Duration = Duration::from_secs(30);
+
+/// 装箱的 future（[`Fetch`] 要对象安全）。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 下载一个文件的请求。
+pub struct FetchRequest<'a> {
+    pub url: &'a Url,
+    /// 下到这里：写完才出现在这个位置；它旁边可以放续传用的东西
+    pub dest: &'a Path,
+    /// 内容的 SHA-256：同一内容换了地址（签名地址每次不同）也续传；不知道时为 None
+    pub sha256: Option<&'a str>,
+    /// 这次下了的、总的字节
+    pub progress: &'a (dyn Fn(u64, Option<u64>) + Sync),
+    pub cancel: &'a CancellationToken,
+}
+
+/// 下载没成。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    Cancelled,
+    /// 原因；`retryable` 为原样再试可能就好（网络与服务器的临时故障）
+    Failed {
+        message: String,
+        retryable: bool,
+    },
+}
+
+/// 下载文件：经应用的代理、能续传。
+pub trait Fetch: Send + Sync {
+    fn fetch<'a>(&'a self, request: FetchRequest<'a>) -> BoxFuture<'a, Result<(), FetchError>>;
+}
+
+/// 安装进行到哪一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStage {
+    /// 开始了、还没到下面任一步；或在等这个插件在做的另一次安装做完
+    Preparing,
+    /// 把随应用带的运行时解出来
+    Runtime,
+    /// 下载或复制插件包
+    Package,
+    /// 下载依赖库
+    Dependencies,
+    /// 把依赖库装进插件自己的目录
+    Setup,
+    /// 自检
+    Checking,
+}
+
+/// 安装的进度：`bytes`、`total` 为这一步要下载的字节（不下载的步骤为 0 与 None）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallProgress {
+    pub stage: InstallStage,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+
+impl InstallProgress {
+    pub fn at(stage: InstallStage) -> InstallProgress {
+        InstallProgress {
+            stage,
+            bytes: 0,
+            total: None,
+        }
+    }
+}
+
+/// 装插件没成。没成的什么也不留（装到一半的在 `staging/` 里，随即或下次启动时删掉）。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstallError {
+    /// 下载没成：下的是什么与原因
+    #[error("下载{what}失败：{message}")]
+    Download {
+        what: String,
+        message: String,
+        retryable: bool,
+    },
+    /// 下到的与该有的不符（已删掉，再试即重新下载）
+    #[error("{what}与记录的不符（应为 {expected}，下到的是 {actual}）")]
+    Mismatch {
+        what: String,
+        expected: String,
+        actual: String,
+    },
+    /// 插件包不对：解不开、越界的路径与链接、清单或锁定文件不合规定、编号或版本与要装的不符
+    #[error("插件包不对：{0}")]
+    Package(String),
+    /// 在这台机器上装不了：应用不发布这个平台、没有这个平台的依赖库、清单要的运行时应用没带
+    #[error("此平台无法安装：{0}")]
+    Unsupported(String),
+    /// 本机读写失败
+    #[error("{0}")]
+    Disk(String),
+    /// pip 没把下好的依赖库装上（离线安装，与网络无关）：原因是 pip 错误输出的末尾
+    #[error("依赖库没装上：{0}")]
+    Pip(String),
+    /// 装上的插件自检（`hello`）没过：原因
+    #[error("插件自检没过：{0}")]
+    Broken(String),
+    #[error("已取消")]
+    Cancelled,
+}
+
+impl InstallError {
+    /// 原样再试可能就好：网络与服务器的临时故障，或下到的对不上（已删掉，再试即重新下载）。
+    pub fn retryable(&self) -> bool {
+        match self {
+            InstallError::Download { retryable, .. } => *retryable,
+            InstallError::Mismatch { .. } => true,
+            InstallError::Package(_)
+            | InstallError::Unsupported(_)
+            | InstallError::Disk(_)
+            | InstallError::Pip(_)
+            | InstallError::Broken(_)
+            | InstallError::Cancelled => false,
+        }
+    }
+
+    fn fetch(what: &str, error: FetchError) -> InstallError {
+        match error {
+            FetchError::Cancelled => InstallError::Cancelled,
+            FetchError::Failed { message, retryable } => InstallError::Download {
+                what: what.to_owned(),
+                message,
+                retryable,
+            },
+        }
+    }
+
+    fn disk(path: &Path, error: &dyn std::fmt::Display) -> InstallError {
+        InstallError::Disk(format!("{}：{error}", path.display()))
+    }
+}
+
+impl From<UnpackError> for InstallError {
+    fn from(error: UnpackError) -> InstallError {
+        match error {
+            UnpackError::Content(reason) => InstallError::Package(reason),
+            UnpackError::Disk(reason) => InstallError::Disk(reason),
+        }
+    }
+}
+
+/// 插件包从哪来。
+#[derive(Debug, Clone, Copy)]
+pub enum Package<'a> {
+    /// 插件仓库发布的 zip：清单在根上，大小与 SHA-256 照索引核对
+    Release {
+        url: &'a Url,
+        size: u64,
+        sha256: &'a str,
+    },
+    /// GitHub 的源码包（zip）：里面只有一个顶层目录，插件在它下面的 `path`（以 `/` 分隔，空为顶层目录本身）
+    Archive { url: &'a Url, path: &'a str },
+    /// 本地目录（复制进来，写插件时用）
+    Dir(&'a Path),
+}
+
+/// 解开了、读过清单的插件包（在 `staging/` 里）；释放即删掉。
+pub struct Staged {
+    dir: PathBuf,
+    pub plugin: LoadedPlugin,
+    /// 清单有 `requires` 时为包里的锁定文件
+    pub lock: Option<Lock>,
+}
+
+impl Staged {
+    /// 这个平台要装的依赖库；没有依赖时为空。
+    pub fn wheels(&self) -> Result<Vec<Wheel>, InstallError> {
+        let Some(lock) = &self.lock else {
+            return Ok(Vec::new());
+        };
+        let target = TARGET
+            .ok_or_else(|| InstallError::Unsupported("应用不发布这个平台的依赖库".to_owned()))?;
+        Ok(lock.wheels(target).into_iter().cloned().collect())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // 删不掉的（Windows 上被占着）在下次启动时由 sweep 删
+        let _left = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 插件目录与随应用带的运行时。
+pub struct Home {
+    root: PathBuf,
+    /// 应用不发布的平台为 None：插件装不了
+    bundle: Option<Bundle>,
+    /// 解运行时一次只做一个
+    unpacking: tokio::sync::Mutex<()>,
+    /// 同一个目标文件（共用的 wheel 或包）的并发下载互斥，避免争用续传目录
+    downloads: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Home {
+    pub fn new(root: PathBuf, bundle: Option<Bundle>) -> Home {
+        Home {
+            root,
+            bundle,
+            unpacking: tokio::sync::Mutex::new(()),
+            downloads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 有没有随应用带的运行时（没有时插件装不了）。
+    pub fn available(&self) -> bool {
+        self.bundle.is_some()
+    }
+
+    /// 插件的 Python 辅助模块所在的目录。
+    pub fn sdk_dir(&self) -> PathBuf {
+        self.root.join("sdk")
+    }
+
+    fn installed(&self, id: &str) -> PathBuf {
+        self.root.join("installed").join(id)
+    }
+
+    /// 插件 `id` 的数据目录：换版本时保留，卸载时删。
+    pub fn data_dir(&self, id: &str) -> PathBuf {
+        self.installed(id).join("data")
+    }
+
+    /// 插件 `id` 的缓存目录。
+    pub fn cache_dir(&self, id: &str) -> PathBuf {
+        self.installed(id).join("cache")
+    }
+
+    /// 插件 `id` 装好的版本 `slot` 的目录。
+    pub fn slot_dir(&self, id: &str, slot: &str) -> PathBuf {
+        self.installed(id).join(slot)
+    }
+
+    /// 各运行时的可执行文件（还没解出来时不在）；应用不发布的平台为 None。
+    pub fn runtimes(&self) -> Option<BTreeMap<RuntimeKind, PathBuf>> {
+        let bundle = self.bundle.as_ref()?;
+        Some(bundle.paths(&self.root.join("runtime")))
+    }
+
+    /// 这一版应用带的各运行时可执行文件是否都已在磁盘上就位。
+    pub fn runtimes_present(&self) -> bool {
+        self.runtimes()
+            .is_some_and(|paths| paths.values().all(|path| path.is_file()))
+    }
+
+    /// 确保这一版应用带的运行时已解出（已在时直接返回路径，不在时解包；应用升级换了随带运行时 `id` 后无需重装插件）。
+    pub async fn ensure_runtimes(&self) -> Result<BTreeMap<RuntimeKind, PathBuf>, InstallError> {
+        if let Some(paths) = self.runtimes()
+            && paths.values().all(|path| path.is_file())
+        {
+            return Ok(paths);
+        }
+        self.unpack_runtimes(false).await
+    }
+
+    /// 把随应用带的运行时解出来（已在的不重解，`again` 时重解：见 [`Bundle`]），返回各运行时的可执行文件。
+    pub async fn unpack_runtimes(
+        &self,
+        again: bool,
+    ) -> Result<BTreeMap<RuntimeKind, PathBuf>, InstallError> {
+        let bundle = self.bundle.clone().ok_or_else(|| {
+            InstallError::Unsupported("应用没有为这个平台带插件的运行时".to_owned())
+        })?;
+        let _one = self.unpacking.lock().await;
+        let runtime = self.root.join("runtime");
+        let staging = self.fresh_staging()?;
+        let paths = bundle.paths(&runtime);
+        let (dir, scratch) = (runtime.clone(), staging.clone());
+        let unpacked = blocking(move || bundle.unpack(&dir, &scratch, again)).await;
+        blocking_cleanup(move || {
+            let _left = std::fs::remove_dir_all(&staging);
+        })
+        .await;
+        unpacked.map(|()| paths)
+    }
+
+    /// 读出装好的版本 `slot` 的插件定义。
+    pub fn load(&self, id: &str, slot: &str) -> Result<LoadedPlugin, ManifestError> {
+        LoadedPlugin::load(&self.slot_dir(id, slot).join("package"))
+    }
+
+    /// 装好的版本 `slot` 的进程管理器的配置：数据与缓存目录是插件 `id` 的，`settings` 为存着的设置项的值。应用不
+    /// 发布的平台为 None。
+    pub fn runner_config(
+        &self,
+        plugin: LoadedPlugin,
+        slot: &str,
+        settings: BTreeMap<String, serde_json::Value>,
+        timeout: Duration,
+    ) -> Option<RunnerConfig> {
+        let id = plugin.manifest.id.clone();
+        let site = self.slot_dir(&id, slot).join("site");
+        Some(RunnerConfig {
+            plugin,
+            runtimes: self.runtimes()?,
+            site_dir: site.is_dir().then_some(site),
+            data_dir: self.data_dir(&id),
+            cache_dir: self.cache_dir(&id),
+            sdk_dir: self.sdk_dir(),
+            settings,
+            timeout,
+        })
+    }
+
+    /// `staging/` 下一个新的空目录。
+    fn fresh_staging(&self) -> Result<PathBuf, InstallError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = self.root.join("staging").join(format!(
+            "{}-{}",
+            nanos(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).map_err(|error| InstallError::disk(&dir, &error))?;
+        Ok(dir)
+    }
+
+    /// 取来插件包、解开、读清单（含认领文件与正则的校验）；有 `requires` 的读出锁定文件。不装依赖库、不运行插件。
+    pub async fn stage(
+        &self,
+        package: Package<'_>,
+        fetch: &dyn Fetch,
+        progress: &(dyn Fn(InstallProgress) + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<Staged, InstallError> {
+        let dir = self.fresh_staging()?;
+        // 先放进 Staged：之后哪一步出错，释放时都删掉
+        let unpacked = dir.join("unpacked");
+        let report = |bytes, total| {
+            progress(InstallProgress {
+                stage: InstallStage::Package,
+                bytes,
+                total,
+            });
+        };
+        progress(InstallProgress::at(InstallStage::Package));
+        let root = match package {
+            Package::Release { url, size, sha256 } => {
+                let file = self.root.join("packages").join(format!("{sha256}.zip"));
+                let download = Download {
+                    url,
+                    path: &file,
+                    sha256,
+                    size: Some(size),
+                    what: "插件包",
+                };
+                let fetched = self.fetch_checked(fetch, download, &report, cancel).await;
+                cleanup_on_error(fetched, &dir).await?;
+                let into = unpacked.clone();
+                let unzipped = blocking(move || {
+                    std::fs::create_dir_all(&into)
+                        .map_err(|error| InstallError::disk(&into, &error))?;
+                    archive::unpack_zip(&file, &into).map_err(InstallError::from)
+                })
+                .await;
+                cleanup_on_error(unzipped, &dir).await?;
+                unpacked
+            }
+            Package::Archive { url, path } => {
+                let file = dir.join("archive.zip");
+                let fetched = fetch
+                    .fetch(FetchRequest {
+                        url,
+                        dest: &file,
+                        sha256: None,
+                        progress: &report,
+                        cancel,
+                    })
+                    .await
+                    .map_err(|error| InstallError::fetch("插件包", error));
+                cleanup_on_error(fetched, &dir).await?;
+                let (into, sub) = (unpacked.clone(), path.to_owned());
+                let found = blocking(move || {
+                    std::fs::create_dir_all(&into)
+                        .map_err(|error| InstallError::disk(&into, &error))?;
+                    archive::unpack_zip(&file, &into)?;
+                    archive_root(&into, &sub)
+                })
+                .await;
+                cleanup_on_error(found, &dir).await?
+            }
+            Package::Dir(from) => {
+                let (from, into) = (from.to_path_buf(), unpacked.clone());
+                let copied =
+                    blocking(move || archive::copy_dir(&from, &into).map_err(InstallError::from))
+                        .await;
+                cleanup_on_error(copied, &dir).await?;
+                unpacked
+            }
+        };
+        if cancel.is_cancelled() {
+            blocking_cleanup(move || {
+                let _left = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+            return Err(InstallError::Cancelled);
+        }
+        let package_dir = dir.join("package");
+        let read = blocking({
+            let package_dir = package_dir.clone();
+            move || {
+                rename_blocking(&root, &package_dir)?;
+                let plugin = LoadedPlugin::load(&package_dir)
+                    .map_err(|error| InstallError::Package(error.0))?;
+                let lock = if plugin.manifest.requires.is_empty() {
+                    None
+                } else {
+                    let path = package_dir.join(LOCK_FILE);
+                    if !path.is_file() {
+                        return Err(InstallError::Package(format!(
+                            "清单声明了 requires，包里却没有 {LOCK_FILE}"
+                        )));
+                    }
+                    Some(Lock::read(&path).map_err(|error| InstallError::Package(error.0))?)
+                };
+                Ok((plugin, lock))
+            }
+        })
+        .await;
+        let (plugin, lock) = cleanup_on_error(read, &dir).await?;
+        Ok(Staged { dir, plugin, lock })
+    }
+
+    /// 装完 `staged`：下载依赖库（各照锁定文件的大小与 SHA-256 核对，已有的不重下）、用随带的 Python 离线装进插件自己
+    /// 的目录、起它跑 `hello`（在临时的数据目录里）、放成一个新的版本目录。返回版本目录的名字；哪一步不成都什么也不
+    /// 留。
+    pub async fn complete(
+        &self,
+        staged: Staged,
+        again: bool,
+        fetch: &dyn Fetch,
+        progress: &(dyn Fn(InstallProgress) + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<String, InstallError> {
+        let completed = self
+            .complete_in(&staged, again, fetch, progress, cancel)
+            .await;
+        // 没成时装到一半的（含装了的依赖库）在阻塞线程上删；成了的已改名成版本目录
+        cleanup_on_error(completed, &staged.dir).await
+    }
+
+    /// [`Home::complete`] 里可能半途失败的部分。
+    async fn complete_in(
+        &self,
+        staged: &Staged,
+        again: bool,
+        fetch: &dyn Fetch,
+        progress: &(dyn Fn(InstallProgress) + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<String, InstallError> {
+        let manifest = &staged.plugin.manifest;
+        let declared: BTreeSet<RuntimeKind> = manifest.runtimes.iter().copied().collect();
+        progress(InstallProgress::at(InstallStage::Runtime));
+        let mut runtimes = self.unpack_runtimes(again).await?;
+        runtimes.retain(|kind, _| declared.contains(kind));
+        if let Some(missing) = declared.iter().find(|kind| !runtimes.contains_key(kind)) {
+            return Err(InstallError::Unsupported(format!(
+                "应用没有带运行时 {missing}"
+            )));
+        }
+        let wheels = staged.wheels()?;
+        let site = staged.dir.join("site");
+        if !wheels.is_empty() {
+            let total: u64 = wheels.iter().map(|wheel| wheel.size).sum();
+            let mut done = 0;
+            let mut files = Vec::with_capacity(wheels.len());
+            for wheel in &wheels {
+                let file = self
+                    .root
+                    .join("wheels")
+                    .join(&wheel.sha256)
+                    .join(&wheel.filename);
+                let report = |bytes: u64, _total: Option<u64>| {
+                    progress(InstallProgress {
+                        stage: InstallStage::Dependencies,
+                        bytes: done + bytes,
+                        total: Some(total),
+                    });
+                };
+                report(0, None);
+                let download = Download {
+                    url: &wheel.url,
+                    path: &file,
+                    sha256: &wheel.sha256,
+                    size: Some(wheel.size),
+                    what: &wheel.filename,
+                };
+                self.fetch_checked(fetch, download, &report, cancel).await?;
+                done += wheel.size;
+                files.push(file);
+            }
+            progress(InstallProgress::at(InstallStage::Setup));
+            let python = runtimes
+                .get(&RuntimeKind::Python)
+                .expect("清单的 runtimes 必有 python，上面核对过应用带着");
+            let mut pip = clean_command(python);
+            pip.args(pip_args(&site)).args(&files);
+            run(pip, PIP_TIMEOUT, cancel)
+                .await
+                .map_err(|error| match error {
+                    Ran::Cancelled => InstallError::Cancelled,
+                    Ran::Failed(reason) => InstallError::Pip(reason),
+                })?;
+        }
+        progress(InstallProgress::at(InstallStage::Checking));
+        let config = RunnerConfig {
+            plugin: staged.plugin.clone(),
+            runtimes,
+            site_dir: site.is_dir().then(|| site.clone()),
+            data_dir: staged.dir.join("check-data"),
+            cache_dir: staged.dir.join("check-cache"),
+            sdk_dir: self.sdk_dir(),
+            settings: BTreeMap::new(),
+            timeout: CHECK_TIMEOUT,
+        };
+        hello(config, cancel).await?;
+        // 放成版本目录：只留包与依赖库
+        static SLOT_SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = manifest.id.clone();
+        let slot = format!(
+            "v{}-{}-{}",
+            manifest.version,
+            nanos(),
+            SLOT_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let target = self.slot_dir(&id, &slot);
+        let from = staged.dir.clone();
+        blocking(move || {
+            for scratch in ["check-data", "check-cache", "unpacked", "archive.zip"] {
+                let path = from.join(scratch);
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                        .map_err(|error| InstallError::disk(&path, &error))?;
+                } else if path.exists() {
+                    std::fs::remove_file(&path)
+                        .map_err(|error| InstallError::disk(&path, &error))?;
+                }
+            }
+            let parent = target.parent().expect("版本目录在插件的目录下");
+            std::fs::create_dir_all(parent).map_err(|error| InstallError::disk(parent, &error))?;
+            rename_blocking(&from, &target)
+        })
+        .await?;
+        Ok(slot)
+    }
+
+    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前核对它还起得来），数据目录用插件自己的。
+    pub async fn check(
+        &self,
+        id: &str,
+        slot: &str,
+        cancel: &CancellationToken,
+    ) -> Result<HelloAck, InstallError> {
+        self.ensure_runtimes().await?;
+        let plugin = self
+            .load(id, slot)
+            .map_err(|error| InstallError::Broken(error.0))?;
+        let config = self
+            .runner_config(plugin, slot, BTreeMap::new(), CHECK_TIMEOUT)
+            .ok_or_else(|| {
+                InstallError::Unsupported("应用没有为这个平台带插件的运行时".to_owned())
+            })?;
+        hello(config, cancel).await
+    }
+
+    /// 删掉插件 `id` 的全部（各版本与数据目录）；删不掉的留给下次启动的 [`Home::sweep`]。
+    pub async fn remove(&self, id: &str) {
+        let dir = self.installed(id);
+        blocking_cleanup(move || {
+            let _left = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    /// 删掉不再用的：`staging/`、`packages/`；`keep` 里没有的插件的目录，与各插件 `keep` 里没有的版本目录（数据与
+    /// 缓存目录留着）；`digests` 里没有的依赖库；不是这一版应用带的运行时。删不掉的留着，下次再删。在没有插件进程
+    /// 在跑时调用。
+    pub async fn sweep(&self, keep: BTreeMap<String, BTreeSet<String>>, digests: BTreeSet<String>) {
+        let root = self.root.clone();
+        let runtimes: BTreeSet<String> = self
+            .bundle
+            .as_ref()
+            .map(|bundle| {
+                [RuntimeKind::Python, RuntimeKind::QuickJs]
+                    .into_iter()
+                    .map(|kind| bundle.dir_name(kind))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let current_sdk_dir = {
+            use sha2::{Digest as _, Sha256};
+            let digest = Sha256::digest(crate::runner::PYTHON_SDK.as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("sdk-{}", &hex[..12])
+        };
+        blocking_cleanup(move || {
+            for scratch in ["staging", "packages"] {
+                let _left = std::fs::remove_dir_all(root.join(scratch));
+            }
+            let names = |dir: &Path| -> Vec<String> {
+                std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let sdk = root.join("sdk");
+            for name in names(&sdk) {
+                if name != current_sdk_dir {
+                    let _left = std::fs::remove_dir_all(sdk.join(&name));
+                }
+            }
+            let installed = root.join("installed");
+            for id in names(&installed) {
+                let dir = installed.join(&id);
+                match keep.get(&id) {
+                    None => {
+                        let _left = std::fs::remove_dir_all(&dir);
+                    }
+                    Some(slots) => {
+                        for name in names(&dir) {
+                            if name != "data" && name != "cache" && !slots.contains(&name) {
+                                let _left = std::fs::remove_dir_all(dir.join(&name));
+                            }
+                        }
+                    }
+                }
+            }
+            let wheels = root.join("wheels");
+            for digest in names(&wheels) {
+                if !digests.contains(&digest) {
+                    let _left = std::fs::remove_dir_all(wheels.join(&digest));
+                }
+            }
+            let runtime = root.join("runtime");
+            for name in names(&runtime) {
+                if !runtimes.contains(&name) {
+                    let _left = std::fs::remove_dir_all(runtime.join(&name));
+                }
+            }
+        })
+        .await;
+    }
+
+    /// 经 `fetch` 下载 `download`：内容的 SHA-256 与（给了时的）大小须相符。目标上已有（之前下好了的）时先核对：对得上
+    /// 直接用，对不上删掉重下。下到的对不上时删掉、报 [`InstallError::Mismatch`]。同一目标文件的并发下载互斥：前一个
+    /// 下好核对过后，后一个直接命中缓存。
+    async fn fetch_checked(
+        &self,
+        fetch: &dyn Fetch,
+        download: Download<'_>,
+        report: &(dyn Fn(u64, Option<u64>) + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<(), InstallError> {
+        let Download {
+            url,
+            path,
+            sha256,
+            size,
+            what,
+        } = download;
+        let file_lock = {
+            let mut map = self.downloads.lock().expect("downloads 锁不会中毒");
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+            map.entry(path.to_path_buf())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = tokio::select! {
+            guard = file_lock.lock() => guard,
+            () = cancel.cancelled() => return Err(InstallError::Cancelled),
+        };
+        if path.is_file() {
+            let len_ok = match size {
+                Some(expected) => tokio::fs::metadata(path)
+                    .await
+                    .is_ok_and(|meta| meta.len() == expected),
+                None => true,
+            };
+            if len_ok && digest_of(path).await? == sha256 {
+                return Ok(());
+            }
+            remove_file(path).await?;
+        }
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| InstallError::disk(parent, &error))?;
+        }
+        fetch
+            .fetch(FetchRequest {
+                url,
+                dest: path,
+                sha256: Some(sha256),
+                progress: report,
+                cancel,
+            })
+            .await
+            .map_err(|error| InstallError::fetch(what, error))?;
+        let length = tokio::fs::metadata(path)
+            .await
+            .map_err(|error| InstallError::disk(path, &error))?
+            .len();
+        if let Some(size) = size
+            && length != size
+        {
+            remove_file(path).await?;
+            return Err(InstallError::Mismatch {
+                what: format!("{what}的大小"),
+                expected: size.to_string(),
+                actual: length.to_string(),
+            });
+        }
+        let actual = digest_of(path).await?;
+        if actual != sha256 {
+            remove_file(path).await?;
+            return Err(InstallError::Mismatch {
+                what: format!("{what}的 SHA-256"),
+                expected: sha256.to_owned(),
+                actual,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 一个要核对的下载。
+struct Download<'a> {
+    url: &'a Url,
+    path: &'a Path,
+    /// 小写十六进制
+    sha256: &'a str,
+    size: Option<u64>,
+    /// 下的是什么：写进错误里
+    what: &'a str,
+}
+
+/// 起插件跑一次 `hello`：起不来、自检报错或回应不合协议为 [`InstallError::Broken`]。
+async fn hello(config: RunnerConfig, cancel: &CancellationToken) -> Result<HelloAck, InstallError> {
+    let runner = Runner::new(config);
+    let checked = runner.hello_check(cancel).await;
+    runner.stop_workers().await;
+    checked.map_err(|error| match error {
+        PluginError::Cancelled => InstallError::Cancelled,
+        error => InstallError::Broken(error.to_string()),
+    })
+}
+
+/// 解开的 GitHub 源码包 `into` 里插件的目录：唯一的顶层目录下的 `path`（空为顶层目录本身）。
+fn archive_root(into: &Path, path: &str) -> Result<PathBuf, InstallError> {
+    let mut tops = std::fs::read_dir(into)
+        .map_err(|error| InstallError::disk(into, &error))?
+        .flatten()
+        .map(|entry| entry.path());
+    let (Some(top), None) = (tops.next(), tops.next()) else {
+        return Err(InstallError::Package(
+            "源码包里应只有一个顶层目录".to_owned(),
+        ));
+    };
+    let mut root = top;
+    if !path.is_empty() {
+        crate::manifest::validate_rel_path(path, "插件在仓库里的路径")
+            .map_err(|error| InstallError::Package(error.0))?;
+        root = path.split('/').fold(root, |dir, part| dir.join(part));
+    }
+    if !root.is_dir() {
+        return Err(InstallError::Package(format!("源码包里没有目录 {path}")));
+    }
+    Ok(root)
+}
+
+/// pip 离线装进 `target` 的参数（后面接各个 wheel 文件）：隔离模式（不读 PYTHON* 与 PIP_* 环境变量、用户的
+/// site-packages 与 pip 配置），不联网、不解依赖（依赖已列全）、不用缓存。
+fn pip_args(target: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-I",
+        "-m",
+        "pip",
+        "--isolated",
+        "install",
+        "--no-input",
+        "--disable-pip-version-check",
+        "--no-cache-dir",
+        "--no-color",
+        "--progress-bar",
+        "off",
+        "--no-index",
+        "--no-deps",
+    ]
+    .map(str::to_owned)
+    .into();
+    args.push("--target".to_owned());
+    args.push(target.to_string_lossy().into_owned());
+    args
+}
+
+/// 子进程没跑成。
+enum Ran {
+    Cancelled,
+    /// 起不来、超时、退出码不为 0：原因（带错误输出的末尾）
+    Failed(String),
+}
+
+/// 运行 `command` 到结束；超过 `timeout` 或 `cancel` 时杀掉进程。
+async fn run(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), Ran> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let program = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let mut child = command
+        .spawn()
+        .map_err(|error| Ran::Failed(format!("{program} 起不来：{error}")))?;
+    let mut stderr = child.stderr.take().expect("上面设了 piped");
+    let finished = async {
+        let mut err = Vec::new();
+        let read = stderr.read_to_end(&mut err).await;
+        let status = child.wait().await;
+        (read.map(|_| err), status)
+    };
+    let (read, status) = tokio::select! {
+        done = tokio::time::timeout(timeout, finished) => match done {
+            Ok(done) => done,
+            // 超时：丢下 finished 即丢下子进程，kill_on_drop 杀掉它
+            Err(_) => return Err(Ran::Failed(format!("{program} 超过 {} 秒没结束", timeout.as_secs()))),
+        },
+        () = cancel.cancelled() => return Err(Ran::Cancelled),
+    };
+    let err = read.map_err(|error| Ran::Failed(format!("读 {program} 的输出：{error}")))?;
+    let status = status.map_err(|error| Ran::Failed(format!("等 {program} 结束：{error}")))?;
+    if !status.success() {
+        let text = String::from_utf8_lossy(&err);
+        let start = text.len().saturating_sub(STDERR_TAIL);
+        let start = (start..text.len())
+            .find(|index| text.is_char_boundary(*index))
+            .unwrap_or(text.len());
+        return Err(Ran::Failed(format!(
+            "{program} 失败（{status}）：{}",
+            text[start..].trim()
+        )));
+    }
+    Ok(())
+}
+
+/// 在阻塞线程上跑 `work`；线程 panic 时原样上抛，运行时正在关闭而未能调度时归为 [`InstallError::Cancelled`]。
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, InstallError> + Send + 'static,
+) -> Result<T, InstallError> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(InstallError::Cancelled),
+    }
+}
+
+/// 在阻塞线程上做清理 `work`；线程 panic 时原样上抛，运行时正在关闭而未能调度时留给下次启动的 [`Home::sweep`]。
+async fn blocking_cleanup(work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = tokio::task::spawn_blocking(work).await
+        && error.is_panic()
+    {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+/// `result` 出错时删掉 `dir`（装到一半的）再报出。
+async fn cleanup_on_error<T>(
+    result: Result<T, InstallError>,
+    dir: &Path,
+) -> Result<T, InstallError> {
+    if result.is_err() {
+        let dir = dir.to_path_buf();
+        blocking_cleanup(move || {
+            let _left = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+    result
+}
+
+async fn digest_of(path: &Path) -> Result<String, InstallError> {
+    let path = path.to_path_buf();
+    blocking(move || archive::sha256_of(&path).map_err(|error| InstallError::disk(&path, &error)))
+        .await
+}
+
+async fn remove_file(path: &Path) -> Result<(), InstallError> {
+    tokio::fs::remove_file(path)
+        .await
+        .map_err(|error| InstallError::disk(path, &error))
+}
+
+/// 现在的 Unix 纳秒：版本目录与临时目录的名字里用，同一进程里先后取的不重复（够细）。
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos())
+}
+
+/// [`rename_dir`] 的错误写成 [`InstallError`]。
+fn rename_blocking(from: &Path, to: &Path) -> Result<(), InstallError> {
+    rename_dir(from, to).map_err(|error| {
+        if held(&error) {
+            InstallError::Disk(format!(
+                "{}：{error}；等了 {} 秒仍改不了名，多为里面的文件被杀毒软件等程序占着",
+                from.display(),
+                HELD_PATIENCE.as_secs()
+            ))
+        } else {
+            InstallError::disk(from, &error)
+        }
+    })
+}
+
+/// 把目录 `from` 改名为 `to`（阻塞）。Windows 上目录里只要有文件被别的进程开着，整个目录就改不了名；刚写出的文件常被
+/// 杀毒软件开着扫一阵：这时隔一会儿再试（50 毫秒起翻倍，至多隔 1 秒），至多等 [`HELD_PATIENCE`]，之后报最后一次的
+/// 错误。
+pub(crate) fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + HELD_PATIENCE;
+    let mut pause = Duration::from_millis(50);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(error) if held(&error) && std::time::Instant::now() + pause < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_secs(1));
+            }
+            renamed => return renamed,
+        }
+    }
+}
+
+/// 改名失败是因为被别的进程占着：Windows 的 ERROR_ACCESS_DENIED（目录里有文件开着）与 ERROR_SHARING_VIOLATION。别的
+/// 平台没有这种占用。
+fn held(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pip_installs_offline_into_the_target() {
+        let args = pip_args(Path::new("/c/staging/site"));
+        let joined = args.join(" ");
+        assert!(
+            joined.starts_with("-I -m pip --isolated install "),
+            "{joined}"
+        );
+        for part in ["--no-index", "--no-deps", "--target /c/staging/site"] {
+            assert!(joined.contains(part), "缺 {part}：{joined}");
+        }
+        assert!(!joined.contains("--proxy") && !joined.contains("--index-url"));
+    }
+
+    /// Windows 上目录里有文件开着时整个目录改不了名，错误认作被占着；文件关上后，等着的改名接着成功。
+    #[cfg(windows)]
+    #[test]
+    fn renaming_a_held_dir_waits_until_released() {
+        let root = std::env::temp_dir().join(format!("solen-plugin-held-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("staging"), root.join("target"));
+        std::fs::create_dir_all(&from).expect("建得了临时目录");
+        let open = std::fs::File::create(from.join("module.pyd")).expect("写得了临时文件");
+        let blocked = std::fs::rename(&from, &to).expect_err("目录里有文件开着时改不了名");
+        assert!(held(&blocked), "{blocked}");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(open);
+        });
+        rename_dir(&from, &to).expect("文件关上后改得了名");
+        release.join().expect("关文件的线程不会 panic");
+        assert!(to.join("module.pyd").is_file());
+        std::fs::remove_dir_all(&root).expect("删得了临时目录");
+    }
+}
