@@ -1,10 +1,10 @@
 //! 插件进程生命周期管理：启动引导、`hello` 握手与自检、常驻解析池、轻量查询槽与独占下载进程。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -159,6 +159,10 @@ pub struct Runner {
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// 专供 `claim`、`options` 等快速无网络请求使用的独立进程槽，不被耗时解析阻塞。
     quick: tokio::sync::Mutex<Option<Worker>>,
+    /// 活跃的 HLS 回调会话（以弱引用追踪，供 `wait_idle` / `stop_workers` 统一排干与回收）。
+    hooks: Mutex<Vec<Weak<HookSessionInner>>>,
+    /// 插件正在停用、更新或卸载时取消，立即中止活跃回调并禁止拉起新回调进程。
+    closing: CancellationToken,
 }
 
 impl Runner {
@@ -184,6 +188,8 @@ impl Runner {
             slots: Semaphore::new(WORKERS),
             dying: Arc::new(Mutex::new(Vec::new())),
             quick: tokio::sync::Mutex::new(None),
+            hooks: Mutex::new(Vec::new()),
+            closing: CancellationToken::new(),
         }
     }
 
@@ -204,16 +210,20 @@ impl Runner {
         self.config.plugin.manifest.isolation()
     }
 
-    /// 等待所有在跑和排队的 `resolve` 请求完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；更换或重装插件前调用。
+    /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；更换或重装插件前调用。
     pub async fn wait_idle(&self) {
+        self.closing.cancel();
         if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
             self.slots.close();
             drop(all);
         }
+        self.close_active_hooks().await;
     }
 
-    /// 停止所有空闲的解析进程与快速查询进程，并等待已终止进程退出释放文件锁。
+    /// 停止所有空闲的解析进程、快速查询进程与回调进程，并等待已终止进程退出释放文件锁。
     pub async fn stop_workers(&self) {
+        self.closing.cancel();
+        self.close_active_hooks().await;
         if let Some(worker) = self.quick.lock().await.take() {
             worker.stop().await;
         }
@@ -234,6 +244,17 @@ impl Runner {
             .collect();
         for task in dying {
             let _joined = task.await;
+        }
+    }
+
+    async fn close_active_hooks(&self) {
+        let active: Vec<Arc<HookSessionInner>> = {
+            let mut hooks = self.hooks.lock().expect("hooks 锁不会中毒");
+            hooks.retain(|weak| weak.strong_count() > 0);
+            hooks.iter().filter_map(Weak::upgrade).collect()
+        };
+        for session in active {
+            session.close().await;
         }
     }
 
@@ -562,14 +583,27 @@ impl Runner {
     /// 若该次下载启用 `segment` 回调，传入用于中转分片的专属临时目录 `work_dir`（沙盒仅额外放行该目录，不暴露任务目录中的其余文件）；
     /// 仅启用 `key` 回调时传 `None`。下载结束或取消后应调用 [`HookSession::close`] 等待子进程退出释放句柄。
     pub fn hook_session(self: &Arc<Self>, work_dir: Option<&Path>) -> HookSession {
-        let work_dir =
-            work_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
-        HookSession {
+        let work_dir = work_dir.map(|dir| {
+            std::fs::canonicalize(dir)
+                .or_else(|_| std::path::absolute(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        });
+        let inner = Arc::new(HookSessionInner {
             runner: self.clone(),
             work_dir,
             idle: Mutex::new(VecDeque::new()),
             slots: Semaphore::new(WORKERS),
+            dying: Arc::new(Mutex::new(Vec::new())),
+            closing_gate: tokio::sync::Mutex::new(()),
+        });
+        let mut hooks = self.hooks.lock().expect("hooks 锁不会中毒");
+        hooks.retain(|weak| weak.strong_count() > 0);
+        if self.closing.is_cancelled() || self.slots.is_closed() {
+            inner.slots.close();
+        } else {
+            hooks.push(Arc::downgrade(&inner));
         }
+        HookSession { inner }
     }
 
     async fn call_quick(
@@ -656,6 +690,16 @@ impl Runner {
         extra_rw_dirs: &[PathBuf],
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
+        self.spawn_and_greet_with_dying(extra_rw_dirs, &self.dying, cancel)
+            .await
+    }
+
+    async fn spawn_and_greet_with_dying(
+        &self,
+        extra_rw_dirs: &[PathBuf],
+        dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        cancel: &CancellationToken,
+    ) -> Result<(Worker, HelloAck), PluginError> {
         self.check_runtimes_present()?;
         let (sdk_path, tmp_dir) = self.prepare_dirs_and_sdk()?;
         let python = self
@@ -735,7 +779,7 @@ impl Runner {
 
         let mut worker = Worker {
             child: Some(child),
-            dying: self.dying.clone(),
+            dying: dying.clone(),
             stdin,
             stdout,
             stderr,
@@ -887,15 +931,45 @@ impl Runner {
 
 /// 一次 HLS 下载专属的回调进程池，复用至多 [`WORKERS`] 个带专属沙盒目录权限的子进程处理 `key` 与 `segment`。
 pub struct HookSession {
+    inner: Arc<HookSessionInner>,
+}
+
+struct HookSessionInner {
     runner: Arc<Runner>,
     work_dir: Option<PathBuf>,
     idle: Mutex<VecDeque<Worker>>,
     slots: Semaphore,
+    dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    closing_gate: tokio::sync::Mutex<()>,
 }
 
 impl HookSession {
     /// 调用插件的 `key` 操作，将密钥接口原始字节（上限 [`KEY_RAW_LIMIT`]）变换为 16 字节 AES 解密密钥。
     pub async fn key(
+        &self,
+        request: &KeyRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<[u8; 16], PluginError> {
+        self.inner.key(request, cancel).await
+    }
+
+    /// 调用插件的 `segment` 操作，将 `request.input` 中的原始分片处理并写出到 `request.output`。
+    pub async fn segment(
+        &self,
+        request: &SegmentRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), PluginError> {
+        self.inner.segment(request, cancel).await
+    }
+
+    /// 等待在途回调结束、关闭会话并停止所有回调子进程，确保文件句柄已释放。
+    pub async fn close(&self) {
+        self.inner.close().await;
+    }
+}
+
+impl HookSessionInner {
+    async fn key(
         &self,
         request: &KeyRequest<'_>,
         cancel: &CancellationToken,
@@ -932,8 +1006,7 @@ impl HookSession {
         .await
     }
 
-    /// 调用插件的 `segment` 操作，将 `request.input` 中的原始分片处理并写出到 `request.output`。
-    pub async fn segment(
+    async fn segment(
         &self,
         request: &SegmentRequest<'_>,
         cancel: &CancellationToken,
@@ -944,16 +1017,14 @@ impl HookSession {
                 "未为分片回调配置专属临时目录".to_owned(),
             ));
         };
-        let input =
-            std::path::absolute(request.input).unwrap_or_else(|_| request.input.to_path_buf());
-        let output =
-            std::path::absolute(request.output).unwrap_or_else(|_| request.output.to_path_buf());
-        if input.parent() != Some(work_dir.as_path()) || output.parent() != Some(work_dir.as_path())
-        {
-            return Err(PluginError::Other(
-                "分片回调的输入或输出路径不在临时目录内".to_owned(),
-            ));
-        }
+        let work_dir_canon = std::fs::canonicalize(work_dir).map_err(|error| {
+            PluginError::Disk(format!(
+                "分片回调临时目录 {} 不可访问：{error}",
+                work_dir.display()
+            ))
+        })?;
+        let input = resolve_in_work_dir(&work_dir_canon, request.input, true)?;
+        let output = resolve_in_work_dir(&work_dir_canon, request.output, false)?;
         let payload = serde_json::json!({
             "op": "segment",
             "url": request.url.as_str(),
@@ -973,8 +1044,8 @@ impl HookSession {
         .await
     }
 
-    /// 等待在途回调结束、关闭会话并停止所有回调子进程，确保文件句柄已释放。
-    pub async fn close(&self) {
+    async fn close(&self) {
+        let _gate = self.closing_gate.lock().await;
         if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
             self.slots.close();
             drop(all);
@@ -988,6 +1059,15 @@ impl HookSession {
         for worker in idle {
             worker.stop().await;
         }
+        let dying: Vec<tokio::task::JoinHandle<()>> = self
+            .dying
+            .lock()
+            .expect("dying 锁不会中毒")
+            .drain(..)
+            .collect();
+        for task in dying {
+            let _joined = task.await;
+        }
     }
 
     async fn call_and_parse<T>(
@@ -996,17 +1076,44 @@ impl HookSession {
         cancel: &CancellationToken,
         parse: impl FnOnce(serde_json::Value) -> Result<T, String>,
     ) -> Result<T, PluginError> {
+        if self.runner.closing.is_cancelled() || self.runner.slots.is_closed() {
+            return Err(PluginError::Replacing);
+        }
         let _slot = tokio::select! {
-            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Cancelled)?,
+            slot = self.slots.acquire() => slot.map_err(|_| {
+                if self.runner.closing.is_cancelled() || self.runner.slots.is_closed() {
+                    PluginError::Replacing
+                } else {
+                    PluginError::Cancelled
+                }
+            })?,
+            () = self.runner.closing.cancelled() => return Err(PluginError::Replacing),
             () = cancel.cancelled() => return Err(PluginError::Cancelled),
         };
+        if self.runner.closing.is_cancelled() || self.runner.slots.is_closed() {
+            return Err(PluginError::Replacing);
+        }
+        let merged = self.runner.closing.child_token();
         let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
         let alive = idle.and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
             None => {
                 let extra = self.work_dir.as_slice();
-                self.runner.spawn_and_greet(extra, cancel).await?.0
+                let spawned = tokio::select! {
+                    res = self.runner.spawn_and_greet_with_dying(extra, &self.dying, &merged) => res,
+                    () = cancel.cancelled() => {
+                        merged.cancel();
+                        return Err(PluginError::Cancelled);
+                    }
+                };
+                match spawned {
+                    Ok((worker, _)) => worker,
+                    Err(PluginError::Cancelled) if self.runner.closing.is_cancelled() => {
+                        return Err(PluginError::Replacing);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         };
         let id = worker.next_id;
@@ -1023,15 +1130,30 @@ impl HookSession {
             return Err(PluginError::Crashed(detail));
         }
         let timeout_secs = self.runner.config.timeout.as_secs();
-        let (env, worker) =
-            recv_final_envelope(worker, id, self.runner.config.timeout, cancel, || {
+        let recv = tokio::select! {
+            res = recv_final_envelope(worker, id, self.runner.config.timeout, &merged, || {
                 PluginError::TimedOut(timeout_secs)
-            })
-            .await?;
+            }) => res,
+            () = cancel.cancelled() => {
+                merged.cancel();
+                return Err(PluginError::Cancelled);
+            }
+        };
+        let (env, worker) = match recv {
+            Ok(pair) => pair,
+            Err(PluginError::Cancelled) if self.runner.closing.is_cancelled() => {
+                return Err(PluginError::Replacing);
+            }
+            Err(error) => return Err(error),
+        };
         match (env.ok, env.error) {
             (Some(ok), None) => match parse(ok) {
                 Ok(value) => {
-                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                    if self.runner.closing.is_cancelled() {
+                        worker.stop().await;
+                    } else {
+                        self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                    }
                     Ok(value)
                 }
                 Err(reason) => {
@@ -1041,7 +1163,11 @@ impl HookSession {
                 }
             },
             (None, Some(err)) => {
-                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                if self.runner.closing.is_cancelled() {
+                    worker.stop().await;
+                } else {
+                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                }
                 Err(err.into_plugin_error(true))
             }
             _ => {
@@ -1051,6 +1177,58 @@ impl HookSession {
             }
         }
     }
+}
+
+/// 校验分片回调路径严格落在已规范化的 `work_dir` 顶层目录内（拒绝 `..`、`.` 与符号链接），并返回规范化路径。
+fn resolve_in_work_dir(
+    work_dir_canon: &Path,
+    path: &Path,
+    must_be_regular_file: bool,
+) -> Result<PathBuf, PluginError> {
+    let Some(Component::Normal(name)) = path.components().next_back() else {
+        return Err(PluginError::Other(
+            "分片回调的输入或输出路径必须是临时目录内的普通文件名".to_owned(),
+        ));
+    };
+    let Some(parent) = path.parent() else {
+        return Err(PluginError::Other(
+            "分片回调的输入或输出路径不在临时目录内".to_owned(),
+        ));
+    };
+    let parent_canon = std::fs::canonicalize(parent)
+        .map_err(|_| PluginError::Other("分片回调的输入或输出路径不在临时目录内".to_owned()))?;
+    if parent_canon != work_dir_canon {
+        return Err(PluginError::Other(
+            "分片回调的输入或输出路径不在临时目录内".to_owned(),
+        ));
+    }
+    let resolved = parent_canon.join(name);
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PluginError::Other(
+                    "分片回调的输入或输出路径不得为符号链接".to_owned(),
+                ));
+            }
+            if must_be_regular_file && !meta.file_type().is_file() {
+                return Err(PluginError::Other(
+                    "分片回调的输入路径必须是普通文件".to_owned(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if must_be_regular_file {
+                return Err(PluginError::Other("分片回调的输入文件不存在".to_owned()));
+            }
+        }
+        Err(error) => {
+            return Err(PluginError::Disk(format!(
+                "检查分片回调路径 {} 失败：{error}",
+                resolved.display()
+            )));
+        }
+    }
+    Ok(resolved)
 }
 
 /// 将内嵌的 `solen_plugin.py` 原子写出为 `<sdk_dir>/sdk-<hash>/solen_plugin.py` 并返回其路径。

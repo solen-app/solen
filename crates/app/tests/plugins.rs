@@ -2845,6 +2845,7 @@ fn multi_repo_management_isolation_and_persistence() {
             "entry": "main.py",
             "ops": ["resolve"],
             "runtimes": ["python"],
+            "permissions": ["any-host"],
             "claims": [{ "hosts": [host] }]
         })
         .to_string();
@@ -3022,7 +3023,7 @@ if __name__ == "__main__":
     assert_eq!(matched.repo_plugins[0].repository, "org-b/plugins");
     assert_eq!(matched.repo_plugins[0].id, "only-b");
 
-    // 5. 从 org-a/plugins 安装 shared-vid 1.0.0：不被默认仓库的 9.9.9 串库更新
+    // 5. 从 org-a/plugins 安装 shared-vid 1.0.0（需显式授予 any-host 权限）：不被默认仓库的 9.9.9 串库更新
     service
         .install_plugin(
             "shared-vid",
@@ -3031,7 +3032,10 @@ if __name__ == "__main__":
                 id: "shared-vid".to_owned(),
                 channel: None,
             },
-            Accept::default(),
+            Accept {
+                permissions: vec![solen_app::plugin::Permission::AnyHost],
+                sites: BTreeMap::new(),
+            },
         )
         .unwrap();
     let info_v1 = wait_plugin_settled(&rt, &service, &mut events, "shared-vid");
@@ -3048,6 +3052,32 @@ if __name__ == "__main__":
         info_v1.update.is_none(),
         "不得将默认仓库同名 9.9.9 误判为 org-a 插件的更新：{:?}",
         info_v1.update
+    );
+
+    // 跨仓库替换同名插件不得沿用旧来源已授的 any-host 权限（不传权限必须报错）
+    service
+        .install_plugin(
+            "shared-vid",
+            InstallFrom::Repo {
+                repository: Some("solen-app/plugins".to_owned()),
+                id: "shared-vid".to_owned(),
+                channel: None,
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let cross_info = wait_plugin_settled(&rt, &service, &mut events, "shared-vid");
+    assert!(
+        matches!(cross_info.state, PluginState::UpdateFailed(_)),
+        "跨来源同名替换未重新授权应失败，实际：{:?}",
+        cross_info.state
+    );
+    assert_eq!(
+        cross_info.source,
+        Some(PluginSource::Repo {
+            repository: "org-a/plugins".to_owned(),
+            channel: "stable".to_owned(),
+        })
     );
 
     // org-a 上架 1.1.0 后仅检出 org-a 的 1.1.0 并成功更新

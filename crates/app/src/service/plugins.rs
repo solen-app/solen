@@ -1349,6 +1349,7 @@ impl Shared {
                 .entries
                 .get(id)
                 .and_then(|entry| entry.row.as_ref())
+                .filter(|row| same_install_source(&row.source, &source))
                 .map(|row| row.permissions.iter().copied().collect())
                 .unwrap_or_default()
         };
@@ -3079,6 +3080,29 @@ fn info(id: &str, entry: &Entry) -> PluginInfo {
         any_host,
         settings,
         update: entry.update.clone(),
+    }
+}
+
+/// 判断新旧安装来源是否属于同一发布源：仅同源重装或换渠道时沿用已授权限，跨仓库或跨来源替换同名插件须重新确认权限。
+fn same_install_source(prev: &PluginSource, next: &PluginSource) -> bool {
+    match (prev, next) {
+        (PluginSource::Repo { repository: a, .. }, PluginSource::Repo { repository: b, .. }) => {
+            a.eq_ignore_ascii_case(b)
+        }
+        (
+            PluginSource::GitHub {
+                repository: a,
+                path: pa,
+                ..
+            },
+            PluginSource::GitHub {
+                repository: b,
+                path: pb,
+                ..
+            },
+        ) => a.eq_ignore_ascii_case(b) && pa == pb,
+        (PluginSource::Local { dir: a }, PluginSource::Local { dir: b }) => a == b,
+        _ => false,
     }
 }
 

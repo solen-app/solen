@@ -7540,6 +7540,7 @@ dependencies = [
  "base64 0.23.1",
  "hs-m3u8-core",
  "icu_normalizer",
+ "libc",
  "minisign-verify",
  "percent-encoding",
  "psl",

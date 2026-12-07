@@ -91,25 +91,7 @@ impl PluginsView {
         let listing_hit = self.listing_for(selected_id, sel.repository.as_deref());
         let listing_repo = listing_hit.map(|(repo, _)| repo);
         let listing = listing_hit.map(|(_, l)| l);
-        let raw_installed = self.installed_info(selected_id);
-        let (installed, installed_elsewhere) = match (raw_installed, sel.repository.as_deref()) {
-            (Some(info), Some(repo)) => {
-                let same = match &info.source {
-                    Some(PluginSource::Repo { repository, .. }) => {
-                        repository.eq_ignore_ascii_case(repo)
-                    }
-                    None => true,
-                    Some(PluginSource::GitHub { .. } | PluginSource::Local { .. }) => false,
-                };
-                if same {
-                    (Some(info), None)
-                } else {
-                    (None, Some(info))
-                }
-            }
-            (Some(info), None) => (Some(info), None),
-            (None, _) => (None, None),
-        };
+        let (installed, installed_elsewhere) = self.split_installed(&sel);
         if installed.is_none() && listing.is_none() {
             let empty_msg = match &self.index {
                 super::IndexState::Loading => format!("正在加载插件 {selected_id} 的信息…"),
@@ -1260,7 +1242,7 @@ impl PluginsView {
     /// 「说明」一节：仓库按提交拉取的 README（只渲染标题、段落、列表、代码，不加载图片与 HTML）。
     fn render_readme_section(&self, sel: &SelectedPlugin, cx: &Context<Self>) -> Div {
         let body: AnyElement = match &self.readme {
-            Some((cached_id, _, state)) if cached_id == &sel.id => match state {
+            Some((cached_sel, _, state)) if cached_sel.same(sel) => match state {
                 ReadmeState::Loading => widgets::note("正在加载说明…", false).into_any_element(),
                 ReadmeState::Ready(Some(text)) => readme::render(text).into_any_element(),
                 ReadmeState::Ready(None) => {

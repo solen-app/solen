@@ -1253,22 +1253,25 @@ if __name__ == "__main__":
     assert_eq!(std::fs::read(&seg_out).unwrap(), b"real-payload");
 
     let outside_out = dir.join("escape.out");
-    assert!(matches!(
-        session
-            .segment(
-                &SegmentRequest {
-                    url: &page_url,
-                    segment_url: &Url::parse("https://hooker.test/seg0.ts").unwrap(),
-                    init: false,
-                    sequence: None,
-                    input: &seg_in,
-                    output: &outside_out,
-                },
-                &cancel,
-            )
-            .await,
-        Err(PluginError::Other(_))
-    ));
+    let dotdot_out = work_dir.join("..");
+    for bad_out in [&outside_out, &dotdot_out] {
+        assert!(matches!(
+            session
+                .segment(
+                    &SegmentRequest {
+                        url: &page_url,
+                        segment_url: &Url::parse("https://hooker.test/seg0.ts").unwrap(),
+                        init: false,
+                        sequence: None,
+                        input: &seg_in,
+                        output: bad_out,
+                    },
+                    &cancel,
+                )
+                .await,
+            Err(PluginError::Other(_))
+        ));
+    }
     assert!(!outside_out.exists());
 
     // 4. 取消令牌立即打断阻塞中的 segment 与 key
@@ -1298,6 +1301,45 @@ if __name__ == "__main__":
         "取消阻塞的 segment 回调耗时过长：{:?}",
         started.elapsed()
     );
+
+    // 5. Runner::wait_idle 必须中止活跃 HookSession 的在途回调并拒绝后续请求，防止卸载/重装竞态
+    let runner_wait = runner.clone();
+    let waiter = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        runner_wait.wait_idle().await;
+    });
+    let replaced = session
+        .segment(
+            &SegmentRequest {
+                url: &page_url,
+                segment_url: &Url::parse("https://hooker.test/slow").unwrap(),
+                init: false,
+                sequence: None,
+                input: &seg_in,
+                output: &seg_out,
+            },
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(replaced, Err(PluginError::Replacing)),
+        "Runner::wait_idle 应中止在途回调并报 Replacing，实际：{replaced:?}"
+    );
+    waiter.await.unwrap();
+    assert!(matches!(
+        session
+            .key(
+                &KeyRequest {
+                    url: &page_url,
+                    key_url: &Url::parse("https://hooker.test/key.bin").unwrap(),
+                    raw: &wrapped,
+                    iv: None,
+                },
+                &cancel,
+            )
+            .await,
+        Err(PluginError::Replacing)
+    ));
 
     session.close().await;
     runner.stop_workers().await;

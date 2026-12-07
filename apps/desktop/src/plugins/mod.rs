@@ -101,6 +101,17 @@ pub(super) struct SelectedPlugin {
     pub repository: Option<String>,
 }
 
+impl SelectedPlugin {
+    pub fn same(&self, other: &Self) -> bool {
+        self.id == other.id
+            && match (self.repository.as_deref(), other.repository.as_deref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// 左栏列表中的一项（可能只来自仓库索引、只来自已安装、或两者皆有）。
 pub(super) struct PluginItem<'a> {
     pub id: &'a str,
@@ -137,8 +148,8 @@ pub struct PluginsView {
     pub(super) confirm_uninstall: Option<String>,
     /// 详情页最近一次操作的失败原因
     pub(super) detail_error: Option<String>,
-    /// 当前选中插件的 README 加载状态：`(插件编号, 上次取用的地址, 状态)`
-    pub(super) readme: Option<(String, Option<String>, ReadmeState)>,
+    /// 当前选中插件的 README 加载状态：`(选中目标, 上次取用的地址, 状态)`
+    pub(super) readme: Option<(SelectedPlugin, Option<String>, ReadmeState)>,
     /// `string` / `secret` 设置项的输入框实体：`(插件编号, 设置键)`
     pub(super) settings_inputs: HashMap<(String, String), Entity<InputState>>,
     /// 设置项输入框的回车订阅
@@ -348,7 +359,7 @@ impl PluginsView {
             id: id.clone(),
             repository,
         };
-        let changed = self.selected.as_ref() != Some(&next);
+        let changed = self.selected.as_ref().is_none_or(|prev| !prev.same(&next));
         self.selected = Some(next.clone());
         if changed {
             self.expanded_hosts = false;
@@ -364,38 +375,55 @@ impl PluginsView {
         cx.notify();
     }
 
-    /// 在仓库索引中查找插件 `id`（给出 `repository` 时只在该仓库找；否则优先匹配已装来源仓库，再按仓库先后查找）。
+    /// 在指定仓库的索引中查找插件 `id`。
+    pub(super) fn listing_in_repo<'a>(
+        &'a self,
+        id: &str,
+        repository: &str,
+    ) -> Option<(&'a str, &'a Listing)> {
+        let IndexState::Ready(list) = &self.index else {
+            return None;
+        };
+        list.iter()
+            .find(|entry| entry.repo.repository.eq_ignore_ascii_case(repository))
+            .and_then(|entry| {
+                entry
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|idx| idx.get(id))
+                    .map(|listing| (entry.repo.repository.as_str(), listing))
+            })
+    }
+
+    /// 仅为已安装且来源为已配置插件仓库的插件查找其自身来源仓库索引；本地、GitHub 或已移除仓库来源返回 `None`。
+    pub(super) fn listing_for_installed<'a>(
+        &'a self,
+        info: &PluginInfo,
+    ) -> Option<(&'a str, &'a Listing)> {
+        match &info.source {
+            Some(PluginSource::Repo { repository, .. }) => {
+                self.listing_in_repo(&info.id, repository)
+            }
+            _ => None,
+        }
+    }
+
+    /// 在仓库索引中查找插件 `id`：给出 `repository` 时只在该仓库找；否则若本机已安装则仅查其自身来源仓库，未安装才按仓库先后查找。
     pub(super) fn listing_for<'a>(
         &'a self,
         id: &str,
         repository: Option<&str>,
     ) -> Option<(&'a str, &'a Listing)> {
+        if let Some(target_repo) = repository {
+            return self.listing_in_repo(id, target_repo);
+        }
+        if let Some(info) = self.installed_info(id) {
+            return self.listing_for_installed(info);
+        }
         let IndexState::Ready(list) = &self.index else {
             return None;
         };
-        if let Some(target_repo) = repository {
-            return list
-                .iter()
-                .find(|entry| entry.repo.repository.eq_ignore_ascii_case(target_repo))
-                .and_then(|entry| {
-                    entry
-                        .result
-                        .as_ref()
-                        .ok()
-                        .and_then(|idx| idx.get(id))
-                        .map(|listing| (entry.repo.repository.as_str(), listing))
-                });
-        }
-        if let Some(PluginSource::Repo {
-            repository: installed_repo,
-            ..
-        }) = self
-            .installed_info(id)
-            .and_then(|info| info.source.as_ref())
-            && let Some(found) = self.listing_for(id, Some(installed_repo))
-        {
-            return Some(found);
-        }
         for entry in list {
             if let Ok(idx) = &entry.result
                 && let Some(listing) = idx.get(id)
@@ -404,6 +432,29 @@ impl PluginsView {
             }
         }
         None
+    }
+
+    /// 区分当前选中项对应的本机已装插件：返回 `(同来源已安装, 其他来源已安装)`。
+    pub(super) fn split_installed<'a>(
+        &'a self,
+        sel: &SelectedPlugin,
+    ) -> (Option<&'a PluginInfo>, Option<&'a PluginInfo>) {
+        let Some(info) = self.installed_info(&sel.id) else {
+            return (None, None);
+        };
+        let Some(repo) = sel.repository.as_deref() else {
+            return (Some(info), None);
+        };
+        let same = match &info.source {
+            Some(PluginSource::Repo { repository, .. }) => repository.eq_ignore_ascii_case(repo),
+            None => true,
+            Some(PluginSource::GitHub { .. } | PluginSource::Local { .. }) => false,
+        };
+        if same {
+            (Some(info), None)
+        } else {
+            (None, Some(info))
+        }
     }
 
     /// 在已装列表中查找插件 `id`。
@@ -431,7 +482,7 @@ impl PluginsView {
             let mut seen_repo_keys: BTreeSet<(String, String)> = BTreeSet::new();
             for id in &matched.installed {
                 if let Some(info) = self.installed_info(id) {
-                    let found = self.listing_for(id, None);
+                    let found = self.listing_for_installed(info);
                     if let Some((repo, _)) = found {
                         seen_repo_keys.insert((repo.to_ascii_lowercase(), id.clone()));
                     }
@@ -490,7 +541,7 @@ impl PluginsView {
                 if self.repo_filter.is_none() {
                     for info in &self.installed {
                         if shown_installed.insert(info.id.as_str()) {
-                            let found = self.listing_for(&info.id, None);
+                            let found = self.listing_for_installed(info);
                             items.push(PluginItem {
                                 id: &info.id,
                                 name: &info.name,
@@ -505,7 +556,7 @@ impl PluginsView {
             }
             ViewTab::Installed => {
                 for info in &self.installed {
-                    let found = self.listing_for(&info.id, None);
+                    let found = self.listing_for_installed(info);
                     items.push(PluginItem {
                         id: &info.id,
                         name: &info.name,
@@ -519,7 +570,7 @@ impl PluginsView {
             ViewTab::Updates => {
                 for info in &self.installed {
                     if info.update.is_some() {
-                        let found = self.listing_for(&info.id, None);
+                        let found = self.listing_for_installed(info);
                         items.push(PluginItem {
                             id: &info.id,
                             name: &info.name,
@@ -934,14 +985,20 @@ impl PluginsView {
         cx: &mut Context<Self>,
     ) {
         let id = sel.id.as_str();
+        let (installed_same, _) = self.split_installed(sel);
         let url_str = self
             .listing_for(id, sel.repository.as_deref())
             .and_then(|(_, listing)| listing.readme_url.clone());
         if !force
-            && let Some((cached_id, cached_url, _)) = &self.readme
-            && cached_id == id
+            && let Some((cached_sel, cached_url, _)) = &self.readme
+            && cached_sel.same(sel)
             && cached_url == &url_str
         {
+            return;
+        }
+        // 查看其他来源的同名仓库条目且未提供 readme_url 时，不得回退读取本机其他来源插件的 README.md
+        if url_str.is_none() && installed_same.is_none() {
+            self.readme = Some((sel.clone(), None, ReadmeState::Ready(None)));
             return;
         }
         let parsed = match &url_str {
@@ -949,7 +1006,7 @@ impl PluginsView {
                 Ok(url) => Some(url),
                 Err(_) => {
                     self.readme = Some((
-                        id.to_owned(),
+                        sel.clone(),
                         url_str,
                         ReadmeState::Failed("仓库索引中的说明文档地址无效".to_owned()),
                     ));
@@ -960,11 +1017,7 @@ impl PluginsView {
         };
         let target_sel = sel.clone();
         let target_url = url_str.clone();
-        self.readme = Some((
-            target_sel.id.clone(),
-            target_url.clone(),
-            ReadmeState::Loading,
-        ));
+        self.readme = Some((target_sel.clone(), target_url.clone(), ReadmeState::Loading));
         let handle = self.tasks.read(cx).service().plugin_readme(id, parsed);
         self._readme_task = cx.spawn(async move |this, cx| {
             let result = match handle.await {
@@ -973,12 +1026,16 @@ impl PluginsView {
                 Err(join) => Err(format!("读取说明文档时出错：{join}")),
             };
             let _closed = this.update(cx, |this, cx| {
-                if this.selected.as_ref() == Some(&target_sel) {
+                if this
+                    .selected
+                    .as_ref()
+                    .is_some_and(|cur| cur.same(&target_sel))
+                {
                     let state = match result {
                         Ok(body) => ReadmeState::Ready(body),
                         Err(reason) => ReadmeState::Failed(reason),
                     };
-                    this.readme = Some((target_sel.id, target_url, state));
+                    this.readme = Some((target_sel, target_url, state));
                     cx.notify();
                 }
             });
