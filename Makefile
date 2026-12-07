@@ -55,7 +55,7 @@ installer_bg:
 # 并钉上票据，见 scripts/macos_sign.py：.app 在打 dmg 之前（packager 的 before-each-package-command），dmg 在打完之后
 ifeq ($(OS),Windows_NT)
 package: ffmpeg_present libtorrent_present runtime_present py_env
-	uv run --no-sync python scripts/windows_installer.py
+	uv run --no-sync python -X utf8 scripts/windows_installer.py
 else
 ifeq ($(shell uname -s),Darwin)
 PACKAGE_FORMATS := app,dmg

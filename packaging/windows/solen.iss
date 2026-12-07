@@ -1,4 +1,4 @@
-; Solen Windows 安装脚本（Inno Setup 7.1.1+）
+﻿; Solen Windows 安装脚本（Inno Setup 7.1.1+）
 ;
 ; 由 scripts/windows_installer.py 调用 ISCC.exe 编译，需通过 /D 传入：
 ;   AppVersion  工作区版本号，如 0.6.0

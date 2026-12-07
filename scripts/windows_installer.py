@@ -7,6 +7,7 @@ Windows 上不再经 cargo-packager 生成 NSIS 模板，而是先以 `--locked`
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import re
 import shutil
@@ -108,6 +109,10 @@ def build_command(iscc: Path, version: str, out_dir: Path, repo_root: Path = ROO
 
 def main(argv: list[str] | None = None) -> int:
     """解析命令行参数，编译 Release 二进制并调用 Inno Setup 7 生成安装程序。"""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="使用 Inno Setup 7 打包 Windows 安装程序")
     parser.add_argument("--iscc", help="ISCC.exe 路径（默认读 SOLEN_ISCC 或常见路径）")
     parser.add_argument(

@@ -47,7 +47,9 @@ def test_find_iscc_rejects_missing_explicit_path(tmp_path: Path) -> None:
 
 
 def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
-    text = wi.SCRIPT.read_text(encoding="utf-8")
+    raw = wi.SCRIPT.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "含中文字符的 .iss 脚本必须带 UTF-8 BOM，避免在英文代码页 Windows 上乱码"
+    text = raw.decode("utf-8-sig")
     # 强制深色 + 日蚀底色 + 背景图 + 简繁英三语 + 当前用户免管理员 + 禁网络盘与 UNC
     for required in [
         "AppId=io.github.solen-app.solen",
