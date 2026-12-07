@@ -14,7 +14,10 @@ use solen_app::plugin::{HostPattern, Isolation, Listing, SettingKind};
 use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState, SettingValue, SiteChoice};
 
 use super::list::repo_install_from;
-use super::{COLUMN_GAP, ChoiceState, PluginsEvent, PluginsView, ReadmeState, SIDE, readme, text};
+use super::{
+    COLUMN_GAP, ChoiceState, PluginsEvent, PluginsView, ReadmeState, SIDE, SelectedPlugin, readme,
+    text,
+};
 use crate::format;
 use crate::theme;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Stat, Toward};
@@ -64,7 +67,7 @@ impl PluginsView {
                     .child(widgets::kbd("Esc")),
             );
 
-        let Some(selected_id) = self.selected.as_deref() else {
+        let Some(sel) = self.selected.clone() else {
             return div()
                 .flex_1()
                 .min_w_0()
@@ -83,16 +86,45 @@ impl PluginsView {
                         .child("在左侧选择一个插件查看详情"),
                 );
         };
+        let selected_id = sel.id.as_str();
 
-        let installed = self.installed_info(selected_id);
-        let listing = self.listing(selected_id);
+        let listing_hit = self.listing_for(selected_id, sel.repository.as_deref());
+        let listing_repo = listing_hit.map(|(repo, _)| repo);
+        let listing = listing_hit.map(|(_, l)| l);
+        let raw_installed = self.installed_info(selected_id);
+        let (installed, installed_elsewhere) = match (raw_installed, sel.repository.as_deref()) {
+            (Some(info), Some(repo)) => {
+                let same = match &info.source {
+                    Some(PluginSource::Repo { repository, .. }) => {
+                        repository.eq_ignore_ascii_case(repo)
+                    }
+                    None => true,
+                    Some(PluginSource::GitHub { .. } | PluginSource::Local { .. }) => false,
+                };
+                if same {
+                    (Some(info), None)
+                } else {
+                    (None, Some(info))
+                }
+            }
+            (Some(info), None) => (Some(info), None),
+            (None, _) => (None, None),
+        };
         if installed.is_none() && listing.is_none() {
             let empty_msg = match &self.index {
                 super::IndexState::Loading => format!("正在加载插件 {selected_id} 的信息…"),
-                super::IndexState::Failed(reason) => {
-                    format!("无法加载插件 {selected_id}：{reason}")
+                super::IndexState::Ready(list) => {
+                    let failed_reason = sel.repository.as_deref().and_then(|target| {
+                        list.iter()
+                            .find(|entry| entry.repo.repository.eq_ignore_ascii_case(target))
+                            .and_then(|entry| entry.result.as_ref().err())
+                    });
+                    if let Some(reason) = failed_reason {
+                        format!("无法加载插件 {selected_id}：{reason}")
+                    } else {
+                        format!("未找到插件 {selected_id}")
+                    }
                 }
-                super::IndexState::Ready(_) => format!("未找到插件 {selected_id}"),
             };
             return div()
                 .flex_1()
@@ -145,7 +177,7 @@ impl PluginsView {
             .or_else(|| active_release.map(|r| r.commit.as_str()));
         let source_text = installed
             .and_then(|info| info.source.as_ref().map(text::source_label))
-            .or_else(|| listing.map(|_| format!("插件仓库 {}", solen_app::DEFAULT_REPOSITORY)));
+            .or_else(|| listing_repo.map(|repo| format!("插件仓库 {repo}")));
 
         let mut subtitle: Vec<String> = Vec::new();
         if let Some(author) = author {
@@ -210,6 +242,50 @@ impl PluginsView {
         );
 
         // 状态与错误提示条
+        if let Some(other) = installed_elsewhere {
+            let other_source = other
+                .source
+                .as_ref()
+                .map(text::source_label)
+                .unwrap_or_else(|| "其他来源".to_owned());
+            let jump_id = selected_id.to_owned();
+            let jump_repo = match &other.source {
+                Some(PluginSource::Repo { repository, .. }) => Some(repository.clone()),
+                _ => None,
+            };
+            sections.push(
+                div()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(theme::wash())
+                    .border_1()
+                    .border_color(theme::rule())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme::ink_2())
+                            .child(format!(
+                                "本机已安装同名插件（来源：{other_source}）；从当前仓库安装将替换已安装版本。"
+                            )),
+                    )
+                    .child(
+                        Button::new("detail-view-installed", "查看已安装", Kind::Secondary)
+                            .size(Size::Small)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pick_selected(jump_id.clone(), jump_repo.clone(), window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(banner) = self.render_status_banner(selected_id, installed, follow, cx) {
             sections.push(banner.into_any_element());
         }
@@ -219,8 +295,15 @@ impl PluginsView {
 
         // 操作栏
         sections.push(
-            self.render_actions_bar(selected_id, installed, listing, cx)
-                .into_any_element(),
+            self.render_actions_bar(
+                selected_id,
+                installed,
+                installed_elsewhere.is_some(),
+                listing_repo,
+                listing,
+                cx,
+            )
+            .into_any_element(),
         );
 
         // 渠道与自动更新（已装且来自仓库时）
@@ -281,10 +364,7 @@ impl PluginsView {
         }
 
         // 说明（README）
-        sections.push(
-            self.render_readme_section(selected_id, cx)
-                .into_any_element(),
-        );
+        sections.push(self.render_readme_section(&sel, cx).into_any_element());
 
         // 版本记录
         if let Some(listing) = listing
@@ -293,6 +373,10 @@ impl PluginsView {
             sections.push(render_history_section(listing).into_any_element());
         }
 
+        let scroll_id = match sel.repository.as_deref() {
+            Some(repo) => format!("plugin-detail-{selected_id}@{repo}"),
+            None => format!("plugin-detail-{selected_id}"),
+        };
         div()
             .flex_1()
             .min_w_0()
@@ -311,7 +395,7 @@ impl PluginsView {
                     .gap(px(20.))
                     .children(sections)
                     .overflow_y_scrollbar()
-                    .id(SharedString::from(format!("plugin-detail-{selected_id}"))),
+                    .id(SharedString::from(scroll_id)),
             )
     }
 
@@ -408,6 +492,8 @@ impl PluginsView {
         &self,
         id: &str,
         installed: Option<&PluginInfo>,
+        installed_elsewhere: bool,
+        listing_repo: Option<&str>,
         listing: Option<&Listing>,
         cx: &Context<Self>,
     ) -> Div {
@@ -419,24 +505,24 @@ impl PluginsView {
             None => {
                 let install_id = pid.clone();
                 let from = InstallFrom::Repo {
+                    repository: listing_repo.map(str::to_owned),
                     id: pid.clone(),
                     channel: None,
                 };
+                let label = if inspecting {
+                    "正在检查…"
+                } else if installed_elsewhere {
+                    "从此仓库安装"
+                } else {
+                    "安装"
+                };
                 buttons.push(
-                    Button::new(
-                        "detail-install",
-                        if inspecting {
-                            "正在检查…"
-                        } else {
-                            "安装"
-                        },
-                        Kind::Primary,
-                    )
-                    .disabled(inspecting)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.begin_install(install_id.clone(), from.clone(), window, cx);
-                    }))
-                    .into_any_element(),
+                    Button::new("detail-install", label, Kind::Primary)
+                        .disabled(inspecting)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_install(install_id.clone(), from.clone(), window, cx);
+                        }))
+                        .into_any_element(),
                 );
             }
             Some(info) => {
@@ -450,7 +536,7 @@ impl PluginsView {
                     } else {
                         "安装"
                     };
-                    let from = repo_install_from(id, info, listing);
+                    let from = repo_install_from(id, info, listing_repo, listing);
                     buttons.push(
                         Button::new(
                             "detail-repair",
@@ -1172,16 +1258,16 @@ impl PluginsView {
     }
 
     /// 「说明」一节：仓库按提交拉取的 README（只渲染标题、段落、列表、代码，不加载图片与 HTML）。
-    fn render_readme_section(&self, id: &str, cx: &Context<Self>) -> Div {
+    fn render_readme_section(&self, sel: &SelectedPlugin, cx: &Context<Self>) -> Div {
         let body: AnyElement = match &self.readme {
-            Some((cached_id, _, state)) if cached_id == id => match state {
+            Some((cached_id, _, state)) if cached_id == &sel.id => match state {
                 ReadmeState::Loading => widgets::note("正在加载说明…", false).into_any_element(),
                 ReadmeState::Ready(Some(text)) => readme::render(text).into_any_element(),
                 ReadmeState::Ready(None) => {
                     widgets::caption("该插件未提供说明文档").into_any_element()
                 }
                 ReadmeState::Failed(reason) => {
-                    let retry_id = id.to_owned();
+                    let retry_sel = sel.clone();
                     div()
                         .flex()
                         .flex_col()
@@ -1192,7 +1278,7 @@ impl PluginsView {
                             Button::new("readme-retry", "重试", Kind::Secondary)
                                 .size(Size::Small)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ensure_readme(&retry_id, true, cx);
+                                    this.ensure_readme(&retry_sel, true, cx);
                                 })),
                         )
                         .into_any_element()

@@ -35,7 +35,8 @@ pub use netcheck::{NetCheck, NetItem, NetworkReport};
 pub use page::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
 pub use plugins::{
     Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
-    PluginOffer, PluginSource, PluginState, PluginUrlMatch, SettingValue, SiteChoice,
+    PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
+    SettingValue, SiteChoice, parse_github_repository,
 };
 pub use preference::StoredPreference;
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};

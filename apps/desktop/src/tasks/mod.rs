@@ -54,6 +54,8 @@ pub enum TasksEvent {
     Configured(Box<Settings>),
     /// 插件的状态、设置或记录变了
     PluginsChanged,
+    /// 插件仓库列表发生了增删
+    PluginReposChanged,
 }
 
 /// 任务此刻合起来的样子。
@@ -413,6 +415,10 @@ impl Tasks {
             Event::Plugin { .. } => {
                 self.plugin_updates = count_plugin_updates(&self.service);
                 cx.emit(TasksEvent::PluginsChanged);
+            }
+            Event::PluginReposChanged => {
+                self.plugin_updates = count_plugin_updates(&self.service);
+                cx.emit(TasksEvent::PluginReposChanged);
             }
         }
         cx.notify();

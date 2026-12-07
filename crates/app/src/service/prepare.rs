@@ -391,13 +391,18 @@ fn maybe_torrent(info: &FileInfo) -> bool {
     (typed || named) && info.length.is_none_or(|length| length <= TORRENT_LIMIT)
 }
 
-/// 直播的格式里交给自己的 HLS 引擎录的那个：能由自己的引擎下的 HLS 格式（见 [`route`]）里有视频的，取最高的一档
-/// （同高取码率高的）；没有时为 None。
+/// 直播的格式里交给自己的 HLS 引擎录的那个：能由自己的引擎下且不依赖插件回调或附加查询参数的 HLS 格式里有视频的，取最高的一档
+/// （同高取码率高的）；没有时为 None（带回调的直播转交内置网页）。
 fn live_format(formats: &[Format]) -> Option<&Format> {
     formats
         .iter()
         .filter(|format| {
-            format.protocol == Protocol::Hls && route(format) == Route::Own && format.video.maybe()
+            format.protocol == Protocol::Hls
+                && route(format) == Route::Own
+                && format.hooks.is_empty()
+                && format.segment_query.is_none()
+                && format.key_query.is_none()
+                && format.video.maybe()
         })
         .max_by(|a, b| {
             a.height.cmp(&b.height).then(
@@ -1114,8 +1119,12 @@ impl Shared {
                     self.repair_plugin(&offer.id, accept)
                         .map_err(|error| Stop::of(&error))?;
                 } else {
-                    self.start_repo_install(&offer.id, offer.permissions.clone())
-                        .map_err(|error| Stop::of(&error))?;
+                    self.start_repo_install(
+                        offer.repository.clone(),
+                        &offer.id,
+                        offer.permissions.clone(),
+                    )
+                    .map_err(|error| Stop::of(&error))?;
                 }
                 self.wait_plugin(flow, &offer.id).await;
                 if self.plugins.runner(&offer.id).is_some() {

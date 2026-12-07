@@ -11,9 +11,9 @@ use solen_app::plugin::{
 use solen_app::web::{AudioCodec, Choice, Preference, VideoCodec};
 use solen_app::{
     Action, Available, CloudPhase, CloudProgress, Event, Inspection, Kind, Offer, OfferState,
-    PluginInfo, PluginSource, PluginState, Recognized, SeedEnd, Seeding, SettingValue, Settings,
-    SiteChoice, Snapshot, Stage, Status, Step, StreamOption, Task, TaskId, Theme, TorrentInfo,
-    TorrentPhase, TorrentProgress, WebProgress,
+    PluginInfo, PluginRepo, PluginSource, PluginState, Recognized, RepoIndex, SeedEnd, Seeding,
+    SettingValue, Settings, SiteChoice, Snapshot, Stage, Status, Step, StreamOption, Task, TaskId,
+    Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -462,6 +462,7 @@ pub fn event(event: &Event) -> Notice {
         }
         Event::SettingsChanged => plain(None, "settings.changed", json!({})),
         Event::Plugin { id } => plain(None, "plugin.changed", json!({ "id": id })),
+        Event::PluginReposChanged => plain(None, "plugin.reposChanged", json!({})),
     }
 }
 
@@ -803,6 +804,28 @@ pub fn plugin_index(index: &Index) -> Value {
         "repository": index.repository,
         "generatedAt": index.generated_at,
         "plugins": index.plugins.iter().map(listing).collect::<Vec<_>>(),
+    })
+}
+
+pub fn plugin_repo(repo: &PluginRepo) -> Value {
+    json!({
+        "repository": repo.repository,
+        "builtin": repo.builtin,
+        "addedAt": repo.added_at,
+    })
+}
+
+pub fn repo_index(entry: &RepoIndex) -> Value {
+    let (index, error) = match &entry.result {
+        Ok(idx) => (Some(plugin_index(idx)), None),
+        Err(reason) => (None, Some(reason.as_str())),
+    };
+    json!({
+        "repository": entry.repo.repository,
+        "builtin": entry.repo.builtin,
+        "addedAt": entry.repo.added_at,
+        "index": index,
+        "error": error,
     })
 }
 

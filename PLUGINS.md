@@ -342,8 +342,8 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
   - 请求：`{"id": 4, "op": "key", "url": "<网页地址>", "key_url": "<密钥接口地址>", "raw": "<接口原始响应字节的 Base64，上限 64 KiB>", "iv": "<十六进制 IV 或 null>"}`
   - 响应：`{"id": 4, "ok": {"key": "<16 字节解密密钥的 Base64>"}}`
 - `segment`：
-  - 请求：`{"id": 5, "op": "segment", "url": "<网页地址>", "segment_url": "<分片地址>", "sequence": 0, "init": false, "input": "/path/to/in.bin", "output": "/path/to/out.bin"}`（分片走任务目录临时文件，不进 JSON）
-  - 响应：`{"id": 5, "ok": {}}`（插件将处理后的字节写入 `output`）
+  - 请求：`{"id": 5, "op": "segment", "url": "<网页地址>", "segment_url": "<分片地址>", "sequence": null, "init": false, "input": "/path/to/in.bin", "output": "/path/to/out.bin"}`（分片走任务目录专属临时子目录文件，不进 JSON；`sequence` 为分片序号或 `null`）
+  - 响应：`{"id": 5, "ok": {}}`（插件将非空处理结果写入 `output` 普通文件）
 
 ### 4.7 `search`（关键词搜索）
 

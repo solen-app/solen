@@ -59,6 +59,7 @@ impl PluginsView {
         let panel = match modal {
             Modal::Confirm(confirm) => self.render_confirm_panel(confirm, panel_w, cx),
             Modal::External(external) => self.render_external_panel(external, panel_w, cx),
+            Modal::Repos(repos) => self.render_repos_panel(repos, panel_w, cx),
         };
         Some(
             div()
@@ -424,6 +425,12 @@ impl PluginsView {
                     ..
                 } => {
                     let id = inspection.id.clone();
+                    let repo = match &inspection.source {
+                        solen_app::PluginSource::Repo { repository, .. } => {
+                            Some(repository.clone())
+                        }
+                        _ => None,
+                    };
                     let accept = Accept {
                         permissions: inspection.permissions.clone(),
                         sites: sites.clone(),
@@ -432,7 +439,7 @@ impl PluginsView {
                         .read(cx)
                         .service()
                         .install_plugin(&id, from.clone(), accept)
-                        .map(|()| id)
+                        .map(|()| (id, repo))
                 }
                 ConfirmModal::Update {
                     id,
@@ -441,6 +448,12 @@ impl PluginsView {
                     ..
                 } => {
                     let id = id.clone();
+                    let repo = match &inspection.source {
+                        solen_app::PluginSource::Repo { repository, .. } => {
+                            Some(repository.clone())
+                        }
+                        _ => None,
+                    };
                     let accept = Accept {
                         permissions: inspection.permissions.clone(),
                         sites: sites.clone(),
@@ -449,7 +462,7 @@ impl PluginsView {
                         .read(cx)
                         .service()
                         .update_plugin(&id, accept)
-                        .map(|()| id)
+                        .map(|()| (id, repo))
                 }
                 ConfirmModal::Enable { id, sites, .. } => {
                     let id = id.clone();
@@ -457,16 +470,16 @@ impl PluginsView {
                         .read(cx)
                         .service()
                         .set_plugin_enabled(&id, true, sites)
-                        .map(|()| id)
+                        .map(|()| (id, None))
                 }
             },
             _ => return,
         };
         match result {
-            Ok(id) => {
+            Ok((id, repo)) => {
                 self.modal = None;
                 self.detail_error = None;
-                self.pick_selected(id, window, cx);
+                self.pick_selected(id, repo, window, cx);
             }
             Err(error) => {
                 if let Some(Modal::Confirm(confirm)) = &mut self.modal {

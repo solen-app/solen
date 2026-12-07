@@ -37,8 +37,12 @@ solen --control-port 0    # 0 为由系统分配端口
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
 | `plugins.list` | | `{ plugins, sites }` |
-| `plugins.index` | `refresh?` | 插件仓库索引 |
-| `plugins.inspect` | `kind: "repo" \| "github" \| "local"` 及来源参数 | 安装前需确认的清单、权限、依赖大小与重合主机 |
+| `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
+| `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
+| `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
+| `plugins.index` | `refresh?`，`repository?` | 指定插件仓库索引（省略 `repository` 为默认仓库） |
+| `plugins.indexes` | `refresh?` | `{ repos }`：全部已配置插件仓库各自的索引或错误信息 |
+| `plugins.inspect` | `kind: "repo" \| "github" \| "local"` 及来源参数（`repo` 可选 `repository`） | 安装前需确认的清单、权限、依赖大小与重合主机 |
 | `plugins.install` | `id`，`from`，`permissions?`，`sites?` | |
 | `plugins.update` | `id`，`permissions?`，`sites?` | |
 | `plugins.rollback` | `id` | |
@@ -90,6 +94,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `task.removed` | `id` |
 | `settings.changed` | 用 `settings.get` 取新的 |
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
+| `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
 同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。

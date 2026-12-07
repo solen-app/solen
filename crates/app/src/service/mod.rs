@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 mod cloud;
+pub(crate) mod hooks;
 mod in_page;
 mod login;
 mod pages;
@@ -174,6 +175,8 @@ pub enum Event {
     SettingsChanged,
     /// 插件 `id` 的状态、设置或记录变了（新的见 [`Handle::plugins`]）
     Plugin { id: String },
+    /// 已配置的插件仓库列表发生了增删（新的见 [`Handle::plugin_repos`]）
+    PluginReposChanged,
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -496,6 +499,7 @@ impl Service {
         let settings = store::settings(&tx)?;
         let plugin_rows = store::plugins(&tx)?;
         let site_plugins = store::site_plugins(&tx)?;
+        let plugin_repos = store::plugin_repos(&tx)?;
         let tasks = store::list(&tx)?;
         let seeding: Vec<TaskId> = tasks
             .iter()
@@ -524,7 +528,7 @@ impl Service {
         };
         let events = Outbox::default();
         let receiver = events.subscribe();
-        let plugins = plugins::Plugins::new(plugins, plugin_rows, site_plugins)?;
+        let plugins = plugins::Plugins::new(plugins, plugin_rows, site_plugins, plugin_repos)?;
         let shared = Arc::new(Shared {
             engine,
             store: Mutex::new(store),

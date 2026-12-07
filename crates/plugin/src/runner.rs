@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -17,8 +18,9 @@ use url::Url;
 
 use crate::manifest::{Isolation, LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
 use crate::protocol::{
-    ClaimAnswer, CookieReason, DownloadBy, DownloadRequest, FormatKey, HelloAck, OptionItem,
-    PluginError, ResolveOutput, ResolveRequest, WireError, WireResolveOk, format_key_wire,
+    ClaimAnswer, CookieReason, DownloadBy, DownloadRequest, FormatKey, HelloAck, HookKind,
+    KEY_RAW_LIMIT, KeyRequest, OptionItem, PluginError, ResolveOutput, ResolveRequest,
+    SegmentRequest, WireError, WireResolveOk, format_key_wire,
 };
 
 /// 随应用分发的 Python 辅助与引导模块源码。
@@ -380,18 +382,44 @@ impl Runner {
                         return Err(PluginError::Crashed(detail));
                     }
                 };
-                if let ResolveOutput::Media(media) = &output
-                    && !self.config.plugin.manifest.ops.contains(&Op::Download)
-                    && media
-                        .formats
-                        .iter()
-                        .any(|fmt| fmt.download == DownloadBy::Plugin)
-                {
-                    worker.stop().await;
-                    return Err(PluginError::Crashed(format!(
-                        "插件 {} 返回了 download: \"plugin\" 的格式，但清单 ops 未声明 download",
-                        self.id()
-                    )));
+                if let ResolveOutput::Media(media) = &output {
+                    let ops = &self.config.plugin.manifest.ops;
+                    if !ops.contains(&Op::Download)
+                        && media
+                            .formats
+                            .iter()
+                            .any(|fmt| fmt.download == DownloadBy::Plugin)
+                    {
+                        worker.stop().await;
+                        return Err(PluginError::Crashed(format!(
+                            "插件 {} 返回了 download: \"plugin\" 的格式，但清单 ops 未声明 download",
+                            self.id()
+                        )));
+                    }
+                    if !ops.contains(&Op::Key)
+                        && media
+                            .formats
+                            .iter()
+                            .any(|fmt| fmt.hooks.contains(&HookKind::Key))
+                    {
+                        worker.stop().await;
+                        return Err(PluginError::Crashed(format!(
+                            "插件 {} 返回了 hooks 含 key 的格式，但清单 ops 未声明 key",
+                            self.id()
+                        )));
+                    }
+                    if !ops.contains(&Op::Segment)
+                        && media
+                            .formats
+                            .iter()
+                            .any(|fmt| fmt.hooks.contains(&HookKind::Segment))
+                    {
+                        worker.stop().await;
+                        return Err(PluginError::Crashed(format!(
+                            "插件 {} 返回了 hooks 含 segment 的格式，但清单 ops 未声明 segment",
+                            self.id()
+                        )));
+                    }
                 }
                 self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
 
@@ -527,6 +555,21 @@ impl Runner {
 
         worker.stop().await;
         result
+    }
+
+    /// 创建一次 HLS 下载专属的回调会话，用于复用子进程处理 `key` / `segment` 回调。
+    ///
+    /// 若该次下载启用 `segment` 回调，传入用于中转分片的专属临时目录 `work_dir`（沙盒仅额外放行该目录，不暴露任务目录中的其余文件）；
+    /// 仅启用 `key` 回调时传 `None`。下载结束或取消后应调用 [`HookSession::close`] 等待子进程退出释放句柄。
+    pub fn hook_session(self: &Arc<Self>, work_dir: Option<&Path>) -> HookSession {
+        let work_dir =
+            work_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        HookSession {
+            runner: self.clone(),
+            work_dir,
+            idle: Mutex::new(VecDeque::new()),
+            slots: Semaphore::new(WORKERS),
+        }
     }
 
     async fn call_quick(
@@ -839,6 +882,174 @@ impl Runner {
             policy.allow_read_write_dir(dir);
         }
         Ok(policy)
+    }
+}
+
+/// 一次 HLS 下载专属的回调进程池，复用至多 [`WORKERS`] 个带专属沙盒目录权限的子进程处理 `key` 与 `segment`。
+pub struct HookSession {
+    runner: Arc<Runner>,
+    work_dir: Option<PathBuf>,
+    idle: Mutex<VecDeque<Worker>>,
+    slots: Semaphore,
+}
+
+impl HookSession {
+    /// 调用插件的 `key` 操作，将密钥接口原始字节（上限 [`KEY_RAW_LIMIT`]）变换为 16 字节 AES 解密密钥。
+    pub async fn key(
+        &self,
+        request: &KeyRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<[u8; 16], PluginError> {
+        self.runner.ensure_op(Op::Key)?;
+        if request.raw.len() > KEY_RAW_LIMIT {
+            return Err(PluginError::Other(format!(
+                "密钥响应 {} 字节，超过 {KEY_RAW_LIMIT} 字节上限",
+                request.raw.len()
+            )));
+        }
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(request.raw);
+        let payload = serde_json::json!({
+            "op": "key",
+            "url": request.url.as_str(),
+            "key_url": request.key_url.as_str(),
+            "raw": raw_b64,
+            "iv": request.iv,
+        });
+        self.call_and_parse(payload, cancel, |ok| {
+            #[derive(Deserialize)]
+            struct KeyOk {
+                key: String,
+            }
+            let parsed = serde_json::from_value::<KeyOk>(ok)
+                .map_err(|error| format!("key 响应格式错误：{error}"))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(parsed.key.trim())
+                .map_err(|error| format!("key 响应不是合法的 Base64：{error}"))?;
+            bytes.try_into().map_err(|vec: Vec<u8>| {
+                format!("key 响应解码后为 {} 字节，应为 16 字节", vec.len())
+            })
+        })
+        .await
+    }
+
+    /// 调用插件的 `segment` 操作，将 `request.input` 中的原始分片处理并写出到 `request.output`。
+    pub async fn segment(
+        &self,
+        request: &SegmentRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), PluginError> {
+        self.runner.ensure_op(Op::Segment)?;
+        let Some(work_dir) = &self.work_dir else {
+            return Err(PluginError::Other(
+                "未为分片回调配置专属临时目录".to_owned(),
+            ));
+        };
+        let input =
+            std::path::absolute(request.input).unwrap_or_else(|_| request.input.to_path_buf());
+        let output =
+            std::path::absolute(request.output).unwrap_or_else(|_| request.output.to_path_buf());
+        if input.parent() != Some(work_dir.as_path()) || output.parent() != Some(work_dir.as_path())
+        {
+            return Err(PluginError::Other(
+                "分片回调的输入或输出路径不在临时目录内".to_owned(),
+            ));
+        }
+        let payload = serde_json::json!({
+            "op": "segment",
+            "url": request.url.as_str(),
+            "segment_url": request.segment_url.as_str(),
+            "sequence": request.sequence,
+            "init": request.init,
+            "input": input.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        });
+        self.call_and_parse(payload, cancel, |ok| {
+            if ok.is_object() {
+                Ok(())
+            } else {
+                Err("segment 响应的 ok 须为 JSON 对象".to_owned())
+            }
+        })
+        .await
+    }
+
+    /// 等待在途回调结束、关闭会话并停止所有回调子进程，确保文件句柄已释放。
+    pub async fn close(&self) {
+        if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
+            self.slots.close();
+            drop(all);
+        }
+        let idle: Vec<Worker> = self
+            .idle
+            .lock()
+            .expect("idle 锁不会中毒")
+            .drain(..)
+            .collect();
+        for worker in idle {
+            worker.stop().await;
+        }
+    }
+
+    async fn call_and_parse<T>(
+        &self,
+        mut req_obj: serde_json::Value,
+        cancel: &CancellationToken,
+        parse: impl FnOnce(serde_json::Value) -> Result<T, String>,
+    ) -> Result<T, PluginError> {
+        let _slot = tokio::select! {
+            slot = self.slots.acquire() => slot.map_err(|_| PluginError::Cancelled)?,
+            () = cancel.cancelled() => return Err(PluginError::Cancelled),
+        };
+        let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
+        let alive = idle.and_then(|mut w| w.alive().then_some(w));
+        let mut worker = match alive {
+            Some(w) => w,
+            None => {
+                let extra = self.work_dir.as_slice();
+                self.runner.spawn_and_greet(extra, cancel).await?.0
+            }
+        };
+        let id = worker.next_id;
+        worker.next_id += 1;
+        req_obj
+            .as_object_mut()
+            .expect("内部构造为 JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
+
+        if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
+            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
+        }
+        let timeout_secs = self.runner.config.timeout.as_secs();
+        let (env, worker) =
+            recv_final_envelope(worker, id, self.runner.config.timeout, cancel, || {
+                PluginError::TimedOut(timeout_secs)
+            })
+            .await?;
+        match (env.ok, env.error) {
+            (Some(ok), None) => match parse(ok) {
+                Ok(value) => {
+                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                    Ok(value)
+                }
+                Err(reason) => {
+                    let detail = with_stderr(&reason, &worker);
+                    worker.stop().await;
+                    Err(PluginError::Crashed(detail))
+                }
+            },
+            (None, Some(err)) => {
+                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                Err(err.into_plugin_error(true))
+            }
+            _ => {
+                let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
+                worker.stop().await;
+                Err(PluginError::Crashed(detail))
+            }
+        }
     }
 }
 

@@ -945,6 +945,10 @@ fn rebuild_with_pending(tx: &Transaction<'_>) -> Result<(), Error> {
             host TEXT PRIMARY KEY CHECK (host != ''),
             plugin TEXT NOT NULL REFERENCES plugin (id) ON DELETE CASCADE
         ) STRICT;
+        CREATE TABLE plugin_repo (
+            repository TEXT PRIMARY KEY CHECK (repository != ''),
+            added_at INTEGER NOT NULL
+        ) STRICT;
         INSERT INTO plugin (id, state, source, repository, channel, permissions, settings, installed_at)
             SELECT 'yt-dlp', 'legacy', 'repo', 'solen-app/plugins', web_channel,
                    json_array('browser-cookies', 'any-host'),
@@ -1318,6 +1322,52 @@ pub(crate) fn set_site_plugins(
         insert.execute(params![host, plugin])?;
     }
     Ok(())
+}
+
+/// `plugin_repo` 表的一行：用户额外添加的第三方插件仓库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginRepoRow {
+    pub repository: String,
+    pub added_at: i64,
+}
+
+/// 读出用户额外添加的插件仓库，按添加先后（同一时刻按名称）。
+pub(crate) fn plugin_repos(tx: &Transaction<'_>) -> Result<Vec<PluginRepoRow>, Error> {
+    let mut stmt =
+        tx.prepare("SELECT repository, added_at FROM plugin_repo ORDER BY added_at, repository")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(PluginRepoRow {
+            repository: row.get(0)?,
+            added_at: row.get(1)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// 添加一个第三方插件仓库（按主键查重）。
+pub(crate) fn add_plugin_repo(
+    tx: &Transaction<'_>,
+    repository: &str,
+    added_at: i64,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO plugin_repo (repository, added_at) VALUES (?1, ?2)",
+        params![repository, added_at],
+    )?;
+    Ok(())
+}
+
+/// 移除一个第三方插件仓库（按不区分 ASCII 大小写匹配）；删掉了返回 `true`。
+pub(crate) fn remove_plugin_repo(tx: &Transaction<'_>, repository: &str) -> Result<bool, Error> {
+    let deleted = tx.execute(
+        "DELETE FROM plugin_repo WHERE lower(repository) = lower(?1)",
+        [repository],
+    )?;
+    Ok(deleted > 0)
 }
 
 /// 任务在表里各种类特有的列与任务目录的值（种类为 [`Columns::kind`]，只属于别的种类的列为 None：表上的 CHECK 按

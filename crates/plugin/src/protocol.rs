@@ -1,11 +1,15 @@
 //! 插件协议第 1 版（`protocol: 1`）的领域类型、线上 JSON 转换与错误分类。
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::manifest::Op;
+
+/// `key` 操作接收的密钥接口原始响应字节上限（64 KiB）。
+pub const KEY_RAW_LIMIT: usize = 64 * 1024;
 
 /// 不作为媒体格式扩展名放行的词：下载临时后缀或常见可执行脚本/二进制后缀。
 const UNSAFE_EXTENSIONS: &[&str] = &[
@@ -97,6 +101,36 @@ impl ResolveRequest {
 pub struct DownloadRequest {
     pub url: Url,
     pub cookies: Vec<Cookie>,
+}
+
+/// 一次 `key` 回调请求的参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRequest<'a> {
+    /// 来源网页地址。
+    pub url: &'a Url,
+    /// HLS 密钥接口地址。
+    pub key_url: &'a Url,
+    /// 密钥接口返回的原始字节（不得超过 [`KEY_RAW_LIMIT`]）。
+    pub raw: &'a [u8],
+    /// 十六进制 IV；未知时为 `None`（线上序列化为 `null`）。
+    pub iv: Option<&'a str>,
+}
+
+/// 一次 `segment` 回调请求的参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentRequest<'a> {
+    /// 来源网页地址。
+    pub url: &'a Url,
+    /// 分片或 init 段地址。
+    pub segment_url: &'a Url,
+    /// 分片序号；未知时为 `None`（线上序列化为 `null`）。
+    pub sequence: Option<u64>,
+    /// 是否为 `EXT-X-MAP` init 段。
+    pub init: bool,
+    /// 宿主写入原始分片字节的临时文件路径（位于 `HookSession` 放行的目录内）。
+    pub input: &'a Path,
+    /// 插件写出处理后分片字节的临时文件路径（位于同一目录内）。
+    pub output: &'a Path,
 }
 
 /// `resolve` 操作的三种成功结果。

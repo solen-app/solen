@@ -4,12 +4,104 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use hs_m3u8_core::Url;
 use solen_plugin::{
-    HostOverlap, HostPattern, InstallProgress, Isolation, Op, Permission, SettingDef,
+    HostOverlap, HostPattern, Index, InstallProgress, Isolation, Op, Permission, SettingDef,
 };
+
+use crate::Error;
 
 /// 默认的插件仓库（`<所有者>/<仓库>`）。
 pub const DEFAULT_REPOSITORY: &str = "solen-app/plugins";
+
+/// 一个已配置的插件仓库（内置默认仓库或用户添加的第三方仓库）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginRepo {
+    /// GitHub 仓库（`<所有者>/<仓库>`）
+    pub repository: String,
+    /// 是否为应用内置的默认官方仓库（不可移除）
+    pub builtin: bool,
+    /// 添加时刻（Unix 秒；默认仓库为 0）
+    pub added_at: i64,
+}
+
+/// 单个插件仓库的索引拉取结果（[`crate::Handle::plugin_indexes`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoIndex {
+    pub repo: PluginRepo,
+    pub result: Result<Index, String>,
+}
+
+/// 解析用户输入的 GitHub 仓库地址，支持 `<owner>/<repo>` 或 `https://github.com/<owner>/<repo>[.git]`，规整为 `<owner>/<repo>`。
+pub fn parse_github_repository(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidInput(
+            "请填写 GitHub 仓库地址（<所有者>/<仓库>）".to_owned(),
+        ));
+    }
+    let repo = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = Url::parse(trimmed)
+            .map_err(|error| Error::InvalidInput(format!("仓库地址无法解析：{error}")))?;
+        let host = url.host_str().unwrap_or_default();
+        if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
+        {
+            return Err(Error::InvalidInput(
+                "仅支持 GitHub 仓库地址（github.com/<所有者>/<仓库>）".to_owned(),
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(Error::InvalidInput(
+                "GitHub 仓库地址不能包含查询参数或片段".to_owned(),
+            ));
+        }
+        let segments: Vec<&str> = url
+            .path()
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let [owner, name] = segments.as_slice() else {
+            return Err(Error::InvalidInput(
+                "GitHub 仓库地址应为 https://github.com/<所有者>/<仓库>".to_owned(),
+            ));
+        };
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        format!("{owner}/{name}")
+    } else {
+        trimmed
+            .trim_matches('/')
+            .strip_suffix(".git")
+            .unwrap_or(trimmed.trim_matches('/'))
+            .to_owned()
+    };
+    validate_repository(&repo)?;
+    Ok(repo)
+}
+
+/// 校验 GitHub 仓库地址：`<所有者>/<仓库>` 两段，不含额外斜杠或 `..`。
+pub(crate) fn validate_repository(repository: &str) -> Result<(), Error> {
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let ok = match repository.split_once('/') {
+        Some((owner, name)) => valid_part(owner) && valid_part(name),
+        None => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(format!(
+            "GitHub 仓库 {repository:?} 应为 <所有者>/<仓库>"
+        )))
+    }
+}
 
 /// 一个装上的插件从哪来。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,8 +121,12 @@ pub enum PluginSource {
 /// 要装的插件从哪取。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallFrom {
-    /// 默认仓库里编号为 `id` 的插件，渠道为 `channel`（None 为索引给的默认渠道，已装的为它在用的渠道）
-    Repo { id: String, channel: Option<String> },
+    /// 仓库里编号为 `id` 的插件：`repository` 为 None 时取默认仓库，渠道为 `channel`（None 为索引给的默认渠道，已装的为它在用的渠道）
+    Repo {
+        repository: Option<String>,
+        id: String,
+        channel: Option<String>,
+    },
     /// GitHub 仓库 `repository`（`<所有者>/<仓库>`）的标签 `tag`，插件在仓库里的 `path`（以 `/` 分隔，空为仓库根）
     GitHub {
         repository: String,
@@ -129,13 +225,22 @@ pub struct PluginInfo {
     pub update: Option<Available>,
 }
 
+/// 仓库索引中命中某网址的一条候选插件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPluginMatch {
+    pub repository: String,
+    pub id: String,
+}
+
 /// 按网址查询支持它的插件的结果（[`crate::Handle::match_plugins`]）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginUrlMatch {
     /// 已装且启用的插件中认领该网址的编号
     pub installed: Vec<String>,
-    /// 仓库索引中认领该网址的插件编号（不含已出现在 `installed` 中的）
+    /// 各已配置仓库索引中认领该网址的插件编号（去重，不含已出现在 `installed` 中的）
     pub repo: Vec<String>,
+    /// 各已配置仓库索引中认领该网址的精确 `(仓库, 插件编号)` 列表
+    pub repo_plugins: Vec<RepoPluginMatch>,
     /// 是否命中了标为 DRM 拒绝的规则
     pub drm: bool,
 }

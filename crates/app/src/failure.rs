@@ -16,8 +16,11 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// 核心报的错误。
+    /// 核心报的错误；若内嵌了插件回调错误，按插件错误归类。
     pub fn of(error: &CoreError) -> Failure {
+        if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
+            return Failure::of_plugin(plugin);
+        }
         Failure {
             kind: FailureKind::of(error),
             message: error.to_string(),
@@ -224,6 +227,9 @@ pub enum FailureKind {
 
 impl FailureKind {
     pub fn of(error: &CoreError) -> FailureKind {
+        if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
+            return FailureKind::of_plugin(plugin);
+        }
         match error {
             CoreError::Http { kind, .. } => FailureKind::of_http(kind),
             CoreError::Segment { cause, .. } | CoreError::Key { cause, .. } => {

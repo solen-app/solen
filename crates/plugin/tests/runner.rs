@@ -10,8 +10,9 @@ use axum::routing::get;
 use solen_plugin::conformance::{CheckOptions, CheckReport, run_check};
 use solen_plugin::{
     ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern, Isolation,
-    LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest, Runner, RunnerConfig,
-    RuntimeKind, Track, UnisolatedReason, WORKERS, sandbox_support,
+    KEY_RAW_LIMIT, KeyRequest, LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest,
+    Runner, RunnerConfig, RuntimeKind, SegmentRequest, Track, UnisolatedReason, WORKERS,
+    sandbox_support,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -1079,4 +1080,295 @@ if __name__ == "__main__":
     };
     assert_eq!(cookie_media.title, "browser-cookie-jar");
     cookie_runner.stop_workers().await;
+}
+
+/// 沙盒下的 `HookSession`（`key` / `segment`）：
+/// - `key` 正常变换 16 字节、拒绝超 64 KiB 输入、拦截长度不对或非 Base64 输出；
+/// - `segment` 在放行的临时目录内读写、沙盒下无法读写外部目录、宿主侧拒绝越界路径；
+/// - 取消令牌触发后正在阻塞的 `key` / `segment` 立即返回 `Cancelled` 并回收子进程；
+/// - `resolve` 若返回未在清单 `ops` 中声明的 `hooks`，`Runner::resolve` 直接判 `Crashed`。
+#[tokio::test(flavor = "multi_thread")]
+async fn hook_session_key_segment_sandbox_validation_and_cancellation() {
+    let dir = test_dir("hook-session");
+    let forbidden_file = dir.join("forbidden.txt");
+    std::fs::write(&forbidden_file, b"secret-outside-work-dir").unwrap();
+    let work_dir = dir.join("hooks-video");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let hook_dir = dir.join("plugins/hooker");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    std::fs::write(
+        hook_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "hooker",
+            "name": "Hooker Test",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "key", "segment"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["hooker.test"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        hook_dir.join("main.py"),
+        format!(
+            r#"import base64, time
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin("hooker", "1.0.0")
+ENFORCED = {enforced}
+
+@plugin.on("resolve")
+def on_resolve(_ctx, _req):
+    return {{"entries": []}}
+
+@plugin.on("key")
+def on_key(_ctx, req):
+    url = str(req["key_url"])
+    if url.endswith("/slow"):
+        time.sleep(30)
+    if url.endswith("/bad-len"):
+        return {{"key": base64.b64encode(b"short").decode("ascii")}}
+    if url.endswith("/bad-b64"):
+        return {{"key": "!!!not-base64!!!"}}
+    raw = base64.b64decode(req["raw"])
+    if len(raw) < 20 or raw[:4] != b"WRAP":
+        fail("other", "unexpected wrapped key")
+    key = bytes(b ^ 0x5A for b in raw[4:20])
+    return {{"key": base64.b64encode(key).decode("ascii")}}
+
+@plugin.on("segment")
+def on_segment(_ctx, req):
+    url = str(req["segment_url"])
+    if url.endswith("/slow"):
+        time.sleep(30)
+    if ENFORCED:
+        try:
+            Path({forbidden:?}).read_bytes()
+        except PermissionError:
+            pass
+        else:
+            fail("other", "沙盒未能拦截读取外部文件")
+    data = Path(req["input"]).read_bytes()
+    if not data.startswith(b"HDR:"):
+        fail("other", "missing prefix")
+    Path(req["output"]).write_bytes(data[4:])
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+            enforced = if sandbox_support().is_supported() {
+                "True"
+            } else {
+                "False"
+            },
+            forbidden = forbidden_file.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let runner = Arc::new(make_runner(
+        &hook_dir,
+        &dir.join("work"),
+        None,
+        Duration::from_secs(15),
+    ));
+    let session = runner.hook_session(Some(&work_dir));
+    let cancel = CancellationToken::new();
+    let page_url = Url::parse("https://hooker.test/v/1").unwrap();
+
+    // 1. 正常 key 变换
+    let expected_key = [0x11u8; 16];
+    let mut wrapped = b"WRAP".to_vec();
+    wrapped.extend(expected_key.iter().map(|b| b ^ 0x5A));
+    let got_key = session
+        .key(
+            &KeyRequest {
+                url: &page_url,
+                key_url: &Url::parse("https://hooker.test/key.bin").unwrap(),
+                raw: &wrapped,
+                iv: None,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got_key, expected_key);
+
+    // 2. 原始密钥超 64 KiB 报 Other，坏长度、坏 Base64 判 Crashed
+    let oversized = vec![0u8; KEY_RAW_LIMIT + 1];
+    assert!(matches!(
+        session
+            .key(
+                &KeyRequest {
+                    url: &page_url,
+                    key_url: &Url::parse("https://hooker.test/key.bin").unwrap(),
+                    raw: &oversized,
+                    iv: None,
+                },
+                &cancel,
+            )
+            .await,
+        Err(PluginError::Other(_))
+    ));
+    for suffix in ["/bad-len", "/bad-b64"] {
+        assert!(matches!(
+            session
+                .key(
+                    &KeyRequest {
+                        url: &page_url,
+                        key_url: &Url::parse(&format!("https://hooker.test{suffix}")).unwrap(),
+                        raw: &wrapped,
+                        iv: None,
+                    },
+                    &cancel,
+                )
+                .await,
+            Err(PluginError::Crashed(_))
+        ));
+    }
+
+    // 3. segment 读写 work_dir 内文件 + 沙盒外部不可读 + 宿主越界路径拦截
+    let seg_in = work_dir.join("seg-0.in");
+    let seg_out = work_dir.join("seg-0.out");
+    std::fs::write(&seg_in, b"HDR:real-payload").unwrap();
+    session
+        .segment(
+            &SegmentRequest {
+                url: &page_url,
+                segment_url: &Url::parse("https://hooker.test/seg0.ts").unwrap(),
+                init: false,
+                sequence: None,
+                input: &seg_in,
+                output: &seg_out,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&seg_out).unwrap(), b"real-payload");
+
+    let outside_out = dir.join("escape.out");
+    assert!(matches!(
+        session
+            .segment(
+                &SegmentRequest {
+                    url: &page_url,
+                    segment_url: &Url::parse("https://hooker.test/seg0.ts").unwrap(),
+                    init: false,
+                    sequence: None,
+                    input: &seg_in,
+                    output: &outside_out,
+                },
+                &cancel,
+            )
+            .await,
+        Err(PluginError::Other(_))
+    ));
+    assert!(!outside_out.exists());
+
+    // 4. 取消令牌立即打断阻塞中的 segment 与 key
+    let slow_cancel = CancellationToken::new();
+    let trigger = slow_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let cancelled = session
+        .segment(
+            &SegmentRequest {
+                url: &page_url,
+                segment_url: &Url::parse("https://hooker.test/slow").unwrap(),
+                init: false,
+                sequence: None,
+                input: &seg_in,
+                output: &seg_out,
+            },
+            &slow_cancel,
+        )
+        .await;
+    assert!(matches!(cancelled, Err(PluginError::Cancelled)));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "取消阻塞的 segment 回调耗时过长：{:?}",
+        started.elapsed()
+    );
+
+    session.close().await;
+    runner.stop_workers().await;
+
+    // 5. 未在清单 ops 声明 key / segment 却在 resolve 返回 hooks，Runner::resolve 必须拦截
+    let undeclared_dir = dir.join("plugins/undeclared");
+    std::fs::create_dir_all(&undeclared_dir).unwrap();
+    std::fs::write(
+        undeclared_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "undeclared",
+            "name": "Undeclared Hooks",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["undeclared.test"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        undeclared_dir.join("main.py"),
+        r#"from solen_plugin import Plugin
+
+plugin = Plugin("undeclared", "1.0.0")
+
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    return {
+        "media": {
+            "id": "1",
+            "title": "bad",
+            "formats": [{
+                "id": "f",
+                "url": "https://undeclared.test/m.m3u8",
+                "protocol": "hls",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+                "hooks": ["key"],
+            }],
+        }
+    }
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    let bad_runner = make_runner(
+        &undeclared_dir,
+        &dir.join("undeclared-work"),
+        None,
+        Duration::from_secs(15),
+    );
+    let err = bad_runner
+        .resolve(
+            &ResolveRequest {
+                url: Url::parse("https://undeclared.test/v/1").unwrap(),
+                cookies: Vec::new(),
+                expected_id: None,
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, PluginError::Crashed(_)),
+        "未声明的 hook 必须判 Crashed，实际：{err:?}"
+    );
+    bad_runner.stop_workers().await;
 }

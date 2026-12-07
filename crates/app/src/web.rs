@@ -85,8 +85,7 @@ impl AudioCodec {
 pub enum Route {
     /// 自己的引擎：http(s) 文件走分段下载，HLS 走 HLS 引擎
     Own,
-    /// 交回插件 `download` 操作下载：插件声明 `download: "plugin"` 的（如需要模拟浏览器 TLS 指纹、DASH 分片、内联密钥等），
-    /// 地址不是 http(s) 的，或本阶段尚未走核心回调的 HLS 钩子格式
+    /// 交回插件 `download` 操作下载：插件声明 `download: "plugin"` 的（如需要模拟浏览器 TLS 指纹、DASH 分片、内联密钥等）
     Plugin,
     /// 这一版下不了：原因
     Unsupported(&'static str),
@@ -94,8 +93,8 @@ pub enum Route {
 
 /// 格式 `format` 由谁下载（确定受 DRM 保护的格式插件已滤掉，不在这里）。
 ///
-/// 显式标有 `download: "plugin"` 的交回插件 `download` 操作；其余（`download: "auto"`）仅将无回调、无分片附加查询且
-/// 地址为 `http(s)` 的 `http` / `hls` 交由应用自身引擎，未标 `"plugin"` 的其他协议一律视为不支持。
+/// 显式标有 `download: "plugin"` 的交回插件 `download` 操作；其余（`download: "auto"`）将地址为 `http(s)` 的 `http` 与
+/// `hls` 交由应用自身引擎（`hooks`、`segment_query`、`key_query` 仅对 `hls` 生效），未标 `"plugin"` 的其他协议一律视为不支持。
 pub fn route(format: &Format) -> Route {
     if format.download == DownloadBy::Plugin {
         return Route::Plugin;
@@ -103,11 +102,12 @@ pub fn route(format: &Format) -> Route {
     if !web_address(&format.url) {
         return Route::Unsupported("下载地址不是 HTTP 或 HTTPS");
     }
-    if !format.hooks.is_empty() || format.segment_query.is_some() || format.key_query.is_some() {
-        return Route::Unsupported("暂不支持带回调或附加分片参数的 HLS");
-    }
+    let has_hls_extras =
+        !format.hooks.is_empty() || format.segment_query.is_some() || format.key_query.is_some();
     match &format.protocol {
-        Protocol::Http | Protocol::Hls => Route::Own,
+        Protocol::Hls => Route::Own,
+        Protocol::Http if has_hls_extras => Route::Unsupported("仅 HLS 格式支持回调或附加分片参数"),
+        Protocol::Http => Route::Own,
         Protocol::Dash => Route::Unsupported("暂不支持直接下载 DASH"),
         Protocol::Other(protocol) if protocol.starts_with("rtmp") => {
             Route::Unsupported("暂不支持 RTMP")
@@ -644,7 +644,10 @@ mod tests {
         assert_eq!(route(&own), Route::Plugin);
         own.download = DownloadBy::Auto;
         own.segment_query = Some("token=1".to_owned());
+        assert_eq!(route(&own), Route::Own);
+        own.protocol = Protocol::Http;
         assert!(matches!(route(&own), Route::Unsupported(_)));
+        own.protocol = Protocol::Hls;
         own.segment_query = None;
         own.url = "data:application/x-mpegurl;base64,I0VYVE0zVQ==".to_owned();
         assert!(matches!(route(&own), Route::Unsupported(_)));

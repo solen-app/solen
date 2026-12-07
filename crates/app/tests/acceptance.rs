@@ -123,6 +123,7 @@ impl Rig {
                 .install_plugin(
                     &plugin_id,
                     InstallFrom::Repo {
+                        repository: None,
                         id: plugin_id.clone(),
                         channel: None,
                     },

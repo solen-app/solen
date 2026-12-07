@@ -22,10 +22,14 @@ use tokio::task::JoinHandle;
 use super::{Event, Handle, PROGRESS_INTERVAL, Shared, lock};
 use crate::plugins::{
     Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
-    PluginOffer, PluginSource, PluginState, PluginUrlMatch, SettingValue, SiteChoice,
+    PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
+    SettingValue, SiteChoice, parse_github_repository, validate_repository,
 };
-use crate::store::{self, PluginRow, RowState, Slot};
+use crate::store::{self, PluginRepoRow, PluginRow, RowState, Slot};
 use crate::{Error, Settings};
+
+/// 用户最多可额外添加多少个第三方插件仓库。
+const MAX_PLUGIN_REPOS: usize = 32;
 
 /// 单次解析或快速查询的最长等待时间：YouTube 首次需拉取播放器并解挑战，慢速代理下约半分钟。
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -51,8 +55,11 @@ pub struct PluginConfig {
     pub bundle: Option<Bundle>,
     /// 插件仓库（`<所有者>/<仓库>`），装在存储里记作来源
     pub repository: String,
-    /// 它的索引的地址（见 [`Index::url`]）
+    /// 默认仓库索引的地址（见 [`Index::url`]）
     pub index: Url,
+    /// 可选的第三方仓库索引基地址（仅测试用，设为 `http://127.0.0.1:<port>/` 时，第三方仓库 `owner/repo`
+    /// 映射到 `<base>/<owner>/<repo>/index.json`）；生产环境为 None，一律走 GitHub 固定 `index` Release
+    pub repo_index_base: Option<Url>,
     /// 从 GitHub 地址装时用的接口与源码包的地址
     pub github: GitHub,
     /// 0.5.x 的组件目录（见 `crate::legacy`）；没有时为 None
@@ -90,6 +97,7 @@ impl PluginConfig {
             bundle,
             repository: DEFAULT_REPOSITORY.to_owned(),
             index: Index::url(DEFAULT_REPOSITORY).expect("默认仓库的写法合规"),
+            repo_index_base: None,
             github: GitHub::official(),
             legacy: None,
             update_every: Some(PluginConfig::UPDATE_EVERY),
@@ -103,6 +111,7 @@ impl PluginConfig {
             bundle: None,
             repository: DEFAULT_REPOSITORY.to_owned(),
             index: Url::parse("http://127.0.0.1:9/index.json").expect("写死的地址"),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").expect("写死的地址"),
                 archive: Url::parse("http://127.0.0.1:9/").expect("写死的地址"),
@@ -121,8 +130,14 @@ pub(super) struct IndexView {
 }
 
 impl IndexView {
-    fn build(body: &[u8]) -> Result<IndexView, Error> {
+    fn build(body: &[u8], expected_repo: &str) -> Result<IndexView, Error> {
         let index = Index::parse(body).map_err(|error| Error::PluginIndex(error.0))?;
+        if !index.repository.eq_ignore_ascii_case(expected_repo) {
+            return Err(Error::PluginIndex(format!(
+                "索引声明的仓库为 {}，与目标仓库 {expected_repo} 不符",
+                index.repository
+            )));
+        }
         let mut suggest = Vec::with_capacity(index.plugins.len());
         for listing in &index.plugins {
             let claims = PluginClaims {
@@ -202,12 +217,15 @@ impl Entry {
     }
 }
 
-/// 各插件、重合主机的记录、认领索引与取到的仓库索引。
+/// 各插件、重合主机的记录、认领索引与各仓库的索引缓存。
 struct Registry {
     entries: BTreeMap<String, Entry>,
     sites: BTreeMap<String, String>,
     claims: Arc<ClaimIndex>,
-    index: Option<(Instant, Arc<IndexView>)>,
+    /// 已配置的插件仓库：第一项永远为内置默认仓库，后续按添加顺序排列
+    repos: Vec<PluginRepo>,
+    /// 各仓库的索引缓存，键为小写仓库名（见 [`repo_key`]）
+    indexes: BTreeMap<String, (Instant, Arc<IndexView>)>,
     /// 正在异步清理磁盘目录的已卸载插件：同一编号再次安装或换版本前须等它删完
     removing: BTreeMap<String, watch::Receiver<bool>>,
 }
@@ -294,15 +312,12 @@ impl Registry {
         Ok((sites, index))
     }
 
-    /// 照手里已有的仓库索引重算各插件的 `update`，返回这一项变了的插件编号。
+    /// 照手里已有的各仓库索引重算各插件的 `update`，返回这一项变了的插件编号。
     fn refresh_updates(&mut self) -> Vec<String> {
-        let Some((_, view)) = self.index.clone() else {
-            return Vec::new();
-        };
         let mut changed = Vec::new();
         let ids: Vec<String> = self.entries.keys().cloned().collect();
         for id in ids {
-            let update = available(self, &id, &view.index);
+            let update = available(self, &id);
             let entry = self.entries.get_mut(&id).expect("刚列出的编号");
             if entry.update != update {
                 entry.update = update;
@@ -311,6 +326,25 @@ impl Registry {
         }
         changed
     }
+
+    /// 查找已配置的仓库（不区分 ASCII 大小写）。
+    fn find_repo(&self, repository: &str) -> Option<&PluginRepo> {
+        self.repos
+            .iter()
+            .find(|repo| repo.repository.eq_ignore_ascii_case(repository))
+    }
+
+    /// 取得仓库 `repository` 已缓存的索引视图。
+    fn cached_index(&self, repository: &str) -> Option<Arc<IndexView>> {
+        self.indexes
+            .get(&repo_key(repository))
+            .map(|(_, view)| view.clone())
+    }
+}
+
+/// 仓库名的规范化比较键（GitHub 仓库名不区分 ASCII 大小写）。
+fn repo_key(repository: &str) -> String {
+    repository.to_ascii_lowercase()
 }
 
 /// 插件的状态与排程（见模块说明）。
@@ -318,6 +352,7 @@ pub(super) struct Plugins {
     home: Home,
     repository: String,
     index_url: Url,
+    repo_index_base: Option<Url>,
     github: GitHub,
     pub(super) legacy: Option<PathBuf>,
     pub(super) update_every: Option<Duration>,
@@ -326,8 +361,8 @@ pub(super) struct Plugins {
     job_ids: AtomicU64,
     /// 任何插件的状态或记录变了即加一：等着装好的准备看它
     changes: watch::Sender<u64>,
-    /// 取索引同时只取一次
-    fetching: tokio::sync::Mutex<()>,
+    /// 每个仓库各自的索引拉取单飞锁：同一仓库不重复发请求，不同仓库可并发拉取
+    fetching: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 清扫时独占，装与换版本的整个过程共享：清扫不会删掉在装的
     sweeping: tokio::sync::RwLock<()>,
     /// 按地址缓存已取回的插件 README 原文
@@ -335,12 +370,13 @@ pub(super) struct Plugins {
 }
 
 impl Plugins {
-    /// 照存储里的记录 `rows`（已定下 0.5.x 带来的那条）与重合主机的记录 `sites` 建：读出装着的各插件的定义，建进程
-    /// 管理器与认领索引。读不出的记为坏了。
+    /// 照存储里的记录 `rows`（已定下 0.5.x 带来的那条）、重合主机的记录 `sites` 与已添加的第三方仓库 `extra_repos` 建：
+    /// 读出装着的各插件的定义，建进程管理器与认领索引。读不出的记为坏了。
     pub(super) fn new(
         config: PluginConfig,
         rows: Vec<PluginRow>,
         sites: BTreeMap<String, String>,
+        extra_repos: Vec<PluginRepoRow>,
     ) -> Result<Plugins, Error> {
         let home = Home::new(config.root, config.bundle);
         let mut entries = BTreeMap::new();
@@ -374,11 +410,29 @@ impl Plugins {
                 },
             );
         }
+        let mut repos = vec![PluginRepo {
+            repository: config.repository.clone(),
+            builtin: true,
+            added_at: 0,
+        }];
+        for row in extra_repos {
+            if !repos
+                .iter()
+                .any(|existing| existing.repository.eq_ignore_ascii_case(&row.repository))
+            {
+                repos.push(PluginRepo {
+                    repository: row.repository,
+                    builtin: false,
+                    added_at: row.added_at,
+                });
+            }
+        }
         let mut registry = Registry {
             entries,
             sites,
             claims: Arc::new(ClaimIndex::empty()),
-            index: None,
+            repos,
+            indexes: BTreeMap::new(),
             removing: BTreeMap::new(),
         };
         let claims = registry.claims_of(None);
@@ -390,16 +444,41 @@ impl Plugins {
             home,
             repository: config.repository,
             index_url: config.index,
+            repo_index_base: config.repo_index_base,
             github: config.github,
             legacy: config.legacy,
             update_every: config.update_every,
             registry: Mutex::new(registry),
             job_ids: AtomicU64::new(1),
             changes: watch::Sender::new(0),
-            fetching: tokio::sync::Mutex::new(()),
+            fetching: Mutex::new(BTreeMap::new()),
             sweeping: tokio::sync::RwLock::new(()),
             readmes: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// 仓库 `repository` 的 `index.json` 下载地址。
+    fn index_url_of(&self, repository: &str) -> Result<Url, Error> {
+        if repository.eq_ignore_ascii_case(&self.repository) {
+            return Ok(self.index_url.clone());
+        }
+        if let Some(base) = &self.repo_index_base {
+            return base
+                .join(&format!("{repository}/index.json"))
+                .map_err(|error| {
+                    Error::InvalidInput(format!("仓库 {repository} 地址无效：{error}"))
+                });
+        }
+        Index::url(repository)
+            .ok_or_else(|| Error::InvalidInput(format!("GitHub 仓库 {repository:?} 不合法")))
+    }
+
+    /// 返回指定仓库的索引拉取单飞锁。
+    fn fetch_lock(&self, repository: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.fetching)
+            .entry(repo_key(repository))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// 本机是否带了插件运行时。
@@ -615,53 +694,120 @@ impl Shared {
         self.events.send(Event::Plugin { id: id.to_owned() });
     }
 
-    /// 仓库的索引：`fresh` 之内取到过的照用，否则取一次（同时要的只取一次）。取不到时报 [`Error::PluginIndex`]，不拿
-    /// 之前的充数。
-    pub(super) async fn plugin_index(
+    /// 仓库列表发生了增删：发 [`Event::PluginReposChanged`]。
+    fn plugin_repos_changed(&self) {
+        self.plugins.bump();
+        self.events.send(Event::PluginReposChanged);
+    }
+
+    /// 定位已配置的仓库名（`repository` 为 None 时取内置默认仓库，否则须在已添加列表中，不区分 ASCII 大小写）。
+    fn resolve_configured_repo(&self, repository: Option<&str>) -> Result<PluginRepo, Error> {
+        let registry = lock(&self.plugins.registry);
+        match repository {
+            None => Ok(registry.repos[0].clone()),
+            Some(raw) => registry
+                .find_repo(raw)
+                .cloned()
+                .ok_or_else(|| Error::InvalidInput(format!("尚未添加插件仓库 {raw}"))),
+        }
+    }
+
+    /// 单个仓库 `repository`（须已配置）的索引：`fresh` 之内取到过的照用，否则取一次（同一仓库同时要的只取一次）。
+    /// 取不到时报 [`Error::PluginIndex`]，不拿之前的充数。
+    pub(super) async fn plugin_repo_index(
         self: &Arc<Self>,
+        repository: Option<&str>,
         fresh: Duration,
-    ) -> Result<Arc<IndexView>, Error> {
+    ) -> Result<(PluginRepo, Arc<IndexView>), Error> {
+        let repo = self.resolve_configured_repo(repository)?;
+        let key = repo_key(&repo.repository);
         let asked = Instant::now();
         let cached = |at_least: Option<Instant>| {
             lock(&self.plugins.registry)
-                .index
-                .as_ref()
+                .indexes
+                .get(&key)
                 .filter(|(at, _)| {
                     at.elapsed() < fresh || at_least.is_some_and(|since| *at >= since)
                 })
                 .map(|(_, view)| view.clone())
         };
         if let Some(view) = cached(None) {
-            return Ok(view);
+            return Ok((repo, view));
         }
-        let _one = self.plugins.fetching.lock().await;
+        let fetch_lock = self.plugins.fetch_lock(&repo.repository);
+        let _one = fetch_lock.lock().await;
         // 等着的时候别处取到了
         if let Some(view) = cached(Some(asked)) {
-            return Ok(view);
+            return Ok((repo, view));
         }
-        let mut source = Source::new(self.plugins.index_url.clone());
+        let view = self.fetch_and_parse_index(&repo.repository).await?;
+        let changed: Vec<String> = {
+            let mut registry = lock(&self.plugins.registry);
+            if registry.find_repo(&repo.repository).is_some() {
+                registry.indexes.insert(key, (Instant::now(), view.clone()));
+                registry.refresh_updates()
+            } else {
+                Vec::new()
+            }
+        };
+        for id in changed {
+            self.plugin_changed(&id);
+        }
+        Ok((repo, view))
+    }
+
+    /// 联网拉取并解析校验仓库 `repository` 的 `index.json`（不写入缓存，供普通拉取与添加仓库校验共用）。
+    async fn fetch_and_parse_index(
+        self: &Arc<Self>,
+        repository: &str,
+    ) -> Result<Arc<IndexView>, Error> {
+        let url = self.plugins.index_url_of(repository)?;
+        let mut source = Source::new(url);
         source.http.proxy = self.settings()?.proxy;
         let fetched = self
             .engine
             .fetch(&source, INDEX_LIMIT)
             .await
             .map_err(|error| Error::PluginIndex(error.to_string()))?;
-        let view = match tokio::task::spawn_blocking(move || IndexView::build(&fetched.body)).await
-        {
-            Ok(result) => result?,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => return Err(Error::Closed),
-        };
-        let view = Arc::new(view);
-        let changed: Vec<String> = {
-            let mut registry = lock(&self.plugins.registry);
-            registry.index = Some((Instant::now(), view.clone()));
-            registry.refresh_updates()
-        };
-        for id in changed {
-            self.plugin_changed(&id);
+        let expected = repository.to_owned();
+        let view =
+            match tokio::task::spawn_blocking(move || IndexView::build(&fetched.body, &expected))
+                .await
+            {
+                Ok(result) => result?,
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(_) => return Err(Error::Closed),
+            };
+        Ok(Arc::new(view))
+    }
+
+    /// 并发拉取所有已配置仓库的索引（各自独立缓存与单飞，单个失败不影响其余仓库），返回结果保持仓库顺序。
+    pub(super) async fn plugin_indexes(
+        self: &Arc<Self>,
+        fresh: Duration,
+    ) -> Vec<(PluginRepo, Result<Arc<IndexView>, String>)> {
+        let repos: Vec<PluginRepo> = lock(&self.plugins.registry).repos.clone();
+        let mut handles = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let shared = self.clone();
+            handles.push(tokio::spawn(async move {
+                let res = shared
+                    .plugin_repo_index(Some(&repo.repository), fresh)
+                    .await
+                    .map(|(_, view)| view)
+                    .map_err(|error| error.to_string());
+                (repo, res)
+            }));
         }
-        Ok(view)
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.await {
+                Ok(item) => out.push(item),
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(_) => break,
+            }
+        }
+        out
     }
 
     /// 查已装插件的认领（见 [`Claim`]）：只在命中标了 `ask` 的条目时问一次那个插件的进程（不联网）。
@@ -703,13 +849,10 @@ impl Shared {
         }
     }
 
-    /// 已装的都不认的网址照仓库的索引找该装哪个（见 [`Suggest`]）：索引里的各插件（装着、读得出的除外）按索引的先后
-    /// 找第一个认的。
+    /// 已装的都不认的网址照已配置的各仓库索引（默认仓库优先，其次按添加先后）找该装哪个（见 [`Suggest`]）：
+    /// 各仓库索引里的插件（装着、读得出的除外）按顺序找第一个认的；单个仓库取不到不影响其余仓库。
     pub(super) async fn suggest(self: &Arc<Self>, url: &Url) -> Suggest {
-        let view = match self.plugin_index(INDEX_FRESH).await {
-            Ok(view) => view,
-            Err(error) => return Suggest::Unknown(error.to_string()),
-        };
+        let fetched = self.plugin_indexes(INDEX_FRESH).await;
         let skip: BTreeSet<String> = {
             let registry = lock(&self.plugins.registry);
             registry
@@ -719,14 +862,37 @@ impl Shared {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
-        suggestion(&view, url, &skip).map_or(Suggest::Nobody, |found| match found {
-            Found::Drm => Suggest::Drm,
-            Found::Plugin(id) => Suggest::Plugin(self.listing_offer(&view, &id)),
-        })
+        let mut any_ok = false;
+        let mut first_err: Option<String> = None;
+        for (repo, result) in fetched {
+            match result {
+                Ok(view) => {
+                    any_ok = true;
+                    if let Some(found) = suggestion(&view, url, &skip) {
+                        return match found {
+                            Found::Drm => Suggest::Drm,
+                            Found::Plugin(id) => {
+                                Suggest::Plugin(self.listing_offer(&repo.repository, &view, &id))
+                            }
+                        };
+                    }
+                }
+                Err(reason) => {
+                    if first_err.is_none() {
+                        first_err = Some(reason);
+                    }
+                }
+            }
+        }
+        if any_ok {
+            Suggest::Nobody
+        } else {
+            Suggest::Unknown(first_err.unwrap_or_else(|| "没有可用的插件仓库".to_owned()))
+        }
     }
 
     /// 索引里的插件 `id` 停下等装时的可选项，状态照它此刻的。
-    fn listing_offer(&self, view: &IndexView, id: &str) -> PluginOffer {
+    fn listing_offer(&self, repository: &str, view: &IndexView, id: &str) -> PluginOffer {
         let listing = view.index.get(id).expect("找到的插件在索引里");
         let release = listing.release(&listing.default_channel);
         let wheels = release
@@ -741,7 +907,7 @@ impl Shared {
             id: id.to_owned(),
             name: listing.name.clone(),
             version: release.map(|release| release.version.clone()),
-            repository: Some(view.index.repository.clone()),
+            repository: Some(repository.to_owned()),
             permissions: listing.permissions.clone(),
             isolation: Isolation::of(&listing.permissions),
             follow: listing.follow.clone(),
@@ -817,6 +983,7 @@ impl Shared {
     /// 任务里对尚未安装或上次没装成的仓库插件点「安装并继续」：确认 `permissions`，已在装或已装好的不再重开。
     pub(super) fn start_repo_install(
         self: &Arc<Self>,
+        repository: Option<String>,
         id: &str,
         permissions: Vec<Permission>,
     ) -> Result<(), Error> {
@@ -830,6 +997,7 @@ impl Shared {
         }
         let job = Job::Install {
             from: InstallFrom::Repo {
+                repository,
                 id: id.to_owned(),
                 channel: None,
             },
@@ -858,6 +1026,7 @@ impl Shared {
         };
         let job = Job::Install {
             from: from.unwrap_or_else(|| InstallFrom::Repo {
+                repository: None,
                 id: id.to_owned(),
                 channel: None,
             }),
@@ -891,26 +1060,17 @@ impl Shared {
         if disabled {
             return Err(self.plugins.unavailable_reason(id));
         }
-        let job = if has_installed {
-            Job::Install {
-                from: source.map(|src| from_source(id, &src)).unwrap_or_else(|| {
-                    InstallFrom::Repo {
-                        id: id.to_owned(),
-                        channel: None,
-                    }
-                }),
-                accept: Accept::default(),
-                again: true,
-            }
-        } else {
-            Job::Install {
-                from: InstallFrom::Repo {
-                    id: id.to_owned(),
-                    channel: None,
-                },
-                accept: Accept::default(),
-                again: false,
-            }
+        let from = source
+            .map(|src| from_source(id, &src))
+            .unwrap_or_else(|| InstallFrom::Repo {
+                repository: None,
+                id: id.to_owned(),
+                channel: None,
+            });
+        let job = Job::Install {
+            from,
+            accept: Accept::default(),
+            again: has_installed,
         };
         match self.start_job(id, job) {
             Ok(()) | Err(Error::PluginBusy(_)) => {}
@@ -1088,9 +1248,13 @@ impl Shared {
             proxy: self.settings()?.proxy,
         };
         let (staged, source, commit) = match &from {
-            InstallFrom::Repo { id: _, channel } => {
-                let view = tokio::select! {
-                    result = self.plugin_index(INDEX_FRESH) => result?,
+            InstallFrom::Repo {
+                repository,
+                id: _,
+                channel,
+            } => {
+                let (repo, view) = tokio::select! {
+                    result = self.plugin_repo_index(repository.as_deref(), INDEX_FRESH) => result?,
                     () = cancel.cancelled() => return Err(InstallError::Cancelled.into()),
                 };
                 let listing = view
@@ -1099,7 +1263,7 @@ impl Shared {
                     .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?;
                 let channel = channel
                     .clone()
-                    .or_else(|| self.repo_channel(id))
+                    .or_else(|| self.repo_channel(id, &repo.repository))
                     .unwrap_or_else(|| listing.default_channel.clone());
                 let release = listing
                     .release(&channel)
@@ -1131,7 +1295,7 @@ impl Shared {
                     .into());
                 }
                 let source = PluginSource::Repo {
-                    repository: self.plugins.repository.clone(),
+                    repository: repo.repository,
                     channel,
                 };
                 (staged, source, Some(release.commit.clone()))
@@ -1238,12 +1402,15 @@ impl Shared {
         committed
     }
 
-    /// 已装的插件 `id` 从仓库装时在用的渠道。
-    fn repo_channel(&self, id: &str) -> Option<String> {
+    /// 已装的插件 `id` 从同一仓库 `repository` 装时在用的渠道。
+    fn repo_channel(&self, id: &str, repository: &str) -> Option<String> {
         let registry = lock(&self.plugins.registry);
         match &registry.entries.get(id)?.row.as_ref()?.source {
-            PluginSource::Repo { channel, .. } => Some(channel.clone()),
-            PluginSource::GitHub { .. } | PluginSource::Local { .. } => None,
+            PluginSource::Repo {
+                repository: installed_repo,
+                channel,
+            } if installed_repo.eq_ignore_ascii_case(repository) => Some(channel.clone()),
+            _ => None,
         }
     }
 
@@ -1564,26 +1731,20 @@ impl Shared {
             };
             self.plugins.home.sweep(keep, digests).await;
         }
-        let pending: Vec<String> = {
+        let pending: Vec<(String, PluginSource)> = {
             let registry = lock(&self.plugins.registry);
             registry
                 .entries
                 .iter()
-                .filter(|(_, entry)| {
-                    entry
-                        .row
-                        .as_ref()
-                        .is_some_and(|row| row.state == RowState::Pending)
+                .filter_map(|(id, entry)| {
+                    let row = entry.row.as_ref()?;
+                    (row.state == RowState::Pending).then(|| (id.clone(), row.source.clone()))
                 })
-                .map(|(id, _)| id.clone())
                 .collect()
         };
-        for id in pending {
+        for (id, source) in pending {
             let job = Job::Install {
-                from: InstallFrom::Repo {
-                    id: id.clone(),
-                    channel: None,
-                },
+                from: from_source(&id, &source),
                 accept: Accept::default(),
                 again: false,
             };
@@ -1595,31 +1756,56 @@ impl Shared {
         }
     }
 
-    /// 查一次各插件的新版（取索引，见 [`available`]），自动更新开着、不用确认的随即装上。
+    /// 查一次各已配置仓库里插件的新版（见 [`available`]），自动更新开着、不用确认的随即装上。
+    /// 只要有至少一个仓库拉取成功，继续处理其下待更新插件；全部仓库都拉取失败时返回第一个错误。
     async fn check_updates(self: &Arc<Self>, fresh: Duration) -> Result<(), Error> {
-        self.plugin_index(fresh).await?;
-        let due: Vec<String> = {
+        let fetched = self.plugin_indexes(fresh).await;
+        let any_ok = fetched.iter().any(|(_, result)| result.is_ok());
+        if !any_ok {
+            let reason = fetched
+                .into_iter()
+                .find_map(|(_, result)| result.err())
+                .unwrap_or_else(|| "没有可用的插件仓库".to_owned());
+            return Err(Error::PluginIndex(reason));
+        }
+        self.start_due_updates(None)
+    }
+
+    /// 仅为单个插件 `id` 刷新其来源仓库的索引并检查是否需要自动更新。
+    async fn check_updates_for_repo(
+        self: &Arc<Self>,
+        repository: &str,
+        id: &str,
+        fresh: Duration,
+    ) -> Result<(), Error> {
+        self.plugin_repo_index(Some(repository), fresh).await?;
+        self.start_due_updates(Some(id))
+    }
+
+    fn start_due_updates(self: &Arc<Self>, only_id: Option<&str>) -> Result<(), Error> {
+        let due: Vec<(String, PluginSource)> = {
             let registry = lock(&self.plugins.registry);
             registry
                 .entries
                 .iter()
-                .filter(|(_, entry)| {
-                    entry.job.is_none()
-                        && entry.row.as_ref().is_some_and(|row| row.auto_update)
+                .filter_map(|(id, entry)| {
+                    if only_id.is_some_and(|target| target != id) {
+                        return None;
+                    }
+                    let row = entry.row.as_ref()?;
+                    let ready = entry.job.is_none()
+                        && row.auto_update
                         && entry
                             .update
                             .as_ref()
-                            .is_some_and(|update| !update.confirm && !update.skipped)
+                            .is_some_and(|update| !update.confirm && !update.skipped);
+                    ready.then(|| (id.clone(), row.source.clone()))
                 })
-                .map(|(id, _)| id.clone())
                 .collect()
         };
-        for id in due {
+        for (id, source) in due {
             let job = Job::Install {
-                from: InstallFrom::Repo {
-                    id: id.clone(),
-                    channel: None,
-                },
+                from: from_source(&id, &source),
                 accept: Accept::default(),
                 again: false,
             };
@@ -1639,20 +1825,26 @@ impl Shared {
         using: &Arc<Runner>,
     ) -> (Option<Arc<Runner>>, crate::web::Freshness) {
         use crate::web::Freshness;
-        let auto = {
+        let auto_repo = {
             let registry = lock(&self.plugins.registry);
             registry
                 .entries
                 .get(id)
                 .and_then(|entry| entry.row.as_ref())
-                .is_some_and(|row| {
-                    row.auto_update && matches!(row.source, PluginSource::Repo { .. })
+                .and_then(|row| match &row.source {
+                    PluginSource::Repo { repository, .. } if row.auto_update => {
+                        Some(repository.clone())
+                    }
+                    _ => None,
                 })
         };
-        if !auto {
+        let Some(repository) = auto_repo else {
             return (None, Freshness::Unknown("插件没有开自动更新".to_owned()));
-        }
-        if let Err(error) = self.check_updates(Duration::ZERO).await {
+        };
+        if let Err(error) = self
+            .check_updates_for_repo(&repository, id, Duration::ZERO)
+            .await
+        {
             return (None, Freshness::Unknown(format!("检查更新失败：{error}")));
         }
         let mut changes = self.plugins.changes();
@@ -1782,15 +1974,20 @@ impl Shared {
     }
 }
 
-/// 照索引 `index` 算插件 `id` 渠道上的新版：只对从仓库装、装好了的；版本与在用的不同即算。
-fn available(registry: &Registry, id: &str, index: &Index) -> Option<Available> {
+/// 照来源仓库的已缓存索引算插件 `id` 渠道上的新版：只对从已配置仓库装、装好了的；版本与在用的不同即算。
+fn available(registry: &Registry, id: &str) -> Option<Available> {
     let entry = registry.entries.get(id)?;
     let row = entry.row.as_ref()?;
     let installed = row.installed.as_ref()?;
-    let PluginSource::Repo { channel, .. } = &row.source else {
+    let PluginSource::Repo {
+        repository,
+        channel,
+    } = &row.source
+    else {
         return None;
     };
-    let listing = index.get(id)?;
+    let view = registry.cached_index(repository)?;
+    let listing = view.index.get(id)?;
     let release = listing.release(channel)?;
     if release.version == installed.version {
         return None;
@@ -1846,7 +2043,11 @@ fn suggestion(view: &IndexView, url: &Url, skip: &BTreeSet<String>) -> Option<Fo
 /// 装过的来源 `source` 再装（更新、重装）时从哪取。
 fn from_source(id: &str, source: &PluginSource) -> InstallFrom {
     match source {
-        PluginSource::Repo { channel, .. } => InstallFrom::Repo {
+        PluginSource::Repo {
+            repository,
+            channel,
+        } => InstallFrom::Repo {
+            repository: Some(repository.clone()),
             id: id.to_owned(),
             channel: Some(channel.clone()),
         },
@@ -1931,16 +2132,129 @@ impl Handle {
             .collect()
     }
 
-    /// 插件仓库的索引：一小时之内取到过的照用（`refresh` 时总是重取）。取不到时报 [`Error::PluginIndex`]。
+    /// 已配置的全部插件仓库（第一项永远为内置默认官方仓库，其余按添加顺序排列）。
+    pub fn plugin_repos(&self) -> Vec<PluginRepo> {
+        lock(&self.shared.plugins.registry).repos.clone()
+    }
+
+    /// 默认插件仓库的索引：一小时之内取到过的照用（`refresh` 时总是重取）。取不到时报 [`Error::PluginIndex`]。
     pub fn plugin_index(&self, refresh: bool) -> JoinHandle<Result<Index, Error>> {
+        self.plugin_repo_index(None, refresh)
+    }
+
+    /// 指定已配置插件仓库的索引（`repository` 为 None 时取默认仓库）；一小时之内取到过的照用（`refresh` 时重取）。
+    pub fn plugin_repo_index(
+        &self,
+        repository: Option<String>,
+        refresh: bool,
+    ) -> JoinHandle<Result<Index, Error>> {
         let shared = self.shared.clone();
         let fresh = if refresh { Duration::ZERO } else { INDEX_FRESH };
         self.runtime().spawn(async move {
             shared
-                .plugin_index(fresh)
+                .plugin_repo_index(repository.as_deref(), fresh)
                 .await
-                .map(|view| view.index.clone())
+                .map(|(_, view)| view.index.clone())
         })
+    }
+
+    /// 并发拉取所有已配置插件仓库的索引，单个仓库失败不影响其余仓库。
+    pub fn plugin_indexes(&self, refresh: bool) -> JoinHandle<Vec<RepoIndex>> {
+        let shared = self.shared.clone();
+        let fresh = if refresh { Duration::ZERO } else { INDEX_FRESH };
+        self.runtime().spawn(async move {
+            shared
+                .plugin_indexes(fresh)
+                .await
+                .into_iter()
+                .map(|(repo, res)| RepoIndex {
+                    repo,
+                    result: res.map(|view| view.index.clone()),
+                })
+                .collect()
+        })
+    }
+
+    /// 添加一个第三方插件仓库（支持 `<所有者>/<仓库>` 或 `https://github.com/<所有者>/<仓库>`）：先联网拉取并校验
+    /// 它的 `index.json`，校验通过后写入存储并缓存索引，发出 [`Event::PluginReposChanged`]。
+    pub fn add_plugin_repo(&self, raw: &str) -> JoinHandle<Result<(PluginRepo, Index), Error>> {
+        let shared = self.shared.clone();
+        let raw = raw.to_owned();
+        self.runtime().spawn(async move {
+            let repo_name = parse_github_repository(&raw)?;
+            {
+                let registry = lock(&shared.plugins.registry);
+                if registry.find_repo(&repo_name).is_some() {
+                    return Err(Error::InvalidInput(format!("插件仓库 {repo_name} 已添加")));
+                }
+                let extra_count = registry.repos.iter().filter(|r| !r.builtin).count();
+                if extra_count >= MAX_PLUGIN_REPOS {
+                    return Err(Error::InvalidInput(format!(
+                        "最多可添加 {MAX_PLUGIN_REPOS} 个第三方插件仓库"
+                    )));
+                }
+            }
+            let view = shared.fetch_and_parse_index(&repo_name).await?;
+            let added_at = now();
+            let entry = PluginRepo {
+                repository: repo_name.clone(),
+                builtin: false,
+                added_at,
+            };
+            let changed: Vec<String> = {
+                let mut store = lock(&shared.store);
+                let mut registry = lock(&shared.plugins.registry);
+                if registry.find_repo(&repo_name).is_some() {
+                    return Err(Error::InvalidInput(format!("插件仓库 {repo_name} 已添加")));
+                }
+                let extra_count = registry.repos.iter().filter(|r| !r.builtin).count();
+                if extra_count >= MAX_PLUGIN_REPOS {
+                    return Err(Error::InvalidInput(format!(
+                        "最多可添加 {MAX_PLUGIN_REPOS} 个第三方插件仓库"
+                    )));
+                }
+                shared.write_in(&mut store, |tx| {
+                    store::add_plugin_repo(tx, &repo_name, added_at)
+                })?;
+                registry.repos.push(entry.clone());
+                registry
+                    .indexes
+                    .insert(repo_key(&repo_name), (Instant::now(), view.clone()));
+                registry.refresh_updates()
+            };
+            shared.plugin_repos_changed();
+            for id in changed {
+                shared.plugin_changed(&id);
+            }
+            Ok((entry, view.index.clone()))
+        })
+    }
+
+    /// 移除一个已添加的第三方插件仓库（内置默认仓库不可移除）；从该仓库已安装的插件保留在本地照常运行，不再检查更新。
+    pub fn remove_plugin_repo(&self, repository: &str) -> Result<(), Error> {
+        let repo_name = parse_github_repository(repository)?;
+        if repo_name.eq_ignore_ascii_case(&self.shared.plugins.repository) {
+            return Err(Error::InvalidInput("默认官方插件仓库不可移除".to_owned()));
+        }
+        let changed: Vec<String> = {
+            let mut store = lock(&self.shared.store);
+            let mut registry = lock(&self.shared.plugins.registry);
+            if registry.find_repo(&repo_name).is_none() {
+                return Err(Error::InvalidInput(format!("尚未添加插件仓库 {repo_name}")));
+            }
+            self.shared
+                .write_in(&mut store, |tx| store::remove_plugin_repo(tx, &repo_name))?;
+            registry
+                .repos
+                .retain(|r| !r.repository.eq_ignore_ascii_case(&repo_name));
+            registry.indexes.remove(&repo_key(&repo_name));
+            registry.refresh_updates()
+        };
+        self.shared.plugin_repos_changed();
+        for id in changed {
+            self.shared.plugin_changed(&id);
+        }
+        Ok(())
     }
 
     /// 装插件之前要用户确认的（见 [`Inspection`]）：仓库的照索引；GitHub 与本地目录的要先取来包、读清单（不装
@@ -2091,11 +2405,16 @@ impl Handle {
         check_identifier(channel, "渠道名")?;
         let known = {
             let registry = lock(&self.shared.plugins.registry);
-            registry
-                .index
-                .as_ref()
-                .and_then(|(_, view)| view.index.get(id))
-                .map(|listing| listing.channels.contains_key(channel))
+            let repo =
+                registry
+                    .entries
+                    .get(id)
+                    .and_then(|entry| match &entry.row.as_ref()?.source {
+                        PluginSource::Repo { repository, .. } => Some(repository.as_str()),
+                        _ => None,
+                    });
+            repo.and_then(|repo| registry.cached_index(repo))
+                .and_then(|view| view.index.get(id).map(|l| l.channels.contains_key(channel)))
         };
         if known == Some(false) {
             return Err(Error::InvalidInput(format!("插件 {id} 没有渠道 {channel}")));
@@ -2240,7 +2559,7 @@ impl Handle {
         self.shared.plugins.can_install_for_task(id)
     }
 
-    /// 网址 `url` 有插件认领、不是 DRM（不起进程）：已启用的插件的认领，或手里已有的仓库索引里没装的插件的（不为它去
+    /// 网址 `url` 有插件认领、不是 DRM（不起进程）：已启用的插件的认领，或手里已有的各仓库索引里没装的插件的（不为它去
     /// 取索引）。给剪贴板的提示用。
     pub fn is_claimed(&self, url: &Url) -> bool {
         let plugins = &self.shared.plugins;
@@ -2248,38 +2567,58 @@ impl Handle {
             return true;
         }
         let registry = lock(&plugins.registry);
-        let Some((_, view)) = &registry.index else {
-            return false;
-        };
         let skip: BTreeSet<String> = registry
             .entries
             .iter()
             .filter(|(_, entry)| entry.plugin.is_some())
             .map(|(id, _)| id.clone())
             .collect();
-        matches!(suggestion(view, url, &skip), Some(Found::Plugin(_)))
+        for repo in &registry.repos {
+            let Some(view) = registry.cached_index(&repo.repository) else {
+                continue;
+            };
+            match suggestion(&view, url, &skip) {
+                Some(Found::Plugin(_)) => return true,
+                Some(Found::Drm) => return false,
+                None => {}
+            }
+        }
+        false
     }
 
-    /// 列出认领网址 `url` 的已启用插件与仓库索引插件（不起进程，不触发联网取索引；供插件页按网址搜索用）。
+    /// 列出认领网址 `url` 的已启用插件与各仓库索引插件（不起进程，不触发联网取索引；供插件页按网址搜索用）。
     pub fn match_plugins(&self, url: &Url) -> PluginUrlMatch {
         let plugins = &self.shared.plugins;
         let (installed, mut drm) = plugins.claims().matching_plugins_sync(url);
-        let mut repo = Vec::new();
+        let mut repo_ids = Vec::new();
+        let mut repo_plugins = Vec::new();
         let registry = lock(&plugins.registry);
-        if let Some((_, view)) = &registry.index {
+        for repo in &registry.repos {
+            let Some(view) = registry.cached_index(&repo.repository) else {
+                continue;
+            };
             for (id, index) in &view.suggest {
                 let (hits, hit_drm) = index.matching_plugins_sync(url);
                 if hit_drm {
                     drm = true;
                 }
-                if !hits.is_empty() && !installed.iter().any(|existing| existing == id) {
-                    repo.push(id.clone());
+                if !hits.is_empty() {
+                    repo_plugins.push(RepoPluginMatch {
+                        repository: repo.repository.clone(),
+                        id: id.clone(),
+                    });
+                    if !installed.iter().any(|existing| existing == id)
+                        && !repo_ids.iter().any(|existing| existing == id)
+                    {
+                        repo_ids.push(id.clone());
+                    }
                 }
             }
         }
         PluginUrlMatch {
             installed,
-            repo,
+            repo: repo_ids,
+            repo_plugins,
             drm,
         }
     }
@@ -2403,16 +2742,22 @@ impl Shared {
                 .map(|slot| slot.version.clone())
         };
         let (mut inspection, rules) = match &from {
-            InstallFrom::Repo { id, channel } => {
+            InstallFrom::Repo {
+                repository,
+                id,
+                channel,
+            } => {
                 let installed = installed_of(id);
-                let view = self.plugin_index(INDEX_FRESH).await?;
+                let (repo, view) = self
+                    .plugin_repo_index(repository.as_deref(), INDEX_FRESH)
+                    .await?;
                 let listing = view
                     .index
                     .get(id)
                     .ok_or_else(|| Error::PluginNotFound(id.clone()))?;
                 let channel = channel
                     .clone()
-                    .or_else(|| self.repo_channel(id))
+                    .or_else(|| self.repo_channel(id, &repo.repository))
                     .unwrap_or_else(|| listing.default_channel.clone());
                 let release = listing
                     .release(&channel)
@@ -2424,7 +2769,7 @@ impl Shared {
                     author: listing.author.clone(),
                     description: listing.description.clone(),
                     source: PluginSource::Repo {
-                        repository: self.plugins.repository.clone(),
+                        repository: repo.repository,
                         channel,
                     },
                     commit: Some(release.commit.clone()),
@@ -2594,7 +2939,14 @@ fn check_identifier(value: &str, what: &str) -> Result<(), Error> {
 /// 校验安装来源参数；`expected_id` 给出时核对仓库来源的插件编号与之相同。
 fn check_from(expected_id: Option<&str>, from: &InstallFrom) -> Result<(), Error> {
     match from {
-        InstallFrom::Repo { id, channel } => {
+        InstallFrom::Repo {
+            repository,
+            id,
+            channel,
+        } => {
+            if let Some(repository) = repository {
+                check_repository(repository)?;
+            }
             check_id(id)?;
             if let Some(expected) = expected_id
                 && expected != id
@@ -2635,26 +2987,7 @@ fn check_from(expected_id: Option<&str>, from: &InstallFrom) -> Result<(), Error
 
 /// 校验 GitHub 仓库地址：`<所有者>/<仓库>` 两段，不含额外斜杠或 `..`。
 fn check_repository(repository: &str) -> Result<(), Error> {
-    let valid_part = |part: &str| {
-        !part.is_empty()
-            && part.len() <= 100
-            && part != "."
-            && part != ".."
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    let ok = match repository.split_once('/') {
-        Some((owner, name)) => valid_part(owner) && valid_part(name),
-        None => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::InvalidInput(format!(
-            "GitHub 仓库 {repository:?} 应为 <所有者>/<仓库>"
-        )))
-    }
+    validate_repository(repository)
 }
 
 /// 校验 Git 标签名：非空，不含空白、控制字符、`?`、`#`、`\`，按 `/` 分段后每段非空且不为 `.` 或 `..`。

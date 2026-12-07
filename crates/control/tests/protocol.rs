@@ -577,3 +577,189 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
     service.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plugin_repos_and_indexes_over_ws() {
+    let dir = std::env::temp_dir().join(format!("solen-control-repos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let base = rt.block_on(async {
+        let official_index = json!({
+            "version": 1,
+            "repository": "solen-app/plugins",
+            "generated_at": 1_796_621_898,
+            "plugins": [{
+                "id": "off-one",
+                "name": "Official One",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "default_channel": "stable",
+                "claims": [{ "hosts": ["off.test"] }],
+                "channels": {
+                    "stable": {
+                        "version": "1.0.0",
+                        "commit": "1111111111111111",
+                        "url": "https://github.com/solen-app/plugins/releases/download/x/off.zip",
+                        "size": 10,
+                        "sha256": "a".repeat(64),
+                        "updated_at": 1_796_621_898
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let third_index = json!({
+            "version": 1,
+            "repository": "third-org/plugins",
+            "generated_at": 1_796_621_899,
+            "plugins": [{
+                "id": "third-one",
+                "name": "Third One",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "default_channel": "stable",
+                "claims": [{ "hosts": ["third.test"] }],
+                "channels": {
+                    "stable": {
+                        "version": "2.0.0",
+                        "commit": "2222222222222222",
+                        "url": "https://github.com/third-org/plugins/releases/download/x/third.zip",
+                        "size": 10,
+                        "sha256": "b".repeat(64),
+                        "updated_at": 1_796_621_899
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                axum::routing::get(move || {
+                    let body = official_index.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/repos/third-org/plugins/index.json",
+                axum::routing::get(move || {
+                    let body = third_index.clone();
+                    async move { body }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig {
+            root: dir.join("plugins"),
+            bundle: None,
+            repository: "solen-app/plugins".to_owned(),
+            index: hs_m3u8_core::Url::parse(&format!("{base}/index.json")).unwrap(),
+            repo_index_base: Some(hs_m3u8_core::Url::parse(&format!("{base}/repos/")).unwrap()),
+            github: solen_app::GitHub {
+                api: hs_m3u8_core::Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: hs_m3u8_core::Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    let token = new_token().unwrap();
+    let options = Options {
+        port: 0,
+        token: token.clone(),
+        folder: dir.join("downloads"),
+        file: dir.join("control.json"),
+    };
+    let server =
+        Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+
+    rt.block_on(async {
+        let mut client = Client::connect(&format!("ws://127.0.0.1:{}/v1", server.port())).await;
+        client
+            .call("auth", json!({ "token": token }))
+            .await
+            .unwrap();
+
+        let initial = client.call("plugins.repos", json!({})).await.unwrap();
+        assert_eq!(initial["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["repos"][0]["repository"], "solen-app/plugins");
+        assert_eq!(initial["repos"][0]["builtin"], true);
+
+        let added = client
+            .call(
+                "plugins.addRepo",
+                json!({ "repository": "https://github.com/third-org/plugins.git" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["repo"]["repository"], "third-org/plugins");
+        assert_eq!(added["repo"]["builtin"], false);
+        assert_eq!(added["index"]["plugins"][0]["id"], "third-one");
+        client
+            .until(|method, _| method == "plugin.reposChanged")
+            .await;
+
+        let indexes = client
+            .call("plugins.indexes", json!({ "refresh": true }))
+            .await
+            .unwrap();
+        assert_eq!(indexes["repos"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            indexes["repos"][1]["index"]["plugins"][0]["id"],
+            "third-one"
+        );
+
+        let single = client
+            .call(
+                "plugins.index",
+                json!({ "repository": "third-org/plugins", "refresh": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single["repository"], "third-org/plugins");
+
+        assert_eq!(
+            client
+                .call(
+                    "plugins.removeRepo",
+                    json!({ "repository": "solen-app/plugins" }),
+                )
+                .await,
+            Err("invalid-input".to_owned())
+        );
+
+        client
+            .call(
+                "plugins.removeRepo",
+                json!({ "repository": "third-org/plugins" }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, _| method == "plugin.reposChanged")
+            .await;
+        let after = client.call("plugins.repos", json!({})).await.unwrap();
+        assert_eq!(after["repos"].as_array().unwrap().len(), 1);
+    });
+
+    drop(server);
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

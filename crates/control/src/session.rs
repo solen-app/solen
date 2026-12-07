@@ -334,10 +334,46 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .collect();
             Done::Now(json!({ "plugins": plugins, "sites": sites }))
         }
-        Call::PluginIndex(call::PluginIndex { refresh }) => {
-            later(handle.plugin_index(refresh), |index| {
-                wire::plugin_index(&index)
+        Call::PluginRepos => {
+            let repos: Vec<Value> = handle
+                .plugin_repos()
+                .iter()
+                .map(wire::plugin_repo)
+                .collect();
+            Done::Now(json!({ "repos": repos }))
+        }
+        Call::AddPluginRepo(call::PluginRepoParam { repository }) => {
+            later(handle.add_plugin_repo(&repository), |(repo, index)| {
+                json!({
+                    "repo": wire::plugin_repo(&repo),
+                    "index": wire::plugin_index(&index),
+                })
             })
+        }
+        Call::RemovePluginRepo(call::PluginRepoParam { repository }) => {
+            handle.remove_plugin_repo(&repository)?;
+            Done::Now(json!({}))
+        }
+        Call::PluginIndex(call::PluginIndex {
+            refresh,
+            repository,
+        }) => later(handle.plugin_repo_index(repository, refresh), |index| {
+            wire::plugin_index(&index)
+        }),
+        Call::PluginIndexes(call::PluginIndexes { refresh }) => {
+            let task = handle.plugin_indexes(refresh);
+            Done::Later(
+                async move {
+                    match task.await {
+                        Ok(list) => {
+                            let repos: Vec<Value> = list.iter().map(wire::repo_index).collect();
+                            Ok(json!({ "repos": repos }))
+                        }
+                        Err(error) => Err(Fault::internal(error.to_string())),
+                    }
+                }
+                .boxed(),
+            )
         }
         Call::InspectPlugin(from) => later(handle.inspect_plugin(from.into()), |info| {
             wire::inspection(&info)

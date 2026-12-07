@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 fancy-regex.workspace = true
 solen-sandbox = { path = "../sandbox" }
 psl.workspace = true

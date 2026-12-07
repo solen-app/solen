@@ -177,6 +177,7 @@ fn plugin_config(plugins_root: PathBuf, index_url: Url) -> PluginConfig {
         bundle: Some(bundle()),
         repository: "solen-app/plugins".to_owned(),
         index: index_url,
+        repo_index_base: None,
         github: GitHub {
             api: Url::parse("http://127.0.0.1:9/").unwrap(),
             archive: Url::parse("http://127.0.0.1:9/").unwrap(),

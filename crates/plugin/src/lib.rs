@@ -27,12 +27,13 @@ pub use crate::manifest::{
 };
 pub use crate::protocol::{
     ClaimAnswer, ConnectionFault, Cookie, CookieReason, DownloadBy, DownloadRequest, Entry, Format,
-    FormatKey, HelloAck, HookKind, Live, Media, OptionItem, PluginError, Protocol, Redirect,
-    ResolveOutput, ResolveRequest, SearchItem, SearchOutput, Size, Track,
+    FormatKey, HelloAck, HookKind, KEY_RAW_LIMIT, KeyRequest, Live, Media, OptionItem, PluginError,
+    Protocol, Redirect, ResolveOutput, ResolveRequest, SearchItem, SearchOutput, SegmentRequest,
+    Size, Track,
 };
 pub use crate::registry::{History, Index, Listing, Release, Wheels};
 pub use crate::runner::{
-    PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command, materialize_sdk, site_of,
+    HookSession, PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command, materialize_sdk, site_of,
 };
 pub use crate::runtime::{Bundle, Bundled};
 pub use solen_sandbox::{

@@ -45,7 +45,14 @@ impl PluginsView {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        Button::new("plugins-external", "从本地或 GitHub 安装", Kind::Secondary)
+                        Button::new("plugins-repos", "插件仓库", Kind::Secondary)
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_repos_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("plugins-external", "手动安装", Kind::Secondary)
                             .size(Size::Small)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_external_modal(window, cx);
@@ -147,6 +154,50 @@ impl PluginsView {
                     )
                 }));
 
+        let repo_row = (self.tab == ViewTab::Repo && self.repos.len() > 1).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(
+                    widgets::chip(
+                        "repo-filter-all",
+                        "全部仓库",
+                        self.repo_filter.is_none(),
+                        Toward::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.repo_filter = None;
+                            cx.notify();
+                        }),
+                    )
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(11.5)),
+                )
+                .children(self.repos.iter().map(|repo| {
+                    let repo_name = repo.repository.clone();
+                    let active = self
+                        .repo_filter
+                        .as_deref()
+                        .is_some_and(|filter| filter.eq_ignore_ascii_case(&repo_name));
+                    let chip_id = SharedString::from(format!("repo-filter-{repo_name}"));
+                    widgets::chip(
+                        chip_id,
+                        repo_name.clone(),
+                        active,
+                        Toward::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.repo_filter = Some(repo_name.clone());
+                            cx.notify();
+                        }),
+                    )
+                    .h(px(26.))
+                    .px(px(10.))
+                    .text_size(px(11.5))
+                }))
+        });
+
         let category_row = div().flex_none().flex().flex_wrap().gap(px(6.)).children(
             Category::ALL.into_iter().map(|cat| {
                 widgets::chip(
@@ -177,36 +228,62 @@ impl PluginsView {
                     .text_color(theme::ink_2())
                     .child("正在获取插件仓库索引…"),
             ),
-            IndexState::Failed(reason) if self.tab != ViewTab::Installed => Some(
-                div()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(CONTROL_RADIUS))
-                    .bg(theme::alpha(theme::warn(), 0.08))
-                    .border_1()
-                    .border_color(theme::alpha(theme::warn(), 0.35))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .child(
+            IndexState::Ready(list) if self.tab != ViewTab::Installed => {
+                let failed: Vec<(&str, &str)> = list
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .result
+                            .as_ref()
+                            .err()
+                            .map(|reason| (entry.repo.repository.as_str(), reason.as_str()))
+                    })
+                    .collect();
+                if failed.is_empty() {
+                    None
+                } else {
+                    let message = if failed.len() == 1 {
+                        format!("无法获取 {} 的索引：{}", failed[0].0, failed[0].1)
+                    } else {
+                        let names = failed
+                            .iter()
+                            .map(|(repo, _)| *repo)
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        format!("{} 个插件仓库索引获取失败（{names}）", failed.len())
+                    };
+                    Some(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(theme::warn())
-                            .child(format!("无法获取插件仓库索引：{reason}")),
+                            .flex_none()
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(CONTROL_RADIUS))
+                            .bg(theme::alpha(theme::warn(), 0.08))
+                            .border_1()
+                            .border_color(theme::alpha(theme::warn(), 0.35))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(theme::warn())
+                                    .child(message),
+                            )
+                            .child(
+                                Button::new("plugins-retry-index", "重试", Kind::Warn)
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load_index(true, window, cx);
+                                    })),
+                            ),
                     )
-                    .child(
-                        Button::new("plugins-retry-index", "重试", Kind::Warn)
-                            .size(Size::Small)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.load_index(true, window, cx);
-                            })),
-                    ),
-            ),
+                }
+            }
             _ => None,
         };
 
@@ -217,7 +294,10 @@ impl PluginsView {
                 match self.tab {
                     ViewTab::Repo => match &self.index {
                         IndexState::Loading => "正在加载插件列表…",
-                        IndexState::Failed(_) => {
+                        IndexState::Ready(list)
+                            if !list.is_empty()
+                                && list.iter().all(|entry| entry.result.is_err()) =>
+                        {
                             "插件仓库索引暂不可用，可切换到「已安装」管理本机插件"
                         }
                         IndexState::Ready(_) => "当前筛选下没有插件",
@@ -266,6 +346,7 @@ impl PluginsView {
             .child(header)
             .child(search_row)
             .child(tabs_row)
+            .children(repo_row)
             .child(category_row)
             .children(index_banner)
             .child(list_body);
@@ -278,8 +359,19 @@ impl PluginsView {
 
     /// 列表中的单个插件行。
     fn render_row(&self, item: PluginItem<'_>, single: bool, cx: &Context<Self>) -> Div {
-        let selected = self.selected.as_deref() == Some(item.id);
+        let selected = self.selected.as_ref().is_some_and(|sel| {
+            sel.id == item.id
+                && match (sel.repository.as_deref(), item.repository) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, _) => !item.installed_elsewhere,
+                    (Some(_), None) => false,
+                }
+        });
         let id = item.id.to_owned();
+        let row_key = match item.repository {
+            Some(repo) => format!("{id}@{repo}"),
+            None => id.clone(),
+        };
         let version = row_version(&item);
         let description = item
             .installed
@@ -310,6 +402,11 @@ impl PluginsView {
         };
 
         let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(repo) = item.repository
+            && (self.repos.len() > 1 || !repo.eq_ignore_ascii_case(solen_app::DEFAULT_REPOSITORY))
+        {
+            meta_parts.push(repo.to_owned());
+        }
         let ops_str = text::ops_summary(ops);
         if ops_str != "—" {
             meta_parts.push(ops_str);
@@ -321,12 +418,16 @@ impl PluginsView {
             meta_parts.push(author.to_owned());
         }
 
-        let status_badge = item.installed.and_then(status_tag);
-        let action = self.render_row_action(&item, cx);
+        let status_badge = item.installed.and_then(status_tag).or_else(|| {
+            item.installed_elsewhere
+                .then_some(("已装自其他来源", false))
+        });
+        let action = self.render_row_action(&item, &row_key, cx);
 
-        let click_id = id.clone();
+        let click_id = id;
+        let click_repo = item.repository.map(str::to_owned);
         let row = div()
-            .id(SharedString::from(format!("plugin-row-{id}")))
+            .id(SharedString::from(format!("plugin-row-{row_key}")))
             .w_full()
             .px(px(12.))
             .py(px(10.))
@@ -339,7 +440,7 @@ impl PluginsView {
                 if single {
                     this.single_viewing = true;
                 }
-                this.pick_selected(click_id.clone(), window, cx);
+                this.pick_selected(click_id.clone(), click_repo.clone(), window, cx);
             }))
             .child(
                 div()
@@ -417,7 +518,12 @@ impl PluginsView {
     }
 
     /// 列表行右侧的操作按钮或状态文字。
-    fn render_row_action(&self, item: &PluginItem<'_>, cx: &Context<Self>) -> AnyElement {
+    fn render_row_action(
+        &self,
+        item: &PluginItem<'_>,
+        row_key: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let id = item.id.to_owned();
         let inspecting = self
             .inspecting
@@ -450,7 +556,7 @@ impl PluginsView {
                         )
                         .child(
                             Button::new(
-                                SharedString::from(format!("row-cancel-{id}")),
+                                SharedString::from(format!("row-cancel-{row_key}")),
                                 "取消",
                                 Kind::Text,
                             )
@@ -470,9 +576,9 @@ impl PluginsView {
                         PluginState::Broken(_) => "重装",
                         _ => "安装",
                     };
-                    let from = repo_install_from(&id, info, item.listing);
+                    let from = repo_install_from(&id, info, item.repository, item.listing);
                     return Button::new(
-                        SharedString::from(format!("row-repair-{id}")),
+                        SharedString::from(format!("row-repair-{row_key}")),
                         label,
                         Kind::Warn,
                     )
@@ -487,7 +593,7 @@ impl PluginsView {
                     if info.update.is_some() {
                         let update_id = id.clone();
                         return Button::new(
-                            SharedString::from(format!("row-update-{id}")),
+                            SharedString::from(format!("row-update-{row_key}")),
                             "更新",
                             Kind::Secondary,
                         )
@@ -514,13 +620,19 @@ impl PluginsView {
         }
         let install_id = id.clone();
         let from = InstallFrom::Repo {
-            id: id.clone(),
+            repository: item.repository.map(str::to_owned),
+            id,
             channel: None,
         };
+        let (label, kind) = if item.installed_elsewhere {
+            ("替换安装", Kind::Secondary)
+        } else {
+            ("安装", Kind::Primary)
+        };
         Button::new(
-            SharedString::from(format!("row-install-{id}")),
-            "安装",
-            Kind::Primary,
+            SharedString::from(format!("row-install-{row_key}")),
+            label,
+            kind,
         )
         .size(Size::Small)
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -556,10 +668,15 @@ fn status_tag(info: &PluginInfo) -> Option<(&'static str, bool)> {
 pub(super) fn repo_install_from(
     id: &str,
     info: &PluginInfo,
+    fallback_repo: Option<&str>,
     listing: Option<&solen_app::plugin::Listing>,
 ) -> InstallFrom {
     match &info.source {
-        Some(solen_app::PluginSource::Repo { channel, .. }) => InstallFrom::Repo {
+        Some(solen_app::PluginSource::Repo {
+            repository,
+            channel,
+        }) => InstallFrom::Repo {
+            repository: Some(repository.clone()),
             id: id.to_owned(),
             channel: Some(channel.clone()),
         },
@@ -574,6 +691,7 @@ pub(super) fn repo_install_from(
         },
         Some(solen_app::PluginSource::Local { dir }) => InstallFrom::Local(dir.clone()),
         None => InstallFrom::Repo {
+            repository: fallback_repo.map(str::to_owned),
             id: id.to_owned(),
             channel: listing.map(|l| l.default_channel.clone()),
         },

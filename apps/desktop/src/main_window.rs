@@ -54,7 +54,7 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
         TasksEvent::Configured(settings) => configured(settings, cx),
-        TasksEvent::PluginsChanged => {}
+        TasksEvent::PluginsChanged | TasksEvent::PluginReposChanged => {}
     })
     .detach();
     cx.set_global(MainWindow {

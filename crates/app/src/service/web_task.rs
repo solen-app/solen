@@ -79,6 +79,12 @@ impl Stop {
     }
 
     fn core(error: &hs_m3u8_core::Error) -> Stop {
+        if matches!(
+            super::hooks::plugin_hook_error(error),
+            Some(PluginError::Cancelled)
+        ) {
+            return Stop::Paused;
+        }
         match error {
             hs_m3u8_core::Error::Cancelled => Stop::Paused,
             error => Stop::Failed(Failure::of(error)),
@@ -570,11 +576,35 @@ impl Shared {
                 source.http.proxy = ctx.proxy.clone();
                 let part_dir = ctx.work_dir.join(format!("{}.hsdl", lane.role));
                 if format.protocol == Protocol::Hls {
+                    if !format.hooks.is_empty() {
+                        self.plugins
+                            .ensure_runtimes()
+                            .await
+                            .map_err(|error| Stop::plugin(&error))?;
+                    }
+                    let hook_guard = super::hooks::HlsHookGuard::build(
+                        &ctx.request.url,
+                        format,
+                        ctx.runner,
+                        ctx.work_dir,
+                        lane.role,
+                        self.runtime.clone(),
+                        ctx.cancel,
+                    )
+                    .await
+                    .map_err(|error| Stop::plugin(&error))?;
+                    if let Some(guard) = &hook_guard {
+                        source.hooks = guard.hooks.clone();
+                    }
                     let mut output = OutputOptions::new(Target::Mp4(file.to_path_buf()));
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
                     request.live = None;
-                    self.fetch_hls(request, ctx, reporter).await
+                    let fetched = self.fetch_hls(request, ctx, reporter).await;
+                    if let Some(guard) = hook_guard {
+                        guard.close().await;
+                    }
+                    fetched
                 } else {
                     let mut output = FileOutputOptions::new(file.to_path_buf());
                     output.work_dir = Some(part_dir);
@@ -627,7 +657,12 @@ impl Shared {
                 lock(ctx.leftovers).extend(output.leftovers);
                 Ok(received)
             }
-            Err(error) => Err(Stop::core(&error)),
+            Err(error) => {
+                if let Some(PluginError::Broken(reason)) = super::hooks::plugin_hook_error(&error) {
+                    self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
+                }
+                Err(Stop::core(&error))
+            }
         }
     }
 
@@ -670,7 +705,12 @@ impl Shared {
                 lock(ctx.leftovers).extend(output.leftovers);
                 Ok(received)
             }
-            Err(error) => Err(Stop::core(&error)),
+            Err(error) => {
+                if let Some(PluginError::Broken(reason)) = super::hooks::plugin_hook_error(&error) {
+                    self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
+                }
+                Err(Stop::core(&error))
+            }
         }
     }
 

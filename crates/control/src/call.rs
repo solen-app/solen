@@ -24,7 +24,11 @@ pub enum Call {
     Settings,
     SetSettings(Box<Patch>),
     Plugins,
+    PluginRepos,
+    AddPluginRepo(PluginRepoParam),
+    RemovePluginRepo(PluginRepoParam),
     PluginIndex(PluginIndex),
+    PluginIndexes(PluginIndexes),
     InspectPlugin(FromSource),
     InstallPlugin(InstallPlugin),
     UpdatePlugin(UpdatePlugin),
@@ -54,7 +58,11 @@ impl Call {
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
             "plugins.list" => read::<Nothing>(params).map(|_| Call::Plugins)?,
+            "plugins.repos" => read::<Nothing>(params).map(|_| Call::PluginRepos)?,
+            "plugins.addRepo" => Call::AddPluginRepo(read(params)?),
+            "plugins.removeRepo" => Call::RemovePluginRepo(read(params)?),
             "plugins.index" => Call::PluginIndex(read(params)?),
+            "plugins.indexes" => Call::PluginIndexes(read(params)?),
             "plugins.inspect" => Call::InspectPlugin(read(params)?),
             "plugins.install" => Call::InstallPlugin(read(params)?),
             "plugins.update" => Call::UpdatePlugin(read(params)?),
@@ -264,7 +272,22 @@ pub struct Quit {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PluginRepoParam {
+    pub repository: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginIndex {
+    #[serde(default)]
+    pub refresh: bool,
+    #[serde(default)]
+    pub repository: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIndexes {
     #[serde(default)]
     pub refresh: bool,
 }
@@ -273,6 +296,8 @@ pub struct PluginIndex {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum FromSource {
     Repo {
+        #[serde(default)]
+        repository: Option<String>,
         id: String,
         channel: Option<String>,
     },
@@ -290,7 +315,15 @@ pub enum FromSource {
 impl From<FromSource> for InstallFrom {
     fn from(from: FromSource) -> InstallFrom {
         match from {
-            FromSource::Repo { id, channel } => InstallFrom::Repo { id, channel },
+            FromSource::Repo {
+                repository,
+                id,
+                channel,
+            } => InstallFrom::Repo {
+                repository,
+                id,
+                channel,
+            },
             FromSource::Github {
                 repository,
                 tag,

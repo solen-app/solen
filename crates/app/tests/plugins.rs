@@ -112,6 +112,7 @@ fn service_with_plugins(
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -841,6 +842,7 @@ if __name__ == "__main__":
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse(&format!("{base}/")).unwrap(),
                 archive: Url::parse(&format!("{base}/")).unwrap(),
@@ -855,6 +857,7 @@ if __name__ == "__main__":
     // 1. inspect_plugin 返回权限与依赖大小；未确认 browser-cookies 安装失败
     let inspected = rt
         .block_on(service.inspect_plugin(InstallFrom::Repo {
+            repository: None,
             id: "repo-vid".to_owned(),
             channel: None,
         }))
@@ -868,6 +871,7 @@ if __name__ == "__main__":
         .install_plugin(
             "repo-vid",
             InstallFrom::Repo {
+                repository: None,
                 id: "repo-vid".to_owned(),
                 channel: None,
             },
@@ -886,6 +890,7 @@ if __name__ == "__main__":
         .install_plugin(
             "repo-vid",
             InstallFrom::Repo {
+                repository: None,
                 id: "repo-vid".to_owned(),
                 channel: None,
             },
@@ -1150,6 +1155,7 @@ if __name__ == "__main__":
         .install_plugin(
             "repo-vid",
             InstallFrom::Repo {
+                repository: None,
                 id: "repo-vid".to_owned(),
                 channel: Some("stable".to_owned()),
             },
@@ -1551,6 +1557,7 @@ if __name__ == "__main__":
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -1607,6 +1614,7 @@ if __name__ == "__main__":
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/missing-index.json")).unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -1795,6 +1803,7 @@ fn legacy_05x_database_and_components_migrate_and_recover_offline_tasks() {
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -1978,6 +1987,7 @@ if __name__ == "__main__":
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -2154,6 +2164,7 @@ fn plugin_page_queries_match_urls_enable_overlaps_data_dir_and_readme() {
             bundle: Some(runtime_bundle()),
             repository: "solen-app/plugins".to_owned(),
             index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").unwrap(),
                 archive: Url::parse("http://127.0.0.1:9/").unwrap(),
@@ -2242,4 +2253,862 @@ fn plugin_page_queries_match_urls_enable_overlaps_data_dir_and_readme() {
         ))
         .unwrap();
     assert!(rejected.is_err());
+}
+
+/// 纯 Rust AES-128-CBC 加密（PKCS#7 填充），用于生成真实加密 HLS 分片交由核心解密交叉验证。
+fn aes128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    fn gmul(mut a: u8, mut b: u8) -> u8 {
+        let mut p = 0u8;
+        for _ in 0..8 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1b;
+            }
+            b >>= 1;
+        }
+        p
+    }
+    fn sbox(a: u8) -> u8 {
+        let inv = if a == 0 {
+            0
+        } else {
+            let mut res = 1u8;
+            let mut base = a;
+            let mut exp = 254u8;
+            while exp > 0 {
+                if exp & 1 != 0 {
+                    res = gmul(res, base);
+                }
+                base = gmul(base, base);
+                exp >>= 1;
+            }
+            res
+        };
+        inv ^ inv.rotate_left(1)
+            ^ inv.rotate_left(2)
+            ^ inv.rotate_left(3)
+            ^ inv.rotate_left(4)
+            ^ 0x63
+    }
+    const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    let mut rk = [[0u8; 16]; 11];
+    rk[0] = *key;
+    for r in 0..10 {
+        let prev = rk[r];
+        let mut next = [0u8; 16];
+        next[0] = prev[0] ^ sbox(prev[13]) ^ RCON[r];
+        next[1] = prev[1] ^ sbox(prev[14]);
+        next[2] = prev[2] ^ sbox(prev[15]);
+        next[3] = prev[3] ^ sbox(prev[12]);
+        for i in 4..16 {
+            next[i] = prev[i] ^ next[i - 4];
+        }
+        rk[r + 1] = next;
+    }
+    let encrypt_block = |block: [u8; 16]| -> [u8; 16] {
+        let mut s = block;
+        for i in 0..16 {
+            s[i] ^= rk[0][i];
+        }
+        for (round, round_key) in rk.iter().enumerate().skip(1) {
+            for b in &mut s {
+                *b = sbox(*b);
+            }
+            // ShiftRows（列主序）
+            s = [
+                s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12],
+                s[1], s[6], s[11],
+            ];
+            if round < 10 {
+                for col in 0..4 {
+                    let i = col * 4;
+                    let (a0, a1, a2, a3) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    s[i] = gmul(a0, 2) ^ gmul(a1, 3) ^ a2 ^ a3;
+                    s[i + 1] = a0 ^ gmul(a1, 2) ^ gmul(a2, 3) ^ a3;
+                    s[i + 2] = a0 ^ a1 ^ gmul(a2, 2) ^ gmul(a3, 3);
+                    s[i + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
+                }
+            }
+            for i in 0..16 {
+                s[i] ^= round_key[i];
+            }
+        }
+        s
+    };
+
+    let pad = 16 - (plain.len() % 16);
+    let mut padded = Vec::with_capacity(plain.len() + pad);
+    padded.extend_from_slice(plain);
+    padded.resize(plain.len() + pad, pad as u8);
+
+    let mut out = Vec::with_capacity(padded.len());
+    let mut prev = *iv;
+    for chunk in padded.as_chunks::<16>().0 {
+        let mut block = [0u8; 16];
+        for i in 0..16 {
+            block[i] = chunk[i] ^ prev[i];
+        }
+        let enc = encrypt_block(block);
+        out.extend_from_slice(&enc);
+        prev = enc;
+    }
+    out
+}
+
+fn find_hooks_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("hooks-"))
+                {
+                    found.push(path);
+                } else {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 网页视频 HLS 端到端插件钩子测试：
+/// 1. `key_query` / `segment_query` 原样附加到请求 URL 且不二次转义 `%2B` / `%2F`；
+/// 2. 服务端返回 20 字节包装密钥 + 带 8 字节伪装头的 AES-128 加密 TS 分片，插件 `key` 与 `segment` 依次解包后核心成功解密并封装为 MP4；
+/// 3. `segment` 输出空文件时归类为 `FailureKind::Plugin`（而非 `Unrecoverable`）；
+/// 4. 暂停能立刻打断阻塞中的 `segment` 回调并清理 `hooks-*` 临时目录。
+#[test]
+fn hls_plugin_hooks_key_segment_query_and_cancellation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = test_dir("hls-hooks");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let key: [u8; 16] = [
+        0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let iv: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut wrapped_key = b"WRAP".to_vec();
+    wrapped_key.extend(key.iter().map(|b| b ^ 0xA5));
+
+    let media_dir = workspace_root().join("tests/fixtures/media/ts_a");
+    let seg0_raw = std::fs::read(media_dir.join("seg0.ts")).unwrap();
+    let seg1_raw = std::fs::read(media_dir.join("seg1.ts")).unwrap();
+    let fake_png_prefix: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut seg0_disguised = fake_png_prefix.to_vec();
+    seg0_disguised.extend_from_slice(&aes128_cbc_encrypt(&key, &iv, &seg0_raw));
+    let mut seg1_disguised = fake_png_prefix.to_vec();
+    seg1_disguised.extend_from_slice(&aes128_cbc_encrypt(&key, &iv, &seg1_raw));
+
+    let key_hits = Arc::new(AtomicUsize::new(0));
+    let seg_hits = Arc::new(AtomicUsize::new(0));
+
+    let base = rt.block_on(async {
+        let kh = key_hits.clone();
+        let sh = seg_hits.clone();
+        let wk = wrapped_key.clone();
+        let s0 = seg0_disguised.clone();
+        let s1 = seg1_disguised.clone();
+        let s0_plain = seg0_raw.clone();
+
+        let m3u8_ok = "#EXTM3U\n\
+            #EXT-X-VERSION:3\n\
+            #EXT-X-TARGETDURATION:2\n\
+            #EXT-X-MEDIA-SEQUENCE:0\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin?base=1\",IV=0x00000000000000000000000000000001\n\
+            #EXTINF:1.0,\n\
+            /seg0.ts?idx=0\n\
+            #EXTINF:1.0,\n\
+            /seg1.ts\n\
+            #EXT-X-ENDLIST\n";
+        let m3u8_bad = "#EXTM3U\n\
+            #EXT-X-VERSION:3\n\
+            #EXT-X-TARGETDURATION:2\n\
+            #EXTINF:1.0,\n\
+            /bad.ts\n\
+            #EXT-X-ENDLIST\n";
+        let m3u8_slow = "#EXTM3U\n\
+            #EXT-X-VERSION:3\n\
+            #EXT-X-TARGETDURATION:2\n\
+            #EXTINF:1.0,\n\
+            /slow.ts\n\
+            #EXT-X-ENDLIST\n";
+
+        let app = axum::Router::new()
+            .route(
+                "/ok.m3u8",
+                get(move || async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        m3u8_ok,
+                    )
+                }),
+            )
+            .route(
+                "/bad.m3u8",
+                get(move || async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        m3u8_bad,
+                    )
+                }),
+            )
+            .route(
+                "/slow.m3u8",
+                get(move || async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        m3u8_slow,
+                    )
+                }),
+            )
+            .route(
+                "/key.bin",
+                get(move |uri: axum::http::Uri| {
+                    let body = wk.clone();
+                    let hits = kh.clone();
+                    async move {
+                        if uri.query() == Some("base=1&k=1&sig=a%2Bb") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, body).into_response()
+                        } else {
+                            (
+                                StatusCode::FORBIDDEN,
+                                format!("unexpected key query: {:?}", uri.query()),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/seg0.ts",
+                get(move |uri: axum::http::Uri| {
+                    let body = s0.clone();
+                    let hits = sh.clone();
+                    async move {
+                        if uri.query() == Some("idx=0&s=2&tok=x%2Fy") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, body).into_response()
+                        } else {
+                            (
+                                StatusCode::FORBIDDEN,
+                                format!("unexpected seg0 query: {:?}", uri.query()),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/seg1.ts",
+                get(move |uri: axum::http::Uri| {
+                    let body = s1.clone();
+                    async move {
+                        if uri.query() == Some("s=2&tok=x%2Fy") {
+                            (StatusCode::OK, body).into_response()
+                        } else {
+                            (
+                                StatusCode::FORBIDDEN,
+                                format!("unexpected seg1 query: {:?}", uri.query()),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/bad.ts",
+                get({
+                    let body = s0_plain.clone();
+                    move || {
+                        let b = body.clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/slow.ts",
+                get(move || {
+                    let b = s0_plain.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    // 写本地测试插件（声明 resolve / key / segment）
+    let plugin_dir = dir.join("hls-hook-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{
+            "protocol": 1,
+            "id": "hlshook",
+            "name": "HLS Hook Plugin",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "key", "segment"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["hlshook.test"] }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("main.py"),
+        format!(
+            r#"import base64, time
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin("hlshook", "1.0.0")
+BASE = {base:?}
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    url = str(req["url"])
+    if "/bad" in url:
+        return {{
+            "media": {{
+                "id": "bad",
+                "title": "BadHook",
+                "formats": [{{
+                    "id": "hls-bad",
+                    "url": f"{{BASE}}/bad.m3u8",
+                    "protocol": "hls",
+                    "ext": "mp4",
+                    "video": "avc1",
+                    "audio": "mp4a",
+                    "hooks": ["segment"],
+                }}],
+            }}
+        }}
+    if "/slow" in url:
+        return {{
+            "media": {{
+                "id": "slow",
+                "title": "SlowHook",
+                "formats": [{{
+                    "id": "hls-slow",
+                    "url": f"{{BASE}}/slow.m3u8",
+                    "protocol": "hls",
+                    "ext": "mp4",
+                    "video": "avc1",
+                    "audio": "mp4a",
+                    "hooks": ["segment"],
+                }}],
+            }}
+        }}
+    return {{
+        "media": {{
+            "id": "ok",
+            "title": "HookedVideo",
+            "formats": [{{
+                "id": "hls-ok",
+                "url": f"{{BASE}}/ok.m3u8",
+                "protocol": "hls",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+                "hooks": ["key", "segment"],
+                "key_query": "k=1&sig=a%2Bb",
+                "segment_query": "s=2&tok=x%2Fy",
+            }}],
+        }}
+    }}
+
+@plugin.on("key")
+def on_key(_ctx, req):
+    raw = base64.b64decode(req["raw"])
+    if len(raw) != 20 or raw[:4] != b"WRAP":
+        fail("other", "unexpected key payload")
+    plain_key = bytes(b ^ 0xA5 for b in raw[4:])
+    return {{"key": base64.b64encode(plain_key).decode("ascii")}}
+
+@plugin.on("segment")
+def on_segment(ctx, req):
+    url = str(req["segment_url"])
+    out = Path(req["output"])
+    if "/bad.ts" in url:
+        out.write_bytes(b"")
+        return {{}}
+    if "/slow.ts" in url:
+        (Path(ctx.data_dir) / "slow-entered").write_text("1", encoding="utf-8")
+        time.sleep(30)
+    data = Path(req["input"]).read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        fail("other", "missing disguised prefix")
+    out.write_bytes(data[8:])
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+            base = base,
+        ),
+    )
+    .unwrap();
+
+    let (service, mut events) =
+        service_with_plugins(&rt, &dir, vec![("hlshook".into(), plugin_dir)]);
+
+    // 1. 完整加密 + 伪装头 + 自定义 query 的 HLS 下载并转封装为 MP4
+    let ok_id = paste_one(&rt, &service, "https://hlshook.test/v/ok", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, ok_id)), Status::Done);
+    assert!(key_hits.load(Ordering::SeqCst) >= 1, "密钥接口未命中");
+    assert!(seg_hits.load(Ordering::SeqCst) >= 1, "分片接口未命中");
+    let mp4 = out_dir.join("HookedVideo.mp4");
+    let mp4_bytes = std::fs::read(&mp4).expect("应输出封装后的 HookedVideo.mp4");
+    assert!(mp4_bytes.len() > 1024, "输出 MP4 过小：{}", mp4_bytes.len());
+    assert_eq!(&mp4_bytes[4..8], b"ftyp", "输出应为合法 MP4 容器");
+    assert!(
+        find_hooks_dirs(&dir).is_empty(),
+        "完成后不应残留 hooks-* 目录：{:?}",
+        find_hooks_dirs(&dir)
+    );
+
+    // 2. 插件输出空分片文件 -> 精准归类为 FailureKind::Plugin
+    let bad_id = paste_one(&rt, &service, "https://hlshook.test/v/bad", &out_dir);
+    match rt.block_on(wait_ended(&mut events, bad_id)) {
+        Status::Failed(f) => assert_eq!(
+            f.kind,
+            FailureKind::Plugin,
+            "插件回调异常应归为 FailureKind::Plugin，实际：{f:?}"
+        ),
+        other => panic!("预期失败，实际：{other:?}"),
+    }
+    assert!(find_hooks_dirs(&dir).is_empty());
+
+    // 3. 暂停应立刻打断正在阻塞的 segment 回调并清理 hooks-* 目录
+    let slow_marker = service
+        .plugin_data_dir("hlshook")
+        .unwrap()
+        .join("slow-entered");
+    let slow_id = paste_one(&rt, &service, "https://hlshook.test/v/slow", &out_dir);
+    let wait_start = Instant::now();
+    while !slow_marker.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(15),
+            "插件未进入 slow segment 回调"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let pause_start = Instant::now();
+    service.pause(slow_id);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, slow_id)),
+        Status::Paused
+    );
+    assert!(
+        pause_start.elapsed() < Duration::from_secs(5),
+        "暂停未及时中断阻塞中的 segment 回调：{:?}",
+        pause_start.elapsed()
+    );
+    assert!(
+        find_hooks_dirs(&dir).is_empty(),
+        "暂停后不应残留 hooks-* 目录：{:?}",
+        find_hooks_dirs(&dir)
+    );
+}
+
+/// 多仓库管理、同名插件来源隔离、单仓库故障容错与持久化测试。
+#[test]
+fn multi_repo_management_isolation_and_persistence() {
+    use solen_app::{Error, PluginSource};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = test_dir("multi-repo");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let media_bytes = b"ftypisom-multirepo-payload".to_vec();
+    let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let org_a_index: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let org_b_fail = Arc::new(AtomicBool::new(false));
+
+    let base = rt.block_on(async {
+        let f_map = files.clone();
+        let a_idx = org_a_index.clone();
+        let b_fail = org_b_fail.clone();
+        let clip = media_bytes.clone();
+        let app = axum::Router::new()
+            .route(
+                "/clip.mp4",
+                get(move || {
+                    let b = clip.clone();
+                    async move { ([("content-type", "video/mp4")], b) }
+                }),
+            )
+            .route(
+                "/repos/org-a/plugins/index.json",
+                get(move || {
+                    let doc = a_idx.lock().unwrap().clone();
+                    async move { ([("content-type", "application/json")], doc) }
+                }),
+            )
+            .route(
+                "/repos/org-b/plugins/index.json",
+                get(move || {
+                    let fail = b_fail.load(Ordering::SeqCst);
+                    async move {
+                        if fail {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_owned())
+                                .into_response();
+                        }
+                        let doc = serde_json::json!({
+                            "version": 1,
+                            "repository": "org-b/plugins",
+                            "generated_at": 1_796_621_900,
+                            "plugins": [{
+                                "id": "only-b",
+                                "name": "Only B",
+                                "ops": ["resolve"],
+                                "runtimes": ["python"],
+                                "default_channel": "stable",
+                                "claims": [{ "hosts": ["only-b.test"] }],
+                                "channels": {
+                                    "stable": {
+                                        "version": "1.0.0",
+                                        "commit": "bbbbbbbbbbbbbbbb",
+                                        "url": "https://github.com/org-b/plugins/releases/download/x/b.zip",
+                                        "size": 10,
+                                        "sha256": "b".repeat(64),
+                                        "updated_at": 1_796_621_900
+                                    }
+                                }
+                            }]
+                        })
+                        .to_string();
+                        (StatusCode::OK, doc).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/repos/org-mismatch/plugins/index.json",
+                get(|| async {
+                    serde_json::json!({
+                        "version": 1,
+                        "repository": "other/wrong",
+                        "generated_at": 1_796_621_900,
+                        "plugins": []
+                    })
+                    .to_string()
+                }),
+            )
+            .fallback(get(move |uri: axum::http::Uri| {
+                let data = f_map.lock().unwrap().get(uri.path()).cloned();
+                async move {
+                    match data {
+                        Some(b) => (StatusCode::OK, b),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    let make_shared_zip = |ver: &str, host: &str, title: &str| -> (Vec<u8>, String) {
+        let manifest = serde_json::json!({
+            "protocol": 1,
+            "id": "shared-vid",
+            "name": format!("Shared {title}"),
+            "version": ver,
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": [host] }]
+        })
+        .to_string();
+        let py = format!(
+            r#"from solen_plugin import Plugin
+plugin = Plugin("shared-vid", {ver:?})
+@plugin.on("resolve")
+def resolve(_ctx, _req):
+    return {{
+        "media": {{
+            "id": "1",
+            "title": {title:?},
+            "formats": [{{
+                "id": "f",
+                "url": "{base}/clip.mp4",
+                "protocol": "http",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+            }}]
+        }}
+    }}
+if __name__ == "__main__":
+    plugin.run()
+"#
+        );
+        make_zip(
+            &dir.join(format!("shared-{title}-{ver}.zip")),
+            &[
+                ("plugin.json", manifest.as_bytes()),
+                ("main.py", py.as_bytes()),
+            ],
+        )
+    };
+
+    let (off_bytes, off_sha) = make_shared_zip("9.9.9", "shared-off.test", "Off");
+    let (a10_bytes, a10_sha) = make_shared_zip("1.0.0", "shared-a.test", "OrgA10");
+    let (a11_bytes, a11_sha) = make_shared_zip("1.1.0", "shared-a.test", "OrgA11");
+    {
+        let mut map = files.lock().unwrap();
+        map.insert("/pkg/off-9.9.9.zip".into(), off_bytes.clone());
+        map.insert("/pkg/a-1.0.0.zip".into(), a10_bytes.clone());
+        map.insert("/pkg/a-1.1.0.zip".into(), a11_bytes.clone());
+        let official_index = serde_json::json!({
+            "version": 1,
+            "repository": "solen-app/plugins",
+            "generated_at": 1_796_621_900,
+            "plugins": [{
+                "id": "shared-vid",
+                "name": "Shared Off",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "default_channel": "stable",
+                "claims": [{ "hosts": ["shared-off.test"] }],
+                "channels": {
+                    "stable": {
+                        "version": "9.9.9",
+                        "commit": "9999999999999999",
+                        "url": format!("{base}/pkg/off-9.9.9.zip"),
+                        "size": off_bytes.len(),
+                        "sha256": off_sha,
+                        "updated_at": 1_796_621_900
+                    }
+                }
+            }]
+        })
+        .to_string();
+        map.insert("/index.json".into(), official_index.into_bytes());
+    }
+
+    let build_org_a_index = |ver: &str, path: &str, size: usize, sha: &str| {
+        serde_json::json!({
+            "version": 1,
+            "repository": "org-a/plugins",
+            "generated_at": 1_796_621_900,
+            "plugins": [{
+                "id": "shared-vid",
+                "name": "Shared OrgA",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "default_channel": "stable",
+                "claims": [{ "hosts": ["shared-a.test"] }],
+                "channels": {
+                    "stable": {
+                        "version": ver,
+                        "commit": "aaaaaaaaaaaaaaaa",
+                        "url": format!("{base}{path}"),
+                        "size": size,
+                        "sha256": sha,
+                        "updated_at": 1_796_621_900
+                    }
+                }
+            }]
+        })
+        .to_string()
+    };
+    *org_a_index.lock().unwrap() =
+        build_org_a_index("1.0.0", "/pkg/a-1.0.0.zip", a10_bytes.len(), &a10_sha);
+
+    let open_service = || {
+        let (service, events) = Service::new(
+            Store::open(&dir.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig {
+                root: dir.join("plugins"),
+                bundle: Some(runtime_bundle()),
+                repository: "solen-app/plugins".to_owned(),
+                index: Url::parse(&format!("{base}/index.json")).unwrap(),
+                repo_index_base: Some(Url::parse(&format!("{base}/repos/")).unwrap()),
+                github: GitHub {
+                    api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                    archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+                },
+                legacy: None,
+                update_every: None,
+            },
+        )
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
+        (service, events)
+    };
+
+    let (service, mut events) = open_service();
+
+    // 1. 初始仅含内置仓库；非法/重复/仓库名不符/404 均拒绝
+    let initial = service.plugin_repos();
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].builtin);
+    assert_eq!(initial[0].repository, "solen-app/plugins");
+
+    for bad in [
+        "not-a-repo",
+        "solen-app/plugins",
+        "org-mismatch/plugins",
+        "missing-org/plugins",
+    ] {
+        assert!(
+            rt.block_on(service.add_plugin_repo(bad)).unwrap().is_err(),
+            "应当拒绝非法或无效仓库：{bad}"
+        );
+    }
+
+    // 2. 添加 org-a（完整 GitHub URL 规整）与 org-b
+    let (added_a, idx_a) = rt
+        .block_on(service.add_plugin_repo("https://github.com/org-a/plugins.git"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(added_a.repository, "org-a/plugins");
+    assert!(!added_a.builtin);
+    assert_eq!(idx_a.plugins[0].id, "shared-vid");
+    let (added_b, _) = rt
+        .block_on(service.add_plugin_repo("org-b/plugins"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(added_b.repository, "org-b/plugins");
+
+    // 3. 单仓库 500 故障不影响其余仓库的索引拉取
+    org_b_fail.store(true, Ordering::SeqCst);
+    let partial = rt.block_on(service.plugin_indexes(true)).unwrap();
+    assert_eq!(partial.len(), 3);
+    assert!(partial[0].result.is_ok());
+    assert!(partial[1].result.is_ok());
+    assert!(partial[2].result.is_err());
+    org_b_fail.store(false, Ordering::SeqCst);
+    let all_ok = rt.block_on(service.plugin_indexes(true)).unwrap();
+    assert!(all_ok.iter().all(|entry| entry.result.is_ok()));
+
+    // 4. 跨仓库按网址匹配给出准确来源仓库
+    let matched = service.match_plugins(&Url::parse("https://only-b.test/v/1").unwrap());
+    assert_eq!(matched.repo_plugins.len(), 1);
+    assert_eq!(matched.repo_plugins[0].repository, "org-b/plugins");
+    assert_eq!(matched.repo_plugins[0].id, "only-b");
+
+    // 5. 从 org-a/plugins 安装 shared-vid 1.0.0：不被默认仓库的 9.9.9 串库更新
+    service
+        .install_plugin(
+            "shared-vid",
+            InstallFrom::Repo {
+                repository: Some("org-a/plugins".to_owned()),
+                id: "shared-vid".to_owned(),
+                channel: None,
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let info_v1 = wait_plugin_settled(&rt, &service, &mut events, "shared-vid");
+    assert_eq!(info_v1.state, PluginState::Ready);
+    assert_eq!(info_v1.version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        info_v1.source,
+        Some(PluginSource::Repo {
+            repository: "org-a/plugins".to_owned(),
+            channel: "stable".to_owned(),
+        })
+    );
+    assert!(
+        info_v1.update.is_none(),
+        "不得将默认仓库同名 9.9.9 误判为 org-a 插件的更新：{:?}",
+        info_v1.update
+    );
+
+    // org-a 上架 1.1.0 后仅检出 org-a 的 1.1.0 并成功更新
+    *org_a_index.lock().unwrap() =
+        build_org_a_index("1.1.0", "/pkg/a-1.1.0.zip", a11_bytes.len(), &a11_sha);
+    rt.block_on(service.plugin_indexes(true)).unwrap();
+    let with_update = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "shared-vid")
+        .unwrap();
+    assert_eq!(
+        with_update.update.as_ref().map(|u| u.version.as_str()),
+        Some("1.1.0")
+    );
+    service
+        .update_plugin("shared-vid", Accept::default())
+        .unwrap();
+    let info_v11 = wait_plugin_settled(&rt, &service, &mut events, "shared-vid");
+    assert_eq!(info_v11.version.as_deref(), Some("1.1.0"));
+    assert_eq!(
+        info_v11.source,
+        Some(PluginSource::Repo {
+            repository: "org-a/plugins".to_owned(),
+            channel: "stable".to_owned(),
+        })
+    );
+
+    // 6. 默认仓库不可移除；重开 Service 后第三方仓库列表持久化；移除第三方仓库不影响已装插件运行
+    assert!(matches!(
+        service.remove_plugin_repo("solen-app/plugins"),
+        Err(Error::InvalidInput(_))
+    ));
+    service.close().unwrap();
+    drop(events);
+    drop(service);
+
+    let (service, mut events) = open_service();
+    let persisted: Vec<String> = service
+        .plugin_repos()
+        .into_iter()
+        .map(|r| r.repository)
+        .collect();
+    assert_eq!(
+        persisted,
+        vec!["solen-app/plugins", "org-a/plugins", "org-b/plugins"]
+    );
+
+    service.remove_plugin_repo("org-a/plugins").unwrap();
+    let after_remove: Vec<String> = service
+        .plugin_repos()
+        .into_iter()
+        .map(|r| r.repository)
+        .collect();
+    assert_eq!(after_remove, vec!["solen-app/plugins", "org-b/plugins"]);
+
+    let tid = paste_one(&rt, &service, "https://shared-a.test/v/1", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, tid)), Status::Done);
+    assert_eq!(
+        std::fs::read(out_dir.join("OrgA11.mp4")).unwrap(),
+        media_bytes
+    );
+    service.close().unwrap();
 }
