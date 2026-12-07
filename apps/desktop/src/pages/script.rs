@@ -58,15 +58,17 @@ pub const SCRIPT: &str = r#"
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', content);
     else content();
   }
+  var URL0 = window.URL;
+  var Request0 = window.Request;
+  var create0 = Object.create;
   var playlist = /^\s*(application\/(vnd\.apple\.mpegurl|x-mpegurl)|audio\/(x-)?mpegurl)\s*(;|$)/i;
   var videoType = /^\s*(video\/(?!mp2t\b|iso\.segment\b)[a-z0-9.+-]+|application\/mp4)\s*(;|$)/i;
   var namedExt = /\.(m3u8|mp4|webm|mov|m4v|flv|mkv|ogv|3gp)$/i;
   var ignoredExt = /\.(ts|m4s|m4f|m4i|cmfv|cmfa|vtt|srt|ass|jpe?g|png|gif|webp|svg|ico|css|js|json|woff2?|ttf|otf)$/i;
   var normalizeUrl = function (raw) {
     var url;
-    try { url = new URL(String(raw), location.href); } catch (e) { return null; }
+    try { url = new URL0(String(raw), location.href); } catch (e) { return null; }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    if (ignoredExt.test(url.pathname)) return null;
     return url;
   };
   var named = function (raw) {
@@ -91,63 +93,90 @@ pub const SCRIPT: &str = r#"
     }
     return '';
   };
-  var seen = new Map();
+  var seen = create0(null);
+  var seenCount = 0;
   var found = function (raw, label) {
-    var parsed = normalizeUrl(raw);
-    if (!parsed) return;
-    var url = parsed.href;
-    var lbl = typeof label === 'string' ? label.trim().slice(0, 64) : '';
-    if (seen.has(url)) {
-      if (!seen.get(url) && lbl) {
-        seen.set(url, lbl);
-        send({ kind: 'stream', url: url, agent: navigator.userAgent, label: lbl });
+    try {
+      var parsed = normalizeUrl(raw);
+      if (!parsed) return;
+      var url = parsed.href;
+      var lbl = typeof label === 'string' ? label.trim().slice(0, 64) : '';
+      if (url in seen) {
+        if (!seen[url] && lbl) {
+          seen[url] = lbl;
+          send({ kind: 'stream', url: url, agent: navigator.userAgent, label: lbl });
+        }
+        return;
       }
-      return;
-    }
-    if (seen.size >= 500) return;
-    seen.set(url, lbl);
-    send({ kind: 'stream', url: url, agent: navigator.userAgent, label: lbl || null });
+      if (seenCount >= 500) return;
+      seen[url] = lbl;
+      seenCount += 1;
+      send({ kind: 'stream', url: url, agent: navigator.userAgent, label: lbl || null });
+    } catch (e) {}
+  };
+  var foundDom = function (raw, label) {
+    try {
+      var parsed = normalizeUrl(raw);
+      if (!parsed || ignoredExt.test(parsed.pathname)) return;
+      found(parsed.href, label);
+    } catch (e) {}
   };
   var fetch0 = window.fetch;
   if (fetch0) {
     window.fetch = function (input) {
-      var url = input instanceof Request ? input.url : String(input);
-      if (named(url)) found(url);
+      try {
+        var url = (typeof Request0 === 'function' && input instanceof Request0) ? input.url : String(input);
+        if (named(url)) found(url);
+      } catch (e) {}
       var pending = fetch0.apply(this, arguments);
       // 只看响应类型；请求失败由页面自己处理，这里另接一个处理只为不多出一个没人处理的失败
-      pending.then(function (response) {
-        var ct = response.headers.get('content-type') || '';
-        if (playlist.test(ct) || videoType.test(ct)) found(response.url);
-      }, function () {});
+      try {
+        pending.then(function (response) {
+          try {
+            var ct = response.headers.get('content-type') || '';
+            if (playlist.test(ct) || videoType.test(ct)) found(response.url);
+          } catch (e) {}
+        }, function () {});
+      } catch (e) {}
       return pending;
     };
   }
   var open0 = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
-    if (named(url)) found(url);
-    this.addEventListener('load', function () {
-      var ct = this.getResponseHeader('content-type') || '';
-      if (playlist.test(ct) || videoType.test(ct)) found(this.responseURL);
-    });
+    try {
+      if (named(url)) found(url);
+      this.addEventListener('load', function () {
+        try {
+          var ct = this.getResponseHeader('content-type') || '';
+          if (playlist.test(ct) || videoType.test(ct)) found(this.responseURL);
+        } catch (e) {}
+      });
+    } catch (e) {}
     return open0.apply(this, arguments);
   };
-  new PerformanceObserver(function (list) {
-    list.getEntries().forEach(function (entry) {
-      if (named(entry.name)) found(entry.name);
-    });
-  }).observe({ type: 'resource', buffered: true });
+  try {
+    new PerformanceObserver(function (list) {
+      try {
+        list.getEntries().forEach(function (entry) {
+          if (named(entry.name)) found(entry.name);
+        });
+      } catch (e) {}
+    }).observe({ type: 'resource', buffered: true });
+  } catch (e) {}
   var scan = function () {
-    document.querySelectorAll('video').forEach(function (video) {
-      if (video.currentSrc) found(video.currentSrc, labelOf(video, true));
-      var direct = video.getAttribute('src');
-      if (direct) found(direct, labelOf(video, false));
-      video.querySelectorAll('source').forEach(function (source) {
-        var type = (source.getAttribute('type') || '').trim().toLowerCase();
-        if (type.indexOf('image/') === 0 || type.indexOf('text/') === 0) return;
-        var src = source.src || source.getAttribute('src');
-        if (src) found(src, labelOf(source, false));
+    try {
+      document.querySelectorAll('video').forEach(function (video) {
+        if (video.currentSrc) foundDom(video.currentSrc, labelOf(video, true));
+        var direct = video.getAttribute('src');
+        if (direct) foundDom(direct, labelOf(video, false));
+        video.querySelectorAll('source').forEach(function (source) {
+          var type = (source.getAttribute('type') || '').trim().toLowerCase();
+          if (type.indexOf('image/') === 0 || type.indexOf('text/') === 0) return;
+          var src = source.src || source.getAttribute('src');
+          if (src) foundDom(src, labelOf(source, false));
+        });
       });
-    });
+    } catch (e) {}
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scan);
   else scan();

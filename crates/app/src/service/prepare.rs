@@ -554,17 +554,20 @@ pub(super) fn hls_next(
 
 /// 文件任务的文件名：来自网页找流且有网页标题时以网页标题为主名并补齐视频扩展名；否则取服务器给的或最终地址里的。
 fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>) -> String {
-    if let Some(title) = origin
+    if let Some(name) = origin
         .and_then(|o| o.title.as_deref())
         .map(naming::clean_title)
         .filter(|title| !title.is_empty())
+        .and_then(|title| {
+            naming::titled_file_name(
+                &title,
+                &info.url,
+                info.file_name.as_deref(),
+                info.content_type.as_deref(),
+            )
+        })
     {
-        return naming::titled_file_name(
-            &title,
-            &info.url,
-            info.file_name.as_deref(),
-            info.content_type.as_deref(),
-        );
+        return name;
     }
     naming::file_name(&info.url, info.file_name.as_deref())
 }

@@ -456,8 +456,20 @@ impl Watch<'_> {
                         self.play_by = Some(now + self.pace.play_after);
                     }
                 }
-                // 有能用的流，状态码不碍事
-                Verdict::Refused(_) if self.adopt_at.is_some() => self.decided = true,
+                // 有能用的流（含非自动采用的小直链文件），状态码不碍事
+                Verdict::Refused(_)
+                    if self.adopt_at.is_some()
+                        || self
+                            .found
+                            .iter()
+                            .any(|found| matches!(found.check, Check::Ready { .. })) =>
+                {
+                    self.decided = true;
+                    self.decide_by = None;
+                    if self.adopt_at.is_none() && self.asking.is_none() {
+                        self.play_by.get_or_insert(now + self.pace.play_after);
+                    }
+                }
                 Verdict::Refused(status) => {
                     return Err(Stop::failed(
                         FailureKind::Status(status),
@@ -491,6 +503,9 @@ impl Watch<'_> {
                     && let Some(title) = &self.title
                 {
                     self.shared.retitle(self.flow, title)?;
+                    if self.browsing && !self.found.is_empty() {
+                        self.unlisted = true;
+                    }
                 }
                 if self.asking == Some(PageAsk::Challenge) {
                     self.answered()?;
@@ -504,6 +519,9 @@ impl Watch<'_> {
                 if fresh {
                     if !self.challenged {
                         self.shared.retitle(self.flow, &title)?;
+                        if self.browsing && !self.found.is_empty() {
+                            self.unlisted = true;
+                        }
                     }
                     self.title = Some(title);
                 }

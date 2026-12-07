@@ -1195,7 +1195,8 @@ fn a_small_direct_video_is_not_auto_adopted() {
     );
 }
 
-/// `Browsing` 模式下找到单条直链视频（即使小于 5 MiB），用户点「选择视频流」后直接走 `file_next` 完成下载。
+/// `Browsing` 模式下找到单条直链视频（即使小于 5 MiB），即便网页标题在流探测完成之后才更新，用户点「选择视频流」后
+/// 仍保留最新网页标题并直接走 `file_next` 完成下载。
 #[test]
 fn browsing_accepts_a_single_direct_video_stream() {
     let mut rig = Rig::new("browse-direct", quick());
@@ -1207,8 +1208,6 @@ fn browsing_accepts_a_single_direct_video_stream() {
     rig.service.choose(id, Answer::OpenPage).unwrap();
     rig.status(id, &Status::Waiting(Ask::Page(PageAsk::Play)));
     rig.host.send(id, PageEvent::Navigated);
-    rig.host
-        .send(id, PageEvent::Title("浏览选中的 WebM".to_owned()));
     rig.stream_labeled(id, "clip.webm", Some("720p"));
     rig.wait("直链列出来", |rig| {
         matches!(
@@ -1218,6 +1217,16 @@ fn browsing_accepts_a_single_direct_video_stream() {
                     && matches!(options[0].probed, Ok(StreamMedia::File(_)))
         )
     });
+    // 标题晚于流探测到达时，应刷新 Browsing 缓存中的网页标题
+    rig.host
+        .send(id, PageEvent::Title("浏览选中的 WebM".to_owned()));
+    rig.wait("标题已更新", |rig| {
+        rig.service
+            .task(id)
+            .is_ok_and(|task| task.spec.title == "浏览选中的 WebM")
+    });
+    // 等 reoffer 落入 offers（紧跟 retitle 后的下一轮循环）
+    std::thread::sleep(Duration::from_millis(50));
     rig.service.choose(id, Answer::Found).unwrap();
     rig.status(id, &Status::Done);
     assert_eq!(
@@ -1226,4 +1235,25 @@ fn browsing_accepts_a_single_direct_video_stream() {
             .len(),
         SMALL_VIDEO as u64
     );
+}
+
+/// 已有探测成功的小直链视频（不触发自动采用）之后才报来拒绝状态码：不报失败，而是按 `play_after` 停在选流页。
+#[test]
+fn a_refused_status_after_a_small_direct_video_still_stops_at_streams() {
+    let mut rig = Rig::new("late-refusal-small", quick());
+    let id = rig.paste("watch/1");
+    rig.wait("网页打开", |rig| rig.host.open().contains(&id));
+    rig.host.send(id, PageEvent::Navigated);
+    rig.stream(id, "ad.mp4");
+    // 等小直链先探测完成，再发 404 定论
+    std::thread::sleep(Duration::from_millis(200));
+    rig.host.send(id, PageEvent::Verdict(Verdict::Refused(404)));
+    rig.status(id, &Status::Waiting(Ask::Stream));
+    rig.wait("选流可选项", |rig| {
+        matches!(
+            rig.model.offer(id),
+            Some(Offer::Streams(options))
+                if options.len() == 1 && matches!(options[0].probed, Ok(StreamMedia::File(_)))
+        )
+    });
 }

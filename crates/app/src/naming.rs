@@ -82,7 +82,10 @@ pub(crate) fn clean_title(text: &str) -> String {
             }
         })
         .collect();
-    truncate(clean.trim().trim_matches('.'), STEM_LIMIT).to_owned()
+    let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    truncate(trimmed, STEM_LIMIT)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_owned()
 }
 
 /// `text` 的前缀，不超过 `limit` 字节、落在字符边界上。
@@ -161,17 +164,18 @@ pub(crate) fn url_extension(url: &Url) -> Option<String> {
 
 /// 网页里找到的直链视频文件的文件名：以网页标题 `title`（已由 [`clean_title`] 整理且非空）为主名，按优先顺序补齐
 /// 视频扩展名（标题本身已带视频扩展名时不再重复拼）：服务器给的文件名中的视频扩展名 → 最终地址末段的视频扩展名 →
-/// `content_type` 对应的视频扩展名 → 服务器给的其余合法扩展名。
+/// `content_type` 对应的视频扩展名 → 服务器给的其余合法扩展名。整理后什么都不剩时为 None（由调用方回退到 [`file_name`]）。
 pub(crate) fn titled_file_name(
     title: &str,
     url: &Url,
     given: Option<&str>,
     content_type: Option<&str>,
-) -> String {
+) -> Option<String> {
     if let (_, Some(ext)) = split_extension(title)
         && is_video_extension(ext)
     {
-        return clean_file_name(title);
+        let cleaned = clean_file_name(title);
+        return (!cleaned.is_empty()).then_some(cleaned);
     }
     let given_ext = given
         .map(str::trim)
@@ -189,10 +193,12 @@ pub(crate) fn titled_file_name(
         .or_else(|| url_ext.as_deref().filter(|ext| is_video_extension(ext)))
         .or(mime_ext.as_deref())
         .or(given_ext.as_deref());
-    match ext {
+    let candidate = match ext {
         Some(ext) => format!("{title}.{ext}"),
         None => title.to_owned(),
-    }
+    };
+    let cleaned = clean_file_name(&candidate);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// 拆出扩展名：最后一个 `.` 之后、不超过 [`EXTENSION_LIMIT`] 字节、只有字母与数字的部分；`.` 在开头（隐藏文件的写法）
@@ -516,8 +522,9 @@ mod tests {
                 &url("https://cdn.example/play.php?id=1"),
                 None,
                 Some("video/mp4; codecs=\"avc1\"")
-            ),
-            "公开课 _ 第 1 讲.mp4"
+            )
+            .as_deref(),
+            Some("公开课 _ 第 1 讲.mp4")
         );
         assert_eq!(
             titled_file_name(
@@ -525,8 +532,9 @@ mod tests {
                 &url("https://cdn.example/media/a1b2c3.webm?sig=1"),
                 None,
                 Some("application/octet-stream")
-            ),
-            "公开课.webm"
+            )
+            .as_deref(),
+            Some("公开课.webm")
         );
         assert_eq!(
             titled_file_name(
@@ -534,8 +542,9 @@ mod tests {
                 &url("https://cdn.example/stream"),
                 Some("raw.mov"),
                 Some("video/mp4")
-            ),
-            "公开课.mov"
+            )
+            .as_deref(),
+            Some("公开课.mov")
         );
         // 标题本身已带视频扩展名时不重复拼接
         assert_eq!(
@@ -544,8 +553,21 @@ mod tests {
                 &url("https://cdn.example/a.mp4"),
                 None,
                 Some("video/mp4")
+            )
+            .as_deref(),
+            Some("demo.mp4")
+        );
+        // 首尾交替的点号与空格应被彻底清理，不产出空文件名或前导空格文件名
+        assert_eq!(clean_title(". ."), "");
+        assert_eq!(clean_title(". .. .mp4"), "mp4");
+        assert_eq!(
+            titled_file_name(
+                ". .. .mp4",
+                &url("https://cdn.example/a.mp4"),
+                None,
+                Some("video/mp4")
             ),
-            "demo.mp4"
+            None
         );
     }
 
