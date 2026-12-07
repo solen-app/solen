@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use hs_m3u8_core::{CancellationToken, Engine, FileOutputOptions, FileRequest, Proxy, Source, Url};
 use solen_plugin::{
     BoxFuture, Bundle, ClaimDecision, ClaimIndex, ClaimRule, Fetch, FetchError, FetchRequest, Home,
-    HostPattern, Index, InstallError, InstallProgress, InstallStage, Isolation, LoadedPlugin,
-    OptionItem, Package, Permission, PluginClaims, Runner, SettingKind,
+    HostOverlap, HostPattern, Index, InstallError, InstallProgress, InstallStage, Isolation,
+    LoadedPlugin, OptionItem, Package, Permission, PluginClaims, Runner, SettingKind,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use super::{Event, Handle, PROGRESS_INTERVAL, Shared, lock};
 use crate::plugins::{
     Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
-    PluginOffer, PluginSource, PluginState, SettingValue, SiteChoice,
+    PluginOffer, PluginSource, PluginState, PluginUrlMatch, SettingValue, SiteChoice,
 };
 use crate::store::{self, PluginRow, RowState, Slot};
 use crate::{Error, Settings};
@@ -35,6 +35,10 @@ const INDEX_FRESH: Duration = Duration::from_secs(60 * 60);
 const INDEX_LIMIT: u64 = 16 << 20;
 /// GitHub 的接口回应最多多少字节。
 const API_LIMIT: u64 = 1 << 20;
+/// 插件 README 最多多少字节。
+const README_LIMIT: u64 = 512 << 10;
+/// 内存里最多缓存多少份按提交取回的插件 README。
+const README_CACHE_MAX: usize = 64;
 /// 解析失败而换新版重试时，等新版装好最多等多久：下载十几 MB 加离线安装与自检，慢的代理下也在几分钟内。
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -326,6 +330,8 @@ pub(super) struct Plugins {
     fetching: tokio::sync::Mutex<()>,
     /// 清扫时独占，装与换版本的整个过程共享：清扫不会删掉在装的
     sweeping: tokio::sync::RwLock<()>,
+    /// 按地址缓存已取回的插件 README 原文
+    readmes: Mutex<BTreeMap<String, String>>,
 }
 
 impl Plugins {
@@ -392,6 +398,7 @@ impl Plugins {
             changes: watch::Sender::new(0),
             fetching: tokio::sync::Mutex::new(()),
             sweeping: tokio::sync::RwLock::new(()),
+            readmes: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -2252,6 +2259,134 @@ impl Handle {
             .collect();
         matches!(suggestion(view, url, &skip), Some(Found::Plugin(_)))
     }
+
+    /// 列出认领网址 `url` 的已启用插件与仓库索引插件（不起进程，不触发联网取索引；供插件页按网址搜索用）。
+    pub fn match_plugins(&self, url: &Url) -> PluginUrlMatch {
+        let plugins = &self.shared.plugins;
+        let (installed, mut drm) = plugins.claims().matching_plugins_sync(url);
+        let mut repo = Vec::new();
+        let registry = lock(&plugins.registry);
+        if let Some((_, view)) = &registry.index {
+            for (id, index) in &view.suggest {
+                let (hits, hit_drm) = index.matching_plugins_sync(url);
+                if hit_drm {
+                    drm = true;
+                }
+                if !hits.is_empty() && !installed.iter().any(|existing| existing == id) {
+                    repo.push(id.clone());
+                }
+            }
+        }
+        PluginUrlMatch {
+            installed,
+            repo,
+            drm,
+        }
+    }
+
+    /// 启用已停用插件 `id` 时会与当前已启用插件产生的新重合主机；已启用或读不出清单时为空。
+    pub fn plugin_enable_overlaps(&self, id: &str) -> Result<Vec<HostOverlap>, Error> {
+        let registry = lock(&self.shared.plugins.registry);
+        let entry = registry
+            .entries
+            .get(id)
+            .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?;
+        if entry.enabled() {
+            return Ok(Vec::new());
+        }
+        let Some(plugin) = &entry.plugin else {
+            return Ok(Vec::new());
+        };
+        let claims = registry.claims_of(Some((id, Some(plugin.rules.as_slice()))));
+        let next = ClaimIndex::build(&claims, registry.sites.clone())
+            .map_err(|error| Error::InvalidInput(error.0))?;
+        Ok(next
+            .overlaps()
+            .into_iter()
+            .filter(|overlap| overlap.plugins.iter().any(|candidate| candidate == id))
+            .collect())
+    }
+
+    /// 返回已装插件 `id` 的数据目录路径（若目录尚未创建则自动建出）。
+    pub fn plugin_data_dir(&self, id: &str) -> Result<PathBuf, Error> {
+        {
+            let registry = lock(&self.shared.plugins.registry);
+            let entry = registry
+                .entries
+                .get(id)
+                .ok_or_else(|| Error::PluginNotFound(id.to_owned()))?;
+            if entry.installed().is_none() {
+                return Err(Error::PluginNotFound(id.to_owned()));
+            }
+        }
+        let dir = self.shared.plugins.home.data_dir(id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| Error::InvalidInput(format!("无法创建插件数据目录：{error}")))?;
+        Ok(dir)
+    }
+
+    /// 读取插件 `id` 的说明（README 原文）：给出 `url`（仓库索引里的 `readme_url`）时经应用代理拉取并缓存；
+    /// 未给出时读取已装插件目录里的 `README.md`（不存在返回 `Ok(None)`）。
+    pub fn plugin_readme(
+        &self,
+        id: &str,
+        url: Option<Url>,
+    ) -> JoinHandle<Result<Option<String>, Error>> {
+        let shared = self.shared.clone();
+        let id = id.to_owned();
+        self.runtime().spawn(async move {
+            if let Some(url) = url {
+                if !is_readme_url_allowed(&url) {
+                    return Err(Error::InvalidInput("说明地址不是 https".to_owned()));
+                }
+                let key = url.as_str().to_owned();
+                if let Some(cached) = lock(&shared.plugins.readmes).get(&key).cloned() {
+                    return Ok(Some(cached));
+                }
+                let mut source = Source::new(url);
+                source.http.proxy = shared.settings()?.proxy;
+                let fetched = shared
+                    .engine
+                    .fetch(&source, README_LIMIT)
+                    .await
+                    .map_err(|error| Error::PluginIndex(error.to_string()))?;
+                let text = String::from_utf8(fetched.body)
+                    .map_err(|_| Error::PluginIndex("说明文档不是有效的 UTF-8 文本".to_owned()))?;
+                let mut cache = lock(&shared.plugins.readmes);
+                if cache.len() >= README_CACHE_MAX {
+                    cache.clear();
+                }
+                cache.insert(key, text.clone());
+                return Ok(Some(text));
+            }
+            let path = {
+                let registry = lock(&shared.plugins.registry);
+                registry
+                    .entries
+                    .get(&id)
+                    .and_then(|entry| entry.plugin.as_ref())
+                    .map(|plugin| plugin.dir.join("README.md"))
+            };
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            tokio::task::spawn_blocking(move || match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() <= README_LIMIT => {
+                    std::fs::read_to_string(&path)
+                        .map(Some)
+                        .map_err(|error| Error::PluginIndex(format!("读取说明文档失败：{error}")))
+                }
+                Ok(meta) if meta.is_file() => {
+                    Err(Error::PluginIndex("说明文档超过大小上限".to_owned()))
+                }
+                Ok(_) => Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(Error::PluginIndex(format!("读取说明文档失败：{error}"))),
+            })
+            .await
+            .map_err(|_| Error::Closed)?
+        })
+    }
 }
 
 impl Shared {
@@ -2566,9 +2701,29 @@ fn info(id: &str, entry: &Entry) -> PluginInfo {
             })
             .collect()
     });
+    let mut hosts = Vec::new();
+    let mut seen_hosts = BTreeSet::new();
+    let mut any_host = false;
+    if let Some(plugin) = &entry.plugin {
+        for rule in &plugin.rules {
+            if rule.refuse.is_some() {
+                continue;
+            }
+            if rule.any_host {
+                any_host = true;
+            }
+            for host in &rule.hosts {
+                if seen_hosts.insert(host.clone()) {
+                    hosts.push(host.clone());
+                }
+            }
+        }
+    }
     PluginInfo {
         id: id.to_owned(),
         name: entry.name.clone(),
+        author: manifest.and_then(|manifest| manifest.author.clone()),
+        description: manifest.and_then(|manifest| manifest.description.clone()),
         version: entry.installed().map(|slot| slot.version.clone()),
         source: row.map(|row| row.source.clone()),
         commit: row.and_then(|row| row.commit.clone()),
@@ -2586,7 +2741,21 @@ fn info(id: &str, entry: &Entry) -> PluginInfo {
             .map(|manifest| manifest.permissions.clone())
             .or_else(|| row.map(|row| row.permissions.clone()))
             .unwrap_or_default(),
+        follow: manifest.and_then(|manifest| manifest.follow.clone()),
+        hosts,
+        any_host,
         settings,
         update: entry.update.clone(),
     }
+}
+
+/// 校验插件说明文档地址：仅允许 `https` 或本机回环地址。
+fn is_readme_url_allowed(url: &Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    if url.scheme() == "http" {
+        return matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    }
+    false
 }

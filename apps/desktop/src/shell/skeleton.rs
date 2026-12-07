@@ -710,8 +710,29 @@ impl Shell {
             )
     }
 
-    /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮。
-    fn trouble_section(&self, trouble: Trouble, _cx: &Context<Self>) -> Div {
+    /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮，与插件相关的失败另给打开插件页的入口。
+    fn trouble_section(&self, trouble: Trouble, cx: &Context<Self>) -> Div {
+        let mut extras: Vec<AnyElement> = Vec::new();
+        if trouble.cookies
+            && let Some(button) = disk_access::button()
+        {
+            extras.push(button.into_any_element());
+        }
+        if let Some((plugin_id, settings)) = trouble.plugin {
+            let label = if settings {
+                "打开插件设置"
+            } else {
+                "查看插件详情"
+            };
+            extras.push(
+                Button::new("trouble-plugin", label, Kind::Secondary)
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_plugins_at(plugin_id.clone(), settings, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         div()
             .flex()
             .flex_col()
@@ -730,7 +751,17 @@ impl Shell {
                     .text_color(theme::ink_2())
                     .child(trouble.advice),
             )
-            .children(trouble.cookies.then(disk_access::button).flatten())
+            .when(!extras.is_empty(), |section| {
+                section.child(
+                    div()
+                        .mt(px(4.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(extras),
+                )
+            })
     }
 
     /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。

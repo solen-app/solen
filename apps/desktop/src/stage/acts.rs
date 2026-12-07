@@ -21,6 +21,11 @@ pub enum Act {
     },
     /// 不安装插件，改到网页里找流
     SkipInstall,
+    /// 打开插件页查看对应插件的详情（`settings` 为 true 时聚焦到设置区）
+    ViewPlugin {
+        id: String,
+        settings: bool,
+    },
     /// 从选流打开网页，由用户在里面找
     OpenPage,
     /// 再打开用户收起了的网页

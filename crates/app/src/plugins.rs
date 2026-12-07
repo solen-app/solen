@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use solen_plugin::{HostOverlap, InstallProgress, Isolation, Op, Permission, SettingDef};
+use solen_plugin::{
+    HostOverlap, HostPattern, InstallProgress, Isolation, Op, Permission, SettingDef,
+};
 
 /// 默认的插件仓库（`<所有者>/<仓库>`）。
 pub const DEFAULT_REPOSITORY: &str = "solen-app/plugins";
@@ -97,6 +99,10 @@ pub struct PluginInfo {
     pub id: String,
     /// 清单的名字；还没装上时为索引里的，索引里也没有时为编号
     pub name: String,
+    /// 清单里的作者；还没装上或未声明时为 None
+    pub author: Option<String>,
+    /// 清单里的一句说明；还没装上或未声明时为 None
+    pub description: Option<String>,
     /// 在用的版本；还没装上时为 None
     pub version: Option<String>,
     /// 从哪装的；这次运行里第一次装、还没装上（在装或没装成，还没记进存储）时为 None
@@ -112,9 +118,26 @@ pub struct PluginInfo {
     pub isolation: Option<Isolation>,
     pub ops: Vec<Op>,
     pub permissions: Vec<Permission>,
+    /// 跟随上游发版的包名（清单声明的）
+    pub follow: Option<String>,
+    /// 认领规则里声明的网站主机模式（不含 DRM 拒绝规则，按先后去重）
+    pub hosts: Vec<HostPattern>,
+    /// 是否有非拒绝的任意主机认领规则（`any_host: true`）
+    pub any_host: bool,
     pub settings: Vec<SettingValue>,
     /// 渠道上的新版（只对仓库的插件，取到过索引时）
     pub update: Option<Available>,
+}
+
+/// 按网址查询支持它的插件的结果（[`crate::Handle::match_plugins`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginUrlMatch {
+    /// 已装且启用的插件中认领该网址的编号
+    pub installed: Vec<String>,
+    /// 仓库索引中认领该网址的插件编号（不含已出现在 `installed` 中的）
+    pub repo: Vec<String>,
+    /// 是否命中了标为 DRM 拒绝的规则
+    pub drm: bool,
 }
 
 /// 安装前要用户确认的（[`crate::Handle::inspect_plugin`]）。

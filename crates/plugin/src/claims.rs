@@ -285,6 +285,44 @@ impl ClaimIndex {
         matches!(self.lookup_sync(url), Ok(ClaimDecision::Plugin(_)))
     }
 
+    /// 同步列出所有认领 `url` 的插件编号（按主机命中的排在 `any_host` 前，均按索引顺序去重），以及是否命中标有
+    /// `refuse: "drm"` 的规则（不启动进程、不因 `site_plugin` 裁剪候选；供插件页按网址查找用）。
+    pub fn matching_plugins_sync(&self, url: &Url) -> (Vec<String>, bool) {
+        let Some(host) = http_host(url) else {
+            return (Vec::new(), false);
+        };
+        let url_str = url.as_str();
+        let mut matched: Vec<String> = Vec::new();
+        let mut drm = false;
+        let mut push = |id: &str| {
+            if !matched.iter().any(|existing| existing == id) {
+                matched.push(id.to_owned());
+            }
+        };
+
+        for (p_idx, rule_indices) in self.host_candidates(&host) {
+            if let Some((refuse, _)) = self.eval_host_rules_sync(p_idx, &rule_indices, url_str) {
+                match refuse {
+                    Some(Refuse::Drm) => drm = true,
+                    None => push(&self.plugins[p_idx].id),
+                }
+            }
+        }
+        for plugin in &self.plugins {
+            for &r_idx in &plugin.any_host_indices {
+                let rule = &plugin.rules[r_idx];
+                if rule.matches_url(url_str) {
+                    match rule.refuse {
+                        Some(Refuse::Drm) => drm = true,
+                        None => push(&plugin.id),
+                    }
+                    break;
+                }
+            }
+        }
+        (matched, drm)
+    }
+
     /// 同步匹配（不调用插件进程；命中未带 `refuse` 的 `ask: true` 规则时按认领算）。
     pub fn lookup_sync(&self, url: &Url) -> Result<ClaimDecision, InvariantViolation> {
         Ok(self.trace_lookup_static(url)?.decision)
@@ -852,5 +890,51 @@ mod tests {
                 plugin: "multi".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn matching_plugins_sync_lists_all_matching_candidates_and_drm() {
+        let p1 = PluginClaims {
+            id: "alpha".to_owned(),
+            rules: vec![rule_json(serde_json::json!({
+                "hosts": ["video.test"],
+                "pattern": r"^https://video\.test/v/.*"
+            }))],
+        };
+        let p2 = PluginClaims {
+            id: "beta".to_owned(),
+            rules: vec![
+                rule_json(serde_json::json!({
+                    "hosts": ["video.test"]
+                })),
+                rule_json(serde_json::json!({
+                    "hosts": ["drm.test"],
+                    "refuse": "drm"
+                })),
+            ],
+        };
+        let p3 = PluginClaims {
+            id: "any".to_owned(),
+            rules: vec![rule_json(serde_json::json!({
+                "any_host": true,
+                "pattern": r"/v/\d+$"
+            }))],
+        };
+        let index = ClaimIndex::build(&[p1, p2, p3], BTreeMap::new()).unwrap();
+
+        let (hits, drm) =
+            index.matching_plugins_sync(&Url::parse("https://video.test/v/42").unwrap());
+        assert_eq!(hits, vec!["alpha", "beta", "any"]);
+        assert!(!drm);
+
+        let (hits, drm) =
+            index.matching_plugins_sync(&Url::parse("https://drm.test/play").unwrap());
+        assert!(hits.is_empty());
+        assert!(drm);
+
+        let (hits, drm) =
+            index.matching_plugins_sync(&Url::parse("https://other.test/v/9").unwrap());
+        assert_eq!(hits, vec!["any"]);
+        assert!(!drm);
     }
 }

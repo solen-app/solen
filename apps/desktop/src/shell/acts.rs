@@ -41,6 +41,11 @@ impl Shell {
                 .when_some(detail.clone(), |button, detail| button.detail(detail))
                 .disabled(!ready),
             Act::SkipInstall => Button::new("skip-install", "不安装", Kind::Secondary),
+            Act::ViewPlugin { settings, .. } => Button::new(
+                "view-plugin",
+                if *settings { "插件设置" } else { "查看" },
+                Kind::Text,
+            ),
             Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text),
             Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary).size(Size::Large),
             Act::SkipLogin => Button::new("skip-login", "不登录", Kind::Text),
@@ -73,6 +78,10 @@ impl Shell {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::SkipInstall, cx);
             }),
+            Act::ViewPlugin {
+                id: plugin_id,
+                settings,
+            } => self.open_plugins_at(plugin_id, settings, window, cx),
             Act::OpenPage => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::OpenPage, cx);

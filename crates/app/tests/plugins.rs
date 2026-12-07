@@ -2044,3 +2044,202 @@ if __name__ == "__main__":
     assert_eq!(final_info.state, PluginState::Ready);
     assert_eq!(final_info.version.as_deref(), Some("2026.12.07"));
 }
+
+/// 插件页查询接口：
+/// - `PluginInfo` 带出本地插件的 `author`、`description`、`hosts`；
+/// - `plugin_enable_overlaps` 对停用插件准确报出启用时新重合的主机；
+/// - `match_plugins` 汇总已启用插件与仓库索引插件并标出 DRM；
+/// - `plugin_data_dir` 确保目录存在；
+/// - `plugin_readme` 读取本地 `README.md`、拉取并缓存远端说明、拒绝非 https 地址。
+#[test]
+fn plugin_page_queries_match_urls_enable_overlaps_data_dir_and_readme() {
+    let dir = test_dir("page-queries");
+    let rt = Runtime::new().unwrap();
+
+    let make_local = |id: &str, host: &str, readme: Option<&str>| {
+        let pdir = dir.join(format!("src-{id}"));
+        std::fs::create_dir_all(&pdir).unwrap();
+        let manifest = serde_json::json!({
+            "protocol": 1,
+            "id": id,
+            "name": format!("Plugin {id}"),
+            "version": "1.0.0",
+            "author": "Tester",
+            "description": format!("Desc {id}"),
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": [host] }]
+        });
+        std::fs::write(pdir.join("plugin.json"), manifest.to_string()).unwrap();
+        let py = format!(
+            "from solen_plugin import Plugin\nplugin = Plugin({id:?}, '1.0.0')\n@plugin.on('resolve')\ndef r(_c, _q): return {{'entries': []}}\nif __name__ == '__main__': plugin.run()\n"
+        );
+        std::fs::write(pdir.join("main.py"), py).unwrap();
+        if let Some(body) = readme {
+            std::fs::write(pdir.join("README.md"), body).unwrap();
+        }
+        pdir
+    };
+
+    let p1_dir = make_local("one", "shared.test", Some("# Local One\n\n本地说明"));
+    let p2_dir = make_local("two", "shared.test", None);
+
+    let readme_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let readme_hits_srv = readme_hits.clone();
+    let index_json = Arc::new(std::sync::Mutex::new(String::new()));
+    let index_srv = index_json.clone();
+    let base = rt.block_on(async {
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                get(move || {
+                    let body = index_srv.lock().unwrap().clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/readme.md",
+                get(move || {
+                    readme_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move { (StatusCode::OK, "# Remote\n\n远端说明") }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    *index_json.lock().unwrap() = serde_json::json!({
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": 1_796_621_898,
+        "plugins": [{
+            "id": "repo-only",
+            "name": "Repo Only",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "default_channel": "stable",
+            "claims": [
+                { "hosts": ["shared.test"] },
+                { "hosts": ["drm.test"], "refuse": "drm" }
+            ],
+            "readme_url": format!("{base}/readme.md"),
+            "channels": {
+                "stable": {
+                    "version": "1.0.0",
+                    "commit": "abcdef1234567890",
+                    "url": "https://github.com/solen-app/plugins/releases/download/x/x.zip",
+                    "size": 10,
+                    "sha256": "a".repeat(64),
+                    "updated_at": 1_796_621_898
+                }
+            }
+        }]
+    })
+    .to_string();
+
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/index.json")).unwrap(),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    for (id, pdir) in [("one", p1_dir), ("two", p2_dir)] {
+        service
+            .install_plugin(id, InstallFrom::Local(pdir), Accept::default())
+            .unwrap();
+        wait_plugin_ready(&rt, &service, &mut events, id);
+    }
+
+    // 停用 two 后再检查启用 two 会产生的重合主机
+    service
+        .set_plugin_enabled("two", false, &BTreeMap::new())
+        .unwrap();
+    let overlaps = service.plugin_enable_overlaps("two").unwrap();
+    assert_eq!(overlaps.len(), 1);
+    assert_eq!(overlaps[0].pattern.as_pattern_str(), "shared.test");
+    service
+        .set_plugin_enabled("two", true, &BTreeMap::new())
+        .unwrap();
+    assert!(service.plugin_enable_overlaps("two").unwrap().is_empty());
+
+    // PluginInfo 补齐的详情字段
+    let one = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "one")
+        .unwrap();
+    assert_eq!(one.author.as_deref(), Some("Tester"));
+    assert_eq!(one.description.as_deref(), Some("Desc one"));
+    assert_eq!(one.hosts.len(), 1);
+    assert!(!one.any_host);
+
+    // 拉取仓库索引后按网址查找
+    rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    let matched = service.match_plugins(&Url::parse("https://shared.test/v/1").unwrap());
+    assert_eq!(matched.installed, vec!["one", "two"]);
+    assert_eq!(matched.repo, vec!["repo-only"]);
+    assert!(!matched.drm);
+    let drm = service.match_plugins(&Url::parse("https://drm.test/play").unwrap());
+    assert!(drm.installed.is_empty());
+    assert!(drm.repo.is_empty());
+    assert!(drm.drm);
+
+    // 数据目录自动创建
+    let data_dir = service.plugin_data_dir("one").unwrap();
+    assert!(data_dir.is_dir());
+
+    // 本地与远端 README（含内存缓存与非 https 拦截）
+    let local_md = rt
+        .block_on(service.plugin_readme("one", None))
+        .unwrap()
+        .unwrap();
+    assert!(local_md.as_deref().unwrap().contains("本地说明"));
+    assert_eq!(
+        rt.block_on(service.plugin_readme("two", None))
+            .unwrap()
+            .unwrap(),
+        None
+    );
+    let remote_url = Url::parse(&format!("{base}/readme.md")).unwrap();
+    let first = rt
+        .block_on(service.plugin_readme("repo-only", Some(remote_url.clone())))
+        .unwrap()
+        .unwrap();
+    let second = rt
+        .block_on(service.plugin_readme("repo-only", Some(remote_url)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, second);
+    assert!(first.as_deref().unwrap().contains("远端说明"));
+    assert_eq!(readme_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let rejected = rt
+        .block_on(service.plugin_readme(
+            "repo-only",
+            Some(Url::parse("http://evil.test/r.md").unwrap()),
+        ))
+        .unwrap();
+    assert!(rejected.is_err());
+}

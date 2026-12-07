@@ -1,0 +1,235 @@
+//! 插件页文案、类型筛选与元信息格式化辅助，不认识任何特定插件。
+
+use std::collections::BTreeSet;
+
+use hs_m3u8_core::Url;
+use solen_app::PluginSource;
+use solen_app::plugin::{HostPattern, Listing, Op, Permission};
+
+/// 插件类型筛选（照清单的 `ops`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    All,
+    Resolve,
+    Download,
+    Hooks,
+    Search,
+}
+
+impl Category {
+    pub const ALL: [Category; 5] = [
+        Category::All,
+        Category::Resolve,
+        Category::Download,
+        Category::Hooks,
+        Category::Search,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::All => "全部",
+            Category::Resolve => "解析",
+            Category::Download => "下载",
+            Category::Hooks => "密钥与分片",
+            Category::Search => "搜索",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::All => "cat-all",
+            Category::Resolve => "cat-resolve",
+            Category::Download => "cat-download",
+            Category::Hooks => "cat-hooks",
+            Category::Search => "cat-search",
+        }
+    }
+
+    /// 具备操作 `ops` 的插件是否符合当前筛选。
+    pub fn matches(self, ops: &[Op]) -> bool {
+        match self {
+            Category::All => true,
+            Category::Resolve => ops.contains(&Op::Resolve),
+            Category::Download => ops.contains(&Op::Download),
+            Category::Hooks => ops.contains(&Op::Key) || ops.contains(&Op::Segment),
+            Category::Search => ops.contains(&Op::Search),
+        }
+    }
+}
+
+/// 将清单的 `ops` 归类为面向用户的能力说明（按顺序去重）。
+pub fn ops_summary(ops: &[Op]) -> String {
+    let mut labels: Vec<&'static str> = Vec::new();
+    let mut push = |label: &'static str| {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    };
+    for op in ops {
+        match op {
+            Op::Resolve => push("解析"),
+            Op::Download => push("下载"),
+            Op::Key => push("取密钥"),
+            Op::Segment => push("处理分片"),
+            Op::Search => push("搜索"),
+            Op::Claim | Op::Options => {}
+        }
+    }
+    if labels.is_empty() {
+        "—".to_owned()
+    } else {
+        labels.join(" · ")
+    }
+}
+
+/// 权限简称（用于四格读数与列表摘要）。
+pub fn permission_name(permission: Permission) -> &'static str {
+    match permission {
+        Permission::BrowserCookies => "读取浏览器登录信息",
+        Permission::AnyHost => "匹配任意主机",
+    }
+}
+
+/// 权限详细说明（用于安装与更新确认面板）。
+pub fn permission_detail(permission: Permission) -> &'static str {
+    match permission {
+        Permission::BrowserCookies => {
+            "读取本机浏览器的登录信息（需访问浏览器数据与钥匙串，此插件不隔离）"
+        }
+        Permission::AnyHost => "允许按正则匹配不限主机的网址",
+    }
+}
+
+/// 四格读数里的权限汇总：未声明时为「无」。
+pub fn permissions_summary(permissions: &[Permission]) -> String {
+    if permissions.is_empty() {
+        "无".to_owned()
+    } else {
+        permissions
+            .iter()
+            .map(|p| permission_name(*p))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+/// 来源展示文案。
+pub fn source_label(source: &PluginSource) -> String {
+    match source {
+        PluginSource::Repo { repository, .. } => format!("插件仓库 {repository}"),
+        PluginSource::GitHub {
+            repository,
+            tag,
+            path,
+        } => {
+            if path.is_empty() {
+                format!("GitHub {repository}@{tag}")
+            } else {
+                format!("GitHub {repository}@{tag}（{path}）")
+            }
+        }
+        PluginSource::Local { dir } => format!("本地目录 {}", dir.display()),
+    }
+}
+
+/// 渠道展示名：常见渠道译为书面中文，其余原样显示。
+pub fn channel_label(channel: &str) -> String {
+    match channel {
+        "stable" => "稳定版".to_owned(),
+        "nightly" => "每夜版".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// 提交哈希缩写（前 7 个 ASCII 字符）。
+pub fn short_commit(commit: &str) -> &str {
+    let end = commit
+        .char_indices()
+        .nth(7)
+        .map_or(commit.len(), |(idx, _)| idx);
+    &commit[..end]
+}
+
+/// Unix 秒日期格式化（0 或超范围返回「—」）。
+pub fn updated_label(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "—".to_owned();
+    }
+    crate::clock::local(seconds, "%Y-%m-%d").unwrap_or_else(|| "—".to_owned())
+}
+
+/// 从仓库索引条目提取支持的主机模式列表（排除 DRM 拒绝规则，去重保序）以及是否含 `any_host`。
+pub fn listing_hosts(listing: &Listing) -> (Vec<HostPattern>, bool) {
+    let mut hosts = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut any_host = false;
+    for rule in &listing.claims {
+        if rule.refuse.is_some() {
+            continue;
+        }
+        if rule.any_host {
+            any_host = true;
+        }
+        for host in &rule.hosts {
+            if seen.insert(host.clone()) {
+                hosts.push(host.clone());
+            }
+        }
+    }
+    (hosts, any_host)
+}
+
+/// 列表行上的「支持网站数量」简短描述。
+pub fn hosts_summary(count: usize, any_host: bool) -> Option<String> {
+    match (count, any_host) {
+        (0, false) => None,
+        (0, true) => Some("支持匹配规则的任意网站".to_owned()),
+        (n, false) => Some(format!("支持 {n} 个网站")),
+        (n, true) => Some(format!("支持 {n} 个网站及任意主机规则")),
+    }
+}
+
+/// 判定搜索框输入是否为一条可用于「按网址查找插件」的 http(s) 网址。
+pub fn parse_search_url(query: &str) -> Option<Url> {
+    let trimmed = query.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    url.host_str().filter(|host| !host.is_empty())?;
+    Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_url_requires_http_scheme_and_host() {
+        assert!(parse_search_url("https://example.com/v/1").is_some());
+        assert!(parse_search_url("  http://sub.example.org/watch  ").is_some());
+        assert!(parse_search_url("example.com").is_none());
+        assert!(parse_search_url("ftp://example.com/file").is_none());
+        assert!(parse_search_url("https://").is_none());
+    }
+
+    #[test]
+    fn category_matches_declared_ops() {
+        assert!(Category::All.matches(&[]));
+        assert!(Category::Resolve.matches(&[Op::Resolve]));
+        assert!(!Category::Download.matches(&[Op::Resolve]));
+        assert!(Category::Hooks.matches(&[Op::Key]));
+        assert!(Category::Hooks.matches(&[Op::Segment]));
+        assert!(Category::Search.matches(&[Op::Search]));
+    }
+
+    #[test]
+    fn ops_and_commit_formatting_are_clean() {
+        assert_eq!(
+            ops_summary(&[Op::Resolve, Op::Claim, Op::Download, Op::Options]),
+            "解析 · 下载"
+        );
+        assert_eq!(short_commit("abcdef1234567890"), "abcdef1");
+        assert_eq!(short_commit("abc"), "abc");
+    }
+}

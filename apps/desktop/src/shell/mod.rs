@@ -43,6 +43,7 @@ use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
 use crate::pages::{Host, Pages};
+use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
 use crate::tasks::{Pasted, Row, Tasks, TasksEvent};
@@ -84,10 +85,16 @@ struct Clip {
     url: Url,
 }
 
-/// 开着的设置。
-struct OpenSettings {
-    view: Entity<SettingsView>,
-    /// 打开之前的焦点：关上时回到那里
+/// 占满顶栏以下的覆层：设置页与插件页互斥，之间直接切换时保留最初的焦点。
+enum Overlay {
+    Settings(Entity<SettingsView>),
+    Plugins(Entity<PluginsView>),
+}
+
+/// 开着的覆层（设置页或插件页）。
+struct OpenOverlay {
+    kind: Overlay,
+    /// 打开之前的焦点：完全关上时回到那里
     before: Option<FocusHandle>,
     _subscription: Subscription,
 }
@@ -106,8 +113,8 @@ pub struct Shell {
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
     stage_focus: FocusHandle,
-    /// 开着的设置
-    settings: Option<OpenSettings>,
+    /// 开着的设置页或插件页
+    overlay: Option<OpenOverlay>,
     /// 单栏时正看着选中的任务；否则看着列表
     viewing: bool,
     /// 正在问的要不要退出与面板的焦点
@@ -229,7 +236,7 @@ impl Shell {
             paste,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
-            settings: None,
+            overlay: None,
             viewing: false,
             question: None,
             question_focus: cx.focus_handle(),
@@ -356,16 +363,30 @@ impl Shell {
     fn scene(&self, now: Instant, cx: &gpui_kit::App) -> Option<stage::Scene> {
         let tasks = self.tasks.read(cx);
         let row = self.selected_row(tasks, cx)?;
+        let (plugin_installable, plugin_cookie_settings) = row
+            .task
+            .spec
+            .web()
+            .map(|web| {
+                let service = tasks.service();
+                let installable = service.can_install_for_task(&web.plugin);
+                let cookie_settings = service.plugins().into_iter().any(|info| {
+                    info.id == web.plugin
+                        && info
+                            .permissions
+                            .contains(&solen_app::plugin::Permission::BrowserCookies)
+                        && !info.settings.is_empty()
+                });
+                (installable, cookie_settings)
+            })
+            .unwrap_or((false, false));
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
             home: self.home.as_deref(),
             pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
-            plugin_installable: row
-                .task
-                .spec
-                .web()
-                .is_some_and(|web| tasks.service().can_install_for_task(&web.plugin)),
+            plugin_installable,
+            plugin_cookie_settings,
             seeding: self
                 .configured
                 .as_ref()
@@ -401,7 +422,7 @@ impl Shell {
             By::Paste | By::Key => {}
         }
         if matches!(by, By::Click | By::Paste) {
-            self.close_settings(window, cx);
+            self.close_overlay(window, cx);
             let stale = id
                 .and_then(|id| self.tasks.read(cx).row(id))
                 .is_some_and(|row| {
@@ -448,9 +469,9 @@ impl Shell {
         }
     }
 
-    /// 待机（没有任务、设置没开着）时粘贴栏在圆盘下面，高一档。
+    /// 待机（没有任务、覆层没开着）时粘贴栏在圆盘下面，高一档。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
-        self.tasks.read(cx).rows().is_empty() && self.settings.is_none()
+        self.tasks.read(cx).rows().is_empty() && self.overlay.is_none()
     }
 
     fn sync_standby(&mut self, cx: &mut Context<Self>) {
@@ -459,21 +480,49 @@ impl Shell {
             .update(cx, |paste, cx| paste.set_standby(standby, cx));
     }
 
-    /// 打开设置；已开着时关上（在问要不要退出时不关）。
+    /// 设置页正开着。
+    pub(super) fn settings_open(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|open| &open.kind),
+            Some(Overlay::Settings(_))
+        )
+    }
+
+    /// 插件页正开着。
+    pub(super) fn plugins_open(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|open| &open.kind),
+            Some(Overlay::Plugins(_))
+        )
+    }
+
+    /// 打开设置；已开着时关上（在问要不要退出时不关）；插件页开着时直接切到设置。
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             return;
         }
-        if self.settings.is_some() {
-            self.close_settings(window, cx);
+        if self.settings_open() {
+            self.close_overlay(window, cx);
         } else {
             self.open_settings(window, cx);
         }
     }
 
-    /// 关上设置，焦点回到打开之前的地方；没开着时什么也不做。
-    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(open) = self.settings.take() else {
+    /// 打开插件页；已开着时关上（在问要不要退出时不关）；设置页开着时直接切到插件页。
+    fn toggle_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.plugins_open() {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_plugins(None, window, cx);
+        }
+    }
+
+    /// 关上设置页或插件页，焦点回到打开之前的地方；没开着时什么也不做。
+    pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.overlay.take() else {
             return;
         };
         match &open.before {
@@ -484,9 +533,23 @@ impl Shell {
         cx.notify();
     }
 
+    /// 关上覆层前的弹窗（若插件页有模态确认或外部安装面板，先关弹窗）；否则关上覆层。
+    pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            ..
+        }) = &self.overlay
+            && view.update(cx, |view, cx| view.dismiss_modal(window, cx))
+        {
+            cx.notify();
+            return;
+        }
+        self.close_overlay(window, cx);
+    }
+
     /// 打开设置；已开着、在问要不要退出时什么也不做。读不出设置时提示原因。
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() || self.question.is_some() {
+        if self.settings_open() || self.question.is_some() {
             return;
         }
         let settings = match self.tasks.read(cx).service().settings() {
@@ -496,6 +559,10 @@ impl Shell {
                 return;
             }
         };
+        let before = self
+            .overlay
+            .as_ref()
+            .map_or_else(|| window.focused(cx), |open| open.before.clone());
         let home = self.home.clone();
         let (tasks, updates) = (self.tasks.clone(), self.updates.clone());
         let view = cx.new(|cx| SettingsView::new(tasks, updates, home, settings, window, cx));
@@ -503,17 +570,72 @@ impl Shell {
             &view,
             window,
             |this: &mut Self, _, event: &SettingsEvent, window, cx| match event {
-                SettingsEvent::Dismissed => this.close_settings(window, cx),
+                SettingsEvent::Dismissed => this.close_overlay(window, cx),
             },
         );
-        self.settings = Some(OpenSettings {
-            view,
-            before: window.focused(cx),
+        self.overlay = Some(OpenOverlay {
+            kind: Overlay::Settings(view),
+            before,
             _subscription: subscription,
         });
         self.focus.focus(window, cx);
         self.sync_standby(cx);
         cx.notify();
+    }
+
+    /// 打开插件页（已开着时定位到 `target`）；在问要不要退出时什么也不做。
+    pub(super) fn open_plugins(
+        &mut self,
+        target: Option<PluginTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        if let Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            ..
+        }) = &self.overlay
+        {
+            if let Some(target) = target {
+                view.update(cx, |view, cx| view.select_plugin(target, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let before = self
+            .overlay
+            .as_ref()
+            .map_or_else(|| window.focused(cx), |open| open.before.clone());
+        let tasks = self.tasks.clone();
+        let view = cx.new(|cx| PluginsView::new(tasks, target, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this: &mut Self, _, event: &PluginsEvent, window, cx| match event {
+                PluginsEvent::Dismissed => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            before,
+            _subscription: subscription,
+        });
+        self.focus.focus(window, cx);
+        self.sync_standby(cx);
+        cx.notify();
+    }
+
+    /// 打开插件页并选中插件 `id`（`settings` 为 true 时聚焦到它的设置区）。
+    pub(super) fn open_plugins_at(
+        &mut self,
+        id: String,
+        settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_plugins(Some(PluginTarget { id, settings }), window, cx);
     }
 
     /// 打开设置的「更新与关于」一组。
@@ -524,8 +646,12 @@ impl Shell {
     /// 打开设置（已开着时照旧）并换到 `section` 这一组。
     fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
-        if let Some(open) = &self.settings {
-            open.view.update(cx, |view, cx| view.show(section, cx));
+        if let Some(OpenOverlay {
+            kind: Overlay::Settings(view),
+            ..
+        }) = &self.overlay
+        {
+            view.update(cx, |view, cx| view.show(section, cx));
         }
     }
 }
@@ -571,7 +697,7 @@ impl Render for Shell {
         };
         let standby = self.standby(cx);
         // 单栏时列表与舞台一次显示一个
-        let staged = !standby && self.settings.is_none() && (!single || self.viewing);
+        let staged = !standby && self.overlay.is_none() && (!single || self.viewing);
         let web = if staged { self.web_page(cx) } else { None };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
         let scene = if staged && web.is_none() {
@@ -593,12 +719,16 @@ impl Render for Shell {
                 (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
                 (None, None) => None,
             });
-        let body = if let Some(open) = &self.settings {
+        let body = if let Some(open) = &self.overlay {
+            let content = match &open.kind {
+                Overlay::Settings(view) => view.clone().into_any_element(),
+                Overlay::Plugins(view) => view.clone().into_any_element(),
+            };
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(open.view.clone())
+                .child(content)
                 .into_any_element()
         } else if standby {
             self.render_standby(window, cx).into_any_element()
@@ -608,7 +738,7 @@ impl Render for Shell {
             self.render_column(column, cx).into_any_element()
         };
         let corner = self
-            .settings
+            .overlay
             .is_some()
             .then(|| stage::corner_disc(width, height, cx));
         let cx = &*cx;

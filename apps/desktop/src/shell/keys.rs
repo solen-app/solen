@@ -52,7 +52,7 @@ impl Shell {
     pub(super) fn key_context(&self) -> &'static str {
         if self.question.is_some() {
             LEAVING
-        } else if self.settings.is_some() || self.editing_headers.is_some() {
+        } else if self.overlay.is_some() || self.editing_headers.is_some() {
             SHELL
         } else {
             SHELL_AND_TASKS
@@ -72,8 +72,8 @@ impl Shell {
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
-        } else if self.settings.is_some() {
-            self.close_settings(window, cx);
+        } else if self.overlay.is_some() {
+            self.dismiss_overlay(window, cx);
         } else if self.editing_headers.take().is_none() && self.more.take().is_none() {
             self.viewing = false;
         }

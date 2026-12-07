@@ -14,6 +14,7 @@ mod format;
 mod headers;
 mod main_window;
 mod pages;
+mod plugins;
 mod rate;
 mod route;
 mod settings;

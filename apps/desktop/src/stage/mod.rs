@@ -112,6 +112,8 @@ pub struct Trouble {
     pub advice: String,
     /// 没能从浏览器读出 Cookie：缺权限时另给打开系统设置的按钮
     pub cookies: bool,
+    /// 关联插件的跳转入口：`(插件编号, 是否直接定位到插件设置)`
+    pub plugin: Option<(String, bool)>,
 }
 
 impl Scene {
@@ -146,6 +148,8 @@ pub struct Around<'a> {
     pub pikpak: bool,
     /// 定下的网页视频任务所需的插件此刻可安装或重装
     pub plugin_installable: bool,
+    /// 定下的网页视频任务所需的插件已装、声明了 `browser-cookies` 权限且带有设置项
+    pub plugin_cookie_settings: bool,
     /// 设置里的做种条件；读不出设置时为 None
     pub seeding: Option<Seeding>,
 }
@@ -266,6 +270,7 @@ mod testing {
             home: None,
             pikpak: false,
             plugin_installable: false,
+            plugin_cookie_settings: false,
             seeding: Some(Seeding::default()),
         }
     }

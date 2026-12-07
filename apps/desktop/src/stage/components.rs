@@ -76,6 +76,10 @@ pub(super) fn scene(row: &Row, offer: &PluginOffer) -> Scene {
         None,
         vec![
             DISCARD,
+            Act::ViewPlugin {
+                id: offer.id.clone(),
+                settings: false,
+            },
             Act::SkipInstall,
             Act::Start {
                 label: if again {

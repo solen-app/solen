@@ -1,0 +1,581 @@
+//! 插件页左栏：搜索框（支持按名字/说明或粘贴网址匹配）、仓库/已安装/有更新三个视图、类型筛选、「从本地目录或 GitHub
+//! 安装」入口与插件列表行。
+
+use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+};
+use solen_app::{InstallFrom, PluginInfo, PluginState};
+
+use super::text::{self, Category};
+use super::{IndexState, PluginItem, PluginsEvent, PluginsView, SIDE, ViewTab};
+use crate::format;
+use crate::theme;
+use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward};
+
+impl PluginsView {
+    /// 左栏：`width` 为双栏时的固定宽，单栏时为 None（占满窗口）。
+    pub(super) fn render_list(&self, width: Option<f32>, single: bool, cx: &Context<Self>) -> Div {
+        let installed_count = self.installed.len();
+        let updates_count = self
+            .installed
+            .iter()
+            .filter(|info| info.update.is_some())
+            .count();
+        let (items, url_match) = self.visible_items(cx);
+
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("插件"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("plugins-external", "从本地或 GitHub 安装", Kind::Secondary)
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_external_modal(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("plugins-refresh", "刷新", Kind::Text)
+                            .size(Size::Small)
+                            .disabled(matches!(self.index, IndexState::Loading))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.load_index(true, window, cx);
+                            })),
+                    )
+                    .when(single, |right| {
+                        right.child(
+                            Button::new("plugins-close-single", "关闭", Kind::Text)
+                                .size(Size::Small)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(PluginsEvent::Dismissed);
+                                })),
+                        )
+                    }),
+            );
+
+        let search_row = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        widgets::input_frame()
+                            .flex_1()
+                            .px(px(8.))
+                            .child(Input::new(&self.search).appearance(false)),
+                    )
+                    .when(!self.search_query.is_empty(), |row| {
+                        row.child(
+                            Button::new("plugins-clear-search", "清除", Kind::Text)
+                                .size(Size::Small)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_query.clear();
+                                    this.search.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when_some(url_match, |box_div, (host, drm)| {
+                let text = if drm {
+                    format!("按网址匹配 {host}：该网址受 DRM 保护，不支持下载")
+                } else {
+                    format!("按网址匹配 {host}：仅列出支持该网址的插件")
+                };
+                box_div.child(widgets::note(text, drm))
+            });
+
+        let tabs = [
+            (ViewTab::Repo, "仓库".to_owned()),
+            (
+                ViewTab::Installed,
+                if installed_count > 0 {
+                    format!("已安装 · {installed_count}")
+                } else {
+                    "已安装".to_owned()
+                },
+            ),
+            (
+                ViewTab::Updates,
+                if updates_count > 0 {
+                    format!("有更新 · {updates_count}")
+                } else {
+                    "有更新".to_owned()
+                },
+            ),
+        ];
+        let tabs_row =
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(tabs.into_iter().map(|(tab, label)| {
+                    widgets::chip(
+                        tab.id(),
+                        label,
+                        self.tab == tab,
+                        Toward::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            this.tab = tab;
+                            cx.notify();
+                        }),
+                    )
+                }));
+
+        let category_row = div().flex_none().flex().flex_wrap().gap(px(6.)).children(
+            Category::ALL.into_iter().map(|cat| {
+                widgets::chip(
+                    cat.id(),
+                    cat.label(),
+                    self.category == cat,
+                    Toward::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        this.category = cat;
+                        cx.notify();
+                    }),
+                )
+                .h(px(26.))
+                .px(px(10.))
+                .text_size(px(11.5))
+            }),
+        );
+
+        let index_banner = match &self.index {
+            IndexState::Loading if self.tab == ViewTab::Repo => Some(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(theme::wash())
+                    .text_size(px(12.))
+                    .text_color(theme::ink_2())
+                    .child("正在获取插件仓库索引…"),
+            ),
+            IndexState::Failed(reason) if self.tab != ViewTab::Installed => Some(
+                div()
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(theme::alpha(theme::warn(), 0.08))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.35))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme::warn())
+                            .child(format!("无法获取插件仓库索引：{reason}")),
+                    )
+                    .child(
+                        Button::new("plugins-retry-index", "重试", Kind::Warn)
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.load_index(true, window, cx);
+                            })),
+                    ),
+            ),
+            _ => None,
+        };
+
+        let list_body: AnyElement = if items.is_empty() {
+            let empty_text = if !self.search_query.trim().is_empty() {
+                "没有找到匹配的插件"
+            } else {
+                match self.tab {
+                    ViewTab::Repo => match &self.index {
+                        IndexState::Loading => "正在加载插件列表…",
+                        IndexState::Failed(_) => {
+                            "插件仓库索引暂不可用，可切换到「已安装」管理本机插件"
+                        }
+                        IndexState::Ready(_) => "当前筛选下没有插件",
+                    },
+                    ViewTab::Installed => "尚未安装任何插件",
+                    ViewTab::Updates => "已安装的插件均为最新版本",
+                }
+            };
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(16.))
+                .text_size(px(13.))
+                .text_color(theme::ink_3())
+                .child(empty_text)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .pr(px(6.))
+                .pb(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .children(
+                    items
+                        .into_iter()
+                        .map(|item| self.render_row(item, single, cx)),
+                )
+                .overflow_y_scrollbar()
+                .id(("plugins-list", self.tab as usize))
+                .into_any_element()
+        };
+
+        let mut column = div()
+            .min_h_0()
+            .pt(px(20.))
+            .pl(px(SIDE))
+            .pr(px(if single { SIDE } else { 14. }))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(header)
+            .child(search_row)
+            .child(tabs_row)
+            .child(category_row)
+            .children(index_banner)
+            .child(list_body);
+        column = match width {
+            Some(w) => column.w(px(w)).flex_none(),
+            None => column.flex_1().min_w_0(),
+        };
+        column
+    }
+
+    /// 列表中的单个插件行。
+    fn render_row(&self, item: PluginItem<'_>, single: bool, cx: &Context<Self>) -> Div {
+        let selected = self.selected.as_deref() == Some(item.id);
+        let id = item.id.to_owned();
+        let version = row_version(&item);
+        let description = item
+            .installed
+            .and_then(|info| info.description.as_deref())
+            .or_else(|| {
+                item.listing
+                    .and_then(|listing| listing.description.as_deref())
+            });
+        let ops = item
+            .installed
+            .filter(|info| !info.ops.is_empty())
+            .map(|info| info.ops.as_slice())
+            .or_else(|| item.listing.map(|listing| listing.ops.as_slice()))
+            .unwrap_or(&[]);
+        let author = item
+            .installed
+            .and_then(|info| info.author.as_deref())
+            .or_else(|| item.listing.and_then(|listing| listing.author.as_deref()));
+        let (hosts_count, any_host) = if let Some(info) = item.installed
+            && (!info.hosts.is_empty() || info.any_host)
+        {
+            (info.hosts.len(), info.any_host)
+        } else if let Some(listing) = item.listing {
+            let (hosts, any_host) = text::listing_hosts(listing);
+            (hosts.len(), any_host)
+        } else {
+            (0, false)
+        };
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        let ops_str = text::ops_summary(ops);
+        if ops_str != "—" {
+            meta_parts.push(ops_str);
+        }
+        if let Some(hosts_str) = text::hosts_summary(hosts_count, any_host) {
+            meta_parts.push(hosts_str);
+        }
+        if let Some(author) = author {
+            meta_parts.push(author.to_owned());
+        }
+
+        let status_badge = item.installed.and_then(status_tag);
+        let action = self.render_row_action(&item, cx);
+
+        let click_id = id.clone();
+        let row = div()
+            .id(SharedString::from(format!("plugin-row-{id}")))
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(CONTROL_RADIUS))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if single {
+                    this.single_viewing = true;
+                }
+                this.pick_selected(click_id.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::ink())
+                                    .child(item.name.to_owned()),
+                            )
+                            .when_some(version, |line, ver| {
+                                line.child(
+                                    widgets::mono(div())
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::ink_3())
+                                        .child(ver),
+                                )
+                            })
+                            .when_some(status_badge, |line, (label, warn)| {
+                                line.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(if warn {
+                                            theme::warn()
+                                        } else {
+                                            theme::ink_3()
+                                        })
+                                        .child(label),
+                                )
+                            }),
+                    )
+                    .when_some(description, |col, desc| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(theme::ink_2())
+                                .child(desc.to_owned()),
+                        )
+                    })
+                    .when(!meta_parts.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::ink_3())
+                                .child(meta_parts.join(" · ")),
+                        )
+                    }),
+            )
+            .child(action);
+
+        let styled = if selected {
+            widgets::lit(row, Toward::Right, theme::accent())
+        } else {
+            row.border_1()
+                .border_color(gpui_kit::transparent_black())
+                .hover(|s| s.bg(theme::wash()))
+        };
+        div().child(styled)
+    }
+
+    /// 列表行右侧的操作按钮或状态文字。
+    fn render_row_action(&self, item: &PluginItem<'_>, cx: &Context<Self>) -> AnyElement {
+        let id = item.id.to_owned();
+        let inspecting = self
+            .inspecting
+            .as_ref()
+            .is_some_and(|(tag, _)| tag == item.id);
+        if inspecting {
+            return div()
+                .flex_none()
+                .text_size(px(11.5))
+                .text_color(theme::ink_3())
+                .child("正在检查…")
+                .into_any_element();
+        }
+        if let Some(info) = item.installed {
+            match &info.state {
+                PluginState::Installing(progress) | PluginState::Updating(progress) => {
+                    let cancel_id = id.clone();
+                    return div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .max_w(px(120.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::accent())
+                                .child(format::plugin_install(progress)),
+                        )
+                        .child(
+                            Button::new(
+                                SharedString::from(format!("row-cancel-{id}")),
+                                "取消",
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tasks.read(cx).service().cancel_plugin_job(&cancel_id);
+                                },
+                            )),
+                        )
+                        .into_any_element();
+                }
+                PluginState::Broken(_) | PluginState::Failed(_) | PluginState::Pending => {
+                    let action_id = id.clone();
+                    let label = match &info.state {
+                        PluginState::Broken(_) => "重装",
+                        _ => "安装",
+                    };
+                    let from = repo_install_from(&id, info, item.listing);
+                    return Button::new(
+                        SharedString::from(format!("row-repair-{id}")),
+                        label,
+                        Kind::Warn,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.begin_install(action_id.clone(), from.clone(), window, cx);
+                    }))
+                    .into_any_element();
+                }
+                PluginState::Ready | PluginState::UpdateFailed(_) => {
+                    if info.update.is_some() {
+                        let update_id = id.clone();
+                        return Button::new(
+                            SharedString::from(format!("row-update-{id}")),
+                            "更新",
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_update(update_id.clone(), window, cx);
+                        }))
+                        .into_any_element();
+                    }
+                    let text = if info.enabled {
+                        "已安装"
+                    } else {
+                        "已停用"
+                    };
+                    return div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme::ink_3())
+                        .child(text)
+                        .into_any_element();
+                }
+            }
+        }
+        let install_id = id.clone();
+        let from = InstallFrom::Repo {
+            id: id.clone(),
+            channel: None,
+        };
+        Button::new(
+            SharedString::from(format!("row-install-{id}")),
+            "安装",
+            Kind::Primary,
+        )
+        .size(Size::Small)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.begin_install(install_id.clone(), from.clone(), window, cx);
+        }))
+        .into_any_element()
+    }
+}
+
+fn row_version(item: &PluginItem<'_>) -> Option<String> {
+    if let Some(ver) = item.installed.and_then(|info| info.version.as_ref()) {
+        return Some(ver.clone());
+    }
+    item.listing.and_then(|listing| {
+        listing
+            .release(&listing.default_channel)
+            .map(|release| release.version.clone())
+    })
+}
+
+fn status_tag(info: &PluginInfo) -> Option<(&'static str, bool)> {
+    match &info.state {
+        PluginState::Broken(_) => Some(("已损坏", true)),
+        PluginState::Failed(_) => Some(("安装失败", true)),
+        PluginState::UpdateFailed(_) => Some(("更新失败", true)),
+        PluginState::Pending => Some(("待安装", true)),
+        PluginState::Ready if !info.enabled => Some(("已停用", false)),
+        PluginState::Ready | PluginState::Installing(_) | PluginState::Updating(_) => None,
+    }
+}
+
+pub(super) fn repo_install_from(
+    id: &str,
+    info: &PluginInfo,
+    listing: Option<&solen_app::plugin::Listing>,
+) -> InstallFrom {
+    match &info.source {
+        Some(solen_app::PluginSource::Repo { channel, .. }) => InstallFrom::Repo {
+            id: id.to_owned(),
+            channel: Some(channel.clone()),
+        },
+        Some(solen_app::PluginSource::GitHub {
+            repository,
+            tag,
+            path,
+        }) => InstallFrom::GitHub {
+            repository: repository.clone(),
+            tag: tag.clone(),
+            path: path.clone(),
+        },
+        Some(solen_app::PluginSource::Local { dir }) => InstallFrom::Local(dir.clone()),
+        None => InstallFrom::Repo {
+            id: id.to_owned(),
+            channel: listing.map(|l| l.default_channel.clone()),
+        },
+    }
+}

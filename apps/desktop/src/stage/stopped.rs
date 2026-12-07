@@ -34,7 +34,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                     progress: kept.share.filter(|share| *share > 0.),
                 },
                 Step::Stopped,
-                Some(trouble(row, failure, text)),
+                Some(trouble(row, failure, text, around)),
             )
         }
         Status::DiscardUnfinished => {
@@ -79,7 +79,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
 }
 
 /// 失败的原因与怎么办；这一种失败没有通用的办法时写错误原文。
-fn trouble(row: &Row, failure: &Failure, text: format::FailureText) -> Trouble {
+fn trouble(
+    row: &Row,
+    failure: &Failure,
+    text: format::FailureText,
+    around: &Around<'_>,
+) -> Trouble {
     let advice = match (&row.task.spec.kind, failure.kind) {
         (Kind::Web(web), FailureKind::Mp4Unsupported) => Some(match web.container {
             Container::Original => "放弃后重新粘贴网页，选择其他画质",
@@ -93,10 +98,23 @@ fn trouble(row: &Row, failure: &Failure, text: format::FailureText) -> Trouble {
         ),
         _ => text.advice,
     };
+    let plugin = match (&row.task.spec.kind, failure.kind) {
+        (Kind::Web(web), FailureKind::WebCookies | FailureKind::WebCookiesDenied) => {
+            Some((web.plugin.clone(), true))
+        }
+        (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
+            Some((web.plugin.clone(), true))
+        }
+        (Kind::Web(web), FailureKind::Plugin | FailureKind::WebExtract) => {
+            Some((web.plugin.clone(), false))
+        }
+        _ => None,
+    };
     Trouble {
         reason: text.reason,
         advice: advice.map_or_else(|| failure.message.clone(), str::to_owned),
         cookies: failure.kind == FailureKind::WebCookiesDenied,
+        plugin,
     }
 }
 

@@ -52,6 +52,8 @@ pub enum TasksEvent {
     HandedOver(Handoff),
     /// 设置改了（不论由谁改的）：改后的
     Configured(Box<Settings>),
+    /// 插件的状态、设置或记录变了
+    PluginsChanged,
 }
 
 /// 任务此刻合起来的样子。
@@ -89,6 +91,8 @@ pub struct Tasks {
     stays: u64,
     /// 保存目录所在盘的可用空间（字节）：还没读到时为 None，读不出、目录不在或读超时时为原因
     free_space: Option<Result<u64, String>>,
+    /// 已装插件中有新版本的数量（供顶栏插件按钮显示角标）
+    plugin_updates: usize,
     pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
@@ -175,6 +179,7 @@ impl Tasks {
                 }
             }
         });
+        let plugin_updates = count_plugin_updates(&service);
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
@@ -186,6 +191,7 @@ impl Tasks {
             quit: Quit::Staying,
             stays: 0,
             free_space: None,
+            plugin_updates,
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
@@ -404,7 +410,10 @@ impl Tasks {
                 }
             }
             Event::SettingsChanged => self.configured(cx),
-            Event::Plugin { .. } => {}
+            Event::Plugin { .. } => {
+                self.plugin_updates = count_plugin_updates(&self.service);
+                cx.emit(TasksEvent::PluginsChanged);
+            }
         }
         cx.notify();
     }
@@ -692,6 +701,11 @@ impl Tasks {
         self.free_space.as_ref()
     }
 
+    /// 已装插件中有新版本的数量。
+    pub fn plugin_updates(&self) -> usize {
+        self.plugin_updates
+    }
+
     pub fn notices(&self) -> &[Notice] {
         &self.notices
     }
@@ -730,6 +744,15 @@ fn cloud_step(
         Fetching { index, .. } | Skipped { index, .. } | Verifying { index, .. } => Some(*index),
     };
     (std::mem::discriminant(progress), index)
+}
+
+/// 统计已装插件中有可用新版本的数量。
+fn count_plugin_updates(service: &Service) -> usize {
+    service
+        .plugins()
+        .into_iter()
+        .filter(|info| info.update.is_some())
+        .count()
 }
 
 /// 任务停下时的信号。

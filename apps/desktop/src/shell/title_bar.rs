@@ -113,13 +113,63 @@ impl Shell {
                                     .child(text)
                             })),
                     )
-                    .child(self.settings_button(cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(self.plugins_button(tasks, cx))
+                            .child(self.settings_button(cx)),
+                    ),
             )
+    }
+
+    /// 插件页按钮：位于设置按钮左侧，已装插件有新版本时带个数。
+    fn plugins_button(&self, tasks: &Tasks, cx: &Context<Self>) -> impl IntoElement {
+        let on = self.plugins_open();
+        let updates = tasks.plugin_updates();
+        div()
+            .id("plugins")
+            .occlude()
+            .h(px(SETTINGS))
+            .min_w(px(SETTINGS))
+            .px(px(if updates > 0 { 10. } else { 0. }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(10.))
+            .border_1()
+            .cursor_pointer()
+            .map(|button| {
+                if on {
+                    button
+                        .border_color(theme::outline())
+                        .bg(theme::hover())
+                        .text_color(theme::accent())
+                } else {
+                    button
+                        .border_color(gpui_kit::transparent_black())
+                        .text_color(theme::ink_3())
+                        .hover(|s| s.bg(theme::hover()))
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_plugins(window, cx)))
+            .child(Icon::new(gpui_kit::assets::IconName::Blocks).size(px(17.)))
+            .when(updates > 0, |button| {
+                button.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent())
+                        .child(updates.to_string()),
+                )
+            })
     }
 
     /// 设置的按钮：齿轮，设置开着时为主色、有底。
     fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let on = self.settings.is_some();
+        let on = self.settings_open();
         div()
             .id("settings")
             .occlude()
