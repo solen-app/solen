@@ -59,4 +59,6 @@ for rule in "${direct_rules[@]}"; do
     fi
   done
 done
+# 插件仓库 CI 单独编译 plugin-check（不带 --workspace 与 dev-dependencies），防止依赖工作区特性合并才编得过
+cargo check --locked -p solen-plugin --bins
 exit "$status"
