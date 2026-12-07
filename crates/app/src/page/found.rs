@@ -1,18 +1,43 @@
 //! 网页里找到的一条流与它在后台探测到哪一步。
 
-use hs_m3u8_core::{Probe, Url};
+use hs_m3u8_core::{FileInfo, Probe, Url};
 
 use super::Stream;
 
+/// 单条直链视频文件允许自动采用的最小字节数（5 MiB）：更小的多为广告、动效或预览短片，不自动采用。
+pub const MIN_AUTO_ADOPT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// 网页里找到并探测成功的视频流内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamMedia {
+    /// HLS 播放列表
+    Hls(Box<Probe>),
+    /// 视频直链文件
+    File(Box<FileInfo>),
+}
+
+impl StreamMedia {
+    /// 只有这一条流时是否允许自动采用：HLS 播放列表总是允许；直链视频文件须确知不少于
+    /// [`MIN_AUTO_ADOPT_FILE_BYTES`]，避免把网页里的广告、动效或预览短片误当作正片。
+    pub fn auto_adoptable(&self) -> bool {
+        match self {
+            StreamMedia::Hls(_) => true,
+            StreamMedia::File(info) => info
+                .length
+                .is_some_and(|length| length >= MIN_AUTO_ADOPT_FILE_BYTES),
+        }
+    }
+}
+
 /// 一条流在后台探测到哪一步。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     Waiting,
     Running,
-    /// 探测成了：结果与探测时带的请求头；`parts` 为它是主播放列表时列着的各播放列表（各档、独立的音频与字幕）：播放器
-    /// 也会去取它们，报来的不另算一条流
+    /// 探测成了：内容与探测时带的请求头；`parts` 为它是 HLS 主播放列表时列着的各播放列表（各档、独立的音频与字幕）：
+    /// 播放器也会去取它们，报来的不另算一条流；直链文件为空
     Ready {
-        probe: Box<Probe>,
+        media: StreamMedia,
         headers: Vec<(String, String)>,
         parts: Vec<Url>,
     },
@@ -24,7 +49,7 @@ pub enum Check {
 }
 
 /// 找到的一条流。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
     /// 去掉低延迟直播的刷新参数（`_HLS_` 起头的查询参数）与片段的地址：同一个框架报来的、它相同的算一条流
     pub key: String,
@@ -36,6 +61,8 @@ pub struct Found {
     pub top: Option<Url>,
     /// 网页的 User-Agent
     pub agent: String,
+    /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
+    pub label: Option<String>,
     pub check: Check,
     /// 配请求头时没带上的、放不进请求头的 Cookie 个数
     pub skipped: usize,
@@ -48,13 +75,18 @@ impl Found {
             frame,
             top,
             agent,
+            label,
         } = stream;
+        let label = label
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
         Found {
             key: key(&url),
             url,
             frame,
             top,
             agent,
+            label,
             check: Check::Waiting,
             skipped: 0,
         }
@@ -67,6 +99,7 @@ impl Found {
             frame: self.frame.clone(),
             top: self.top.clone(),
             agent: self.agent.clone(),
+            label: self.label.clone(),
         }
     }
 
@@ -84,11 +117,24 @@ impl Found {
     /// 再按各档之间不变的参数区分。
     fn lists(&self, other: &Found) -> bool {
         let media = match &other.check {
-            Check::Ready { probe, .. } => probe.master.is_none(),
+            Check::Ready {
+                media: StreamMedia::Hls(probe),
+                ..
+            } => probe.master.is_none(),
             Check::Failed { .. } => true,
-            Check::Waiting | Check::Running => false,
+            Check::Ready {
+                media: StreamMedia::File(_),
+                ..
+            }
+            | Check::Waiting
+            | Check::Running => false,
         };
-        let Check::Ready { parts, .. } = &self.check else {
+        let Check::Ready {
+            media: StreamMedia::Hls(_),
+            parts,
+            ..
+        } = &self.check
+        else {
             return false;
         };
         media
@@ -103,9 +149,12 @@ impl Found {
             })
     }
 
-    /// 同一条流（[`Found::same`]）又报来了：还没探测或没成的换成新报来的地址与来历，没成的重新排队。探测中与探测成了
-    /// 的不动。
+    /// 同一条流（[`Found::same`]）又报来了：还没探测或没成的换成新报来的地址与来历，没成的重新排队；探测中与探测成了
+    /// 的不动地址，但若之前没有清晰度线索、新报来的带着则补上。
     pub fn renew(&mut self, other: Found) {
+        if self.label.is_none() && other.label.is_some() {
+            self.label = other.label;
+        }
         match self.check {
             Check::Waiting => {}
             Check::Failed { .. } if self.url != other.url => self.check = Check::Waiting,
@@ -118,7 +167,8 @@ impl Found {
     }
 }
 
-/// 去掉 `found` 里是另一条所列的播放列表的（见 [`Found::lists`]）。
+/// 去掉 `found` 里是另一条所列的播放列表的（见 [`Found::lists`]），并合并同一框架下重定向到同一最终地址的直链视频
+/// 文件（保留先到的一条，补上后一条的清晰度线索）。
 pub(crate) fn drop_parts(found: &mut Vec<Found>) {
     let part: Vec<bool> = found
         .iter()
@@ -126,6 +176,37 @@ pub(crate) fn drop_parts(found: &mut Vec<Found>) {
         .collect();
     let mut part = part.into_iter();
     found.retain(|_| !part.next().expect("与 found 一一对应"));
+
+    let mut duplicate = vec![false; found.len()];
+    for later in 1..found.len() {
+        let Check::Ready {
+            media: StreamMedia::File(later_info),
+            ..
+        } = &found[later].check
+        else {
+            continue;
+        };
+        let later_url = later_info.url.clone();
+        let later_frame = found[later].frame.clone();
+        if let Some(earlier) = (0..later).find(|&idx| {
+            !duplicate[idx]
+                && found[idx].frame == later_frame
+                && matches!(
+                    &found[idx].check,
+                    Check::Ready {
+                        media: StreamMedia::File(info),
+                        ..
+                    } if info.url == later_url
+                )
+        }) {
+            if found[earlier].label.is_none() {
+                found[earlier].label = found[later].label.take();
+            }
+            duplicate[later] = true;
+        }
+    }
+    let mut duplicate = duplicate.into_iter();
+    found.retain(|_| !duplicate.next().expect("与 found 一一对应"));
 }
 
 /// 低延迟直播（RFC 8216bis 6.2.5）每次刷新都换的查询参数：`_HLS_msn`、`_HLS_part`、`_HLS_skip` 等，都以 `_HLS_` 起头。
@@ -159,6 +240,7 @@ mod tests {
             frame: None,
             top: None,
             agent: String::new(),
+            label: None,
         })
     }
 
@@ -168,11 +250,11 @@ mod tests {
         let ready = |text, parts: &[&str]| {
             let mut found = found(text);
             found.check = Check::Ready {
-                probe: Box::new(Probe {
+                media: StreamMedia::Hls(Box::new(Probe {
                     master: None,
                     tracks: Vec::new(),
                     live: false,
-                }),
+                })),
                 headers: Vec::new(),
                 parts: parts.iter().map(|part| Url::parse(part).unwrap()).collect(),
             };
@@ -223,9 +305,87 @@ mod tests {
         };
         first.renew(found("https://cdn.example/live/index.m3u8?id=7&_HLS_msn=3"));
         assert!(matches!(first.check, Check::Waiting));
-        // 探测中的不动
+        // 探测中的不动地址，但后续补充的清晰度线索会合并进来
         first.check = Check::Running;
-        first.renew(found("https://cdn.example/live/index.m3u8?id=7&_HLS_msn=4"));
+        let mut with_label = found("https://cdn.example/live/index.m3u8?id=7&_HLS_msn=4");
+        with_label.label = Some("1080p".to_owned());
+        first.renew(with_label);
         assert_eq!(first.url.query(), Some("id=7&_HLS_msn=3"));
+        assert_eq!(first.label.as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn direct_files_redirecting_to_the_same_final_url_in_one_frame_dedup_and_keep_label() {
+        let ready_file = |raw: &str, final_url: &str, label: Option<&str>, length: Option<u64>| {
+            let mut item = Found::new(Stream {
+                url: Url::parse(raw).unwrap(),
+                frame: Some(Url::parse("https://site.example/watch").unwrap()),
+                top: Some(Url::parse("https://site.example/watch").unwrap()),
+                agent: String::new(),
+                label: label.map(str::to_owned),
+            });
+            item.check = Check::Ready {
+                media: StreamMedia::File(Box::new(FileInfo {
+                    url: Url::parse(final_url).unwrap(),
+                    length,
+                    accepts_ranges: true,
+                    etag: None,
+                    last_modified: None,
+                    content_type: Some("video/mp4".to_owned()),
+                    file_name: None,
+                })),
+                headers: Vec::new(),
+                parts: Vec::new(),
+            };
+            item
+        };
+        let a = ready_file(
+            "https://site.example/play?id=1",
+            "https://cdn.example/v/1080.mp4",
+            None,
+            Some(MIN_AUTO_ADOPT_FILE_BYTES),
+        );
+        let b = ready_file(
+            "https://cdn.example/v/1080.mp4",
+            "https://cdn.example/v/1080.mp4",
+            Some("1080p"),
+            Some(MIN_AUTO_ADOPT_FILE_BYTES),
+        );
+        let mut all = vec![a, b];
+        drop_parts(&mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].label.as_deref(), Some("1080p"));
+
+        // 自动采用阈值边界
+        let small = StreamMedia::File(Box::new(FileInfo {
+            url: Url::parse("https://cdn.example/ad.mp4").unwrap(),
+            length: Some(MIN_AUTO_ADOPT_FILE_BYTES - 1),
+            accepts_ranges: true,
+            etag: None,
+            last_modified: None,
+            content_type: Some("video/mp4".to_owned()),
+            file_name: None,
+        }));
+        let unknown = StreamMedia::File(Box::new(FileInfo {
+            url: Url::parse("https://cdn.example/unknown.mp4").unwrap(),
+            length: None,
+            accepts_ranges: false,
+            etag: None,
+            last_modified: None,
+            content_type: Some("video/mp4".to_owned()),
+            file_name: None,
+        }));
+        let big = StreamMedia::File(Box::new(FileInfo {
+            url: Url::parse("https://cdn.example/main.mp4").unwrap(),
+            length: Some(MIN_AUTO_ADOPT_FILE_BYTES),
+            accepts_ranges: true,
+            etag: None,
+            last_modified: None,
+            content_type: Some("video/mp4".to_owned()),
+            file_name: None,
+        }));
+        assert!(!small.auto_adoptable());
+        assert!(!unknown.auto_adoptable());
+        assert!(big.auto_adoptable());
     }
 }

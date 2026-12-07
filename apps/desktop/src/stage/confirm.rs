@@ -19,10 +19,7 @@ pub(super) fn scene(
     let mut live = false;
     let (state, big, line) = match recognized {
         Recognized::File(info) => {
-            let name = info
-                .file_name
-                .clone()
-                .unwrap_or_else(|| row.task.spec.title.clone());
+            let name = row.task.spec.title.as_str();
             let resume = if info.accepts_ranges {
                 "可续传"
             } else {

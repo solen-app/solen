@@ -32,7 +32,7 @@ use super::plugins::{Claim, Suggest};
 use super::resolve::{PluginResolved, Resolved};
 use super::{Control, Ending, Event, Run, RunningGuard, Shared, lock};
 use crate::intake::{self, Intake};
-use crate::page::{Check, Found};
+use crate::page::{Check, Found, StreamMedia};
 use crate::store::{self, NewPending};
 use crate::task::{Draft, DraftKind, WebDraft};
 use crate::web::{Route, no_choice_reason, route};
@@ -109,11 +109,13 @@ pub enum Offer {
 }
 
 /// 网页里找到的一条流。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamOption {
     pub url: Url,
-    /// 探测的结果；没成（或采用别的流时还没轮到它）时为原因，这样的不能选
-    pub probed: Result<Box<Probe>, String>,
+    /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
+    pub label: Option<String>,
+    /// 探测的结果（HLS 播放列表或视频直链文件）；没成（或采用别的流时还没轮到它）时为原因，这样的不能选
+    pub probed: Result<StreamMedia, String>,
 }
 
 /// 没有要选的任务认出的是什么。
@@ -231,7 +233,7 @@ pub(super) struct Origin {
 
 /// 网页里找到、要用的一条流：探测结果与来历。
 pub(super) struct Adopted {
-    pub probe: Box<Probe>,
+    pub media: StreamMedia,
     pub origin: Origin,
 }
 
@@ -269,8 +271,8 @@ impl Asked {
         let mut streams = Vec::with_capacity(found.len());
         for found in found {
             let (probed, origin) = match found.check {
-                Check::Ready { probe, headers, .. } => (
-                    Ok(probe),
+                Check::Ready { media, headers, .. } => (
+                    Ok(media),
                     Some(Origin {
                         url: found.url.clone(),
                         headers,
@@ -282,6 +284,7 @@ impl Asked {
             };
             options.push(StreamOption {
                 url: found.url,
+                label: found.label,
                 probed,
             });
             streams.push(origin);
@@ -549,8 +552,25 @@ pub(super) fn hls_next(
     })
 }
 
-/// 把还没定下的任务 `task` 定下为文件任务的草稿：地址与请求头照 `origin`（插件重定向到的地址，或带着网页引擎 Cookie
-/// 取到的地址），没有时照任务自己的；文件名取服务器给的或最终地址里的。
+/// 文件任务的文件名：来自网页找流且有网页标题时以网页标题为主名并补齐视频扩展名；否则取服务器给的或最终地址里的。
+fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>) -> String {
+    if let Some(title) = origin
+        .and_then(|o| o.title.as_deref())
+        .map(naming::clean_title)
+        .filter(|title| !title.is_empty())
+    {
+        return naming::titled_file_name(
+            &title,
+            &info.url,
+            info.file_name.as_deref(),
+            info.content_type.as_deref(),
+        );
+    }
+    naming::file_name(&info.url, info.file_name.as_deref())
+}
+
+/// 把还没定下的任务 `task` 定下为文件任务的草稿：地址与请求头照 `origin`（网页里找到的流、插件重定向到的地址，
+/// 或带着网页引擎 Cookie 取到的地址），没有时照任务自己的；文件名见 [`resolved_file_name`]。
 fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Origin>) -> Draft {
     Draft {
         url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
@@ -560,7 +580,7 @@ fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Ori
         ),
         folder,
         kind: DraftKind::File {
-            name: Some(naming::file_name(&info.url, info.file_name.as_deref())),
+            name: Some(resolved_file_name(info, origin)),
             expected: Expected::from(info),
             chunk_size: None,
         },
@@ -1073,8 +1093,8 @@ impl Shared {
             Entry::Settle(draft) => Ok(Next::Settle(draft)),
             Entry::Stream(adopted) => {
                 let (task, folder, settings) = self.unsettled(flow)?;
-                let Adopted { probe, origin } = *adopted;
-                Ok(hls_next(&task, probe, Some(origin), folder, &settings))
+                let Adopted { media, origin } = *adopted;
+                self.adopt_stream(flow, &task, media, origin, folder, &settings)
             }
             Entry::Page => {
                 let (task, folder, settings) = self.unsettled(flow)?;
@@ -1093,15 +1113,16 @@ impl Shared {
                             option.probed.as_ref().ok().zip(origin.as_ref())
                         });
                 match (usable.next(), usable.next()) {
-                    (Some((probe, origin)), None) => {
+                    (Some((media, origin)), None) => {
                         let (task, folder, settings) = self.unsettled(flow)?;
-                        Ok(hls_next(
+                        self.adopt_stream(
+                            flow,
                             &task,
-                            probe.clone(),
-                            Some(origin.clone()),
+                            media.clone(),
+                            origin.clone(),
                             folder,
                             &settings,
-                        ))
+                        )
                     }
                     _ => Ok(Next::Ask(asked)),
                 }
@@ -1325,8 +1346,26 @@ impl Shared {
         Ok((task, folder, settings))
     }
 
-    /// 认出单个文件 `info`（请求头照 `origin`，同 [`file_draft`]）之后：任务改叫文件名，设置了开始前确认时停下确认，
-    /// 否则定下。
+    /// 采用网页里找到的一条流：HLS 走 [`hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
+    pub(super) fn adopt_stream(
+        &self,
+        flow: &Flow,
+        task: &Task,
+        media: StreamMedia,
+        origin: Origin,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Result<Next, Stop> {
+        match media {
+            StreamMedia::Hls(probe) => Ok(hls_next(task, probe, Some(origin), folder, settings)),
+            StreamMedia::File(info) => {
+                self.file_next(flow, task, *info, Some(origin), folder, settings)
+            }
+        }
+    }
+
+    /// 认出单个文件 `info`（请求头与可选网页标题照 `origin`，同 [`file_draft`]）之后：任务改叫文件名，设置了开始前确认
+    /// 时停下确认，否则定下。
     pub(super) fn file_next(
         &self,
         flow: &Flow,
@@ -1336,8 +1375,8 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        // 地址经过重定向时，最后的地址里才有真正的文件名
-        let name = naming::file_name(&info.url, info.file_name.as_deref());
+        // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题
+        let name = resolved_file_name(&info, origin.as_ref());
         self.rename(flow, task, &name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
@@ -1821,7 +1860,7 @@ fn entry_for(
                 })?;
             let (
                 StreamOption {
-                    probed: Ok(probe), ..
+                    probed: Ok(media), ..
                 },
                 Some(origin),
             ) = picked
@@ -1831,7 +1870,7 @@ fn entry_for(
                 )));
             };
             return Ok(Entry::Stream(Box::new(Adopted {
-                probe: probe.clone(),
+                media: media.clone(),
                 origin: origin.clone(),
             })));
         }

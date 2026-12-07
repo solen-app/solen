@@ -158,8 +158,8 @@ impl Shared {
         match left {
             Left::Away { .. } => unreachable!("宿主关掉网页的在上面排回去了"),
             Left::Adopted(adopted) => {
-                let Adopted { probe, origin } = *adopted;
-                Ok(hls_next(task, probe, Some(origin), folder, settings))
+                let Adopted { media, origin } = *adopted;
+                self.adopt_stream(flow, task, media, origin, folder, settings)
             }
             Left::Streams(found, title) => Ok(Next::ask(Asked::streams(found, title.as_deref()))),
             Left::Document(document) => {
@@ -544,12 +544,6 @@ impl Watch<'_> {
     /// 按此刻（`now`）找到的流与到了的时限下结论；离开网页时为 Some。
     fn conclude(&mut self, now: Instant) -> Result<Option<Left>, Stop> {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
-        if due(self.decide_by) {
-            return Err(Stop::failed(
-                FailureKind::Network,
-                format!("网页在 {} 秒内未能打开", self.pace.decide_within.as_secs()),
-            ));
-        }
         let ready = self
             .found
             .iter()
@@ -559,7 +553,7 @@ impl Watch<'_> {
             .found
             .iter()
             .any(|found| matches!(found.check, Check::Waiting | Check::Running));
-        if ready > 0 {
+        if self.adopt_at.is_some() {
             // 没探测完的可能是另一个视频，也可能是这一条的一档
             if pending || !due(self.adopt_at) {
                 return Ok(None);
@@ -572,8 +566,8 @@ impl Watch<'_> {
             let adopted = found
                 .into_iter()
                 .find_map(|found| match found.check {
-                    Check::Ready { probe, headers, .. } => Some(Adopted {
-                        probe,
+                    Check::Ready { media, headers, .. } => Some(Adopted {
+                        media,
                         origin: Origin {
                             url: found.url,
                             headers,
@@ -582,13 +576,27 @@ impl Watch<'_> {
                     }),
                     Check::Waiting | Check::Running | Check::Failed { .. } => None,
                 })
-                .expect("上面数出有一条探测成功的");
+                .expect("设了 adopt_at 说明至少有一条探测成功的流");
             return Ok(Some(Left::Adopted(Box::new(adopted))));
+        }
+        if due(self.decide_by) {
+            if pending {
+                return Ok(None);
+            }
+            if ready > 0 {
+                self.answered()?;
+                let found = std::mem::take(&mut self.found);
+                return Ok(Some(Left::Streams(found, self.title.take())));
+            }
+            return Err(Stop::failed(
+                FailureKind::Network,
+                format!("网页在 {} 秒内未能打开", self.pace.decide_within.as_secs()),
+            ));
         }
         if due(self.play_by) && !pending {
             self.play_by = None;
             if !self.found.is_empty() {
-                // 找到的都没探测成
+                // 找到的都没探测成，或都是不宜自动采用的小直链文件
                 self.answered()?;
                 let found = std::mem::take(&mut self.found);
                 return Ok(Some(Left::Streams(found, self.title.take())));
@@ -667,22 +675,22 @@ impl Watch<'_> {
         }));
     }
 
-    /// 探测完一条：记下结果。头一条成功的出现时起算采用的时限；网页显示着等用户点播放时探测没成的，过一阵看是不是
-    /// 都没成。
+    /// 探测完一条：记下结果。头一条允许自动采用的流出现时起算采用的时限；小直链文件不触发自动采用，继续等正片
+    /// 或 `play_by` 到期停在选流页；网页显示着等用户点播放时探测完非自动采用项，过一阵看是不是需要交由用户决定。
     fn checked(&mut self, (check, skipped): (Check, usize)) {
         self.probing = None;
         self.unlisted = self.browsing;
         let now = Instant::now();
         match &check {
-            Check::Ready { .. } => {
+            Check::Ready { media, .. } if media.auto_adoptable() => {
                 self.adopt_at.get_or_insert(now + self.pace.adopt_after);
                 // 有能用的流了：不再按「迟迟没有定论」算打不开
                 self.decide_by = None;
             }
-            Check::Failed { .. } if self.asking == Some(PageAsk::Play) => {
+            Check::Ready { .. } | Check::Failed { .. } if self.asking == Some(PageAsk::Play) => {
                 self.play_by.get_or_insert(now + self.pace.adopt_after);
             }
-            Check::Failed { .. } | Check::Waiting | Check::Running => {}
+            Check::Ready { .. } | Check::Failed { .. } | Check::Waiting | Check::Running => {}
         }
         // 一次只探测一条；换页时列表清空、探测随之取消：探测中的就是这条
         let entry = self

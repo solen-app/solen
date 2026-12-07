@@ -22,6 +22,8 @@ pub struct Stream {
     pub agent: String,
     /// 找到这条流时已显示的顶层页面的地址，网页引擎给的；不是 http(s) 的为 None
     pub top: Option<Url>,
+    /// 脚本采集到的清晰度或名称线索（如 `1080p`、`HD`）；没有时为 None
+    pub label: Option<String>,
 }
 
 /// 探测时带的请求头与没带上的 Cookie 个数。
@@ -182,6 +184,7 @@ mod tests {
             frame: frame.cloned(),
             agent: String::new(),
             top: top.cloned(),
+            label: None,
         }
     }
 

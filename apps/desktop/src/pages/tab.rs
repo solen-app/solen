@@ -179,12 +179,13 @@ impl Tab {
     fn on_report(&mut self, report: Report, frame: Option<&str>) {
         let from_top = script::from_top(frame, self.top.as_deref());
         match report {
-            Report::Stream { url, agent } => {
+            Report::Stream { url, agent, label } => {
                 self.reports.send(PageEvent::Stream(Box::new(Stream {
                     url,
                     frame: frame.and_then(http_url),
                     top: self.top.as_deref().and_then(http_url),
                     agent,
+                    label,
                 })))
             }
             Report::Document {

@@ -13,11 +13,11 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
 use hs_m3u8_core::hls::Preference;
 use hs_m3u8_core::{Proxy, Url};
-use solen_app::page::{Cookie, Stream};
+use solen_app::page::{Cookie, MIN_AUTO_ADOPT_FILE_BYTES, Stream, StreamMedia};
 use solen_app::{
     Action, Answer, Ask, Error, Event, FailureKind, Kind, Offer, OutputKind, Page, PageAsk,
-    PageEvent, PageHost, PagePace, PageSession, Service, Stage, Status, Step, Store, TaskId,
-    Verdict,
+    PageEvent, PageHost, PagePace, PageSession, Recognized, Service, Stage, Status, Step, Store,
+    TaskId, Verdict,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -31,9 +31,57 @@ const MASTER: &str = "#EXTM3U\n\
 const MEMBER: &str = "sid=1";
 /// members/report.bin 的字节数。
 const FILE: usize = 70_000;
+/// 贴片广告直链视频的字节数（小于 5 MiB 自动采用阈值）。
+const SMALL_VIDEO: usize = 64 * 1024;
+/// 正片直链视频的字节数（等于 5 MiB 自动采用阈值）。
+const LARGE_VIDEO: usize = MIN_AUTO_ADOPT_FILE_BYTES as usize;
+
+/// 支持 `Range: bytes=start-[end]` 的简单文件响应，便于测试 `identify` 与分段文件下载。
+fn ranged_bytes(headers: &HeaderMap, content_type: &'static str, body: Vec<u8>) -> Response {
+    let total = body.len();
+    if let Some(range) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        && let Some((start, end)) = range.split_once('-')
+        && let Ok(start) = start.parse::<usize>()
+        && start < total
+    {
+        let end = end
+            .parse::<usize>()
+            .ok()
+            .map_or(total - 1, |e| e.min(total - 1));
+        if end >= start {
+            let slice = body[start..=end].to_vec();
+            return (
+                StatusCode::PARTIAL_CONTENT,
+                [
+                    (header::CONTENT_TYPE, content_type.to_owned()),
+                    (header::ACCEPT_RANGES, "bytes".to_owned()),
+                    (
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total}"),
+                    ),
+                ],
+                slice,
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type.to_owned()),
+            (header::ACCEPT_RANGES, "bytes".to_owned()),
+        ],
+        body,
+    )
+        .into_response()
+}
 
 /// 本地服务：`watch/…` 是网页；index.m3u8（两个分片）、master.m3u8（两档，都是 tier.m3u8）是谁都能取的流，missing.m3u8 没有；
-/// `members/` 下的 index.m3u8、它的分片与 report.bin 要带 [`MEMBER`] 这条 Cookie，不然回 403。
+/// `ad.mp4`、`clip.webm` 为小于 5 MiB 的直链视频，`poster.png` 为图片，`seg.ts` 为 TS 分片；
+/// `members/` 下的 index.m3u8、它的分片、report.bin 与 big.mp4（5 MiB 直链视频）要带 [`MEMBER`] 这条 Cookie，不然回 403。
 async fn serve(headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a");
@@ -41,6 +89,14 @@ async fn serve(headers: HeaderMap, uri: Uri) -> Response {
         return (
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             "<html><body>播放器</body></html>",
+        )
+            .into_response();
+    }
+    if path == "play-redirect" {
+        return (
+            StatusCode::FOUND,
+            [(header::LOCATION, "/members/big.mp4")],
+            "",
         )
             .into_response();
     }
@@ -59,6 +115,11 @@ async fn serve(headers: HeaderMap, uri: Uri) -> Response {
         "master.m3u8" => MASTER.into_response(),
         "seg0.ts" | "seg1.ts" => std::fs::read(fixtures.join(name)).unwrap().into_response(),
         "report.bin" if member => vec![7u8; FILE].into_response(),
+        "big.mp4" if member => ranged_bytes(&headers, "video/mp4", vec![0x42u8; LARGE_VIDEO]),
+        "ad.mp4" => ranged_bytes(&headers, "video/mp4", vec![0x11u8; SMALL_VIDEO]),
+        "clip.webm" => ranged_bytes(&headers, "video/webm", vec![0x22u8; SMALL_VIDEO]),
+        "poster.png" => ([(header::CONTENT_TYPE, "image/png")], vec![0x89u8; 256]).into_response(),
+        "seg.ts" => ([(header::CONTENT_TYPE, "video/mp2t")], vec![0x47u8; 1024]).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -364,6 +425,11 @@ impl Rig {
 
     /// 任务 `id` 的网页里找到本地服务上 `path` 的流，由顶层页面报出。
     fn stream(&self, id: TaskId, path: &str) {
+        self.stream_labeled(id, path, None);
+    }
+
+    /// 任务 `id` 的网页里找到本地服务上 `path` 的流并带可选清晰度线索，由顶层页面报出。
+    fn stream_labeled(&self, id: TaskId, path: &str, label: Option<&str>) {
         let top = self.url("watch/1");
         self.host.send(
             id,
@@ -372,6 +438,7 @@ impl Rig {
                 frame: Some(top.clone()),
                 top: Some(top),
                 agent: "FakeBrowser/1".to_owned(),
+                label: label.map(str::to_owned),
             })),
         );
     }
@@ -987,4 +1054,176 @@ fn pausing_a_task_waiting_on_its_page_right_before_quitting_leaves_it_paused() {
     rig.service.close().unwrap();
     assert!(rig.host.open().is_empty());
     assert_eq!(rig.service.task(id).unwrap().status, Status::Paused);
+}
+
+/// 网页里只找到一条大于等于 5 MiB 的直链视频（含重定向去重）：等一阵没有第二条即自动采用，走 `file_next` 保留网页
+/// 标题与视频扩展名以及网页配出的请求头，直接下载完成；开启开始前确认时停在 `Offer::Confirm(Recognized::File)`。
+#[test]
+fn a_large_direct_video_found_in_a_page_is_adopted_with_page_title_and_headers() {
+    let mut rig = Rig::new("direct-adopt", quick());
+    let id = rig.paste("watch/1");
+    rig.page_loaded(id);
+    rig.host
+        .send(id, PageEvent::Title("直链演示 / 第 1 集".to_owned()));
+    // 原始重定向地址与最终地址同时报来：同框架重定向到同一最终地址，应去重成一条并自动采用
+    rig.stream(id, "play-redirect");
+    rig.stream_labeled(id, "members/big.mp4", Some("1080p"));
+    rig.status(id, &Status::Done);
+    assert!(rig.host.open().is_empty(), "采用后网页关掉");
+
+    let task = rig.service.task(id).unwrap();
+    assert!(matches!(task.spec.kind, Kind::File(_)));
+    assert_eq!(task.spec.title, "直链演示 _ 第 1 集.mp4");
+    let site = format!("{}/", rig.base.origin().ascii_serialization());
+    assert_eq!(
+        task.spec.headers,
+        [
+            ("Referer".to_owned(), site),
+            ("User-Agent".to_owned(), "FakeBrowser/1".to_owned()),
+            ("Cookie".to_owned(), MEMBER.to_owned()),
+        ]
+    );
+    let saved = rig.folder.join("直链演示 _ 第 1 集.mp4");
+    assert_eq!(std::fs::metadata(&saved).unwrap().len(), LARGE_VIDEO as u64);
+
+    // 开启开始前确认时：停在 Confirm(File) 并同样保留网页标题与请求头
+    rig.service.set_confirm_before_start(true).unwrap();
+    let confirm_id = rig.paste("watch/2");
+    rig.page_loaded(confirm_id);
+    rig.host
+        .send(confirm_id, PageEvent::Title("需要确认的视频".to_owned()));
+    rig.stream(confirm_id, "members/big.mp4");
+    rig.status(confirm_id, &Status::Waiting(Ask::Confirm));
+    rig.wait("确认可选项", |rig| {
+        matches!(
+            rig.model.offer(confirm_id),
+            Some(Offer::Confirm(Recognized::File(_)))
+        )
+    });
+    assert_eq!(
+        rig.service.task(confirm_id).unwrap().spec.title,
+        "需要确认的视频.mp4"
+    );
+    rig.service
+        .choose(
+            confirm_id,
+            Answer::File {
+                folder: rig.folder.clone(),
+            },
+        )
+        .unwrap();
+    rig.status(confirm_id, &Status::Done);
+    assert_eq!(
+        std::fs::metadata(rig.folder.join("需要确认的视频.mp4"))
+            .unwrap()
+            .len(),
+        LARGE_VIDEO as u64
+    );
+}
+
+/// 单条小于 5 MiB 的直链视频（广告/预览短片）不自动采用：若随后出现正片流则一并停在选流页；若一直无其他流则在
+/// `play_after` 后停在选流页，用户仍可手动选中下载。
+#[test]
+fn a_small_direct_video_is_not_auto_adopted() {
+    // 场景 1：仅有一条小视频，等过 adopt_after 仍不自动采用，play_after 到期后停在选流页，用户可手动选中下载
+    let pace = PagePace {
+        decide_within: Duration::from_secs(20),
+        adopt_after: Duration::from_millis(120),
+        play_after: Duration::from_millis(500),
+    };
+    let mut rig = Rig::new("direct-small-only", pace);
+    let id = rig.paste("watch/1");
+    rig.page_loaded(id);
+    rig.host.send(id, PageEvent::Title("短视频".to_owned()));
+    rig.stream_labeled(id, "ad.mp4", Some("480p"));
+    // 超过 adopt_after 但早于 play_after 时，仍在准备中且未自动采用
+    std::thread::sleep(Duration::from_millis(240));
+    assert_eq!(rig.service.task(id).unwrap().status, Status::Preparing);
+    // play_after 到期后停在选流页
+    rig.status(id, &Status::Waiting(Ask::Stream));
+    rig.wait("选流可选项", |rig| rig.model.offer(id).is_some());
+    let Some(Offer::Streams(options)) = rig.model.offer(id).cloned() else {
+        panic!("应停在选流：{:?}", rig.model.offer(id));
+    };
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].label.as_deref(), Some("480p"));
+    assert!(matches!(
+        &options[0].probed,
+        Ok(StreamMedia::File(info)) if info.length == Some(SMALL_VIDEO as u64)
+    ));
+    rig.service.choose(id, Answer::Stream(0)).unwrap();
+    rig.status(id, &Status::Done);
+    assert_eq!(
+        std::fs::metadata(rig.folder.join("短视频.mp4"))
+            .unwrap()
+            .len(),
+        SMALL_VIDEO as u64
+    );
+
+    // 场景 2：先来小广告，随后正片大视频出现；两者都留在选流页，非视频与分片标记为不可选
+    let id2 = rig.paste("watch/2");
+    rig.page_loaded(id2);
+    rig.host
+        .send(id2, PageEvent::Title("正片与广告".to_owned()));
+    rig.stream_labeled(id2, "ad.mp4", Some("广告"));
+    rig.stream(id2, "poster.png");
+    rig.stream(id2, "seg.ts");
+    std::thread::sleep(Duration::from_millis(240));
+    assert_eq!(rig.service.task(id2).unwrap().status, Status::Preparing);
+    rig.stream_labeled(id2, "members/big.mp4", Some("1080p"));
+    rig.status(id2, &Status::Waiting(Ask::Stream));
+    rig.wait("多流可选项", |rig| rig.model.offer(id2).is_some());
+    let Some(Offer::Streams(options)) = rig.model.offer(id2).cloned() else {
+        panic!("应停在选流：{:?}", rig.model.offer(id2));
+    };
+    assert_eq!(options.len(), 4);
+    assert!(matches!(&options[0].probed, Ok(StreamMedia::File(_))));
+    assert!(options[1].probed.is_err(), "图片应被拒");
+    assert!(options[2].probed.is_err(), "TS 分片应被拒");
+    assert!(matches!(
+        &options[3].probed,
+        Ok(StreamMedia::File(info)) if info.length == Some(LARGE_VIDEO as u64)
+    ));
+    assert_eq!(options[3].label.as_deref(), Some("1080p"));
+    rig.service.choose(id2, Answer::Stream(3)).unwrap();
+    rig.status(id2, &Status::Done);
+    assert_eq!(
+        std::fs::metadata(rig.folder.join("正片与广告.mp4"))
+            .unwrap()
+            .len(),
+        LARGE_VIDEO as u64
+    );
+}
+
+/// `Browsing` 模式下找到单条直链视频（即使小于 5 MiB），用户点「选择视频流」后直接走 `file_next` 完成下载。
+#[test]
+fn browsing_accepts_a_single_direct_video_stream() {
+    let mut rig = Rig::new("browse-direct", quick());
+    let id = rig.paste("watch/1");
+    rig.page_loaded(id);
+    rig.stream(id, "index.m3u8");
+    rig.stream(id, "master.m3u8");
+    rig.status(id, &Status::Waiting(Ask::Stream));
+    rig.service.choose(id, Answer::OpenPage).unwrap();
+    rig.status(id, &Status::Waiting(Ask::Page(PageAsk::Play)));
+    rig.host.send(id, PageEvent::Navigated);
+    rig.host
+        .send(id, PageEvent::Title("浏览选中的 WebM".to_owned()));
+    rig.stream_labeled(id, "clip.webm", Some("720p"));
+    rig.wait("直链列出来", |rig| {
+        matches!(
+            rig.model.offer(id),
+            Some(Offer::Browsing(options))
+                if options.len() == 1
+                    && matches!(options[0].probed, Ok(StreamMedia::File(_)))
+        )
+    });
+    rig.service.choose(id, Answer::Found).unwrap();
+    rig.status(id, &Status::Done);
+    assert_eq!(
+        std::fs::metadata(rig.folder.join("浏览选中的 WebM.webm"))
+            .unwrap()
+            .len(),
+        SMALL_VIDEO as u64
+    );
 }

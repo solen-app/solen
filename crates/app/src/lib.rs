@@ -32,7 +32,10 @@ pub use failure::{Failure, FailureKind, maybe_a_page};
 pub use intake::{Intake, Rejected};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport};
-pub use page::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
+pub use page::{
+    MIN_AUTO_ADOPT_FILE_BYTES, Page, PageEvent, PageHost, PagePace, PageSession, StreamMedia,
+    Verdict,
+};
 pub use plugins::{
     Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
     PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,

@@ -12,8 +12,8 @@ use solen_app::web::{AudioCodec, Choice, Preference, VideoCodec};
 use solen_app::{
     Action, Available, CloudPhase, CloudProgress, Event, Inspection, Kind, Offer, OfferState,
     PluginInfo, PluginRepo, PluginSource, PluginState, Recognized, RepoIndex, SeedEnd, Seeding,
-    SettingValue, Settings, SiteChoice, Snapshot, Stage, Status, Step, StreamOption, Task, TaskId,
-    Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
+    SettingValue, Settings, SiteChoice, Snapshot, Stage, Status, Step, StreamMedia, StreamOption,
+    Task, TaskId, Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -229,11 +229,30 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
     options
         .iter()
         .map(|option| {
-            let (hls, reason) = match &option.probed {
-                Ok(found) => (Some(probe(found)), None),
-                Err(reason) => (None, Some(reason)),
+            let (kind, hls, file, reason) = match &option.probed {
+                Ok(StreamMedia::Hls(found)) => (Some("hls"), Some(probe(found)), None, None),
+                Ok(StreamMedia::File(info)) => (
+                    Some("file"),
+                    None,
+                    Some(json!({
+                        "url": info.url.as_str(),
+                        "name": info.file_name,
+                        "length": info.length,
+                        "acceptsRanges": info.accepts_ranges,
+                        "contentType": info.content_type,
+                    })),
+                    None,
+                ),
+                Err(reason) => (None, None, None, Some(reason)),
             };
-            json!({ "url": option.url.as_str(), "hls": hls, "reason": reason })
+            json!({
+                "url": option.url.as_str(),
+                "label": option.label,
+                "kind": kind,
+                "hls": hls,
+                "file": file,
+                "reason": reason,
+            })
         })
         .collect()
 }

@@ -81,6 +81,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
 | `page`（其余） | 在应用的网页中操作，不用回答 |
 
+`streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
+
 `variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。`folder` 不写时为添加任务时的保存目录。
 
 ## 通知

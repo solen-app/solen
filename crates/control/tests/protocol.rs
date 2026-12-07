@@ -763,3 +763,169 @@ fn plugin_repos_and_indexes_over_ws() {
     service.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stream_offer_exposes_direct_video_and_accepts_selection() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use solen_app::page::{Cookie, Stream};
+    use solen_app::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
+    use tokio::sync::mpsc;
+
+    const PLAYLIST: &str =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let video_len = 64 * 1024usize;
+    let video_body = vec![0x55u8; video_len];
+
+    struct StubPage {
+        _tx: mpsc::UnboundedSender<PageEvent>,
+    }
+    impl Page for StubPage {
+        fn cookies(
+            &self,
+            _: &hs_m3u8_core::Url,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Cookie>, String>> + Send>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    struct StubHost {
+        base: hs_m3u8_core::Url,
+    }
+    impl PageHost for StubHost {
+        fn open(
+            &self,
+            _: TaskId,
+            _: &hs_m3u8_core::Url,
+            _: &hs_m3u8_core::Proxy,
+        ) -> Option<PageSession> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let top = self.base.join("watch").unwrap();
+            let _ = tx.send(PageEvent::Navigated);
+            let _ = tx.send(PageEvent::Verdict(Verdict::Page));
+            let _ = tx.send(PageEvent::Title("直链测试视频".to_owned()));
+            let _ = tx.send(PageEvent::Stream(Box::new(Stream {
+                url: self.base.join("index.m3u8").unwrap(),
+                frame: Some(top.clone()),
+                top: Some(top.clone()),
+                agent: "FakeBrowser/1".to_owned(),
+                label: None,
+            })));
+            let _ = tx.send(PageEvent::Stream(Box::new(Stream {
+                url: self.base.join("movie.mp4").unwrap(),
+                frame: Some(top.clone()),
+                top: Some(top.clone()),
+                agent: "FakeBrowser/1".to_owned(),
+                label: Some("1080p".to_owned()),
+            })));
+            let _ = tx.send(PageEvent::Stream(Box::new(Stream {
+                url: self.base.join("poster.png").unwrap(),
+                frame: Some(top.clone()),
+                top: Some(top),
+                agent: "FakeBrowser/1".to_owned(),
+                label: None,
+            })));
+            Some(PageSession {
+                events: rx,
+                page: Box::new(StubPage { _tx: tx }),
+            })
+        }
+    }
+
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let router = axum::Router::new()
+            .route(
+                "/watch",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "text/html")], "<html></html>").into_response()
+                }),
+            )
+            .route(
+                "/index.m3u8",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        PLAYLIST,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/movie.mp4",
+                axum::routing::get(move || {
+                    let body = video_body.clone();
+                    async move { ([(header::CONTENT_TYPE, "video/mp4")], body).into_response() }
+                }),
+            )
+            .route(
+                "/poster.png",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "image/png")], vec![0x89u8; 32]).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = hs_m3u8_core::Url::parse(&format!("http://{addr}/")).unwrap();
+        rig.service.set_page_host(
+            Arc::new(StubHost { base: base.clone() }),
+            PagePace {
+                decide_within: Duration::from_secs(10),
+                adopt_after: Duration::from_millis(120),
+                play_after: Duration::from_millis(400),
+            },
+        );
+
+        let mut client = rig.client().await;
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{addr}/watch") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let asked = client
+            .until(|method, params| {
+                method == "task.stage"
+                    && params["id"] == id
+                    && params["stage"]["kind"] == "asking"
+                    && params["stage"]["offer"]["kind"] == "streams"
+            })
+            .await;
+        let streams = asked["stage"]["offer"]["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0]["kind"], "hls");
+        assert!(streams[0]["hls"].is_object());
+        assert!(streams[0]["file"].is_null());
+        assert_eq!(streams[1]["kind"], "file");
+        assert_eq!(streams[1]["label"], "1080p");
+        assert!(streams[1]["hls"].is_null());
+        assert_eq!(streams[1]["file"]["length"], video_len);
+        assert_eq!(streams[1]["file"]["contentType"], "video/mp4");
+        assert!(streams[2]["kind"].is_null());
+        assert!(streams[2]["reason"].is_string());
+
+        client
+            .call(
+                "tasks.choose",
+                json!({ "id": id, "answer": { "kind": "stream", "index": 1 } }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "done"
+            })
+            .await;
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(got["task"]["kind"], "file");
+        assert_eq!(got["task"]["title"], "直链测试视频.mp4");
+        let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), video_len as u64);
+    });
+}

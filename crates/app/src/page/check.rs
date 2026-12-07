@@ -2,10 +2,11 @@
 
 use std::time::Duration;
 
-use hs_m3u8_core::{Engine, Proxy, Source, Url};
+use hs_m3u8_core::{Engine, FileInfo, Proxy, Resource, Source, Url};
 
-use super::found::Check;
+use super::found::{Check, StreamMedia};
 use super::request::{Cookie, Stream, headers_for};
+use crate::naming;
 
 /// 等网页引擎回出 Cookie 最多多久：引擎卡住时不让探测一直挂着。
 pub const COOKIE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,17 +42,27 @@ pub(crate) async fn check(
     source.http.headers.clone_from(&headers);
     source.http.proxy = proxy;
     let probing = async {
-        let probe = engine.probe(&source).await.map_err(|e| e.to_string())?;
-        let parts = match &probe.master {
-            Some(_) => listed(engine, &source).await?,
-            None => Vec::new(),
-        };
-        Ok((probe, parts))
+        match engine.identify(&source).await.map_err(|e| e.to_string())? {
+            Resource::Playlist(probe) => {
+                let parts = match &probe.master {
+                    Some(_) => listed(engine, &source).await?,
+                    None => Vec::new(),
+                };
+                Ok((StreamMedia::Hls(probe), parts))
+            }
+            Resource::File(info) => {
+                check_video_file(&info, &stream.url)?;
+                Ok((StreamMedia::File(Box::new(info)), Vec::new()))
+            }
+            Resource::Page { content_type } => {
+                Err(format!("返回的是网页（{content_type}），不是视频流"))
+            }
+        }
     };
     // 超时即丢弃探测，在途的请求随之取消
     let check = match tokio::time::timeout(PROBE_TIMEOUT, probing).await {
-        Ok(Ok((probe, parts))) => Check::Ready {
-            probe: Box::new(probe),
+        Ok(Ok((media, parts))) => Check::Ready {
+            media,
             headers,
             parts,
         },
@@ -65,6 +76,49 @@ pub(crate) async fn check(
         },
     };
     (check, made.skipped)
+}
+
+/// 判断 `Engine::identify` 认出的文件 `info`（请求地址为 `original`）是不是可作为视频流处理的直链视频文件：
+/// 拒绝空文件、媒体分片（`video/mp2t`、`video/iso.segment`）与图片/文本/音频等非视频响应；通用二进制流或未标类型时
+/// 要求文件名或地址路径带视频扩展名。
+fn check_video_file(info: &FileInfo, original: &Url) -> Result<(), String> {
+    if info.length == Some(0) {
+        return Err("视频文件为空".to_owned());
+    }
+    let mime = info
+        .content_type
+        .as_deref()
+        .and_then(|ct| ct.split(';').next())
+        .map(|ct| ct.trim().to_ascii_lowercase());
+    match mime.as_deref() {
+        Some("video/mp2t" | "video/iso.segment") => {
+            Err("这是媒体分片，不是完整的视频文件".to_owned())
+        }
+        Some(ct) if ct.starts_with("video/") || ct == "application/mp4" => Ok(()),
+        None | Some("application/octet-stream" | "binary/octet-stream") => {
+            if has_video_extension(info, original) {
+                Ok(())
+            } else {
+                Err("返回的内容不是已知的视频格式".to_owned())
+            }
+        }
+        Some(other) => Err(format!("不是视频文件（{other}）")),
+    }
+}
+
+/// `info` 的文件名、最终地址或原始地址 `original` 中是否带有常见直链视频扩展名。
+fn has_video_extension(info: &FileInfo, original: &Url) -> bool {
+    let name_ext = info
+        .file_name
+        .as_deref()
+        .and_then(|name| naming::split_extension(name.trim()).1)
+        .is_some_and(naming::is_video_extension);
+    let url_ext = |url: &Url| {
+        naming::url_extension(url)
+            .as_deref()
+            .is_some_and(naming::is_video_extension)
+    };
+    name_ext || url_ext(&info.url) || url_ext(original)
 }
 
 /// 主播放列表 `source` 列着的各播放列表的地址。核心的探测结果不含地址，所以再取一次；这一次没成的，下载时也取不到。
@@ -196,5 +250,117 @@ mod tests {
             [pair("Cookie", "mine=1")]
         );
         assert_eq!(document_headers(&[], &[]), []);
+    }
+
+    #[test]
+    fn video_file_check_accepts_video_and_rejects_segments_or_non_video() {
+        let file =
+            |url: &str, ct: Option<&str>, file_name: Option<&str>, length: Option<u64>| FileInfo {
+                url: Url::parse(url).unwrap(),
+                length,
+                accepts_ranges: true,
+                etag: None,
+                last_modified: None,
+                content_type: ct.map(str::to_owned),
+                file_name: file_name.map(str::to_owned),
+            };
+        let orig = Url::parse("https://site.example/play?id=1").unwrap();
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/stream",
+                    Some("video/mp4"),
+                    None,
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_ok()
+        );
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/v.webm",
+                    Some("application/octet-stream"),
+                    None,
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_ok()
+        );
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/raw",
+                    None,
+                    Some("clip.mov"),
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_ok()
+        );
+        // 零字节、分片、非视频 MIME、无视频扩展名的通用二进制均拒绝
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/a.mp4",
+                    Some("video/mp4"),
+                    None,
+                    Some(0)
+                ),
+                &orig
+            )
+            .is_err()
+        );
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/seg.ts",
+                    Some("video/mp2t"),
+                    None,
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_err()
+        );
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/seg.m4s",
+                    Some("video/iso.segment"),
+                    None,
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_err()
+        );
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/fake.mp4",
+                    Some("image/png"),
+                    None,
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_err()
+        );
+        assert!(
+            check_video_file(
+                &file(
+                    "https://cdn.example/blob.bin",
+                    Some("application/octet-stream"),
+                    None,
+                    Some(1024)
+                ),
+                &orig
+            )
+            .is_err()
+        );
     }
 }

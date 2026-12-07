@@ -51,7 +51,13 @@ impl Picks {
                 .map_or(0, |master| master.selected.variant.index),
             Offer::Streams(streams) => streams
                 .iter()
-                .position(|stream| stream.probed.is_ok())
+                .position(|stream| {
+                    stream
+                        .probed
+                        .as_ref()
+                        .is_ok_and(solen_app::StreamMedia::auto_adoptable)
+                })
+                .or_else(|| streams.iter().position(|stream| stream.probed.is_ok()))
                 .unwrap_or(0),
             Offer::WebQuality(_)
             | Offer::Files { .. }
