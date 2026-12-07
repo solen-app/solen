@@ -33,9 +33,9 @@ fn main() {
 
     let mut motion = Motion::new();
     let target = Target {
-        // 类似设置页 C8：圆盘中心放在右下角外侧，只在右下角露出一道柔和的青蓝日冕光弧
-        center: [WIDTH + 34., HEIGHT + 46.],
-        radius: 146.,
+        // 圆盘中心放在右侧偏下外侧，青蓝日冕光弧柔和铺展在右中偏下区域，避开底部操作按钮文字区
+        center: [WIDTH + 68., HEIGHT + 42.],
+        radius: 138.,
         mode: Mode::Settings,
     };
     motion.step(Some(&target), Theme::Eclipse, Duration::ZERO, true);

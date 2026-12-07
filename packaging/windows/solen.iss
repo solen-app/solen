@@ -48,12 +48,14 @@ OutputBaseFilename=solen_{#AppVersion}_x64-setup
 SetupIconFile={#RepoRoot}\apps\desktop\assets\icons\icon.ico
 UninstallDisplayIcon={app}\solen.exe
 UninstallDisplayName=Solen
-; 强制深色 + 日蚀底色 + 着色器渲染的右下角日冕弧背景
+; 强制深色 + 日蚀底色 + 着色器渲染的右下角日冕弧背景 + Solen 图标替换默认纸箱图
 WizardStyle=modern dark hidebevels includetitlebar
 WizardBackColor=#04060A
 WizardBackImageFile={#RepoRoot}\packaging\windows\installer-bg.png
 WizardBackImageOpacity=255
 WizardKeepAspectRatio=yes
+WizardSmallImageFile={#RepoRoot}\apps\desktop\assets\icons\128.png
+WizardImageAlphaFormat=defined
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=Solen
 VersionInfoProductVersion={#AppVersion}
@@ -278,11 +280,23 @@ end;
 
 procedure InitializeWizard;
 begin
-  WizardForm.SelectDirLabel.Caption := CustomMessage('SelectDirSubtitle');
+  { 隐藏老式黄色文件夹图标与冗余引导语，让单页保持简洁 }
+  WizardForm.SelectDirBitmapImage.Visible := False;
+  WizardForm.SelectDirBrowseLabel.Visible := False;
   WizardForm.DiskSpaceLabel.Visible := False;
+
+  WizardForm.SelectDirLabel.Left := WizardForm.DirEdit.Left;
+  WizardForm.SelectDirLabel.Top := ScaleY(12);
+  WizardForm.SelectDirLabel.Width := WizardForm.SelectDirPage.ClientWidth - WizardForm.DirEdit.Left;
+  WizardForm.SelectDirLabel.Caption := CustomMessage('SelectDirSubtitle');
+
+  WizardForm.DirEdit.Top := WizardForm.SelectDirLabel.Top + WizardForm.SelectDirLabel.Height + ScaleY(16);
+  WizardForm.DirBrowseButton.Top :=
+    WizardForm.DirEdit.Top + ((WizardForm.DirEdit.Height - WizardForm.DirBrowseButton.Height) div 2);
 
   FreeSpaceLabel := TNewStaticText.Create(WizardForm.SelectDirPage);
   FreeSpaceLabel.Parent := WizardForm.SelectDirPage;
+  FreeSpaceLabel.AutoSize := False;
   FreeSpaceLabel.Left := WizardForm.DirEdit.Left;
   FreeSpaceLabel.Top := WizardForm.DirEdit.Top + WizardForm.DirEdit.Height + ScaleY(10);
   FreeSpaceLabel.Width := WizardForm.DirEdit.Width;
@@ -291,7 +305,7 @@ begin
   DesktopCheckBox := TNewCheckBox.Create(WizardForm.SelectDirPage);
   DesktopCheckBox.Parent := WizardForm.SelectDirPage;
   DesktopCheckBox.Left := WizardForm.DirEdit.Left;
-  DesktopCheckBox.Top := FreeSpaceLabel.Top + FreeSpaceLabel.Height + ScaleY(18);
+  DesktopCheckBox.Top := FreeSpaceLabel.Top + FreeSpaceLabel.Height + ScaleY(20);
   DesktopCheckBox.Width := WizardForm.SelectDirPage.ClientWidth - DesktopCheckBox.Left;
   DesktopCheckBox.Height := ScaleY(22);
   DesktopCheckBox.Caption := CustomMessage('CreateDesktopIcon');
@@ -299,6 +313,12 @@ begin
 
   WizardForm.DirEdit.OnChange := @DirEditChanged;
   UpdateFreeSpace;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectDir then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
