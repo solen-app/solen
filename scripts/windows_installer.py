@@ -43,8 +43,8 @@ def expected_output_name(version: str) -> str:
 
 
 def parse_inno_version(banner: str) -> tuple[int, int] | None:
-    """从 `ISCC.exe /?` 或无参输出的标题行解析主次版本号，如 `Inno Setup 7.1.1`。"""
-    match = re.search(r"Inno Setup\s+(\d+)\.(\d+)(?:\.\d+)?", banner)
+    """从 `ISCC.exe --version` 或旧版帮助标题行解析主次版本号（如 `7.1.1`、`Inno Setup 7.1.1`）。"""
+    match = re.search(r"(?:Inno Setup\s+)?(\d+)\.(\d+)(?:\.\d+)?", banner)
     if match is None:
         return None
     return (int(match.group(1)), int(match.group(2)))
@@ -69,16 +69,23 @@ def find_iscc(explicit: str | None = None) -> Path:
 
 def verify_iscc_version(iscc: Path) -> tuple[int, int]:
     """核对 `ISCC.exe` 至少为 7.1，避免误用 runner 预装的旧版 Inno Setup 6。"""
-    completed = subprocess.run(
-        [str(iscc), "/?"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    output = f"{completed.stdout}\n{completed.stderr}"
-    version = parse_inno_version(output)
+    # Inno Setup 7 的 `/?` 只打印大版本「Inno Setup 7」，精确版本号由 `--version` 输出；
+    # 若遇到不认识 `--version` 的旧版 6.x，再回退读 `/?` 以便明确报出版本过低。
+    output = ""
+    version: tuple[int, int] | None = None
+    for flag in ("--version", "/?"):
+        completed = subprocess.run(
+            [str(iscc), flag],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        output = f"{completed.stdout}\n{completed.stderr}"
+        version = parse_inno_version(output)
+        if version is not None:
+            break
     if version is None:
         sys.exit(f"无法从 {iscc} 的输出识别 Inno Setup 版本：\n{output.strip()}")
     if version < MIN_INNO_VERSION:
@@ -92,9 +99,9 @@ def build_command(iscc: Path, version: str, out_dir: Path, repo_root: Path = ROO
     """组装调用 `ISCC.exe` 的命令行参数。"""
     return [
         str(iscc),
-        f"/DAppVersion={version}",
-        f"/DRepoRoot={repo_root}",
-        f"/DOutDir={out_dir}",
+        f"--define=AppVersion={version}",
+        f"--define=RepoRoot={repo_root}",
+        f"--define=OutDir={out_dir}",
         str(repo_root / "packaging" / "windows" / "solen.iss"),
     ]
 

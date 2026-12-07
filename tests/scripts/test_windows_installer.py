@@ -19,9 +19,11 @@ def test_workspace_version_and_output_name() -> None:
 
 
 def test_parse_inno_version() -> None:
+    assert wi.parse_inno_version("7.1.1\n") == (7, 1)
     assert wi.parse_inno_version("Inno Setup 7.1.1 Command-Line Compiler") == (7, 1)
     assert wi.parse_inno_version("Inno Setup 6.7.1 Command-Line Compiler") == (6, 7)
     assert wi.parse_inno_version("Inno Setup 7.0 Command-Line Compiler") == (7, 0)
+    assert wi.parse_inno_version("Inno Setup 7 Command-Line Compiler") is None
     assert wi.parse_inno_version("unrelated output") is None
 
 
@@ -31,9 +33,9 @@ def test_build_command_passes_required_defines(tmp_path: Path) -> None:
     cmd = wi.build_command(iscc, "0.6.0", out_dir, tmp_path)
     assert cmd == [
         str(iscc),
-        "/DAppVersion=0.6.0",
-        f"/DRepoRoot={tmp_path}",
-        f"/DOutDir={out_dir}",
+        "--define=AppVersion=0.6.0",
+        f"--define=RepoRoot={tmp_path}",
+        f"--define=OutDir={out_dir}",
         str(tmp_path / "packaging" / "windows" / "solen.iss"),
     ]
 
