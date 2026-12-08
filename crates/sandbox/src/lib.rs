@@ -144,6 +144,8 @@ pub struct Policy {
     pub(crate) read_exec_dirs: Vec<PathBuf>,
     pub(crate) read_exec_files: Vec<PathBuf>,
     pub(crate) read_write_dirs: Vec<PathBuf>,
+    #[cfg(target_os = "macos")]
+    pub(crate) program_rewrites: std::collections::BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Policy {
@@ -186,6 +188,15 @@ impl Policy {
     pub fn allow_python_runtime(&mut self, python_bin: &Path) -> Result<&mut Self, Error> {
         python::collect_python_paths(python_bin, self)?;
         Ok(self)
+    }
+
+    /// 返回 `program` 在该沙盒策略下实际执行的目标程序路径（macOS 下 `/usr/bin/python3` 存根会被重写为激活开发者目录内的真实解释器）。
+    pub fn effective_program(&self, program: &Path) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        if let Some(target) = macos::lookup_program_rewrite(program, &self.program_rewrites) {
+            return target.to_path_buf();
+        }
+        program.to_path_buf()
     }
 }
 

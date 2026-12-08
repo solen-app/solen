@@ -732,6 +732,7 @@ impl Runner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        let mut effective_python = python.clone();
         if !self
             .config
             .plugin
@@ -748,6 +749,7 @@ impl Runner {
             }
             if solen_sandbox::support().is_supported() {
                 let policy = self.build_sandbox_policy(python, &sdk_path, extra_rw_dirs)?;
+                effective_python = policy.effective_program(python);
                 solen_sandbox::apply(&mut command, &policy)
                     .map_err(|err| PluginError::Broken(format!("配置插件沙盒失败：{err}")))?;
             }
@@ -794,10 +796,12 @@ impl Runner {
             .runtimes
             .iter()
             .filter_map(|kind| {
-                self.config
-                    .runtimes
-                    .get(kind)
-                    .map(|p| (kind.as_str(), p.to_string_lossy().into_owned()))
+                let path = if *kind == RuntimeKind::Python {
+                    Some(&effective_python)
+                } else {
+                    self.config.runtimes.get(kind)
+                };
+                path.map(|p| (kind.as_str(), p.to_string_lossy().into_owned()))
             })
             .collect();
 

@@ -89,8 +89,8 @@ fn bundle() -> Option<solen_app::plugin::Bundle> {
     None
 }
 
-/// 解析应用数据根目录：macOS / Linux 为系统应用数据目录下的 `solen`，Windows 优先使用程序旁的 `data/` 目录（否则回退
-/// `%LOCALAPPDATA%\solen`）并在首次启动时迁移旧版 Roaming 目录数据。
+/// 解析应用数据根目录：macOS / Linux 为系统应用数据目录下的 `solen`（首次启动自动迁入同级 `0.5.x` 的 `hs-dlx` 数据），
+/// Windows 优先使用程序旁的 `data/` 目录（否则回退 `%LOCALAPPDATA%\solen`）并在首次启动时迁移旧版 Roaming 目录数据。
 fn resolve_data_dir() -> Option<DataDir> {
     let exe_dir = std::env::current_exe()
         .ok()

@@ -86,7 +86,12 @@ pub(crate) fn apply(command: &mut tokio::process::Command, policy: &Policy) -> R
         UnsupportedReason::MissingSymbol(DISCLAIM_NAME),
     ))?;
     let profile = build_profile(policy)?;
-    let plan = SpawnPlan::from_command(command.as_std_mut(), &profile, set_disclaim)?;
+    let plan = SpawnPlan::from_command(
+        command.as_std_mut(),
+        &profile,
+        &policy.program_rewrites,
+        set_disclaim,
+    )?;
 
     // SAFETY: `plan` 的所有堆分配与系统属性均已在父进程中构造完毕；闭包在 `fork()` 后的子进程中仅调用单条异步信号安全的
     // `libc::posix_spawn`（`POSIX_SPAWN_SETEXEC`），不分配内存、不触碰全局锁，成功时原地替换进程映像，失败时仅用栈值返回 `errno`。
@@ -94,6 +99,29 @@ pub(crate) fn apply(command: &mut tokio::process::Command, policy: &Policy) -> R
         command.pre_exec(move || plan.exec_in_place());
     }
     Ok(())
+}
+
+pub(crate) fn lookup_program_rewrite<'a>(
+    program: &Path,
+    rewrites: &'a BTreeMap<PathBuf, PathBuf>,
+) -> Option<&'a Path> {
+    if rewrites.is_empty() {
+        return None;
+    }
+    if let Some(target) = rewrites.get(program) {
+        return Some(target.as_path());
+    }
+    if let Ok(abs) = std::path::absolute(program)
+        && let Some(target) = rewrites.get(&abs)
+    {
+        return Some(target.as_path());
+    }
+    if let Ok(real) = std::fs::canonicalize(program)
+        && let Some(target) = rewrites.get(&real)
+    {
+        return Some(target.as_path());
+    }
+    None
 }
 
 /// 生成最小权限的 Seatbelt SBPL 策略文本。
@@ -445,18 +473,23 @@ impl SpawnPlan {
     fn from_command(
         cmd: &mut std::process::Command,
         profile: &str,
+        rewrites: &BTreeMap<PathBuf, PathBuf>,
         set_disclaim: SetDisclaimFn,
     ) -> Result<Self, Error> {
         let helper = CString::new(SANDBOX_EXEC).expect("常量不含 NUL");
         let profile_c = CString::new(profile)
             .map_err(|_| Error::Setup("生成的 Seatbelt 配置包含 NUL 字节".to_owned()))?;
 
+        let raw_prog = Path::new(cmd.get_program());
+        let effective_prog = lookup_program_rewrite(raw_prog, rewrites)
+            .map_or_else(|| cmd.get_program(), Path::as_os_str);
+
         let mut args_owned = Vec::with_capacity(5 + cmd.get_args().len());
         args_owned.push(helper.clone());
         args_owned.push(CString::new("-p").expect("常量不含 NUL"));
         args_owned.push(profile_c);
         args_owned.push(CString::new("--").expect("常量不含 NUL"));
-        args_owned.push(os_to_cstring(cmd.get_program(), "程序路径")?);
+        args_owned.push(os_to_cstring(effective_prog, "程序路径")?);
         for arg in cmd.get_args() {
             args_owned.push(os_to_cstring(arg, "命令行参数")?);
         }

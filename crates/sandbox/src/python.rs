@@ -39,6 +39,32 @@ pub(crate) fn collect_python_paths(python_bin: &Path, policy: &mut Policy) -> Re
         source,
     })?;
 
+    #[cfg(target_os = "macos")]
+    if real_bin == Path::new("/usr/bin/python3") {
+        let (dev_dir, dev_py) = resolve_macos_xcselect_python()?;
+        let real_dev_py = std::fs::canonicalize(&dev_py).map_err(|source| Error::Io {
+            action: "解析开发者工具 Python 可执行文件",
+            path: dev_py.clone(),
+            source,
+        })?;
+        policy.allow_exec_file(&dev_py);
+        if real_dev_py != dev_py {
+            policy.allow_exec_file(&real_dev_py);
+        }
+        if let Some(parent) = real_dev_py.parent() {
+            add_interpreter_bin_dir(parent, policy);
+        }
+        let fw = dev_dir.join("Library/Frameworks/Python3.framework");
+        if fw.is_dir() {
+            policy.allow_read_exec_dir(fw);
+        }
+        policy
+            .program_rewrites
+            .insert(abs_bin.clone(), dev_py.clone());
+        policy.program_rewrites.insert(real_bin, dev_py);
+        return Ok(());
+    }
+
     policy.allow_exec_file(&abs_bin);
     if real_bin != abs_bin {
         policy.allow_exec_file(&real_bin);
@@ -64,7 +90,7 @@ pub(crate) fn collect_python_paths(python_bin: &Path, policy: &mut Policy) -> Re
     }
 
     #[cfg(target_os = "macos")]
-    add_macos_system_or_brew_python_deps(&real_bin, policy);
+    add_macos_brew_python_deps(&real_bin, policy);
 
     Ok(())
 }
@@ -129,58 +155,54 @@ fn add_interpreter_bin_dir(bin_dir: &Path, policy: &mut Policy) {
     }
 }
 
-/// macOS 专属补充规则：
-/// 1. `/usr/bin/python3` 为链接 `libxcselect` 的存根，需读取 `/private/var/select` 与激活开发者目录下的 `libxcrun`、`SDKs` 及目标解释器；
-/// 2. Homebrew 安装的 Python（位于 `/opt/homebrew/Cellar/...` 或 `/usr/local/Cellar/...`）其 `_ssl`、`_lzma` 等标准库扩展动态链接至
-///    同前缀的 `opt`/`Cellar`/`lib` 并读取 `etc/ca-certificates`、`etc/openssl@3`，仅开放只读与动态库映射而不开放 `bin` 目录命令执行。
+/// macOS `/usr/bin/python3` 存根解析：
+/// `/usr/bin/python3` 是 `libxcselect` 转发存根，在沙盒内执行当激活完整 `Xcode.app` 时会触发 `libxcrun` 读写系统临时目录缓存及调用 `xcodebuild`。
+/// 因此在父进程按 `xcode-select` 优先级（`DEVELOPER_DIR` -> `/var/select/developer_dir` -> 默认 Xcode / CommandLineTools）直接定位真实解释器。
 #[cfg(target_os = "macos")]
-fn add_macos_system_or_brew_python_deps(real_bin: &Path, policy: &mut Policy) {
-    if real_bin == Path::new("/usr/bin/python3") {
-        for link_dir in ["/private/var/select", "/private/var/db/xcode_select_link"] {
-            let p = Path::new(link_dir);
-            if p.exists() {
-                policy.allow_read_only_dir(p);
-            }
-        }
-        let mut dev_dirs = Vec::new();
-        if let Some(env_dev) = std::env::var_os("DEVELOPER_DIR") {
-            dev_dirs.push(PathBuf::from(env_dev));
-        }
-        if let Ok(target) = std::fs::read_link("/var/select/developer_dir") {
+fn resolve_macos_xcselect_python() -> Result<(PathBuf, PathBuf), Error> {
+    let mut dev_dirs = Vec::new();
+    if let Some(env_dev) = std::env::var_os("DEVELOPER_DIR")
+        && !env_dev.is_empty()
+    {
+        dev_dirs.push(PathBuf::from(env_dev));
+    }
+    for link in [
+        "/var/select/developer_dir",
+        "/private/var/select/developer_dir",
+        "/var/db/xcode_select_link",
+    ] {
+        if let Ok(real) = std::fs::canonicalize(link) {
+            dev_dirs.push(real);
+        } else if let Ok(target) = std::fs::read_link(link) {
             dev_dirs.push(target);
         }
-        dev_dirs.push(PathBuf::from("/Library/Developer/CommandLineTools"));
-        dev_dirs.push(PathBuf::from("/Applications/Xcode.app/Contents/Developer"));
+    }
+    dev_dirs.push(PathBuf::from("/Applications/Xcode.app/Contents/Developer"));
+    dev_dirs.push(PathBuf::from("/Library/Developer/CommandLineTools"));
 
-        for dev in dev_dirs {
-            if !dev.is_dir() {
-                continue;
-            }
-            let dev_py = dev.join("usr/bin/python3");
-            if dev_py.is_file() {
-                policy.allow_exec_file(&dev_py);
-                if let Ok(real_dev_py) = std::fs::canonicalize(&dev_py) {
-                    policy.allow_exec_file(&real_dev_py);
-                    if let Some(parent) = real_dev_py.parent() {
-                        add_interpreter_bin_dir(parent, policy);
-                    }
-                }
-            }
-            let usr_lib = dev.join("usr/lib");
-            if usr_lib.is_dir() {
-                policy.allow_read_map_dir(usr_lib);
-            }
-            let sdks = dev.join("SDKs");
-            if sdks.is_dir() {
-                policy.allow_read_only_dir(sdks);
-            }
-            let fw = dev.join("Library/Frameworks/Python3.framework");
-            if fw.is_dir() {
-                policy.allow_read_exec_dir(fw);
+    for dev in dev_dirs {
+        if !dev.is_dir() {
+            continue;
+        }
+        for rel in [
+            "usr/bin/python3",
+            "Library/Frameworks/Python3.framework/Versions/Current/bin/python3",
+        ] {
+            let candidate = dev.join(rel);
+            if candidate.is_file() {
+                return Ok((dev, candidate));
             }
         }
     }
+    Err(Error::Setup(
+        "当前 macOS 未安装 Command Line Tools 或 Xcode，/usr/bin/python3 仅为空存根".to_owned(),
+    ))
+}
 
+/// Homebrew 安装的 Python（位于 `/opt/homebrew/Cellar/...` 或 `/usr/local/Cellar/...`）其 `_ssl`、`_lzma` 等标准库扩展
+/// 动态链接至同前缀的 `opt`/`Cellar`/`lib` 并读取 `etc/ca-certificates`、`etc/openssl@3`，仅开放只读与动态库映射而不开放 `bin` 目录命令执行。
+#[cfg(target_os = "macos")]
+fn add_macos_brew_python_deps(real_bin: &Path, policy: &mut Policy) {
     for brew_root in [Path::new("/opt/homebrew"), Path::new("/usr/local")] {
         if real_bin.starts_with(brew_root.join("Cellar")) {
             for map_sub in ["Cellar", "opt", "lib"] {

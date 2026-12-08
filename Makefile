@@ -101,8 +101,9 @@ acceptance_app: ffmpeg_present libtorrent_present
 FUZZ_SECONDS ?= 60
 fuzz: ffmpeg_present libtorrent_present
 	@cargo fuzz --version >/dev/null 2>&1 || { echo "缺少 cargo-fuzz，版本见 .github/workflows/check.yml"; exit 1; }
-	cargo fuzz run -s none --features targets control -- -max_total_time=$(FUZZ_SECONDS)
-	cargo fuzz run -s none --features targets intake -- -max_total_time=$(FUZZ_SECONDS)
+	host=$$(rustc -vV | sed -n 's/^host: //p') && test -n "$$host" && \
+		cargo fuzz run --target "$$host" -s none --features targets control -- -max_total_time=$(FUZZ_SECONDS) && \
+		cargo fuzz run --target "$$host" -s none --features targets intake -- -max_total_time=$(FUZZ_SECONDS)
 
 # 任务存储与生命周期（app）、网盘的登录与接口（cloud）、插件协议、安装校验与进程管理（plugin）的行覆盖各不低于 80%
 rs_cov: ffmpeg_present libtorrent_present runtime_present

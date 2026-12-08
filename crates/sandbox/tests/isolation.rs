@@ -221,37 +221,44 @@ print("SANDBOX_OK", flush=True)
 
     #[tokio::test(flavor = "multi_thread")]
     async fn env_clear_and_system_or_homebrew_pythons_work_under_sandbox() {
-        let root = test_dir("env-and-pythons");
+        let is_subtest = std::env::var_os("__SOLEN_XCODE_STUB_SUBTEST").is_some();
+        let root = test_dir(if is_subtest {
+            "env-and-pythons-xcode"
+        } else {
+            "env-and-pythons"
+        });
         let rw_dir = root.join("data");
         std::fs::create_dir_all(&rw_dir).unwrap();
 
-        // 1. 验证 Command::env_clear() 在沙盒下不会将父进程环境变量（如 PATH）泄露给子进程
-        let py = dev_python();
-        let mut policy = Policy::new();
-        policy.allow_python_runtime(&py).unwrap();
-        policy.allow_read_write_dir(&rw_dir);
+        if !is_subtest {
+            // 1. 验证 Command::env_clear() 在沙盒下不会将父进程环境变量（如 PATH）泄露给子进程
+            let py = dev_python();
+            let mut policy = Policy::new();
+            policy.allow_python_runtime(&py).unwrap();
+            policy.allow_read_write_dir(&rw_dir);
 
-        let mut cleared_cmd = tokio::process::Command::new(&py);
-        cleared_cmd
-            .current_dir(&rw_dir)
-            .env_clear()
-            .env("EXPLICIT_ONLY", "kept")
-            .args([
-                "-I",
-                "-c",
-                "import os; assert os.environ.get('EXPLICIT_ONLY') == 'kept'; \
+            let mut cleared_cmd = tokio::process::Command::new(&py);
+            cleared_cmd
+                .current_dir(&rw_dir)
+                .env_clear()
+                .env("EXPLICIT_ONLY", "kept")
+                .args([
+                    "-I",
+                    "-c",
+                    "import os; assert os.environ.get('EXPLICIT_ONLY') == 'kept'; \
                  assert 'PATH' not in os.environ, dict(os.environ); print('CLEAN_ENV_OK')",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply(&mut cleared_cmd, &policy).unwrap();
-        let out = cleared_cmd.output().await.unwrap();
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "CLEAN_ENV_OK");
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            apply(&mut cleared_cmd, &policy).unwrap();
+            let out = cleared_cmd.output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "CLEAN_ENV_OK");
+        }
 
         // 2. 验证本机存在的系统 /usr/bin/python3（macOS libxcselect 存根）与 Homebrew Python 在沙盒下均可加载 ssl/sqlite3/lzma，且仍拦截外部命令
         for candidate in [
@@ -298,6 +305,31 @@ print('ALT_PY_OK')
                 "ALT_PY_OK",
                 "{candidate}"
             );
+        }
+
+        // 3. macOS 下若同时安装了完整 Xcode.app，验证激活完整 Xcode 开发者目录时 /usr/bin/python3 存根解析在沙盒下同样可用（覆盖 CI macos-26 环境）
+        #[cfg(target_os = "macos")]
+        if !is_subtest {
+            let xcode_dev = Path::new("/Applications/Xcode.app/Contents/Developer");
+            let stub = Path::new("/usr/bin/python3");
+            if xcode_dev.join("usr/bin/python3").is_file() && stub.is_file() {
+                let helper_out = tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .env("DEVELOPER_DIR", xcode_dev)
+                    .env("__SOLEN_XCODE_STUB_SUBTEST", "1")
+                    .args([
+                        "--exact",
+                        "unix_isolation::env_clear_and_system_or_homebrew_pythons_work_under_sandbox",
+                    ])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(
+                    helper_out.status.success(),
+                    "Xcode DEVELOPER_DIR 子测试失败：stdout={}\nstderr={}",
+                    String::from_utf8_lossy(&helper_out.stdout),
+                    String::from_utf8_lossy(&helper_out.stderr)
+                );
+            }
         }
     }
 }

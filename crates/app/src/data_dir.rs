@@ -1,6 +1,7 @@
-//! 应用数据根目录解析与 Windows 旧版数据迁移。
+//! 应用数据根目录解析与 0.5.x 旧版数据目录迁移。
 //!
-//! - macOS / Linux：沿用系统应用数据目录（`dirs::data_dir()/solen`）。
+//! - macOS / Linux：沿用系统应用数据目录（`dirs::data_dir()/solen`）；目标尚未建库而同级旧目录 `hs-dlx`
+//!   已有 `tasks.sqlite` 时，首次启动将其整体迁入 `solen`。
 //! - Windows：遵循「数据跟着安装目录走」：
 //!   1. 程序所在目录下存在 `data` 目录时（安装程序会创建，免安装版自建即可），全部应用数据写入其中；
 //!   2. 否则回退到当前用户的本地应用数据目录（`%LOCALAPPDATA%\solen`）；
@@ -24,7 +25,7 @@ pub struct DataDir {
 }
 
 impl DataDir {
-    /// 按当前平台解析应用数据根目录；Windows 上必要时完成旧版 Roaming 数据迁移。
+    /// 按当前平台解析应用数据根目录；首次启动时按需迁移 0.5.x 旧版目录数据。
     ///
     /// - `exe_dir`：当前可执行文件所在目录；
     /// - `local_data_dir`：系统本地应用数据目录（Windows 为 `%LOCALAPPDATA%`）；
@@ -75,13 +76,15 @@ impl DataDir {
     }
 }
 
-/// 非 Windows 平台：沿用系统应用数据目录下的 `solen`。
+/// 非 Windows 平台：沿用系统应用数据目录下的 `solen`，首次启动迁移同级旧版 `hs-dlx` 数据。
 fn resolve_unix(data_dir: Option<&Path>) -> Option<DataDir> {
-    data_dir.map(|dir| DataDir {
-        root: dir.join("solen"),
-        portable: false,
-        notice: None,
-    })
+    let dir = data_dir?;
+    Some(resolve_with_legacy(
+        dir.join("solen"),
+        false,
+        &[dir.join("hs-dlx")],
+        MoveMode::Auto,
+    ))
 }
 
 /// Windows 平台：优先 `<exe_dir>/data`，否则 `<local_data_dir>/solen`，首次启动迁移旧版 Roaming 数据。
@@ -114,48 +117,55 @@ fn resolve_windows_with(
         Some(dir) => (dir, true),
         None => (local_data_dir?.join("solen"), false),
     };
+    let legacy_candidates = roaming_data_dir
+        .map(|roaming| vec![roaming.join("solen"), roaming.join("hs-dlx")])
+        .unwrap_or_default();
+    Some(resolve_with_legacy(
+        target,
+        portable,
+        &legacy_candidates,
+        mode,
+    ))
+}
+
+fn resolve_with_legacy(
+    target: PathBuf,
+    portable: bool,
+    legacy_candidates: &[PathBuf],
+    mode: MoveMode,
+) -> DataDir {
     if target.join("tasks.sqlite").exists() {
-        return Some(DataDir {
+        return DataDir {
             root: target,
             portable,
             notice: None,
-        });
+        };
     }
-    let Some(roaming) = roaming_data_dir else {
-        return Some(DataDir {
-            root: target,
-            portable,
-            notice: None,
-        });
-    };
-    let legacy = ["solen", "hs-dlx"]
-        .into_iter()
-        .map(|name| roaming.join(name))
-        .find(|candidate| {
-            candidate.join("tasks.sqlite").is_file() && !same_dir(candidate, &target)
-        });
+    let legacy = legacy_candidates.iter().find(|candidate| {
+        candidate.join("tasks.sqlite").is_file() && !same_dir(candidate, &target)
+    });
     let Some(legacy) = legacy else {
-        return Some(DataDir {
+        return DataDir {
             root: target,
             portable,
             notice: None,
-        });
+        };
     };
     // 迁移全程持有旧目录锁，避免并发启动的两个实例互相抢搬或干扰已运行的旧实例
     let Some(legacy_lock) = acquire_legacy_lock(&legacy.join("tasks.sqlite")) else {
-        return Some(DataDir {
-            root: legacy,
+        return DataDir {
+            root: legacy.clone(),
             portable: false,
             notice: None,
-        });
+        };
     };
-    match migrate_directory(&legacy, &target, legacy_lock, mode) {
-        Ok(cleanup_warning) => Some(DataDir {
+    match migrate_directory(legacy, &target, legacy_lock, mode) {
+        Ok(cleanup_warning) => DataDir {
             root: target,
             portable,
             notice: cleanup_warning,
-        }),
-        Err(reason) => Some(DataDir {
+        },
+        Err(reason) => DataDir {
             root: legacy.clone(),
             portable: false,
             notice: Some(format!(
@@ -163,7 +173,7 @@ fn resolve_windows_with(
                 legacy.display(),
                 target.display()
             )),
-        }),
+        },
     }
 }
 
@@ -402,7 +412,7 @@ mod tests {
 
     #[test]
     fn unix_uses_system_data_dir_solen() {
-        let base = PathBuf::from("/tmp/example-data");
+        let base = temp_dir("unix-clean");
         let resolved = resolve_unix(Some(&base)).unwrap();
         assert_eq!(resolved.root, base.join("solen"));
         assert!(!resolved.portable);
@@ -412,6 +422,35 @@ mod tests {
         assert_eq!(resolved.update(), base.join("solen/update"));
         assert_eq!(resolved.webview(), base.join("solen/webview"));
         assert!(resolve_unix(None).is_none());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn unix_migrates_legacy_hs_dlx_to_solen_when_solen_store_absent() {
+        let base = temp_dir("unix-migrate");
+        let legacy = base.join("hs-dlx");
+        fs::create_dir_all(legacy.join("components")).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"v12-db").unwrap();
+        fs::write(legacy.join("tasks.sqlite-wal"), b"v12-wal").unwrap();
+        fs::write(legacy.join("components/state.json"), b"{}").unwrap();
+        fs::write(legacy.join("tasks.sqlite.lock"), b"").unwrap();
+
+        let resolved = resolve_unix(Some(&base)).unwrap();
+        assert_eq!(resolved.root, base.join("solen"));
+        assert!(!resolved.portable);
+        assert!(resolved.notice.is_none());
+        assert_eq!(fs::read(resolved.store()).unwrap(), b"v12-db");
+        assert_eq!(
+            fs::read(resolved.root.join("tasks.sqlite-wal")).unwrap(),
+            b"v12-wal"
+        );
+        assert_eq!(
+            fs::read(resolved.legacy_components().join("state.json")).unwrap(),
+            b"{}"
+        );
+        assert!(!legacy.exists());
+
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
