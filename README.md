@@ -50,6 +50,14 @@ Solen 是用 Rust 写的原生桌面应用，界面由 GPUI 与 wgpu 直接绘�
 
 ## 下载安装
 
+### 通过 Homebrew 安装（macOS）
+
+```sh
+brew install --cask solen-app/tap/solen
+```
+
+### 下载安装包
+
 到 [Releases](https://github.com/solen-app/solen/releases/latest) 下载对应平台的安装包：
 
 | 平台 | 安装包 | 要求与说明 |
