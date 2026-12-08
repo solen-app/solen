@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -161,8 +161,10 @@ pub struct Runner {
     quick: tokio::sync::Mutex<Option<Worker>>,
     /// 活跃的 HLS 回调会话（以弱引用追踪，供 `wait_idle` / `stop_workers` 统一排干与回收）。
     hooks: Mutex<Vec<Weak<HookSessionInner>>>,
-    /// 插件正在停用、更新或卸载时取消，立即中止活跃回调并禁止拉起新回调进程。
+    /// 插件正在卸载或服务正在关闭时取消，立即中止活跃回调并禁止拉起新回调进程。
     closing: CancellationToken,
+    /// 插件已热换为新运行器（如版本更新、回退或设置修改）：不再把归还的常驻子进程留进空闲池，但允许在途任务与 `HookSession` 自然完成。
+    retired: AtomicBool,
 }
 
 impl Runner {
@@ -190,6 +192,7 @@ impl Runner {
             quick: tokio::sync::Mutex::new(None),
             hooks: Mutex::new(Vec::new()),
             closing: CancellationToken::new(),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -210,8 +213,9 @@ impl Runner {
         self.config.plugin.manifest.isolation()
     }
 
-    /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；更换或重装插件前调用。
+    /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；卸载插件或关闭服务前调用。
     pub async fn wait_idle(&self) {
+        self.retired.store(true, Ordering::Release);
         self.closing.cancel();
         if let Ok(all) = self.slots.acquire_many(WORKERS as u32).await {
             self.slots.close();
@@ -220,10 +224,22 @@ impl Runner {
         self.close_active_hooks().await;
     }
 
-    /// 停止所有空闲的解析进程、快速查询进程与回调进程，并等待已终止进程退出释放文件锁。
+    /// 热换运行器后回收空闲子进程：停止当前闲置的 `quick` 与 `resolve` 子进程，后续在途请求归还的子进程也将直接停止；
+    /// 不打断仍在使用旧运行器的在途下载与活跃 [`HookSession`]（它们随任务结束自然关闭）。
+    pub async fn retire_idle_workers(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.drain_idle_pools().await;
+    }
+
+    /// 停止所有解析进程、快速查询进程与活跃回调会话，并等待已终止进程退出释放文件锁（供卸载插件或服务退出使用）。
     pub async fn stop_workers(&self) {
+        self.retired.store(true, Ordering::Release);
         self.closing.cancel();
         self.close_active_hooks().await;
+        self.drain_idle_pools().await;
+    }
+
+    async fn drain_idle_pools(&self) {
         if let Some(worker) = self.quick.lock().await.take() {
             worker.stop().await;
         }
@@ -442,7 +458,11 @@ impl Runner {
                         )));
                     }
                 }
-                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
+                    worker.stop().await;
+                } else {
+                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                }
 
                 if let ResolveOutput::Media(media) = &output
                     && media.incomplete
@@ -452,7 +472,11 @@ impl Runner {
                 Ok(output)
             }
             (None, Some(err)) => {
-                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
+                    worker.stop().await;
+                } else {
+                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+                }
                 Err(err.into_plugin_error(direct))
             }
             _ => {
@@ -643,11 +667,19 @@ impl Runner {
         .await?;
         match (env.ok, env.error) {
             (Some(ok), None) => {
-                *slot = Some(worker);
+                if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
+                    worker.stop().await;
+                } else {
+                    *slot = Some(worker);
+                }
                 Ok(ok)
             }
             (None, Some(err)) => {
-                *slot = Some(worker);
+                if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
+                    worker.stop().await;
+                } else {
+                    *slot = Some(worker);
+                }
                 Err(err.into_plugin_error(true))
             }
             _ => {

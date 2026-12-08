@@ -2450,6 +2450,13 @@ fn hls_plugin_hooks_key_segment_query_and_cancellation() {
             /slow.ts\n\
             #EXT-X-ENDLIST\n";
 
+        let m3u8_mid = "#EXTM3U\n\
+            #EXT-X-VERSION:3\n\
+            #EXT-X-TARGETDURATION:2\n\
+            #EXTINF:1.0,\n\
+            /mid.ts?idx=0\n\
+            #EXT-X-ENDLIST\n";
+
         let app = axum::Router::new()
             .route(
                 "/ok.m3u8",
@@ -2457,6 +2464,15 @@ fn hls_plugin_hooks_key_segment_query_and_cancellation() {
                     (
                         [(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
                         m3u8_ok,
+                    )
+                }),
+            )
+            .route(
+                "/mid.m3u8",
+                get(move || async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        m3u8_mid,
                     )
                 }),
             )
@@ -2544,6 +2560,17 @@ fn hls_plugin_hooks_key_segment_query_and_cancellation() {
                 }),
             )
             .route(
+                "/mid.ts",
+                get({
+                    let mut disguised_plain = fake_png_prefix.to_vec();
+                    disguised_plain.extend_from_slice(&s0_plain);
+                    move || {
+                        let b = disguised_plain.clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
                 "/slow.ts",
                 get(move || {
                     let b = s0_plain.clone();
@@ -2572,6 +2599,9 @@ fn hls_plugin_hooks_key_segment_query_and_cancellation() {
             "entry": "main.py",
             "ops": ["resolve", "key", "segment"],
             "runtimes": ["python"],
+            "settings": [
+                { "key": "tag", "title": "Tag", "type": "string", "default": "v1" }
+            ],
             "claims": [{ "hosts": ["hlshook.test"] }]
         }"#,
     )
@@ -2621,6 +2651,22 @@ def on_resolve(_ctx, req):
                 }}],
             }}
         }}
+    if "/mid" in url:
+        return {{
+            "media": {{
+                "id": "mid",
+                "title": "MidHook",
+                "formats": [{{
+                    "id": "hls-mid",
+                    "url": f"{{BASE}}/mid.m3u8",
+                    "protocol": "hls",
+                    "ext": "mp4",
+                    "video": "avc1",
+                    "audio": "mp4a",
+                    "hooks": ["segment"],
+                }}],
+            }}
+        }}
     return {{
         "media": {{
             "id": "ok",
@@ -2657,6 +2703,9 @@ def on_segment(ctx, req):
     if "/slow.ts" in url:
         (Path(ctx.data_dir) / "slow-entered").write_text("1", encoding="utf-8")
         time.sleep(30)
+    if "/mid.ts" in url:
+        (Path(ctx.data_dir) / "mid-entered").write_text("1", encoding="utf-8")
+        time.sleep(0.6)
     data = Path(req["input"]).read_bytes()
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         fail("other", "missing disguised prefix")
@@ -2700,6 +2749,31 @@ if __name__ == "__main__":
         other => panic!("预期失败，实际：{other:?}"),
     }
     assert!(find_hooks_dirs(&dir).is_empty());
+
+    // 2b. HLS 回调下载进行中切换插件自动更新开关或修改设置项热换 Runner，不得强杀在途 HookSession
+    let mid_marker = service
+        .plugin_data_dir("hlshook")
+        .unwrap()
+        .join("mid-entered");
+    let mid_id = paste_one(&rt, &service, "https://hlshook.test/v/mid", &out_dir);
+    let mid_wait = Instant::now();
+    while !mid_marker.exists() {
+        assert!(
+            mid_wait.elapsed() < Duration::from_secs(15),
+            "插件未进入 mid segment 回调"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    service.set_plugin_auto_update("hlshook", false).unwrap();
+    service
+        .set_plugin_setting("hlshook", "tag", serde_json::json!("v2"))
+        .unwrap();
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, mid_id)),
+        Status::Done,
+        "热换插件 Runner 不得中断正在运行的 HLS 回调下载"
+    );
+    assert!(out_dir.join("MidHook.mp4").is_file());
 
     // 3. 暂停应立刻打断正在阻塞的 segment 回调并清理 hooks-* 目录
     let slow_marker = service

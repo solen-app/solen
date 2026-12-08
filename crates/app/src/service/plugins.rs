@@ -1893,13 +1893,13 @@ impl Shared {
         (swapped, freshness)
     }
 
-    /// 在运行时里异步停掉换下来的进程管理器的空闲子进程（不在互斥锁内或界面线程上阻塞等待子进程退出）。
+    /// 在运行时里异步停掉换下来的进程管理器的空闲子进程（不打断仍在使用旧运行器的在途任务与活跃回调会话，也不在互斥锁内阻塞）。
     fn retire_runner(&self, runner: Option<Arc<Runner>>) {
         let Some(runner) = runner else {
             return;
         };
         self.runtime.spawn(async move {
-            runner.stop_workers().await;
+            runner.retire_idle_workers().await;
         });
     }
 
@@ -1951,13 +1951,25 @@ impl Shared {
                 let home = &self.plugins.home;
                 let entry = registry.entries.get_mut(id).expect("上面取到过");
                 let row = row.expect("没删的有记录");
-                let next_runner = match (&entry.plugin, &row.installed) {
-                    (Some(plugin), Some(slot)) if row.enabled => {
-                        runner_for(home, plugin.clone(), &slot.dir, &row.settings)
-                    }
-                    _ => None,
+                let keep_existing = row.enabled
+                    && entry.runner.is_some()
+                    && entry.row.as_ref().is_some_and(|prev| {
+                        prev.enabled
+                            && prev.installed.as_ref().map(|s| &s.dir)
+                                == row.installed.as_ref().map(|s| &s.dir)
+                            && prev.settings == row.settings
+                    });
+                let old_runner = if keep_existing {
+                    None
+                } else {
+                    let next_runner = match (&entry.plugin, &row.installed) {
+                        (Some(plugin), Some(slot)) if row.enabled => {
+                            runner_for(home, plugin.clone(), &slot.dir, &row.settings)
+                        }
+                        _ => None,
+                    };
+                    std::mem::replace(&mut entry.runner, next_runner)
                 };
-                let old_runner = std::mem::replace(&mut entry.runner, next_runner);
                 entry.row = Some(row);
                 old_runner
             };

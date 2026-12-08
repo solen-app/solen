@@ -128,6 +128,9 @@ fn resolve_windows_with(
     ))
 }
 
+/// 目标目录下的跨进程迁移协调锁文件名（串行化并发启动的多个 0.6.0 实例的首次迁移检查；永不主动删除以免破坏已打开 inode 的锁互斥）。
+const MIGRATING_LOCK: &str = ".migrating.lock";
+
 fn resolve_with_legacy(
     target: PathBuf,
     portable: bool,
@@ -141,17 +144,55 @@ fn resolve_with_legacy(
             notice: None,
         };
     }
-    let legacy = legacy_candidates.iter().find(|candidate| {
+    let first_legacy = legacy_candidates.iter().find(|candidate| {
         candidate.join("tasks.sqlite").is_file() && !same_dir(candidate, &target)
     });
-    let Some(legacy) = legacy else {
+    let Some(first_legacy) = first_legacy else {
         return DataDir {
             root: target,
             portable,
             notice: None,
         };
     };
-    // 迁移全程持有旧目录锁，避免并发启动的两个实例互相抢搬或干扰已运行的旧实例
+
+    // 先对目标目录加阻塞协调锁：若两个 0.6.0 实例在首次升级瞬间并发启动，后到者在此等待先到者迁完，
+    // 随后重查 `target/tasks.sqlite` 已就位并直接进入 `target`（交由 `Store::open` 单实例转交），避免误回退到已被迁空的旧目录。
+    let coord_lock = match acquire_migration_coord_lock(&target) {
+        Ok(lock) => lock,
+        Err(reason) => {
+            return DataDir {
+                root: first_legacy.clone(),
+                portable: false,
+                notice: Some(format!(
+                    "无法将旧数据从 {} 迁移到 {}（{reason}），将继续使用原目录",
+                    first_legacy.display(),
+                    target.display()
+                )),
+            };
+        }
+    };
+
+    if target.join("tasks.sqlite").exists() {
+        drop(coord_lock);
+        return DataDir {
+            root: target,
+            portable,
+            notice: None,
+        };
+    }
+    let legacy = legacy_candidates.iter().find(|candidate| {
+        candidate.join("tasks.sqlite").is_file() && !same_dir(candidate, &target)
+    });
+    let Some(legacy) = legacy else {
+        drop(coord_lock);
+        return DataDir {
+            root: target,
+            portable,
+            notice: None,
+        };
+    };
+
+    // 在持有协调锁的前提下非阻塞尝试获取旧库锁：此时若仍 `WouldBlock`，必为旧版 0.5.x 常驻实例正在运行，安全回退旧目录转交链接
     let Some(legacy_lock) = acquire_legacy_lock(&legacy.join("tasks.sqlite")) else {
         return DataDir {
             root: legacy.clone(),
@@ -159,7 +200,7 @@ fn resolve_with_legacy(
             notice: None,
         };
     };
-    match migrate_directory(legacy, &target, legacy_lock, mode) {
+    let result = match migrate_directory(legacy, &target, legacy_lock, mode) {
         Ok(cleanup_warning) => DataDir {
             root: target,
             portable,
@@ -174,7 +215,25 @@ fn resolve_with_legacy(
                 target.display()
             )),
         },
-    }
+    };
+    drop(coord_lock);
+    result
+}
+
+/// 在目标数据目录上获取阻塞排他协调锁，串行化多个 `0.6.0` 进程并发启动时的首次迁移。
+fn acquire_migration_coord_lock(target: &Path) -> Result<File, String> {
+    fs::create_dir_all(target).map_err(|error| format!("无法创建目标目录：{error}"))?;
+    let lock_path = target.join(MIGRATING_LOCK);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("无法打开迁移协调锁：{error}"))?;
+    file.lock()
+        .map_err(|error| format!("无法获取迁移协调锁：{error}"))?;
+    Ok(file)
 }
 
 /// 两个路径是否指向同一个已存在的目录（规范化失败时退回文本比较）。
@@ -226,7 +285,7 @@ fn migrate_directory(
         let name_str = name.to_string_lossy();
         if matches!(
             name_str.as_ref(),
-            "tasks.sqlite.lock" | "tasks.sqlite.instance" | "control.json"
+            "tasks.sqlite.lock" | "tasks.sqlite.instance" | "control.json" | MIGRATING_LOCK
         ) {
             continue;
         }
@@ -275,21 +334,28 @@ fn migrate_directory(
         }
     }
 
-    // 全部条目已在目标目录就位且校验完毕：先释放旧目录锁，再删除跨盘复制源条目与可忽略运行时文件
-    drop(legacy_lock);
+    // 全部条目已在目标目录就位且校验完毕：在仍持有 `legacy_lock` 的状态下按逆序删除跨盘复制源条目（最先移除提交点 `src/tasks.sqlite`）
+    // 及运行期临时文件，最后再释放并删除 `tasks.sqlite.lock` 与空源目录
     let mut leftovers = Vec::new();
-    for (from, _, copied) in &moved {
+    for (from, _, copied) in moved.iter().rev() {
         if *copied && let Err(error) = remove_entry(from) {
             leftovers.push(format!("{}（{error}）", from.display()));
         }
     }
-    for ignored in ["tasks.sqlite.lock", "tasks.sqlite.instance", "control.json"] {
+    for ignored in ["tasks.sqlite.instance", "control.json", MIGRATING_LOCK] {
         let path = src.join(ignored);
         if path.exists()
             && let Err(error) = remove_entry(&path)
         {
             leftovers.push(format!("{}（{error}）", path.display()));
         }
+    }
+    drop(legacy_lock);
+    let lock_file = src.join("tasks.sqlite.lock");
+    if lock_file.exists()
+        && let Err(error) = remove_entry(&lock_file)
+    {
+        leftovers.push(format!("{}（{error}）", lock_file.display()));
     }
     if leftovers.is_empty()
         && let Err(error) = fs::remove_dir(src)
@@ -680,6 +746,52 @@ mod tests {
                 .is_some_and(|text| text.contains("plugins"))
         );
         assert_eq!(fs::read(legacy.join("tasks.sqlite")).unwrap(), b"keep");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_launch_migrations_converge_to_target_without_split_brain() {
+        use std::sync::{Arc, Barrier};
+
+        let root = temp_dir("concurrent-migrate");
+        let exe_dir = root.join("install");
+        let portable = exe_dir.join("data");
+        let roaming = root.join("roaming");
+        let legacy = roaming.join("hs-dlx");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(legacy.join("plugins/demo")).unwrap();
+        fs::write(legacy.join("tasks.sqlite"), b"shared-db").unwrap();
+        fs::write(legacy.join("plugins/demo/file.bin"), vec![7u8; 64 * 1024]).unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = barrier.clone();
+            let exe = exe_dir.clone();
+            let local = root.join("local");
+            let roam = roaming.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                resolve_windows_with(Some(&exe), Some(&local), Some(&roam), MoveMode::ForceCopy)
+                    .unwrap()
+            }));
+        }
+
+        for h in handles {
+            let res = h.join().unwrap();
+            assert_eq!(
+                res.root, portable,
+                "并发启动的每个实例都必须收敛到目标目录：{res:?}"
+            );
+            assert!(res.portable);
+            assert!(res.notice.is_none(), "{:?}", res.notice);
+        }
+        assert_eq!(
+            fs::read(portable.join("tasks.sqlite")).unwrap(),
+            b"shared-db"
+        );
+        assert!(!legacy.exists(), "旧目录应被完整清理");
 
         fs::remove_dir_all(&root).unwrap();
     }

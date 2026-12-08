@@ -1302,6 +1302,22 @@ if __name__ == "__main__":
         started.elapsed()
     );
 
+    // 4b. Runner::retire_idle_workers 仅回收常驻空闲池，绝不中止在途任务的活跃 HookSession
+    runner.retire_idle_workers().await;
+    let post_retire_key = session
+        .key(
+            &KeyRequest {
+                url: &page_url,
+                key_url: &Url::parse("https://hooker.test/key.bin").unwrap(),
+                raw: &wrapped,
+                iv: None,
+            },
+            &cancel,
+        )
+        .await
+        .expect("热换退役旧 Runner 后，已打开的 HookSession 必须仍能正常执行回调");
+    assert_eq!(post_retire_key, expected_key);
+
     // 5. Runner::wait_idle 必须中止活跃 HookSession 的在途回调并拒绝后续请求，防止卸载/重装竞态
     let runner_wait = runner.clone();
     let waiter = tokio::spawn(async move {

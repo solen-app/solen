@@ -180,7 +180,9 @@ fn resolve_macos_xcselect_python() -> Result<(PathBuf, PathBuf), Error> {
     dev_dirs.push(PathBuf::from("/Applications/Xcode.app/Contents/Developer"));
     dev_dirs.push(PathBuf::from("/Library/Developer/CommandLineTools"));
 
-    for dev in dev_dirs {
+    for raw_dev in dev_dirs {
+        let nested = raw_dev.join("Contents/Developer");
+        let dev = if nested.is_dir() { nested } else { raw_dev };
         if !dev.is_dir() {
             continue;
         }

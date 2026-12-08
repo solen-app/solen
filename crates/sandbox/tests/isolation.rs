@@ -307,28 +307,32 @@ print('ALT_PY_OK')
             );
         }
 
-        // 3. macOS 下若同时安装了完整 Xcode.app，验证激活完整 Xcode 开发者目录时 /usr/bin/python3 存根解析在沙盒下同样可用（覆盖 CI macos-26 环境）
+        // 3. macOS 下若同时安装了完整 Xcode.app，验证激活完整 Xcode（含直接将 DEVELOPER_DIR 指向 .app 包根或 Contents/Developer）时 /usr/bin/python3 存根解析在沙盒下同样可用
         #[cfg(target_os = "macos")]
         if !is_subtest {
+            let xcode_app = Path::new("/Applications/Xcode.app");
             let xcode_dev = Path::new("/Applications/Xcode.app/Contents/Developer");
             let stub = Path::new("/usr/bin/python3");
             if xcode_dev.join("usr/bin/python3").is_file() && stub.is_file() {
-                let helper_out = tokio::process::Command::new(std::env::current_exe().unwrap())
-                    .env("DEVELOPER_DIR", xcode_dev)
-                    .env("__SOLEN_XCODE_STUB_SUBTEST", "1")
-                    .args([
-                        "--exact",
-                        "unix_isolation::env_clear_and_system_or_homebrew_pythons_work_under_sandbox",
-                    ])
-                    .output()
-                    .await
-                    .unwrap();
-                assert!(
-                    helper_out.status.success(),
-                    "Xcode DEVELOPER_DIR 子测试失败：stdout={}\nstderr={}",
-                    String::from_utf8_lossy(&helper_out.stdout),
-                    String::from_utf8_lossy(&helper_out.stderr)
-                );
+                for target_env in [xcode_app, xcode_dev] {
+                    let helper_out = tokio::process::Command::new(std::env::current_exe().unwrap())
+                        .env("DEVELOPER_DIR", target_env)
+                        .env("__SOLEN_XCODE_STUB_SUBTEST", "1")
+                        .args([
+                            "--exact",
+                            "unix_isolation::env_clear_and_system_or_homebrew_pythons_work_under_sandbox",
+                        ])
+                        .output()
+                        .await
+                        .unwrap();
+                    assert!(
+                        helper_out.status.success(),
+                        "Xcode DEVELOPER_DIR={} 子测试失败：stdout={}\nstderr={}",
+                        target_env.display(),
+                        String::from_utf8_lossy(&helper_out.stdout),
+                        String::from_utf8_lossy(&helper_out.stderr)
+                    );
+                }
             }
         }
     }

@@ -76,6 +76,9 @@ def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
         "CreateDir(ProbeDir)",
         "HasCommandLineSwitch('/NS')",
         "MB_YESNO or MB_DEFBUTTON2",
+        "procedure RegisterExtraCloseApplicationsResources;",
+        "RegisterExtraCloseApplicationsResource(OldBin)",
+        "if not BinRemoved then",
         "CleanupLegacyNsis('Solen', 'solen.exe', True)",
         "CleanupLegacyNsis('hs-dlx', 'hs-dlx.exe', False)",
     ]:

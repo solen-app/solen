@@ -365,12 +365,35 @@ begin
     Result := (DesktopCheckBox <> nil) and DesktopCheckBox.Checked;
 end;
 
+procedure RegisterLegacyCloseResource(const ProductName, BinaryName: String);
+var
+  OldDir: String;
+  OldBin: String;
+begin
+  OldDir := ReadNsisInstallDir(ProductName);
+  if OldDir = '' then
+    Exit;
+  OldBin := AddBackslash(OldDir) + BinaryName;
+  if FileExists(OldBin) then
+    RegisterExtraCloseApplicationsResource(OldBin);
+end;
+
+procedure RegisterExtraCloseApplicationsResources;
+begin
+  { 将可能常驻后台托盘的旧版 0.5.x hs-dlx.exe 与旧目录 solen.exe 注册进 Restart Manager，安装前统一关闭以释放旧库锁与文件占用 }
+  RegisterLegacyCloseResource('Solen', 'solen.exe');
+  RegisterLegacyCloseResource('hs-dlx', 'hs-dlx.exe');
+end;
+
 procedure CleanupLegacyNsis(const ProductName, BinaryName: String; const SameProduct: Boolean);
 var
   OldDir: String;
   CurrentDir: String;
+  OldBin: String;
   MenuFolder: String;
   ChangedDir: Boolean;
+  NeedRemoveBin: Boolean;
+  BinRemoved: Boolean;
 begin
   OldDir := ReadNsisInstallDir(ProductName);
   if OldDir = '' then
@@ -378,11 +401,14 @@ begin
 
   CurrentDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   ChangedDir := CompareText(OldDir, CurrentDir) <> 0;
+  NeedRemoveBin := (not SameProduct) or ChangedDir;
+  OldBin := AddBackslash(OldDir) + BinaryName;
 
-  { 删掉旧 NSIS 的卸载程序、已迁出或改名的旧二进制与旧快捷方式；不递归删目录，避免误删用户文件 }
-  DeleteFile(AddBackslash(OldDir) + 'uninstall.exe');
-  if (not SameProduct) or ChangedDir then
-    DeleteFile(AddBackslash(OldDir) + BinaryName);
+  { 先尝试删掉已迁出或改名的旧主程序；不递归删目录，避免误删用户文件 }
+  if NeedRemoveBin and FileExists(OldBin) then
+    DeleteFile(OldBin);
+  BinRemoved := (not NeedRemoveBin) or (not FileExists(OldBin));
+
   if (not SameProduct) or (ChangedDir and (not ShouldCreateDesktopIcon)) then
     DeleteFile(ExpandConstant('{userdesktop}\') + ProductName + '.lnk');
 
@@ -392,6 +418,11 @@ begin
   if not SameProduct then
     DeleteFile(ExpandConstant('{userprograms}\') + ProductName + '.lnk');
 
+  { 仅当旧主程序已确认移除（或同目录覆盖同名产品）时才删除旧 uninstall.exe 与卸载注册表项，防止旧进程仍被占用时留下孤儿二进制 }
+  if not BinRemoved then
+    Exit;
+
+  DeleteFile(AddBackslash(OldDir) + 'uninstall.exe');
   if ChangedDir then
     RemoveDir(OldDir);
 
