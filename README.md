@@ -61,11 +61,11 @@ Solen 是用 Rust 写的原生桌面应用，界面由 GPUI 与 wgpu 直接绘�
 安装包目前没有代码签名，第一次打开时：
 
 - **macOS**：提示「已损坏」或「无法验证开发者」时，把应用拖进「应用程序」后执行
-  `xattr -dr com.apple.quarantine /Applications/Solen.app`。若所装插件需要读取本机浏览器登录信息，须在「系统设置 → 隐私与
+  `xattr -dr com.apple.quarantine /Applications/Solen.app`。从 `0.5.x` 升级时，首次启动会自动将 `~/Library/Application Support/hs-dlx` 迁入 `solen`。若所装插件需要读取本机浏览器登录信息，须在「系统设置 → 隐私与
   安全性 → 完全磁盘访问权限」里打开 Solen；在启用正式签名公证前，每次更新后需在那里重新勾选一次。
 - **Windows**：SmartScreen 拦下时点「更多信息 → 仍要运行」。从旧版升级时，首次启动会自动将 `%APPDATA%\solen` 或
   `%APPDATA%\hs-dlx` 下的旧数据迁入安装目录的 `data` 文件夹。
-- **Linux**：`sudo apt install ./solen_<版本>_amd64.deb`。托盘图标走 StatusNotifierItem，纯 GNOME 需安装 AppIndicator
+- **Linux**：`sudo apt install ./solen_<版本>_amd64.deb`（从 `0.5.x` 升级时首次启动自动将 `~/.local/share/hs-dlx` 迁入 `solen`）。托盘图标走 StatusNotifierItem，纯 GNOME 需安装 AppIndicator
   扩展。
 
 每个版本附 `SHA256SUMS` 与 `.minisig` 发布签名，下载后可校验：`shasum -a 256 -c SHA256SUMS --ignore-missing`。

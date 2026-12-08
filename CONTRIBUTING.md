@@ -33,7 +33,7 @@ make check
 | `rs_clippy` | 全部目标，告警即失败 |
 | `rs_doc` | 文档注释里的链接都能解析，告警即失败 |
 | `rs_test` | 全部测试 |
-| `rs_cov` | `crates/app`（任务存储与生命周期）行覆盖不低于 80% |
+| `rs_cov` | `crates/app`（任务存储与生命周期）、`crates/cloud`（网盘接口）与 `crates/plugin`（插件协议、安装与进程）行覆盖各不低于 80% |
 | `py_check`、`py_test` | 仓库里 Python 脚本的格式、ruff、mypy、basedpyright 与测试 |
 
 `make fuzz` 模糊测试控制协议的请求与粘贴的文字，CI 在 Linux 上短跑。发版前另跑要联网的验收：`make acceptance` 直接
