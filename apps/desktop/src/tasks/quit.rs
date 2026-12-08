@@ -1,7 +1,7 @@
-//! 退出进行到哪一步：问（窗口里的提示框）之后等任务停下、补写状态再退出；期间出了要用户看的事就不退出。
+//! 退出进行到哪一步：问（窗口里的面板）之后等任务停下、补写状态再退出；期间出了要用户看的事就不退出。
 
 use gpui_kit::Context;
-use hs_dlx_app::Status;
+use solen_app::Status;
 
 use super::Tasks;
 use super::row::Row;
@@ -13,12 +13,12 @@ pub enum Departure {
     /// 已在问或在等任务停下：这次不再问
     Underway,
     /// 没有要等的任务，但有任务的状态写不进存储：问要不要仍然退出
-    Unsaved(hs_dlx_app::Error),
+    Unsaved(solen_app::Error),
     /// 有 `busy` 个任务没停下；`recording` 为其中有在录的直播
     Busy { busy: usize, recording: bool },
 }
 
-/// 提示框在问的是什么。
+/// 面板在问的是什么。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
     /// 退出应用（托盘、程序坞、注销，或没有要等的任务时关窗）
@@ -31,7 +31,7 @@ pub enum Asked {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Quit {
     Staying,
-    /// 正在问要不要退出（提示框开着）：再来的请求不再问。`reopened` 为期间再次打开过应用（接手了转交），选了退出也
+    /// 正在问要不要退出（面板开着）：再来的请求不再问。`reopened` 为期间再次打开过应用（接手了转交），选了退出也
     /// 不退出
     Asking {
         asked: Asked,
@@ -54,14 +54,13 @@ impl Tasks {
         self.stays
     }
 
-    /// 有任务在运行、继续、放弃、从列表移除或新建：退出要等它们。
+    /// 有任务在准备、运行、继续、放弃或从列表移除：退出要等它们。新建与粘贴在途的不算：建成的随即暂停（见
+    /// [`Tasks::apply`]），赶不上的由服务关闭时停下。
     pub fn busy(&self) -> usize {
-        self.creating
-            + self
-                .rows
-                .iter()
-                .filter(|r| r.task.status == Status::Running || !r.idle())
-                .count()
+        self.rows
+            .iter()
+            .filter(|r| matches!(r.task.status, Status::Running | Status::Preparing) || !r.idle())
+            .count()
     }
 
     /// 有在运行的直播录制（能停止并写出的）。
@@ -92,7 +91,7 @@ impl Tasks {
         }
     }
 
-    /// 开始问要不要退出（窗口里的提示框开着），问的是 `asked`。
+    /// 开始问要不要退出（窗口里的面板开着），问的是 `asked`。
     pub fn ask(&mut self, asked: Asked) {
         self.quit = Quit::Asking {
             asked,
@@ -118,12 +117,12 @@ impl Tasks {
         self.quit = Quit::Staying;
     }
 
-    /// 选了退出：暂停运行中的任务（`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃与新建也做完）
-    /// 就退出。
+    /// 选了退出：暂停在准备、运行的任务（`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃也做完）就
+    /// 退出。停在网页上等用户的留给服务关闭时停下，下次打开仍在等用户。
     pub fn quit_after_stopping(&mut self, stop_recordings: bool, cx: &mut Context<Self>) {
         self.quit = Quit::Waiting;
         for row in &self.rows {
-            if row.task.status != Status::Running {
+            if !matches!(row.task.status, Status::Running | Status::Preparing) {
                 continue;
             }
             if stop_recordings && row.stoppable() {
@@ -144,7 +143,7 @@ impl Tasks {
         self.add_notice(why);
     }
 
-    /// 选了退出时，提示框开着期间再次打开过应用（见 [`Tasks::receive`]）：不退出了，提示原因；没再次打开过时什么也
+    /// 选了退出时，面板开着期间再次打开过应用（见 [`Tasks::receive`]）：不退出了，提示原因；没再次打开过时什么也
     /// 不做。返回是否再次打开过。
     pub fn reopened_while_asking(&mut self) -> bool {
         let reopened = matches!(self.quit, Quit::Asking { reopened: true, .. });
@@ -154,10 +153,10 @@ impl Tasks {
         reopened
     }
 
-    /// 选了退出，但提示框开着期间再次打开过应用：不退出了，提示原因。
+    /// 选了退出，但面板开着期间再次打开过应用：不退出了，提示原因。
     pub fn stay_after_reopen(&mut self) {
         self.stay();
-        self.add_notice("提示框开着时再次打开了应用，没有退出".to_owned());
+        self.add_notice("应用被再次打开，已取消退出".to_owned());
     }
 
     /// 不退出：在等答复的系统退出请求随之取消（注销、关机不再进行）。
@@ -165,20 +164,20 @@ impl Tasks {
         self.quit = Quit::Staying;
         self.stays += 1;
         #[cfg(target_os = "macos")]
-        hs_dlx_macos::reply_to_terminate(false);
+        solen_macos::reply_to_terminate(false);
     }
 
     /// 退出，不再撤回：有在等答复的系统退出请求时答复它（注销、关机接着进行），否则发出退出。
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.quit = Quit::Leaving;
         #[cfg(target_os = "macos")]
-        if hs_dlx_macos::reply_to_terminate(true) {
+        if solen_macos::reply_to_terminate(true) {
             return;
         }
         cx.quit();
     }
 
-    /// 选了退出、任务都停下（继续、放弃与新建也做完）时，把没写进存储的状态补写进去后退出；补写不进时不退出。
+    /// 选了退出、任务都停下（继续、放弃也做完）时，把没写进存储的状态补写进去后退出；补写不进时不退出。
     pub(super) fn quit_if_idle(&mut self, cx: &mut Context<Self>) {
         if self.quit != Quit::Waiting || self.busy() > 0 {
             return;
@@ -186,7 +185,7 @@ impl Tasks {
         match self.service.flush() {
             Ok(()) => self.leave(cx),
             Err(error) => self.cancel_quit(format!(
-                "有任务的状态没能写进存储（{error}），没有退出；再关窗口时可以选择仍然退出"
+                "有任务的状态保存失败（{error}），已取消退出；再次关闭窗口时可以选择仍然退出"
             )),
         }
     }

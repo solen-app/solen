@@ -1,7 +1,7 @@
 [package]
-name = "hs-dlx-torrent"
+name = "solen-torrent"
 version.workspace = true
-description = "BitTorrent engine for the hs-dlx desktop app: a thin cxx binding over a statically linked libtorrent-rasterbar"
+description = "BitTorrent engine for the Solen desktop app: a thin cxx binding over a statically linked libtorrent-rasterbar"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

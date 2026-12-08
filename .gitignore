@@ -28,3 +28,7 @@ third_party/libtorrent/dist/
 # 随应用带的 Python 与 QuickJS-NG，由 make runtime（scripts/runtime.py）生成
 third_party/runtime/build/
 third_party/runtime/dist/
+
+# 模糊测试积累的输入与崩溃的输入
+fuzz/artifacts/
+fuzz/corpus/

@@ -1,0 +1,147 @@
+//! 操作一行里的操作：服务排定的（[`solen_app::plan`]）按先后分成主、次与「更多」，最左是放弃或从列表移除；等用户的
+//! 舞台自己列出。
+
+use solen_app::{Action, Situation, Status, plan};
+
+use crate::tasks::Row;
+
+/// 舞台上的一个操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Act {
+    Do(Action, Rank),
+    /// 放不下的其余操作（两个以上），点开后在按钮上方列出
+    More(Vec<Action>),
+    /// 把还没定下的磁力任务交给 PikPak 云离线
+    Offload,
+    /// 照舞台上的选择开始（主操作）：`label` 写在按钮上，`detail` 为按钮上的小字；`ready` 为 false 时不可用
+    Start {
+        label: String,
+        detail: Option<String>,
+        ready: bool,
+    },
+    /// 不安装插件，改到网页里找流
+    SkipInstall,
+    /// 打开插件页查看对应插件的详情（`settings` 为 true 时聚焦到设置区）
+    ViewPlugin {
+        id: String,
+        settings: bool,
+    },
+    /// 从选流打开网页，由用户在里面找
+    OpenPage,
+    /// 再打开用户收起了的网页
+    ShowPage,
+    /// 不在登录用的网页里登录了：关掉网页
+    SkipLogin,
+}
+
+/// 一个操作画得多重。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rank {
+    Primary,
+    Secondary,
+    Minor,
+}
+
+/// 放弃任务。
+pub(super) const DISCARD: Act = Act::Do(Action::Discard, Rank::Minor);
+
+/// 服务给任务 `row` 排定的操作，从左到右。
+pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
+    let mut actions = plan(
+        &row.task,
+        Situation {
+            recording: row.recording(),
+            offered: false,
+            logging_in: row.logging_in(),
+            // 应用启动时即注册了网页宿主
+            pages: true,
+            plugin_installable,
+        },
+    )
+    .actions;
+    if row.task.status == Status::Done
+        && let Some(present) = &row.present
+    {
+        actions.retain(|action| match action {
+            Action::Play => present.playable,
+            Action::Reveal | Action::Seed => present.shown.is_some(),
+            _ => true,
+        });
+    }
+    let last = actions
+        .pop()
+        .expect("放弃或从列表移除总在最后：只有正在放弃的任务没有操作，它的状态不在这里");
+    if actions.is_empty() {
+        return vec![Act::Do(last, Rank::Primary)];
+    }
+    let mut rest = actions.into_iter();
+    let first = rest.next();
+    let second = rest.next();
+    let more: Vec<Action> = rest.collect();
+    let mut acts = vec![Act::Do(last, Rank::Minor)];
+    match more[..] {
+        [] => {}
+        [action] => acts.push(Act::Do(action, Rank::Minor)),
+        _ => acts.push(Act::More(more)),
+    }
+    acts.extend(second.map(|action| Act::Do(action, Rank::Secondary)));
+    acts.extend(first.map(|action| {
+        let rank = match action {
+            // 不催着做的：任务照这样留着就好，或做了也不一定有用
+            Action::Pause | Action::StopSeeding | Action::EditHeaders => Rank::Secondary,
+            _ => Rank::Primary,
+        };
+        Act::Do(action, rank)
+    }));
+    acts
+}
+
+#[cfg(test)]
+mod tests {
+    use solen_app::{Failure, FailureKind};
+
+    use super::*;
+    use crate::tasks::{Present, sample::row};
+
+    /// 主操作在最右、放弃在最左，第三个起只有一个时直接列出。
+    #[test]
+    fn the_first_action_is_on_the_right() {
+        let mut failed = row(
+            Status::Failed(Failure {
+                kind: FailureKind::OutputTaken,
+                message: String::new(),
+            }),
+            false,
+            None,
+        );
+        assert_eq!(
+            planned(&failed, false),
+            [
+                DISCARD,
+                Act::Do(Action::EditHeaders, Rank::Minor),
+                Act::Do(Action::OpenFolder, Rank::Secondary),
+                Act::Do(Action::Resume, Rank::Primary),
+            ]
+        );
+        failed.task.status = Status::Running;
+        assert_eq!(
+            planned(&failed, false),
+            [DISCARD, Act::Do(Action::Pause, Rank::Secondary)]
+        );
+    }
+
+    /// 输出已不在原处：不能播放与显示，只剩从列表移除。
+    #[test]
+    fn a_finished_task_whose_output_is_gone_can_only_be_forgotten() {
+        let mut done = row(Status::Done, false, None);
+        assert_eq!(planned(&done, false).len(), 3);
+        done.present = Some(Present {
+            playable: false,
+            shown: None,
+        });
+        assert_eq!(
+            planned(&done, false),
+            [Act::Do(Action::Forget, Rank::Primary)]
+        );
+    }
+}

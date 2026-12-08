@@ -1,18 +1,18 @@
-//! 任务列表里的一行：存储里的任务，加上这次运行收到的进度、结果、信号与速度。界面上的样子见 `crate::shell` 的 look。
+//! 任务列表里的一行：存储里的任务，加上这次运行收到的进度、结果、信号与速度。界面上的样子见 [`crate::stage`]。
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hs_dlx_app::{
-    CloudFile, CloudProgress, Finished, Kind, OutputSpec, SavedTorrent, Status, Task, TaskSpec,
-    TorrentProgress, WebProgress,
-};
 use hs_m3u8_core::{FileCount, FileProgress, Progress, Saved, Stage};
+use solen_app::{
+    Ask, CloudFile, CloudProgress, Finished, Kind, Offer, OutputSpec, SavedTorrent,
+    Stage as Preparation, Status, Step, Task, TaskSpec, TorrentProgress, WebProgress,
+};
 
 use crate::format;
-use crate::live::Timeline;
 use crate::rate::Rate;
 use crate::signals::{self, Level, Signal};
+use crate::tasks::breaks::Breaks;
 
 /// 写出的一种输出。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,10 +38,52 @@ pub enum Disk {
 
 /// 完成任务的输出此刻在不在：完成时与打开应用时在后台查一次，渲染时不碰文件系统。
 pub struct Present {
-    /// 还在的 MP4，可以播放
-    pub mp4: Option<PathBuf>,
-    /// 在访达里显示哪个：MP4，没有时为本地 HLS 目录
+    /// 能播放的视频还在
+    pub playable: bool,
+    /// 在文件管理器里显示哪个：主要输出，它不在时为本地 HLS 目录；都不在时为 None
     pub shown: Option<PathBuf>,
+}
+
+/// 准备时走过的一步：舞台的步骤条按它写这条任务实际走的分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walked {
+    /// 认地址
+    Identify,
+    /// 插件解析网页
+    Resolve,
+    /// 安装插件
+    Install,
+    /// 磁力链接取种子信息
+    Metadata,
+    /// 排队等内置网页的名额
+    PageQueue,
+    /// 在内置网页里找流
+    Page,
+    /// 探测找到的流
+    Probe,
+    /// 停下等用户
+    Ask(Ask),
+}
+
+impl Walked {
+    /// 准备到的一步是哪一种；开始下载前的收尾（取名、建任务目录）不算一步。
+    fn of(stage: &Preparation) -> Option<Walked> {
+        Some(match stage {
+            Preparation::Working(step) => match step {
+                Step::Identifying => Walked::Identify,
+                Step::Resolving { .. } => Walked::Resolve,
+                Step::Installing { .. } => Walked::Install,
+                Step::Metadata(_) => Walked::Metadata,
+                Step::PageQueued { .. } => Walked::PageQueue,
+                Step::Page { .. } => Walked::Page,
+                Step::Probing => Walked::Probe,
+                Step::Starting => return None,
+            },
+            // 在用户自己打开的网页里找流：还在选流这一步
+            Preparation::Asking(Offer::Browsing(_)) => Walked::Ask(Ask::Stream),
+            Preparation::Asking(offer) => Walked::Ask(offer.ask()),
+        })
+    }
 }
 
 pub struct Row {
@@ -56,7 +98,7 @@ pub struct Row {
     pub cloud_progress: Option<CloudProgress>,
     /// 网页视频任务这次运行最近的进度；继续时清掉
     pub web_progress: Option<WebProgress>,
-    /// 任务不在运行时任务目录里已完成的内容；停下时作废重读，运行中留着继续前读到的
+    /// 任务不在运行时任务目录里已完成的内容；停下时作废重读，运行中留着继续前读到的（云离线的随取回重读）
     pub disk: Disk,
     /// 读任务目录的代次：每次作废 `disk` 时加一，只收发起时代次相同的结果
     pub reading: u64,
@@ -69,18 +111,28 @@ pub struct Row {
     pub file_name: String,
     /// 点了继续、还在读任务目录：操作都不可用
     pub resuming: bool,
-    /// 正在放弃：操作都不可用
+    /// 正在放弃（不论由谁放弃）：操作都不可用
     pub discarding: bool,
     /// 正在从列表移除（做种的先停下）：操作都不可用
     pub forgetting: bool,
-    /// 直播录制这次打开应用以来的时间线（钟面用）
-    pub timeline: Timeline,
+    /// 直播录制这次打开应用以来断在哪里
+    pub breaks: Breaks,
     /// 开始只写出已录的那一刻的已录时长：那次运行在核心报出进度之前按它显示
     pub recorded_before_writing: Duration,
+    /// 还没定下的任务准备到哪一步、停下等用户时的可选项（服务的 `Stage` 事件）；不在准备中与等用户、或等用户而可选项
+    /// 已不在（重开应用后、网页被关掉）时为 None。定下的任务到网页里登录的期间也有（见 [`Row::logging_in`]）
+    pub preparation: Option<Preparation>,
+    /// 这次打开应用以来准备时走过的各步，按第一次走到的先后，不重复（暂停后从头准备、选了画质回到准备中时不再记一遍）；
+    /// 用户在网页里弄好后接着走的一步排到最后
+    pub trail: Vec<Walked>,
+    /// 进入现在这个状态（等用户的含要做什么）的先后（[`crate::tasks::Tasks`] 里递增的序号，大的晚）：等用户处理的一组按
+    /// 它排
+    pub since: u64,
 }
 
 impl Row {
-    pub fn new(task: Task, now: Instant) -> Row {
+    /// `since` 见 [`Row::since`]。
+    pub fn new(task: Task, now: Instant, since: u64) -> Row {
         // 存储里的时间是本应用写的 Unix 秒；换不成本地时刻（超出能表示的范围）时不写时刻
         let at =
             crate::clock::local(task.created_at, "%m-%d %H:%M").unwrap_or_else(|| "—".to_owned());
@@ -117,20 +169,52 @@ impl Row {
             resuming: false,
             discarding: false,
             forgetting: false,
-            timeline: Timeline::default(),
+            breaks: Breaks::default(),
             recorded_before_writing: Duration::ZERO,
+            preparation: None,
+            trail: Vec::new(),
+            since,
         }
     }
 
-    /// 换掉任务的内容（如改存本地 HLS 之后），显示的文件名随之更新。
-    pub fn set_spec(&mut self, spec: TaskSpec) {
-        self.file_name = file_name(&spec);
-        self.task.spec = spec;
+    /// 换上服务报来的准备进展（[`solen_app::Event::Stage`]），走到的一步记进 [`Row::trail`]。
+    pub fn set_preparation(&mut self, stage: Option<Preparation>) {
+        if let Some(walked) = stage.as_ref().and_then(Walked::of) {
+            // 用户在网页里弄好了、接着找流：找流排到它后面
+            if let Some(Preparation::Asking(Offer::Page(_))) = self.preparation {
+                self.trail.retain(|one| *one != walked);
+            }
+            if !self.trail.contains(&walked) {
+                self.trail.push(walked);
+            }
+        }
+        self.preparation = stage;
+    }
+
+    /// 换上服务报来的任务（[`solen_app::Event::Changed`]），显示的文件名随之更新。
+    pub fn set_task(&mut self, task: Task) {
+        self.file_name = file_name(&task.spec);
+        self.task = task;
     }
 
     pub fn signal(&mut self, level: Level, text: String) {
         let at = crate::clock::now("%H:%M:%S");
         signals::push(&mut self.signals, at, level, text);
+    }
+
+    /// 定下的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
+    /// 正要继续。任务的状态仍是失败。
+    pub fn logging_in(&self) -> bool {
+        self.task.spec.pending().is_none() && self.preparation.is_some()
+    }
+
+    /// 等用户处理：停下等用户、失败、放弃没做完。
+    pub fn needs_user(&self) -> bool {
+        !self.discarding
+            && matches!(
+                self.task.status,
+                Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished
+            )
     }
 
     /// 能不能操作：正在继续、放弃或从列表移除时不能。
@@ -143,14 +227,40 @@ impl Row {
         Amount::of(self).map_or(Duration::ZERO, |a| a.duration)
     }
 
-    /// 已完成的片数与字节数，来源同 [`Row::recorded`]；都没有时为 None。
-    pub fn completed(&self) -> Option<(usize, u64)> {
-        Amount::of(self).map(|a| (a.done, a.bytes))
-    }
-
     /// 能停止并写出：在运行的直播录制（还在准备的也算：会话定下之前停止即结束，写出已录的）。点播停止不起作用，要暂停。
     pub fn stoppable(&self) -> bool {
         self.task.status == Status::Running && self.recording()
+    }
+
+    /// 文件任务中断后能接着下：探测时服务器说了支持按范围取。别的任务为 false。
+    pub fn resumable(&self) -> bool {
+        self.task
+            .spec
+            .file()
+            .is_some_and(|file| file.expected.accepts_ranges)
+    }
+
+    /// 任务在 `now` 开始了一次运行（`write_only` 为只写出已录的），还没换上新状态时调：上次运行的进度不再适用，速度
+    /// 重新算起。
+    pub fn start_run(&mut self, write_only: bool, now: Instant) {
+        // 已完成的片数：别的剩余时间按字节算，不用片数；写出不联网，没有速度与剩余时间可估
+        let baseline = match &self.disk {
+            _ if write_only => None,
+            Disk::Read(Some(Saved::Hls(saved))) => Some(saved.segments),
+            Disk::Unread | Disk::Unreadable(_) if self.task.spec.pending().is_none() => None,
+            _ => Some(0),
+        };
+        if write_only {
+            // 核心报出进度之前，已录时长先按停下时知道的显示
+            self.recorded_before_writing = self.recorded();
+            self.forget_disk();
+        }
+        self.progress = None;
+        self.file_progress = None;
+        self.torrent_progress = None;
+        self.cloud_progress = None;
+        self.web_progress = None;
+        self.rate = Rate::new(now, baseline);
     }
 
     /// 作废读到的任务目录内容（任务停下时：内容变了），之后发起的读才算数。
@@ -279,7 +389,7 @@ impl FileAmount {
     /// 列出文件时（网盘还在下）为 None。HLS 任务为 None（见 [`Amount`]）。
     pub fn of(row: &Row) -> Option<FileAmount> {
         match &row.task.spec.kind {
-            Kind::Hls(_) => None,
+            Kind::Pending(_) | Kind::Hls(_) => None,
             Kind::File(_) => Self::of_file(row),
             Kind::Torrent(_) => Self::of_torrent(row),
             Kind::Cloud(_) => Self::of_cloud(row),
@@ -415,6 +525,22 @@ pub fn main_output(spec: &TaskSpec) -> Option<&Path> {
     spec.outputs().first().copied()
 }
 
+/// 输出所在的目录：占着输出路径的东西就在里面；还没定下内容的根的云离线任务为它的保存目录，还没定下的任务为建任务
+/// 时给的保存目录。
+pub fn folder(spec: &TaskSpec) -> PathBuf {
+    match (main_output(spec), &spec.kind) {
+        (Some(output), _) => output
+            .parent()
+            .expect("存储读回任务时已校验输出路径是以文件名结尾的绝对路径")
+            .to_path_buf(),
+        (None, Kind::Cloud(cloud)) => cloud.folder.clone(),
+        (None, Kind::Pending(pending)) => pending.folder.clone(),
+        (None, Kind::Hls(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Web(_)) => {
+            unreachable!("定下了的任务除云离线外都有输出")
+        }
+    }
+}
+
 /// 存成了什么：HLS 为输出的种类，文件任务为「文件」，BT 任务为「BT」，云离线任务为「PikPak 云离线」，网页视频为
 /// 「网页视频」。
 pub fn saved_as(spec: &TaskSpec) -> &'static str {
@@ -424,6 +550,7 @@ pub fn saved_as(spec: &TaskSpec) -> &'static str {
             OutputSpec::Hls(_) => "本地 HLS",
             OutputSpec::Both { .. } => "MP4 与本地 HLS",
         },
+        Kind::Pending(_) => "待确定",
         Kind::File(_) => "文件",
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => "PikPak 云离线",
@@ -444,9 +571,9 @@ pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
 /// 测试用的行与任务目录里的内容。
 #[cfg(test)]
 pub mod sample {
-    use hs_dlx_app::{HlsSpec, Kind, OutputSpec, Status, StoredPreference, Task, TaskId, TaskSpec};
     use hs_m3u8_core::hls::Preference;
     use hs_m3u8_core::{HlsSaved, Saved};
+    use solen_app::{HlsSpec, Kind, OutputSpec, Status, StoredPreference, Task, TaskId, TaskSpec};
     use std::time::{Duration, Instant};
 
     use super::Row;
@@ -471,8 +598,10 @@ pub mod sample {
             result: None,
             write_only: false,
             seeding: false,
+            finished_at: None,
+            active: std::time::Duration::ZERO,
         };
-        Row::new(task, Instant::now())
+        Row::new(task, Instant::now(), 0)
     }
 
     pub fn saved(segments: usize, live: bool) -> Saved {
@@ -487,8 +616,8 @@ pub mod sample {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_app::Status;
     use hs_m3u8_core::{Progress, Stage};
+    use solen_app::Status;
 
     use super::sample::row;
 

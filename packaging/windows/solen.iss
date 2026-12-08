@@ -1,0 +1,474 @@
+﻿; Solen Windows 安装脚本（Inno Setup 7.1.1+）
+;
+; 由 scripts/windows_installer.py 调用 ISCC.exe 编译，需通过 /D 传入：
+;   AppVersion  工作区版本号，如 0.6.0
+;   RepoRoot    仓库根目录绝对路径
+;   OutDir      安装包输出目录（默认 target\release）
+
+#ifndef AppVersion
+  #error "必须传入 /DAppVersion=<主.次.修订>"
+#endif
+#ifndef RepoRoot
+  #error "必须传入 /DRepoRoot=<仓库根目录>"
+#endif
+#ifndef OutDir
+  #define OutDir RepoRoot + "\target\release"
+#endif
+
+[Setup]
+; 固定 AppId：注册表卸载键为 io.github.solen-app.solen_is1，与旧 NSIS 的 Uninstall\Solen、Uninstall\hs-dlx 互不冲突
+AppId=io.github.solen-app.solen
+AppName=Solen
+AppVersion={#AppVersion}
+AppVerName=Solen {#AppVersion}
+AppPublisher=Solen
+AppPublisherURL=https://github.com/solen-app/solen
+AppSupportURL=https://github.com/solen-app/solen/issues
+DefaultDirName={code:GetDefaultInstallDir}
+UsePreviousAppDir=yes
+DisableWelcomePage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+DisableDirPage=no
+DirExistsWarning=no
+AllowNetworkDrive=no
+AllowUNCPath=no
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+CloseApplicationsFilter=solen.exe
+RestartApplications=no
+ShowLanguageDialog=no
+LanguageDetectionMethod=uilanguage
+Compression=lzma2/ultra64
+SolidCompression=yes
+OutputDir={#OutDir}
+OutputBaseFilename=solen_{#AppVersion}_x64-setup
+SetupIconFile={#RepoRoot}\apps\desktop\assets\icons\icon.ico
+UninstallDisplayIcon={app}\solen.exe
+UninstallDisplayName=Solen
+; 强制深色 + 日蚀底色 + 着色器渲染的右下角日冕弧背景 + Solen 图标替换默认纸箱图
+WizardStyle=modern dark hidebevels includetitlebar
+WizardBackColor=#04060A
+WizardBackImageFile={#RepoRoot}\packaging\windows\installer-bg.png
+WizardBackImageOpacity=255
+WizardKeepAspectRatio=yes
+WizardSmallImageFile={#RepoRoot}\apps\desktop\assets\icons\128.png
+WizardImageAlphaFormat=defined
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductName=Solen
+VersionInfoProductVersion={#AppVersion}
+VersionInfoDescription=Solen Installer
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[CustomMessages]
+chinesesimplified.SelectDirSubtitle=任务库、插件与内置网页数据将保存在安装目录的 data 文件夹中。
+chinesesimplified.CreateDesktopIcon=创建桌面快捷方式
+chinesesimplified.FreeSpaceLabel=所在磁盘可用空间：%1
+chinesesimplified.FreeSpaceUnknown=无法读取所在磁盘的可用空间
+chinesesimplified.DirNotWritable=当前用户对该目录没有写入权限。Solen 仅安装在当前用户下且应用数据保存在安装目录内，请选择其他目录（例如用户目录或 D:\Solen）。
+chinesesimplified.DiskSpaceLow=所选磁盘可用空间不足（至少需要 256 MB），请清理空间或选择其他磁盘。
+chinesesimplified.UninstallRemoveData=是否同时删除 Solen 的应用数据（任务库、插件、内置网页数据与缓存）？%n%n选择「否」将保留安装目录中的 data 文件夹，重新安装后可继续使用。
+chinesesimplified.LaunchSolen=运行 Solen
+
+chinesetraditional.SelectDirSubtitle=任務庫、外掛與內建網頁資料將儲存在安裝目錄的 data 資料夾中。
+chinesetraditional.CreateDesktopIcon=建立桌面捷徑
+chinesetraditional.FreeSpaceLabel=所在磁碟可用空間：%1
+chinesetraditional.FreeSpaceUnknown=無法讀取所在磁碟的可用空間
+chinesetraditional.DirNotWritable=目前使用者對該目錄沒有寫入權限。Solen 僅安裝在目前使用者下且應用程式資料儲存在安裝目錄內，請選擇其他目錄（例如使用者目錄或 D:\Solen）。
+chinesetraditional.DiskSpaceLow=所選磁碟可用空間不足（至少需要 256 MB），請清理空間或選擇其他磁碟。
+chinesetraditional.UninstallRemoveData=是否同時刪除 Solen 的應用程式資料（任務庫、外掛、內建網頁資料與快取）？%n%n選擇「否」將保留安裝目錄中的 data 資料夾，重新安裝後可繼續使用。
+chinesetraditional.LaunchSolen=執行 Solen
+
+english.SelectDirSubtitle=Task database, plugins, and web data are stored in the data folder inside the install directory.
+english.CreateDesktopIcon=Create a desktop shortcut
+english.FreeSpaceLabel=Available disk space: %1
+english.FreeSpaceUnknown=Unable to read available disk space
+english.DirNotWritable=You do not have write permission for this folder. Solen installs for the current user and stores its data inside the install folder. Please choose another folder (for example, your user folder or D:\Solen).
+english.DiskSpaceLow=The selected drive does not have enough free space (at least 256 MB required). Please free up space or choose another drive.
+english.UninstallRemoveData=Do you also want to delete Solen application data (tasks, plugins, web data, and cache)?%n%nChoose "No" to keep the data folder for future reinstallations.
+english.LaunchSolen=Launch Solen
+
+[Dirs]
+; 预先创建 data 目录，使应用按「数据跟着安装目录走」模式写入此处
+Name: "{app}\data"
+
+[Files]
+Source: "{#RepoRoot}\target\release\solen.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\apps\desktop\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{userprograms}\Solen"; Filename: "{app}\solen.exe"; AppUserModelID: "io.github.solen-app.solen"
+Name: "{userdesktop}\Solen"; Filename: "{app}\solen.exe"; AppUserModelID: "io.github.solen-app.solen"; Check: ShouldCreateDesktopIcon
+
+[Run]
+Filename: "{app}\solen.exe"; Description: "{cm:LaunchSolen}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  MIN_FREE_BYTES = 268435456; { 256 MiB }
+
+var
+  FreeSpaceLabel: TNewStaticText;
+  DesktopCheckBox: TNewCheckBox;
+  RemoveUserData: Boolean;
+
+function HasCommandLineSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function TrimOuterQuotes(const Value: String): String;
+begin
+  Result := Trim(Value);
+  if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
+    Result := Copy(Result, 2, Length(Result) - 2);
+end;
+
+function ReadNsisInstallDir(const ProductName: String): String;
+var
+  Raw: String;
+begin
+  Result := '';
+  if RegQueryStringValue(
+    HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + ProductName,
+    'InstallLocation',
+    Raw
+  ) then
+  begin
+    Result := RemoveBackslashUnlessRoot(TrimOuterQuotes(Raw));
+    if Result <> '' then
+      Exit;
+  end;
+  if RegQueryStringValue(HKCU, 'Software\github\' + ProductName, '', Raw) then
+    Result := RemoveBackslashUnlessRoot(TrimOuterQuotes(Raw));
+end;
+
+function GetDefaultInstallDir(Param: String): String;
+var
+  LegacyDir: String;
+  UserProfile: String;
+begin
+  { 若曾以旧 NSIS 安装过同名 Solen，复用原目录以便平滑替换 }
+  LegacyDir := ReadNsisInstallDir('Solen');
+  if LegacyDir <> '' then
+  begin
+    Result := LegacyDir;
+    Exit;
+  end;
+  UserProfile := RemoveBackslashUnlessRoot(Trim(GetEnv('USERPROFILE')));
+  if UserProfile <> '' then
+    Result := AddBackslash(UserProfile) + 'Solen'
+  else
+    Result := ExpandConstant('{localappdata}\Solen');
+end;
+
+function FindExistingAncestor(const Dir: String): String;
+var
+  Cur: String;
+  Parent: String;
+begin
+  Result := '';
+  Cur := RemoveBackslashUnlessRoot(Trim(Dir));
+  while Cur <> '' do
+  begin
+    if DirExists(Cur) then
+    begin
+      Result := Cur;
+      Exit;
+    end;
+    Parent := RemoveBackslashUnlessRoot(ExtractFileDir(Cur));
+    if (Parent = '') or (CompareText(Parent, Cur) = 0) then
+      Exit;
+    Cur := Parent;
+  end;
+end;
+
+function FormatBytes(const Bytes: Int64): String;
+var
+  Mb: Int64;
+  GbTenths: Int64;
+begin
+  if Bytes >= 1073741824 then
+  begin
+    GbTenths := (Bytes * 10) div 1073741824;
+    Result := IntToStr(GbTenths div 10) + '.' + IntToStr(GbTenths mod 10) + ' GB';
+  end
+  else
+  begin
+    Mb := Bytes div 1048576;
+    Result := IntToStr(Mb) + ' MB';
+  end;
+end;
+
+procedure UpdateFreeSpace;
+var
+  Ancestor: String;
+  FreeBytes: Int64;
+  TotalBytes: Int64;
+begin
+  if FreeSpaceLabel = nil then
+    Exit;
+  Ancestor := FindExistingAncestor(WizardForm.DirEdit.Text);
+  if (Ancestor <> '') and GetSpaceOnDisk64(Ancestor, FreeBytes, TotalBytes) then
+    FreeSpaceLabel.Caption := FmtMessage(CustomMessage('FreeSpaceLabel'), [FormatBytes(FreeBytes)])
+  else
+    FreeSpaceLabel.Caption := CustomMessage('FreeSpaceUnknown');
+end;
+
+procedure DirEditChanged(Sender: TObject);
+begin
+  UpdateFreeSpace;
+end;
+
+function CanWriteToDirectory(const Dir: String): Boolean;
+var
+  Normalized: String;
+  Ancestor: String;
+  ProbeDir: String;
+  ProbeFile: String;
+begin
+  Result := False;
+  Normalized := RemoveBackslashUnlessRoot(Trim(Dir));
+  if Normalized = '' then
+    Exit;
+  if DirExists(Normalized) then
+  begin
+    ProbeFile := GenerateUniqueName(Normalized, '.tmp');
+    if SaveStringToFile(ProbeFile, 'ok', False) then
+    begin
+      DeleteFile(ProbeFile);
+      Result := True;
+    end;
+    Exit;
+  end;
+  { 目标目录尚未创建（如 C:\Solen）：Windows 根目录默认允许建文件夹但禁止直接建文件，
+    改在最近已存在父目录下探测创建子目录并在其内读写文件，避免误拦 }
+  Ancestor := FindExistingAncestor(Normalized);
+  if Ancestor = '' then
+    Exit;
+  ProbeDir := GenerateUniqueName(Ancestor, '.tmp');
+  if not CreateDir(ProbeDir) then
+    Exit;
+  try
+    ProbeFile := GenerateUniqueName(ProbeDir, '.tmp');
+    if SaveStringToFile(ProbeFile, 'ok', False) then
+    begin
+      DeleteFile(ProbeFile);
+      Result := True;
+    end;
+  finally
+    RemoveDir(ProbeDir);
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  { 隐藏老式黄色文件夹图标与冗余引导语，让单页保持简洁 }
+  WizardForm.SelectDirBitmapImage.Visible := False;
+  WizardForm.SelectDirBrowseLabel.Visible := False;
+  WizardForm.DiskSpaceLabel.Visible := False;
+
+  WizardForm.SelectDirLabel.Left := WizardForm.DirEdit.Left;
+  WizardForm.SelectDirLabel.Top := ScaleY(12);
+  WizardForm.SelectDirLabel.Width := WizardForm.SelectDirPage.ClientWidth - WizardForm.DirEdit.Left;
+  WizardForm.SelectDirLabel.Caption := CustomMessage('SelectDirSubtitle');
+
+  WizardForm.DirEdit.Top := WizardForm.SelectDirLabel.Top + WizardForm.SelectDirLabel.Height + ScaleY(16);
+  WizardForm.DirBrowseButton.Top :=
+    WizardForm.DirEdit.Top + ((WizardForm.DirEdit.Height - WizardForm.DirBrowseButton.Height) div 2);
+
+  FreeSpaceLabel := TNewStaticText.Create(WizardForm.SelectDirPage);
+  FreeSpaceLabel.Parent := WizardForm.SelectDirPage;
+  FreeSpaceLabel.AutoSize := False;
+  FreeSpaceLabel.Left := WizardForm.DirEdit.Left;
+  FreeSpaceLabel.Top := WizardForm.DirEdit.Top + WizardForm.DirEdit.Height + ScaleY(10);
+  FreeSpaceLabel.Width := WizardForm.DirEdit.Width;
+  FreeSpaceLabel.Height := ScaleY(18);
+
+  DesktopCheckBox := TNewCheckBox.Create(WizardForm.SelectDirPage);
+  DesktopCheckBox.Parent := WizardForm.SelectDirPage;
+  DesktopCheckBox.Left := WizardForm.DirEdit.Left;
+  DesktopCheckBox.Top := FreeSpaceLabel.Top + FreeSpaceLabel.Height + ScaleY(20);
+  DesktopCheckBox.Width := WizardForm.SelectDirPage.ClientWidth - DesktopCheckBox.Left;
+  DesktopCheckBox.Height := ScaleY(22);
+  DesktopCheckBox.Caption := CustomMessage('CreateDesktopIcon');
+  DesktopCheckBox.Checked := True;
+
+  WizardForm.DirEdit.OnChange := @DirEditChanged;
+  UpdateFreeSpace;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectDir then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  TargetDir: String;
+  Ancestor: String;
+  FreeBytes: Int64;
+  TotalBytes: Int64;
+  IsInPlaceUpgrade: Boolean;
+begin
+  Result := True;
+  if CurPageID <> wpSelectDir then
+    Exit;
+  TargetDir := Trim(WizardForm.DirEdit.Text);
+  if (TargetDir = '') or (not CanWriteToDirectory(TargetDir)) then
+  begin
+    if not WizardSilent then
+      SuppressibleMsgBox(CustomMessage('DirNotWritable'), mbError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
+  { 静默原地升级或目标目录已有 solen.exe 时仅覆盖少量程序文件，不做 256 MiB 首次安装空间门槛拦截 }
+  IsInPlaceUpgrade := WizardSilent or FileExists(AddBackslash(TargetDir) + 'solen.exe');
+  if not IsInPlaceUpgrade then
+  begin
+    Ancestor := FindExistingAncestor(TargetDir);
+    if (Ancestor <> '') and GetSpaceOnDisk64(Ancestor, FreeBytes, TotalBytes) then
+    begin
+      if FreeBytes < MIN_FREE_BYTES then
+      begin
+        SuppressibleMsgBox(CustomMessage('DiskSpaceLow'), mbError, MB_OK, IDOK);
+        Result := False;
+        Exit;
+      end;
+    end;
+  end;
+end;
+
+function ShouldCreateDesktopIcon: Boolean;
+begin
+  if WizardSilent then
+    Result := not HasCommandLineSwitch('/NS')
+  else
+    Result := (DesktopCheckBox <> nil) and DesktopCheckBox.Checked;
+end;
+
+procedure RegisterLegacyCloseResource(const ProductName, BinaryName: String);
+var
+  OldDir: String;
+  OldBin: String;
+begin
+  OldDir := ReadNsisInstallDir(ProductName);
+  if OldDir = '' then
+    Exit;
+  OldBin := AddBackslash(OldDir) + BinaryName;
+  if FileExists(OldBin) then
+    RegisterExtraCloseApplicationsResource(OldBin);
+end;
+
+procedure RegisterExtraCloseApplicationsResources;
+begin
+  { 将可能常驻后台托盘的旧版 0.5.x hs-dlx.exe 与旧目录 solen.exe 注册进 Restart Manager，安装前统一关闭以释放旧库锁与文件占用 }
+  RegisterLegacyCloseResource('Solen', 'solen.exe');
+  RegisterLegacyCloseResource('hs-dlx', 'hs-dlx.exe');
+end;
+
+procedure CleanupLegacyNsis(const ProductName, BinaryName: String; const SameProduct: Boolean);
+var
+  OldDir: String;
+  CurrentDir: String;
+  OldBin: String;
+  MenuFolder: String;
+  ChangedDir: Boolean;
+  NeedRemoveBin: Boolean;
+  BinRemoved: Boolean;
+begin
+  OldDir := ReadNsisInstallDir(ProductName);
+  if OldDir = '' then
+    Exit;
+
+  CurrentDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  ChangedDir := CompareText(OldDir, CurrentDir) <> 0;
+  NeedRemoveBin := (not SameProduct) or ChangedDir;
+  OldBin := AddBackslash(OldDir) + BinaryName;
+
+  { 先尝试删掉已迁出或改名的旧主程序；不递归删目录，避免误删用户文件 }
+  if NeedRemoveBin and FileExists(OldBin) then
+    DeleteFile(OldBin);
+  BinRemoved := (not NeedRemoveBin) or (not FileExists(OldBin));
+
+  if (not SameProduct) or (ChangedDir and (not ShouldCreateDesktopIcon)) then
+    DeleteFile(ExpandConstant('{userdesktop}\') + ProductName + '.lnk');
+
+  MenuFolder := ExpandConstant('{userprograms}\') + ProductName;
+  DeleteFile(AddBackslash(MenuFolder) + ProductName + '.lnk');
+  RemoveDir(MenuFolder);
+  if not SameProduct then
+    DeleteFile(ExpandConstant('{userprograms}\') + ProductName + '.lnk');
+
+  { 仅当旧主程序已确认移除（或同目录覆盖同名产品）时才删除旧 uninstall.exe 与卸载注册表项，防止旧进程仍被占用时留下孤儿二进制 }
+  if not BinRemoved then
+    Exit;
+
+  DeleteFile(AddBackslash(OldDir) + 'uninstall.exe');
+  if ChangedDir then
+    RemoveDir(OldDir);
+
+  RegDeleteKeyIncludingSubkeys(
+    HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + ProductName
+  );
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\github\' + ProductName);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    CleanupLegacyNsis('Solen', 'solen.exe', True);
+    CleanupLegacyNsis('hs-dlx', 'hs-dlx.exe', False);
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+var
+  DataDir: String;
+begin
+  Result := True;
+  RemoveUserData := False;
+  DataDir := ExpandConstant('{app}\data');
+  if (not UninstallSilent) and DirExists(DataDir) then
+  begin
+    RemoveUserData :=
+      MsgBox(
+        ExpandConstant('{cm:UninstallRemoveData}'),
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDYES;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if (CurUninstallStep = usPostUninstall) and RemoveUserData then
+  begin
+    DataDir := ExpandConstant('{app}\data');
+    if DirExists(DataDir) then
+      DelTree(DataDir, True, True, True);
+    RemoveDir(ExpandConstant('{app}'));
+  end;
+end;

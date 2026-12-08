@@ -1,0 +1,924 @@
+//! 网页视频接进服务：插件目录里摆好一个轻量测试插件 `html5`（解析本地网页 `<video>` 下的 `<source>` 给出编号为 `0`、`1`
+//! 的各路格式）与开发环境的 Python 符号链接，验证网页视频任务单路、转封装、双路合并、直链过期重解析、格式变化检测、
+//! 请求头与扩展名校验、失败后网页登录与插件缺失提示流程。
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hs_m3u8_core::Url;
+use solen_plugin::{Bundle, Bundled, FormatKey, PluginError, Track};
+use tokio::sync::mpsc;
+
+use super::prepare::Entry;
+use super::{Answer, Event, GitHub, Offer, PluginConfig, Service, Stage, Step, lock};
+use crate::page::{Page, PageEvent, PageHost, PageSession};
+use crate::plugins::{OfferState, PluginOffer, PluginSource, PluginState};
+use crate::store::{self, NewPending, PluginRow, RowState, Slot};
+use crate::task::{Draft, DraftKind, WebDraft};
+use crate::web::Container;
+use crate::{
+    Action, Ask, Error, Failure, FailureKind, PagePace, Status, Store, TaskId, TorrentNetwork,
+};
+
+const TEST_PLUGIN: &str = "html5";
+
+fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("solen-web-tests").join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn bundle() -> Bundle {
+    let bundled = |executable: &str| Bundled {
+        id: "test".to_owned(),
+        bytes: Vec::new().into(),
+        executable: executable.to_owned(),
+    };
+    Bundle {
+        python: bundled("python/bin/python3"),
+        quickjs: bundled("qjs"),
+    }
+}
+
+/// 在 `plugins_root` 下摆好随带运行时符号链接与测试插件 `html5` 的 `v1` 版本目录，并在 `store` 中写入已安装记录。
+fn lay_out(plugins_root: &Path, store: &mut Store) {
+    let venv = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.venv");
+    let python = venv
+        .join("bin/python")
+        .canonicalize()
+        .expect("先运行 uv sync");
+    let py_bin = plugins_root.join("runtime/python-test/python/bin");
+    std::fs::create_dir_all(&py_bin).unwrap();
+    std::os::unix::fs::symlink(python, py_bin.join("python3")).unwrap();
+
+    let qjs_dir = plugins_root.join("runtime/quickjs-test");
+    std::fs::create_dir_all(&qjs_dir).unwrap();
+    let qjs = qjs_dir.join("qjs");
+    std::fs::write(
+        &qjs,
+        b"#!/bin/sh\n[ \"$1\" = --help ] && echo 'QuickJS-ng version 0.18.0' || echo 42\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&qjs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let pkg = plugins_root
+        .join("installed")
+        .join(TEST_PLUGIN)
+        .join("v1")
+        .join("package");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let manifest = serde_json::json!({
+        "protocol": 1,
+        "id": TEST_PLUGIN,
+        "name": "HTML5 测试插件",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [
+            { "hosts": ["claimed.example"] },
+            { "hosts": ["open.spotify.com"], "refuse": "drm" }
+        ]
+    });
+    std::fs::write(pkg.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from solen_plugin import Plugin, fail
+
+plugin = Plugin("html5", "1.0.0")
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    ctx.stage("resolving")
+    url = req["url"]
+    headers = {}
+    cookies = req.get("cookies") or []
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.URLError as exc:
+        fail("network", str(exc))
+    title_match = re.search(r"<title>(.*?)</title>", html)
+    title = title_match.group(1) if title_match else "video"
+    sources = re.findall(r'<source\s+src="([^"]+)"', html)
+    formats = []
+    for idx, src in enumerate(sources):
+        full = urllib.parse.urljoin(url, src)
+        path_part = urllib.parse.urlparse(full).path
+        ext = path_part.rsplit(".", 1)[-1] if "." in path_part else "bin"
+        formats.append({
+            "id": str(idx),
+            "url": full,
+            "protocol": "http",
+            "ext": ext,
+        })
+    return {
+        "media": {
+            "id": "page-1",
+            "title": title,
+            "source": "HTML5MediaEmbed",
+            "formats": formats,
+        }
+    }
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+
+    let tx = store.transaction().unwrap();
+    store::delete_plugin(&tx, TEST_PLUGIN).unwrap();
+    store::put_plugin(
+        &tx,
+        &PluginRow {
+            id: TEST_PLUGIN.to_owned(),
+            state: RowState::Installed,
+            source: PluginSource::Local { dir: pkg },
+            installed: Some(Slot {
+                version: "1.0.0".to_owned(),
+                dir: "v1".to_owned(),
+            }),
+            previous: None,
+            commit: None,
+            skipped: None,
+            enabled: true,
+            auto_update: false,
+            permissions: Vec::new(),
+            settings: BTreeMap::new(),
+            installed_at: 1,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+fn plugin_config(plugins_root: PathBuf, index_url: Url) -> PluginConfig {
+    PluginConfig {
+        root: plugins_root,
+        bundle: Some(bundle()),
+        repository: "solen-app/plugins".to_owned(),
+        index: index_url,
+        repo_index_base: None,
+        github: GitHub {
+            api: Url::parse("http://127.0.0.1:9/").unwrap(),
+            archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+        },
+        legacy: None,
+        update_every: None,
+    }
+}
+
+fn service(dir: &Path, plugins_root: PathBuf) -> Service {
+    with_events(dir, plugins_root).0
+}
+
+fn with_events(dir: &Path, plugins_root: PathBuf) -> (Service, mpsc::UnboundedReceiver<Event>) {
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&plugins_root, &mut store);
+    open_with_events(
+        store,
+        plugin_config(
+            plugins_root,
+            Url::parse("http://127.0.0.1:9/index.json").unwrap(),
+        ),
+    )
+}
+
+fn open_with_events(
+    store: Store,
+    config: PluginConfig,
+) -> (Service, mpsc::UnboundedReceiver<Event>) {
+    let (service, events) = Service::new(
+        store,
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        crate::pikpak::Endpoints::official(),
+        config,
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    (service, events)
+}
+
+/// 解析进程起不来（Python 还在而运行不了：被隔离、没了执行权限）：报插件坏了，状态随之记为坏了、不再拿它解析。
+#[test]
+fn plugins_that_cannot_start_are_marked_broken() {
+    let dir = test_dir("broken");
+    let root = dir.join("plugins");
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&root, &mut store);
+    let python = root.join("runtime/python-test/python/bin/python3");
+    std::fs::remove_file(&python).unwrap();
+    std::fs::write(&python, b"").unwrap();
+    let (service, _) = open_with_events(
+        store,
+        plugin_config(root, Url::parse("http://127.0.0.1:9/index.json").unwrap()),
+    );
+    let page = Url::parse("https://claimed.example/watch?v=x").unwrap();
+    let runner = service.handle.shared.plugins.runner(TEST_PLUGIN).unwrap();
+    let resolving = service
+        .handle
+        .shared
+        .resolving(
+            TEST_PLUGIN,
+            runner,
+            page,
+            &[],
+            hs_m3u8_core::CancellationToken::new(),
+        )
+        .unwrap();
+    let result = service.handle.shared.runtime.block_on(resolving);
+    assert!(matches!(result, Err(PluginError::Broken(_))), "{result:?}");
+    let info = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == TEST_PLUGIN)
+        .unwrap();
+    assert!(matches!(info.state, PluginState::Broken(_)));
+    assert!(service.handle.shared.plugins.runner(TEST_PLUGIN).is_none());
+}
+
+/// 两路的样本：媒体测试样本里的两个 TS 分片（都有视频与音频）。
+fn samples() -> (Vec<u8>, Vec<u8>) {
+    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a");
+    (
+        std::fs::read(media.join("seg0.ts")).unwrap(),
+        std::fs::read(media.join("seg1.ts")).unwrap(),
+    )
+}
+
+async fn start_page() -> Url {
+    start_page_refusing(0).await.0
+}
+
+async fn start_page_refusing(refusals: usize) -> (Url, Arc<AtomicUsize>) {
+    use axum::http::StatusCode;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    let (a, b) = samples();
+    let (pages, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let seen = pages.clone();
+    let app = axum::Router::new()
+        .route(
+            "/page",
+            get(move || async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Html(
+                    "<html><head><title>两路</title></head><body><video>\
+                     <source src=\"/a.ts\" type=\"video/mp2t\"><source src=\"/b.ts\" type=\"video/mp2t\">\
+                     </video></body></html>",
+                )
+            }),
+        )
+        .route(
+            "/a.ts",
+            get(move || async move {
+                if refused.fetch_add(1, Ordering::SeqCst) < refusals {
+                    StatusCode::FORBIDDEN.into_response()
+                } else {
+                    a.clone().into_response()
+                }
+            }),
+        )
+        .route("/b.ts", get(move || async move { b.clone().into_response() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, pages)
+}
+
+fn key(id: &str) -> FormatKey {
+    FormatKey {
+        id: id.to_owned(),
+        ext: Some("ts".to_owned()),
+        video: Track::Unknown,
+        audio: Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    }
+}
+
+fn web_draft(
+    base: &Url,
+    folder: PathBuf,
+    video: Option<FormatKey>,
+    audio: Option<FormatKey>,
+    container: Container,
+    ext: &str,
+) -> Draft {
+    Draft {
+        url: base.join("page").unwrap(),
+        headers: Vec::new(),
+        folder,
+        kind: DraftKind::Web(Box::new(WebDraft {
+            plugin: TEST_PLUGIN.to_owned(),
+            title: "两路".to_owned(),
+            extractor: "HTML5MediaEmbed".to_owned(),
+            video_id: "page-1".to_owned(),
+            video,
+            audio,
+            container,
+            ext: ext.to_owned(),
+        })),
+    }
+}
+
+fn create(service: &Service, draft: Draft) -> TaskId {
+    let shared = &service.handle.shared;
+    let _entered = shared.runtime.enter();
+    let mut store = lock(&shared.store);
+    let tx = store.transaction().unwrap();
+    let pending = NewPending {
+        title: "网页",
+        url: &draft.url,
+        headers: &draft.headers,
+        folder: &draft.folder,
+        torrent: None,
+    };
+    let id = store::insert_pending(&tx, &pending, 1).unwrap();
+    let task = store::get(&tx, id).unwrap().unwrap();
+    shared
+        .begin_flow(tx, Vec::new(), task, Entry::Settle(Box::new(draft)), true)
+        .unwrap();
+    id
+}
+
+fn refused(service: &Service, draft: Draft) -> Error {
+    let shared = service.handle.shared.clone();
+    shared
+        .runtime
+        .clone()
+        .block_on(shared.establish(draft, |_, _, _| unreachable!("应当定不下")))
+        .unwrap_err()
+}
+
+async fn ended(events: &mut mpsc::UnboundedReceiver<Event>, id: TaskId) -> Status {
+    loop {
+        match events.recv().await.expect("服务还在，事件通道不会关闭") {
+            Event::Ended {
+                id: at,
+                status,
+                unsaved,
+                ..
+            } if at == id => {
+                assert!(unsaved.is_none(), "没写进存储：{unsaved:?}");
+                return status;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_single_format_becomes_the_output() {
+    let dir = test_dir("single");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let folder = dir.join("out");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            Some(key("0")),
+            None,
+            Container::Original,
+            "ts",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    assert_eq!(service.task(id).unwrap().spec.title, "两路.ts");
+    assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
+    assert!(!folder.join("两路.ts.hsdl").exists());
+}
+
+#[test]
+fn a_single_format_is_repacked_when_asked() {
+    let dir = test_dir("repack");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let folder = dir.join("out");
+    let draft = web_draft(
+        &base,
+        folder.clone(),
+        Some(key("0")),
+        None,
+        Container::Mp4,
+        "mp4",
+    );
+    let id = create(&service, draft);
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+    assert_eq!(&output[4..8], b"ftyp");
+}
+
+#[test]
+fn video_and_audio_are_fetched_apart_and_merged() {
+    let dir = test_dir("merged");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let folder = dir.join("out");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            Some(key("0")),
+            Some(key("1")),
+            Container::Mp4,
+            "mp4",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+    assert_eq!(&output[4..8], b"ftyp");
+    let done = service.task(id).unwrap();
+    assert!(done.result.unwrap().resolution.is_some());
+    assert!(!folder.join("两路.mp4.hsdl").exists());
+}
+
+#[test]
+fn a_refused_link_is_resolved_again() {
+    let dir = test_dir("relink");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (name, refusals, pages) in [("once", 1, 2), ("always", usize::MAX, 4)] {
+        let (base, seen) = runtime.block_on(start_page_refusing(refusals));
+        let folder = dir.join(name);
+        let id = create(
+            &service,
+            web_draft(
+                &base,
+                folder.clone(),
+                Some(key("0")),
+                None,
+                Container::Original,
+                "ts",
+            ),
+        );
+        let status = runtime.block_on(ended(&mut events, id));
+        assert_eq!(seen.load(Ordering::SeqCst), pages, "{name}");
+        match (name, status) {
+            ("once", Status::Done) => {
+                assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
+            }
+            ("always", Status::Failed(failure)) => {
+                assert_eq!(failure.kind, FailureKind::WebDenied);
+                assert!(failure.kind.retry_helps());
+            }
+            (name, other) => panic!("{name}：{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_format_not_recognized_fails_the_task_instead_of_taking_another() {
+    let dir = test_dir("changed");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let mut shifted = key("0");
+    shifted.language = Some("ja".to_owned());
+    for (name, format) in [("gone", key("9")), ("shifted", shifted)] {
+        let id = create(
+            &service,
+            web_draft(
+                &base,
+                dir.join(name),
+                Some(format),
+                None,
+                Container::Original,
+                "ts",
+            ),
+        );
+        match runtime.block_on(ended(&mut events, id)) {
+            Status::Failed(failure) => {
+                assert_eq!(failure.kind, FailureKind::WebChanged, "{name}");
+                assert!(failure.kind.retry_helps());
+            }
+            other => panic!("{name} 应以格式变了停下：{other:?}"),
+        }
+        assert!(!dir.join(name).join("两路.ts").exists());
+    }
+}
+
+#[test]
+fn web_tasks_take_only_cookies() {
+    let dir = test_dir("headers");
+    let service = service(&dir, dir.join("plugins"));
+    let mut draft = web_draft(
+        &Url::parse("http://127.0.0.1:9/").unwrap(),
+        dir.join("out"),
+        Some(key("0")),
+        None,
+        Container::Original,
+        "ts",
+    );
+    let mut tabbed = draft.clone();
+    draft.headers.push(("Referer".to_owned(), "x".to_owned()));
+    assert!(matches!(refused(&service, draft), Error::InvalidInput(_)));
+    tabbed
+        .headers
+        .push(("Cookie".to_owned(), "a=b\tc".to_owned()));
+    assert!(matches!(refused(&service, tabbed), Error::InvalidInput(_)));
+}
+
+#[test]
+fn web_extensions_other_than_letters_and_digits_are_refused() {
+    let dir = test_dir("ext");
+    let service = service(&dir, dir.join("plugins"));
+    let base = Url::parse("http://127.0.0.1:9/").unwrap();
+    let mut traversal = key("0");
+    traversal.ext = Some("../x".to_owned());
+    for (video, ext) in [(key("0"), "../ts"), (key("0"), ""), (traversal, "ts")] {
+        let draft = web_draft(
+            &base,
+            dir.join("out"),
+            Some(video),
+            None,
+            Container::Original,
+            ext,
+        );
+        assert!(
+            matches!(refused(&service, draft), Error::InvalidInput(_)),
+            "{ext}"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_merging_task_switches_to_matroska() {
+    let dir = test_dir("matroska");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = Url::parse("http://127.0.0.1:9/").unwrap();
+    let mut ids = Vec::new();
+    for (video, audio, container, ext) in [
+        (Some(key("0")), Some(key("1")), Container::Mp4, "mp4"),
+        (Some(key("0")), None, Container::Original, "ts"),
+    ] {
+        let draft = web_draft(&base, dir.join("out"), video, audio, container, ext);
+        let id = create(&service, draft);
+        assert!(matches!(
+            runtime.block_on(ended(&mut events, id)),
+            Status::Failed(_)
+        ));
+        ids.push(id);
+    }
+    let switched = service.switch_web_to_matroska(ids[0]).unwrap();
+    let web = switched.spec.web().unwrap();
+    assert_eq!(web.container, Container::Matroska);
+    assert_eq!(web.path, dir.join("out").join("两路.mkv"));
+    assert_eq!(service.task(ids[0]).unwrap().spec, switched.spec);
+    assert!(matches!(
+        service.switch_web_to_matroska(ids[1]),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn a_stopped_task_reports_what_it_has_saved() {
+    let dir = test_dir("saved");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = Url::parse("http://127.0.0.1:9/").unwrap();
+    let draft = web_draft(
+        &base,
+        dir.join("out"),
+        Some(key("0")),
+        Some(key("1")),
+        Container::Mp4,
+        "mp4",
+    );
+    let id = create(&service, draft);
+    assert!(matches!(
+        runtime.block_on(ended(&mut events, id)),
+        Status::Failed(_)
+    ));
+    let work_dir = service.task(id).unwrap().work_dir.unwrap();
+    assert_eq!(
+        runtime.block_on(service.inspect_web(id)).unwrap().unwrap(),
+        0
+    );
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(work_dir.join("video.ts"), vec![0; 100]).unwrap();
+    std::fs::write(work_dir.join("audio.ts.part"), vec![0; 30]).unwrap();
+    assert_eq!(
+        runtime.block_on(service.inspect_web(id)).unwrap().unwrap(),
+        130
+    );
+}
+
+/// 粘贴网页地址：先查已装插件认领与仓库索引。没有插件认领的不交给插件解析，直接取到网页后进入内置网页找流；
+/// 标为 DRM 的网站不发请求即以不支持失败；仓库索引中有未安装插件认领时停下等待确认安装，选「不安装」则继续探测。
+#[test]
+fn a_pasted_page_is_claimed_before_it_is_fetched() {
+    use axum::routing::get;
+    let dir = test_dir("paste");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let page = base.join("page").unwrap();
+
+    let index_json = serde_json::json!({
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": 1_796_621_898,
+        "plugins": [{
+            "id": "remote-vid",
+            "name": "远程视频插件",
+            "author": "solen",
+            "description": "测试索引推荐",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "permissions": [],
+            "follow": null,
+            "has_settings": false,
+            "default_channel": "stable",
+            "claims": [{ "hosts": ["localhost"] }],
+            "channels": {
+                "stable": {
+                    "version": "1.0.0",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "url": "https://solen.example/remote-vid.zip",
+                    "size": 1024,
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "wheels": {},
+                    "updated_at": 1_796_621_898
+                }
+            },
+            "readme_url": null,
+            "history": []
+        }]
+    })
+    .to_string();
+    let index_url = runtime.block_on(async move {
+        let app = axum::Router::new().route("/index.json", get(move || async move { index_json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Url::parse(&format!("http://{addr}/index.json")).unwrap()
+    });
+
+    let paste = |service: &Service, text: &str, dir: &Path| {
+        let mut pasted = runtime
+            .block_on(service.paste(text, &dir.join("out"), 1))
+            .unwrap();
+        pasted.remove(0).unwrap().id
+    };
+    let failed = |status: Status| match status {
+        Status::Failed(failure) => (failure.kind, failure.message),
+        other => panic!("应当失败：{other:?}"),
+    };
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&dir.join("plugins"), &mut store);
+    let (service, mut events) =
+        open_with_events(store, plugin_config(dir.join("plugins"), index_url));
+
+    let id = paste(&service, page.as_str(), &dir);
+    let (resolving, status) = runtime.block_on(async {
+        let mut resolving = false;
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Stage { id: at, stage } if at == id => {
+                    resolving |= matches!(
+                        stage.as_deref(),
+                        Some(Stage::Working(Step::Resolving { .. }))
+                    );
+                }
+                Event::Ended { id: at, status, .. } if at == id => {
+                    return (resolving, status);
+                }
+                _ => {}
+            }
+        }
+    });
+    assert!(!resolving, "没有插件认领的网址不该交给插件解析");
+    let (kind, message) = failed(status);
+    assert_eq!(kind, FailureKind::Malformed);
+    assert!(message.contains("没有内置网页"), "{message}");
+    assert!(service.task(id).unwrap().spec.pending().is_some());
+
+    let drm = paste(&service, "https://open.spotify.com/track/x", &dir);
+    let (kind, message) = failed(runtime.block_on(ended(&mut events, drm)));
+    assert_eq!(kind, FailureKind::Unsupported);
+    assert!(message.contains("DRM"), "{message}");
+
+    // 仓库索引中有未安装的插件支持该主机：停在 Offer::Components，选 SkipInstall 则转走探测
+    let remote_id = paste(&service, "http://localhost:9/v/1", &dir);
+    assert_eq!(
+        runtime.block_on(ended(&mut events, remote_id)),
+        Status::Waiting(Ask::Components)
+    );
+    match service.stage(remote_id).unwrap() {
+        Some(Stage::Asking(Offer::Components(PluginOffer {
+            id,
+            name,
+            state: OfferState::Missing,
+            ..
+        }))) => {
+            assert_eq!(id, "remote-vid");
+            assert_eq!(name, "远程视频插件");
+        }
+        other => panic!("预期等待安装 remote-vid：{other:?}"),
+    }
+    service.choose(remote_id, Answer::SkipInstall).unwrap();
+    let (_kind, _msg) = failed(runtime.block_on(ended(&mut events, remote_id)));
+    runtime
+        .block_on(service.discard(remote_id))
+        .unwrap()
+        .unwrap();
+}
+
+struct LoginHost {
+    pages: Mutex<Vec<mpsc::UnboundedSender<PageEvent>>>,
+    open: Arc<AtomicUsize>,
+    cookies: Vec<crate::page::Cookie>,
+}
+
+struct LoginPage {
+    open: Arc<AtomicUsize>,
+    cookies: Vec<crate::page::Cookie>,
+}
+
+impl PageHost for LoginHost {
+    fn open(&self, _: TaskId, _: &Url, _: &hs_m3u8_core::Proxy) -> Option<PageSession> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        lock(&self.pages).push(events);
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Some(PageSession {
+            events: receiver,
+            page: Box::new(LoginPage {
+                open: self.open.clone(),
+                cookies: self.cookies.clone(),
+            }),
+        })
+    }
+}
+
+impl Page for LoginPage {
+    fn cookies(
+        &self,
+        _: &Url,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<crate::page::Cookie>, String>> + Send>> {
+        let cookies = self.cookies.clone();
+        Box::pin(async move { Ok(cookies) })
+    }
+}
+
+impl Drop for LoginPage {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn staged(events: &mut mpsc::UnboundedReceiver<Event>, id: TaskId, wanted: Option<&Stage>) {
+    loop {
+        match events.recv().await.expect("服务还在，事件通道不会关闭") {
+            Event::Stage { id: at, stage } if at == id && stage.as_deref() == wanted => return,
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
+    use axum::http::StatusCode;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    let dir = test_dir("login");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let base = runtime.block_on(async {
+        let (a, _) = samples();
+        let gate = allowed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/page",
+                get(|| async {
+                    Html(
+                        "<html><head><title>两路</title></head><body><video>\
+                         <source src=\"/a.ts\" type=\"video/mp2t\"></video></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/a.ts",
+                get(move || async move {
+                    if gate.load(Ordering::SeqCst) {
+                        a.clone().into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+    let folder = dir.join("out");
+    let mut draft = web_draft(
+        &base,
+        folder.clone(),
+        Some(key("0")),
+        None,
+        Container::Original,
+        "ts",
+    );
+    draft.headers = vec![("Cookie".to_owned(), "sid=old; theme=dark".to_owned())];
+    let id = create(&service, draft);
+    assert!(matches!(
+        runtime.block_on(ended(&mut events, id)),
+        Status::Failed(_)
+    ));
+    let login = Status::Failed(Failure {
+        kind: FailureKind::WebLogin,
+        message: "网站要求登录".to_owned(),
+    });
+    let shared = &service.handle.shared;
+    shared
+        .write(|tx| store::set_status(tx, id, &login))
+        .unwrap();
+    assert!(
+        !service
+            .actions(id)
+            .unwrap()
+            .actions
+            .contains(&Action::OpenPage)
+    );
+    assert!(matches!(service.open_page(id), Err(Error::InvalidInput(_))));
+
+    let cookie = |name: &str, value: &str| crate::page::Cookie {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        cross_site: false,
+    };
+    let open = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(LoginHost {
+        pages: Mutex::new(Vec::new()),
+        open: open.clone(),
+        cookies: vec![cookie("sid", "new"), cookie("token", "t")],
+    });
+    service.set_page_host(host.clone(), PagePace::default());
+    assert_eq!(service.actions(id).unwrap().actions[0], Action::OpenPage);
+    let asking = Stage::Asking(Offer::Page(crate::PageAsk::Login));
+
+    service.open_page(id).unwrap();
+    runtime.block_on(staged(&mut events, id, Some(&asking)));
+    assert_eq!(open.load(Ordering::SeqCst), 1);
+    assert_eq!(service.task(id).unwrap().status, login);
+    assert_eq!(
+        service.actions(id).unwrap().actions,
+        [Action::Pause, Action::Discard]
+    );
+    assert!(matches!(service.resume(id), Err(Error::Running(_))));
+    assert!(matches!(
+        service.choose(id, Answer::Headers(Vec::new())),
+        Err(Error::Running(_))
+    ));
+    service.choose(id, Answer::SkipLogin).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, id)), login);
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+    assert_eq!(service.stage(id).unwrap(), None);
+
+    service.open_page(id).unwrap();
+    runtime.block_on(staged(&mut events, id, Some(&asking)));
+    allowed.store(true, Ordering::SeqCst);
+    service.choose(id, Answer::LoggedIn).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        service.task(id).unwrap().spec.headers,
+        [(
+            "Cookie".to_owned(),
+            "sid=new; theme=dark; token=t".to_owned()
+        )]
+    );
+    assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
+}

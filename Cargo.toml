@@ -4,21 +4,24 @@ members = [
     "apps/desktop",
     "crates/app",
     "crates/cloud",
-    "crates/ytdlp",
+    "crates/control",
+    "crates/plugin",
     "crates/instance",
     "crates/macos",
     "crates/relay",
+    "crates/sandbox",
     "crates/scene",
     "crates/torrent",
     "crates/webview",
+    "fuzz",
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-repository = "https://github.com/x-haose/hs-dlx"
+repository = "https://github.com/solen-app/solen"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -28,8 +31,17 @@ axum = "0.8.9"
 # Basic 认证头的值：relay 给上游代理、粘贴的 curl 命令里的 -u
 base64 = "0.23.1"
 dirs = "7.0.0"
+# 插件声明式认领的正则：支持 Python 正则里的前瞻、后顾、反向引用与条件组
+fancy-regex = "0.20.2"
+# 控制协议：WebSocket 的收发两半、等着的请求
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 # 顶栏显示保存目录所在盘的可用空间
 fs4 = { version = "1.1.0", default-features = false }
+# 控制协议的令牌
+getrandom = "0.4.3"
+# 控制协议自己接受连接：axum::serve 不限连接数，也不限读请求头用多久
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["service", "tokio"] }
 # 桌面界面：gpui-kit 精确锁定它所用的 GPUI 快照（gpui-pre），升级时两者一起改
 gpui-kit = "=0.9.1"
 # Linux 上嵌网页用的 GTK 3 绑定，与 wry 0.57.2 用的同一版
@@ -44,7 +56,7 @@ jiff = "1.0.0"
 minisign-verify = "0.3.0"
 # 新建任务时把地址里的路径段解码成标题
 percent-encoding = "2.3.2"
-# 嗅探页判断网页与视频流是否同一站点（决定带哪些 Cookie）：公共后缀列表编进 crate，几乎每天随列表发布
+# 在网页里找流时判断网页与视频流是否同一站点（决定带哪些 Cookie）：公共后缀列表编进 crate，几乎每天随列表发布
 psl = "2.1.253"
 # bundled：随应用编译 SQLite，不依赖系统里的版本
 rusqlite = { version = "0.41.1", features = ["bundled"] }
@@ -58,7 +70,7 @@ tokio = "1.54.1"
 tokio-rustls = "0.26.6"
 tokio-util = "0.7.20"
 url = "2.5.9"
-# 嗅探页嵌网页；与嵌入层（源自 gpui-webview）一起精确锁定，升级时一起改
+# 内置网页；与嵌入层（源自 gpui-webview）一起精确锁定，升级时一起改
 wry = "=0.57.2"
 
 [patch.crates-io]

@@ -1,5 +1,5 @@
 [package]
-name = "hs-dlx-app"
+name = "solen-app"
 version.workspace = true
 description = "Desktop application domain: task storage, task lifecycle and throttled progress over hs-m3u8-core and the BitTorrent engine, without any UI framework"
 edition.workspace = true
@@ -10,10 +10,9 @@ publish = false
 
 [dependencies]
 base64.workspace = true
-hs-dlx-cloud = { path = "../cloud" }
-# 网页视频：yt-dlp 的组件安装与解析
-hs-dlx-ytdlp = { path = "../ytdlp" }
-hs-dlx-torrent = { path = "../torrent" }
+solen-cloud = { path = "../cloud" }
+solen-plugin = { path = "../plugin" }
+solen-torrent = { path = "../torrent" }
 hs-m3u8-core.workspace = true
 icu_normalizer.workspace = true
 minisign-verify.workspace = true
@@ -27,6 +26,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
 
 [dev-dependencies]
 axum.workspace = true

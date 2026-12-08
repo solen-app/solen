@@ -1,0 +1,667 @@
+//! 一个连接：先鉴权，之后一边转发事件、一边照请求做。
+//!
+//! 收发分开：主循环只把要发的放进 [`Queue`]，写的任务逐条发，客户端收得慢不拖住主循环。每个答复之前先转发到那一刻为止
+//! 的事件，所以答复里的内容不会比已收到的事件旧，之后的事件都接在它后面。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, SplitSink};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
+use hs_m3u8_core::hls::{AudioChoice, Preference as Tracks, VariantChoice};
+use hs_m3u8_core::{Probe, Proxy, Url};
+use serde_json::{Value, json};
+use solen_app::web::Preference;
+use solen_app::{
+    Accept, Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting,
+    Stage, TaskId, Theme,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::timeout;
+
+use crate::call::{self, Call};
+use crate::queue::{Full, Queue};
+use crate::rpc::{self, Fault};
+use crate::wire::{self, Notice};
+use crate::{Host, PROTOCOL, Quitting};
+
+/// 连上后多久之内要通过鉴权。
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// 发一条消息最多等客户端多久。
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// 关闭时发完已有的消息最多等多久。
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// 在做与答复还没发出的请求合计最多多少条，到了就先不收新的。
+const MAX_REQUESTS: usize = 16;
+
+/// 各连接共用的。
+pub struct Context {
+    pub handle: Handle,
+    pub host: Arc<dyn Host>,
+    pub token: String,
+    /// 设置里没设过保存目录时用的
+    pub folder: PathBuf,
+    /// 通过了鉴权的连接各占一个
+    pub slots: Arc<Semaphore>,
+    /// 通过了鉴权的连接数
+    pub connected: watch::Sender<usize>,
+}
+
+/// 在连接数里占一个，释放即减掉。
+struct Connected<'a>(&'a watch::Sender<usize>);
+
+impl<'a> Connected<'a> {
+    fn new(count: &'a watch::Sender<usize>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Connected(count)
+    }
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+/// 管一个连接到它断开，或 `stopped` 变为真；`place` 为它没通过鉴权时占的名额。
+pub async fn run(
+    mut socket: WebSocket,
+    context: Arc<Context>,
+    mut stopped: watch::Receiver<bool>,
+    place: Arc<OwnedSemaphorePermit>,
+) {
+    let authorized = tokio::select! {
+        authorized = timeout(AUTH_TIMEOUT, authorize(&mut socket, &context)) => authorized,
+        _ = stopped.wait_for(|stopped| *stopped) => return,
+    };
+    // 没通过、超时或断开了：随 `socket` 释放断开
+    let Ok(Some((mut events, _slot))) = authorized else {
+        return;
+    };
+    drop(place);
+    let _connected = Connected::new(&context.connected);
+    let (sink, mut incoming) = socket.split();
+    let queue = Arc::new(Queue::default());
+    let mut writer = tokio::spawn(write(sink, queue.clone()));
+    let mut working: FuturesUnordered<BoxFuture<'static, Working>> = FuturesUnordered::new();
+    loop {
+        let reading = working.len() + queue.replies() < MAX_REQUESTS;
+        let kept = tokio::select! {
+            // 做完了的先答复：退出的答复要赶在连接关闭之前放进队列
+            biased;
+            Some((id, result)) = working.next() => {
+                let before = events.len();
+                answer(&queue, &mut events, id.as_ref(), result, before)
+            }
+            _ = stopped.wait_for(|stopped| *stopped) => break,
+            _ = &mut writer => return,
+            event = events.recv() => match event {
+                Some(event) => forward(&queue, &event),
+                None => break,
+            },
+            message = incoming.next(), if reading => match message {
+                Some(Ok(Message::Text(text))) => {
+                    receive(&text, &context, &queue, &mut events, &working)
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(()),
+                // 断开了、消息过大，或不是文字
+                Some(Ok(Message::Binary(_) | Message::Close(_)) | Err(_)) | None => break,
+            },
+            () = queue.replied(), if !reading => Ok(()),
+        };
+        if let Err(Full) = kept {
+            // 客户端收得太慢：缺了事件就对不上了，断开让它重连后重新取
+            writer.abort();
+            return;
+        }
+    }
+    queue.close();
+    if timeout(DRAIN_TIMEOUT, &mut writer).await.is_err() {
+        writer.abort();
+    }
+}
+
+/// 做完了的请求：编号（不用答复时为 None）与结果。
+type Working = (Option<Value>, Result<Value, Fault>);
+
+/// 报出协议版本，等客户端的第一条；是对的令牌、连接数没满时占一个名额，订阅事件并答复。没通过时说明原因，返回 None。
+async fn authorize(
+    socket: &mut WebSocket,
+    context: &Context,
+) -> Option<(Events, OwnedSemaphorePermit)> {
+    let hello = json!({ "protocol": PROTOCOL, "version": env!("CARGO_PKG_VERSION") });
+    let hello = rpc::notification("hello", &hello);
+    socket.send(Message::Text(hello.into())).await.ok()?;
+    let text = loop {
+        match socket.recv().await?.ok()? {
+            Message::Text(text) => break text,
+            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Binary(_) | Message::Close(_) => return None,
+        }
+    };
+    let (id, result) = match rpc::parse(&text) {
+        Ok(request) => {
+            let allowed = if request.method == "auth" {
+                call::read::<call::Auth>(request.params).and_then(|auth| {
+                    if !same(&auth.token, &context.token) {
+                        return Err(Fault::unauthorized("令牌不对"));
+                    }
+                    let slot = context.slots.clone().try_acquire_owned();
+                    slot.map_err(|_| Fault::full())
+                })
+            } else {
+                Err(Fault::unauthorized("第一条请求应为 auth"))
+            };
+            (request.id, allowed)
+        }
+        Err(unread) => (Some(unread.id), Err(unread.fault)),
+    };
+    // 订阅在答复之前：客户端收到答复后发生的事件都收得到
+    let (result, entered) = match result {
+        Ok(slot) => (Ok(json!({})), Some((context.handle.subscribe(), slot))),
+        Err(fault) => (Err(fault), None),
+    };
+    if let Some(id) = id {
+        let reply = rpc::reply(&id, result);
+        socket.send(Message::Text(reply.into())).await.ok()?;
+    }
+    entered
+}
+
+/// 两个令牌相同；用时与从第几位起不同无关。
+fn same(given: &str, token: &str) -> bool {
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0, |differs, (a, b)| std::hint::black_box(differs | (a ^ b)))
+            == 0
+}
+
+async fn write(mut sink: SplitSink<WebSocket, Message>, queue: Arc<Queue>) {
+    while let Some(text) = queue.next().await {
+        let sent = timeout(SEND_TIMEOUT, sink.send(Message::Text(text.into()))).await;
+        // 断开了，或客户端一直不收
+        if !matches!(sent, Ok(Ok(()))) {
+            return;
+        }
+    }
+    // 对方先断开时关不成
+    let _closed = sink.close().await;
+}
+
+fn forward(queue: &Queue, event: &solen_app::Event) -> Result<(), Full> {
+    match wire::event(event) {
+        Notice::Progress(id, params) => {
+            queue.progress(id, rpc::notification("task.progress", &params))
+        }
+        Notice::Plain {
+            task,
+            method,
+            params,
+        } => queue.event(task, rpc::notification(method, &params)),
+        Notice::Nothing => Ok(()),
+    }
+}
+
+/// 先转发队列里的前 `before` 个事件，再答复。
+fn answer(
+    queue: &Queue,
+    events: &mut Events,
+    id: Option<&Value>,
+    result: Result<Value, Fault>,
+    before: usize,
+) -> Result<(), Full> {
+    for _ in 0..before {
+        let event = events
+            .try_recv()
+            .expect("只有这里取事件，数过的都还在队列里");
+        forward(queue, &event)?;
+    }
+    if let Some(id) = id {
+        queue.reply(rpc::reply(id, result));
+    }
+    Ok(())
+}
+
+/// 收到一条请求：随即做完的当场答复，要等的放进 `working`。
+fn receive(
+    text: &str,
+    context: &Context,
+    queue: &Queue,
+    events: &mut Events,
+    working: &FuturesUnordered<BoxFuture<'static, Working>>,
+) -> Result<(), Full> {
+    let request = match rpc::parse(text) {
+        Ok(request) => request,
+        Err(unread) => {
+            queue.reply(rpc::reply(&unread.id, Err(unread.fault)));
+            return Ok(());
+        }
+    };
+    let id = request.id.clone();
+    let done = Call::parse(request).and_then(|call| {
+        // 读写存储可能要等盘
+        tokio::task::block_in_place(|| execute(call, context, events))
+    });
+    match done {
+        Ok(Done::Now(value)) => {
+            let before = events.len();
+            answer(queue, events, id.as_ref(), Ok(value), before)
+        }
+        Ok(Done::Snapshot(value, before)) => answer(queue, events, id.as_ref(), Ok(value), before),
+        Ok(Done::Later(result)) => {
+            working.push(async move { (id, result.await) }.boxed());
+            Ok(())
+        }
+        Err(fault) => {
+            let before = events.len();
+            answer(queue, events, id.as_ref(), Err(fault), before)
+        }
+    }
+}
+
+enum Done {
+    Now(Value),
+    /// 某一刻的内容，与排在那一刻之前的事件个数
+    Snapshot(Value, usize),
+    Later(BoxFuture<'static, Result<Value, Fault>>),
+}
+
+/// 等服务里的一个任务做完。
+fn later<T: Send + 'static>(
+    task: impl Future<Output = Result<Result<T, Error>, tokio::task::JoinError>> + Send + 'static,
+    value: impl FnOnce(T) -> Value + Send + 'static,
+) -> Done {
+    Done::Later(
+        async move {
+            match task.await {
+                Ok(result) => Ok(value(result?)),
+                Err(error) => Err(Fault::internal(error.to_string())),
+            }
+        }
+        .boxed(),
+    )
+}
+
+fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault> {
+    let handle = &context.handle;
+    Ok(match call {
+        Call::List => {
+            let (tasks, before) = handle.snapshot(events)?;
+            let tasks: Vec<Value> = tasks.iter().map(wire::snapshot).collect();
+            Done::Snapshot(json!({ "tasks": tasks }), before)
+        }
+        Call::Get(call::Id { id }) => {
+            let (tasks, before) = handle.snapshot(events)?;
+            let task = tasks
+                .iter()
+                .find(|snapshot| snapshot.task.id == TaskId(id))
+                .ok_or(Error::NotFound(TaskId(id)))?;
+            Done::Snapshot(json!({ "task": wire::snapshot(task) }), before)
+        }
+        Call::Paste(call::Paste { text, folder }) => paste(context, &text, folder)?,
+        Call::Choose(call::Choose { id, answer }) => {
+            let id = TaskId(id);
+            handle.choose(id, chosen(handle, id, answer)?)?;
+            Done::Now(json!({}))
+        }
+        Call::Act(call::Act { id, action }) => act(handle, TaskId(id), action)?,
+        Call::SetHeaders(call::SetHeaders { id, headers }) => {
+            let id = TaskId(id);
+            // 手里有可选项的任务换了请求头即从头准备，其余的留到下次继续时用
+            if matches!(handle.stage(id)?, Some(Stage::Asking(_))) {
+                handle.choose(id, Answer::Headers(headers))?;
+            } else {
+                handle.set_headers(id, headers)?;
+            }
+            Done::Now(json!({}))
+        }
+        Call::Settings => Done::Now(wire::settings(&handle.settings()?)),
+        Call::SetSettings(patch) => {
+            configure(handle, *patch)?;
+            Done::Now(json!({}))
+        }
+        Call::Plugins => {
+            let plugins: Vec<Value> = handle.plugins().iter().map(wire::plugin_info).collect();
+            let sites: Vec<Value> = handle
+                .plugin_sites()
+                .iter()
+                .map(wire::site_choice)
+                .collect();
+            Done::Now(json!({ "plugins": plugins, "sites": sites }))
+        }
+        Call::PluginRepos => {
+            let repos: Vec<Value> = handle
+                .plugin_repos()
+                .iter()
+                .map(wire::plugin_repo)
+                .collect();
+            Done::Now(json!({ "repos": repos }))
+        }
+        Call::AddPluginRepo(call::PluginRepoParam { repository }) => {
+            later(handle.add_plugin_repo(&repository), |(repo, index)| {
+                json!({
+                    "repo": wire::plugin_repo(&repo),
+                    "index": wire::plugin_index(&index),
+                })
+            })
+        }
+        Call::RemovePluginRepo(call::PluginRepoParam { repository }) => {
+            handle.remove_plugin_repo(&repository)?;
+            Done::Now(json!({}))
+        }
+        Call::PluginIndex(call::PluginIndex {
+            refresh,
+            repository,
+        }) => later(handle.plugin_repo_index(repository, refresh), |index| {
+            wire::plugin_index(&index)
+        }),
+        Call::PluginIndexes(call::PluginIndexes { refresh }) => {
+            let task = handle.plugin_indexes(refresh);
+            Done::Later(
+                async move {
+                    match task.await {
+                        Ok(list) => {
+                            let repos: Vec<Value> = list.iter().map(wire::repo_index).collect();
+                            Ok(json!({ "repos": repos }))
+                        }
+                        Err(error) => Err(Fault::internal(error.to_string())),
+                    }
+                }
+                .boxed(),
+            )
+        }
+        Call::InspectPlugin(from) => later(handle.inspect_plugin(from.into()), |info| {
+            wire::inspection(&info)
+        }),
+        Call::InstallPlugin(call::InstallPlugin {
+            id,
+            from,
+            permissions,
+            sites,
+        }) => {
+            handle.install_plugin(&id, from.into(), Accept { permissions, sites })?;
+            Done::Now(json!({}))
+        }
+        Call::UpdatePlugin(call::UpdatePlugin {
+            id,
+            permissions,
+            sites,
+        }) => {
+            handle.update_plugin(&id, Accept { permissions, sites })?;
+            Done::Now(json!({}))
+        }
+        Call::RollbackPlugin(call::PluginId { id }) => {
+            handle.rollback_plugin(&id)?;
+            Done::Now(json!({}))
+        }
+        Call::CancelPlugin(call::PluginId { id }) => {
+            handle.cancel_plugin_job(&id);
+            Done::Now(json!({}))
+        }
+        Call::SetPluginEnabled(call::SetPluginEnabled { id, enabled, sites }) => {
+            handle.set_plugin_enabled(&id, enabled, &sites)?;
+            Done::Now(json!({}))
+        }
+        Call::UninstallPlugin(call::PluginId { id }) => {
+            handle.uninstall_plugin(&id)?;
+            Done::Now(json!({}))
+        }
+        Call::SetPluginChannel(call::SetPluginChannel { id, channel }) => {
+            handle.set_plugin_channel(&id, &channel)?;
+            Done::Now(json!({}))
+        }
+        Call::SetPluginAutoUpdate(call::SetPluginAutoUpdate { id, auto_update }) => {
+            handle.set_plugin_auto_update(&id, auto_update)?;
+            Done::Now(json!({}))
+        }
+        Call::PluginOptions(call::PluginSettingKey { id, key }) => {
+            later(handle.plugin_options(&id, &key), |items| {
+                wire::option_items(&items)
+            })
+        }
+        Call::SetPluginSetting(call::SetPluginSetting { id, key, value }) => {
+            handle.set_plugin_setting(&id, &key, value)?;
+            Done::Now(json!({}))
+        }
+        Call::SetPluginSite(call::SetPluginSite { host, plugin }) => {
+            handle.set_site_plugin(&host, &plugin)?;
+            Done::Now(json!({}))
+        }
+        Call::Info => Done::Now(json!({
+            "protocol": PROTOCOL,
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+        })),
+        Call::Quit(call::Quit { force }) => {
+            let quitting = context.host.quit(force);
+            Done::Later(
+                async move {
+                    Ok(match quitting.await {
+                        Ok(Quitting::Leaving) => json!({ "quitting": true }),
+                        Ok(Quitting::Busy { tasks, recording }) => json!({
+                            "quitting": false,
+                            "reason": "busy",
+                            "tasks": tasks,
+                            "recording": recording,
+                        }),
+                        Ok(Quitting::Unsaved(text)) => json!({
+                            "quitting": false,
+                            "reason": "unsaved",
+                            "text": text,
+                        }),
+                        Ok(Quitting::Asking) => json!({ "quitting": false, "reason": "asking" }),
+                        Err(_) => return Err(Fault::internal("应用没有回应退出的请求")),
+                    })
+                }
+                .boxed(),
+            )
+        }
+    })
+}
+
+fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
+    let folder = match folder {
+        Some(folder) => folder,
+        None => context
+            .handle
+            .settings()?
+            .folder
+            .unwrap_or_else(|| context.folder.clone()),
+    };
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .ok_or_else(|| Fault::internal("系统时间不对"))?;
+    let pasting = context.handle.paste(text, &folder, at);
+    Ok(later(
+        async move { pasting.await.map(Ok::<_, Error>) },
+        |lines| {
+            let lines: Vec<Value> = lines
+                .into_iter()
+                .map(|line| match line {
+                    Ok(task) => json!({ "id": task.id.0 }),
+                    Err(rejected) => json!({
+                        "text": rejected.text,
+                        "error": rpc::error(&Fault::from(*rejected.reason)),
+                    }),
+                })
+                .collect();
+            json!({ "lines": lines })
+        },
+    ))
+}
+
+fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault> {
+    // 暂停、停止与放弃不报没有这个任务
+    handle.task(id)?;
+    match action {
+        call::Action::Pause => handle.pause(id),
+        call::Action::Stop => handle.stop(id),
+        call::Action::Resume => drop(handle.resume(id)?),
+        call::Action::InstallPlugin => drop(handle.install_task_plugin(id)?),
+        call::Action::Seed => handle.seed(id)?,
+        call::Action::StopSeeding => handle.stop_seeding(id)?,
+        call::Action::WriteRecorded => drop(handle.write_recorded(id)?),
+        call::Action::SwitchToHls => drop(handle.switch_to_hls(id)?),
+        call::Action::SwitchToMatroska => drop(handle.switch_web_to_matroska(id)?),
+        call::Action::Offload => drop(handle.offload(id, CloudProvider::PikPak)?),
+        call::Action::OpenPage => handle.open_page(id)?,
+        call::Action::Forget => return Ok(later(handle.forget(id), |()| json!({}))),
+        call::Action::Discard => {
+            return Ok(later(handle.discard(id), |leftovers| {
+                let leftovers: Vec<String> = leftovers.iter().map(ToString::to_string).collect();
+                json!({ "leftovers": leftovers })
+            }));
+        }
+    }
+    Ok(Done::Now(json!({})))
+}
+
+/// 协议里的选择对应的服务的：变体与音轨由可选项里的下标换成身份，没给保存目录的用建任务时给的。
+fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, Fault> {
+    let place = |folder: Option<PathBuf>| -> Result<PathBuf, Fault> {
+        Ok(match folder {
+            Some(folder) => folder,
+            None => handle
+                .task(id)?
+                .spec
+                .pending()
+                .ok_or_else(|| Fault::invalid_params(format!("{id}没有在等选择")))?
+                .folder
+                .clone(),
+        })
+    };
+    Ok(match answer {
+        call::Answer::Hls {
+            variant,
+            audio,
+            output,
+            folder,
+        } => Answer::Hls {
+            preference: tracks(handle, id, variant, audio)?,
+            output: output.into(),
+            folder: place(folder)?,
+        },
+        call::Answer::Web { choice, folder } => Answer::Web {
+            choice,
+            folder: place(folder)?,
+        },
+        call::Answer::Files { wanted, folder } => Answer::Files {
+            wanted,
+            folder: place(folder)?,
+        },
+        call::Answer::File { folder } => Answer::File {
+            folder: place(folder)?,
+        },
+        call::Answer::Stream { index } => Answer::Stream(index),
+        call::Answer::OpenPage {} => Answer::OpenPage,
+        call::Answer::Found {} => Answer::Found,
+        call::Answer::Install {} => Answer::Install,
+        call::Answer::SkipInstall {} => Answer::SkipInstall,
+        call::Answer::LoggedIn {} => Answer::LoggedIn,
+        call::Answer::SkipLogin {} => Answer::SkipLogin,
+    })
+}
+
+fn tracks(
+    handle: &Handle,
+    id: TaskId,
+    variant: Option<usize>,
+    audio: Option<usize>,
+) -> Result<Tracks, Fault> {
+    if variant.is_none() && audio.is_none() {
+        return Ok(Tracks::default());
+    }
+    let probe: Box<Probe> = match handle.stage(id)? {
+        Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
+            probe
+        }
+        _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
+    };
+    let master = probe.master.as_ref();
+    let missing = |what: &str, index: usize| {
+        Fault::invalid_params(format!("可选项中没有第 {index} 个{what}"))
+    };
+    Ok(Tracks {
+        variant: match variant {
+            None => VariantChoice::Best,
+            Some(index) => master
+                .and_then(|master| master.variants.get(index))
+                .ok_or_else(|| missing("变体", index))?
+                .choice(),
+        },
+        audio: match audio {
+            None => AudioChoice::Default,
+            Some(index) => master
+                .and_then(|master| master.audio.get(index))
+                .ok_or_else(|| missing("音轨", index))?
+                .choice(),
+        },
+    })
+}
+
+/// 要改的设置；有一项不对时都不改。
+fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
+    let url = |text: &str| {
+        Url::parse(text).map_err(|error| Fault::invalid_params(format!("{text}：{error}")))
+    };
+    let call::Patch {
+        folder,
+        proxy,
+        theme,
+        seeding,
+        upload_limit,
+        torrent_proxy,
+        check_updates,
+        web_preference,
+        confirm_before_start,
+        web_pages,
+    } = patch;
+    let proxy = match proxy.as_deref() {
+        None => None,
+        Some("system") => Some(Proxy::System),
+        Some("direct") => Some(Proxy::Direct),
+        Some(address) => Some(Proxy::Url(url(address)?)),
+    };
+    let torrent_proxy = match torrent_proxy {
+        None => None,
+        Some(address) => Some(address.as_deref().map(url).transpose()?),
+    };
+    let theme = theme.map(|theme| match theme {
+        call::Theme::Eclipse => Theme::Eclipse,
+        call::Theme::BloodMoon => Theme::BloodMoon,
+    });
+    let seeding = seeding.map(|seeding| match seeding {
+        call::Seeding::Off {} => Seeding::Off,
+        call::Seeding::Until {
+            ratio_percent,
+            minutes,
+        } => Seeding::Until {
+            ratio_percent,
+            minutes,
+        },
+    });
+    let preference = web_preference.map(|preference| match preference {
+        call::Preference::Compatible => Preference::Compatible,
+        call::Preference::Quality => Preference::Quality,
+    });
+    let changes = [
+        folder.map(Setting::Folder),
+        proxy.map(Setting::Proxy),
+        theme.map(Setting::Theme),
+        seeding.map(Setting::Seeding),
+        upload_limit.map(Setting::UploadLimit),
+        torrent_proxy.map(Setting::TorrentProxy),
+        check_updates.map(Setting::CheckUpdates),
+        preference.map(Setting::WebPreference),
+        confirm_before_start.map(Setting::ConfirmBeforeStart),
+        web_pages.map(Setting::WebPages),
+    ];
+    Ok(handle.configure(changes.into_iter().flatten().collect())?)
+}

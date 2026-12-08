@@ -1,6 +1,6 @@
 # 只为仓库里的 Python 脚本（scripts/：第三方声明、图标）与它们的测试提供开发工具；本项目不是 Python 包
 [project]
-name = "hs-dlx-tools"
+name = "solen-tools"
 version = "0"
 requires-python = ">=3.12"
 dependencies = []
@@ -10,13 +10,10 @@ dependencies = []
 dev = [
     "basedpyright==1.40.2",
     "mypy==2.4.0",
-    # crates/ytdlp 的测试用它的 pip 把测试用的 yt-dlp 包装进组件目录，与应用用 python-build-standalone 带的 pip 同样调用
+    # 插件依赖锁定与离线安装的测试用它的 pip，与应用用 python-build-standalone 带的 pip 同样调用
     "pip==26.3",
     "pytest==9.1.1",
     "ruff==0.17.0",
-    # crates/ytdlp 的驱动脚本的测试对着本地网页跑真的 yt-dlp（通用解析器，不连外网）；应用运行时另从 PyPI 装。带它
-    # 锁定的默认依赖（pin），与应用装的一样，请求走 requests 处理器
-    "yt-dlp[pin]==2026.10.26",
     # scripts/runtime.py 把随应用带的 Python 打成 tar 经 zstd 压缩（应用用纯 Rust 的 ruzstd 解）
     "zstandard==0.25.0",
 ]
@@ -29,7 +26,7 @@ package = false
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-src = ["scripts", "tests/scripts", "crates/ytdlp/src"]
+src = ["scripts", "tests/scripts", "crates/plugin/src", "plugins/example"]
 
 [tool.ruff.lint]
 select = ["ALL"]
@@ -51,36 +48,36 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# 测试用 assert 断言；测试函数的名字即说明
-"tests/scripts/**" = ["S101", "D103"]
+# 测试用 assert 断言并调用当前 sys.executable 验证命令行入口；测试函数的名字即说明
+"tests/scripts/**" = ["S101", "S603", "D103"]
 # 运行 PATH 里的 cargo（与 Makefile 一样），参数是写死的与 deny.toml 里的平台
 "scripts/hs_m3u8.py" = ["S603", "S607"]
 # 运行系统的 codesign、xcrun、ditto、hdiutil、spctl，参数是写死的与打包出的路径
 "scripts/macos_sign.py" = ["S603", "S607"]
+# 运行 PATH 里的 cargo 与核对过版本的 Inno Setup ISCC.exe
+"scripts/windows_installer.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
-# yt-dlp 的驱动脚本：常驻解析时任何异常都要回给应用、进程接着服务（yt-dlp 只包住它认得的异常，网站改版后解析器
-# 抛的 TypeError 等直接冒上来），所以按请求兜住 Exception；扩展名白名单只在 yt-dlp 的内部名字
-# `yt_dlp.utils._utils._UnsafeExtensionError` 下，用它而不抄一份（随 yt-dlp 的安全修复更新），自检核对它还在
-"crates/ytdlp/src/driver.py" = ["BLE001", "SLF001"]
+# 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主；lock/verify-lock 在校验 https（或回环测试地址）后请求 PyPI 索引并调用当前 sys.executable 执行离线 pip 安装
+"crates/plugin/src/solen_plugin.py" = ["BLE001", "S310", "S603"]
+# 示例插件：download 在校验 http/https 协议后经标准库 urllib 请求测试流地址
+"plugins/example/main.py" = ["S310"]
 
 [tool.mypy]
 strict = true
-files = ["scripts", "tests/scripts", "crates/ytdlp/src"]
-# tests/scripts 下的测试按顶层模块导入 scripts 下的脚本与 yt-dlp 的驱动脚本
-mypy_path = ["scripts", "crates/ytdlp/src"]
+files = ["scripts", "tests/scripts", "crates/plugin/src"]
+mypy_path = ["scripts", "crates/plugin/src"]
 python_version = "3.12"
 
 [tool.basedpyright]
-include = ["scripts", "tests/scripts", "crates/ytdlp/src"]
-extraPaths = ["scripts", "crates/ytdlp/src"]
+include = ["scripts", "tests/scripts", "crates/plugin/src", "plugins/example"]
+extraPaths = ["scripts", "crates/plugin/src"]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/scripts"]
-# tests/scripts 下的测试导入 scripts 下的脚本与 yt-dlp 的驱动脚本
-pythonpath = ["scripts", "crates/ytdlp/src"]
+pythonpath = ["scripts", "crates/plugin/src"]
 addopts = ["--strict-markers", "--strict-config"]
 # 警告即失败；预期的警告用 pytest.warns 断言
 filterwarnings = ["error"]

@@ -1,51 +1,58 @@
-//! 设置页：左边是分组，右边只列当前一组的各行。改了即存进任务存储（见 [`hs_dlx_app::Settings`]），存进了界面才换。
+//! 设置：占满顶栏以下；左边是分组（窗口窄时在上面），右边只列当前一组的各行。改了即存进任务存储（见
+//! [`solen_app::Settings`]），存进了界面才换。
 
 mod about;
 mod appearance;
 mod cloud;
+mod control;
+mod flow;
 mod general;
 mod proxy_editor;
 mod torrent;
-mod web;
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Stateful,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
-use hs_dlx_app::{Seeding, Settings};
 use hs_m3u8_core::Proxy;
+use solen_app::{Seeding, Settings};
 
 use self::proxy_editor::{ProxyEditor, ProxyEditorEvent};
 use crate::route::Route;
-use crate::tasks::Tasks;
+use crate::tasks::{Tasks, TasksEvent};
 use crate::theme;
-use crate::ui::{self, Tone};
 use crate::updates::Updates;
+use crate::widgets::{self, Button, Kind, Size, Toward};
 
 /// 设置各行的最大宽度。
 const MAX_WIDTH: f32 = 720.;
 /// 每行左边名字一栏的宽。
-const LABEL_WIDTH: f32 = 160.;
-/// 左边分组一栏的宽。
-const NAV_WIDTH: f32 = 148.;
+const LABEL_WIDTH: f32 = 200.;
+/// 每行右边的内容最窄多少：放不下时移到名字下面。
+const CONTENT_MIN: f32 = 300.;
+/// 左边分组一栏的宽，与右边内容的间距；离窗口两边多远。
+const NAV_WIDTH: f32 = 228.;
+const NAV_GAP: f32 = 56.;
+const SIDE: f32 = 20.;
 
 /// 设置的一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    /// 保存到、代理
+    /// 保存到、代理、粘贴之后怎么走
     Download,
     /// 做种、上传限速、BT 代理、网络检测
     Torrent,
     /// 云离线的网盘账号
     Cloud,
-    /// 网页视频的组件、更新渠道与画质
-    Web,
     Appearance,
+    /// 控制协议的开关、端口与令牌
+    Control,
     /// 更新、版本与第三方声明
     About,
 }
@@ -55,8 +62,8 @@ impl Section {
         Section::Download,
         Section::Torrent,
         Section::Cloud,
-        Section::Web,
         Section::Appearance,
+        Section::Control,
         Section::About,
     ];
 
@@ -65,8 +72,8 @@ impl Section {
             Section::Download => "下载",
             Section::Torrent => "BT",
             Section::Cloud => "网盘",
-            Section::Web => "网页视频",
             Section::Appearance => "外观",
+            Section::Control => "外部控制",
             Section::About => "更新与关于",
         }
     }
@@ -76,8 +83,8 @@ impl Section {
             Section::Download => "settings-download",
             Section::Torrent => "settings-torrent",
             Section::Cloud => "settings-cloud",
-            Section::Web => "settings-web",
             Section::Appearance => "settings-appearance",
+            Section::Control => "settings-control",
             Section::About => "settings-about",
         }
     }
@@ -120,6 +127,8 @@ pub struct SettingsView {
     seeding_error: Option<String>,
     /// 第三方声明打不开的原因
     notices_error: Option<String>,
+    /// 数据目录打不开的原因
+    data_dir_error: Option<String>,
     updates: Entity<Updates>,
     /// 「自动检查更新」最近一次没存进去的原因
     updates_error: Option<String>,
@@ -136,17 +145,14 @@ pub struct SettingsView {
     torrent_proxy_error: Option<String>,
     /// 网络检测：在做时有（释放即取消），做完的结果或没做成的原因
     network_check: Option<Task<()>>,
-    network_report: Option<Result<hs_dlx_app::NetworkReport, String>>,
+    network_report: Option<Result<solen_app::NetworkReport, String>>,
     _torrent_typed: Subscription,
     /// 正显示的一组
     section: Section,
-    /// 右边各行的滚动位置：换组时回到顶上
-    scroll: ScrollHandle,
-    web: web::WebSettings,
-    /// 看着网页视频组件的状态
-    _web: Task<()>,
-    /// 看着后台查新的 yt-dlp 的结果
-    _web_auto_check: Task<()>,
+    flow: flow::Flow,
+    control: control::ControlSettings,
+    /// 设置被别处（控制协议）改了时换上新的
+    _configured: Subscription,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -163,6 +169,16 @@ impl SettingsView {
     ) -> Self {
         let watched = cx.observe(&updates, |_, _, cx| cx.notify());
         let tasks_watched = cx.observe(&tasks, |_, _, cx| cx.notify());
+        let configured = cx.subscribe_in(
+            &tasks,
+            window,
+            |this: &mut Self, _, event: &TasksEvent, window, cx| {
+                if let TasksEvent::Configured(settings) = event {
+                    this.follow(settings, window, cx);
+                }
+            },
+        );
+        let control = control::ControlSettings::new(&settings, window, cx);
         let proxy = settings.proxy;
         let saved = match &proxy {
             Proxy::Url(url) => Some(url),
@@ -221,28 +237,6 @@ impl SettingsView {
             });
         });
         let mode = mode_of(&proxy);
-        let web_states = tasks.read(cx).service().web_state();
-        let web_auto = tasks.read(cx).service().web_auto_check();
-        let web = web::WebSettings {
-            state: web_states.borrow().clone(),
-            channel: settings.web_channel,
-            preference: settings.web_preference,
-            shown: settings.web_browser.as_ref().map(|source| source.browser),
-            listing: None,
-            listing_task: settings
-                .web_browser
-                .as_ref()
-                .map(|source| Self::list_profiles(source.browser, false, cx)),
-            browser: settings.web_browser,
-            browsers: tasks.read(cx).service().web_browsers(),
-            latest: None,
-            checking: None,
-            previous: tasks.read(cx).service().web_previous(),
-            error: None,
-            auto_check: web_auto.borrow().clone(),
-        };
-        let web_watch = Self::watch_web(cx, web_states);
-        let web_auto_watch = Self::watch_web_auto_check(cx, web_auto);
         SettingsView {
             tasks,
             home,
@@ -257,6 +251,7 @@ impl SettingsView {
             upload_limit: settings.upload_limit,
             seeding_error: None,
             notices_error: None,
+            data_dir_error: None,
             updates,
             updates_error: None,
             _system: system,
@@ -271,25 +266,63 @@ impl SettingsView {
             network_report: None,
             _torrent_typed: torrent_typed,
             section: Section::Download,
-            scroll: ScrollHandle::new(),
-            web,
-            _web: web_watch,
-            _web_auto_check: web_auto_watch,
+            flow: flow::Flow {
+                confirm: settings.confirm_before_start,
+                preference: settings.web_preference,
+                error: None,
+            },
+            control,
+            _configured: configured,
         }
     }
 
-    /// 换到 `section` 这一组，从顶上看起。
+    /// 换上 `settings`。代理与存着的相同时不动：用户可能正在填。
+    fn follow(&mut self, settings: &Settings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.proxy != settings.proxy {
+            self.proxy = settings.proxy.clone();
+            self.mode = mode_of(&self.proxy);
+            if let Proxy::Url(url) = &self.proxy {
+                self.address
+                    .update(cx, |editor, cx| editor.fill(url, window, cx));
+            }
+        }
+        if self.torrent_proxy != settings.torrent_proxy {
+            self.torrent_proxy = settings.torrent_proxy.clone();
+            self.torrent_proxy_picked = self.torrent_proxy.is_some();
+            if let Some(url) = &self.torrent_proxy {
+                self.torrent_address
+                    .update(cx, |editor, cx| editor.fill(url, window, cx));
+            }
+            // 检测结果（与在做的检测）是按旧的设置量的
+            self.network_report = None;
+            self.network_check = None;
+        }
+        self.seeding = settings.seeding;
+        self.upload_limit = settings.upload_limit;
+        self.flow.confirm = settings.confirm_before_start;
+        self.flow.preference = settings.web_preference;
+        self.control.enabled = settings.control_enabled;
+        cx.notify();
+    }
+
+    /// 换到 `section` 这一组。
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
-        self.scroll = ScrollHandle::new();
         cx.notify();
     }
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let single = crate::shell::single_column(window);
         let rows: Vec<Div> = match self.section {
-            Section::Download => vec![self.render_folder(cx), self.render_proxy(cx)],
+            Section::Download => vec![
+                self.render_folder(cx),
+                self.render_proxy(cx),
+                self.render_confirm(cx),
+                self.render_pages(cx),
+                self.render_preference(cx),
+            ],
             Section::Torrent => {
                 let [seeding, upload] = self.render_seeding(cx);
                 vec![
@@ -300,25 +333,15 @@ impl Render for SettingsView {
                 ]
             }
             Section::Cloud => vec![self.render_pikpak(cx)],
-            Section::Web => vec![
-                self.render_web_components(cx),
-                self.render_web_channel(cx),
-                self.render_web_preference(cx),
-                self.render_web_browser(cx),
-            ],
             Section::Appearance => vec![self.render_theme(cx)],
-            Section::About => vec![self.render_updates(cx), self.render_about(cx)],
+            Section::Control => self.render_control(cx),
+            Section::About => vec![
+                self.render_updates(cx),
+                self.render_data_dir(cx),
+                self.render_about(cx),
+            ],
         };
-        let last = rows.len() - 1;
-        let rows = rows.into_iter().enumerate().map(|(index, row)| {
-            row.when(index < last, |row| {
-                row.border_b_1().border_color(theme::hairline())
-            })
-            .flex_none()
-            .w_full()
-            .max_w(px(MAX_WIDTH))
-        });
-        let nav = Section::ALL.map(|section| {
+        let items = Section::ALL.map(|section| {
             nav_item(
                 section.id(),
                 section.label(),
@@ -326,58 +349,90 @@ impl Render for SettingsView {
                 cx.listener(move |this, _, _, cx| this.show(section, cx)),
             )
         });
-        ui::deck()
+        let nav = if single {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .px(px(SIDE))
+                .pt(px(12.))
+                .children(items)
+        } else {
+            div()
+                .flex_none()
+                .w(px(NAV_WIDTH))
+                .ml(px(SIDE))
+                .pt(px(20.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(title("设置").px(px(14.)).pb(px(18.)))
+                .children(items)
+        };
+        let head = div()
+            .flex_none()
+            .max_w(px(MAX_WIDTH))
+            .flex()
+            .items_center()
+            .justify_between()
+            .pb(px(20.))
+            .child(title(self.section.label()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("close-settings", "关闭", Kind::Text)
+                            .size(Size::Small)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismissed))),
+                    )
+                    .child(widgets::kbd("Esc")),
+            );
+        let page = div()
             .flex_1()
             .min_w_0()
-            .child(ui::page_head(
-                None,
-                "设置",
-                None,
-                [ui::button(
-                    "close-settings",
-                    "关闭",
-                    Tone::Ghost,
-                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismissed)),
-                )
-                .into_any_element()],
-            ))
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .pt(px(20.))
+            .pl(px(if single { SIDE } else { NAV_GAP }))
+            .child(head.mr(px(SIDE)))
             .child(
+                // 滚动条在窗口右边的空处；换组即换一个滚动的位置，从顶上看起
                 div()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(NAV_WIDTH))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .px(px(12.))
-                            .pt(px(14.))
-                            .border_r_1()
-                            .border_color(theme::hairline())
-                            .children(nav),
-                    )
-                    .child(
-                        div()
-                            .id("settings")
-                            .track_scroll(&self.scroll)
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .px(px(32.))
-                            .pt(px(8.))
-                            .pb(px(24.))
-                            .children(rows),
-                    ),
-            )
+                    .pr(px(SIDE))
+                    .pb(px(24.))
+                    .children(rows.into_iter().map(|row| {
+                        row.max_w(px(MAX_WIDTH))
+                            .border_t_1()
+                            .border_color(theme::rule())
+                    }))
+                    .overflow_y_scrollbar()
+                    .id(("settings-rows", self.section as usize)),
+            );
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .when(single, |settings| settings.flex_col())
+            .child(nav)
+            .child(page)
     }
 }
 
-/// 左边的一组：选中的底色略亮、字为正文色。
+/// 页面的标题。
+fn title(text: &'static str) -> Div {
+    div()
+        .text_size(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+/// 左边的一组：选中的按 [`widgets::lit`] 画（光在右边）、字为正文色。
 fn nav_item(
     id: impl Into<ElementId>,
     label: &'static str,
@@ -386,20 +441,24 @@ fn nav_item(
 ) -> Stateful<Div> {
     let item = div()
         .id(id)
-        .px(px(12.))
-        .py(px(8.))
-        .rounded(px(10.))
+        .h(px(38.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(px(widgets::CONTROL_RADIUS))
         .text_size(px(13.5))
         .cursor_pointer()
         .on_click(on_click)
         .child(label);
     if selected {
-        item.bg(theme::alpha(theme::text(), 0.08))
-            .text_color(theme::text())
-            .font_weight(FontWeight::SEMIBOLD)
+        widgets::lit(item, Toward::Right, theme::accent())
+            .text_color(theme::ink())
+            .font_weight(FontWeight::MEDIUM)
     } else {
-        item.text_color(theme::muted())
-            .hover(|style| style.text_color(theme::text()))
+        item.border_1()
+            .border_color(gpui_kit::transparent_black())
+            .text_color(theme::ink_2())
+            .hover(|style| style.text_color(theme::ink()))
     }
 }
 
@@ -412,12 +471,14 @@ fn mode_of(proxy: &Proxy) -> Mode {
     }
 }
 
-/// 一行：左边是名字与它管什么（`about`），右边是 `content`。
+/// 一行：左边是名字与它管什么（`about`），右边是 `content`；窄时 `content` 在名字下面。
 fn row(title: &'static str, about: Option<&'static str>, content: Div) -> Div {
     div()
         .flex()
-        .gap(px(24.))
-        .py(px(22.))
+        .flex_wrap()
+        .gap_x(px(32.))
+        .gap_y(px(14.))
+        .py(px(26.))
         .child(
             div()
                 .w(px(LABEL_WIDTH))
@@ -425,14 +486,14 @@ fn row(title: &'static str, about: Option<&'static str>, content: Div) -> Div {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .children(about.map(|about| {
                     div()
                         .text_size(px(12.))
-                        .line_height(px(ui::CAPTION_LINE))
-                        .text_color(theme::faint())
+                        .line_height(px(18.))
+                        .text_color(theme::ink_2())
                         .child(about)
                 })),
         )
-        .child(content.flex_1().min_w_0())
+        .child(content.flex_1().min_w(px(CONTENT_MIN)))
 }

@@ -1,5 +1,5 @@
 //! BT 任务下得慢、下不动时的逐项诊断：监听、路由器的端口映射、有没有节点从外面连进来、DHT、tracker、公共 tracker、
-//! 种子的人数与上传限速，每项一个结论与说明。这里只按查到的情况下结论，查由服务做（[`crate::Service::diagnose`]）。
+//! 种子的人数与上传限速，每项一个结论与说明。这里只按查到的情况下结论，查由服务做（[`crate::Handle::diagnose`]）。
 
 use std::num::NonZeroU32;
 
@@ -149,15 +149,15 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
             ProxyCheck::Silent(why) if why == crate::netcheck::RESTART_AFTER_FAKE_IP => check(
                 CheckItem::Listen,
                 CheckLevel::Bad,
-                format!(
-                    "BT 代理 {address} 是通的，但 BT 还用着之前解析到的 DHT 引导节点的假地址：重启 hs-dlx 后生效"
-                ),
+                format!("BT 代理 {address} 可用，但 DHT 引导节点的地址需要重新解析，请重启 Solen"),
             ),
-            ProxyCheck::Unreachable(why) | ProxyCheck::Refused(why) | ProxyCheck::Silent(why) => check(
-                CheckItem::Listen,
-                CheckLevel::Bad,
-                format!("BT 代理用不了：{why}"),
-            ),
+            ProxyCheck::Unreachable(why) | ProxyCheck::Refused(why) | ProxyCheck::Silent(why) => {
+                check(
+                    CheckItem::Listen,
+                    CheckLevel::Bad,
+                    format!("BT 代理不可用：{why}"),
+                )
+            }
             _ if !proxy.error.is_empty() => check(
                 CheckItem::Listen,
                 CheckLevel::Warn,
@@ -166,25 +166,23 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
             ProxyCheck::Usable => check(
                 CheckItem::Listen,
                 CheckLevel::Ok,
-                format!(
-                    "经 SOCKS5 代理 {address} 连节点、tracker 与 DHT：外面连不进来，只能主动去连别人"
-                ),
+                format!("使用 SOCKS5 代理 {address}，外部节点无法连入"),
             ),
             ProxyCheck::Direct | ProxyCheck::Unchecked | ProxyCheck::Checking => check(
                 CheckItem::Listen,
                 CheckLevel::Warn,
-                format!("在探 BT 代理 {address}"),
+                format!("正在检测 BT 代理 {address}"),
             ),
         });
         checks.push(check(
             CheckItem::PortMapping,
             CheckLevel::Ok,
-            "经代理时不映射端口".to_owned(),
+            "使用代理时不映射端口".to_owned(),
         ));
         checks.push(check(
             CheckItem::Incoming,
             CheckLevel::Ok,
-            "经代理时不接受外部连入".to_owned(),
+            "使用代理时不接受外部连入".to_owned(),
         ));
         return checks_after_connectivity(facts, checks);
     }
@@ -203,7 +201,7 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         check(
             CheckItem::Listen,
             CheckLevel::Bad,
-            format!("没在监听{why}：别人连不进来，只能主动去连别人"),
+            format!("未监听端口{why}，外部节点无法连入"),
         )
     });
     let listening = facts.listen_port > 0;
@@ -222,7 +220,7 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         _ if !listening => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
-            "没在监听，不请求路由器映射端口".to_owned(),
+            "未监听端口，无法映射".to_owned(),
         ),
         Some((via, port)) => check(
             CheckItem::PortMapping,
@@ -232,13 +230,13 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         None if errors.is_empty() => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
-            "路由器还没回应端口映射".to_owned(),
+            "路由器尚未响应端口映射".to_owned(),
         ),
         None => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
             format!(
-                "路由器没映射端口（{}）：在路由器上打开 UPnP，或把端口 {} 手动映射到这台电脑；不在路由器后面的不用管",
+                "路由器未映射端口（{}）。请在路由器上开启 UPnP，或把端口 {} 手动映射到此电脑",
                 errors.join("；"),
                 facts.listen_port
             ),
@@ -248,19 +246,19 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         check(
             CheckItem::Incoming,
             CheckLevel::Ok,
-            "有节点从外面连了进来".to_owned(),
+            "已有外部节点连入".to_owned(),
         )
     } else if !listening {
         check(
             CheckItem::Incoming,
             CheckLevel::Warn,
-            "没在监听，别人连不进来".to_owned(),
+            "未监听端口，外部节点无法连入".to_owned(),
         )
     } else {
         check(
             CheckItem::Incoming,
             CheckLevel::Warn,
-            "到现在还没有节点从外面连进来：可能在运营商内网（CGNAT）或被防火墙挡着，只能主动去连别人，能连上的会少很多"
+            "尚无外部节点连入，可能处于运营商内网（CGNAT）或被防火墙阻止，可连接的节点会减少"
                 .to_owned(),
         )
     });
@@ -274,7 +272,7 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
         (true, _) => check(
             CheckItem::Dht,
             CheckLevel::Ok,
-            "私有种子不用 DHT".to_owned(),
+            "私有种子不使用 DHT".to_owned(),
         ),
         // 第一项「BT 代理」报了问题（用不了、出过错、还在探）时原因与改法在那里
         (false, Some(0))
@@ -285,30 +283,29 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
             check(
                 CheckItem::Dht,
                 CheckLevel::Warn,
-                "DHT 里一个节点也没有：刚开始找要等一会儿；一直没有时原因与改法见第一项「BT 代理」".to_owned(),
+                "DHT 暂无节点，请稍候；长时间没有时，请查看第一项「BT 代理」".to_owned(),
             )
         }
         (false, Some(0)) if facts.proxy.is_some() => check(
             CheckItem::Dht,
             CheckLevel::Warn,
-            "DHT 里一个节点也没有：刚开始找要等一会儿；代理探着能用而一直没有时，到设置里做一次网络检测，看经代理的 DHT 与引导节点能不能解析"
-                .to_owned(),
+            "DHT 暂无节点，请稍候；长时间没有时，请在设置中运行网络检测".to_owned(),
         ),
         (false, Some(0)) => check(
             CheckItem::Dht,
             CheckLevel::Warn,
-            "DHT 里一个节点也没有：刚开始找要等一会儿；一直没有多半是网络挡了 UDP 或 DHT，只能靠 tracker 找节点"
+            "DHT 暂无节点，请稍候；长时间没有时，可能是网络限制了 UDP，只能通过 tracker 查找节点"
                 .to_owned(),
         ),
         (false, Some(nodes)) => check(
             CheckItem::Dht,
             CheckLevel::Ok,
-            format!("DHT 里有 {nodes} 个节点"),
+            format!("DHT 中有 {nodes} 个节点"),
         ),
         (false, None) => check(
             CheckItem::Dht,
             CheckLevel::Warn,
-            "没统计到 DHT 的节点数".to_owned(),
+            "未取得 DHT 的节点数".to_owned(),
         ),
     });
     let total = facts.trackers.len();
@@ -316,25 +313,25 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
         _ if total == 0 && facts.private => check(
             CheckItem::Trackers,
             CheckLevel::Bad,
-            "私有种子里没有 tracker：找不到节点".to_owned(),
+            "私有种子没有 tracker，无法查找节点".to_owned(),
         ),
         _ if total == 0 => match &facts.public {
             Public::Added(added) if !added.is_empty() => check(
                 CheckItem::Trackers,
                 CheckLevel::Ok,
-                "种子里没有 tracker，靠 DHT 与补的公共 tracker 找节点".to_owned(),
+                "种子没有 tracker，通过 DHT 与公共 tracker 查找节点".to_owned(),
             ),
             _ => check(
                 CheckItem::Trackers,
                 CheckLevel::Warn,
-                "种子里没有 tracker，公共 tracker 也还没补上：只靠 DHT 找节点".to_owned(),
+                "种子没有 tracker，公共 tracker 尚未添加，仅通过 DHT 查找节点".to_owned(),
             ),
         },
         // 一层里找到一个能用的就不再挨个试同层别的，回应了的往往每层只有一个
         Responses::Working(working) => check(
             CheckItem::Trackers,
             CheckLevel::Ok,
-            format!("种子里的 tracker 正常（{working} 个回应了）"),
+            format!("种子的 tracker 正常（{working} 个已响应）"),
         ),
         Responses::AllFailed(why) => check(
             CheckItem::Trackers,
@@ -343,51 +340,49 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
             } else {
                 CheckLevel::Warn
             },
-            format!("种子里的 {total} 个 tracker 都连不上{why}"),
+            format!("种子的 {total} 个 tracker 均无法连接{why}"),
         ),
         Responses::SomeFailed(failed, why) => check(
             CheckItem::Trackers,
             CheckLevel::Warn,
-            format!("种子里的 {failed} 个 tracker 连不上{why}，其余的还没回应"),
+            format!("种子的 {failed} 个 tracker 无法连接{why}，其余尚未响应"),
         ),
         Responses::Pending => check(
             CheckItem::Trackers,
             CheckLevel::Warn,
-            format!("种子里的 {total} 个 tracker 还没回应"),
+            format!("种子的 {total} 个 tracker 尚未响应"),
         ),
     });
     checks.push(match &facts.public {
         _ if facts.private => check(
             CheckItem::PublicTrackers,
             CheckLevel::Ok,
-            "私有种子不补公共 tracker".to_owned(),
+            "私有种子不添加公共 tracker".to_owned(),
         ),
         Public::Off => check(
             CheckItem::PublicTrackers,
             CheckLevel::Ok,
-            "不补公共 tracker".to_owned(),
+            "不添加公共 tracker".to_owned(),
         ),
         Public::Fetching => check(
             CheckItem::PublicTrackers,
             CheckLevel::Warn,
-            "公共 tracker 列表还在取".to_owned(),
+            "正在获取公共 tracker 列表".to_owned(),
         ),
         Public::Failed(why) => check(
             CheckItem::PublicTrackers,
             CheckLevel::Warn,
-            format!(
-                "公共 tracker 列表没取到（{why}）：隔一阵再取；取到之前只靠种子里的 tracker 与 DHT 找节点，可检查设置里的「代理」"
-            ),
+            format!("公共 tracker 列表获取失败（{why}），稍后重试；可检查设置中的「代理」"),
         ),
         Public::Covered => check(
             CheckItem::PublicTrackers,
             CheckLevel::Ok,
-            "公共 tracker 都已在种子自己的 tracker 里".to_owned(),
+            "公共 tracker 已包含在种子中".to_owned(),
         ),
         Public::Added(added) if added.is_empty() => check(
             CheckItem::PublicTrackers,
             CheckLevel::Warn,
-            "公共 tracker 列表取到了，还没补上".to_owned(),
+            "公共 tracker 列表已获取，尚未添加".to_owned(),
         ),
         Public::Added(added) => {
             let total = added.len();
@@ -395,37 +390,39 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
                 Responses::Working(working) => check(
                     CheckItem::PublicTrackers,
                     CheckLevel::Ok,
-                    format!("补了 {total} 个公共 tracker，{working} 个回应了"),
+                    format!("已添加 {total} 个公共 tracker，{working} 个已响应"),
                 ),
                 Responses::AllFailed(why) => check(
                     CheckItem::PublicTrackers,
                     CheckLevel::Warn,
-                    format!("补的 {total} 个公共 tracker 都连不上{why}"),
+                    format!("已添加的 {total} 个公共 tracker 均无法连接{why}"),
                 ),
                 Responses::SomeFailed(failed, why) => check(
                     CheckItem::PublicTrackers,
                     CheckLevel::Warn,
-                    format!("补了 {total} 个公共 tracker，{failed} 个连不上{why}，其余的还没回应"),
+                    format!(
+                        "已添加 {total} 个公共 tracker，{failed} 个无法连接{why}，其余尚未响应"
+                    ),
                 ),
                 Responses::Pending => check(
                     CheckItem::PublicTrackers,
                     CheckLevel::Warn,
-                    format!("补了 {total} 个公共 tracker，都还没回应"),
+                    format!("已添加 {total} 个公共 tracker，尚未响应"),
                 ),
             }
         }
     });
     let counted = |seeds: u32, leechers: Option<u32>| {
         format!(
-            "tracker 报做种 {seeds} 人{}",
-            leechers.map_or_else(String::new, |n| format!("、在下 {n} 人"))
+            "tracker 显示 {seeds} 人做种{}",
+            leechers.map_or_else(String::new, |n| format!("、{n} 人下载"))
         )
     };
     checks.push(match (facts.seeding, facts.seeds, facts.leechers) {
         (true, _, Some(0)) => check(
             CheckItem::Swarm,
             CheckLevel::Ok,
-            "tracker 报现在没人在下：暂时没人要你传".to_owned(),
+            "tracker 显示无人下载，暂时不会上传".to_owned(),
         ),
         (true, Some(seeds), leechers) => {
             check(CheckItem::Swarm, CheckLevel::Ok, counted(seeds, leechers))
@@ -433,27 +430,24 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
         (true, None, _) => check(
             CheckItem::Swarm,
             CheckLevel::Ok,
-            "tracker 没报人数".to_owned(),
+            "tracker 未提供人数".to_owned(),
         ),
         (false, Some(0), Some(0)) if facts.peers > 0 => check(
             CheckItem::Swarm,
             CheckLevel::Warn,
-            format!(
-                "tracker 报没人，可连着 {} 个节点：多半是 tracker 不统计这个种子",
-                facts.peers
-            ),
+            format!("tracker 显示 0 人，已连接 {} 个节点", facts.peers),
         ),
         (false, Some(0), Some(0)) => check(
             CheckItem::Swarm,
             CheckLevel::Bad,
-            "tracker 报现在没人有这个种子".to_owned(),
+            "tracker 显示无人提供该种子".to_owned(),
         ),
         (false, Some(0), leechers) => check(
             CheckItem::Swarm,
             CheckLevel::Warn,
             format!(
-                "tracker 报现在没人做种{}：能不能下完要看在下的人凑不凑得齐",
-                leechers.map_or_else(String::new, |n| format!("（在下的 {n} 人）"))
+                "tracker 显示无人做种{}，可能无法完整下载",
+                leechers.map_or_else(String::new, |n| format!("（{n} 人下载）"))
             ),
         ),
         (false, Some(seeds), leechers) => {
@@ -466,7 +460,7 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
             } else {
                 CheckLevel::Warn
             },
-            format!("tracker 没报人数，连着 {} 个节点", facts.peers),
+            format!("tracker 未提供人数，已连接 {} 个节点", facts.peers),
         ),
     });
     checks.push(match facts.upload_limit {
@@ -548,8 +542,8 @@ mod tests {
                 .unwrap()
                 .text
         };
-        assert!(text(&facts, CheckItem::PortMapping).contains("没在监听"));
-        assert!(text(&facts, CheckItem::Incoming).contains("没在监听"));
+        assert!(text(&facts, CheckItem::PortMapping).contains("未监听端口"));
+        assert!(text(&facts, CheckItem::Incoming).contains("未监听端口"));
         let mut facts = healthy();
         facts.upnp_port = 0;
         facts.upnp_error = "no router".into();
@@ -592,13 +586,14 @@ mod tests {
         facts.public = Public::Added(vec![tracker(true), tracker(true)]);
         assert_eq!(level(&facts, CheckItem::PublicTrackers), CheckLevel::Warn);
         assert!(
-            text(&facts, CheckItem::PublicTrackers).starts_with("补的 2 个公共 tracker 都连不上")
+            text(&facts, CheckItem::PublicTrackers)
+                .starts_with("已添加的 2 个公共 tracker 均无法连接")
         );
         facts.trackers = vec![tracker(true), tracker(false)];
         assert_eq!(level(&facts, CheckItem::Trackers), CheckLevel::Warn);
-        assert!(text(&facts, CheckItem::Trackers).contains("其余的还没回应"));
+        assert!(text(&facts, CheckItem::Trackers).contains("其余尚未响应"));
         facts.trackers = vec![tracker(false)];
-        assert!(text(&facts, CheckItem::Trackers).contains("还没回应"));
+        assert!(text(&facts, CheckItem::Trackers).contains("尚未响应"));
         // 经代理：不接受连入、不映射端口不算问题；代理用不了、出过错时报在第一项
         let mut facts = healthy();
         facts.proxy = Some(ProxyFact {

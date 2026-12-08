@@ -1,0 +1,28 @@
+[package]
+name = "solen-control"
+version.workspace = true
+description = "Local control protocol of the Solen desktop app: JSON-RPC 2.0 over WebSocket on 127.0.0.1, on top of the application layer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axum = { workspace = true, features = ["ws"] }
+futures-util.workspace = true
+getrandom.workspace = true
+solen-app = { path = "../app" }
+hs-m3u8-core.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+# 测试的客户端，与 axum 用的同一版
+tokio-tungstenite = "0.29.0"
+
+[lints]
+workspace = true

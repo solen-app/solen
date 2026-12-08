@@ -6,7 +6,7 @@ libpython 动态库，与链了 Berkeley DB、按 Sleepycat 许可证分发的 `
 third_party/runtime/dist/，桌面应用的 build.rs 把它们编进程序。
 
 只备本机（rustc 的 host）这个目标：应用在各平台上各自构建。dist 里另有 bundle.env（目标、各项的 id、可执行文件与
-Python 的 ABI，给 build.rs）与本脚本的副本 .hs-dlx-runtime（`--present` 与 build.rs 据此判断 dist 是不是这份脚本备的）。
+Python 的 ABI，给 build.rs）与本脚本的副本 .solen-runtime（`--present` 与 build.rs 据此判断 dist 是不是这份脚本备的）。
 裁剪的每一条都要在本目标上匹配到东西，匹配不到（换了版本、包的结构变了）即失败：许可证要求裁掉的（`_dbm`）不能
 悄悄留下。下载放在 third_party/runtime/build/，核对过的留着复用。随带的许可证原文在
 third_party/runtime/licenses/（换版本时一并核对）。
@@ -28,7 +28,7 @@ import zstandard
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "third_party/runtime/build"
 DIST = ROOT / "third_party/runtime/dist"
-MARKER = DIST / ".hs-dlx-runtime"
+MARKER = DIST / ".solen-runtime"
 
 # python-build-standalone 的发布（2026-11-10）与其中的 CPython 版本
 PYTHON_RELEASE = "20261110"
@@ -161,7 +161,7 @@ def sha256(data: bytes) -> str:
 
 def download(url: str) -> bytes:
     """取 `url` 的内容，断了重来，至多 `ATTEMPTS` 次；都没成时抛最后一次的错误。"""
-    request = urllib.request.Request(url, headers={"User-Agent": "hs-dlx-build"})
+    request = urllib.request.Request(url, headers={"User-Agent": "solen-build"})
     for attempt in range(1, ATTEMPTS):
         try:
             with urllib.request.urlopen(request, timeout=120) as response:

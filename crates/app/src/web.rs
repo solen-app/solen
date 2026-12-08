@@ -1,7 +1,7 @@
-//! 网页视频（yt-dlp 解析出的）的画质选项：每档清晰度挑一个视频、配一条音轨，另有只要音频的；每一路定下由谁下载。
+//! 网页视频（插件解析出的）的画质选项：每档清晰度挑一个视频、配一条音轨，另有只要音频的；每一路定下由谁下载。
 
-use hs_dlx_ytdlp::{Channel, Format, FormatKey, Info, Protocol, Size, Track};
 use hs_m3u8_core::Url;
+use solen_plugin::{DownloadBy, Format, FormatKey, Media, Protocol, Size, Track};
 
 /// 视频的编码。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,7 +10,7 @@ pub enum VideoCodec {
     Hevc,
     Vp9,
     Av1,
-    /// 其余，yt-dlp 的写法
+    /// 其余，插件给的写法
     Other(String),
     /// 网站没说
     Unknown,
@@ -85,27 +85,34 @@ impl AudioCodec {
 pub enum Route {
     /// 自己的引擎：http(s) 文件走分段下载，HLS 走 HLS 引擎
     Own,
-    /// 交回 yt-dlp 自己下：要模拟浏览器 TLS 指纹的、可能有 DRM 的（yt-dlp 会试）、地址不是 http(s) 的（如解析器只给了
-    /// 播放列表内容时的 `data:` 地址）、HLS 要另给密钥或参数的（见 [`Format::hls_extras`]）、DASH 分片与其余 yt-dlp
-    /// 能下而我们没有引擎的协议
-    YtDlp,
+    /// 交回插件 `download` 操作下载：插件声明 `download: "plugin"` 的（如需要模拟浏览器 TLS 指纹、DASH 分片、内联密钥等）
+    Plugin,
     /// 这一版下不了：原因
     Unsupported(&'static str),
 }
 
-/// 格式 `format` 由谁下载（确定有 DRM 的格式 yt-dlp 已滤掉，不在这里）。
+/// 格式 `format` 由谁下载（确定受 DRM 保护的格式插件已滤掉，不在这里）。
+///
+/// 显式标有 `download: "plugin"` 的交回插件 `download` 操作；其余（`download: "auto"`）将地址为 `http(s)` 的 `http` 与
+/// `hls` 交由应用自身引擎（`hooks`、`segment_query`、`key_query` 仅对 `hls` 生效），未标 `"plugin"` 的其他协议一律视为不支持。
 pub fn route(format: &Format) -> Route {
-    if format.drm_maybe {
-        return Route::YtDlp;
+    if format.download == DownloadBy::Plugin {
+        return Route::Plugin;
     }
+    if !web_address(&format.url) {
+        return Route::Unsupported("下载地址不是 HTTP 或 HTTPS");
+    }
+    let has_hls_extras =
+        !format.hooks.is_empty() || format.segment_query.is_some() || format.key_query.is_some();
     match &format.protocol {
-        Protocol::Other(protocol) if protocol.starts_with("rtmp") => {
-            Route::Unsupported("RTMP 这一版还不支持")
-        }
-        _ if format.impersonate || !web_address(&format.url) => Route::YtDlp,
+        Protocol::Hls => Route::Own,
+        Protocol::Http if has_hls_extras => Route::Unsupported("仅 HLS 格式支持回调或附加分片参数"),
         Protocol::Http => Route::Own,
-        Protocol::Hls if !format.hls_extras => Route::Own,
-        _ => Route::YtDlp,
+        Protocol::Dash => Route::Unsupported("暂不支持直接下载 DASH"),
+        Protocol::Other(protocol) if protocol.starts_with("rtmp") => {
+            Route::Unsupported("暂不支持 RTMP")
+        }
+        Protocol::Other(_) => Route::Unsupported("暂不支持该传输协议"),
     }
 }
 
@@ -114,7 +121,7 @@ fn web_address(url: &str) -> bool {
     Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-/// 输出的容器：两路时合并成它，一路时转封装成它（交回 yt-dlp 下的 HLS 写出的是各分片接起来的）或保持原样。
+/// 输出的容器：两路时合并成它，一路时转封装成它（交回插件下的 HLS 写出的是各分片接起来的）或保持原样。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
     Mp4,
@@ -153,11 +160,11 @@ pub enum Preference {
     Quality,
 }
 
-/// `info` 的画质选项：每档清晰度一个（高的在前），最后是只要音频的（有可单独下的音频时）。没有能下的格式时为空。
+/// `media` 的画质选项：每档清晰度一个（高的在前），最后是只要音频的（有可单独下的音频时）。没有能下的格式时为空。
 /// 要合并的（只有视频的格式配上另一条音轨）两路的编码都要是合并认得的（见 [`VideoCodec`]、[`AudioCodec`] 里有名字的），
 /// 认不出的不拿来合并：两路都下完了才会在合并时失败。
-pub fn choices(info: &Info, preference: Preference) -> Vec<Choice> {
-    let usable: Vec<&Format> = info
+pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
+    let usable: Vec<&Format> = media
         .formats
         .iter()
         .filter(|format| !matches!(route(format), Route::Unsupported(_)))
@@ -217,62 +224,61 @@ pub fn choices(info: &Info, preference: Preference) -> Vec<Choice> {
     found
 }
 
-/// 解不出 JavaScript 挑战（[`Info::challenge_failed`]）、没有能下的格式时，换新的 yt-dlp 为什么没换成。
+/// 插件给出不全的媒体（[`Media::incomplete`]：网站改版、播放器的验证没过）、没有能下的格式时，换插件的新版为什么没
+/// 换成。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Freshness {
-    /// 在用的不比渠道上最新的旧（查过，或刚换上最新的仍解不出）；`.0` 为在用的构建出自哪个渠道（见
-    /// [`Channel::of`]），不是设置里的
-    Latest(Channel),
-    /// 渠道上最新的是用户换回时换下的（见 [`hs_dlx_ytdlp::Installed::skipped`]）：不自动装它
+    /// 在用的已是插件渠道上的最新版（查过，或刚换上最新的仍不全）：渠道名
+    Latest(String),
+    /// 渠道上最新的是用户换回上一版时换下的：自动更新不装它
     Skipped(String),
+    /// 渠道上最新的多出了权限或新出现了重合主机：要用户确认后更新
+    Confirm(String),
     /// 查不了或没换成：原因
     Unknown(String),
 }
 
-/// [`choices`] 为空时的原因：解不出 JavaScript 挑战时按换新的 yt-dlp 的结果 `freshness` 说怎么办；有的格式有 DRM 时说
-/// DRM；有这一版下不了的协议时列出；都不是时为 yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）。解不出挑战与最后
-/// 一种带上 yt-dlp 的警告（网站不给的原因多写在里面，如要登录、要验证不是机器人）。
-pub fn no_choice_reason(info: &Info, freshness: Option<&Freshness>) -> String {
+/// [`choices`] 为空时的原因：解不出挑战（`incomplete`）时按换新的结果 `freshness` 说怎么办；有的格式有 DRM 时说
+/// DRM；有这一版下不了的协议时列出；都不是时说明返回的格式中没有视频或音频。带诊断警告时一并附上。
+pub fn no_choice_reason(media: &Media, freshness: Option<&Freshness>) -> String {
     let warnings = |said: &str| {
-        if info.warnings.is_empty() {
+        if media.warnings.is_empty() {
             said.to_owned()
         } else {
-            format!("{said}。yt-dlp 的警告：{}", info.warnings.join("；"))
+            format!("{said}。插件警告：{}", media.warnings.join("；"))
         }
     };
-    if info.challenge_failed {
-        let unsolved = "yt-dlp 解不出网站播放器的 JavaScript 挑战，拿不到视频地址";
+    if media.incomplete {
+        let unsolved = "无法通过网站播放器的验证，未取得视频地址";
         return warnings(&match freshness {
-            Some(Freshness::Latest(Channel::Stable)) => format!(
-                "{unsolved}；在用的已是最新的稳定版 yt-dlp，多为网站刚换了播放器、yt-dlp 还没跟上：可在设置「网页视频」里换到每日构建（修复最先到那里），或过一阵再试"
+            Some(Freshness::Latest(channel)) => format!(
+                "{unsolved}；插件已是「{channel}」渠道上的最新版本，可切换到更新更快的渠道，或稍后重试"
             ),
-            Some(Freshness::Latest(Channel::Nightly)) => format!(
-                "{unsolved}；在用的已是最新的每日构建，多为网站刚换了播放器、yt-dlp 还没跟上：过一阵再试（有新构建时会自动换上）"
-            ),
-            Some(Freshness::Skipped(version)) => format!(
-                "{unsolved}；有新版 {version}，它是之前换回时换下的，没有自动装：到设置「网页视频」里更新到它再试"
-            ),
-            Some(Freshness::Unknown(why)) => format!(
-                "{unsolved}；换新的 yt-dlp 没成（{why}）：到设置「网页视频」里查新版、更新后再试"
-            ),
-            None => format!("{unsolved}：到设置「网页视频」里查新版、更新后再试"),
+            Some(Freshness::Skipped(version)) | Some(Freshness::Confirm(version)) => {
+                format!("{unsolved}；请将插件更新到 {version} 后重试")
+            }
+            Some(Freshness::Unknown(why)) => {
+                format!("{unsolved}；插件未能更新（{why}），请检查插件更新后重试")
+            }
+            None => format!("{unsolved}，请检查插件更新后重试"),
         });
     }
-    if info.has_drm {
-        return "有的格式有 DRM，其余的协议不支持".to_owned();
+    if media.has_drm {
+        return "部分格式有 DRM 保护，其余格式的协议不支持".to_owned();
     }
-    let unsupported: std::collections::BTreeSet<&str> = info
+    let unsupported: std::collections::BTreeSet<&str> = media
         .formats
         .iter()
+        .filter(|format| format.video.maybe() || format.audio.maybe())
         .filter_map(|format| match route(format) {
             Route::Unsupported(reason) => Some(reason),
-            Route::Own | Route::YtDlp => None,
+            Route::Own | Route::Plugin => None,
         })
         .collect();
     if !unsupported.is_empty() {
         return unsupported.into_iter().collect::<Vec<_>>().join("；");
     }
-    warnings("yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）")
+    warnings("解析返回的格式中没有视频或音频")
 }
 
 /// 合并收不收 `format` 下到的文件：合并只收 MP4（含 M4A）、Matroska（含 WebM）、TS 与裸 AAC、MP3。HLS 与 DASH 下到的
@@ -290,7 +296,7 @@ fn mergeable(format: &Format) -> bool {
     }
 }
 
-/// 同一档清晰度里比较视频的分数：自己下的先于交回 yt-dlp 的；兼容优先时 H.264、SDR 在前；再比帧率与码率。
+/// 同一档清晰度里比较视频的分数：自己下的先于交回插件的；兼容优先时 H.264、SDR 在前；再比帧率与码率。
 fn video_rank(format: &Format, preference: Preference) -> f64 {
     let own = if route(format) == Route::Own {
         1e12
@@ -322,7 +328,7 @@ fn video_rank(format: &Format, preference: Preference) -> f64 {
 }
 
 /// 配给 `video` 编码的音频（`video` 为 None 时为只要音频的选项）：本来的语言在前；配 H.264、HEVC 或只要音频时 AAC 在前
-/// （MP4 与各平台的播放器都认），配 VP9、AV1 时 Opus 在前（同码率下音质好）；自己下的先于交回 yt-dlp 的；再比码率。
+/// （MP4 与各平台的播放器都认），配 VP9、AV1 时 Opus 在前（同码率下音质好）；自己下的先于交回插件的；再比码率。
 fn best_audio<'a>(audio: &[&'a Format], video: Option<&VideoCodec>) -> Option<&'a Format> {
     let wants_aac = !matches!(video, Some(VideoCodec::Vp9 | VideoCodec::Av1));
     let rank = |format: &Format| {
@@ -378,8 +384,8 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
                 (Container::Matroska, "mkv".to_owned())
             }
         }
-        // HLS 下完的内容随下载方式不同：自己的引擎写 MP4，交回 yt-dlp 的是各分片接起来的（多为 TS）；下载方式每次运行
-        // 按重新解析的结果定，建任务时定不下来，所以一律转封装成 MP4（yt-dlp 给 HLS 的扩展名可能是 `m3u8`）
+        // HLS 下完的内容随下载方式不同：自己的引擎写 MP4，交回插件的是各分片接起来的（多为 TS）；下载方式每次运行
+        // 按重新解析的结果定，建任务时定不下来，所以一律转封装成 MP4（插件给 HLS 的扩展名可能是 `m3u8`）
         None if main.protocol == Protocol::Hls => (Container::Mp4, "mp4".to_owned()),
         None => (
             Container::Original,
@@ -409,7 +415,7 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
 
 #[cfg(test)]
 mod tests {
-    use hs_dlx_ytdlp::Live;
+    use solen_plugin::Live;
 
     use super::*;
 
@@ -448,33 +454,31 @@ mod tests {
             cookie: None,
             chunk_size: None,
             available_at: None,
-            drm_maybe: false,
-            impersonate: false,
-            hls_extras: false,
+            download: DownloadBy::Auto,
+            hooks: Vec::new(),
+            segment_query: None,
+            key_query: None,
         }
     }
 
-    fn info(formats: Vec<Format>) -> Info {
-        Info {
-            extractor: "Youtube".to_owned(),
+    fn info(formats: Vec<Format>) -> Media {
+        Media {
+            source: "Youtube".to_owned(),
             id: "x".to_owned(),
             title: "t".to_owned(),
-            page: None,
+            page_url: None,
             duration: Some(60.0),
             thumbnail: None,
             live: Live::No,
             uploader: None,
             formats,
             has_drm: false,
-            entries: None,
             warnings: Vec::new(),
-            challenge_failed: false,
-            site_cookies: Vec::new(),
+            incomplete: false,
+            cookies: Vec::new(),
         }
     }
 
-    /// 只有预览图（没有视频也没有音频）时说明这一点并带上 yt-dlp 的警告；解不出 JavaScript 挑战时叫人更新 yt-dlp；有 RTMP
-    /// 的说 RTMP；有 DRM 的说 DRM。
     #[test]
     fn the_reason_for_no_choice_names_what_was_missing() {
         let mut storyboard = format("sb0", Some("none"), Some("none"), Some(45), 0.0);
@@ -484,47 +488,45 @@ mod tests {
         assert!(choices(&images, Preference::Compatible).is_empty());
         assert_eq!(
             no_choice_reason(&images, None),
-            "yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）"
+            "解析返回的格式中没有视频或音频"
         );
         images.warnings = vec!["Only images are available for download".to_owned()];
         assert_eq!(
             no_choice_reason(&images, None),
-            "yt-dlp 给出的格式里没有视频也没有音频（如只有预览图）。yt-dlp 的警告：Only images are available for download"
+            "解析返回的格式中没有视频或音频。插件警告：Only images are available for download"
         );
 
         let mut rtmp = format("r", Some("avc1"), Some("mp4a.40.2"), Some(720), 1.0);
         rtmp.protocol = Protocol::Other("rtmp".to_owned());
         let streamed = info(vec![rtmp]);
         assert!(choices(&streamed, Preference::Compatible).is_empty());
-        assert_eq!(no_choice_reason(&streamed, None), "RTMP 这一版还不支持");
+        assert_eq!(no_choice_reason(&streamed, None), "暂不支持 RTMP");
 
         let mut unsolved = info(Vec::new());
-        unsolved.challenge_failed = true;
+        unsolved.incomplete = true;
         unsolved.warnings = vec!["n challenge solving failed".to_owned()];
-        let latest = no_choice_reason(&unsolved, Some(&Freshness::Latest(Channel::Stable)));
-        assert!(latest.contains("换到每日构建"), "{latest}");
-        let nightly = no_choice_reason(&unsolved, Some(&Freshness::Latest(Channel::Nightly)));
-        assert!(!nightly.contains("换到每日构建"), "{nightly}");
+        let latest = no_choice_reason(&unsolved, Some(&Freshness::Latest("stable".to_owned())));
+        assert!(latest.contains("「stable」渠道上的最新版本"), "{latest}");
         assert!(
-            latest.ends_with("yt-dlp 的警告：n challenge solving failed"),
+            latest.ends_with("插件警告：n challenge solving failed"),
             "{latest}"
         );
         let skipped = no_choice_reason(
             &unsolved,
             Some(&Freshness::Skipped("2026.11.23".to_owned())),
         );
-        assert!(skipped.contains("有新版 2026.11.23"), "{skipped}");
+        assert!(skipped.contains("更新到 2026.11.23"), "{skipped}");
         let unknown = no_choice_reason(
             &unsolved,
-            Some(&Freshness::Unknown("连不上 PyPI".to_owned())),
+            Some(&Freshness::Unknown("连不上 GitHub".to_owned())),
         );
-        assert!(unknown.contains("（连不上 PyPI）"), "{unknown}");
+        assert!(unknown.contains("（连不上 GitHub）"), "{unknown}");
 
         let mut locked = info(Vec::new());
         locked.has_drm = true;
         assert_eq!(
             no_choice_reason(&locked, None),
-            "有的格式有 DRM，其余的协议不支持"
+            "部分格式有 DRM 保护，其余格式的协议不支持"
         );
     }
 
@@ -628,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_follow_protocol_possible_drm_impersonation_and_hls_extras() {
+    fn routes_follow_protocol_download_by_hooks_and_queries() {
         let mut own = format("a", Some("avc1"), Some("none"), Some(720), 1.0);
         assert_eq!(route(&own), Route::Own);
         own.protocol = Protocol::Hls;
@@ -638,17 +640,20 @@ mod tests {
             choices(&info(vec![own.clone()]), Preference::Compatible)[0].container,
             Container::Mp4
         );
-        own.impersonate = true;
-        assert_eq!(route(&own), Route::YtDlp);
-        own.impersonate = false;
-        own.hls_extras = true;
-        assert_eq!(route(&own), Route::YtDlp);
-        own.hls_extras = false;
+        own.download = DownloadBy::Plugin;
+        assert_eq!(route(&own), Route::Plugin);
+        own.download = DownloadBy::Auto;
+        own.segment_query = Some("token=1".to_owned());
+        assert_eq!(route(&own), Route::Own);
+        own.protocol = Protocol::Http;
+        assert!(matches!(route(&own), Route::Unsupported(_)));
+        own.protocol = Protocol::Hls;
+        own.segment_query = None;
         own.url = "data:application/x-mpegurl;base64,I0VYVE0zVQ==".to_owned();
-        assert_eq!(route(&own), Route::YtDlp);
+        assert!(matches!(route(&own), Route::Unsupported(_)));
         own.url = "https://e.test/v".to_owned();
         own.protocol = Protocol::Dash;
-        assert_eq!(route(&own), Route::YtDlp);
+        assert!(matches!(route(&own), Route::Unsupported(_)));
         own.protocol = Protocol::Other("rtmp".to_owned());
         assert!(matches!(route(&own), Route::Unsupported(_)));
         // 只有下不了的格式时没有选项
@@ -656,9 +661,6 @@ mod tests {
             choices(&info(vec![own.clone()]), Preference::Compatible),
             []
         );
-        own.protocol = Protocol::Http;
-        own.drm_maybe = true;
-        assert_eq!(route(&own), Route::YtDlp);
     }
 
     #[test]
@@ -696,6 +698,7 @@ mod tests {
     fn a_vorbis_pairing_goes_into_matroska_and_own_routes_win() {
         let mut slow = format("dash", Some("avc1"), Some("none"), Some(480), 9000.0);
         slow.protocol = Protocol::Dash;
+        slow.download = DownloadBy::Plugin;
         let fast = format("http", Some("avc1"), Some("none"), Some(480), 100.0);
         let vorbis = format("v", Some("none"), Some("vorbis"), None, 128.0);
         let found = choices(&info(vec![slow, fast, vorbis]), Preference::Quality);

@@ -582,6 +582,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -600,8 +601,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -680,6 +683,15 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec 0.8.0",
+]
+
+[[package]]
+name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
@@ -695,6 +707,12 @@ checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
 dependencies = [
  "bit-vec 0.10.2",
 ]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bit-vec"
@@ -1579,6 +1597,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
 name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2006,6 +2030,17 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
 
 [[package]]
 name = "fastrand"
@@ -3532,161 +3567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hs-dlx"
-version = "0.5.1"
-dependencies = [
- "dirs 7.0.0",
- "embed-resource",
- "fs4",
- "gpui-kit",
- "hs-dlx-app",
- "hs-dlx-instance",
- "hs-dlx-macos",
- "hs-dlx-relay",
- "hs-dlx-scene",
- "hs-dlx-webview",
- "hs-m3u8-core",
- "image",
- "jiff",
- "percent-encoding",
- "psl",
- "serde",
- "serde_json",
- "tokio",
- "tray-icon",
- "url",
- "wry",
-]
-
-[[package]]
-name = "hs-dlx-app"
-version = "0.5.1"
-dependencies = [
- "axum",
- "base64 0.23.1",
- "hs-dlx-cloud",
- "hs-dlx-torrent",
- "hs-dlx-ytdlp",
- "hs-m3u8-core",
- "icu_normalizer",
- "minisign-verify",
- "percent-encoding",
- "psl",
- "rusqlite",
- "same-file",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "hs-dlx-cloud"
-version = "0.5.1"
-dependencies = [
- "axum",
- "getrandom 0.4.3",
- "hs-m3u8-core",
- "md-5 0.11.0",
- "serde",
- "serde_json",
- "sha1",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "hs-dlx-instance"
-version = "0.5.1"
-dependencies = [
- "dirs 7.0.0",
- "getrandom 0.4.3",
- "interprocess",
- "thiserror 2.0.21",
- "tokio",
- "widestring",
-]
-
-[[package]]
-name = "hs-dlx-macos"
-version = "0.5.1"
-dependencies = [
- "objc2 0.6.5",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "hs-dlx-relay"
-version = "0.5.1"
-dependencies = [
- "base64 0.23.1",
- "percent-encoding",
- "rustls",
- "rustls-platform-verifier",
- "tokio",
- "tokio-rustls",
- "tokio-socks",
- "url",
-]
-
-[[package]]
-name = "hs-dlx-scene"
-version = "0.5.1"
-dependencies = [
- "image",
- "pollster 1.0.1",
- "thiserror 2.0.21",
- "wgpu",
-]
-
-[[package]]
-name = "hs-dlx-torrent"
-version = "0.5.1"
-dependencies = [
- "cxx",
- "cxx-build",
-]
-
-[[package]]
-name = "hs-dlx-webview"
-version = "0.5.1"
-dependencies = [
- "block2 0.6.2",
- "gpui-kit",
- "gtk",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "objc2-web-kit",
- "soup3",
- "tokio",
- "url",
- "webkit2gtk",
- "webview2-com",
- "windows 0.62.2",
- "wry",
-]
-
-[[package]]
-name = "hs-dlx-ytdlp"
-version = "0.5.1"
-dependencies = [
- "axum",
- "dirs 7.0.0",
- "hs-m3u8-core",
- "psl",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tar",
- "thiserror 2.0.21",
- "tokio",
- "zip",
-]
-
-[[package]]
 name = "hs-m3u8-core"
 version = "1.0.0"
 source = "git+https://github.com/x-haose/hs-m3u8?rev=08046bb758128e20426db14ef8a884a2f9864697#08046bb758128e20426db14ef8a884a2f9864697"
@@ -4539,6 +4419,17 @@ dependencies = [
  "euclid",
  "polycool",
  "smallvec",
+]
+
+[[package]]
+name = "landlock"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03795bb5dba9d001e861618f7301289e3ad0bb146d0a8192ff5fd8b06d069087"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6068,9 +5959,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -7326,10 +7217,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap",
  "itoa",
  "memchr",
@@ -7397,6 +7289,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4eceb519ec34d8290aaf6e46f435102f2bfa63f22b05a144fb16ab266d3b198"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -7600,6 +7503,201 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "solen"
+version = "0.6.0"
+dependencies = [
+ "dirs 7.0.0",
+ "embed-resource",
+ "fs4",
+ "gpui-kit",
+ "hs-m3u8-core",
+ "image",
+ "jiff",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "solen-app",
+ "solen-control",
+ "solen-instance",
+ "solen-macos",
+ "solen-relay",
+ "solen-scene",
+ "solen-webview",
+ "tokio",
+ "tray-icon",
+ "url",
+ "wry",
+]
+
+[[package]]
+name = "solen-app"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "hs-m3u8-core",
+ "icu_normalizer",
+ "libc",
+ "minisign-verify",
+ "percent-encoding",
+ "psl",
+ "rusqlite",
+ "same-file",
+ "serde",
+ "serde_json",
+ "solen-cloud",
+ "solen-plugin",
+ "solen-torrent",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "solen-cloud"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "getrandom 0.4.3",
+ "hs-m3u8-core",
+ "md-5 0.11.0",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "solen-control"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hs-m3u8-core",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "solen-app",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "solen-fuzz"
+version = "0.6.0"
+dependencies = [
+ "libfuzzer-sys",
+ "solen-app",
+ "solen-control",
+]
+
+[[package]]
+name = "solen-instance"
+version = "0.6.0"
+dependencies = [
+ "dirs 7.0.0",
+ "getrandom 0.4.3",
+ "interprocess",
+ "thiserror 2.0.21",
+ "tokio",
+ "widestring",
+]
+
+[[package]]
+name = "solen-macos"
+version = "0.6.0"
+dependencies = [
+ "objc2 0.6.5",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solen-plugin"
+version = "0.6.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "fancy-regex",
+ "psl",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "solen-sandbox",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+ "zip",
+]
+
+[[package]]
+name = "solen-relay"
+version = "0.6.0"
+dependencies = [
+ "base64 0.23.1",
+ "percent-encoding",
+ "rustls",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
+ "tokio-socks",
+ "url",
+]
+
+[[package]]
+name = "solen-sandbox"
+version = "0.6.0"
+dependencies = [
+ "landlock",
+ "libc",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "solen-scene"
+version = "0.6.0"
+dependencies = [
+ "image",
+ "pollster 1.0.1",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
+name = "solen-torrent"
+version = "0.6.0"
+dependencies = [
+ "cxx",
+ "cxx-build",
+]
+
+[[package]]
+name = "solen-webview"
+version = "0.6.0"
+dependencies = [
+ "block2 0.6.2",
+ "gpui-kit",
+ "gtk",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "soup3",
+ "tokio",
+ "url",
+ "webkit2gtk",
+ "webview2-com",
+ "windows 0.62.2",
+ "wry",
 ]
 
 [[package]]
@@ -8235,6 +8333,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8485,6 +8595,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1 0.10.7",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -10544,12 +10670,13 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.6.1"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "953a376f4930ed5af88e1e65948385f76866b45e7f75b21ac275327d0eeb9b46"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
+ "flate2",
  "getrandom 0.4.3",
  "indexmap",
  "libc",

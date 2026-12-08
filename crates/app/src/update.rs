@@ -3,7 +3,7 @@
 //! 时）重新打开应用。退出之后的事由 [`Restart`] 起的进程做，没做成的写进结果文件，下次启动时由 [`take_failure`] 读出。
 //! Linux 的 .deb 要 root 才能装，只提示去下载页。
 //!
-//! 签名的可信注释为 `hs-dlx <版本> <文件名>`（发版时写入，见 .github/workflows/release.yml），逐字核对：别的版本或别的
+//! 签名的可信注释为 `solen <版本> <文件名>`（发版时写入，见 .github/workflows/release.yml），逐字核对：别的版本或别的
 //! 文件的有效签名不能拿来冒充。
 
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ pub struct Release {
 /// Release 里本平台的安装包与它的签名。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
-    /// 文件名，如 `hs-dlx_0.3.0_aarch64.dmg`
+    /// 文件名，如 `Solen_0.6.0_aarch64.dmg`
     pub name: String,
     pub url: Url,
     pub signature: Url,
@@ -90,14 +90,16 @@ pub struct Package {
     pub size: u64,
 }
 
-/// 本平台的安装包的文件名在版本号之后的部分；None 为本平台不能自动装。
-const PACKAGE_SUFFIX: Option<&str> = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    Some("_aarch64.dmg")
-} else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-    Some("_x64-setup.exe")
-} else {
-    None
-};
+/// 本平台的安装包的文件名在版本号前后的部分（macOS `.dmg` 为 cargo-packager 的 `product-name`，Windows 为 Inno Setup
+/// 产出的 `solen_<版本>_x64-setup.exe`）；None 为本平台不能自动装。
+const PACKAGE_SHAPE: Option<(&str, &str)> =
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(("Solen_", "_aarch64.dmg"))
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some(("solen_", "_x64-setup.exe"))
+    } else {
+        None
+    };
 
 /// GitHub REST API 的 Release，只取用到的字段。
 #[derive(Deserialize)]
@@ -142,15 +144,15 @@ pub(crate) async fn check(
     let fetched = engine
         .fetch(&source, RELEASE_LIMIT)
         .await
-        .map_err(|error| Error::Update(format!("查不到最新版本：{error}")))?;
-    release_of(&fetched.body, current, PACKAGE_SUFFIX)
+        .map_err(|error| Error::Update(format!("无法获取最新版本：{error}")))?;
+    release_of(&fetched.body, current, PACKAGE_SHAPE)
 }
 
-/// 读 GitHub 的 Release（见 [`check`]），本平台的安装包文件名为 `hs-dlx_<版本><suffix>`。
+/// 读 GitHub 的 Release（见 [`check`]），本平台的安装包文件名为 `<prefix><版本><suffix>`。
 fn release_of(
     body: &[u8],
     current: Version,
-    suffix: Option<&str>,
+    shape: Option<(&str, &str)>,
 ) -> Result<Option<Release>, Error> {
     let release: GitHubRelease = serde_json::from_slice(body)
         .map_err(|error| Error::Update(format!("最新版本的信息认不出：{error}")))?;
@@ -168,9 +170,9 @@ fn release_of(
     if version <= current {
         return Ok(None);
     }
-    let package = suffix
-        .map(|suffix| {
-            let name = format!("hs-dlx_{version}{suffix}");
+    let package = shape
+        .map(|(prefix, suffix)| {
+            let name = format!("{prefix}{version}{suffix}");
             let signature = format!("{name}.minisig");
             let find = |wanted: &str| {
                 release
@@ -218,7 +220,7 @@ pub(crate) async fn signature(
     Ok((key, signature))
 }
 
-/// 解出签名并核对可信注释为 `hs-dlx <version> <name>`。
+/// 解出签名并核对可信注释为 `solen <version> <name>`。
 fn signed_for(
     text: &str,
     version: Version,
@@ -226,7 +228,7 @@ fn signed_for(
 ) -> Result<minisign_verify::Signature, Error> {
     let signature = minisign_verify::Signature::decode(text)
         .map_err(|error| Error::Update(format!("{name} 的签名认不出：{error}")))?;
-    let expected = format!("hs-dlx {version} {name}");
+    let expected = format!("solen {version} {name}");
     if signature.trusted_comment() != expected {
         return Err(Error::Update(format!(
             "{name} 的签名不是这个文件的（签的是「{}」）",
@@ -274,7 +276,14 @@ fn failure_file(dir: &Path) -> PathBuf {
 
 /// 记下退出之后没做成的事（下次启动时由 [`take_failure`] 读出）；写不进时为原因。
 pub fn record_failure(dir: &Path, reason: &str) -> Result<(), String> {
-    std::fs::write(failure_file(dir), reason)
+    let file = failure_file(dir);
+    if let Some(parent) = file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("记不下更新没做成的原因（{reason}）：{error}"))?;
+    }
+    std::fs::write(&file, reason)
         .map_err(|error| format!("记不下更新没做成的原因（{reason}）：{error}"))
 }
 
@@ -343,6 +352,21 @@ pub fn sweep(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// 规整 Windows 安装目录以安全放进 Inno Setup 的 `/DIR="..."` 参数：
+/// Inno Setup 自带的命令行解析器只认 `"` 作引号开关、不把 `\` 当作转义符，
+/// 因此盘符根（如 `D:\`）保持单反斜杠 `D:\`，非盘符根去掉末尾多余斜杠。
+#[cfg(any(target_os = "windows", test))]
+fn windows_dir_param(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::path::{Path, PathBuf};
@@ -352,11 +376,11 @@ mod platform {
     use crate::Error;
 
     /// 新版本先拷到旧的旁边的这个名字，拷完再换上；拷到一半失败时删掉，下次启动时也删。
-    const STAGED: &str = ".hs-dlx-update.app";
+    const STAGED: &str = ".solen-update.app";
     /// 换下来的旧版本，下次启动时删。
-    const REPLACED: &str = ".hs-dlx-old.app";
+    const REPLACED: &str = ".solen-old.app";
     /// 磁盘映像里的应用。
-    const BUNDLE: &str = "hs-dlx.app";
+    const BUNDLE: &str = "Solen.app";
 
     fn update(message: String) -> Error {
         Error::Update(message)
@@ -439,8 +463,7 @@ mod platform {
             .any(|part| part.as_os_str() == "AppTranslocation")
         {
             return Err(update(
-                "应用是被系统隔离运行的（直接从下载的磁盘映像或下载目录打开）：先把 hs-dlx 拖进「应用程序」，从那里打开再更新"
-                    .to_owned(),
+                "请先把 Solen 拖入「应用程序」，从该处打开后再更新".to_owned(),
             ));
         }
         let mount = mount_point(dir);
@@ -517,7 +540,7 @@ mod platform {
             .arg(
                 "/usr/bin/caffeinate -w \"$1\"; /usr/bin/open \"$2\" || printf '%s' \"打不开新版本 $2\" > \"$3\"",
             )
-            .arg("hs-dlx-restart")
+            .arg("solen-restart")
             .arg(std::process::id().to_string())
             .arg(&bundle)
             .arg(super::failure_file(dir));
@@ -537,20 +560,19 @@ mod platform {
     /// 不弹控制台窗口、不随本进程的控制台结束（CREATE_NO_WINDOW | DETACHED_PROCESS）。
     const DETACHED: u32 = 0x0800_0000 | 0x0000_0008;
 
-    /// 等本进程退出再装（安装程序见到应用还在运行会直接结束它，等于强退）；装完（或没装上）再打开应用（不用安装程序的
-    /// /R：它在自己退出之前打开，新版本启动时清理删不掉还在运行的安装程序）。退出码不是 0（或拿不到）时把它写进结果
-    /// 文件。路径都经环境变量传入，脚本里没有要转义的文字。
+    /// 等本进程退出再装（安装程序见到应用还在运行会尝试关闭它）；装完（或没装上）再打开应用（不用安装程序自动启动：
+    /// 新版本启动时清理可能会撞上尚未退出的安装程序）。退出码不是 0（或拿不到）时把它写进结果文件。路径都经环境变量传入，
+    /// 脚本里没有要转义的文字。
     ///
-    /// 运行的是新版本的安装程序，NSIS 与 Inno Setup 打的都可能，两套参数都带，各自跳过不认识的：NSIS 认 /S（静默）、
-    /// /NS（不重建快捷方式）；Inno Setup 认 /VERYSILENT（不显示进度）、/SUPPRESSMSGBOXES（不弹消息框）、/NORESTART（要
-    /// 重启时不重启；不带时完全静默下会不问就重启系统）。NSIS 模板按前缀、不分大小写认 /P、/R、/NS，其余参数都不以
-    /// 它们开头。
-    const SCRIPT: &str = "Wait-Process -Id $env:HS_DLX_PID -ErrorAction SilentlyContinue; \
-        try { $code = (Start-Process -FilePath $env:HS_DLX_SETUP \
-        -ArgumentList '/S','/NS','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru).ExitCode } \
+    /// 新版本的安装包由 Inno Setup 生成：`/VERYSILENT`（不显示界面）、`/SUPPRESSMSGBOXES`（不弹消息框）、`/NORESTART`
+    /// （不自动重启系统）、`/CLOSEAPPLICATIONS`（必要时关闭占用进程）、`/NS`（脚本自识别参数，不重建桌面快捷方式）、
+    /// `/DIR="..."`（原地升级到当前安装目录，含自定义目录与挪动过的目录）。
+    const SCRIPT: &str = "Wait-Process -Id $env:SOLEN_PID -ErrorAction SilentlyContinue; \
+        try { $code = (Start-Process -FilePath $env:SOLEN_SETUP \
+        -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/NS',(\"/DIR=`\"$env:SOLEN_DIR`\"\") -Wait -PassThru).ExitCode } \
         catch { $code = $_.Exception.Message }; \
-        if (-not ($code -is [int] -and $code -eq 0)) { [IO.File]::WriteAllText($env:HS_DLX_FAILED, \"installer: $code\") }; \
-        Start-Process -FilePath $env:HS_DLX_EXE";
+        if (-not ($code -is [int] -and $code -eq 0)) { [IO.File]::WriteAllText($env:SOLEN_FAILED, \"installer: $code\") }; \
+        Start-Process -FilePath $env:SOLEN_EXE";
 
     pub(super) fn leftovers() -> Vec<PathBuf> {
         Vec::new()
@@ -563,6 +585,10 @@ mod platform {
     pub(super) fn install(package: &Path, dir: &Path) -> Result<Restart, Error> {
         let exe = std::env::current_exe()
             .map_err(|error| Error::Update(format!("找不到程序所在的位置：{error}")))?;
+        let install_dir = exe
+            .parent()
+            .ok_or_else(|| Error::Update("程序没有所在的目录".to_owned()))?;
+        let install_dir = super::windows_dir_param(install_dir);
         let mut command = Command::new("powershell.exe");
         command
             .args([
@@ -573,10 +599,11 @@ mod platform {
                 "-Command",
                 SCRIPT,
             ])
-            .env("HS_DLX_PID", std::process::id().to_string())
-            .env("HS_DLX_SETUP", package)
-            .env("HS_DLX_EXE", exe)
-            .env("HS_DLX_FAILED", super::failure_file(dir))
+            .env("SOLEN_PID", std::process::id().to_string())
+            .env("SOLEN_SETUP", package)
+            .env("SOLEN_EXE", exe)
+            .env("SOLEN_DIR", install_dir)
+            .env("SOLEN_FAILED", super::failure_file(dir))
             .creation_flags(DETACHED);
         Ok(Restart(command))
     }
@@ -599,7 +626,7 @@ mod platform {
 
     pub(super) fn install(_package: &Path, _dir: &Path) -> Result<Restart, Error> {
         Err(Error::Update(
-            "这个平台不能自动更新，到下载页下载新版本".to_owned(),
+            "此平台不支持自动更新，请到下载页下载新版本".to_owned(),
         ))
     }
 }
@@ -652,34 +679,37 @@ mod tests {
         let body = github(
             "v0.3.0",
             &[
-                "hs-dlx_0.3.0_aarch64.dmg",
-                "hs-dlx_0.3.0_aarch64.dmg.minisig",
-                "hs-dlx_0.3.0_x64-setup.exe",
+                "Solen_0.3.0_aarch64.dmg",
+                "Solen_0.3.0_aarch64.dmg.minisig",
+                "solen_0.3.0_x64-setup.exe",
             ],
         );
-        let release = release_of(&body, current, Some("_aarch64.dmg"))
+        let release = release_of(&body, current, Some(("Solen_", "_aarch64.dmg")))
             .unwrap()
             .unwrap();
         assert_eq!(release.version.to_string(), "0.3.0");
         let package = release.package.unwrap();
-        assert_eq!(package.name, "hs-dlx_0.3.0_aarch64.dmg");
+        assert_eq!(package.name, "Solen_0.3.0_aarch64.dmg");
         assert_eq!(
             package.signature.as_str(),
-            "https://example.test/hs-dlx_0.3.0_aarch64.dmg.minisig"
+            "https://example.test/Solen_0.3.0_aarch64.dmg.minisig"
         );
         // 没有签名的安装包不用
-        let missing = release_of(&body, current, Some("_x64-setup.exe")).unwrap_err();
+        let missing = release_of(&body, current, Some(("solen_", "_x64-setup.exe"))).unwrap_err();
         assert!(
             missing
                 .to_string()
-                .contains("hs-dlx_0.3.0_x64-setup.exe.minisig")
+                .contains("solen_0.3.0_x64-setup.exe.minisig")
         );
         // 不能自动装的平台只给网页
         let page = release_of(&body, current, None).unwrap().unwrap();
         assert_eq!(page.package, None);
         // 不比现在的新
         let same = Version::parse("0.3.0").unwrap();
-        assert_eq!(release_of(&body, same, Some("_aarch64.dmg")).unwrap(), None);
+        assert_eq!(
+            release_of(&body, same, Some(("Solen_", "_aarch64.dmg"))).unwrap(),
+            None
+        );
         assert!(release_of(&github("0.3.0", &[]), current, None).is_err());
         assert!(release_of(b"<html>", current, None).is_err());
     }
@@ -687,8 +717,8 @@ mod tests {
     #[test]
     fn failures_after_exit_are_read_once() {
         let dir = std::env::temp_dir()
-            .join(format!("hs-dlx-update-failure-{}", std::process::id()))
-            .join("hs-dlx-update");
+            .join(format!("solen-update-failure-{}", std::process::id()))
+            .join("solen-update");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(take_failure(&dir), None);
         record_failure(&dir, "installer: 2").unwrap();
@@ -702,24 +732,24 @@ mod tests {
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
-    /// 测试用的密钥对（与发布用的无关）签的 `b"hs-dlx update test\n"`，可信注释为 `hs-dlx 99.0.0 <文件名>`。
+    /// 测试用的密钥对（与发布用的无关）签的 `b"solen update test\n"`，可信注释为 `solen 99.0.0 <文件名>`。
     const TEST_PUBLIC_KEY: &str = include_str!("../tests/fixtures/update/test.pub");
     const TEST_SIGNATURE: &str =
-        include_str!("../tests/fixtures/update/hs-dlx_99.0.0_aarch64.dmg.minisig");
+        include_str!("../tests/fixtures/update/Solen_99.0.0_aarch64.dmg.minisig");
     const TEST_PACKAGE: &[u8] = include_bytes!("../tests/fixtures/update/package");
 
     #[test]
     fn signatures_are_checked_against_version_name_and_content() {
         let key = minisign_verify::PublicKey::decode(TEST_PUBLIC_KEY).unwrap();
         let version = Version::parse("99.0.0").unwrap();
-        let name = "hs-dlx_99.0.0_aarch64.dmg";
+        let name = "Solen_99.0.0_aarch64.dmg";
         let signature = signed_for(TEST_SIGNATURE, version, name).unwrap();
         // 别的版本、别的文件不认
         let older = Version::parse("98.0.0").unwrap();
         assert!(signed_for(TEST_SIGNATURE, older, name).is_err());
-        assert!(signed_for(TEST_SIGNATURE, version, "hs-dlx_99.0.0_x64-setup.exe").is_err());
+        assert!(signed_for(TEST_SIGNATURE, version, "solen_99.0.0_x64-setup.exe").is_err());
 
-        let dir = std::env::temp_dir().join(format!("hs-dlx-update-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solen-update-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, TEST_PACKAGE).unwrap();
@@ -734,5 +764,18 @@ mod tests {
                 .contains("与签名不符")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_dir_param_handles_trailing_slashes_and_drive_roots() {
+        assert_eq!(
+            windows_dir_param(Path::new(r"C:\Users\Alice Smith\Solen")),
+            r"C:\Users\Alice Smith\Solen"
+        );
+        assert_eq!(
+            windows_dir_param(Path::new(r"C:\Users\Alice\Solen\")),
+            r"C:\Users\Alice\Solen"
+        );
+        assert_eq!(windows_dir_param(Path::new(r"D:\")), r"D:\");
     }
 }

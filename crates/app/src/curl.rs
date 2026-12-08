@@ -45,52 +45,52 @@ pub enum CurlError {
     #[error("不是 curl 命令")]
     NotCurl,
     /// 引号没有闭合，或以续行符结尾
-    #[error("命令没有结束（引号没有闭合或以续行符结尾），可能没复制全")]
+    #[error("命令不完整（引号未闭合或以续行符结尾），请重新复制")]
     Unclosed,
     /// 值为 shell 的哪种写法
-    #[error("命令里有 {0}，这里不执行 shell，只认 curl 的参数")]
+    #[error("命令中有{0}，仅支持 curl 参数")]
     Shell(&'static str),
-    #[error("这是多条命令，一次只认一条 curl 命令")]
+    #[error("一次只支持一条 curl 命令")]
     MultipleCommands,
-    #[error("命令里没有地址")]
+    #[error("命令中没有地址")]
     NoUrl,
-    #[error("命令里有多个地址，一次只能下载一个")]
+    #[error("命令中有多个地址，一次只能下载一个")]
     MultipleUrls,
     /// curl 会把地址里的 `[ ]`、`{ }` 展开成多个地址
-    #[error("地址里的 [ ] 或 {{ }} 会被 curl 展开成多个地址；要按字面下载就加 -g")]
+    #[error("地址中的 [ ] 或 {{ }} 会被 curl 展开为多个地址；按原样下载请加 -g")]
     Glob,
-    #[error("地址要是 http 或 https 链接：{0}")]
+    #[error("仅支持 http 或 https 链接：{0}")]
     BadUrl(String),
     /// 值为选项（照命令里的写法）
     #[error("{0} 后面缺少值")]
     MissingValue(String),
     /// 值为请求方法
-    #[error("只支持 GET 请求，命令的请求方法是 {0}")]
+    #[error("仅支持 GET 请求，命令的请求方法是 {0}")]
     Method(String),
     /// 值为选项
-    #[error("{0} 要发送请求体，只支持不带请求体的 GET 请求")]
+    #[error("{0} 会发送请求体，仅支持不带请求体的 GET 请求")]
     Data(String),
     /// 值为 `-b` 后面的内容
-    #[error("-b 后面是 Cookie 文件（{0}），要直接写成 名=值")]
+    #[error("-b 指定了 Cookie 文件（{0}），请改为 名=值")]
     CookieFile(String),
     /// 值为选项
-    #[error("{0} 的内容要从文件读取，要把内容直接写进命令")]
+    #[error("{0} 需要读取文件，请把内容直接写入命令")]
     FromFile(String),
-    #[error("-u 只写了用户名，要写成 用户名:口令")]
+    #[error("-u 缺少密码，格式应为 用户名:密码")]
     NoPassword,
     /// 值为选项
-    #[error("不认识的参数 {0}，删掉后再试")]
+    #[error("不支持参数 {0}，请删除后重试")]
     UnknownOption(String),
     /// 值为原因
     #[error("{0}")]
     Header(String),
     /// 值为请求头名：curl 会两条都发，核心与请求头编辑都是一个名字一条
-    #[error("命令里有两条 {0}，只留要用的一条后再试")]
+    #[error("命令中有两条 {0}，请保留一条后重试")]
     DuplicateHeader(String),
-    #[error("命令里有不是 UTF-8 的字节")]
+    #[error("命令中有非 UTF-8 字符")]
     NotUtf8,
     /// 命令的来源与任务的不同（见 [`Request::check_target`]）
-    #[error("命令的地址（{command}）与任务的（{target}）不同源，其中的请求头是给那边的")]
+    #[error("命令的地址（{command}）与任务的地址（{target}）不同源")]
     CrossOrigin { command: String, target: String },
 }
 

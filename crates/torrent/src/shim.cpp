@@ -1,5 +1,5 @@
-#include "hs-dlx-torrent/src/shim.h"
-#include "hs-dlx-torrent/src/lib.rs.h"
+#include "solen-torrent/src/shim.h"
+#include "solen-torrent/src/lib.rs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,7 +21,7 @@
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/write_resume_data.hpp>
 
-namespace hsdlx {
+namespace solen {
 
 namespace {
 
@@ -730,4 +730,4 @@ rust::Vec<std::uint8_t> place(rust::Slice<std::uint8_t const> resume, rust::Str 
 	return bytes_out(lt::write_resume_data_buf(params));
 }
 
-} // namespace hsdlx
+} // namespace solen

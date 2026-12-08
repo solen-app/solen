@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hs_dlx_torrent::{
+use solen_torrent::{
     AddOptions, AlertKind, CreateOptions, Removal, Session, SessionConfig, State, TorrentId,
     create_torrent, describe, place, resume_from_torrent_file,
 };
@@ -28,7 +28,7 @@ const CHECKED: AddOptions = AddOptions {
 
 /// 测试用的空目录，名字带进程号。
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hs-dlx-torrent-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("solen-torrent-{name}-{}", std::process::id()));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -50,8 +50,8 @@ fn session_on(listen: &str) -> Session {
         upnp: false,
         natpmp: false,
         lsd: false,
-        user_agent: "hs-dlx-test".into(),
-        peer_fingerprint: "-HD0000-".into(),
+        user_agent: "solen-test".into(),
+        peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
         proxy: Default::default(),
         state: Vec::new(),
@@ -317,8 +317,8 @@ fn session_state_round_trips() {
         upnp: false,
         natpmp: false,
         lsd: false,
-        user_agent: "hs-dlx-test".into(),
-        peer_fingerprint: "-HD0000-".into(),
+        user_agent: "solen-test".into(),
+        peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
         proxy: Default::default(),
         state,
@@ -362,7 +362,7 @@ fn wait_for(
     id: &TorrentId,
     kind: AlertKind,
     what: &str,
-) -> hs_dlx_torrent::Alert {
+) -> solen_torrent::Alert {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         assert!(Instant::now() < deadline, "没等到{what}");

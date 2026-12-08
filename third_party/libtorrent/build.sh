@@ -25,7 +25,7 @@ WORK=${2:-$ROOT/build}
 [[ "$PREFIX" == /* ]] || PREFIX=$PWD/$PREFIX
 [[ "$WORK" == /* ]] || WORK=$PWD/$WORK
 # 本脚本装好后在安装目录里放的标记，即本脚本的副本：Makefile 逐字节比对，发现本地装的是改动前的脚本构建的
-MARKER=.hs-dlx-libtorrent
+MARKER=.solen-libtorrent
 
 case "$(uname -s)" in
   MINGW* | MSYS*) PLATFORM=windows ;;

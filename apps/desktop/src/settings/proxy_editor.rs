@@ -1,5 +1,5 @@
 //! 填代理的一组输入：主机（默认本机）、端口、协议（默认连上去自己认）与可选的用户名、密码。保存时经
-//! [`hs_dlx_app::Service::identify_proxy`] 连上去核对，认出了才交出地址（[`ProxyEditorEvent::Identified`]），由所在的
+//! [`solen_app::Handle::identify_proxy`] 连上去核对，认出了才交出地址（[`ProxyEditorEvent::Identified`]），由所在的
 //! 一行存进设置。保存时主机框里是完整的代理地址（`socks5://u:p@host:1080` 之类）时拆进各框、协议照它写的，是
 //! `主机:端口` 时拆成两框（IPv6 地址除外）。存着的地址是 HTTP 或 SOCKS5 时协议显示为自动判断，换端口后重新认。
 
@@ -8,11 +8,11 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, div, px,
 };
-use hs_dlx_app::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 use hs_m3u8_core::Url;
+use solen_app::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 
 use crate::tasks::Tasks;
-use crate::ui::{self, Tone};
+use crate::widgets::{self, Button, Kind, Toward};
 
 /// 主机框一开始填的：代理软件多在本机。
 const LOCAL_HOST: &str = "127.0.0.1";
@@ -210,7 +210,7 @@ impl ProxyEditor {
         let host = self.host.read(cx).value().trim().to_owned();
         let port = self.port.read(cx).value().trim().to_owned();
         let Ok(port) = port.parse::<u16>() else {
-            self.error = Some("端口要是 1 到 65535 之间的数".to_owned());
+            self.error = Some("端口应为 1 到 65535 之间的整数".to_owned());
             cx.notify();
             return;
         };
@@ -250,7 +250,7 @@ impl ProxyEditor {
                         this.error = Some(ProxyProbeError::LoginNeeded.to_string());
                     }
                     Ok(Err(error)) => this.error = Some(error.to_string()),
-                    Err(error) => this.error = Some(format!("核对代理的任务没做完：{error}")),
+                    Err(error) => this.error = Some(format!("检测代理时出错：{error}")),
                 }
                 cx.notify();
             });
@@ -281,12 +281,12 @@ fn written(scheme: &str, host: &str, port: u16, login: Option<&ProxyLogin>) -> R
         host.to_owned()
     };
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}"))
-        .map_err(|error| format!("{host}:{port} 不是主机与端口：{error}"))?;
+        .map_err(|error| format!("{host}:{port} 不是有效的主机与端口：{error}"))?;
     if let Some(login) = login {
         url.set_username(&login.username)
-            .map_err(|()| "这个地址设不了用户名".to_owned())?;
+            .map_err(|()| "此地址不支持用户名".to_owned())?;
         url.set_password(Some(&login.password))
-            .map_err(|()| "这个地址设不了密码".to_owned())?;
+            .map_err(|()| "此地址不支持密码".to_owned())?;
     }
     Ok(url)
 }
@@ -294,7 +294,7 @@ fn written(scheme: &str, host: &str, port: u16, login: Option<&ProxyLogin>) -> R
 impl Render for ProxyEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = |input: &Entity<InputState>| {
-            ui::input_frame()
+            widgets::input_frame()
                 .px(px(6.))
                 .child(Input::new(input).appearance(false))
         };
@@ -305,22 +305,25 @@ impl Render for ProxyEditor {
             .gap(px(8.))
             .child(field(&self.host).flex_1())
             .child(field(&self.port).w(px(96.)))
-            .child(ui::button(
-                "save-proxy",
-                if busy { "在核对…" } else { "保存" },
-                Tone::Glow,
-                cx.listener(|this, _, window, cx| {
+            .child(
+                Button::new(
+                    "save-proxy",
+                    if busy { "正在检测…" } else { "保存" },
+                    Kind::Primary,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.identifying.is_none() {
                         this.save(window, cx);
                     }
-                }),
-            ));
+                })),
+            );
         let chip = |id: &'static str, label: String, choice: Choice, cx: &mut Context<Self>| {
             let selected = self.choice == choice;
-            ui::chip(
+            widgets::chip(
                 id,
                 label,
                 selected,
+                Toward::Right,
                 cx.listener(move |this, _, _, cx| this.pick(choice.clone(), cx)),
             )
         };
@@ -360,15 +363,14 @@ impl Render for ProxyEditor {
                 .child(field(&self.username).flex_1())
                 .child(field(&self.password).flex_1())
         } else {
-            div().flex().child(ui::button(
-                "proxy-login",
-                "要用户名与密码",
-                Tone::Ghost,
-                cx.listener(|this, _, _, cx| {
-                    this.login = true;
-                    cx.notify();
-                }),
-            ))
+            div().flex().child(
+                Button::new("proxy-login", "需要用户名与密码", Kind::Text).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.login = true;
+                        cx.notify();
+                    },
+                )),
+            )
         };
         div()
             .flex()
@@ -377,6 +379,6 @@ impl Render for ProxyEditor {
             .child(address)
             .children(protocols)
             .child(login)
-            .children(self.error.clone().map(ui::error_text))
+            .children(self.error.clone().map(widgets::error_text))
     }
 }

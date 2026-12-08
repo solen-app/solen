@@ -82,7 +82,10 @@ pub(crate) fn clean_title(text: &str) -> String {
             }
         })
         .collect();
-    truncate(clean.trim().trim_matches('.'), STEM_LIMIT).to_owned()
+    let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    truncate(trimmed, STEM_LIMIT)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_owned()
 }
 
 /// `text` 的前缀，不超过 `limit` 字节、落在字符边界上。
@@ -128,9 +131,79 @@ fn clean_file_name(name: &str) -> String {
     }
 }
 
+/// 从 MIME 类型（不含参数、已小写）推导常见视频文件扩展名；非视频类型时为 None。
+pub(crate) fn video_extension_for_mime(mime: &str) -> Option<&'static str> {
+    match mime {
+        "video/mp4" | "application/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-m4v" | "video/m4v" => Some("m4v"),
+        "video/x-flv" => Some("flv"),
+        "video/x-matroska" => Some("mkv"),
+        "video/ogg" => Some("ogv"),
+        "video/3gpp" | "video/3gpp2" => Some("3gp"),
+        _ => None,
+    }
+}
+
+/// 扩展名（不含点，不分大小写）是不是直链视频的常见容器格式（不含 HLS 播放列表与媒体分片）。
+pub(crate) fn is_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "webm" | "mov" | "m4v" | "flv" | "mkv" | "ogv" | "3gp"
+    )
+}
+
+/// 从 URL 路径末段（百分号解码后）提取小写扩展名（不含点）。
+pub(crate) fn url_extension(url: &Url) -> Option<String> {
+    url.path_segments()
+        .and_then(|mut segments| segments.rfind(|s| !s.is_empty()))
+        .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .and_then(|last| split_extension(last.trim()).1.map(str::to_ascii_lowercase))
+}
+
+/// 网页里找到的直链视频文件的文件名：以网页标题 `title`（已由 [`clean_title`] 整理且非空）为主名，按优先顺序补齐
+/// 视频扩展名（标题本身已带视频扩展名时不再重复拼）：服务器给的文件名中的视频扩展名 → 最终地址末段的视频扩展名 →
+/// `content_type` 对应的视频扩展名 → 服务器给的其余合法扩展名。整理后什么都不剩时为 None（由调用方回退到 [`file_name`]）。
+pub(crate) fn titled_file_name(
+    title: &str,
+    url: &Url,
+    given: Option<&str>,
+    content_type: Option<&str>,
+) -> Option<String> {
+    if let (_, Some(ext)) = split_extension(title)
+        && is_video_extension(ext)
+    {
+        let cleaned = clean_file_name(title);
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    let given_ext = given
+        .map(str::trim)
+        .and_then(|name| split_extension(name).1)
+        .map(str::to_ascii_lowercase);
+    let url_ext = url_extension(url);
+    let mime_ext = content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|ct| ct.trim().to_ascii_lowercase())
+        .and_then(|mime| video_extension_for_mime(&mime))
+        .map(str::to_owned);
+    let ext = given_ext
+        .as_deref()
+        .filter(|ext| is_video_extension(ext))
+        .or_else(|| url_ext.as_deref().filter(|ext| is_video_extension(ext)))
+        .or(mime_ext.as_deref())
+        .or(given_ext.as_deref());
+    let candidate = match ext {
+        Some(ext) => format!("{title}.{ext}"),
+        None => title.to_owned(),
+    };
+    let cleaned = clean_file_name(&candidate);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 /// 拆出扩展名：最后一个 `.` 之后、不超过 [`EXTENSION_LIMIT`] 字节、只有字母与数字的部分；`.` 在开头（隐藏文件的写法）
 /// 或没有这样的部分时没有扩展名。
-fn split_extension(name: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_extension(name: &str) -> (&str, Option<&str>) {
     match name.rsplit_once('.') {
         Some((stem, extension))
             if !stem.is_empty()
@@ -440,9 +513,68 @@ mod tests {
     }
 
     #[test]
+    fn titled_file_names_keep_page_title_and_video_extension() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        // 从 Content-Disposition、URL、Content-Type 依次补齐视频扩展名，忽略 .php 等脚本后缀
+        assert_eq!(
+            titled_file_name(
+                "公开课 _ 第 1 讲",
+                &url("https://cdn.example/play.php?id=1"),
+                None,
+                Some("video/mp4; codecs=\"avc1\"")
+            )
+            .as_deref(),
+            Some("公开课 _ 第 1 讲.mp4")
+        );
+        assert_eq!(
+            titled_file_name(
+                "公开课",
+                &url("https://cdn.example/media/a1b2c3.webm?sig=1"),
+                None,
+                Some("application/octet-stream")
+            )
+            .as_deref(),
+            Some("公开课.webm")
+        );
+        assert_eq!(
+            titled_file_name(
+                "公开课",
+                &url("https://cdn.example/stream"),
+                Some("raw.mov"),
+                Some("video/mp4")
+            )
+            .as_deref(),
+            Some("公开课.mov")
+        );
+        // 标题本身已带视频扩展名时不重复拼接
+        assert_eq!(
+            titled_file_name(
+                "demo.mp4",
+                &url("https://cdn.example/a.mp4"),
+                None,
+                Some("video/mp4")
+            )
+            .as_deref(),
+            Some("demo.mp4")
+        );
+        // 首尾交替的点号与空格应被彻底清理，不产出空文件名或前导空格文件名
+        assert_eq!(clean_title(". ."), "");
+        assert_eq!(clean_title(". .. .mp4"), "mp4");
+        assert_eq!(
+            titled_file_name(
+                ". .. .mp4",
+                &url("https://cdn.example/a.mp4"),
+                None,
+                Some("video/mp4")
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn file_outputs_skip_names_and_work_dirs() {
         let dir =
-            std::env::temp_dir().join(format!("hs-dlx-app-file-naming-{}", std::process::id()));
+            std::env::temp_dir().join(format!("solen-app-file-naming-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -482,7 +614,7 @@ mod tests {
     #[test]
     fn torrent_roots_skip_names_and_keep_dots_in_directories() {
         let dir =
-            std::env::temp_dir().join(format!("hs-dlx-app-torrent-naming-{}", std::process::id()));
+            std::env::temp_dir().join(format!("solen-app-torrent-naming-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
@@ -531,7 +663,7 @@ mod tests {
 
     #[test]
     fn stems_skip_names_on_disk_and_in_the_store() {
-        let dir = std::env::temp_dir().join(format!("hs-dlx-app-naming-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solen-app-naming-{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }

@@ -1,0 +1,273 @@
+//! 控制协议（见 solen-control）的开关：设置里开着时随应用开，启动参数 `--control-port` 只对这一次运行开、不受设置影响。
+//! 外部程序要退出应用时在这里照界面上的规矩办。
+
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
+use solen_app::Handle;
+use solen_control::{Host, Options, Quitting, Server};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::tasks::{Departure, Quit, Tasks};
+
+/// 外部程序要退出应用：有任务在运行时也退出，与答复的一端。
+type QuitRequest = (bool, oneshot::Sender<Quitting>);
+
+/// 把退出的请求交给界面线程。
+struct Exit(mpsc::UnboundedSender<QuitRequest>);
+
+impl Host for Exit {
+    fn quit(&self, force: bool) -> oneshot::Receiver<Quitting> {
+        let (reply, receiver) = oneshot::channel();
+        // 应用已在退出、没人收时答复的一端随之释放，请求方得到错误
+        let _leaving = self.0.send((force, reply));
+        receiver
+    }
+}
+
+/// 在监听的：端口与令牌用来在换不成时照原样再开。
+struct Running {
+    server: Server,
+    token: String,
+}
+
+pub struct Control {
+    tasks: Entity<Tasks>,
+    host: Arc<Exit>,
+    /// 告诉外部程序怎么连的文件
+    file: PathBuf,
+    running: Option<Running>,
+    /// 由启动参数开的：改设置里的开关与端口要下次打开才生效
+    by_argument: bool,
+    /// 连着的程序数
+    connected: usize,
+    _connected: Task<()>,
+    _quitting: Task<()>,
+    _closing: Subscription,
+}
+
+struct Installed(Entity<Control>);
+
+impl Global for Installed {}
+
+impl Control {
+    /// 照 `port`（启动参数给的，0 为由系统分配）或设置开，并留到应用退出；`file` 为告诉外部程序怎么连的文件。没能开成时
+    /// 提示原因，可在设置里再开。
+    pub fn install(tasks: Entity<Tasks>, file: PathBuf, port: Option<u16>, cx: &mut App) {
+        let control = cx.new(|cx| {
+            let (sender, mut requests) = mpsc::unbounded_channel::<QuitRequest>();
+            let quitting = cx.spawn(async move |this, cx| {
+                while let Some((force, reply)) = requests.recv().await {
+                    let asked = this.update(cx, |this: &mut Control, cx| {
+                        this.tasks
+                            .update(cx, |tasks, cx| quit(tasks, force, reply, cx))
+                    });
+                    if asked.is_err() {
+                        break;
+                    }
+                }
+            });
+            // 先于应用退出停下：各连接收完已有的消息
+            let closing = cx.on_app_quit(|this: &mut Control, _| {
+                this.running = None;
+                async {}
+            });
+            Control {
+                tasks,
+                host: Arc::new(Exit(sender)),
+                file,
+                running: None,
+                by_argument: port.is_some(),
+                connected: 0,
+                _connected: Task::ready(()),
+                _quitting: quitting,
+                _closing: closing,
+            }
+        });
+        cx.set_global(Installed(control.clone()));
+        control.update(cx, |control, cx| {
+            if let Err(error) = control.open(port, cx) {
+                control.tasks.update(cx, |tasks, cx| {
+                    tasks.tell(format!("外部控制未能开启：{error}"), cx);
+                });
+            }
+        });
+    }
+
+    /// 已 [`Control::install`] 的。
+    pub fn get(cx: &App) -> Entity<Control> {
+        cx.global::<Installed>().0.clone()
+    }
+
+    fn open(&mut self, port: Option<u16>, cx: &mut Context<Self>) -> Result<(), String> {
+        // 上次异常退出留下的，里面的端口已连不上
+        solen_control::forget(&self.file)
+            .map_err(|error| format!("无法删除 {}：{error}", self.file.display()))?;
+        let settings = self
+            .service(cx)
+            .settings()
+            .map_err(|error| error.to_string())?;
+        let port = match port {
+            Some(port) => port,
+            None if settings.control_enabled => settings.control_port.get(),
+            None => return Ok(()),
+        };
+        let token = self.token(cx)?;
+        self.start(port, token, cx)
+    }
+
+    fn service(&self, cx: &App) -> Handle {
+        Handle::clone(self.tasks.read(cx).service())
+    }
+
+    /// 存着的令牌；还没有时生成一个存进去。
+    fn token(&self, cx: &App) -> Result<String, String> {
+        let service = self.service(cx);
+        match service.control_token().map_err(|error| error.to_string())? {
+            Some(token) => Ok(token),
+            None => self.renew(cx),
+        }
+    }
+
+    /// 生成新令牌并存进去。
+    fn renew(&self, cx: &App) -> Result<String, String> {
+        let token = solen_control::new_token()?;
+        self.service(cx)
+            .set_control_token(&token)
+            .map_err(|error| error.to_string())?;
+        Ok(token)
+    }
+
+    fn start(&mut self, port: u16, token: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let options = Options {
+            port,
+            token: token.clone(),
+            folder: self.tasks.read(cx).folder().clone(),
+            file: self.file.clone(),
+        };
+        let server = Server::start(self.service(cx), self.host.clone(), options)
+            .map_err(|error| error.to_string())?;
+        let mut connected = server.connected();
+        self.connected = 0;
+        self._connected = cx.spawn(async move |this, cx| {
+            while connected.changed().await.is_ok() {
+                let count = *connected.borrow_and_update();
+                let alive = this.update(cx, |this, cx| {
+                    this.connected = count;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.running = Some(Running { server, token });
+        cx.notify();
+        Ok(())
+    }
+
+    /// 停下在监听的（连着的程序断开），改为监听 `port`、凭 `token`；没能开成时照原样再开，返回原因。
+    fn restart(&mut self, port: u16, token: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let before = self
+            .running
+            .take()
+            .map(|Running { server, token }| (server.port(), token));
+        let Err(reason) = self.start(port, token, cx) else {
+            return Ok(());
+        };
+        match before.map(|(port, token)| self.start(port, token, cx)) {
+            Some(Err(again)) => Err(format!("{reason}；也未能恢复：{again}")),
+            Some(Ok(())) | None => Err(reason),
+        }
+    }
+
+    /// 在监听的端口与令牌；没开时为 None。
+    pub fn running(&self) -> Option<(u16, &str)> {
+        let Running { server, token } = self.running.as_ref()?;
+        Some((server.port(), token))
+    }
+
+    /// 由启动参数开的。
+    pub fn by_argument(&self) -> bool {
+        self.by_argument
+    }
+
+    pub fn connected(&self) -> usize {
+        self.connected
+    }
+
+    /// 开或关，成了才存进设置。
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let service = self.service(cx);
+        let settings = service.settings().map_err(|error| error.to_string())?;
+        if !self.by_argument {
+            if !enabled {
+                self.running = None;
+            } else if self.running.is_none() {
+                let token = self.token(cx)?;
+                self.start(settings.control_port.get(), token, cx)?;
+            }
+        }
+        cx.notify();
+        service
+            .set_control_enabled(enabled)
+            .map_err(|error| error.to_string())
+    }
+
+    /// 换端口，开着时换成了才存进设置。
+    pub fn set_port(&mut self, port: NonZeroU16, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.by_argument
+            && let Some((now, token)) = self.running()
+            && now != port.get()
+        {
+            let token = token.to_owned();
+            self.restart(port.get(), token, cx)?;
+        }
+        self.service(cx)
+            .set_control_port(port)
+            .map_err(|error| error.to_string())
+    }
+
+    /// 换一个令牌：旧的不再能用，连着的程序断开。
+    pub fn reset_token(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let token = self.renew(cx)?;
+        match self.running().map(|(port, _)| port) {
+            // 已存进新令牌，没开成时不能凭旧的再开
+            Some(port) => {
+                self.running = None;
+                cx.notify();
+                self.start(port, token, cx)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// 外部程序要退出：有任务在运行时，只有 `force` 才暂停它们再退出；正在问用户时由用户定。
+fn quit(tasks: &mut Tasks, force: bool, reply: oneshot::Sender<Quitting>, cx: &mut Context<Tasks>) {
+    let departure = tasks.departure();
+    let answer = match &departure {
+        Departure::Now => Quitting::Leaving,
+        Departure::Underway if tasks.quitting() => Quitting::Leaving,
+        Departure::Underway => Quitting::Asking,
+        Departure::Unsaved(_) | Departure::Busy { .. } if force => Quitting::Leaving,
+        Departure::Unsaved(error) => Quitting::Unsaved(error.to_string()),
+        Departure::Busy { busy, recording } => Quitting::Busy {
+            tasks: *busy,
+            recording: *recording,
+        },
+    };
+    let leaving = answer == Quitting::Leaving;
+    // 先答复再退出；请求方已断开时照样退出
+    let _gone = reply.send(answer);
+    if !leaving {
+        return;
+    }
+    match departure {
+        Departure::Busy { .. } => tasks.quit_after_stopping(false, cx),
+        Departure::Now | Departure::Unsaved(_) if tasks.quit() != Quit::Leaving => tasks.leave(cx),
+        Departure::Now | Departure::Unsaved(_) | Departure::Underway => {}
+    }
+}

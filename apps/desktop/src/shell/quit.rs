@@ -1,23 +1,40 @@
 //! 退出时的询问：关主窗口（有任务在跑时可以在后台继续）或退出应用（托盘、macOS 的程序坞与菜单、注销、关机）时在
-//! 窗口里问；要不要问由 [`Tasks::departure`] 定，选了退出就交给 Tasks 等任务停下、补写状态后退出。
+//! 窗口里盖上一块面板问；要不要问由 [`Tasks::departure`] 定，选了退出就交给 Tasks 等任务停下、补写状态后退出。
 
-use gpui_kit::{Context, PromptButton, PromptLevel, Window};
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::{
+    Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Styled as _, Window, div, px,
+};
+use solen_app::{Stage, Status, Step};
 
 use super::Shell;
-use crate::tasks::{Asked, Departure, Quit, Tasks};
+use crate::tasks::{Asked, Departure, Quit, Row, Tasks};
+use crate::theme;
+use crate::ui::TITLE_HEIGHT;
+use crate::widgets::{self, Button, CONTAINER_RADIUS, Kind, Size};
+
+/// 面板的宽（窗口窄时两边各留 [`SIDE`]）与离窗口顶最多多远。
+const WIDTH: f32 = 540.;
+const SIDE: f32 = 20.;
+const TOP: f32 = 280.;
+/// 次一级的选择的高。
+const CHOICE_HEIGHT: f32 = 44.;
 
 /// 要走的是什么。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Leave {
-    /// 关主窗口；`back` 为关掉后怎么回到窗口（写进提示），有路回来时才能在后台继续
+    /// 关主窗口；`back` 为关掉后怎么回到窗口（写进说明），有路回来时才能在后台继续
     Window { back: Option<&'static str> },
     /// 退出应用
     App,
 }
 
-/// 有任务在跑时问出的选择。
+/// 问出的选择。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
+    /// 有任务的状态没写进存储，仍然退出
+    Leave,
     Background,
     Pause,
     StopRecordings,
@@ -31,6 +48,16 @@ enum After {
     Close,
     /// 问的期间又要退出应用：按退出应用再问
     AskQuit,
+}
+
+/// 正在问的。
+pub(super) struct Question {
+    title: String,
+    detail: String,
+    /// 第一项为默认的，回车即它；另有「取消」，Esc 即它
+    choices: Vec<(&'static str, Choice)>,
+    /// 问之前的焦点：不退出时回到那里
+    before: Option<FocusHandle>,
 }
 
 impl Shell {
@@ -53,7 +80,15 @@ impl Shell {
                 false
             }
             Departure::Unsaved(error) => {
-                self.ask_unsaved(&error.to_string(), window, cx);
+                // 没有要等的任务时关窗即退出应用
+                self.ask(
+                    Asked::App,
+                    "有任务的状态未能写入存储".to_owned(),
+                    format!("现在退出，这些任务下次打开时显示为已暂停。原因：{error}"),
+                    vec![("仍然退出", Choice::Leave)],
+                    window,
+                    cx,
+                );
                 false
             }
             Departure::Busy { busy, recording } => {
@@ -63,36 +98,8 @@ impl Shell {
         }
     }
 
-    /// 没有要等的任务、但有任务的状态写不进存储：问要不要仍然退出。
-    fn ask_unsaved(&mut self, error: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "有任务的状态没能写进存储",
-            Some(&format!(
-                "现在退出，这些任务下次打开时显示为暂停。原因：{error}"
-            )),
-            &[PromptButton::new("仍然退出"), PromptButton::cancel("取消")],
-            cx,
-        );
-        // 没有要等的任务时关窗即退出应用
-        self.tasks.update(cx, |tasks, _| tasks.ask(Asked::App));
-        let tasks = self.tasks.clone();
-        cx.spawn(async move |_, cx| {
-            let leave = matches!(answer.await, Ok(0));
-            tasks.update(cx, |tasks, cx| {
-                if !leave {
-                    tasks.stay();
-                } else if !tasks.reopened_while_asking() {
-                    tasks.leave(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// 还有 `busy` 个任务没停下（`recording` 为有在录的直播）：问在后台继续（关窗且有路回来时）、全部暂停或停止
-    /// 录制并写出后退出，还是取消。
+    /// 录制并写出后退出。
     fn ask_busy(
         &mut self,
         leave: Leave,
@@ -101,81 +108,210 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 回车选第一项：能撤回的（在后台继续、暂停）在前；「取消」是取消按钮，Esc 即它
+        // 能撤回的（在后台继续、暂停）在前
         let back = match leave {
             Leave::Window { back } => back,
             Leave::App => None,
         };
         let mut choices = Vec::new();
-        if back.is_some() {
-            choices.push((PromptButton::new("在后台继续"), Choice::Background));
+        let mut detail = Vec::new();
+        if let Some(back) = back {
+            choices.push(("在后台继续", Choice::Background));
+            detail.push(format!("在后台继续时，{back}。"));
+            let pages = self
+                .tasks
+                .read(cx)
+                .rows()
+                .iter()
+                .filter(|row| needs_window(row))
+                .count();
+            if pages > 0 {
+                detail.push(format!("{pages} 个任务需要内置网页，窗口打开后才继续。"));
+            }
         }
-        choices.push((PromptButton::new("全部暂停并退出"), Choice::Pause));
+        choices.push(("全部暂停并退出", Choice::Pause));
+        detail.push("暂停的任务下次打开后可以继续。".to_owned());
         if recording {
-            choices.push((
-                PromptButton::new("停止录制、写出后退出"),
-                Choice::StopRecordings,
-            ));
+            choices.push(("停止录制、写出后退出", Choice::StopRecordings));
+            detail.push("录制暂停期间的直播内容无法补录。".to_owned());
         }
-        choices.push((PromptButton::cancel("取消"), Choice::Cancel));
-        let paused = if recording {
-            "暂停的任务下次打开后可以继续；录制暂停期间直播的内容录不到。"
-        } else {
-            "暂停的任务下次打开后可以继续。"
+        let asked = match leave {
+            Leave::App => Asked::App,
+            Leave::Window { .. } => Asked::Window {
+                quit_requested: false,
+            },
         };
-        let detail = match back {
-            Some(back) => format!("在后台继续时任务接着跑，{back}；{paused}"),
-            None => paused.to_owned(),
-        };
-        let (buttons, choices): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("还有 {busy} 个任务没停下"),
-            Some(&detail),
-            &buttons,
+        self.ask(
+            asked,
+            format!("还有 {busy} 个任务未停止"),
+            detail.concat(),
+            choices,
+            window,
             cx,
         );
-        self.tasks.update(cx, |tasks, _| {
-            tasks.ask(match leave {
-                Leave::App => Asked::App,
-                Leave::Window { .. } => Asked::Window {
-                    quit_requested: false,
-                },
-            })
+    }
+
+    /// 盖上面板问；面板开着时焦点在它上面。
+    fn ask(
+        &mut self,
+        asked: Asked,
+        title: String,
+        detail: String,
+        choices: Vec<(&'static str, Choice)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.question = Some(Question {
+            title,
+            detail,
+            choices,
+            before: window.focused(cx),
         });
-        let tasks = self.tasks.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            // 提示框没答（窗口没了）算取消
-            let choice = answer
-                .await
-                .ok()
-                .and_then(|index| choices.get(index).copied())
-                .unwrap_or(Choice::Cancel);
-            match tasks.update(cx, |tasks, cx| answered(tasks, choice, cx)) {
-                After::Nothing => {}
-                // 窗口已不在时没有要关的
-                After::Close => {
-                    let _closed = this.update_in(cx, |_, window, _| window.remove_window());
-                }
-                After::AskQuit => {
-                    let asked = this.update_in(cx, |this, window, cx| {
-                        let departure = this.tasks.read(cx).departure();
-                        if this.leave(Leave::App, departure, window, cx) {
-                            this.tasks.update(cx, |tasks, cx| tasks.leave(cx));
-                        }
-                    });
-                    // 窗口已不在、问不了：不退出，在等的系统退出请求随之取消
-                    if asked.is_err() {
-                        tasks.update(cx, |tasks, _| tasks.stay());
-                    }
+        self.question_focus.focus(window, cx);
+        self.tasks.update(cx, |tasks, cx| {
+            tasks.ask(asked);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 选默认的一项。
+    pub(super) fn answer_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, choice)) = self
+            .question
+            .as_ref()
+            .and_then(|question| question.choices.first())
+        {
+            self.answer(*choice, window, cx);
+        }
+    }
+
+    /// 不退出。
+    pub(super) fn cancel_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.answer(Choice::Cancel, window, cx);
+    }
+
+    fn answer(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
+        // 一次点击与一次按键可能同时到：先到的算
+        let Some(question) = self.question.take() else {
+            return;
+        };
+        match &question.before {
+            Some(before) => before.focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+        cx.notify();
+        match self
+            .tasks
+            .update(cx, |tasks, cx| answered(tasks, choice, cx))
+        {
+            After::Nothing => {}
+            After::Close => window.remove_window(),
+            After::AskQuit => {
+                let departure = self.tasks.read(cx).departure();
+                if self.leave(Leave::App, departure, window, cx) {
+                    self.tasks.update(cx, |tasks, cx| tasks.leave(cx));
                 }
             }
-        })
-        .detach();
+        }
+    }
+
+    /// 窗口没了：还在问的算取消。
+    pub(super) fn released(&mut self, cx: &mut gpui_kit::App) {
+        if self.question.take().is_some() {
+            self.tasks.update(cx, |tasks, _| tasks.stay());
+        }
+    }
+
+    /// 问着时盖在整个窗口上的一层：底下变暗、点不到；`width` 与 `height` 为窗口的宽高。
+    pub(super) fn render_question(
+        &self,
+        width: f32,
+        height: f32,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let question = self.question.as_ref()?;
+        let choices = question
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(index, &(label, choice))| {
+                let button = if index == 0 {
+                    Button::new(("leave", index), label, Kind::Primary).size(Size::Large)
+                } else {
+                    Button::new(("leave", index), label, Kind::Secondary).h(px(CHOICE_HEIGHT))
+                };
+                button.on_click(
+                    cx.listener(move |this, _, window, cx| this.answer(choice, window, cx)),
+                )
+            });
+        let panel = div()
+            .w(px(WIDTH.min(width - 2. * SIDE)))
+            .p(px(30.))
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .rounded(px(CONTAINER_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::outline())
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(question.title.clone()),
+            )
+            .child(widgets::note(question.detail.clone(), false).line_height(px(22.)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .children(choices)
+                    .child(Button::new("leave-cancel", "取消", Kind::Text).on_click(
+                        cx.listener(|this, _, window, cx| this.cancel_leaving(window, cx)),
+                    )),
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(theme::alpha(gpui_kit::black(), 0.62))
+                // 顶栏照样能拖动窗口
+                .child(
+                    div()
+                        .id("question")
+                        .occlude()
+                        .absolute()
+                        .top(px(TITLE_HEIGHT))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .pt(px(TOP.min(height * 0.31) - TITLE_HEIGHT))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(panel)
+                        .focus_trap("question-trap", &self.question_focus),
+                ),
+        )
     }
 }
 
-/// 有任务在跑时问出了 `choice`：照办，返回窗口这边还要做的。提示框开着期间再次打开过应用的，选了退出也不退出、在后台
+/// 任务 `row` 要等窗口开着才能往下走：在网页里找流，或排队等着（含定下的任务排队等登录用的网页）。
+fn needs_window(row: &Row) -> bool {
+    matches!(
+        (&row.task.status, &row.preparation),
+        (
+            Status::Preparing | Status::Failed(_),
+            Some(Stage::Working(Step::Page { .. } | Step::PageQueued { .. }))
+        )
+    )
+}
+
+/// 问出了 `choice`：照办，返回窗口这边还要做的。问的期间再次打开过应用的，选了退出也不退出、在后台
 /// 继续也不关窗；期间又要退出应用的（问的是关窗），在后台继续与取消都改为按退出应用再问。
 fn answered(tasks: &mut Tasks, choice: Choice, cx: &mut Context<Tasks>) -> After {
     let (reopened, quit_requested) = match tasks.quit() {
@@ -190,6 +326,12 @@ fn answered(tasks: &mut Tasks, choice: Choice, cx: &mut Context<Tasks>) -> After
         Quit::Staying | Quit::Waiting | Quit::Leaving => (false, false),
     };
     let after = match choice {
+        Choice::Leave => {
+            if !tasks.reopened_while_asking() {
+                tasks.leave(cx);
+            }
+            After::Nothing
+        }
         Choice::Pause | Choice::StopRecordings => {
             if reopened {
                 tasks.stay_after_reopen();

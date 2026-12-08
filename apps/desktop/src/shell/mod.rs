@@ -1,127 +1,182 @@
-//! 主窗口：顶栏下面，左边的任务栏面板列出任务的小环；中间的舞台是选中任务的表盘（新建时换成同心环，没有任务时是
-//! 待机的表盘）与底部的粘贴栏；右边的检查面板是这个任务的读数、信号与操作。嗅探页与设置页占满任务栏右边。右上角是
-//! 要用户关掉的提示。任务的状态在 [`crate::tasks`] 里，这里管这个窗口自己的状态与事件；新建、对任务的操作、退出时
-//! 的询问与各块的画法在子模块里。
+//! 主窗口：顶栏下面，左边一栏是粘贴栏与分组的任务列表，右边是选中任务的舞台；没有任务时是待机（圆盘在正中，粘贴栏
+//! 在它下面）。窗口窄时一次只显示一栏：先是列表，点一项进它的舞台。设置占满顶栏以下，退出的询问盖在整个窗口上。提示在
+//! 列表一栏的底部。任务的状态在 [`crate::tasks`] 里，这里管这个窗口自己的状态与事件；粘贴、对任务的操作、按键、退出时的
+//! 询问与各块的画法在子模块里。
 
-mod creating;
-mod live_view;
-mod look;
+mod acts;
+mod choosing;
+mod column;
+mod keys;
+mod list;
 mod notices;
 mod operations;
-mod plan;
+mod paste;
 mod quit;
+mod skeleton;
 mod standby;
-mod task_list;
-mod task_view;
 mod title_bar;
+mod web_page;
 
+pub use self::keys::key_bindings;
 pub use self::quit::Leave;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window, div, px,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window, div,
+    px,
 };
-use hs_dlx_app::TaskId;
-use hs_dlx_instance::Handoff;
+use hs_m3u8_core::Url;
+use solen_app::{Settings, Status, TaskId, curl};
+use solen_instance::Handoff;
 
+use self::keys::PasteLink;
+pub use self::list::{By, waiting};
+use self::list::{ListEvent, TaskList};
+use self::paste::{PasteBar, PasteEvent};
+use self::quit::Question;
+use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
-use crate::dial;
-use crate::dock::{Dock, DockEvent};
 use crate::headers::HeadersEditor;
-use crate::links;
-use crate::motion;
-use crate::new_task;
-use crate::new_task::NewTask;
+use crate::pages::{Host, Pages};
+use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
-use crate::sniff::SniffView;
-use crate::tasks::{Row, Tasks};
+use crate::stage;
+use crate::tasks::{Pasted, Row, Tasks, TasksEvent};
 use crate::theme;
-use crate::ui::{GAP, PAD, TITLE_HEIGHT, max};
 use crate::updates::Updates;
+use crate::widgets;
 
-/// 窗口的最小宽：放得下任务栏收到最窄时、最宽的一个视图。
-pub const MIN_WIDTH: f32 =
-    2. * PAD + task_list::MIN_WIDTH + GAP + max(new_task::MIN_WIDTH, task_view::MIN_WIDTH);
-/// 窗口的最小高：放得下顶栏、最高的一个视图与下边距。
-pub const MIN_HEIGHT: f32 = TITLE_HEIGHT + max(task_view::MIN_HEIGHT, new_task::MIN_HEIGHT) + PAD;
+/// 列表一栏离窗口左边多远、与右边的间距、离顶栏多远。
+const COLUMN_LEFT: f32 = 20.;
+const COLUMN_TOP: f32 = 8.;
+/// 列表一栏的宽：窗口宽的 41%，限在这两者之间。
+const COLUMN_MIN: f32 = 420.;
+const COLUMN_MAX: f32 = 592.;
 
-/// 主体显示的页。
-enum Page {
-    /// 选中的任务；没有任务时为待机页
-    Task,
-    /// 新建页：视图与对它的订阅（它的事件、它的探测进度推给粘贴栏），离开新建页时一起释放；`from_sniff` 为从嗅探页
-    /// 打开的，关掉时回到嗅探页；
-    /// `page_check` 为第一次探测说明地址可能是网页时，在后台打开它、看是不是网页的嗅探视图与对它的订阅
-    NewTask {
-        view: Entity<NewTask>,
-        _subscriptions: [Subscription; 2],
-        from_sniff: bool,
-        page_check: Option<(Entity<SniffView>, Subscription)>,
-    },
-    /// 网页里的视频流：只经 [`Shell::show_sniff`] 换上，视图即 [`Shell::sniff`] 里的；网页显示着时占满主体，不显示任务
-    /// 列表
-    Sniff(Entity<SniffView>),
+/// 窗口的最小宽与最小高。
+pub const MIN_WIDTH: f32 = 560.;
+pub const MIN_HEIGHT: f32 = 640.;
+/// 双栏要的最小窗口宽：收到最窄的列表一栏与右边的舞台。
+const TWO_COLUMNS: f32 = COLUMN_LEFT + COLUMN_MIN + skeleton::STAGE_ROOM;
+
+/// 窗口窄，放不下列表与舞台两栏：一次只显示一栏，设置的分组在上面。
+pub fn single_column(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) < TWO_COLUMNS
 }
 
-/// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（选中哪个任务、显示哪一页、粘贴栏、嗅探页）。
+/// 双栏、窗口宽 `width` 时列表一栏的宽：41%，限在 [`COLUMN_MIN`] 到 [`COLUMN_MAX`]；右边放不下舞台时先收这一栏。
+fn column_width(width: f32) -> f32 {
+    (width * 0.41)
+        .clamp(COLUMN_MIN, COLUMN_MAX)
+        .min(width - COLUMN_LEFT - skeleton::STAGE_ROOM)
+        .max(COLUMN_MIN)
+}
+
+/// 剪贴板里一条可以直接建任务的链接（见 [`clipboard_link`]）。
+struct Clip {
+    /// 剪贴板里的原文：用它时照原样粘贴
+    text: String,
+    /// 认出的地址
+    url: Url,
+}
+
+/// 占满顶栏以下的覆层：设置页与插件页互斥，之间直接切换时保留最初的焦点。
+enum Overlay {
+    Settings(Entity<SettingsView>),
+    Plugins(Entity<PluginsView>),
+}
+
+/// 开着的覆层（设置页或插件页）。
+struct OpenOverlay {
+    kind: Overlay,
+    /// 打开之前的焦点：完全关上时回到那里
+    before: Option<FocusHandle>,
+    _subscription: Subscription,
+}
+
+/// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
 pub struct Shell {
     tasks: Entity<Tasks>,
+    /// 为任务开着的内置网页
+    pages: Entity<Pages>,
     /// 更新：顶栏有新版本时提示，设置页里装
     updates: Entity<Updates>,
-    /// 选中的任务：打开窗口时与选中的被移除时为最新的一个；没有任务时为 None
-    selected: Option<TaskId>,
-    /// 主体的页，只经 [`Shell::show`] 换；设置开着时在它后面照常运行（新建页照常探测、后台的结论照常换页）
-    page: Page,
-    /// 设置页与对它的订阅：开着时盖在主体的页上，关上即露出那一页；关上时一起释放
-    settings: Option<(Entity<SettingsView>, Subscription)>,
-    /// 嗅探页与对它的订阅：关掉之前一直留着（不显示时网页藏起来、不出声），任务栏里有一项可以回去
-    sniff: Option<(Entity<SniffView>, Subscription)>,
-    /// 粘贴栏：任务页、待机页与新建页的舞台里放的同一个
-    dock: Entity<Dock>,
+    /// 分组的任务列表，持有选中的任务
+    list: Entity<TaskList>,
+    paste: Entity<PasteBar>,
+    /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
+    focus: FocusHandle,
+    /// 舞台的：在它上面时上下键换一档
+    stage_focus: FocusHandle,
+    /// 开着的设置页或插件页
+    overlay: Option<OpenOverlay>,
+    /// 单栏时正看着选中的任务；否则看着列表
+    viewing: bool,
+    /// 正在问的要不要退出与面板的焦点
+    question: Option<Question>,
+    question_focus: FocusHandle,
+    /// 文件列表（选文件、云离线的文件）滚到哪
+    files_scroll: UniformListScrollHandle,
+    cloud_scroll: UniformListScrollHandle,
     home: Option<PathBuf>,
-    /// 剪贴板里一条还没下过、也不在探测中的 m3u8 链接
-    clipboard: Option<hs_m3u8_core::Url>,
-    /// 待机页逐帧重画的定时器：在待机页时有，离开即释放（见 [`Shell::sync_standby`]）
-    standby_frames: Option<Task<()>>,
+    /// 剪贴板里一条还不是任务的链接
+    clipboard: Option<Clip>,
+    /// 设置：待机时写新任务经哪里走，做种时写停止条件；打开窗口、关上设置时重读，读不出时为原因
+    configured: Result<Settings, String>,
     /// 窗口的动态背景
     backdrop: Backdrop,
-    /// 每隔 [`backdrop::FRAME`] 给背景送一次参数、换上画好的图，并让窗口重画（装饰动效的节拍，见
-    /// [`crate::motion`]）：窗口在前台、系统没要求减少动态效果时每次都重画，否则只在背景换了图时重画。
-    /// 简化：整窗每次都重画（任务栏每一项的小环都重新细分），任务很多、机器很弱时成为瓶颈再把任务栏拆成缓存的视图
-    _frames: Task<()>,
-    /// 这次进入待机页的时刻：彗尾与背光按它走
-    standby_since: Instant,
-    /// 进入待机页时读到的代理设置（待机页写新任务经哪里走；在设置页改了之后回来会重读）；读不出时为原因
-    standby_proxy: Result<hs_m3u8_core::Proxy, String>,
+    /// 每隔 [`backdrop::FRAME`] 给背景送一次参数、换上画好的图；换了图时让窗口重画（列表是缓存的视图，不跟着重画）
+    _frames: gpui_kit::Task<()>,
     /// 点过一次「放弃任务」、等着再点一次确认的任务
     confirm_discard: Option<TaskId>,
+    /// 点开了「更多」的任务
+    more: Option<TaskId>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
-    /// BT 任务的诊断（见 task_view 的诊断一节）
-    diagnosis: Option<task_view::Diagnosis>,
+    /// BT 任务的诊断（见 skeleton 的诊断一节）
+    diagnosis: Option<skeleton::Diagnosis>,
+    /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
+    picks: HashMap<TaskId, stage::Picks>,
+    /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
+    folded: Option<(TaskId, u64, u64)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Shell {
-    /// `link` 为启动参数里给的链接：有就填进粘贴栏并探测。
+    /// `link` 为启动参数里给的链接：有就建任务。
     pub fn new(
         tasks: Entity<Tasks>,
+        pages: &Arc<Host>,
         updates: Entity<Updates>,
         link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let updated = cx.observe(&updates, |_, _, cx| cx.notify());
-        let dock = cx.new(|cx| Dock::new(window, cx));
-        dock.update(cx, |dock, cx| dock.focus(window, cx));
+        let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
+        let paged = cx.observe(&pages, |_, _, cx| cx.notify());
+        let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
+        paste.update(cx, |paste, cx| paste.focus(window, cx));
         let typed = cx.subscribe_in(
-            &dock,
+            &paste,
             window,
-            |this: &mut Self, _, event: &DockEvent, window, cx| match event {
-                DockEvent::Probe(text) => this.probe(text, window, cx),
+            |this: &mut Self, _, event: &PasteEvent, window, cx| match event {
+                PasteEvent::Submit(text) => this.submit(text.clone(), window, cx),
+                PasteEvent::UseClipboard => this.use_clipboard(window, cx),
+            },
+        );
+        let list = cx.new(|cx| TaskList::new(tasks.clone(), cx));
+        let picked = cx.subscribe_in(
+            &list,
+            window,
+            |this: &mut Self, _, event: &ListEvent, window, cx| {
+                let ListEvent::Selected { id, by } = *event;
+                this.selected_changed(id, by, window, cx);
             },
         );
         let activated = cx.observe_window_activation(window, |this, window, cx| {
@@ -129,33 +184,40 @@ impl Shell {
                 this.refresh_clipboard(cx);
             }
         });
-        // 选中的一行被移除（放弃、从列表移除）时改选当时最新的一行
-        let changed = cx.observe(&tasks, |this: &mut Self, tasks, cx| {
-            let tasks = tasks.read(cx);
-            if this.selected.is_none_or(|id| tasks.row(id).is_none()) {
-                this.selected = tasks.rows().last().map(|row| row.task.id);
-            }
+        let changed = cx.observe(&tasks, |this: &mut Self, _, cx| {
+            this.drop_used_clipboard(cx);
+            this.drop_stale_picks(cx);
             this.sync_standby(cx);
             cx.notify();
         });
-        let selected = tasks.read(cx).rows().last().map(|row| row.task.id);
+        let reconfigured = cx.subscribe(&tasks, |this: &mut Self, _, event: &TasksEvent, cx| {
+            if let TasksEvent::Configured(settings) = event {
+                this.configured = Ok((**settings).clone());
+                cx.notify();
+            }
+        });
+        let focus = cx.focus_handle();
+        // 焦点所在的元素没了（关掉了设置、编辑框）：回到主窗口，粘贴键照样建任务
+        let focus_lost = cx.on_focus_lost(window, |this: &mut Self, window, cx| {
+            this.focus.focus(window, cx);
+        });
+        let released = cx.on_release(Self::released);
         let frames = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(backdrop::FRAME).await;
-                let ticked = this.update_in(cx, |this, window, cx| {
+                let ticked = this.update_in(cx, |this, _, cx| {
                     let changed = if this.backdrop.stopped() {
                         false
                     } else {
-                        let speed = this.tasks.read(cx).activity(Instant::now()).speed;
-                        match this.backdrop.tick(speed, cx) {
+                        match this.backdrop.tick(cx) {
                             Ok(changed) => changed,
                             Err(backdrop::Stopped(error)) => {
-                                this.tell(format!("动态背景没有启用，界面改用纯色底：{error}"), cx);
+                                this.tell(format!("动态背景无法启用，已改用纯色背景：{error}"), cx);
                                 true
                             }
                         }
                     };
-                    if changed || (window.is_window_active() && !cx.reduce_motion()) {
+                    if changed {
                         cx.notify();
                     }
                 });
@@ -165,60 +227,217 @@ impl Shell {
                 }
             }
         });
+        let configured = read_settings(&tasks, cx);
         let mut shell = Shell {
             tasks,
+            pages,
             updates,
-            selected,
-            page: Page::Task,
-            settings: None,
-            sniff: None,
-            dock,
+            list,
+            paste,
+            focus,
+            stage_focus: cx.focus_handle().tab_stop(true),
+            overlay: None,
+            viewing: false,
+            question: None,
+            question_focus: cx.focus_handle(),
+            files_scroll: UniformListScrollHandle::new(),
+            cloud_scroll: UniformListScrollHandle::new(),
             home: dirs::home_dir(),
             clipboard: None,
-            standby_frames: None,
-            standby_since: Instant::now(),
+            configured,
             backdrop: Backdrop::new(cx),
             _frames: frames,
-            standby_proxy: Ok(hs_m3u8_core::Proxy::System),
             confirm_discard: None,
+            more: None,
             editing_headers: None,
             diagnosis: None,
-            _subscriptions: vec![typed, activated, changed, updated],
+            picks: HashMap::new(),
+            folded: None,
+            _subscriptions: vec![
+                typed,
+                picked,
+                activated,
+                changed,
+                reconfigured,
+                focus_lost,
+                released,
+                updated,
+                paged,
+            ],
         };
         shell.refresh_clipboard(cx);
         shell.sync_standby(cx);
         if let Some(link) = link {
-            shell.probe_text(&link, window, cx);
+            shell.submit(link, window, cx);
         }
         shell
     }
 
-    /// 再次打开应用时转交来的（已接手，窗口已在前台）：有链接就探测，新建页开着时不替换它，只填进粘贴栏。
+    /// 再次打开应用时转交来的（已接手，窗口已在前台）：有链接就建任务。
     pub fn handed_over(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         if let Handoff::Link(link) = handoff {
-            if self.new_task().is_some() {
-                self.dock.update(cx, |dock, cx| dock.put(&link, window, cx));
-                self.tell(
-                    "再次打开应用时带来的链接已填进粘贴栏：新建页还开着，回车即换成探测它"
-                        .to_owned(),
-                    cx,
-                );
-            } else {
-                self.probe_text(&link, window, cx);
-            }
+            self.submit(link, window, cx);
         }
         cx.notify();
     }
 
-    /// 把 `text` 放进粘贴栏（见 [`Dock::put`]）并探测。
-    pub(super) fn probe_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.dock.update(cx, |dock, cx| dock.put(text, window, cx));
-        self.probe(text, window, cx);
+    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：建任务，结果交回粘贴栏；建出的
+    /// 第一个选中并滚到看得见，同一个种子已在任务里的换到那个任务。
+    pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let pasted = match self.tasks.update(cx, |tasks, cx| tasks.paste(&text, cx)) {
+            Ok(pasted) => pasted,
+            Err(reason) => {
+                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                return;
+            }
+        };
+        if self
+            .clipboard
+            .as_ref()
+            .is_some_and(|clip| clip.text.trim() == text.trim())
+        {
+            self.clipboard = None;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            // 发送端在后台建完时一定发出，只在应用退出时随之释放
+            let Ok(pasted) = pasted.await else {
+                return;
+            };
+            // 等待期间窗口关了：建成的已在列表里，没建成的不再显示
+            let _closed = this.update_in(cx, |this, window, cx| {
+                this.pasted(&text, pasted, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
-    /// 选中的一行；没有任务时为 None。
-    fn selected_row<'a>(&self, tasks: &'a Tasks) -> Option<&'a Row> {
-        self.selected.and_then(|id| tasks.row(id))
+    fn pasted(&mut self, text: &str, pasted: Pasted, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste.update(cx, |paste, cx| {
+            paste.finish(text, &pasted.refused, window, cx)
+        });
+        let target = pasted
+            .created
+            .first()
+            .copied()
+            .or_else(|| pasted.refused.iter().find_map(|refusal| refusal.existing));
+        if let Some(id) = target {
+            self.select(id, By::Paste, cx);
+        }
+    }
+
+    /// 选中任务 `id`。
+    pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
+        self.list.update(cx, |list, cx| list.select(id, by, cx));
+    }
+
+    /// 粘贴栏空着时按了回车：有剪贴板提示就用它。
+    fn use_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(clip) = self.clipboard.take() {
+            self.submit(clip.text, window, cx);
+        }
+    }
+
+    /// 焦点不在输入框里时按了粘贴键。
+    fn paste_link(&mut self, _: &PasteLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_clipboard(window, cx);
+    }
+
+    /// 剪贴板里的文字建任务。
+    pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match text.filter(|text| !text.trim().is_empty()) {
+            Some(text) => self.submit(text, window, cx),
+            None => self.paste.update(cx, |paste, cx| {
+                paste.refuse("剪贴板中没有文字".to_owned(), cx)
+            }),
+        }
+    }
+
+    /// 选中的任务：没有任务时为 None。
+    fn selected(&self, cx: &gpui_kit::App) -> Option<TaskId> {
+        self.list.read(cx).selected()
+    }
+
+    /// 选中任务的舞台要填的；没有选中的任务时为 None。
+    fn scene(&self, now: Instant, cx: &gpui_kit::App) -> Option<stage::Scene> {
+        let tasks = self.tasks.read(cx);
+        let row = self.selected_row(tasks, cx)?;
+        let (plugin_installable, plugin_cookie_settings) = row
+            .task
+            .spec
+            .web()
+            .map(|web| {
+                let service = tasks.service();
+                let installable = service.can_install_for_task(&web.plugin);
+                let cookie_settings = service.plugins().into_iter().any(|info| {
+                    info.id == web.plugin
+                        && info
+                            .permissions
+                            .contains(&solen_app::plugin::Permission::BrowserCookies)
+                        && !info.settings.is_empty()
+                });
+                (installable, cookie_settings)
+            })
+            .unwrap_or((false, false));
+        let around = stage::Around {
+            now,
+            unix: crate::clock::unix_now(),
+            home: self.home.as_deref(),
+            pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
+            plugin_installable,
+            plugin_cookie_settings,
+            seeding: self
+                .configured
+                .as_ref()
+                .ok()
+                .map(|settings| settings.seeding),
+        };
+        Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
+    }
+
+    /// 选中的一行。
+    fn selected_row<'a>(&self, tasks: &'a Tasks, cx: &gpui_kit::App) -> Option<&'a Row> {
+        self.selected(cx).and_then(|id| tasks.row(id))
+    }
+
+    /// 选中换了：这个任务的放弃确认、请求头编辑框、诊断与收起的网页不再适用。用户点的、粘贴的关上设置；它在等用户而
+    /// 可选项已不在（重开应用后、网页被关掉）时重新准备，准备好了再停在同一处。单栏时点的进它的舞台，选中的任务没了回
+    /// 列表。
+    fn selected_changed(
+        &mut self,
+        id: Option<TaskId>,
+        by: By,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_discard = None;
+        self.more = None;
+        self.editing_headers = None;
+        self.diagnosis = None;
+        self.folded = None;
+        match by {
+            By::Click => self.viewing = true,
+            By::List => self.viewing = false,
+            By::Paste | By::Key => {}
+        }
+        if matches!(by, By::Click | By::Paste) {
+            self.close_overlay(window, cx);
+            let stale = id
+                .and_then(|id| self.tasks.read(cx).row(id))
+                .is_some_and(|row| {
+                    matches!(row.task.status, Status::Waiting(_))
+                        && row.preparation.is_none()
+                        && row.idle()
+                });
+            if let (true, Some(id)) = (stale, id) {
+                self.tasks.update(cx, |tasks, cx| {
+                    // 开始不了时原因已提示
+                    let _started = tasks.resume(id, cx);
+                });
+            }
+        }
+        cx.notify();
     }
 
     /// 加一条要用户关掉的提示。
@@ -226,228 +445,365 @@ impl Shell {
         self.tasks.update(cx, |tasks, cx| tasks.tell(text, cx));
     }
 
-    /// 重读剪贴板：是 http(s) 的 m3u8 链接、不是已有任务也不在探测中时记下，供一键探测。
+    /// 重读剪贴板：是认得的链接（见 [`clipboard_link`]）、还不是任务时记下，提示用它。
     fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
-        let found = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .and_then(|text| links::stream_url(&text));
-        let probing = self.new_task().map(|view| view.read(cx).url().clone());
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        let service = self.tasks.read(cx).service().clone();
+        self.clipboard = text.and_then(|text| {
+            let url = clipboard_link(&text, |url| service.is_claimed(url))?;
+            Some(Clip { text, url })
+        });
+        self.drop_used_clipboard(cx);
+        cx.notify();
+    }
+
+    /// 剪贴板提示的链接已是任务了：不再提示。
+    fn drop_used_clipboard(&mut self, cx: &mut Context<Self>) {
         let tasks = self.tasks.read(cx);
-        self.clipboard = found.filter(|url| {
-            !tasks.rows().iter().any(|row| &row.task.spec.url == url)
-                && probing.as_ref() != Some(url)
-        });
-        cx.notify();
-    }
-
-    /// 选中任务 `id`；它已不在列表里（点在移除之前画的那一帧上）时什么也不做。
-    fn select(&mut self, id: TaskId, cx: &mut Context<Self>) {
-        if self.tasks.read(cx).row(id).is_none() {
-            return;
-        }
-        self.selected = Some(id);
-        self.confirm_discard = None;
-        self.editing_headers = None;
-        // 诊断只对诊断那一刻：换了任务就不再显示
-        self.diagnosis = None;
-        self.show(Page::Task, cx);
-    }
-
-    /// 换到 `page`（原来的新建页随之释放）；设置开着时照样换，关上设置即露出它。
-    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.change_screen(|this| this.page = page, cx);
-    }
-
-    /// 在屏幕上的嗅探视图：主体是嗅探页、设置没开着时为它。
-    fn sniff_on_screen(&self) -> Option<Entity<SniffView>> {
-        match &self.page {
-            Page::Sniff(view) if self.settings.is_none() => Some(view.clone()),
-            Page::Sniff(_) | Page::Task | Page::NewTask { .. } => None,
+        if self
+            .clipboard
+            .as_ref()
+            .is_some_and(|clip| tasks.rows().iter().any(|row| row.task.spec.url == clip.url))
+        {
+            self.clipboard = None;
         }
     }
 
-    /// 做 `change`（换主体的页、开关设置），再告诉离开与换上屏幕的嗅探视图（见 [`SniffView::set_on_screen`]）、更新
-    /// 粘贴栏与待机页。
-    fn change_screen(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
-        let was = self.sniff_on_screen();
-        change(self);
-        let will = self.sniff_on_screen();
-        if was != will {
-            if let Some(was) = was {
-                was.update(cx, |sniff, cx| sniff.set_on_screen(false, cx));
-            }
-            if let Some(will) = will {
-                will.update(cx, |sniff, cx| sniff.set_on_screen(true, cx));
-            }
-        }
-        self.sync_dock(cx);
-        self.sync_standby(cx);
-        cx.notify();
+    /// 待机（没有任务、覆层没开着）时粘贴栏在圆盘下面，高一档。
+    fn standby(&self, cx: &gpui_kit::App) -> bool {
+        self.tasks.read(cx).rows().is_empty() && self.overlay.is_none()
     }
 
-    /// 把显示着的新建页探测的链接与探测到哪一步告诉粘贴栏（没有新建页时告诉它没有）。
-    fn sync_dock(&mut self, cx: &mut Context<Self>) {
-        let probing = self.new_task().map(|view| {
-            let view = view.read(cx);
-            (view.url().clone(), view.phase().label())
-        });
-        self.dock
-            .update(cx, |dock, cx| dock.set_probing(probing, cx));
-    }
-
-    /// 显示着待机页（任务页、没有任务）时每隔 [`dial::frame`]（按 [`dial::STANDBY_TURN`]） 重画一次，让彗尾慢慢扫、背光起伏（系统要求减少动态
-    /// 效果时不画）；离开待机页即停。
     fn sync_standby(&mut self, cx: &mut Context<Self>) {
-        let standby =
-            matches!(self.page, Page::Task) && self.selected.is_none() && self.settings.is_none();
-        if !standby {
-            self.standby_frames = None;
-            return;
-        }
-        if self.standby_frames.is_some() {
-            return;
-        }
-        self.standby_since = Instant::now();
-        self.standby_proxy = self
-            .tasks
-            .read(cx)
-            .service()
-            .settings()
-            .map(|settings| settings.proxy)
-            .map_err(|error| error.to_string());
-        self.standby_frames = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(dial::frame(dial::STANDBY_TURN))
-                    .await;
-                let closed = this.update(cx, |_, cx| {
-                    if !cx.reduce_motion() {
-                        cx.notify();
-                    }
-                });
-                if closed.is_err() {
-                    break;
-                }
-            }
-        }));
+        let standby = self.standby(cx);
+        self.paste
+            .update(cx, |paste, cx| paste.set_standby(standby, cx));
     }
 
-    /// 打开设置页；已开着时关上。
+    /// 设置页正开着。
+    pub(super) fn settings_open(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|open| &open.kind),
+            Some(Overlay::Settings(_))
+        )
+    }
+
+    /// 插件页正开着。
+    pub(super) fn plugins_open(&self) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|open| &open.kind),
+            Some(Overlay::Plugins(_))
+        )
+    }
+
+    /// 打开设置；已开着时关上（在问要不要退出时不关）；插件页开着时直接切到设置。
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            self.close_settings(cx);
+        if self.question.is_some() {
+            return;
+        }
+        if self.settings_open() {
+            self.close_overlay(window, cx);
         } else {
             self.open_settings(window, cx);
         }
     }
 
-    /// 关上设置页，露出主体的页；没开着时什么也不做。
-    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
-            self.change_screen(|this| this.settings = None, cx);
+    /// 打开插件页；已开着时关上（在问要不要退出时不关）；设置页开着时直接切到插件页。
+    fn toggle_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.plugins_open() {
+            self.close_overlay(window, cx);
+        } else {
+            self.open_plugins(None, window, cx);
         }
     }
 
-    /// 打开设置页；已开着时什么也不做。读不出设置时提示原因。
+    /// 关上设置页或插件页，焦点回到打开之前的地方；没开着时什么也不做。
+    pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.overlay.take() else {
+            return;
+        };
+        match &open.before {
+            Some(before) => before.focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+        self.sync_standby(cx);
+        cx.notify();
+    }
+
+    /// 关上覆层前的弹窗（若插件页有模态确认或外部安装面板，先关弹窗）；否则关上覆层。
+    pub(super) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            ..
+        }) = &self.overlay
+            && view.update(cx, |view, cx| view.dismiss_modal(window, cx))
+        {
+            cx.notify();
+            return;
+        }
+        self.close_overlay(window, cx);
+    }
+
+    /// 打开设置；已开着、在问要不要退出时什么也不做。读不出设置时提示原因。
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
+        if self.settings_open() || self.question.is_some() {
             return;
         }
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
-                self.tell(format!("读不出设置：{error}"), cx);
+                self.tell(format!("无法读取设置：{error}"), cx);
                 return;
             }
         };
+        let before = self
+            .overlay
+            .as_ref()
+            .map_or_else(|| window.focused(cx), |open| open.before.clone());
         let home = self.home.clone();
         let (tasks, updates) = (self.tasks.clone(), self.updates.clone());
         let view = cx.new(|cx| SettingsView::new(tasks, updates, home, settings, window, cx));
-        let subscription = cx.subscribe(&view, |this: &mut Self, _, event: &SettingsEvent, cx| {
-            match event {
-                SettingsEvent::Dismissed => this.close_settings(cx),
-            }
-            cx.notify();
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this: &mut Self, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::Dismissed => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(OpenOverlay {
+            kind: Overlay::Settings(view),
+            before,
+            _subscription: subscription,
         });
-        self.change_screen(|this| this.settings = Some((view, subscription)), cx);
+        self.focus.focus(window, cx);
+        self.sync_standby(cx);
+        cx.notify();
     }
 
-    /// 打开设置页的「更新与关于」一组。
+    /// 打开插件页（已开着时定位到 `target`）；在问要不要退出时什么也不做。
+    pub(super) fn open_plugins(
+        &mut self,
+        target: Option<PluginTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        if let Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            ..
+        }) = &self.overlay
+        {
+            if let Some(target) = target {
+                view.update(cx, |view, cx| view.select_plugin(target, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let before = self
+            .overlay
+            .as_ref()
+            .map_or_else(|| window.focused(cx), |open| open.before.clone());
+        let tasks = self.tasks.clone();
+        let view = cx.new(|cx| PluginsView::new(tasks, target, window, cx));
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            |this: &mut Self, _, event: &PluginsEvent, window, cx| match event {
+                PluginsEvent::Dismissed => this.close_overlay(window, cx),
+            },
+        );
+        self.overlay = Some(OpenOverlay {
+            kind: Overlay::Plugins(view),
+            before,
+            _subscription: subscription,
+        });
+        self.focus.focus(window, cx);
+        self.sync_standby(cx);
+        cx.notify();
+    }
+
+    /// 打开插件页并选中插件 `id`（`settings` 为 true 时聚焦到它的设置区）。
+    pub(super) fn open_plugins_at(
+        &mut self,
+        id: String,
+        settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_plugins(Some(PluginTarget { id, settings }), window, cx);
+    }
+
+    /// 打开设置的「更新与关于」一组。
     fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_at(Section::About, window, cx);
     }
 
-    /// 打开设置页（已开着时照旧）并换到 `section` 这一组。
+    /// 打开设置（已开着时照旧）并换到 `section` 这一组。
     fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
-        if let Some((view, _)) = &self.settings {
+        if let Some(OpenOverlay {
+            kind: Overlay::Settings(view),
+            ..
+        }) = &self.overlay
+        {
             view.update(cx, |view, cx| view.show(section, cx));
         }
     }
+}
 
-    /// 换到嗅探页（[`Shell::sniff`] 里的视图）；嗅探页已关时什么也不做（旧帧上的点击）。
-    fn show_sniff(&mut self, cx: &mut Context<Self>) {
-        if let Some((view, _)) = &self.sniff {
-            self.show(Page::Sniff(view.clone()), cx);
-        }
-    }
+/// 设置；读不出时为原因。
+fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, String> {
+    tasks
+        .read(cx)
+        .service()
+        .settings()
+        .map_err(|error| error.to_string())
+}
 
-    /// 主体的新建视图（设置开着时在它后面）；主体不是新建页时为 None。
-    fn new_task(&self) -> Option<&Entity<NewTask>> {
-        match &self.page {
-            Page::NewTask { view, .. } => Some(view),
-            Page::Task | Page::Sniff(_) => None,
-        }
+/// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 m3u8 链接（路径以 `.m3u8` 结尾的 http(s)
+/// 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。其余普通网址不提示。
+fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
+    let text = text.trim();
+    if curl::is_command(text) {
+        return curl::parse(text).ok().map(|request| request.url);
     }
+    if text.lines().count() != 1 {
+        return None;
+    }
+    let url = Url::parse(text).ok()?;
+    let taken = match url.scheme() {
+        "magnet" => url.query_pairs().any(|(name, _)| name == "xt"),
+        "http" | "https" => url.path().to_ascii_lowercase().ends_with(".m3u8") || claimed(&url),
+        _ => false,
+    };
+    taken.then_some(url)
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        motion::set_still(cx.reduce_motion());
+        let size = window.viewport_size();
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let single = single_column(window);
+        let column = if single {
+            width - 2. * COLUMN_LEFT
+        } else {
+            column_width(width)
+        };
+        let standby = self.standby(cx);
+        // 单栏时列表与舞台一次显示一个
+        let staged = !standby && self.overlay.is_none() && (!single || self.viewing);
+        let web = if staged { self.web_page(cx) } else { None };
+        let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
+        let scene = if staged && web.is_none() {
+            self.scene(now, cx)
+        } else {
+            None
+        };
+        let layout = if single {
+            Layout::single(width, height)
+        } else {
+            Layout::beside(COLUMN_LEFT + column, width, height)
+        };
+        let stage = self
+            .selected_row(self.tasks.read(cx), cx)
+            .and_then(|row| match (web, scene) {
+                (Some((_, heading)), _) => {
+                    Some(self.render_web_page(row, heading, placed, layout, cx))
+                }
+                (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                (None, None) => None,
+            });
+        let body = if let Some(open) = &self.overlay {
+            let content = match &open.kind {
+                Overlay::Settings(view) => view.clone().into_any_element(),
+                Overlay::Plugins(view) => view.clone().into_any_element(),
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(content)
+                .into_any_element()
+        } else if standby {
+            self.render_standby(window, cx).into_any_element()
+        } else if single && staged {
+            div().into_any_element()
+        } else {
+            self.render_column(column, cx).into_any_element()
+        };
+        let corner = self
+            .overlay
+            .is_some()
+            .then(|| stage::corner_disc(width, height, cx));
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
-        let mut body = div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .gap(px(GAP))
-            .px(px(PAD))
-            .pb(px(PAD));
-        // 网页显示着时占满主体，不显示任务栏
-        let page_shown = self
-            .sniff_on_screen()
-            .is_some_and(|sniff| sniff.read(cx).page_shown());
-        if !page_shown {
-            body = body.child(self.render_list(tasks, cx));
-        }
-        body = match (&self.settings, &self.page) {
-            (Some((view, _)), _) => body.child(view.clone()),
-            (None, Page::NewTask { view, .. }) => body.child(view.clone()),
-            (None, Page::Sniff(view)) => body.child(view.clone()),
-            (None, Page::Task) => match self.selected_row(tasks) {
-                Some(row) => {
-                    let (stage, inspector) = self.render_task(row, now, cx);
-                    body.child(stage).child(inspector)
-                }
-                None => {
-                    let (stage, inspector) = self.render_standby(tasks, window, cx);
-                    body.child(stage).child(inspector)
-                }
-            },
-        };
-        div()
+        widgets::typeset(div())
+            .key_context(self.key_context())
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::paste_link))
+            .on_action(cx.listener(Self::open_settings_key))
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::previous))
+            .on_action(cx.listener(Self::next))
+            .on_action(cx.listener(Self::primary))
+            .on_action(cx.listener(Self::toggle_pause))
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::ground())
-            .text_color(theme::text())
+            .bg(theme::bg())
+            .text_color(theme::ink())
             .text_size(px(14.))
             .child(backdrop::layer())
-            .child(self.render_header(tasks, now, cx))
+            .children(corner)
+            .child(self.render_header(tasks, now, single, cx))
             .child(body)
-            .child(self.render_notices(tasks, cx))
+            .children(stage)
+            .child(self.render_notices(tasks, column, cx))
+            .children(self.render_question(width, height, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_streams_magnets_claimed_pages_and_curl_commands_are_offered_from_the_clipboard() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let none = |_: &Url| false;
+        let only_video = |url: &Url| url.host_str() == Some("video.example");
+        assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
+        assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
+        assert!(
+            clipboard_link(
+                "curl 'https://a.example/v.mp4' -H 'Referer: https://a.example/'",
+                none
+            )
+            .is_some()
+        );
+        assert!(clipboard_link("https://a.example/watch?v=1", only_video).is_none());
+        assert!(clipboard_link("https://video.example/watch?v=1", only_video).is_some());
+        assert!(clipboard_link("magnet:?dn=a", none).is_none());
+        assert!(
+            clipboard_link("https://a.example/a.m3u8\nhttps://a.example/b.m3u8", none).is_none()
+        );
+    }
+
+    #[test]
+    fn the_column_follows_the_window_width() {
+        assert_eq!(TWO_COLUMNS, 1084.);
+        assert_eq!(column_width(2000.), COLUMN_MAX);
+        assert_eq!(column_width(TWO_COLUMNS), COLUMN_MIN);
+        // 41% 比右边放得下的宽：收到右边刚好放得下
+        let width = TWO_COLUMNS + 20.;
+        assert!(width * 0.41 > COLUMN_MIN + 20.);
+        assert!((column_width(width) - (COLUMN_MIN + 20.)).abs() < 0.01);
     }
 }

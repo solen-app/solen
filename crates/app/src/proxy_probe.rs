@@ -53,13 +53,13 @@ pub enum ProxyProbeError {
     #[error("{0}")]
     NotProxy(String),
     /// 是要的协议，但要用户名与密码，没给
-    #[error("这个代理要用户名与密码")]
+    #[error("此代理需要用户名与密码")]
     LoginNeeded,
     /// 给了用户名与密码，代理不认
-    #[error("代理不认这个用户名与密码")]
+    #[error("代理的用户名或密码不正确")]
     LoginRefused,
     /// 要 SOCKS5（BT），这个端口只说 HTTP
-    #[error("这个端口是 HTTP 代理：要填代理的 SOCKS5 端口（Clash 等的混合端口两种都行）")]
+    #[error("此端口是 HTTP 代理，请填写 SOCKS5 端口（或 Clash 等的混合端口）")]
     HttpOnly,
 }
 
@@ -81,12 +81,12 @@ pub async fn identify(
     let host = host.trim();
     if host.is_empty() {
         return Err(ProxyProbeError::Invalid(
-            "要填代理的主机，本机的为 127.0.0.1".to_owned(),
+            "请填写代理的主机，本机为 127.0.0.1".to_owned(),
         ));
     }
     if port == 0 {
         return Err(ProxyProbeError::Invalid(
-            "端口要在 1 到 65535 之间".to_owned(),
+            "端口应在 1 到 65535 之间".to_owned(),
         ));
     }
     let bracketed = if host.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -177,10 +177,10 @@ async fn connect(at: &str) -> Result<TcpStream, ProxyProbeError> {
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(at)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => Err(ProxyProbeError::Unreachable(format!(
-            "连不上 {at}（{error}）：代理软件没开，或端口不对"
+            "无法连接 {at}（{error}），请检查代理软件是否运行、端口是否正确"
         ))),
         Err(_) => Err(ProxyProbeError::Unreachable(format!(
-            "{} 秒内没连上 {at}：主机或端口不对",
+            "{} 秒内无法连接 {at}，请检查主机与端口",
             CONNECT_TIMEOUT.as_secs()
         ))),
     }

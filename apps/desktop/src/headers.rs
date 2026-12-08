@@ -9,11 +9,11 @@ use gpui_kit::{
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
-use hs_dlx_app::curl;
 use hs_m3u8_core::{Url, check_option_header};
+use solen_app::curl;
 
 use crate::theme;
-use crate::ui::{self, TEXT_LINE};
+use crate::widgets;
 
 pub struct HeadersEditor {
     /// 这些请求头用于哪个地址：加入的 curl 命令要与它同源（见 [`curl::Request::check_target`]）
@@ -28,11 +28,10 @@ pub struct HeadersEditor {
 }
 
 impl HeadersEditor {
-    /// 编辑发往 `target` 的请求头 `headers`；`dropped` 为它们出自的 curl 命令里没带上的请求头名。
+    /// 编辑发往 `target` 的请求头 `headers`。
     pub fn new(
         target: Url,
         headers: Vec<(String, String)>,
-        dropped: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -62,14 +61,9 @@ impl HeadersEditor {
             headers,
             input,
             error: None,
-            dropped,
+            dropped: Vec::new(),
             _typed: typed,
         }
-    }
-
-    /// 已加入的请求头（输入框里还没加入的不算）。
-    pub fn headers(&self) -> &[(String, String)] {
-        &self.headers
     }
 
     /// 让输入框获得焦点。
@@ -95,6 +89,16 @@ impl HeadersEditor {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         Some(self.headers.clone())
+    }
+
+    /// 加入 curl 命令 `text` 里的全部请求头；加不进去时原因显示在输入框下面，返回 false。
+    pub fn paste_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if curl::is_command(text) {
+            return self.add(text);
+        }
+        self.error = Some("剪贴板中没有 curl 命令".to_owned());
+        false
     }
 
     /// 加一条「名称: 值」，或 curl 命令里的全部请求头；加不进去时记下原因，返回 false。
@@ -125,7 +129,7 @@ impl HeadersEditor {
 
 /// 输入框下面对 curl 命令里没带上的请求头的说明；都带上了时为 None。
 fn dropped_note(dropped: &[String]) -> Option<String> {
-    (!dropped.is_empty()).then(|| format!("没带上命令里的 {}：由下载器决定", dropped.join("、")))
+    (!dropped.is_empty()).then(|| format!("未采用命令中的 {}，由下载器设置", dropped.join("、")))
 }
 
 /// 把 `header` 加到 `headers` 末尾，同名的（不分大小写）先去掉。
@@ -151,7 +155,7 @@ fn shown(name: &str, value: &str) -> String {
 fn parse(text: &str) -> Result<(String, String), String> {
     let (name, value) = text
         .split_once(':')
-        .ok_or_else(|| "要写成「名称: 值」".to_owned())?;
+        .ok_or_else(|| "格式应为「名称: 值」".to_owned())?;
     let (name, value) = (name.trim(), value.trim());
     check_option_header(name, value)?;
     Ok((name.to_owned(), value.to_owned()))
@@ -167,11 +171,11 @@ impl Render for HeadersEditor {
                 .px(px(12.))
                 .py(px(6.))
                 .rounded(px(10.))
-                .bg(theme::cell())
+                .bg(theme::wash())
                 .border_1()
-                .border_color(theme::deck_edge())
+                .border_color(theme::rule())
                 .text_size(px(12.))
-                .line_height(px(TEXT_LINE))
+                .line_height(px(widgets::TEXT_LINE))
                 .child(
                     div()
                         .flex_none()
@@ -183,7 +187,7 @@ impl Render for HeadersEditor {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_color(theme::muted())
+                        .text_color(theme::ink_3())
                         .child(shown(name, value)),
                 )
                 .child(
@@ -191,9 +195,9 @@ impl Render for HeadersEditor {
                         .id(("remove-header", i))
                         .flex_none()
                         .px(px(4.))
-                        .text_color(theme::muted())
+                        .text_color(theme::ink_3())
                         .cursor_pointer()
-                        .hover(|s| s.text_color(theme::text()))
+                        .hover(|s| s.text_color(theme::ink()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.headers.remove(i);
                             cx.notify();
@@ -206,15 +210,14 @@ impl Render for HeadersEditor {
             .flex_col()
             .gap(px(8.))
             .children(rows)
-            .child(
-                ui::input_frame().child(Input::new(&self.input).appearance(false).on_paste({
+            .child(widgets::input_frame().child(
+                Input::new(&self.input).appearance(false).on_paste({
                     let editor = cx.entity().downgrade();
                     let input = self.input.clone();
                     move |item, window, cx| {
-                        let Some(text) = item
-                            .text()
-                            .filter(|text| curl::is_command(text) && ui::pastes_over(&input, cx))
-                        else {
+                        let Some(text) = item.text().filter(|text| {
+                            curl::is_command(text) && widgets::pastes_over(&input, cx)
+                        }) else {
                             return false;
                         };
                         // 视图已释放时照常粘贴
@@ -230,10 +233,10 @@ impl Render for HeadersEditor {
                             })
                             .is_ok()
                     }
-                })),
-            )
-            .children(self.error.clone().map(ui::error_text))
-            .children(dropped_note(&self.dropped).map(ui::caption))
+                }),
+            ))
+            .children(self.error.clone().map(widgets::error_text))
+            .children(dropped_note(&self.dropped).map(widgets::caption))
     }
 }
 

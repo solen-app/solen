@@ -8,7 +8,7 @@ third_party/runtime/licenses/（Python 的取自 python-build-standalone 完整�
 仓库，它的发布构建静态链入的 mimalloc、musl（Linux 版）、mingw-w64 运行时（Windows 版）的取自各自的仓库；换版本时按
 发布流程与可执行文件里的字符串一并核对），版本取自 scripts/runtime.py。
 
-THIRD-PARTY-RUST.txt 收录桌面应用（hs-dlx）在各发布平台（deny.toml 的 `[graph] targets`）上依赖的 Rust crate：
+THIRD-PARTY-RUST.txt 收录桌面应用（solen）在各发布平台（deny.toml 的 `[graph] targets`）上依赖的 Rust crate：
 按 `cargo tree` 解析特性后的正常依赖，过程宏与工作区成员不算。各 crate 根目录里的许可证文件原样收录，内容相同的只收
 一份。收录的文件要对得上 crate 声明的许可证表达式：每个子句（可任选其一的几种许可证）至少有一种的原文在里面（按
 LICENSE_MARKS 里各许可证条款的特征认）；包里的对不上时，加上 third_party/crate-licenses/<名字>-<版本>/ 下的再认，仍
@@ -40,7 +40,7 @@ class Product(NamedTuple):
     out: Path
 
 
-DESKTOP = Product("hs-dlx", ROOT / "apps/desktop/LICENSES")
+DESKTOP = Product("solen", ROOT / "apps/desktop/LICENSES")
 # crate 根目录里算作许可证文件的名字（不区分大小写）
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
 # SPDX 的许可证标识符（含 LicenseRef-…）
@@ -397,7 +397,7 @@ def ffmpeg_section() -> str:
    {sha256}。
 
    换用修改过的 FFmpeg：按 build.sh 里的 configure 参数编译修改过的 FFmpeg 源码并安装到某个目录，再在本项目源码目录
-   里以 FFMPEG_DIR=<该目录> cargo build --release -p hs-dlx 重新构建。
+   里以 FFMPEG_DIR=<该目录> cargo build --release -p solen 重新构建。
 """
 
 
@@ -410,9 +410,9 @@ def desktop_notice(crates: list[Crate]) -> str:
         for crate in mpl_crates(crates)
     )
     mpl_part = f"\n   其中按 Mozilla Public License 2.0 授权、源码未作修改的：{mpl}" if mpl else ""
-    return f"""hs-dlx 按 MIT 许可证发布，见 LICENSE.txt。由 scripts/licenses.py 生成。
+    return f"""Solen 按 MIT 许可证发布，见 LICENSE.txt。由 scripts/licenses.py 生成。
 
-hs-dlx 桌面应用静态链接或随带了以下软件：
+Solen 桌面应用静态链接或随带了以下软件：
 
 {ffmpeg}
 2. Rust crate，各自的许可证见 THIRD-PARTY-RUST.txt；Rust 标准库按 MIT 或 Apache-2.0 授权
@@ -423,8 +423,8 @@ hs-dlx 桌面应用静态链接或随带了以下软件：
    改写过的文件为 crates/webview/src/lib.rs 与 crates/webview/src/linux.rs：改为依赖官方 wry，只留不用窗口合成时
    用到的部分。
 
-4. Space Grotesk 字体（© The Space Grotesk Project Authors，https://github.com/floriankarsten/space-grotesk），按 SIL
-   Open Font License 1.1 授权，全文见 OFL.txt。
+4. Geist 与 Geist Mono 字体 1.9.2（© The Geist Project Authors，https://github.com/vercel/geist-font），按 SIL Open
+   Font License 1.1 授权，全文见 OFL.txt。
 
 5. libtorrent {bt["LIBTORRENT"]}（https://libtorrent.org，© Arvid Norberg 等），按 BSD 3-Clause 授权；静态链接，源码
    未作修改。它的许可证与其中收录的别人的代码（puff、ed25519、SHA-1、SHA-256 等）的声明全文见
@@ -439,13 +439,13 @@ hs-dlx 桌面应用静态链接或随带了以下软件：
 8. Python {PYTHON_VERSION}（CPython，https://www.python.org，© Python Software Foundation），按 Python Software
    Foundation License Version 2 授权；取自 python-build-standalone {PYTHON_RELEASE}
    （https://github.com/astral-sh/python-build-standalone），去掉了 Tcl/Tk、头文件、测试、idle 等不用的部分，其余未作
-   修改，网页视频用它运行 yt-dlp。它链入的 bzip2、OpenSSL、expat、libffi、liblzma（xz）、mpdecimal、SQLite、
+   修改，供网页视频解析插件作为运行时使用。它链入的 bzip2、OpenSSL、expat、libffi、liblzma（xz）、mpdecimal、SQLite、
    libuuid、zlib、zlib-ng（Linux 版另有 libedit、ncurses）的许可证全文与 CPython 的一起见 Python-LICENSES.txt；附带的
    pip 按 MIT 授权，许可证随它在包里。
 
 9. QuickJS-NG {QUICKJS_VERSION}（https://github.com/quickjs-ng/quickjs，© Fabrice Bellard、Charlie Gordon、
-   Ben Noordhuis 等），按 MIT 许可证授权；随带的可执行文件取自它的发布，未作修改，yt-dlp 用它解 YouTube 的
-   JavaScript 挑战。它静态链入的 mimalloc（MIT）、musl（Linux 版，MIT）、mingw-w64 运行时（Windows 版）的许可证全文与
+   Ben Noordhuis 等），按 MIT 许可证授权；随带的可执行文件取自它的发布，未作修改，供声明了 quickjs 运行时的插件执行
+   JavaScript 脚本。它静态链入的 mimalloc（MIT）、musl（Linux 版，MIT）、mingw-w64 运行时（Windows 版）的许可证全文与
    QuickJS-NG 的一起见 QuickJS-NG-LICENSES.txt。
 """
 
@@ -491,7 +491,7 @@ def runtime_licenses(prefix: str, libraries: tuple[tuple[str, str], ...]) -> str
 def python_licenses() -> str:
     """Python-LICENSES.txt：CPython 与它链入的各个库的许可证全文。"""
     return (
-        f"随 hs-dlx 带的 Python {PYTHON_VERSION} 与它链入的库的许可证全文。由 scripts/licenses.py 生成。\n\n"
+        f"随 Solen 带的 Python {PYTHON_VERSION} 与它链入的库的许可证全文。由 scripts/licenses.py 生成。\n\n"
         + runtime_licenses("python", PYTHON_LIBRARIES)
     )
 
@@ -499,7 +499,7 @@ def python_licenses() -> str:
 def quickjs_licenses() -> str:
     """QuickJS-NG-LICENSES.txt：QuickJS-NG 与它静态链入的各个库的许可证全文。"""
     return (
-        f"随 hs-dlx 带的 QuickJS-NG {QUICKJS_VERSION} 与它链入的库的许可证全文。由 scripts/licenses.py 生成。\n\n"
+        f"随 Solen 带的 QuickJS-NG {QUICKJS_VERSION} 与它链入的库的许可证全文。由 scripts/licenses.py 生成。\n\n"
         + runtime_licenses("quickjs", QUICKJS_LIBRARIES)
     )
 
@@ -521,7 +521,7 @@ def main() -> int:
     out = DESKTOP.out
     expected = {
         out / "NOTICE.txt": desktop_notice(desktop),
-        out / "THIRD-PARTY-RUST.txt": third_party("hs-dlx 桌面应用", desktop),
+        out / "THIRD-PARTY-RUST.txt": third_party("Solen 桌面应用", desktop),
         out / "LICENSE.txt": read_text(ROOT / "LICENSE"),
         out / "FFmpeg-LGPL-2.1.txt": read_text(ROOT / "third_party/ffmpeg/LGPL-2.1.txt"),
         out / "OFL.txt": read_text(ROOT / "apps/desktop/assets/fonts/OFL.txt"),

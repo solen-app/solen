@@ -1,0 +1,35 @@
+[package]
+name = "solen-fuzz"
+version.workspace = true
+description = "Fuzz targets for input that reaches Solen from outside (make fuzz)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# 目标要由 cargo-fuzz 编译（它给出覆盖率插桩与 libFuzzer 的入口），别的命令不编译
+[features]
+targets = ["dep:libfuzzer-sys"]
+
+[dependencies]
+solen-app = { path = "../crates/app" }
+solen-control = { path = "../crates/control" }
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[[bin]]
+name = "control"
+path = "targets/control.rs"
+required-features = ["targets"]
+test = false
+doc = false
+
+[[bin]]
+name = "intake"
+path = "targets/intake.rs"
+required-features = ["targets"]
+test = false
+doc = false

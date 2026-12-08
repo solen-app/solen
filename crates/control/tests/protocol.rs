@@ -1,0 +1,931 @@
+//! 控制协议的端到端测试：真实的任务服务与 SQLite 文件，客户端经真实的 WebSocket 连接。服务与控制协议各带 tokio
+//! 运行时，在测试自己的运行时外面建、外面丢弃。
+
+mod client;
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use axum::http::header;
+use axum::response::IntoResponse as _;
+use futures_util::SinkExt as _;
+use serde_json::{Value, json};
+use solen_app::{Service, Store, TaskId};
+use solen_control::{Host, Options, Quitting, Server, new_token};
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::{Error, Message};
+
+use self::client::Client;
+
+/// 有任务在运行：不强制时不退出。
+struct Busy;
+
+impl Host for Busy {
+    fn quit(&self, force: bool) -> oneshot::Receiver<Quitting> {
+        let (sender, receiver) = oneshot::channel();
+        let quitting = if force {
+            Quitting::Leaving
+        } else {
+            Quitting::Busy {
+                tasks: 2,
+                recording: true,
+            }
+        };
+        sender.send(quitting).unwrap();
+        receiver
+    }
+}
+
+struct Rig {
+    /// 先于服务释放
+    server: Option<Server>,
+    service: Service,
+    rt: Runtime,
+    dir: PathBuf,
+    token: String,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "solen-control-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (service, _events) = Service::new(
+            Store::open(&dir.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+            solen_app::TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            solen_app::PluginConfig::without_plugins(dir.join("plugins")),
+        )
+        .unwrap();
+        service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+        let token = new_token().unwrap();
+        let options = Options {
+            port: 0,
+            token: token.clone(),
+            folder: dir.join("downloads"),
+            file: dir.join("control.json"),
+        };
+        std::fs::create_dir_all(&options.folder).unwrap();
+        let server =
+            Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+        Rig {
+            server: Some(server),
+            service,
+            rt: Runtime::new().unwrap(),
+            dir,
+            token,
+        }
+    }
+
+    fn server(&self) -> &Server {
+        self.server.as_ref().unwrap()
+    }
+
+    fn address(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1", self.server().port())
+    }
+
+    /// 连上并通过鉴权。
+    async fn client(&self) -> Client {
+        let mut client = Client::connect(&self.address()).await;
+        client
+            .call("auth", json!({ "token": self.token }))
+            .await
+            .unwrap();
+        client
+    }
+
+    /// 等通过了鉴权的连接数变为 `count`。
+    async fn connected(&self, count: usize) {
+        let mut connected = self.server().connected();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            connected.wait_for(|now| *now == count),
+        )
+        .await
+        .expect("连接数没有变")
+        .unwrap();
+    }
+
+    /// 一个暂停了的任务：地址连不上，暂停时还在重试。
+    async fn paused(&self, client: &mut Client) -> i64 {
+        // 随即释放的端口上没有服务
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{free}/a.mp4") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let pause = json!({ "id": id, "action": "pause" });
+        client.call("tasks.act", pause).await.unwrap();
+        client
+            .until(|method, params| method == "task.ended" && params["status"]["kind"] == "paused")
+            .await;
+        id
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        drop(self.server.take());
+        self.service.close().unwrap();
+        // 留下的临时目录不影响别的测试
+        let _removed = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn only_the_token_lets_a_connection_in() {
+    let rig = Rig::new();
+    let file = rig.dir.join("control.json");
+    let told: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(told["port"], rig.server().port());
+    assert_eq!(told["token"], rig.token);
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions())
+            & 0o777,
+        0o600
+    );
+    rig.rt.block_on(async {
+        // 浏览器里的网页发起的，带着对的令牌也不收
+        let mut request = rig.address().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", "https://example.com".parse().unwrap());
+        match connect_async(request).await {
+            Err(Error::Http(response)) => assert_eq!(response.status(), 403),
+            other => panic!("应当拒绝：{:?}", other.map(drop)),
+        }
+        let wrong = "0".repeat(rig.token.len());
+        for (method, params) in [
+            ("auth", json!({ "token": wrong })),
+            ("auth", json!({ "token": "" })),
+            ("tasks.list", json!({})),
+        ] {
+            let mut client = Client::connect(&rig.address()).await;
+            assert_eq!(
+                client.call(method, params).await,
+                Err("unauthorized".to_owned())
+            );
+            assert_eq!(client.receive().await, None);
+        }
+        assert_eq!(*rig.server().connected().borrow(), 0);
+        let mut client = rig.client().await;
+        let listed = client.call("tasks.list", json!({})).await;
+        assert_eq!(listed, Ok(json!({ "tasks": [] })));
+        rig.connected(1).await;
+    });
+    let mut rig = rig;
+    drop(rig.server.take());
+    assert!(!file.exists());
+}
+
+#[test]
+fn connections_and_messages_are_limited() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(rig.client().await);
+        }
+        let mut ninth = Client::connect(&rig.address()).await;
+        assert_eq!(
+            ninth.call("auth", json!({ "token": rig.token })).await,
+            Err("too-many-connections".to_owned())
+        );
+        assert_eq!(ninth.receive().await, None);
+        // 超过 1 MiB 的消息：断开这个连接，名额随之让出
+        let mut client = clients.pop().unwrap();
+        let text = "a".repeat((1 << 20) + 1);
+        // 服务端读到一半就断开，这一条可能发不完
+        let _sent = client.socket.send(Message::Text(text.into())).await;
+        assert_eq!(client.receive().await, None);
+        rig.connected(7).await;
+        let mut client = rig.client().await;
+        // 差一点到上限的照收
+        let text = "a".repeat((1 << 20) - 200);
+        let pasted = client
+            .call("tasks.paste", json!({ "text": text }))
+            .await
+            .unwrap();
+        assert_eq!(pasted["lines"][0]["error"]["message"], "invalid-input");
+    });
+}
+
+#[test]
+fn connections_without_the_token_do_not_keep_others_out() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        // 占满还没通过鉴权的名额：什么都不发的，与升级了而不鉴权的
+        let mut idle = Vec::new();
+        let mut silent = Vec::new();
+        for _ in 0..16 {
+            let address = ("127.0.0.1", rig.server().port());
+            idle.push(tokio::net::TcpStream::connect(address).await.unwrap());
+            silent.push(Client::connect(&rig.address()).await);
+        }
+        // 已连上的不受影响，新来的等它们到时
+        client.call("tasks.list", json!({})).await.unwrap();
+        rig.client().await;
+    });
+}
+
+#[test]
+fn a_client_that_stops_reading_is_disconnected() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        let id = rig.paused(&mut client).await;
+        // 每次换请求头发一个带着它的事件；客户端不收，积满本机的收发缓冲与待发的 1024 条即断开
+        let filler = "a".repeat(8 << 10);
+        let mut sent = 0;
+        while *rig.server().connected().borrow() == 1 {
+            rig.service
+                .set_headers(TaskId(id), vec![("X-Filler".into(), filler.clone())])
+                .unwrap();
+            sent += 1;
+            assert!(sent < 20_000, "一直没有断开");
+        }
+        // 断开之后重连，重新取得一份
+        let mut client = rig.client().await;
+        let task = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(task["task"]["headers"][0][1], filler);
+    });
+}
+
+#[test]
+fn a_snapshot_fits_between_the_events_around_it() {
+    let rig = Rig::new();
+    let mut client = rig.rt.block_on(rig.client());
+    let id = rig.rt.block_on(rig.paused(&mut client));
+    let version = |task: &Value| -> Option<u32> { task["headers"][0][1].as_str()?.parse().ok() };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for version in 1..=500 {
+                rig.service
+                    .set_headers(TaskId(id), vec![("X-Version".into(), version.to_string())])
+                    .unwrap();
+            }
+        });
+        rig.rt.block_on(async {
+            // 照收到的事件推出的此刻的值，快照须与它相同：新了是丢了先后，旧了是漏转发
+            let mut current = 0;
+            while current < 500 {
+                client.notices.clear();
+                let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+                for (method, params) in &client.notices {
+                    if method == "task.changed"
+                        && let Some(next) = version(&params["task"])
+                    {
+                        assert_eq!(next, current + 1);
+                        current = next;
+                    }
+                }
+                assert_eq!(version(&got["task"]).unwrap_or(0), current);
+            }
+        });
+    });
+}
+
+#[test]
+fn quitting_is_answered_before_the_connection_closes() {
+    let mut rig = Rig::new();
+    let mut client = rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        let asked = client.call("app.quit", json!({})).await;
+        assert_eq!(
+            asked,
+            Ok(json!({ "quitting": false, "reason": "busy", "tasks": 2, "recording": true }))
+        );
+        let id = client.send("app.quit", json!({ "force": true })).await;
+        // 发出的请求先到再停
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (client, id)
+    });
+    drop(rig.server.take());
+    rig.rt.block_on(async {
+        let (client, id) = &mut client;
+        let reply = client.receive().await.unwrap();
+        assert_eq!(
+            (&reply["id"], &reply["result"]),
+            (&json!(id), &json!({ "quitting": true }))
+        );
+        assert_eq!(client.receive().await, None);
+    });
+}
+
+#[test]
+fn a_task_is_pasted_chosen_and_downloaded() {
+    const MASTER: &str = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nindex.m3u8?low\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nindex.m3u8\n";
+    const PLAYLIST: &str =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let segment = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
+    )
+    .unwrap();
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let playlist = |text: &'static str| {
+            axum::routing::get(move || async move {
+                ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], text).into_response()
+            })
+        };
+        let router = axum::Router::new()
+            .route("/master.m3u8", playlist(MASTER))
+            .route("/index.m3u8", playlist(PLAYLIST))
+            .route("/seg0.ts", axum::routing::get(async move || segment));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut client = rig.client().await;
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{address}/master.m3u8\n不是链接") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        assert_eq!(pasted["lines"][1]["error"]["message"], "invalid-input");
+        let asked = client
+            .until(|method, params| method == "task.stage" && params["stage"]["kind"] == "asking")
+            .await;
+        assert_eq!(
+            asked["stage"]["offer"]["hls"]["variants"][0]["resolution"],
+            json!([640, 360])
+        );
+        let choose = |variant: usize| {
+            json!({ "id": id, "answer": { "kind": "hls", "variant": variant, "output": "hls" } })
+        };
+        assert_eq!(
+            client.call("tasks.choose", choose(2)).await,
+            Err("invalid-params".to_owned())
+        );
+        client.call("tasks.choose", choose(0)).await.unwrap();
+        client
+            .until(|method, params| method == "task.ended" && params["status"]["kind"] == "done")
+            .await;
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert!(output.starts_with(rig.dir.join("downloads")) && output.is_dir());
+        assert_eq!(got["task"]["actions"], json!(["forget"]));
+
+        let forget = json!({ "id": id, "action": "forget" });
+        client.call("tasks.act", forget.clone()).await.unwrap();
+        client.until(|method, _| method == "task.removed").await;
+        assert_eq!(
+            client.call("tasks.act", forget).await,
+            Err("not-found".to_owned())
+        );
+    });
+}
+
+#[test]
+fn settings_change_together_or_not_at_all() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        let before = client.call("settings.get", json!({})).await.unwrap();
+        for wrong in [
+            json!({ "theme": "blood-moon", "torrentProxy": "socks5://" }),
+            json!({ "theme": "blood-moon", "proxy": "不是地址" }),
+            json!({ "theme": "blood-moon", "webPages": 9 }),
+        ] {
+            client.call("settings.set", wrong).await.unwrap_err();
+        }
+        assert_eq!(
+            client.call("settings.get", json!({})).await.unwrap(),
+            before
+        );
+        let right = json!({ "theme": "blood-moon", "webPages": 1 });
+        client.call("settings.set", right).await.unwrap();
+        // 一起改只报一次
+        let changed = |(method, _): &&(String, Value)| method == "settings.changed";
+        assert_eq!(client.notices.iter().filter(changed).count(), 1);
+    });
+}
+
+#[test]
+fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
+    let dir = std::env::temp_dir().join(format!("solen-control-plugins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dist = workspace.join("third_party/runtime/dist");
+    let env_text = std::fs::read_to_string(dist.join("bundle.env")).unwrap();
+    let get = |key: &str| {
+        env_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap()
+            .to_owned()
+    };
+    let qjs = get("QUICKJS_FILE");
+    let bundle = solen_app::plugin::Bundle {
+        python: solen_app::plugin::Bundled {
+            id: get("PYTHON_ID"),
+            bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+            executable: get("PYTHON_EXECUTABLE"),
+        },
+        quickjs: solen_app::plugin::Bundled {
+            id: get("QUICKJS_ID"),
+            bytes: std::fs::read(dist.join(&qjs)).unwrap().into(),
+            executable: qjs,
+        },
+    };
+
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig {
+            update_every: None,
+            ..solen_app::PluginConfig::official(dir.join("plugins"), Some(bundle))
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    let token = new_token().unwrap();
+    let options = Options {
+        port: 0,
+        token: token.clone(),
+        folder: dir.join("downloads"),
+        file: dir.join("control.json"),
+    };
+    let server =
+        Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+    let rt = Runtime::new().unwrap();
+    let example_dir = workspace.join("plugins/example");
+
+    rt.block_on(async {
+        let mut client = Client::connect(&format!("ws://127.0.0.1:{}/v1", server.port())).await;
+        client
+            .call("auth", json!({ "token": token }))
+            .await
+            .unwrap();
+
+        let initial = client.call("plugins.list", json!({})).await.unwrap();
+        assert_eq!(initial, json!({ "plugins": [], "sites": [] }));
+
+        let inspected = client
+            .call(
+                "plugins.inspect",
+                json!({ "kind": "local", "dir": example_dir }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inspected["id"], "example");
+        assert_eq!(inspected["isolation"]["isolated"], cfg!(unix));
+
+        client
+            .call(
+                "plugins.install",
+                json!({
+                    "id": "example",
+                    "from": { "kind": "local", "dir": example_dir },
+                }),
+            )
+            .await
+            .unwrap();
+
+        loop {
+            client
+                .until(|method, params| method == "plugin.changed" && params["id"] == "example")
+                .await;
+            let listed = client.call("plugins.list", json!({})).await.unwrap();
+            let state = &listed["plugins"][0]["state"]["kind"];
+            if state == "ready" {
+                assert_eq!(listed["plugins"][0]["enabled"], true);
+                break;
+            }
+            assert!(
+                state == "installing" || state == "updating",
+                "安装失败：{listed}"
+            );
+        }
+
+        let opts = client
+            .call("plugins.options", json!({ "id": "example", "key": "line" }))
+            .await
+            .unwrap();
+        assert!(!opts["options"].as_array().unwrap().is_empty());
+
+        client
+            .call(
+                "plugins.setSetting",
+                json!({ "id": "example", "key": "line", "value": "backup" }),
+            )
+            .await
+            .unwrap();
+        client
+            .call(
+                "plugins.setEnabled",
+                json!({ "id": "example", "enabled": false }),
+            )
+            .await
+            .unwrap();
+        let after_disable = client.call("plugins.list", json!({})).await.unwrap();
+        assert_eq!(after_disable["plugins"][0]["enabled"], false);
+
+        client
+            .call("plugins.uninstall", json!({ "id": "example" }))
+            .await
+            .unwrap();
+        loop {
+            let listed = client.call("plugins.list", json!({})).await.unwrap();
+            if listed["plugins"].as_array().unwrap().is_empty() {
+                break;
+            }
+            client
+                .until(|method, params| method == "plugin.changed" && params["id"] == "example")
+                .await;
+        }
+    });
+
+    drop(server);
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_repos_and_indexes_over_ws() {
+    let dir = std::env::temp_dir().join(format!("solen-control-repos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let base = rt.block_on(async {
+        let official_index = json!({
+            "version": 1,
+            "repository": "solen-app/plugins",
+            "generated_at": 1_796_621_898,
+            "plugins": [{
+                "id": "off-one",
+                "name": "Official One",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "default_channel": "stable",
+                "claims": [{ "hosts": ["off.test"] }],
+                "channels": {
+                    "stable": {
+                        "version": "1.0.0",
+                        "commit": "1111111111111111",
+                        "url": "https://github.com/solen-app/plugins/releases/download/x/off.zip",
+                        "size": 10,
+                        "sha256": "a".repeat(64),
+                        "updated_at": 1_796_621_898
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let third_index = json!({
+            "version": 1,
+            "repository": "third-org/plugins",
+            "generated_at": 1_796_621_899,
+            "plugins": [{
+                "id": "third-one",
+                "name": "Third One",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "default_channel": "stable",
+                "claims": [{ "hosts": ["third.test"] }],
+                "channels": {
+                    "stable": {
+                        "version": "2.0.0",
+                        "commit": "2222222222222222",
+                        "url": "https://github.com/third-org/plugins/releases/download/x/third.zip",
+                        "size": 10,
+                        "sha256": "b".repeat(64),
+                        "updated_at": 1_796_621_899
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                axum::routing::get(move || {
+                    let body = official_index.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/repos/third-org/plugins/index.json",
+                axum::routing::get(move || {
+                    let body = third_index.clone();
+                    async move { body }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig {
+            root: dir.join("plugins"),
+            bundle: None,
+            repository: "solen-app/plugins".to_owned(),
+            index: hs_m3u8_core::Url::parse(&format!("{base}/index.json")).unwrap(),
+            repo_index_base: Some(hs_m3u8_core::Url::parse(&format!("{base}/repos/")).unwrap()),
+            github: solen_app::GitHub {
+                api: hs_m3u8_core::Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: hs_m3u8_core::Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    let token = new_token().unwrap();
+    let options = Options {
+        port: 0,
+        token: token.clone(),
+        folder: dir.join("downloads"),
+        file: dir.join("control.json"),
+    };
+    let server =
+        Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+
+    rt.block_on(async {
+        let mut client = Client::connect(&format!("ws://127.0.0.1:{}/v1", server.port())).await;
+        client
+            .call("auth", json!({ "token": token }))
+            .await
+            .unwrap();
+
+        let initial = client.call("plugins.repos", json!({})).await.unwrap();
+        assert_eq!(initial["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["repos"][0]["repository"], "solen-app/plugins");
+        assert_eq!(initial["repos"][0]["builtin"], true);
+
+        let added = client
+            .call(
+                "plugins.addRepo",
+                json!({ "repository": "https://github.com/third-org/plugins.git" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(added["repo"]["repository"], "third-org/plugins");
+        assert_eq!(added["repo"]["builtin"], false);
+        assert_eq!(added["index"]["plugins"][0]["id"], "third-one");
+        client
+            .until(|method, _| method == "plugin.reposChanged")
+            .await;
+
+        let indexes = client
+            .call("plugins.indexes", json!({ "refresh": true }))
+            .await
+            .unwrap();
+        assert_eq!(indexes["repos"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            indexes["repos"][1]["index"]["plugins"][0]["id"],
+            "third-one"
+        );
+
+        let single = client
+            .call(
+                "plugins.index",
+                json!({ "repository": "third-org/plugins", "refresh": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single["repository"], "third-org/plugins");
+
+        assert_eq!(
+            client
+                .call(
+                    "plugins.removeRepo",
+                    json!({ "repository": "solen-app/plugins" }),
+                )
+                .await,
+            Err("invalid-input".to_owned())
+        );
+
+        client
+            .call(
+                "plugins.removeRepo",
+                json!({ "repository": "third-org/plugins" }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, _| method == "plugin.reposChanged")
+            .await;
+        let after = client.call("plugins.repos", json!({})).await.unwrap();
+        assert_eq!(after["repos"].as_array().unwrap().len(), 1);
+    });
+
+    drop(server);
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stream_offer_exposes_direct_video_and_accepts_selection() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use solen_app::page::{Cookie, Stream};
+    use solen_app::{Page, PageEvent, PageHost, PagePace, PageSession, Verdict};
+    use tokio::sync::mpsc;
+
+    const PLAYLIST: &str =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let video_len = 64 * 1024usize;
+    let video_body = vec![0x55u8; video_len];
+
+    struct StubPage {
+        _tx: mpsc::UnboundedSender<PageEvent>,
+    }
+    impl Page for StubPage {
+        fn cookies(
+            &self,
+            _: &hs_m3u8_core::Url,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Cookie>, String>> + Send>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    struct StubHost {
+        base: hs_m3u8_core::Url,
+    }
+    impl PageHost for StubHost {
+        fn open(
+            &self,
+            _: TaskId,
+            _: &hs_m3u8_core::Url,
+            _: &hs_m3u8_core::Proxy,
+        ) -> Option<PageSession> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let top = self.base.join("watch").unwrap();
+            let _ = tx.send(PageEvent::Navigated);
+            let _ = tx.send(PageEvent::Verdict(Verdict::Page));
+            let _ = tx.send(PageEvent::Title("直链测试视频".to_owned()));
+            let _ = tx.send(PageEvent::Stream(Box::new(Stream {
+                url: self.base.join("index.m3u8").unwrap(),
+                frame: Some(top.clone()),
+                top: Some(top.clone()),
+                agent: "FakeBrowser/1".to_owned(),
+                label: None,
+            })));
+            let _ = tx.send(PageEvent::Stream(Box::new(Stream {
+                url: self.base.join("movie.mp4").unwrap(),
+                frame: Some(top.clone()),
+                top: Some(top.clone()),
+                agent: "FakeBrowser/1".to_owned(),
+                label: Some("1080p".to_owned()),
+            })));
+            let _ = tx.send(PageEvent::Stream(Box::new(Stream {
+                url: self.base.join("poster.png").unwrap(),
+                frame: Some(top.clone()),
+                top: Some(top),
+                agent: "FakeBrowser/1".to_owned(),
+                label: None,
+            })));
+            Some(PageSession {
+                events: rx,
+                page: Box::new(StubPage { _tx: tx }),
+            })
+        }
+    }
+
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let router = axum::Router::new()
+            .route(
+                "/watch",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "text/html")], "<html></html>").into_response()
+                }),
+            )
+            .route(
+                "/index.m3u8",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        PLAYLIST,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/movie.mp4",
+                axum::routing::get(move || {
+                    let body = video_body.clone();
+                    async move { ([(header::CONTENT_TYPE, "video/mp4")], body).into_response() }
+                }),
+            )
+            .route(
+                "/poster.png",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "image/png")], vec![0x89u8; 32]).into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = hs_m3u8_core::Url::parse(&format!("http://{addr}/")).unwrap();
+        rig.service.set_page_host(
+            Arc::new(StubHost { base: base.clone() }),
+            PagePace {
+                decide_within: Duration::from_secs(10),
+                adopt_after: Duration::from_millis(120),
+                play_after: Duration::from_millis(400),
+            },
+        );
+
+        let mut client = rig.client().await;
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{addr}/watch") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let asked = client
+            .until(|method, params| {
+                method == "task.stage"
+                    && params["id"] == id
+                    && params["stage"]["kind"] == "asking"
+                    && params["stage"]["offer"]["kind"] == "streams"
+            })
+            .await;
+        let streams = asked["stage"]["offer"]["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0]["kind"], "hls");
+        assert!(streams[0]["hls"].is_object());
+        assert!(streams[0]["file"].is_null());
+        assert_eq!(streams[1]["kind"], "file");
+        assert_eq!(streams[1]["label"], "1080p");
+        assert!(streams[1]["hls"].is_null());
+        assert_eq!(streams[1]["file"]["length"], video_len);
+        assert_eq!(streams[1]["file"]["contentType"], "video/mp4");
+        assert!(streams[2]["kind"].is_null());
+        assert!(streams[2]["reason"].is_string());
+
+        client
+            .call(
+                "tasks.choose",
+                json!({ "id": id, "answer": { "kind": "stream", "index": 1 } }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "done"
+            })
+            .await;
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(got["task"]["kind"], "file");
+        assert_eq!(got["task"]["title"], "直链测试视频.mp4");
+        let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), video_len as u64);
+    });
+}

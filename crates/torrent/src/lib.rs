@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-#[cxx::bridge(namespace = "hsdlx")]
+#[cxx::bridge(namespace = "solen")]
 mod ffi {
     /// 会话的设置。
     struct SessionConfig {
@@ -26,7 +26,7 @@ mod ffi {
         lsd: bool,
         /// 连 tracker 与 web seed 时的 User-Agent
         user_agent: String,
-        /// 节点 ID 的前缀，标明客户端（如 `-HD0100-`）
+        /// 节点 ID 的前缀，标明客户端（如 `-SL0100-`）
         peer_fingerprint: String,
         /// 整个会话的上传限速，字节每秒；0 为不限
         upload_limit: i32,
@@ -261,7 +261,7 @@ mod ffi {
     }
 
     unsafe extern "C++" {
-        include!("hs-dlx-torrent/src/shim.h");
+        include!("solen-torrent/src/shim.h");
 
         type Session;
 

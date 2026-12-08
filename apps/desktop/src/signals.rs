@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use hs_dlx_app::{CloudPhase, CloudProgress, TorrentPhase, TorrentProgress, WebProgress};
 use hs_m3u8_core::{
     FetchErrorKind, FetchFailure, FileProgress, HttpErrorKind, Progress, Purpose, Retrying, Stage,
 };
+use solen_app::{CloudPhase, CloudProgress, TorrentPhase, TorrentProgress, WebProgress};
 
 use crate::format;
 
-/// 一条信号的级别，决定卡片的描边颜色。
+/// 一条信号的级别：要留意与失败级别的在时间线上用警告色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Info,
@@ -75,7 +75,10 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     if now.segments.gap > gaps_before {
         found.push((
             Level::Info,
-            format!("{} 片来源标为空缺，不下载", now.segments.gap - gaps_before),
+            format!(
+                "{} 片被来源标记为缺失，不下载",
+                now.segments.gap - gaps_before
+            ),
         ));
     }
     found.extend(retries(before.map_or(&[], |b| &b.retrying), &now.retrying));
@@ -84,7 +87,10 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     if now.segments.failed > failed_before {
         found.push((
             Level::Warn,
-            format!("{} 片取不到，录不回来", now.segments.failed - failed_before),
+            format!(
+                "{} 片无法获取，无法补录",
+                now.segments.failed - failed_before
+            ),
         ));
     }
     let expired_before = before.map_or(0, |b| b.segments.expired);
@@ -92,7 +98,7 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
         found.push((
             Level::Warn,
             format!(
-                "{} 片在刷新前已滑出窗口，录不回来",
+                "{} 片在刷新前已过期，无法补录",
                 now.segments.expired - expired_before
             ),
         ));
@@ -100,7 +106,7 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     if now.stage == Stage::Writing && before.is_none_or(|b| b.stage != Stage::Writing) {
         found.push((
             Level::Info,
-            format!("{} 片下载完，开始写出", now.segments.done),
+            format!("{} 片下载完成，开始写出", now.segments.done),
         ));
     }
     found
@@ -111,7 +117,7 @@ pub fn between_file(before: Option<&FileProgress>, now: &FileProgress) -> Vec<(L
     let mut found = Vec::new();
     if before.is_none_or(|b| b.limit == 0) && now.limit > 0 {
         let text = if now.limit == 1 {
-            "开始下载 · 一个连接（服务器不支持分段或没给出大小）".to_owned()
+            "开始下载 · 1 个连接（服务器不支持分段或未提供大小）".to_owned()
         } else {
             format!("开始下载 · 最多 {} 个连接", now.limit)
         };
@@ -131,7 +137,7 @@ pub fn between_file(before: Option<&FileProgress>, now: &FileProgress) -> Vec<(L
     }
     found.extend(retries(before.map_or(&[], |b| &b.retrying), &now.retrying));
     if now.stage == Stage::Writing && before.is_none_or(|b| b.stage != Stage::Writing) {
-        found.push((Level::Info, "下载完，装上文件".to_owned()));
+        found.push((Level::Info, "下载完成，写入文件".to_owned()));
     }
     found
 }
@@ -145,7 +151,7 @@ pub fn between_web(before: Option<&WebProgress>, now: &WebProgress) -> Vec<(Leve
         (Some(WebProgress::Waiting { .. }), WebProgress::Waiting { .. }) => None,
         (_, WebProgress::Waiting { until }) => {
             let at = crate::clock::local(*until, "%H:%M:%S").unwrap_or_default();
-            Some(format!("网站要求等到 {at} 才能开始下（片头广告的时长）"))
+            Some(format!("网站要求等待片头广告，{at} 开始下载"))
         }
         (Some(WebProgress::Fetching { part: was, .. }), WebProgress::Fetching { part, .. })
             if was == part =>
@@ -175,19 +181,16 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
             };
             if was != Some(*phase) {
                 let (level, text) = match phase {
-                    CloudPhase::Queued => (Level::Info, "PikPak 收下了，在排队"),
-                    CloudPhase::Running => (Level::Info, "PikPak 在下，下完后取回本机"),
-                    CloudPhase::Paused => (
-                        Level::Warn,
-                        "PikPak 上的离线下载被暂停了（在网页或 App 里），恢复后才接着下",
-                    ),
+                    CloudPhase::Queued => (Level::Info, "PikPak 已接受，正在排队"),
+                    CloudPhase::Running => (Level::Info, "PikPak 正在下载，完成后取回本机"),
+                    CloudPhase::Paused => (Level::Warn, "离线下载已在 PikPak 中暂停，恢复后继续"),
                 };
                 found.push((level, text.to_owned()));
             }
         }
         CloudProgress::Listing => {
             if before != Some(now) {
-                found.push((Level::Info, "PikPak 下完了，列出文件".to_owned()));
+                found.push((Level::Info, "PikPak 下载完成，读取文件列表".to_owned()));
             }
         }
         CloudProgress::Fetching {
@@ -212,10 +215,7 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
         CloudProgress::Skipped { output, .. } => {
             found.push((
                 Level::Warn,
-                format!(
-                    "{} 在网盘上被删了（或删进了回收站），跳过它",
-                    output.display()
-                ),
+                format!("{} 已从网盘删除，跳过", output.display()),
             ));
         }
         CloudProgress::Verifying { index, count, .. } => {
@@ -227,7 +227,7 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
                 } else {
                     "文件".to_owned()
                 };
-                found.push((Level::Info, format!("按网盘给的 GCID 校验{which}")));
+                found.push((Level::Info, format!("按 GCID 校验{which}")));
             }
         }
     }
@@ -248,14 +248,14 @@ pub fn between_torrent(
     if before.is_some_and(checking) && !checking(now) {
         found.push((
             Level::Info,
-            format!("校验完 · 已有 {}", format::bytes(now.done)),
+            format!("校验完成 · 已有 {}", format::bytes(now.done)),
         ));
     }
     let scarce = |p: &TorrentProgress| p.scarce;
     match (before.is_some_and(scarce), now.scarce) {
-        (false, true) => found.push((Level::Warn, "在线的节点凑不齐全部内容".to_owned())),
+        (false, true) => found.push((Level::Warn, "在线节点的内容不完整".to_owned())),
         (true, false) if now.reachable == now.pieces => {
-            found.push((Level::Info, "在线的节点又凑得齐了".to_owned()));
+            found.push((Level::Info, "在线节点的内容已完整".to_owned()));
         }
         _ => {}
     }
@@ -352,7 +352,7 @@ fn failure(failure: &FetchFailure) -> String {
         FetchErrorKind::Http(kind) => match kind {
             HttpErrorKind::Status(code) => format!("HTTP {code}"),
             HttpErrorKind::Timeout => "超时".to_owned(),
-            HttpErrorKind::Connect(_) => "连不上服务器".to_owned(),
+            HttpErrorKind::Connect(_) => "无法连接服务器".to_owned(),
             HttpErrorKind::Transport(_) => "传输中断".to_owned(),
             HttpErrorKind::Certificate(_) => "证书校验失败".to_owned(),
             HttpErrorKind::Redirect(_) => "重定向失败".to_owned(),
@@ -362,7 +362,7 @@ fn failure(failure: &FetchFailure) -> String {
             }
             HttpErrorKind::InvalidRequest(_) => "请求不合法".to_owned(),
         },
-        FetchErrorKind::Incomplete => "内容没写完".to_owned(),
+        FetchErrorKind::Incomplete => "内容不完整".to_owned(),
     }
 }
 
@@ -416,8 +416,8 @@ mod tests {
         assert_eq!(
             between(Some(&before), &now),
             [
-                (Level::Info, "2 片来源标为空缺，不下载".to_owned()),
-                (Level::Warn, "3 个分片内容没写完，0.5 秒后重试".to_owned()),
+                (Level::Info, "2 片被来源标记为缺失，不下载".to_owned()),
+                (Level::Warn, "3 个分片内容不完整，0.5 秒后重试".to_owned()),
             ]
         );
         // 同一次重试再报一遍不算新的；与已有的完全相同的又来一条，算一条新的
@@ -428,7 +428,7 @@ mod tests {
             between(Some(&now), &again),
             [(
                 Level::Warn,
-                "分片内容没写完，0.5 秒后第 1 次重试".to_owned()
+                "分片内容不完整，0.5 秒后第 1 次重试".to_owned()
             )]
         );
 
@@ -437,7 +437,7 @@ mod tests {
         writing.retrying.clear();
         assert_eq!(
             between(Some(&now), &writing),
-            [(Level::Info, "10 片下载完，开始写出".to_owned())]
+            [(Level::Info, "10 片下载完成，开始写出".to_owned())]
         );
     }
 
@@ -454,7 +454,7 @@ mod tests {
             .collect();
         assert_eq!(
             texts,
-            ["2 片取不到，录不回来", "45 片在刷新前已滑出窗口，录不回来"]
+            ["2 片无法获取，无法补录", "45 片在刷新前已过期，无法补录"]
         );
         assert_eq!(between(Some(&now), &now), []);
     }

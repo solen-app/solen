@@ -1,22 +1,30 @@
 //! 主窗口与它背后的任务状态。[`Tasks`] 由这里持有到应用退出，主窗口关掉后任务照常进行；点托盘、程序坞或再次打开
 //! 应用时重新打开窗口（或带到前面）。退出应用的请求（托盘、macOS 的程序坞与菜单、注销、关机）也从这里进来。
 
+use std::sync::Arc;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowOptions, point, px, size,
 };
-use hs_dlx_instance::Handoff;
+use solen_app::Settings;
+use solen_instance::Handoff;
 
-use crate::shell::{Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
+use crate::pages::Host;
+use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
-use crate::tray::Tray;
+use crate::theme;
+use crate::tray::{Action, Tray};
 use crate::ui::TITLE_HEIGHT;
 use crate::updates::Updates;
+use crate::web_route::WebRoute;
 
 /// 任务状态、更新与开着的主窗口（同时最多一个；Shell 已释放即窗口已关）。
 struct MainWindow {
     tasks: Entity<Tasks>,
+    /// 服务开内置网页的一端：每次开主窗口时接上它
+    pages: Arc<Host>,
     updates: Entity<Updates>,
     open: Option<(AnyWindowHandle, WeakEntity<Shell>)>,
 }
@@ -33,7 +41,7 @@ pub fn options(cx: &App) -> WindowOptions {
         ))),
         window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
         titlebar: Some(TitlebarOptions {
-            title: Some("hs-dlx".into()),
+            title: Some("Solen".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(20.), px(TITLE_HEIGHT / 2. - 6.))),
         }),
@@ -41,17 +49,36 @@ pub fn options(cx: &App) -> WindowOptions {
     }
 }
 
-/// 接管 `tasks` 与 `updates` 到应用退出，并把后打开的实例转交来的交给主窗口；之后才能开主窗口。
-pub fn install(tasks: Entity<Tasks>, updates: Entity<Updates>, cx: &mut App) {
+/// 接管 `tasks`、`pages`（已注册给服务）与 `updates` 到应用退出，并把后打开的实例转交来的交给主窗口；之后才能开主窗口。
+pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>, cx: &mut App) {
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
+        TasksEvent::Configured(settings) => configured(settings, cx),
+        TasksEvent::PluginsChanged | TasksEvent::PluginReposChanged => {}
     })
     .detach();
     cx.set_global(MainWindow {
         tasks,
+        pages,
         updates,
         open: None,
     });
+}
+
+/// 设置改成了 `settings`：外观、内置网页的代理与自动检查更新随即照它。
+fn configured(settings: &Settings, cx: &mut App) {
+    let Some((tasks, updates)) = tasks(cx).zip(updates(cx)) else {
+        return;
+    };
+    if theme::current() != settings.theme {
+        theme::set(settings.theme);
+        Tray::theme_changed(&tasks, cx);
+        cx.refresh_windows();
+    }
+    if let Some(route) = WebRoute::existing(cx) {
+        route.update(cx, |route, _| route.setting_changed(&settings.proxy));
+    }
+    updates.update(cx, |updates, cx| updates.follow(settings.check_updates, cx));
 }
 
 /// 更新；还没 [`install`] 时（启动失败）为 None。
@@ -78,6 +105,7 @@ pub fn show(
 ) -> Option<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     let tasks = tasks(cx)?;
     let updates = updates(cx)?;
+    let pages = cx.global::<MainWindow>().pages.clone();
     cx.activate(true);
     if let Some((handle, shell)) = find(cx) {
         return Some(
@@ -87,7 +115,7 @@ pub fn show(
         );
     }
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
-        cx.new(|cx| Shell::new(tasks, updates, link, window, cx))
+        cx.new(|cx| Shell::new(tasks, &pages, updates, link, window, cx))
     });
     if let Ok((handle, shell)) = &opened {
         let view = shell.downgrade();
@@ -105,22 +133,44 @@ pub fn show(
 /// 点托盘或程序坞要回到窗口：开着时带到前面，关着时重新打开。开不了时提示原因（下次窗口打开时看得到）。
 pub fn reopen(cx: &mut App) {
     if let Some(Err(error)) = show(None, cx) {
-        tell(format!("开不了窗口：{error}"), cx);
+        tell(format!("无法打开窗口：{error}"), cx);
     }
 }
 
 /// 再次打开应用时转交来的（已接手）：主窗口带到前面（关着时重新打开），有链接就在里面探测。开不了窗口时提示原因。
 fn hand_over(handoff: Handoff, cx: &mut App) {
+    with_shell(cx, |shell, window, cx| {
+        shell.handed_over(handoff, window, cx)
+    });
+}
+
+/// 托盘上点了 `action`。
+pub fn from_tray(action: Action, cx: &mut App) {
+    match action {
+        Action::Open => reopen(cx),
+        Action::View(id) => with_shell(cx, |shell, _, cx| shell.select(id, By::Click, cx)),
+        Action::Paste => with_shell(cx, |shell, window, cx| shell.paste_clipboard(window, cx)),
+        Action::Pause => {
+            if let Some(tasks) = tasks(cx) {
+                tasks.read(cx).pause_all();
+            }
+        }
+        Action::Quit => quit(cx),
+    }
+}
+
+/// 主窗口带到前面（关着时重新打开），在它上面做 `act`；开不了窗口时提示原因。
+fn with_shell(cx: &mut App, act: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)) {
     let Some(shown) = show(None, cx) else {
         return;
     };
-    let handed = shown.and_then(|(handle, shell)| {
+    let done = shown.and_then(|(handle, shell)| {
         handle.update(cx, |_, window, cx| {
-            shell.update(cx, |shell, cx| shell.handed_over(handoff, window, cx))
+            shell.update(cx, |shell, cx| act(shell, window, cx))
         })
     });
-    if let Err(error) = handed {
-        tell(format!("再次打开应用时开不了窗口：{error}"), cx);
+    if let Err(error) = done {
+        tell(format!("无法打开窗口：{error}"), cx);
     }
 }
 
@@ -206,7 +256,7 @@ pub fn may_quit(cx: &mut App) -> bool {
         .unwrap_or(true)
 }
 
-/// 托盘里点了退出：不用问时立即退出，否则问（见 [`may_quit`]）。
+/// 退出应用（托盘、安装更新）：不用问时立即退出，否则问（见 [`may_quit`]）。
 pub fn quit(cx: &mut App) {
     if may_quit(cx)
         && let Some(tasks) = tasks(cx)
@@ -218,15 +268,15 @@ pub fn quit(cx: &mut App) {
 /// macOS 的程序坞、菜单、注销、关机要退出时先问（见 [`may_quit`]）：要问时先不答复，问完、等完由
 /// [`Tasks::leave`] 或 [`Tasks::stay`] 答复，注销、关机随之接着进行或取消。启动时没装上询问的方法时为原因。
 #[cfg(target_os = "macos")]
-pub fn ask_before_terminate(cx: &mut App) -> Result<(), hs_dlx_macos::Error> {
+pub fn ask_before_terminate(cx: &mut App) -> Result<(), solen_macos::Error> {
     let app = cx.to_async();
     // 系统在主线程的事件循环里调，不在 GPUI 持有应用状态时：GPUI 的退出是异步发出的
-    hs_dlx_macos::ask_before_terminate(move || {
+    solen_macos::ask_before_terminate(move || {
         app.update(|cx| {
             if may_quit(cx) {
-                hs_dlx_macos::Reply::Now
+                solen_macos::Reply::Now
             } else {
-                hs_dlx_macos::Reply::Later
+                solen_macos::Reply::Later
             }
         })
     })

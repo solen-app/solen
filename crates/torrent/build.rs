@@ -52,7 +52,7 @@ fn main() {
             None => build.define(&define, None),
         };
     }
-    build.compile("hs-dlx-torrent-shim");
+    build.compile("solen-torrent-shim");
 
     let lib = dist.join("lib");
     println!("cargo:rustc-link-search=native={}", lib.display());

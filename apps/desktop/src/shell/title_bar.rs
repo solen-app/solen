@@ -12,8 +12,9 @@ use gpui_kit::{
 
 use super::Shell;
 use crate::tasks::Tasks;
-use crate::ui::{self, TITLE_HEIGHT};
-use crate::{format, ring, theme};
+use crate::ui::TITLE_HEIGHT;
+use crate::widgets::ring;
+use crate::{format, theme};
 
 /// 标志的小环（画到 [`ring::LOGO_ARC`]）的边长与环宽。
 const LOGO: f32 = 18.;
@@ -28,10 +29,12 @@ const LOW_SPACE: u64 = 1 << 30;
 const SETTINGS: f32 = 34.;
 
 impl Shell {
+    /// `single` 为单栏（窗口窄）：可用空间只在不足时写。
     pub(super) fn render_header(
         &self,
         tasks: &Tasks,
         now: Instant,
+        single: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let activity = tasks.activity(now);
@@ -44,6 +47,7 @@ impl Shell {
             ),
             Err(reason) => (reason.clone(), true),
         });
+        let space = space.filter(|(_, warn)| *warn || !single);
         // TitleBar 把放子元素的整条标成拖动区。Windows 上鼠标下的命中列表里有拖动区时，系统把按下当成拖标题栏，点击
         // 到不了元素；能点的元素都要 occlude，把拖动区挡在命中列表外
         TitleBar::new()
@@ -61,14 +65,11 @@ impl Shell {
                         canvas(
                             |_, _, _| {},
                             |bounds, _, window, _| {
-                                ring::paint_arc(
-                                    bounds,
-                                    LOGO_WIDTH,
-                                    ring::LOGO_ARC,
-                                    theme::accent(),
-                                    theme::line(),
-                                    window,
-                                );
+                                for (span, color) in
+                                    [(1., theme::outline()), (ring::LOGO_ARC, theme::accent())]
+                                {
+                                    ring::arc(bounds, LOGO_WIDTH, 0., span, color, window);
+                                }
                             },
                         )
                         .size(px(LOGO)),
@@ -77,7 +78,7 @@ impl Shell {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::BOLD)
-                            .child("hs-dlx"),
+                            .child("Solen"),
                     ),
             )
             .child(
@@ -93,32 +94,82 @@ impl Shell {
                             .text_size(px(13.))
                             .text_color(theme::accent())
                             .cursor_pointer()
-                            .hover(|s| s.text_color(theme::accent_pale()))
+                            .hover(|s| s.text_color(theme::ink()))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_updates(window, cx);
                             }))
                             .child(format!("新版本 {version}"))
                     }))
-                    .child(ui::num(
+                    .child(
                         div()
                             .flex()
                             .gap(px(18.))
                             .text_size(px(13.))
-                            .text_color(theme::soft())
+                            .text_color(theme::ink_2())
                             .children(activity)
                             .children(space.map(|(text, warn)| {
                                 div()
                                     .when(warn, |s| s.text_color(theme::warn()))
                                     .child(text)
                             })),
-                    ))
-                    .child(self.settings_button(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(self.plugins_button(tasks, cx))
+                            .child(self.settings_button(cx)),
+                    ),
             )
     }
 
-    /// 设置的按钮：齿轮，设置页开着时发光。
+    /// 插件页按钮：位于设置按钮左侧，已装插件有新版本时带个数。
+    fn plugins_button(&self, tasks: &Tasks, cx: &Context<Self>) -> impl IntoElement {
+        let on = self.plugins_open();
+        let updates = tasks.plugin_updates();
+        div()
+            .id("plugins")
+            .occlude()
+            .h(px(SETTINGS))
+            .min_w(px(SETTINGS))
+            .px(px(if updates > 0 { 10. } else { 0. }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(10.))
+            .border_1()
+            .cursor_pointer()
+            .map(|button| {
+                if on {
+                    button
+                        .border_color(theme::outline())
+                        .bg(theme::hover())
+                        .text_color(theme::accent())
+                } else {
+                    button
+                        .border_color(gpui_kit::transparent_black())
+                        .text_color(theme::ink_3())
+                        .hover(|s| s.bg(theme::hover()))
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_plugins(window, cx)))
+            .child(Icon::new(gpui_kit::assets::IconName::Blocks).size(px(17.)))
+            .when(updates > 0, |button| {
+                button.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent())
+                        .child(updates.to_string()),
+                )
+            })
+    }
+
+    /// 设置的按钮：齿轮，设置开着时为主色、有底。
     fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let on = self.settings.is_some();
+        let on = self.settings_open();
         div()
             .id("settings")
             .occlude()
@@ -132,14 +183,14 @@ impl Shell {
             .map(|button| {
                 if on {
                     button
-                        .border_color(theme::edge())
-                        .bg(theme::selected())
+                        .border_color(theme::outline())
+                        .bg(theme::hover())
                         .text_color(theme::accent())
                 } else {
                     button
                         .border_color(gpui_kit::transparent_black())
-                        .text_color(theme::muted())
-                        .hover(|s| s.bg(theme::selected()))
+                        .text_color(theme::ink_3())
+                        .hover(|s| s.bg(theme::hover()))
                 }
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)))

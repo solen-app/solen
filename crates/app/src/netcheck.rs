@@ -1,6 +1,6 @@
 //! 检测 BT 用的网络：DHT（直连与经 BT 代理）、UDP 的 tracker、IPv6、监听与端口映射、外部连入，各下结论，再按「BT
 //! 现在经不经代理」给一句建议。只发握手类的包（DHT 的 ping 与 find_node、BEP 15 的 connect，事务号随机），不带任何
-//! 种子的信息哈希。探测与下结论分开：各探测函数量出 [`Measured`]（由 [`crate::Service::check_network`] 汇总），
+//! 种子的信息哈希。探测与下结论分开：各探测函数量出 [`Measured`]（由 [`crate::Handle::check_network`] 汇总），
 //! [`report`] 只照它下结论。
 
 use std::collections::hash_map::RandomState;
@@ -166,21 +166,20 @@ pub(crate) fn drops_udp(direct: &Dht, proxied: &Dht) -> bool {
 }
 
 /// 代理接了 UDP 转发却没转发出去时的说明。
-pub(crate) const DROPS_UDP: &str =
-    "代理接了 UDP 转发，但没转发出去：代理的节点可能不支持 UDP，换节点或在代理里打开 UDP";
+pub(crate) const DROPS_UDP: &str = "代理未能转发 UDP，请更换节点或在代理中开启 UDP";
 
 /// 经代理问的 DHT 引导节点被 TUN 代理解析成假地址、一个都没回时的说明。libtorrent 解析引导节点同样用本机的 DNS，
 /// 拿到的也是这些假地址。
 pub(crate) static PROXY_FAKE_IP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let hosts: Vec<&str> = DHT_BOOTSTRAP.iter().map(|(host, _)| *host).collect();
     format!(
-        "DHT 引导节点被系统里的 TUN 代理解析成了假地址（198.18.0.0/15），经这个代理一个都没回；BT 同样照这些地址问，没有存下的节点时只靠 DHT 的磁力取不到种子信息。BT 代理不是 TUN 代理自己的 SOCKS 端口时，在 TUN 代理里把 {} 排除出 fake-ip（改完重启 hs-dlx：BT 只在启动时解析一次），或改用它的 SOCKS 端口；已是时，是它的节点没转发 UDP，换节点或打开 UDP",
+        "DHT 引导节点被系统中的 TUN 代理解析为虚假地址（198.18.0.0/15），使用此代理时无响应。请在 TUN 代理中把 {} 排除出 fake-ip 并重启 Solen，或改用 TUN 代理的 SOCKS 端口；已使用该端口时，请更换节点或开启 UDP",
         hosts.join("、")
     )
 });
 
 /// TUN 代理的 fake-ip 改好之后、BT 还拿着之前解析到的假地址时的说明（见 [`crate::torrent::Bt::set_proxy_check`]）。
-pub(crate) const RESTART_AFTER_FAKE_IP: &str = "DHT 引导节点现在解析得到真实地址了，但 BT 还用着之前解析到的假地址（只在启动时解析一次）：重启 hs-dlx 后生效";
+pub(crate) const RESTART_AFTER_FAKE_IP: &str = "DHT 引导节点的地址需要重新解析，请重启 Solen";
 
 /// 经代理问的引导节点解析得怎样；没量（握手没成）或一个都没解析出来时都为假。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -245,7 +244,8 @@ pub(crate) async fn through_proxy(
 }
 
 /// 经代理问 DHT 引导节点一个都没回时的说明（只经代理问，分不清是代理还是网络的问题）。
-pub(crate) const PROXY_SILENT: &str = "经代理问 DHT 引导节点一个都没回：代理可能没转发 UDP（换节点或在代理里打开 UDP），也可能网络不通";
+pub(crate) const PROXY_SILENT: &str =
+    "使用代理时 DHT 引导节点无响应，代理可能未转发 UDP，也可能网络不通";
 
 /// 后台看着 BT 代理时探它（只经代理发包，不从本机直连发）：握手、申请转发 UDP，再经它向引导节点 `hosts` 各发一个
 /// find_node（不 ping 别的节点），照 [`judge_proxy`] 下结论，并给出引导节点解析得怎样。开不了本机的 UDP 套接字时也
@@ -263,7 +263,7 @@ pub(crate) async fn probe_proxy(
         Ok(Err(why)) => return (ProxyCheck::Silent(why), Resolved::default()),
         Err(error) => {
             return (
-                ProxyCheck::Silent(format!("开不了 UDP 套接字：{error}")),
+                ProxyCheck::Silent(format!("无法打开 UDP 套接字：{error}")),
                 Resolved::default(),
             );
         }
@@ -305,7 +305,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
         dht.health()
     };
     let tun = if dht.tun {
-        "；引导节点解析成了 198.18 开头的地址，系统里的 TUN 代理接管了，这里的「直连」其实经它"
+        "；系统中的 TUN 代理已接管网络，「直连」实际经过该代理"
     } else {
         ""
     };
@@ -314,20 +314,20 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
             NetItem::Dht,
             CheckLevel::Bad,
             format!(
-                "直连的 DHT 没测完：{}",
+                "直连的 DHT 检测未完成：{}",
                 dht.failure.as_deref().unwrap_or_default()
             ),
         ),
         Health::Untested => check(
             NetItem::Dht,
             CheckLevel::Warn,
-            "解析不出 DHT 引导节点的地址（DNS 可能有问题），没测 DHT".to_owned(),
+            "无法解析 DHT 引导节点的地址，未检测 DHT，请检查 DNS".to_owned(),
         ),
         Health::Healthy => check(
             NetItem::Dht,
             CheckLevel::Ok,
             format!(
-                "直连的 DHT 正常：{} 个节点里 {} 个回应{tun}",
+                "直连的 DHT 正常：{} 个节点中 {} 个响应{tun}",
                 dht.nodes.asked, dht.nodes.replied
             ),
         ),
@@ -335,7 +335,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
             NetItem::Dht,
             CheckLevel::Warn,
             format!(
-                "直连的 DHT 说不准：{} 个节点回 {} 个（引导节点 {} 个回 {} 个），可再测一次{tun}",
+                "直连的 DHT 无法确定：{} 个节点中 {} 个响应（引导节点 {} 个中 {} 个），请重新检测{tun}",
                 dht.nodes.asked, dht.nodes.replied, dht.bootstrap.asked, dht.bootstrap.replied
             ),
         ),
@@ -343,7 +343,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
             NetItem::Dht,
             CheckLevel::Bad,
             format!(
-                "直连的 DHT 大多不通：{} 个节点回 {} 个（引导节点 {} 个回 {} 个），UDP 多半被运营商或路由器限制{tun}",
+                "直连的 DHT 大多不通：{} 个节点中 {} 个响应（引导节点 {} 个中 {} 个），UDP 可能被运营商或路由器限制{tun}",
                 dht.nodes.asked, dht.nodes.replied, dht.bootstrap.asked, dht.bootstrap.replied
             ),
         ),
@@ -352,25 +352,22 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
         Err(why) => check(
             NetItem::UdpTrackers,
             CheckLevel::Warn,
-            format!("UDP 的 tracker 没测成：{why}"),
+            format!("UDP tracker 检测失败：{why}"),
         ),
         Ok(ratio) if ratio.asked == 0 => check(
             NetItem::UdpTrackers,
             CheckLevel::Warn,
-            "公共 tracker 列表里没有写成 IP 地址的 UDP tracker，没测".to_owned(),
+            "公共 tracker 列表中没有可检测的 UDP tracker".to_owned(),
         ),
         Ok(ratio) if ratio.replied > 0 => check(
             NetItem::UdpTrackers,
             CheckLevel::Ok,
-            format!(
-                "UDP 的 tracker {} 个里 {} 个回应（列表里常有已下线的）",
-                ratio.asked, ratio.replied
-            ),
+            format!("UDP tracker {} 个中 {} 个响应", ratio.asked, ratio.replied),
         ),
         Ok(ratio) => check(
             NetItem::UdpTrackers,
             CheckLevel::Bad,
-            format!("UDP 的 tracker {} 个都没回", ratio.asked),
+            format!("UDP tracker {} 个均无响应", ratio.asked),
         ),
     });
     checks.push(match &measured.ipv6 {
@@ -378,23 +375,22 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
         Some(Err(why)) => check(
             NetItem::Ipv6,
             CheckLevel::Warn,
-            format!("有公网 IPv6，IPv6 的 UDP 没测完：{why}"),
+            format!("有公网 IPv6，IPv6 的 UDP 检测未完成：{why}"),
         ),
         Some(Ok(ratio)) if ratio.asked == 0 => check(
             NetItem::Ipv6,
             CheckLevel::Warn,
-            "有公网 IPv6，但解析不出引导节点的 IPv6 地址（DNS 可能滤掉了），没测 IPv6 的 UDP"
-                .to_owned(),
+            "有公网 IPv6，但无法解析引导节点的 IPv6 地址，未检测 IPv6 的 UDP".to_owned(),
         ),
         Some(Ok(ratio)) if ratio.replied > 0 => check(
             NetItem::Ipv6,
             CheckLevel::Ok,
-            "有公网 IPv6，IPv6 的 DHT 通".to_owned(),
+            "有公网 IPv6，IPv6 的 DHT 正常".to_owned(),
         ),
         Some(Ok(_)) => check(
             NetItem::Ipv6,
             CheckLevel::Warn,
-            "有公网 IPv6，但 IPv6 的 UDP 发出去没有回应".to_owned(),
+            "有公网 IPv6，但 IPv6 的 UDP 无响应".to_owned(),
         ),
     });
     // 经代理的：用不了的为大多不通；握手正常而引导节点都解析不出的为没测
@@ -407,7 +403,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
         (proxy, health)
     });
     checks.push(match &proxied {
-        None => check(NetItem::Proxy, CheckLevel::Ok, "没设 BT 代理".to_owned()),
+        None => check(NetItem::Proxy, CheckLevel::Ok, "未设置 BT 代理".to_owned()),
         Some((proxy, health)) => match (proxy.check.problem(), &proxy.dht, health) {
             (_, Some(through), _) if drops_udp(dht, through) => check(
                 NetItem::Proxy,
@@ -418,20 +414,20 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                 NetItem::Proxy,
                 CheckLevel::Bad,
                 format!(
-                    "BT 代理 {} 是通的，但 BT 还用着之前解析到的 DHT 引导节点的假地址：重启 hs-dlx 后生效",
+                    "BT 代理 {} 可用，但 DHT 引导节点的地址需要重新解析，请重启 Solen",
                     proxy.address
                 ),
             ),
             (Some(why), _, _) => check(
                 NetItem::Proxy,
                 CheckLevel::Bad,
-                format!("BT 代理 {} 用不了：{why}", proxy.address),
+                format!("BT 代理 {} 不可用：{why}", proxy.address),
             ),
             (None, _, Health::Untested) => check(
                 NetItem::Proxy,
                 CheckLevel::Warn,
                 format!(
-                    "BT 代理 {} 握手正常，但解析不出 DHT 引导节点的地址，没测它转发的 UDP",
+                    "BT 代理 {} 握手正常，但无法解析 DHT 引导节点的地址，未检测 UDP 转发",
                     proxy.address
                 ),
             ),
@@ -439,7 +435,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                 NetItem::Proxy,
                 CheckLevel::Ok,
                 format!(
-                    "经 BT 代理 {} 的 DHT 正常：{} 个节点里 {} 个回应",
+                    "使用 BT 代理 {} 的 DHT 正常：{} 个节点中 {} 个响应",
                     proxy.address, through.nodes.asked, through.nodes.replied
                 ),
             ),
@@ -449,7 +445,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                     NetItem::Proxy,
                     CheckLevel::Warn,
                     format!(
-                        "经 BT 代理 {} 的 DHT 说不准或大多不通：{} 个节点回 {} 个",
+                        "使用 BT 代理 {} 的 DHT 大多不通或无法确定：{} 个节点中 {} 个响应",
                         proxy.address, through.nodes.asked, through.nodes.replied
                     ),
                 )
@@ -459,7 +455,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
     // 出口 IP 与路由器的外网 IPv4 一比即知是不是运营商级 NAT；经 TUN 代理时量到的是代理的出口，不比
     let nat_hint = match dht.external {
         Some(ip) if !dht.tun => format!(
-            "；DHT 节点看到的出口 IP 为 {ip}：没开 VPN 或全局代理时，路由器管理页里的外网 IPv4 与它不同即是运营商级 NAT，映射也没用"
+            "；出口 IP 为 {ip}，未使用 VPN 或全局代理时，与路由器的外网 IPv4 不同即为运营商级 NAT，端口映射无效"
         ),
         _ => String::new(),
     };
@@ -467,59 +463,59 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
         (Some(_), _) => check(
             NetItem::Incoming,
             CheckLevel::Ok,
-            "经 BT 代理时不映射端口、不接受外部连入".to_owned(),
+            "使用 BT 代理时不映射端口、不接受外部连入".to_owned(),
         ),
         (None, None) => check(
             NetItem::Incoming,
             CheckLevel::Warn,
-            "BT 还没用过，没测监听、端口映射与外部连入".to_owned(),
+            "尚未使用过 BT，未检测端口映射与外部连入".to_owned(),
         ),
         (None, Some(session)) => {
             match (&session.listen_error, session.incoming, &session.mapping) {
                 (Some(why), _, _) => check(
                     NetItem::Incoming,
                     CheckLevel::Bad,
-                    format!("BT 没在监听（{why}）：外面连不进来"),
+                    format!("BT 未监听端口（{why}），外部节点无法连入"),
                 ),
                 (None, true, _) => check(
                     NetItem::Incoming,
                     CheckLevel::Ok,
-                    "有节点从外面连进来过".to_owned(),
+                    "已有外部节点连入".to_owned(),
                 ),
                 (None, false, Mapping::Mapped(port)) => check(
                     NetItem::Incoming,
                     CheckLevel::Ok,
-                    format!("路由器已映射端口（外部 {port}），还没有节点连进来{nat_hint}"),
+                    format!("路由器已映射端口（外部 {port}），尚无外部节点连入{nat_hint}"),
                 ),
                 (None, false, Mapping::Pending) => check(
                     NetItem::Incoming,
                     CheckLevel::Warn,
-                    "路由器还没回应端口映射".to_owned(),
+                    "路由器尚未响应端口映射".to_owned(),
                 ),
                 (None, false, Mapping::Failed(why)) => check(
                     NetItem::Incoming,
                     CheckLevel::Warn,
-                    format!("路由器没映射端口（{why}），外面连不进来{nat_hint}"),
+                    format!("路由器未映射端口（{why}），外部节点无法连入{nat_hint}"),
                 ),
             }
         }
     });
     let verdict = match &proxied {
-        _ if dht.failure.is_some() => "直连的 DHT 没测完：可再测一次".to_owned(),
+        _ if dht.failure.is_some() => "直连的 DHT 检测未完成，请重新检测".to_owned(),
         Some((proxy, _)) if proxy.check.problem() == Some(RESTART_AFTER_FAKE_IP) => {
-            "重启 hs-dlx：BT 还用着之前解析到的假地址，见上面「BT 代理」一项".to_owned()
+            "请重启 Solen，详见上方「BT 代理」".to_owned()
         }
         Some((proxy, _)) if proxy.check.problem() == Some(PROXY_FAKE_IP.as_str()) => {
-            "经 BT 代理的 DHT 不通，与系统里的 TUN 代理有关：见上面「BT 代理」一项".to_owned()
+            "使用 BT 代理的 DHT 不通，与系统中的 TUN 代理有关，详见上方「BT 代理」".to_owned()
         }
         None => match direct {
-            Health::Healthy => "网络正常：BT 能直接连".to_owned(),
-            Health::Uncertain => "结果说不准：可再测一次".to_owned(),
+            Health::Healthy => "网络正常，BT 可以直连".to_owned(),
+            Health::Uncertain => "无法确定结果，请重新检测".to_owned(),
             Health::Blocked => {
-                "直连的 UDP 大多不通：DHT 用不了，公开网络里人少的磁力很难取到种子信息。可在「BT 代理」设能转发 UDP 的 SOCKS5 代理"
+                "直连的 UDP 大多不通，DHT 不可用，冷门磁力链接可能无法获取种子信息。可在「BT 代理」中设置支持 UDP 的 SOCKS5 代理"
                     .to_owned()
             }
-            Health::Untested => "解析不出 DHT 引导节点：先检查网络与 DNS".to_owned(),
+            Health::Untested => "无法解析 DHT 引导节点，请检查网络与 DNS".to_owned(),
         },
         Some((proxy, health)) => {
             // 改法：没转发 UDP 时换节点或打开 UDP；连不上、被拒时看上面那一项写的原因
@@ -527,27 +523,27 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                 proxy.check,
                 ProxyCheck::Unreachable(_) | ProxyCheck::Refused(_)
             ) {
-                "见上面「BT 代理」一项"
+                "详见上方「BT 代理」"
             } else {
-                "换节点或在代理里打开 UDP"
+                "更换节点或在代理中开启 UDP"
             };
             match (health, direct) {
             (Health::Healthy, Health::Healthy) => {
-                "经 BT 代理正常；直连也正常，可关掉 BT 代理（经代理时外面连不进来）".to_owned()
+                "BT 代理与直连均正常，可关闭 BT 代理以允许外部节点连入".to_owned()
             }
-            (Health::Healthy, _) => "直连受限，经 BT 代理正常：保持开着 BT 代理".to_owned(),
-            (Health::Uncertain, _) => "经 BT 代理的结果说不准：可再测一次".to_owned(),
-            (Health::Untested, _) => "BT 代理握手正常，经它的 UDP 没测成：见上面「BT 代理」一项".to_owned(),
+            (Health::Healthy, _) => "直连受限，BT 代理正常，建议保持使用 BT 代理".to_owned(),
+            (Health::Uncertain, _) => "无法确定 BT 代理的结果，请重新检测".to_owned(),
+            (Health::Untested, _) => "BT 代理握手正常，UDP 检测未完成，详见上方「BT 代理」".to_owned(),
             (_, Health::Healthy) => {
-                format!("BT 现在经的代理不通，直连正常：关掉 BT 代理，或修好它（{fix}）")
+                format!("BT 代理不通，直连正常，请关闭 BT 代理或修复代理（{fix}）")
             }
             (_, Health::Uncertain) => format!(
-                "BT 现在经的代理不通；直连的结果说不准：先修好代理（{fix}），或关掉它再测一次直连"
+                "BT 代理不通，直连的结果无法确定，请修复代理（{fix}），或关闭代理后重新检测"
             ),
             (_, Health::Blocked) => {
-                format!("BT 代理不通，直连的 UDP 也大多不通：先修好代理（{fix}）")
+                format!("BT 代理不通，直连的 UDP 也大多不通，请修复代理（{fix}）")
             }
-            (_, Health::Untested) => "BT 代理不通，也解析不出 DHT 引导节点：先检查网络与 DNS".to_owned(),
+            (_, Health::Untested) => "BT 代理不通，且无法解析 DHT 引导节点，请检查网络与 DNS".to_owned(),
             }
         }
     };
@@ -1081,7 +1077,7 @@ mod tests {
         let plain = report(&restricted());
         assert_eq!(level(&plain, NetItem::Dht), CheckLevel::Bad);
         assert_eq!(level(&plain, NetItem::Ipv6), CheckLevel::Warn);
-        assert!(!text(&plain, NetItem::Ipv6).contains("关掉"));
+        assert!(!text(&plain, NetItem::Ipv6).contains("关闭"));
         let incoming = text(&plain, NetItem::Incoming);
         assert!(incoming.contains("120.229.78.85") && incoming.contains("运营商级 NAT"));
         assert!(plain.verdict.contains("BT 代理"));
@@ -1093,18 +1089,18 @@ mod tests {
         // 直连受限、经代理正常
         let mut measured = restricted();
         measured.proxy = proxied(ProxyCheck::Usable, Some(good.clone()));
-        assert!(report(&measured).verdict.contains("保持开着 BT 代理"));
+        assert!(report(&measured).verdict.contains("保持使用 BT 代理"));
         // 直连也正常：可关掉
         let mut both = healthy();
         both.proxy = proxied(ProxyCheck::Usable, Some(good));
-        assert!(report(&both).verdict.contains("可关掉 BT 代理"));
+        assert!(report(&both).verdict.contains("可关闭 BT 代理"));
         // 代理用不了、直连正常：不能说「网络正常」
         let mut broken = healthy();
         broken.proxy = proxied(ProxyCheck::Unreachable("连不上代理".into()), None);
         let broken = report(&broken);
         assert_eq!(level(&broken, NetItem::Proxy), CheckLevel::Bad);
         assert!(
-            broken.verdict.contains("关掉 BT 代理"),
+            broken.verdict.contains("关闭 BT 代理"),
             "{}",
             broken.verdict
         );
@@ -1118,8 +1114,8 @@ mod tests {
         let mut dropping = restricted();
         dropping.proxy = proxied(ProxyCheck::Usable, Some(dht_of(ratio(4, 0), ratio(0, 0))));
         let dropping = report(&dropping);
-        assert!(text(&dropping, NetItem::Proxy).contains("没转发出去"));
-        assert!(dropping.verdict.contains("先修好代理"));
+        assert!(text(&dropping, NetItem::Proxy).contains("未能转发 UDP"));
+        assert!(dropping.verdict.contains("请修复代理"));
     }
 
     #[test]
@@ -1160,7 +1156,7 @@ mod tests {
         // BT 没用过、监听失败
         let mut fresh = healthy();
         fresh.session = None;
-        assert!(text(&report(&fresh), NetItem::Incoming).contains("没用过"));
+        assert!(text(&report(&fresh), NetItem::Incoming).contains("尚未使用过"));
         fresh.session = Some(Session {
             listen_error: Some("address in use".into()),
             mapping: Mapping::Pending,
@@ -1380,7 +1376,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             probe_proxy(&unreachable, &[("127.0.0.1", answering.port())]).await,
-            (ProxyCheck::Unreachable(why), _) if why.contains("连不上代理")
+            (ProxyCheck::Unreachable(why), _) if why.contains("无法连接代理")
         ));
     }
 }

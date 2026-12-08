@@ -5,14 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hs_dlx_cloud::pikpak::{self, Client, Entry, Phase, Reason, Session, gcid::Gcid};
 use hs_m3u8_core::{
     CancellationToken, FileOutputOptions, FileProgress, FileRequest, HttpErrorKind, HttpOptions,
     Leftover, Proxy, Source, WorkDirProblem,
 };
-use tokio::task::JoinHandle;
+use solen_cloud::pikpak::{self, Client, Entry, Phase, Reason, Session, gcid::Gcid};
 
-use super::{Event, Shared, lock, throttled};
+use super::{Event, Shared, Work, lock, throttled};
 use crate::naming::{self, CloudPlace};
 use crate::store;
 use crate::{CloudFile, CloudSpec, Error, Failure, FailureKind, Status, Task, TaskId, TaskSpec};
@@ -67,11 +66,11 @@ pub enum CloudPhase {
     Paused,
 }
 
-/// 开始了的云离线任务。
+/// 备好了的云离线任务。
 pub(super) struct CloudRun {
     pub cancel: CancellationToken,
     /// 停下的结果，连同各文件收尾时核心没删掉的东西
-    pub done: JoinHandle<(Outcome, Vec<Leftover>)>,
+    pub work: Work<(Outcome, Vec<Leftover>)>,
 }
 
 /// 云离线任务停下的结果。
@@ -182,7 +181,7 @@ impl Shared {
         Client::new(self.engine.clone(), http, session)
     }
 
-    /// 开始云离线任务 `task`（经代理 `proxy`，取直链与下载走同一出口），登录状态从调用方持着 `store` 锁开的事务 `tx`
+    /// 备好云离线任务 `task`（经代理 `proxy`，取直链与下载走同一出口），登录状态从调用方持着 `store` 锁开的事务 `tx`
     /// 读；没登录时报 [`Error::NotLoggedIn`]。调用方须在运行时里。
     pub(super) fn launch_cloud(
         self: &Arc<Self>,
@@ -194,7 +193,7 @@ impl Shared {
         let cancel = CancellationToken::new();
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
-        let done = tokio::spawn(async move {
+        let work = Box::pin(async move {
             let leftovers = Mutex::new(Vec::new());
             let ctx = Ctx {
                 client: &client,
@@ -209,7 +208,7 @@ impl Shared {
             };
             (outcome, lock(&leftovers).split_off(0))
         });
-        Ok(CloudRun { cancel, done })
+        Ok(CloudRun { cancel, work })
     }
 
     async fn run_cloud(self: &Arc<Self>, task: &Task, ctx: Ctx<'_>) -> Result<u64, Stop> {
@@ -330,7 +329,7 @@ impl Shared {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             // 输出都已校验过，留下的空目录不影响结果
-            let _closed = self.events.send(Event::Orphaned {
+            self.events.send(Event::Orphaned {
                 paths: vec![work_dir],
                 reason: format!("删不掉：{error}"),
             });
@@ -508,12 +507,13 @@ impl Shared {
             .await
             .map_err(Stop::store)?;
             let work_dir = naming::file_work_dir(&root);
-            match self.write(|tx| store::set_cloud_root(tx, id, &root, &work_dir, &files)) {
-                Ok(()) => {
-                    // 标题换成了根名
-                    let _closed = self.events.send(Event::Renamed { id });
-                    return Ok((root, work_dir, files));
-                }
+            // 标题换成了根名
+            let rooted = self.change(|tx| {
+                store::set_cloud_root(tx, id, &root, &work_dir, &files)?;
+                store::get(tx, id)?.ok_or(Error::NotFound(id))
+            });
+            match rooted {
+                Ok(_) => return Ok((root, work_dir, files)),
                 Err(Error::PathTaken(path))
                     if !seen.contains(&naming::path_key(&path.to_string_lossy())) => {}
                 Err(error) => return Err(Stop::store(error)),
@@ -576,8 +576,7 @@ impl Shared {
                 control.progress(),
                 finished.clone(),
                 move |progress: FileProgress| {
-                    // 接收端随界面关闭而丢弃时没有谁要
-                    let _closed = events.send(Event::CloudProgress {
+                    events.send(Event::CloudProgress {
                         id: at.id,
                         progress: Box::new(CloudProgress::Fetching {
                             index: at.index,
@@ -661,8 +660,7 @@ impl Shared {
         let events = self.events.clone();
         let checked: Result<String, u64> = tokio::task::spawn_blocking(move || {
             gcid_of(&path, size, &cancelled, |checked| {
-                // 接收端随界面关闭而丢弃时没有谁要
-                let _closed = events.send(Event::CloudProgress {
+                events.send(Event::CloudProgress {
                     id: at.id,
                     progress: Box::new(CloudProgress::Verifying {
                         index: at.index,
@@ -840,8 +838,7 @@ impl Shared {
     }
 
     fn cloud_progress(&self, id: TaskId, progress: CloudProgress) {
-        // 接收端随界面关闭而丢弃时没有谁要
-        let _closed = self.events.send(Event::CloudProgress {
+        self.events.send(Event::CloudProgress {
             id,
             progress: Box::new(progress),
         });

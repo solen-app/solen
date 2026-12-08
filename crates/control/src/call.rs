@@ -1,0 +1,411 @@
+//! 各方法与它们的参数。参数里有认不出的字段时整条不收。
+
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+use solen_app::plugin::Permission;
+use solen_app::{InstallFrom, OutputKind};
+
+use crate::rpc::{Fault, Request};
+
+/// 通过鉴权之后能做的。
+#[derive(Debug)]
+pub enum Call {
+    List,
+    Get(Id),
+    Paste(Paste),
+    Choose(Choose),
+    Act(Act),
+    SetHeaders(SetHeaders),
+    Settings,
+    SetSettings(Box<Patch>),
+    Plugins,
+    PluginRepos,
+    AddPluginRepo(PluginRepoParam),
+    RemovePluginRepo(PluginRepoParam),
+    PluginIndex(PluginIndex),
+    PluginIndexes(PluginIndexes),
+    InspectPlugin(FromSource),
+    InstallPlugin(InstallPlugin),
+    UpdatePlugin(UpdatePlugin),
+    RollbackPlugin(PluginId),
+    CancelPlugin(PluginId),
+    SetPluginEnabled(SetPluginEnabled),
+    UninstallPlugin(PluginId),
+    SetPluginChannel(SetPluginChannel),
+    SetPluginAutoUpdate(SetPluginAutoUpdate),
+    PluginOptions(PluginSettingKey),
+    SetPluginSetting(SetPluginSetting),
+    SetPluginSite(SetPluginSite),
+    Info,
+    Quit(Quit),
+}
+
+impl Call {
+    pub fn parse(request: Request) -> Result<Call, Fault> {
+        let params = request.params;
+        Ok(match request.method.as_str() {
+            "tasks.list" => read::<Nothing>(params).map(|_| Call::List)?,
+            "tasks.get" => Call::Get(read(params)?),
+            "tasks.paste" => Call::Paste(read(params)?),
+            "tasks.choose" => Call::Choose(read(params)?),
+            "tasks.act" => Call::Act(read(params)?),
+            "tasks.setHeaders" => Call::SetHeaders(read(params)?),
+            "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
+            "settings.set" => Call::SetSettings(read(params)?),
+            "plugins.list" => read::<Nothing>(params).map(|_| Call::Plugins)?,
+            "plugins.repos" => read::<Nothing>(params).map(|_| Call::PluginRepos)?,
+            "plugins.addRepo" => Call::AddPluginRepo(read(params)?),
+            "plugins.removeRepo" => Call::RemovePluginRepo(read(params)?),
+            "plugins.index" => Call::PluginIndex(read(params)?),
+            "plugins.indexes" => Call::PluginIndexes(read(params)?),
+            "plugins.inspect" => Call::InspectPlugin(read(params)?),
+            "plugins.install" => Call::InstallPlugin(read(params)?),
+            "plugins.update" => Call::UpdatePlugin(read(params)?),
+            "plugins.rollback" => Call::RollbackPlugin(read(params)?),
+            "plugins.cancel" => Call::CancelPlugin(read(params)?),
+            "plugins.setEnabled" => Call::SetPluginEnabled(read(params)?),
+            "plugins.uninstall" => Call::UninstallPlugin(read(params)?),
+            "plugins.setChannel" => Call::SetPluginChannel(read(params)?),
+            "plugins.setAutoUpdate" => Call::SetPluginAutoUpdate(read(params)?),
+            "plugins.options" => Call::PluginOptions(read(params)?),
+            "plugins.setSetting" => Call::SetPluginSetting(read(params)?),
+            "plugins.setSite" => Call::SetPluginSite(read(params)?),
+            "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
+            "app.quit" => Call::Quit(read(params)?),
+            method => return Err(Fault::unknown_method(method)),
+        })
+    }
+}
+
+/// 照 `params` 读出参数。
+pub fn read<T: DeserializeOwned>(params: Value) -> Result<T, Fault> {
+    serde_json::from_value(params).map_err(|error| Fault::invalid_params(error.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+/// `auth`：连上后的第一条。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Auth {
+    pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Id {
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Paste {
+    pub text: String,
+    /// 绝对路径；不写时为设置里的保存目录
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choose {
+    pub id: i64,
+    pub answer: Answer,
+}
+
+/// 对可选项的选择，同 [`solen_app::Answer`]；`folder` 不写时为建任务时给的。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Answer {
+    Hls {
+        /// 可选项里变体的 `index`；不写时为画质最高的
+        variant: Option<usize>,
+        /// 可选项里音轨的 `index`；不写时为默认的
+        audio: Option<usize>,
+        output: Output,
+        folder: Option<PathBuf>,
+    },
+    Web {
+        choice: usize,
+        folder: Option<PathBuf>,
+    },
+    Files {
+        wanted: Vec<i32>,
+        folder: Option<PathBuf>,
+    },
+    File {
+        folder: Option<PathBuf>,
+    },
+    Stream {
+        index: usize,
+    },
+    OpenPage {},
+    Found {},
+    Install {},
+    SkipInstall {},
+    LoggedIn {},
+    SkipLogin {},
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Output {
+    Mp4,
+    Hls,
+    Both,
+}
+
+impl From<Output> for OutputKind {
+    fn from(output: Output) -> OutputKind {
+        match output {
+            Output::Mp4 => OutputKind::Mp4,
+            Output::Hls => OutputKind::Hls,
+            Output::Both => OutputKind::Both,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Act {
+    pub id: i64,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    Pause,
+    Resume,
+    InstallPlugin,
+    Stop,
+    Discard,
+    Forget,
+    Seed,
+    StopSeeding,
+    WriteRecorded,
+    SwitchToHls,
+    SwitchToMatroska,
+    Offload,
+    OpenPage,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetHeaders {
+    pub id: i64,
+    /// 各为名与值
+    pub headers: Vec<(String, String)>,
+}
+
+/// 要改的设置；没写的不动。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Patch {
+    pub folder: Option<PathBuf>,
+    /// `system`、`direct` 或代理地址
+    pub proxy: Option<String>,
+    pub theme: Option<Theme>,
+    pub seeding: Option<Seeding>,
+    /// 字节每秒；null 为不限
+    #[serde(default, deserialize_with = "present")]
+    pub upload_limit: Option<Option<NonZeroU32>>,
+    /// SOCKS5 代理的地址；null 为直连
+    #[serde(default, deserialize_with = "present")]
+    pub torrent_proxy: Option<Option<String>>,
+    pub check_updates: Option<bool>,
+    pub web_preference: Option<Preference>,
+    pub confirm_before_start: Option<bool>,
+    pub web_pages: Option<u8>,
+}
+
+/// 写了的字段，null 也算写了。
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    Eclipse,
+    BloodMoon,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preference {
+    Compatible,
+    Quality,
+}
+
+/// 做种：`off`，或到哪个条件停（都不写时一直做到手动停）。
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Seeding {
+    Off {},
+    Until {
+        ratio_percent: Option<NonZeroU32>,
+        minutes: Option<NonZeroU32>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quit {
+    /// 有任务在运行时也退出，它们暂停、下次打开后可继续
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRepoParam {
+    pub repository: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIndex {
+    #[serde(default)]
+    pub refresh: bool,
+    #[serde(default)]
+    pub repository: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginIndexes {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum FromSource {
+    Repo {
+        #[serde(default)]
+        repository: Option<String>,
+        id: String,
+        channel: Option<String>,
+    },
+    Github {
+        repository: String,
+        tag: String,
+        #[serde(default)]
+        path: String,
+    },
+    Local {
+        dir: PathBuf,
+    },
+}
+
+impl From<FromSource> for InstallFrom {
+    fn from(from: FromSource) -> InstallFrom {
+        match from {
+            FromSource::Repo {
+                repository,
+                id,
+                channel,
+            } => InstallFrom::Repo {
+                repository,
+                id,
+                channel,
+            },
+            FromSource::Github {
+                repository,
+                tag,
+                path,
+            } => InstallFrom::GitHub {
+                repository,
+                tag,
+                path,
+            },
+            FromSource::Local { dir } => InstallFrom::Local(dir),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallPlugin {
+    pub id: String,
+    pub from: FromSource,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePlugin {
+    pub id: String,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub sites: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginId {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginEnabled {
+    pub id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub sites: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginChannel {
+    pub id: String,
+    pub channel: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetPluginAutoUpdate {
+    pub id: String,
+    pub auto_update: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginSettingKey {
+    pub id: String,
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginSetting {
+    pub id: String,
+    pub key: String,
+    pub value: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPluginSite {
+    pub host: String,
+    pub plugin: String,
+}

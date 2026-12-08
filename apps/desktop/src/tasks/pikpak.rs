@@ -37,7 +37,7 @@ impl Tasks {
         self.pikpak.user = match self.service.pikpak_user() {
             Ok(Some(user)) => Some(Ok(user)),
             Ok(None) => None,
-            Err(error) => Some(Err(format!("读不出 PikPak 的账号：{error}"))),
+            Err(error) => Some(Err(format!("无法读取 PikPak 账号：{error}"))),
         };
     }
 
@@ -53,7 +53,7 @@ impl Tasks {
             let login = match started.await {
                 Ok(Ok(login)) => login,
                 Ok(Err(error)) => return finish(&this, cx, Err(error.to_string())),
-                Err(join) => return finish(&this, cx, Err(format!("要登录码时出错：{join}"))),
+                Err(join) => return finish(&this, cx, Err(format!("获取登录码时出错：{join}"))),
             };
             let pending = Pending {
                 user_code: login.user_code.clone(),
@@ -70,7 +70,7 @@ impl Tasks {
             let result = match login.done.await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("等登录确认时出错：{join}")),
+                Err(join) => Err(format!("等待登录确认时出错：{join}")),
             };
             finish(&this, cx, result);
         }));

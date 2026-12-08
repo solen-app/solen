@@ -1,0 +1,106 @@
+# 控制协议
+
+本机的其他程序经它添加和管理 Solen 的任务。信封为 [JSON-RPC 2.0](https://www.jsonrpc.org/specification)，每条消息是 WebSocket 的一条文字消息，不支持批量请求。
+
+## 开启与连接
+
+默认关闭。在「设置 → 外部控制」中开启，或用启动参数只对一次运行开启：
+
+```sh
+solen --control-port 0    # 0 为由系统分配端口
+```
+
+开启期间，应用数据根目录下的 `control.json` 写着 `port`、`token` 与 `pid`，仅本人可读写，关闭时删除。数据根目录：macOS 为 `~/Library/Application Support/solen`，Linux 为 `~/.local/share/solen`，Windows 在程序旁存在 `data/` 时为 `<安装目录>\data`（安装包默认创建），否则为 `%LOCALAPPDATA%\solen`。
+
+1. 连接 `ws://127.0.0.1:<port>/v1`。带 `Origin` 头的连接（网页发起的）一律拒绝（403）。
+2. 服务端发通知 `hello`：`{ "protocol": 1, "version": "0.6.0" }`。`protocol` 只在不兼容时加一；字段与通知可能增加，认不出的应忽略。
+3. 10 秒内发第一条请求 `auth`：`{ "token": "…" }`。没通过时答复错误并断开。
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "method": "auth", "params": { "token": "…" } }
+```
+
+限制：同时最多 8 个连接（超过时 `auth` 答复 `too-many-connections` 并断开）；一条消息最多 1 MiB；待发的通知最多 1024 条，客户端收得太慢、超过时断开，重连后用 `tasks.list` 重新取。
+
+## 方法
+
+参数都是对象，有认不出的字段时整条不收。没写结果的答复 `{}`。
+
+| 方法 | 参数 | 结果 |
+|---|---|---|
+| `tasks.list` | | `{ tasks }` |
+| `tasks.get` | `id` | `{ task }` |
+| `tasks.paste` | `text`，`folder?` | `{ lines }`：各行为 `{ id }` 或 `{ text, error }` |
+| `tasks.choose` | `id`，`answer` | |
+| `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
+| `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
+| `settings.get` | | 设置 |
+| `settings.set` | 要改的几项；有一项不对时都不改 | |
+| `plugins.list` | | `{ plugins, sites }` |
+| `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
+| `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
+| `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
+| `plugins.index` | `refresh?`，`repository?` | 指定插件仓库索引（省略 `repository` 为默认仓库） |
+| `plugins.indexes` | `refresh?` | `{ repos }`：全部已配置插件仓库各自的索引或错误信息 |
+| `plugins.inspect` | `kind: "repo" \| "github" \| "local"` 及来源参数（`repo` 可选 `repository`） | 安装前需确认的清单、权限、依赖大小与重合主机 |
+| `plugins.install` | `id`，`from`，`permissions?`，`sites?` | |
+| `plugins.update` | `id`，`permissions?`，`sites?` | |
+| `plugins.rollback` | `id` | |
+| `plugins.cancel` | `id` | |
+| `plugins.setEnabled` | `id`，`enabled`，`sites?` | |
+| `plugins.uninstall` | `id` | |
+| `plugins.setChannel` | `id`，`channel` | |
+| `plugins.setAutoUpdate` | `id`，`autoUpdate` | |
+| `plugins.options` | `id`，`key` | `{ options }`：`choice` 设置项的可选项 |
+| `plugins.setSetting` | `id`，`key`，`value` | |
+| `plugins.setSite` | `host`，`plugin` | |
+| `app.info` | | `{ protocol, version, pid }` |
+| `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
+
+- `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。
+- 答复只说明请求收下了，任务随后怎样以通知报来。
+- `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
+
+`action`：`pause`、`resume`、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+
+`open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
+
+### 选择
+
+任务的 `status` 为 `{ "kind": "waiting" }` 时停下等选择（`open-page` 打开的登录网页除外，见上），可选项在 `stage.offer`，用 `tasks.choose` 回答：
+
+| `offer.kind` | `answer` |
+|---|---|
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output: "mp4" \| "hls" \| "both", folder? }` |
+| `web-quality` | `{ kind: "web", choice, folder? }`：`choices` 的下标 |
+| `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder? }` |
+| `confirm`（有 `file`） | `{ kind: "file", folder? }` |
+| `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
+| `browsing` | `{ kind: "found" }` |
+| `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
+| `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
+| `page`（其余） | 在应用的网页中操作，不用回答 |
+
+`streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
+
+`variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。`folder` 不写时为添加任务时的保存目录。
+
+## 通知
+
+| 通知 | 内容 |
+|---|---|
+| `task.added`、`task.changed` | `task`（没有 `stage` 与 `actions`） |
+| `task.stage` | `id`，`stage`：准备到哪一步，或可选项；`null` 为可选项已失效，用 `resume` 重新准备（`open-page` 打开的网页关闭时也是 `null`，任务照 `status`） |
+| `task.progress` | `id`，`progress`：没发出的只留最新一条 |
+| `task.ended` | `id`，`status`，`leftovers`（未能删除的内容），`unsaved`（状态未能保存的原因） |
+| `task.removed` | `id` |
+| `settings.changed` | 用 `settings.get` 取新的 |
+| `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
+| `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
+| `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
+
+同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
+
+## 错误
+
+`error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，连接数已满为 -32002，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。

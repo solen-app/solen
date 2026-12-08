@@ -1,4 +1,4 @@
-随 hs-dlx 带的 QuickJS-NG 0.18.0 与它链入的库的许可证全文。由 scripts/licenses.py 生成。
+随 Solen 带的 QuickJS-NG 0.18.0 与它链入的库的许可证全文。由 scripts/licenses.py 生成。
 
 --------------------------------------------------------------------------------
 QuickJS-NG

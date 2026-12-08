@@ -1,6 +1,6 @@
 //! 编到应用发布的平台时，读 make runtime 备好的随应用带的 Python 与 QuickJS-NG（third_party/runtime/dist），把两个文件
-//! 的完整路径与各项的 id、可执行文件、Python 的 ABI 交给编译（见 main.rs 的 `bundle`），并设 `bundled_runtime`；没备好、
-//! 备的不是这个目标或不是当前的 scripts/runtime.py 备的时构建失败，不发出用不了网页视频的程序。编到 Windows 时另把 app.rc（应用图标）编进程序，编不了资源（缺资源编译器）时
+//! 的完整路径与各项的 id、可执行文件交给编译（见 main.rs 的 `bundle`），并设 `bundled_runtime`；没备好、
+//! 备的不是这个目标或不是当前的 scripts/runtime.py 备的时构建失败，不发出装不了插件的程序。编到 Windows 时另把 app.rc（应用图标）编进程序，编不了资源（缺资源编译器）时
 //! 构建失败，不发出没有图标的程序。
 
 use std::collections::HashMap;
@@ -34,7 +34,7 @@ fn runtime() {
         .join("../..");
     let dist = root.join("third_party/runtime/dist");
     let script = root.join("scripts/runtime.py");
-    let marker = dist.join(".hs-dlx-runtime");
+    let marker = dist.join(".solen-runtime");
     let env_file = dist.join("bundle.env");
     for path in [&script, &marker, &env_file] {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -75,21 +75,20 @@ fn runtime() {
     }
     // include_bytes! 直接用这两个完整路径（Path::join 拼的，各平台的分隔符都对）
     println!(
-        "cargo:rustc-env=HS_DLX_RUNTIME_PYTHON_PATH={}",
+        "cargo:rustc-env=SOLEN_RUNTIME_PYTHON_PATH={}",
         python.display()
     );
     println!(
-        "cargo:rustc-env=HS_DLX_RUNTIME_QUICKJS_PATH={}",
+        "cargo:rustc-env=SOLEN_RUNTIME_QUICKJS_PATH={}",
         quickjs.display()
     );
     for key in [
         "PYTHON_ID",
         "PYTHON_EXECUTABLE",
-        "PYTHON_ABI",
         "QUICKJS_ID",
         "QUICKJS_FILE",
     ] {
-        println!("cargo:rustc-env=HS_DLX_RUNTIME_{key}={}", get(key));
+        println!("cargo:rustc-env=SOLEN_RUNTIME_{key}={}", get(key));
     }
     println!("cargo:rustc-cfg=bundled_runtime");
 }

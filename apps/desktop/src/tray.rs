@@ -1,20 +1,22 @@
 //! 托盘图标（macOS 菜单栏、Windows 通知区域、Linux 的 StatusNotifierItem）：一个环，空闲时是应用的标志，在下点播时
-//! 按它们的平均进度走，在录直播时中间加一个实心点；macOS 在图标旁写百分比与 REC。菜单与悬停提示里是进行中的数量与
-//! 速度、要处理的失败（有失败的任务时这一行可点，点了打开窗口）；菜单里还有待看的提示（点了打开窗口）、打开窗口与
-//! 退出。Windows、Linux 上左键点图标即打开窗口。
+//! 按它们的平均进度走，在录直播时中间加一个实心点；macOS 在图标旁写百分比与 REC。菜单依次是等你处理的任务与待看的
+//! 提示（点了打开窗口，是任务时选中它）、进行中的数量与速度、打开主窗口、粘贴剪贴板里的链接、全部暂停与退出。Windows、
+//! Linux 上左键点图标即打开窗口。
 //!
 //! Linux 上桌面没有托盘宿主（如没装扩展的 GNOME）时图标建得起却看不见，所以它不是回到窗口的唯一入口：再次打开应用
-//! 也会回到窗口（见 hs-dlx-instance）。
+//! 也会回到窗口（见 solen-instance）。
 
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Rgba, Subscription, Task};
+use solen_app::TaskId;
 use tokio::sync::mpsc;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::ring::LOGO_ARC;
+use crate::shell::waiting;
 use crate::tasks::Tasks;
+use crate::widgets::ring::LOGO_ARC;
 use crate::{format, theme};
 
 /// 两次刷新托盘之间至少隔多久：进度每秒变好几次，菜单栏重画与 D-Bus 往返都不必跟这么快。
@@ -28,10 +30,45 @@ const ICON: u32 = 44;
 #[cfg(not(target_os = "macos"))]
 const ICON: u32 = 32;
 
-/// 托盘上要用户做的事。
-enum Action {
+/// 菜单里最多列几个等你处理的任务，其余只写数量；任务的名字最多写几个字。
+const WAITING_LISTED: usize = 5;
+const TITLE_CHARS: usize = 30;
+
+/// 菜单各项的编号；等你处理的任务为前缀加任务编号。
+const OPEN: &str = "open";
+const PASTE: &str = "paste";
+const PAUSE: &str = "pause";
+const QUIT: &str = "quit";
+const VIEW: &str = "view-";
+
+/// 用户在托盘上点的。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    /// 打开主窗口
     Open,
+    /// 打开主窗口并选中这个任务
+    View(TaskId),
+    /// 打开主窗口，用剪贴板里的文字建任务
+    Paste,
+    /// 暂停所有在准备、运行的任务
+    Pause,
     Quit,
+}
+
+impl Action {
+    /// 编号为 `id` 的菜单项是哪一个；不是上面那些编号的（分隔线、只显示的行）为 None。
+    fn of(id: &MenuId) -> Option<Action> {
+        match id.as_ref() {
+            OPEN => Some(Action::Open),
+            PASTE => Some(Action::Paste),
+            PAUSE => Some(Action::Pause),
+            QUIT => Some(Action::Quit),
+            id => id
+                .strip_prefix(VIEW)
+                .and_then(|id| id.parse().ok())
+                .map(|id| Action::View(TaskId(id))),
+        }
+    }
 }
 
 /// 托盘此刻显示的内容；与上次推给系统的相同的部分不再推。
@@ -42,9 +79,19 @@ struct Shown {
     recording: bool,
     /// 图标的颜色随主题（macOS 上是模板图，不用主题色）
     theme: theme::Theme,
+    /// 进行中的数量与速度
     status: String,
-    /// 有失败了、等处理的任务：状态那一行可点，点了打开窗口
-    failed: bool,
+    /// 有能暂停的任务
+    running: bool,
+    head: Head,
+}
+
+/// 菜单最上面要用户看的；都没有时不显示。
+#[derive(Clone, PartialEq)]
+struct Head {
+    /// 等你处理的任务与要做的事，新的在前
+    waiting: Vec<(TaskId, String)>,
+    /// 待看的提示有几条
     notices: usize,
 }
 
@@ -58,11 +105,10 @@ impl Global for Installed {}
 pub struct Tray {
     icon: TrayIcon,
     menu: Menu,
+    /// [`Head`] 此刻占菜单最上面几项（连同它下面的分隔线）
+    head: usize,
     status: MenuItem,
-    /// 「N 条提示待看」：有提示时插在状态那一行下面，点了打开窗口
-    notices: MenuItem,
-    /// `notices` 此刻在菜单里
-    notices_listed: bool,
+    pausing: MenuItem,
     /// 上次推给系统的；推的时候出错时为 None，下次整份重推
     shown: Option<Shown>,
     refreshed_at: Option<Instant>,
@@ -92,27 +138,26 @@ impl Tray {
         }
     }
 
-    /// 建托盘图标并留到应用退出，跟着 `tasks` 刷新；点「打开」时调 `open`，点「退出」时调 `quit`。要在应用跑起来之后
-    /// 调（GPUI 在主线程上调 `run` 的回调）。建不起（如 Linux 上没有 D-Bus 会话）时为原因。
+    /// 建托盘图标并留到应用退出，跟着 `tasks` 刷新；用户点的交给 `act`。要在应用跑起来之后调（GPUI 在主线程上调
+    /// `run` 的回调）。建不起（如 Linux 上没有 D-Bus 会话）时为原因。
     pub fn install(
         tasks: Entity<Tasks>,
-        open: impl Fn(&mut App) + 'static,
-        quit: impl Fn(&mut App) + 'static,
+        act: impl Fn(Action, &mut App) + 'static,
         cx: &mut App,
     ) -> Result<(), String> {
         let status = MenuItem::new("", false, None);
-        let notices = MenuItem::new("", true, None);
-        let opening = MenuItem::new("打开 hs-dlx", true, None);
-        let quitting = MenuItem::new("退出 hs-dlx", true, None);
+        let pausing = MenuItem::with_id(PAUSE, "全部暂停", false, None);
         let menu = Menu::new();
         menu.append_items(&[
             &status,
             &PredefinedMenuItem::separator(),
-            &opening,
+            &MenuItem::with_id(OPEN, "打开主窗口", true, None),
+            &MenuItem::with_id(PASTE, "粘贴剪贴板中的链接", true, None),
+            &pausing,
             &PredefinedMenuItem::separator(),
-            &quitting,
+            &MenuItem::with_id(QUIT, "退出 Solen", true, None),
         ])
-        .map_err(|error| format!("建不起托盘菜单：{error}"))?;
+        .map_err(|error| format!("无法创建托盘菜单：{error}"))?;
         let logo = ring_icon(LOGO_ARC, false)?;
         // macOS 上是模板图：只看透明度，系统按菜单栏的深浅配色
         #[cfg(target_os = "macos")]
@@ -121,33 +166,20 @@ impl Tray {
         let builder = TrayIconBuilder::new().with_icon(logo);
         let icon = builder
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("hs-dlx")
+            .with_tooltip("Solen")
             // macOS 上点图标照例弹菜单；别处左键打开窗口、右键弹菜单
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build()
-            .map_err(|error| format!("建不起托盘图标：{error}"))?;
+            .map_err(|error| format!("无法创建托盘图标：{error}"))?;
 
         // 系统在自己的线程或回调里报点击：转进通道，在界面线程上处理。通道随应用存在，发送不会失败；收的一方先
         // 不在时（应用正在退出）丢掉即可
         let (sender, mut actions) = mpsc::unbounded_channel();
-        let (open_ids, quit_id) = (
-            [
-                opening.id().clone(),
-                notices.id().clone(),
-                status.id().clone(),
-            ],
-            quitting.id().clone(),
-        );
         let menu_sender = sender.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            let action = if open_ids.contains(&event.id) {
-                Action::Open
-            } else if event.id == quit_id {
-                Action::Quit
-            } else {
-                return;
-            };
-            let _closing = menu_sender.send(action);
+            if let Some(action) = Action::of(&event.id) {
+                let _closing = menu_sender.send(action);
+            }
         }));
         // 不设处理函数时事件积在 tray-icon 的全局通道里没人取（macOS 上鼠标移过图标也有事件）；macOS 上点图标照例弹
         // 菜单，事件都不用
@@ -165,10 +197,7 @@ impl Tray {
         let tray = cx.new(|cx| {
             let handling = cx.spawn(async move |_, cx| {
                 while let Some(action) = actions.recv().await {
-                    cx.update(|cx| match action {
-                        Action::Open => open(cx),
-                        Action::Quit => quit(cx),
-                    });
+                    cx.update(|cx| act(action, cx));
                 }
             });
             let observing =
@@ -176,9 +205,9 @@ impl Tray {
             let mut tray = Tray {
                 icon,
                 menu,
+                head: 0,
                 status,
-                notices,
-                notices_listed: false,
+                pausing,
                 shown: None,
                 refreshed_at: None,
                 pending: None,
@@ -223,11 +252,8 @@ impl Tray {
         self.refreshed_at = Some(Instant::now());
         let read = tasks.read(cx);
         let activity = read.activity(Instant::now());
-        let mut status = format::activity(activity.running, activity.speed)
+        let status = format::activity(activity.running, activity.speed)
             .unwrap_or_else(|| "没有进行中的任务".to_owned());
-        if activity.failed > 0 {
-            status.push_str(&format!(" · {} 个需要处理", activity.failed));
-        }
         let shown = Shown {
             percent: activity
                 .progress
@@ -235,8 +261,13 @@ impl Tray {
             recording: activity.recording,
             theme: theme::current(),
             status,
-            failed: activity.failed > 0,
-            notices: read.notices().len(),
+            running: activity.running > 0,
+            head: Head {
+                waiting: waiting(read.rows())
+                    .map(|(row, ask)| (row.task.id, entry(&row.task.spec.title, &ask)))
+                    .collect(),
+                notices: read.notices().len(),
+            },
         };
         match self.apply(&shown) {
             Ok(()) => {
@@ -246,11 +277,10 @@ impl Tray {
                 self.retry = None;
             }
             Err(error) => {
-                self.shown = None;
                 if !self.reported {
                     self.reported = true;
                     tasks.update(cx, |tasks, cx| {
-                        tasks.tell(format!("托盘图标没能更新：{error}"), cx)
+                        tasks.tell(format!("托盘图标更新失败：{error}"), cx)
                     });
                 }
                 let wait = self.retry_after;
@@ -265,9 +295,10 @@ impl Tray {
         }
     }
 
-    /// 把 `shown` 与上次推给系统的不同的部分推过去。
+    /// 把 `shown` 与上次推给系统的不同的部分推过去；推成了由调用方记下。
     fn apply(&mut self, shown: &Shown) -> Result<(), String> {
-        let was = self.shown.as_ref();
+        let was = self.shown.take();
+        let was = was.as_ref();
         if was.is_none_or(|was| {
             (was.percent, was.recording, was.theme) != (shown.percent, shown.recording, shown.theme)
         }) {
@@ -291,32 +322,65 @@ impl Tray {
         }
         if was.is_none_or(|was| was.status != shown.status) {
             self.status.set_text(&shown.status);
-            self.status.set_enabled(shown.failed);
+        }
+        if was.is_none_or(|was| was.running != shown.running) {
+            self.pausing.set_enabled(shown.running);
+        }
+        if was.is_none_or(|was| was.head != shown.head) {
+            self.list_head(&shown.head)?;
+        }
+        let tooltip = |shown: &Shown| match shown.head.waiting.len() {
+            0 => format!("Solen · {}", shown.status),
+            waiting => format!("Solen · {} · {waiting} 个等你处理", shown.status),
+        };
+        if was.is_none_or(|was| tooltip(was) != tooltip(shown)) {
             self.icon
-                .set_tooltip(Some(format!("hs-dlx · {}", shown.status)))
+                .set_tooltip(Some(tooltip(shown)))
                 .map_err(|error| error.to_string())?;
-        }
-        if was.is_none_or(|was| was.notices != shown.notices) {
-            self.notices
-                .set_text(format!("{} 条提示待看", shown.notices));
-        }
-        match (self.notices_listed, shown.notices > 0) {
-            (false, true) => {
-                self.menu
-                    .insert(&self.notices, 1)
-                    .map_err(|error| error.to_string())?;
-                self.notices_listed = true;
-            }
-            (true, false) => {
-                self.menu
-                    .remove(&self.notices)
-                    .map_err(|error| error.to_string())?;
-                self.notices_listed = false;
-            }
-            _ => {}
         }
         Ok(())
     }
+
+    /// 菜单最上面换成 `head`。
+    fn list_head(&mut self, head: &Head) -> Result<(), String> {
+        while self.head > 0 {
+            self.menu.remove_at(0);
+            self.head -= 1;
+        }
+        let mut items: Vec<Box<dyn IsMenuItem>> = Vec::new();
+        for (id, text) in head.waiting.iter().take(WAITING_LISTED) {
+            let id = format!("{VIEW}{}", id.0);
+            items.push(Box::new(MenuItem::with_id(id, text, true, None)));
+        }
+        let more = head.waiting.len().saturating_sub(WAITING_LISTED);
+        for (count, text) in [
+            (more, format!("还有 {more} 个等你处理")),
+            (head.notices, format!("{} 条提示待查看", head.notices)),
+        ] {
+            if count > 0 {
+                items.push(Box::new(MenuItem::with_id(OPEN, text, true, None)));
+            }
+        }
+        if !items.is_empty() {
+            items.push(Box::new(PredefinedMenuItem::separator()));
+        }
+        for item in items {
+            self.menu
+                .insert(item.as_ref(), self.head)
+                .map_err(|error| error.to_string())?;
+            self.head += 1;
+        }
+        Ok(())
+    }
+}
+
+/// 菜单里的一个任务：名字（长的截短）与要做的事。`&` 在菜单里标记快捷字母，写两个才显示一个。
+fn entry(title: &str, ask: &str) -> String {
+    let mut short: String = title.chars().take(TITLE_CHARS).collect();
+    if short.len() < title.len() {
+        short.push('…');
+    }
+    format!("{short} · {ask}").replace('&', "&&")
 }
 
 /// 托盘的环：从正上方顺时针画到 `arc`（0 到 1），其余是淡的底环；`dot` 时中间加一个实心点。macOS 上是模板图（只看
@@ -328,14 +392,14 @@ fn ring_icon(arc: f32, dot: bool) -> Result<Icon, String> {
         (
             rgba8(theme::accent()),
             {
-                let [r, g, b, _] = rgba8(theme::muted());
+                let [r, g, b, _] = rgba8(theme::ink_3());
                 [r, g, b, 150]
             },
             rgba8(theme::live()),
         )
     };
     Icon::from_rgba(ring(ICON, arc, dot, ink, track, mark), ICON, ICON)
-        .map_err(|error| format!("画不出托盘图标：{error}"))
+        .map_err(|error| format!("无法绘制托盘图标：{error}"))
 }
 
 fn rgba8(color: gpui_kit::Hsla) -> [u8; 4] {

@@ -1,6 +1,6 @@
 //! 应用的设置，与任务一起存在任务存储里。
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
 use hs_m3u8_core::Proxy;
@@ -22,12 +22,24 @@ pub struct Settings {
     /// BT 的节点连接、tracker 与 DHT 经的 SOCKS5 代理（`socks5://` 或 `socks5h://`，带端口，可带用户名与密码）；None
     /// 为直连。与 `proxy` 无关：那个只管 HTTP 的请求
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
-    /// 网页视频的 yt-dlp 装与更新走的渠道
-    pub web_channel: hs_dlx_ytdlp::Channel,
     /// 网页视频的画质选项按什么挑（见 [`crate::web::choices`]）
     pub web_preference: crate::web::Preference,
-    /// 解析网页视频时另从这个浏览器的这个用户资料读登录后的 Cookie；None 为不读
-    pub web_browser: Option<hs_dlx_ytdlp::CookieSource>,
+    /// 没有要选的任务（单个文件、只有一档的 HLS、直播、单文件种子）开始前先停下确认（[`crate::Ask::Confirm`]）；为否
+    /// 时它们粘贴后直接开始，存到建任务时给的保存目录
+    pub confirm_before_start: bool,
+    /// 同时最多开几个内置网页（在网页里找视频流的任务各占一个），1 到 3
+    pub web_pages: u8,
+    /// 打开应用时开控制协议（见 solen-control）
+    pub control_enabled: bool,
+    /// 控制协议监听的端口
+    pub control_port: NonZeroU16,
+}
+
+impl Settings {
+    /// [`Settings::web_pages`] 能取的值。
+    pub const WEB_PAGES: std::ops::RangeInclusive<u8> = 1..=3;
+    /// 没设过时的 [`Settings::control_port`]：在各平台自动分配的端口范围之外，不与临时连接相撞。
+    pub const CONTROL_PORT: NonZeroU16 = NonZeroU16::new(27680).unwrap();
 }
 
 impl Default for Settings {
@@ -40,9 +52,11 @@ impl Default for Settings {
             upload_limit: None,
             check_updates: true,
             torrent_proxy: None,
-            web_channel: hs_dlx_ytdlp::Channel::Stable,
             web_preference: crate::web::Preference::Compatible,
-            web_browser: None,
+            confirm_before_start: false,
+            web_pages: 2,
+            control_enabled: false,
+            control_port: Settings::CONTROL_PORT,
         }
     }
 }

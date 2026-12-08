@@ -1,11 +1,12 @@
 //! 应用的更新：设置里开着自动检查时，启动后与之后每天查一次 GitHub 上的最新版本；有新版本时顶栏提示，设置页里下载、
-//! 验签、装上，再照常退出（有任务在运行时问）。这次退出不可撤回时起接着更新的进程（见 [`hs_dlx_app::Restart`]），由它
+//! 验签、装上，再照常退出（有任务在运行时问）。这次退出不可撤回时起接着更新的进程（见 [`solen_app::Restart`]），由它
 //! 打开新版本；退出被取消时停在「已装好」，可再点重启。窗口关着时照常进行。
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{Context, Entity, Subscription, Task};
-use hs_dlx_app::{Release, Restart, UpdateFeed, Version};
+use solen_app::{Release, Restart, UpdateFeed, Version};
 
 use crate::tasks::Tasks;
 
@@ -14,24 +15,24 @@ const FIRST_CHECK: Duration = Duration::from_secs(10);
 /// 之后多久查一次。
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 发布的更新在哪：GitHub 上本仓库的最新 Release，安装包的签名用 update.pub 里的公钥验。调试构建里同时设了环境变量
-/// `HS_DLX_UPDATE_FEED`（最新 Release 的地址）与 `HS_DLX_UPDATE_KEY`（minisign 公钥）时换成它们，用于在本机走一遍
-/// 更新；发布构建只认这里写死的。
-pub fn feed() -> UpdateFeed {
+/// 发布的更新在哪：GitHub 上本仓库的最新 Release，安装包的签名用 update.pub 里的公钥验，下载目录放在应用数据根目录下的
+/// `dir`。调试构建里同时设了环境变量 `SOLEN_UPDATE_FEED`（最新 Release 的地址）与 `SOLEN_UPDATE_KEY`（minisign 公钥）
+/// 时换成它们，用于在本机走一遍更新；发布构建只认这里写死的。
+pub fn feed(dir: PathBuf) -> UpdateFeed {
     #[cfg(debug_assertions)]
     if let (Ok(latest), Ok(public_key)) = (
-        std::env::var("HS_DLX_UPDATE_FEED"),
-        std::env::var("HS_DLX_UPDATE_KEY"),
+        std::env::var("SOLEN_UPDATE_FEED"),
+        std::env::var("SOLEN_UPDATE_KEY"),
     ) {
         return UpdateFeed {
-            latest: hs_m3u8_core::Url::parse(&latest).expect("HS_DLX_UPDATE_FEED 要是地址"),
+            latest: hs_m3u8_core::Url::parse(&latest).expect("SOLEN_UPDATE_FEED 要是地址"),
             public_key,
-            dir: download_dir(),
+            dir,
         };
     }
     UpdateFeed {
         latest: hs_m3u8_core::Url::parse(
-            "https://api.github.com/repos/x-haose/hs-dlx/releases/latest",
+            "https://api.github.com/repos/solen-app/solen/releases/latest",
         )
         .expect("写死的地址有效"),
         public_key: include_str!("../update.pub")
@@ -39,13 +40,8 @@ pub fn feed() -> UpdateFeed {
             .nth(1)
             .expect("minisign 公钥文件的第二行是公钥")
             .to_owned(),
-        dir: download_dir(),
+        dir,
     }
-}
-
-/// 下载的安装包放在系统的临时目录下。
-fn download_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("hs-dlx-update")
 }
 
 /// 更新进行到哪一步。
@@ -66,7 +62,7 @@ pub enum UpdateState {
     /// 下完验过签名，在装
     Installing(Version),
     /// 装好了：macOS 已换上新版本；Windows 已下载并验过，点了重启退出时才装（见
-    /// [`hs_dlx_app::INSTALLED_BEFORE_RESTART`]）
+    /// [`solen_app::INSTALLED_BEFORE_RESTART`]）
     Installed(Version),
     /// 这一步没成：`release` 为查到的新版本（查的时候没成为 None），可再试
     Failed {
@@ -130,7 +126,7 @@ impl Updates {
             {
                 // 已在退出，界面没了：下次启动时报出来
                 let _unrecorded =
-                    hs_dlx_app::record_update_failure(&this.feed.dir, &error.to_string());
+                    solen_app::record_update_failure(&this.feed.dir, &error.to_string());
             }
             async {}
         });
@@ -168,19 +164,16 @@ impl Updates {
         )
     }
 
-    /// 换「自动检查更新」：存进了才换，改成自动时随即查一次；没存进时为原因。
-    pub fn set_auto(&mut self, auto: bool, cx: &mut Context<Self>) -> Result<(), String> {
-        self.tasks
-            .read(cx)
-            .service()
-            .set_check_updates(auto)
-            .map_err(|error| error.to_string())?;
+    /// 设置里的「自动检查更新」改成了 `auto`（已存进）：改成自动时随即查一次。与现在的相同时什么也不做。
+    pub fn follow(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if self.auto == auto {
+            return;
+        }
         self.auto = auto;
         if auto && self.checkable() {
             self.check(cx);
         }
         cx.notify();
-        Ok(())
     }
 
     /// 有待用户处理的新版本（顶栏提示它）。
@@ -227,7 +220,7 @@ impl Updates {
                     },
                     Err(error) => UpdateState::Failed {
                         release: None,
-                        reason: format!("查更新的任务没做完：{error}"),
+                        reason: format!("检查更新时出错：{error}"),
                     },
                 };
                 cx.notify();
@@ -301,7 +294,7 @@ impl Updates {
                 }
                 Err(error) => {
                     let _closed = this.update(cx, |this, cx| {
-                        this.fail(Some(release), format!("下载更新的任务没做完：{error}"), cx)
+                        this.fail(Some(release), format!("下载更新时出错：{error}"), cx)
                     });
                     return;
                 }
@@ -323,17 +316,17 @@ impl Updates {
                     this._work = None;
                     this.restart_now(cx);
                 }
-                Ok(Err(hs_dlx_app::Error::UpdateStranded(reason))) => {
+                Ok(Err(solen_app::Error::UpdateStranded(reason))) => {
                     // 应用已不在原处：不只写在设置页，另推一条提示，免得没看到就退出了
                     this.tasks.update(cx, |tasks, cx| {
-                        tasks.tell(format!("更新没换完：{reason}"), cx);
+                        tasks.tell(format!("更新未完成：{reason}"), cx);
                     });
                     this.state = UpdateState::Stranded(reason);
                     this._work = None;
                     cx.notify();
                 }
                 Ok(Err(error)) => this.fail(Some(release), error.to_string(), cx),
-                Err(error) => this.fail(Some(release), format!("装更新的任务没做完：{error}"), cx),
+                Err(error) => this.fail(Some(release), format!("安装更新时出错：{error}"), cx),
             });
         }));
         cx.notify();

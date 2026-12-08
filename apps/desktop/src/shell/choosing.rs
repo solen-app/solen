@@ -1,0 +1,135 @@
+//! 停下等用户的任务在舞台上的选择：按任务记着（[`Shell::picks`]），点一下改一处；「开始」时交给服务；改请求头的面板
+//! 保存后任务从头准备。
+
+use gpui_kit::{Context, PathPromptOptions, Window};
+use solen_app::{Answer, Status, TaskId};
+
+use super::Shell;
+use super::operations::resumes_after_headers;
+use crate::stage::{self, Pick, Picks};
+
+impl Shell {
+    /// 任务 `id` 此刻的选择与可选项都在时，对选择做 `change`；改了即记下。
+    fn with_picks(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Picks, &solen_app::Offer),
+    ) {
+        let tasks = self.tasks.read(cx);
+        let Some(row) = tasks.row(id) else {
+            return;
+        };
+        let Some(offer) = stage::offer(row) else {
+            return;
+        };
+        let mut picks = self
+            .picks
+            .get(&id)
+            .filter(|picks| picks.since == row.since)
+            .cloned()
+            .unwrap_or_else(|| stage::default_picks(row, offer));
+        change(&mut picks, offer);
+        self.picks.insert(id, picks);
+        cx.notify();
+    }
+
+    /// 舞台上点了一下。
+    pub(super) fn pick(&mut self, id: TaskId, pick: Pick, cx: &mut Context<Self>) {
+        self.with_picks(id, cx, |picks, offer| picks.apply(pick, offer));
+    }
+
+    /// 为任务 `id` 另选保存目录（只对这个任务）。
+    pub(super) fn pick_folder(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            // 选择期间窗口关掉时不再需要结果
+            let _closed = this.update(cx, |this, cx| match result {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
+                    this.pick(id, Pick::Folder(paths.swap_remove(0)), cx);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => this.tell(format!("无法打开目录选择：{error}"), cx),
+                Err(_) => this.tell("目录选择没有返回结果".to_owned(), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// 照舞台上的选择开始：交给 PikPak 云离线的经 `offload`，其余交上回答。还不能开始时（一个文件也没选）提示原因。
+    pub(super) fn start_chosen(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let answer = {
+            let tasks = self.tasks.read(cx);
+            let Some(row) = tasks.row(id) else {
+                return;
+            };
+            let Some(offer) = stage::offer(row) else {
+                return;
+            };
+            let picks = self
+                .picks
+                .get(&id)
+                .filter(|picks| picks.since == row.since)
+                .cloned()
+                .unwrap_or_else(|| stage::default_picks(row, offer));
+            if picks.cloud {
+                None
+            } else {
+                Some(picks.answer(offer))
+            }
+        };
+        match answer {
+            None => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
+            Some(Ok(answer)) => {
+                self.tasks
+                    .update(cx, |tasks, cx| tasks.choose(id, answer, cx));
+            }
+            Some(Err(reason)) => self.tell(reason.to_owned(), cx),
+        }
+    }
+
+    /// 存下请求头面板里的请求头：等用户的任务换上它们从头准备，停着的任务存下，改了可能就成的接着跑。面板里还没按回车的
+    /// 一条加不进去时什么也不做（原因显示在面板里）。
+    pub(super) fn save_stage_headers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, _)) = &self.editing_headers else {
+            return;
+        };
+        let id = *id;
+        let Some(row) = self.tasks.read(cx).row(id) else {
+            return;
+        };
+        if !matches!(row.task.status, Status::Waiting(_)) {
+            let resume = resumes_after_headers(row);
+            self.save_headers(resume, window, cx);
+            return;
+        }
+        let Some((_, editor)) = self.editing_headers.clone() else {
+            return;
+        };
+        let Some(headers) = editor.update(cx, |editor, cx| editor.confirm(window, cx)) else {
+            return;
+        };
+        if self.tasks.update(cx, |tasks, cx| {
+            tasks.choose(id, Answer::Headers(headers), cx)
+        }) {
+            self.editing_headers = None;
+        }
+        cx.notify();
+    }
+
+    /// 去掉已不适用的选择：任务没了、不在等用户、或可选项换了（[`Picks::since`]）。
+    pub(super) fn drop_stale_picks(&mut self, cx: &mut Context<Self>) {
+        let tasks = self.tasks.read(cx);
+        self.picks.retain(|id, picks| {
+            tasks.row(*id).is_some_and(|row| {
+                matches!(row.task.status, Status::Waiting(_)) && row.since == picks.since
+            })
+        });
+    }
+}

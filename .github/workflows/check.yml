@@ -35,7 +35,7 @@ jobs:
           install: make diffutils xz
 
       # 桌面应用（GPUI）链接的系统库：fontconfig（构建脚本经 pkg-config 找，连带 freetype）、xkbcommon 与它的 X11 部分；
-      # 嗅探页的网页（wry）要 WebKitGTK 4.1 与 GTK 3
+      # 内置网页（wry）要 WebKitGTK 4.1 与 GTK 3
       - name: 桌面界面的系统库（Linux）
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev
@@ -63,15 +63,19 @@ jobs:
 
       # 检查项定义在 Makefile 里。依赖图、许可证、覆盖率与 Python 脚本的检查与平台无关，只在 Linux 上查；格式、clippy、
       # 文档与测试涉及各平台专属的代码（cfg 下的），三个平台都查
-      - name: 安装 cargo-deny 与 cargo-llvm-cov（Linux）
+      - name: 安装 cargo-deny、cargo-llvm-cov 与 cargo-fuzz（Linux）
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
-          tool: cargo-deny@0.20.2,cargo-llvm-cov@0.9.1
+          tool: cargo-deny@0.20.2,cargo-llvm-cov@0.9.1,cargo-fuzz@0.13.2
 
       - name: 全部检查（Linux）
         if: runner.os == 'Linux'
         run: make check
+
+      - name: 模糊测试（Linux）
+        if: runner.os == 'Linux'
+        run: make fuzz FUZZ_SECONDS=30
 
       - name: 格式、clippy、文档、测试（macOS）
         if: runner.os == 'macOS'
@@ -80,7 +84,7 @@ jobs:
       # Windows 的 make 只在 MSYS2 里，而 MSYS2 的 link.exe 会遮住 MSVC 的链接器，所以直接运行与 Makefile 的
       # rs_fmt、rs_clippy、rs_doc、rs_test 相同的命令。每条命令单独一步：PowerShell 里一步跑几条命令时，只有最后一条的
       # 退出码算数
-      # 同 Makefile 里 rs_clippy、rs_doc、rs_test 经 runtime_present 依赖的 py_env：yt-dlp 的测试要项目的 .venv。上面
+      # 同 Makefile 里 rs_clippy、rs_doc、rs_test 经 runtime_present 依赖的 py_env：插件测试要项目的 .venv。上面
       # 「随应用带的运行时」只在缓存没命中时才建它，不能指望
       - name: Python 环境（Windows）
         if: runner.os == 'Windows'

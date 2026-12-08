@@ -1,7 +1,8 @@
 //! 与窗口无关的任务状态：任务服务、列表里的各行与它们这次运行收到的进度、要用户看的提示、退出进行到哪一步、保存目录
-//! 所在盘的可用空间、后打开的实例转交来的链接。对任务的操作在这里发起并收尾（读任务目录、放弃、新建的结果都在这里
-//! 落进各行），窗口只发起与显示，窗口不在时照常进行。
+//! 所在盘的可用空间、后打开的实例转交来的链接。各行只由服务的事件增删改（不论任务由谁新建、暂停、放弃）；对任务的
+//! 操作在这里发起并收尾（读任务目录、继续的起点、没做成的提示），窗口只发起与显示，窗口不在时照常进行。
 
+mod breaks;
 mod operations;
 mod pikpak;
 mod quit;
@@ -12,17 +13,19 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, EventEmitter, Subscription, Task};
-use hs_dlx_app::ytdlp::Browser;
-use hs_dlx_app::{Event, Events, Finished, SeedEnd, Service, Status, TaskId};
-use hs_dlx_instance::{Handoff, Handoffs, Received};
-use hs_m3u8_core::Stage;
+use hs_m3u8_core::{Leftover, Stage};
+use solen_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
+use solen_instance::{Handoff, Handoffs, Received};
 
-pub use self::operations::resume_label;
+pub use self::breaks::hour_share;
+pub use self::operations::{Pasted, Refusal, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
+pub use self::row::{
+    Amount, Disk, FileAmount, Output, Row, Walked, finished_text, folder, main_output,
+};
 #[cfg(test)]
-pub use self::row::sample;
-pub use self::row::{Amount, Disk, FileAmount, Output, Row, finished_text, main_output, saved_as};
+pub use self::row::{Present, sample};
 use crate::signals::Level;
 use crate::wait::within;
 
@@ -36,10 +39,10 @@ const FREE_SPACE_TIMEOUT: Duration = Duration::from_secs(3);
 fn free_space(folder: &std::path::Path) -> Result<u64, String> {
     match folder.try_exists() {
         Ok(true) => {
-            fs4::available_space(folder).map_err(|error| format!("读不出可用空间：{error}"))
+            fs4::available_space(folder).map_err(|error| format!("无法读取可用空间：{error}"))
         }
-        Ok(false) => Err("保存目录不在".to_owned()),
-        Err(error) => Err(format!("读不出可用空间：{error}")),
+        Ok(false) => Err("保存目录不存在".to_owned()),
+        Err(error) => Err(format!("无法读取可用空间：{error}")),
     }
 }
 
@@ -47,11 +50,17 @@ fn free_space(folder: &std::path::Path) -> Result<u64, String> {
 pub enum TasksEvent {
     /// 后打开的实例转交来的（已接手）：窗口到前台，有链接就探测
     HandedOver(Handoff),
+    /// 设置改了（不论由谁改的）：改后的
+    Configured(Box<Settings>),
+    /// 插件的状态、设置或记录变了
+    PluginsChanged,
+    /// 插件仓库列表发生了增删
+    PluginReposChanged,
 }
 
 /// 任务此刻合起来的样子。
 pub struct Activity {
-    /// 在运行的任务数
+    /// 进行中的任务数：准备中与在运行的
     pub running: usize,
     /// 合计下载速度（字节每秒）
     pub speed: f64,
@@ -59,8 +68,6 @@ pub struct Activity {
     pub progress: Option<f32>,
     /// 有在录的直播
     pub recording: bool,
-    /// 失败了、停着等处理的任务数
-    pub failed: usize,
 }
 
 /// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西）。
@@ -73,26 +80,24 @@ pub struct Tasks {
     service: Rc<Service>,
     /// 按新建先后
     rows: Vec<Row>,
+    /// 下一个进入新状态的行的 [`Row::since`]
+    next_since: u64,
+    /// 内置网页同时最多开几个（设置里的）
+    web_pages: u8,
     /// 新建任务默认保存到的目录
     folder: PathBuf,
+    /// 应用数据根目录（任务库、插件、更新与内置网页数据均在其下）
+    data_dir: PathBuf,
     notices: Vec<Notice>,
     next_notice: u64,
     quit: Quit,
     /// 撤回过几次退出（见 [`Tasks::stays`]）
     stays: u64,
-    /// 在服务里进行中的新建：退出要等它们（建成的随即暂停）
-    creating: usize,
-    /// 新建期间收到的、列表里还没有的任务的结束与改名事件：新建的结果与任务的事件走两条路，它们可能先到；加进那一行
-    /// 时按收到的先后再处理
-    early: Vec<Event>,
     /// 保存目录所在盘的可用空间（字节）：还没读到时为 None，读不出、目录不在或读超时时为原因
     free_space: Option<Result<u64, String>>,
+    /// 已装插件中有新版本的数量（供顶栏插件按钮显示角标）
+    plugin_updates: usize,
     pikpak: PikPak,
-    /// 设置里选的、本进程没有权限读它的数据的浏览器（见 [`Browser::access`]）；没选或读得了时为 None。打开应用与改了
-    /// 选的浏览器时查（见 [`Tasks::check_cookie_access`]）：macOS 上给了权限的进程要重开才拿得到，开着时不会变
-    cookies_denied: Option<Browser>,
-    /// 在后台查 `cookies_denied`：释放即取消（再查时换掉）
-    _cookie_check: Task<()>,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
     receives_handoffs: bool,
@@ -106,12 +111,14 @@ pub struct Tasks {
 impl EventEmitter<TasksEvent> for Tasks {}
 
 impl Tasks {
-    /// `handoffs` 为后打开的实例转交来的（见 hs-dlx-instance），收不了转交时为原因（提示一次，之后打开的实例各自
-    /// 报错）。
+    /// `web_pages` 为设置里内置网页同时最多开几个；`handoffs` 为后打开的实例转交来的（见 solen-instance），收不了
+    /// 转交时为原因（提示一次，之后打开的实例各自报错）。
     pub fn new(
         service: Service,
         mut events: Events,
         folder: PathBuf,
+        data_dir: PathBuf,
+        web_pages: u8,
         handoffs: Result<Handoffs, String>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -119,9 +126,12 @@ impl Tasks {
         let now = Instant::now();
         let mut problems = Vec::new();
         let rows: Vec<Row> = match service.tasks() {
-            Ok(tasks) => tasks.into_iter().map(|task| Row::new(task, now)).collect(),
+            Ok(tasks) => (0..)
+                .zip(tasks)
+                .map(|(since, task)| Row::new(task, now, since))
+                .collect(),
             Err(error) => {
-                problems.push(format!("读不出任务列表：{error}"));
+                problems.push(format!("无法读取任务列表：{error}"));
                 Vec::new()
             }
         };
@@ -145,9 +155,7 @@ impl Tasks {
                 }
             }),
             Err(reason) => {
-                problems.push(format!(
-                    "之后再打开应用（如在浏览器里点链接）时，链接交不到这个窗口：{reason}"
-                ));
+                problems.push(format!("再次打开应用时，链接无法交给当前窗口：{reason}"));
                 Task::ready(())
             }
         };
@@ -158,12 +166,16 @@ impl Tasks {
                 }
             }
         });
-        // 速度按时间窗算，没有新进度时也要随时间降下来：有任务在运行时每秒通知一次
+        // 速度按时间窗算，没有新进度时也要随时间降下来；准备中的写着准备了多久：有任务在运行或准备中时每秒通知一次
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |this, cx| {
-                    if this.rows.iter().any(|r| r.task.status == Status::Running) {
+                    if this
+                        .rows
+                        .iter()
+                        .any(|r| matches!(r.task.status, Status::Running | Status::Preparing))
+                    {
                         cx.notify();
                     }
                 });
@@ -172,20 +184,21 @@ impl Tasks {
                 }
             }
         });
+        let plugin_updates = count_plugin_updates(&service);
         let mut tasks = Tasks {
             service,
+            next_since: rows.len() as u64,
             rows,
+            web_pages,
             folder,
+            data_dir,
             notices: Vec::new(),
             next_notice: 0,
             quit: Quit::Staying,
             stays: 0,
-            creating: 0,
-            early: Vec::new(),
             free_space: None,
+            plugin_updates,
             pikpak: PikPak::default(),
-            cookies_denied: None,
-            _cookie_check: Task::ready(()),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
             _events: receiving,
@@ -198,7 +211,6 @@ impl Tasks {
             tasks.add_notice(problem);
         }
         tasks.reload_pikpak();
-        tasks.check_cookie_access(cx);
         let ids: Vec<TaskId> = tasks.rows.iter().map(|r| r.task.id).collect();
         for id in ids {
             tasks.after_stop(id, cx);
@@ -221,23 +233,16 @@ impl Tasks {
                     *reopened = true;
                 }
                 if self.quitting() {
-                    self.cancel_quit("再次打开了应用，没有退出".to_owned());
+                    self.cancel_quit("应用被再次打开，已取消退出".to_owned());
                 }
                 cx.emit(TasksEvent::HandedOver(handoff));
             }
-            Err(reason) => self.add_notice(format!("再次打开应用时带来的链接没收到：{reason}")),
+            Err(reason) => self.add_notice(format!("未能收到再次打开应用时的链接：{reason}")),
         }
         cx.notify();
     }
 
     fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
-        if let Event::Ended { id, .. } | Event::Renamed { id } = &event
-            && self.creating > 0
-            && self.row(*id).is_none()
-        {
-            self.early.push(event);
-            return;
-        }
         match event {
             Event::Progress { id, progress } => {
                 if let Some(row) = self.row_mut(id) {
@@ -247,10 +252,12 @@ impl Tasks {
                         row.signal(level, text);
                     }
                     if progress.stage == Stage::Recording
-                        && let Some(session) =
-                            row.timeline.observe(row.progress.as_ref(), &progress)
+                        && let Some(session) = row.breaks.observe(row.progress.as_ref(), &progress)
                     {
-                        row.signal(Level::Warn, format!("来源接不上，另起会话 {}", session + 1));
+                        row.signal(
+                            Level::Warn,
+                            format!("与来源衔接中断，开始会话 {}", session + 1),
+                        );
                     }
                     row.progress = Some(*progress);
                 }
@@ -280,9 +287,14 @@ impl Tasks {
                 }
             }
             Event::CloudProgress { id, progress } => {
+                // 换了一步或换了文件：哪些取回了、校验过了随之变了
+                let moved = self.row(id).is_some_and(|row| {
+                    row.cloud_progress
+                        .as_ref()
+                        .is_none_or(|was| cloud_step(was) != cloud_step(&progress))
+                });
                 if let Some(row) = self.row_mut(id) {
-                    if let hs_dlx_app::CloudProgress::Fetching { received, .. } = progress.as_ref()
-                    {
+                    if let solen_app::CloudProgress::Fetching { received, .. } = progress.as_ref() {
                         // 没有片数：剩余时间另按字节算
                         row.rate.update(Instant::now(), *received, 0);
                     }
@@ -293,10 +305,13 @@ impl Tasks {
                     }
                     row.cloud_progress = Some(*progress);
                 }
+                if moved {
+                    self.read_cloud_files(id);
+                }
             }
             Event::WebProgress { id, progress } => {
                 if let Some(row) = self.row_mut(id) {
-                    if let hs_dlx_app::WebProgress::Fetching { received, .. } = progress.as_ref() {
+                    if let solen_app::WebProgress::Fetching { received, .. } = progress.as_ref() {
                         row.rate.update(Instant::now(), *received, 0);
                     }
                     for (level, text) in
@@ -307,23 +322,21 @@ impl Tasks {
                     row.web_progress = Some(*progress);
                 }
             }
-            Event::Renamed { id } => match self.service.task(id) {
-                Ok(task) => {
-                    if let Some(row) = self.row_mut(id) {
-                        let was = row::file_name(&row.task.spec);
-                        row.task.work_dir = task.work_dir;
-                        row.set_spec(task.spec);
-                        let name = row::file_name(&row.task.spec);
-                        if name != was {
-                            row.signal(Level::Info, format!("保存为 {name}"));
-                        }
-                    }
+            Event::Added { task } => self.added(*task),
+            Event::Changed { task } => self.changed(*task),
+            Event::Stage { id, stage } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.set_preparation(stage.map(|stage| *stage));
                 }
-                Err(error) => {
-                    let title = self.title(id);
-                    self.add_notice(format!("「{title}」的保存位置定了，但读不出来：{error}"));
+            }
+            // 放弃的等结果到了再移除：没删干净的要写明是哪个任务，退出也等到那时
+            Event::Removed { id } => self.rows.retain(|row| row.task.id != id || row.discarding),
+            Event::Discarding { id } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.discarding = true;
                 }
-            },
+            }
+            Event::Discarded { id, result } => self.discarded(id, result, cx),
             Event::SeedingStarted { id } => {
                 if let Some(row) = self.row_mut(id) {
                     row.task.seeding = true;
@@ -334,7 +347,7 @@ impl Tasks {
             }
             Event::SeedingNotSaved { id, reason } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(Level::Warn, format!("做种的进度这次没存成：{reason}"));
+                    row.signal(Level::Warn, format!("做种进度保存失败：{reason}"));
                 }
             }
             Event::SeedingEnded { id, end, unsaved } => {
@@ -349,12 +362,11 @@ impl Tasks {
                         )
                     });
                     let (level, text) = match end {
-                        SeedEnd::Reached => (Level::Info, "做种到了设置里的条件，停下".to_owned()),
+                        SeedEnd::Reached => (Level::Info, "已达到做种条件，停止做种".to_owned()),
                         SeedEnd::Stopped => (Level::Info, "停止做种".to_owned()),
-                        SeedEnd::Incomplete => (
-                            Level::Warn,
-                            "磁盘上的文件不全（挪走、删了或大小变了），停止做种，不补下".to_owned(),
-                        ),
+                        SeedEnd::Incomplete => {
+                            (Level::Warn, "磁盘上的文件不完整，停止做种".to_owned())
+                        }
                         SeedEnd::Failed(message) => (Level::Error, format!("做种出错：{message}")),
                     };
                     let text = match uploaded {
@@ -365,7 +377,7 @@ impl Tasks {
                 }
                 if let Some(error) = unsaved {
                     self.add_notice(format!(
-                        "「{title}」的做种状态没能存下（{error}），下次打开可能接着做种"
+                        "「{title}」的做种状态保存失败（{error}），下次打开后可能继续做种"
                     ));
                 }
             }
@@ -380,33 +392,150 @@ impl Tasks {
                 let title = self.title(id);
                 let mut problems: Vec<String> = leftovers
                     .iter()
-                    .map(|leftover| format!("「{title}」完成时没删掉：{leftover}"))
+                    .map(|leftover| format!("「{title}」完成后未能删除：{leftover}"))
                     .collect();
                 if let Some(error) = unsaved {
                     problems.push(format!(
-                        "「{title}」已停下，但状态没能写进存储（{error}），之后每次写存储时会再写"
+                        "「{title}」已停止，但状态保存失败（{error}），稍后会自动重试"
                     ));
                 }
                 self.ended(id, status, result, total, problems, cx);
             }
             Event::TotalUnsaved { id, error } => {
                 let title = self.title(id);
-                self.add_notice(format!(
-                    "没能记下「{title}」的总片数：{error}；任务照常下载，停下时再记"
-                ));
+                self.add_notice(format!("「{title}」的总片数保存失败：{error}；不影响下载"));
             }
             Event::Orphaned { paths, reason } => {
                 let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 self.add_notice(format!(
-                    "新建任务时存储写不进，任务已取消，但留下了不在任何任务名下的 {}：{reason}",
+                    "任务保存失败，已取消新建，但留下了 {}：{reason}",
                     paths.join("、")
                 ));
                 if self.quitting() {
-                    self.cancel_quit("有要处理的东西，没有退出".to_owned());
+                    self.cancel_quit("有需要处理的内容，已取消退出".to_owned());
                 }
+            }
+            Event::SettingsChanged => self.configured(cx),
+            Event::Plugin { .. } => {
+                self.plugin_updates = count_plugin_updates(&self.service);
+                cx.emit(TasksEvent::PluginsChanged);
+            }
+            Event::PluginReposChanged => {
+                self.plugin_updates = count_plugin_updates(&self.service);
+                cx.emit(TasksEvent::PluginReposChanged);
             }
         }
         cx.notify();
+    }
+
+    /// 设置改了：换上保存目录与内置网页数，其余交给用到它们的。
+    fn configured(&mut self, cx: &mut Context<Self>) {
+        match self.service.settings() {
+            Ok(settings) => {
+                self.web_pages = settings.web_pages;
+                if let Some(folder) = &settings.folder
+                    && *folder != self.folder
+                {
+                    self.folder = folder.clone();
+                    self.watch_free_space(cx);
+                }
+                cx.emit(TasksEvent::Configured(Box::new(settings)));
+            }
+            Err(error) => self.add_notice(format!("无法读取更改后的设置：{error}")),
+        }
+    }
+
+    /// 建了任务（不论由谁建的）：加进列表；在退出时随即暂停（退出不开始新的运行）。
+    fn added(&mut self, task: solen_app::Task) {
+        if self.row(task.id).is_some() {
+            return;
+        }
+        let id = task.id;
+        let started = matches!(task.status, Status::Running | Status::Preparing);
+        let row = Row::new(task, Instant::now(), self.next_since);
+        self.next_since += 1;
+        self.rows.push(row);
+        if started && self.quitting() {
+            self.service.pause(id);
+        }
+    }
+
+    /// 任务在存储里的内容变了：换上新的。状态变了（等用户的换了要做的事也算）时记下进入的先后，在退出时又走起来的随即
+    /// 暂停；不再准备、也不在等用户时准备的步骤作废；开始运行时进度与速度重新算起（见 [`Row::start_run`]）；定下了的任务换了
+    /// 输出的文件名时写信号。
+    fn changed(&mut self, task: solen_app::Task) {
+        let since = self.next_since;
+        let Some(row) = self.row_mut(task.id) else {
+            return;
+        };
+        let state = |status: &Status| {
+            let ask = match status {
+                Status::Waiting(ask) => Some(*ask),
+                _ => None,
+            };
+            (std::mem::discriminant(status), ask)
+        };
+        let was = state(&row.task.status);
+        let settled = row.task.spec.pending().is_none();
+        let preparing = row.task.status == Status::Preparing;
+        let running = row.task.status == Status::Running;
+        let name = row.file_name.clone();
+        if task.status == Status::Running && !running {
+            row.start_run(task.write_only, Instant::now());
+        }
+        row.set_task(task);
+        if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
+            row.preparation = None;
+        }
+        if preparing && row.task.status == Status::Running {
+            row.signal(Level::Info, format!("开始下载 · 保存为 {}", row.file_name));
+        } else if settled && row.file_name != name {
+            let text = format!("保存为 {}", row.file_name);
+            row.signal(Level::Info, text);
+        }
+        if state(&row.task.status) == was {
+            return;
+        }
+        row.since = since;
+        let id = row.task.id;
+        let started = matches!(row.task.status, Status::Running | Status::Preparing);
+        self.next_since += 1;
+        if started && self.quitting() {
+            self.service.pause(id);
+        }
+    }
+
+    /// 放弃做完了：移除这一行；没做成的留着。没删干净与没做成的提示出来，在退出时就不退出了。
+    fn discarded(
+        &mut self,
+        id: TaskId,
+        result: Result<Vec<Leftover>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self.title(id);
+        let problems = match result {
+            Ok(leftovers) => {
+                self.rows.retain(|row| row.task.id != id);
+                leftovers
+                    .iter()
+                    .map(|leftover| format!("放弃「{title}」时未能删除：{leftover}"))
+                    .collect()
+            }
+            Err(reason) => {
+                if let Some(row) = self.row_mut(id) {
+                    row.discarding = false;
+                }
+                vec![format!("放弃「{title}」失败：{reason}")]
+            }
+        };
+        if !problems.is_empty() && self.quitting() {
+            self.cancel_quit("放弃未完成，已取消退出".to_owned());
+        }
+        for text in problems {
+            self.add_notice(text);
+        }
+        self.after_stop(id, cx);
+        self.quit_if_idle(cx);
     }
 
     /// 任务停下：改状态、总片数与结果，写信号，作废之前读到的任务目录内容后重读（或查输出）；`problems` 为要用户
@@ -438,7 +567,7 @@ impl Tasks {
             row.forget_disk();
         }
         if self.quitting() && (failed || !problems.is_empty()) {
-            self.cancel_quit(format!("「{title}」停下时有要处理的，没有退出"));
+            self.cancel_quit(format!("「{title}」需要处理，已取消退出"));
         }
         for text in problems {
             self.add_notice(text);
@@ -467,7 +596,7 @@ impl Tasks {
                     Some(value) => value,
                     None => {
                         let late = Err(format!(
-                            "可用空间读了 {} 秒没有结果",
+                            "读取可用空间超过 {} 秒",
                             FREE_SPACE_TIMEOUT.as_secs()
                         ));
                         let alive = this.update(cx, |this, cx| {
@@ -499,12 +628,17 @@ impl Tasks {
             .iter()
             .filter(|row| row.task.status == Status::Running)
             .collect();
+        let preparing = self
+            .rows
+            .iter()
+            .filter(|row| row.task.status == Status::Preparing)
+            .count();
         let shares: Vec<f32> = running
             .iter()
             .filter_map(|row| row.progress_share())
             .collect();
         Activity {
-            running: running.len(),
+            running: running.len() + preparing,
             speed: running
                 .iter()
                 .map(|row| row.rate.bytes_per_second(now))
@@ -512,11 +646,6 @@ impl Tasks {
             progress: (!shares.is_empty())
                 .then(|| shares.iter().sum::<f32>() / shares.len() as f32),
             recording: running.iter().any(|row| row.recording()),
-            failed: self
-                .rows
-                .iter()
-                .filter(|row| matches!(row.task.status, Status::Failed(_)))
-                .count(),
         }
     }
 
@@ -552,6 +681,26 @@ impl Tasks {
         &self.folder
     }
 
+    /// 应用数据根目录（任务库、插件与内置网页数据均在其下）。
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    /// 内置网页同时最多开几个（设置里的）。
+    pub fn web_pages(&self) -> u8 {
+        self.web_pages
+    }
+
+    /// 换内置网页同时最多开几个（[`solen_app::Settings::WEB_PAGES`]）：存进了才换。存不进时为原因。
+    pub fn set_web_pages(&mut self, pages: u8, cx: &mut Context<Self>) -> Result<(), String> {
+        self.service
+            .set_web_pages(pages)
+            .map_err(|error| error.to_string())?;
+        self.web_pages = pages;
+        cx.notify();
+        Ok(())
+    }
+
     /// 换新建任务默认保存到的目录：存进设置，存进了才换、按新目录读可用空间。存不进时为原因。
     pub fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
         self.service
@@ -567,36 +716,9 @@ impl Tasks {
         self.free_space.as_ref()
     }
 
-    /// 见 [`Tasks::cookies_denied`] 字段。
-    pub fn cookies_denied(&self) -> Option<Browser> {
-        self.cookies_denied
-    }
-
-    /// 在后台重查设置里选的浏览器的数据读不读得了，变了时通知窗口重画；读不出设置时提示原因。
-    pub fn check_cookie_access(&mut self, cx: &mut Context<Self>) {
-        let browser = match self.service.settings() {
-            Ok(settings) => settings.web_browser.map(|source| source.browser),
-            Err(error) => {
-                self.tell(
-                    format!("读不出设置，查不了能不能读浏览器的登录信息：{error}"),
-                    cx,
-                );
-                return;
-            }
-        };
-        let checking = cx
-            .background_executor()
-            .spawn(async move { browser.filter(|browser| browser.access().is_err()) });
-        self._cookie_check = cx.spawn(async move |this, cx| {
-            let denied = checking.await;
-            // 应用在退出时不再需要结果
-            let _closed = this.update(cx, |this, cx| {
-                if denied != this.cookies_denied {
-                    this.cookies_denied = denied;
-                    cx.notify();
-                }
-            });
-        });
+    /// 已装插件中有新版本的数量。
+    pub fn plugin_updates(&self) -> usize {
+        self.plugin_updates
     }
 
     pub fn notices(&self) -> &[Notice] {
@@ -624,10 +746,34 @@ impl Tasks {
     }
 }
 
+/// 云离线任务走到哪一步、哪个文件。
+fn cloud_step(
+    progress: &solen_app::CloudProgress,
+) -> (
+    std::mem::Discriminant<solen_app::CloudProgress>,
+    Option<usize>,
+) {
+    use solen_app::CloudProgress::{Fetching, Listing, Remote, Skipped, Verifying};
+    let index = match progress {
+        Remote { .. } | Listing => None,
+        Fetching { index, .. } | Skipped { index, .. } | Verifying { index, .. } => Some(*index),
+    };
+    (std::mem::discriminant(progress), index)
+}
+
+/// 统计已装插件中有可用新版本的数量。
+fn count_plugin_updates(service: &Service) -> usize {
+    service
+        .plugins()
+        .into_iter()
+        .filter(|info| info.update.is_some())
+        .count()
+}
+
 /// 任务停下时的信号。
 fn ended_signal(
     status: &Status,
-    spec: &hs_dlx_app::TaskSpec,
+    spec: &solen_app::TaskSpec,
     result: Option<&Finished>,
 ) -> (Level, String) {
     match status {
@@ -640,12 +786,15 @@ fn ended_signal(
             },
         ),
         Status::Paused if spec.torrent().is_some() || spec.cloud().is_some() => {
-            (Level::Info, "已暂停，已下的保留".to_owned())
+            (Level::Info, "已暂停，已下载的内容保留".to_owned())
         }
-        Status::Paused => (Level::Info, "已暂停，任务目录保留".to_owned()),
+        Status::Paused => (Level::Info, "已暂停，已下载的内容保留".to_owned()),
         Status::Failed(failure) => (Level::Error, failure.message.clone()),
-        Status::Running | Status::DiscardUnfinished => {
-            unreachable!("任务服务只在任务停下后发结束事件，停下的状态不会是运行中或放弃没做完")
+        Status::Waiting(_) => (Level::Info, "等待处理".to_owned()),
+        Status::Preparing | Status::Running | Status::DiscardUnfinished => {
+            unreachable!(
+                "任务服务只在任务停下后发结束事件，停下的状态不会是准备中、运行中或放弃没做完"
+            )
         }
     }
 }

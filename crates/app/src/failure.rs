@@ -1,11 +1,11 @@
-//! 任务失败的种类：把核心的错误与网页视频的解析错误翻译成界面要分开处理的几类，随失败的状态存进存储。
+//! 任务失败的种类：把核心的错误与插件协议的错误翻译成界面要分开处理的几类，随失败的状态存进存储。
 
-use hs_dlx_ytdlp::ExtractError;
 use hs_m3u8_core::remux::Error as RemuxError;
 use hs_m3u8_core::{
     Error as CoreError, FetchFailure, HttpErrorKind, RefreshReason, StallReason, Unsupported,
     WorkDirProblem,
 };
+use solen_plugin::{ConnectionFault, CookieReason, PluginError};
 
 /// 任务以失败结束：种类与说明。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,19 +16,127 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// 核心报的错误。
+    /// 核心报的错误；若内嵌了插件回调错误，按插件错误归类。
     pub fn of(error: &CoreError) -> Failure {
+        if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
+            return Failure::of_plugin(plugin);
+        }
         Failure {
             kind: FailureKind::of(error),
             message: error.to_string(),
         }
     }
 
-    /// 网页视频解析（或交回 yt-dlp 下载）报的错误。
-    pub fn of_extract(error: &ExtractError) -> Failure {
+    /// 插件解析或代下报的错误：连接失败的说明照 [`Connection::explain`] 写，读浏览器的登录信息失败的照细类写怎么办（插件
+    /// 给的原文里有读的是哪个浏览器）。
+    pub(crate) fn of_plugin(error: &PluginError) -> Failure {
+        let message = match error {
+            PluginError::Connection {
+                fault,
+                direct,
+                detail,
+            } => Connection::from(*fault).explain(*direct, detail),
+            PluginError::Cookies { reason, message } => cookie_trouble(*reason, message),
+            _ => error.to_string(),
+        };
         Failure {
-            kind: FailureKind::of_extract(error),
-            message: error.to_string(),
+            kind: FailureKind::of_plugin(error),
+            message,
+        }
+    }
+
+    /// 准备时自己取任务的地址（认它是什么）报的错误：连接失败的照 [`Connection::explain`] 写说明，`direct` 为这次
+    /// 没走代理；其余同 [`Failure::of`]。
+    pub(crate) fn of_identify(error: &CoreError, direct: bool) -> Failure {
+        let failure = Failure::of(error);
+        let fault = match error {
+            CoreError::Http {
+                kind: HttpErrorKind::Connect(_) | HttpErrorKind::Timeout,
+                ..
+            } => Connection::Unreachable,
+            CoreError::Http {
+                kind: HttpErrorKind::Proxy(_),
+                ..
+            } => Connection::Proxy,
+            _ => return failure,
+        };
+        Failure {
+            kind: failure.kind,
+            message: fault.explain(direct, &failure.message),
+        }
+    }
+}
+
+/// 读浏览器的登录信息失败时给用户看的说明：按细类 `reason` 写怎么办，`raw` 为插件给的原文。
+fn cookie_trouble(reason: CookieReason, raw: &str) -> String {
+    match reason {
+        CookieReason::Missing => {
+            format!("未找到所选浏览器的 Cookie 数据，请确认已用该浏览器打开过网站（{raw}）")
+        }
+        CookieReason::Denied if cfg!(target_os = "macos") => format!(
+            "系统未允许读取浏览器的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试（{raw}）"
+        ),
+        CookieReason::Denied => format!("没有权限读取浏览器的数据目录（{raw}）"),
+        CookieReason::Keychain => format!(
+            "未能取得解密浏览器 Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试（{raw}）"
+        ),
+        CookieReason::Keyring => format!("未能从系统密钥环取得解密浏览器 Cookie 的密钥（{raw}）"),
+        CookieReason::Encrypted => format!(
+            "Windows 上的该浏览器使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录（{raw}）"
+        ),
+        CookieReason::Locked => {
+            format!("浏览器的 Cookie 数据库正被占用，请先关闭该浏览器后重试（{raw}）")
+        }
+        CookieReason::Stalled => format!(
+            "等待读取浏览器 Cookie 超时：请查看是否有被遮挡的系统授权窗口，或关闭浏览器后重试（{raw}）"
+        ),
+        CookieReason::Other => raw.to_owned(),
+    }
+}
+
+/// 连接失败的细类：自己取地址的错误与插件报的都归到这几种，怎么办的说明只在 [`Connection::explain`] 写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Connection {
+    /// 连上后被中断
+    Reset,
+    /// 连接没建成：连不上、超时
+    Unreachable,
+    /// 代理拒绝或要认证
+    Proxy,
+}
+
+impl From<ConnectionFault> for Connection {
+    fn from(fault: ConnectionFault) -> Connection {
+        match fault {
+            ConnectionFault::Reset => Connection::Reset,
+            ConnectionFault::Unreachable => Connection::Unreachable,
+            ConnectionFault::Proxy => Connection::Proxy,
+        }
+    }
+}
+
+impl Connection {
+    /// 给用户看的说明：`detail` 为底层的原文，`direct` 为这次没走代理。直连时被中断或连不上多为网站在本地网络被
+    /// 拦截，写改用代理；经代理时多为这个出口连不上网站或被它拦截，写换节点。经 SOCKS 代理时，代理本身连不上与节点
+    /// 连不上网站分不出；直连时的代理出错只能是网站或中间设备回的 407，照原文。
+    pub(crate) fn explain(self, direct: bool, detail: &str) -> String {
+        match (self, direct) {
+            (Connection::Reset, true) => format!(
+                "直连时连接被中断，多为该网站在本地网络被拦截：请改用代理后重试（{detail}）"
+            ),
+            (Connection::Reset, false) => format!(
+                "经代理时连接被中断：代理的出口可能被该网站拦截，请更换节点或改为直连后重试（{detail}）"
+            ),
+            (Connection::Unreachable, true) => {
+                format!("直连无法连接，多为该网站在本地网络被拦截：请改用代理后重试（{detail}）")
+            }
+            (Connection::Unreachable, false) => format!(
+                "经代理无法连接：代理的节点可能无法访问该网站，请更换节点或改为直连后重试；代理不在本机时也可能是代理本身无法连接（{detail}）"
+            ),
+            (Connection::Proxy, true) => detail.to_owned(),
+            (Connection::Proxy, false) => format!(
+                "代理出错：请确认代理已启动、端口正确，需要认证的代理请在设置中填写用户名与密码；代理正常时多为它的节点无法访问该网站，请更换节点或改为直连后重试（{detail}）"
+            ),
         }
     }
 }
@@ -89,11 +197,11 @@ pub enum FailureKind {
     CloudApi,
     /// 下完的文件坏了，已删掉，再继续时重下它：云离线的与网盘给的 GCID 不符，网页视频的一路合并时读不出
     Integrity,
-    /// 网页视频：网站要登录（或登录过期了），在嗅探页里登录这个网站后再继续
+    /// 网页视频：网站要登录（或登录过期了），登录这个网站后再继续
     WebLogin,
     /// 网页视频：网站按地区限制，换个代理（出口）后再继续
     WebGeo,
-    /// 网页视频：网页解析不了，多为网站改版了、yt-dlp 要更新，更新后再继续
+    /// 网页视频：网页解析不了，多为网站改版了、解析它的插件要更新，更新后再继续
     WebExtract,
     /// 网页视频：网站说视频不可用了（删了、转为私密等），或网页现在是另一个视频：只能放弃或另建
     WebGone,
@@ -106,17 +214,22 @@ pub enum FailureKind {
     /// 网页视频：解析时网站拦下了这个出口（网页或接口回 403、412：多为出口 IP 被风控，如 B 站对境外代理）。换直连或
     /// 别的出口、登录后再继续
     WebBlocked,
-    /// 网页视频：设置里选的浏览器的 Cookie 没读出或没读全（没装、系统不让读、钥匙串没给钥匙、Windows 上加密了等），还没
-    /// 向网站发请求。照说明处理或改选浏览器后再继续
+    /// 网页视频：插件设置里选的浏览器的 Cookie 没读出或没读全（没装、钥匙串没给钥匙、Windows 上加密了等），还没向网站
+    /// 发请求。照说明处理或改选浏览器后再继续
     WebCookies,
-    /// 网页视频：解析组件没装好或坏了，重新安装后再继续
-    WebComponents,
+    /// 网页视频：同上，系统不让读浏览器的数据目录（macOS 上缺完全磁盘访问权限）：给了权限后再继续
+    WebCookiesDenied,
+    /// 插件没装、停用了、进程起不来，或它的回应不合协议：装上或重装这个插件后再继续
+    Plugin,
     /// 其余（任务目录正被别的任务或没做完的放弃占着、本机建不出 HTTP 客户端、不经暂停的取消）
     Other,
 }
 
 impl FailureKind {
     pub fn of(error: &CoreError) -> FailureKind {
+        if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
+            return FailureKind::of_plugin(plugin);
+        }
         match error {
             CoreError::Http { kind, .. } => FailureKind::of_http(kind),
             CoreError::Segment { cause, .. } | CoreError::Key { cause, .. } => {
@@ -209,28 +322,31 @@ impl FailureKind {
         }
     }
 
-    /// 网页视频解析（或交回 yt-dlp 下载）报的错误。取消算其余：任务里的取消即暂停，由调用方先分出去。
-    pub fn of_extract(error: &ExtractError) -> FailureKind {
+    /// 插件解析或代下报的错误对应的 [`FailureKind`]。取消算其余：任务里的取消即暂停，由调用方先分出去。
+    pub fn of_plugin(error: &PluginError) -> FailureKind {
         match error {
-            ExtractError::Login(_) => FailureKind::WebLogin,
-            ExtractError::Geo(_) => FailureKind::WebGeo,
-            ExtractError::Unavailable(_) => FailureKind::WebGone,
-            ExtractError::Drm(_) => FailureKind::Unsupported,
-            ExtractError::Changed(_) => FailureKind::WebChanged,
-            ExtractError::RateLimited(_) => FailureKind::Status(429),
-            ExtractError::Blocked(_) => FailureKind::WebBlocked,
-            ExtractError::Cookies(_) => FailureKind::WebCookies,
-            ExtractError::Network(_) | ExtractError::TimedOut(_) => FailureKind::Network,
-            ExtractError::Broken(_) => FailureKind::WebComponents,
-            ExtractError::Disk(_) => FailureKind::Disk,
-            // 解析器认不出了、yt-dlp 内部出错：多为网站改版，要更新 yt-dlp
-            ExtractError::Unsupported(_) | ExtractError::Other(_) | ExtractError::Crashed(_) => {
-                FailureKind::WebExtract
+            PluginError::Login(_) => FailureKind::WebLogin,
+            PluginError::Geo(_) => FailureKind::WebGeo,
+            PluginError::Unavailable(_) => FailureKind::WebGone,
+            PluginError::Drm(_) => FailureKind::Unsupported,
+            PluginError::Changed(_) => FailureKind::WebChanged,
+            PluginError::RateLimited(_) => FailureKind::Status(429),
+            PluginError::Blocked(_) => FailureKind::WebBlocked,
+            PluginError::Cookies {
+                reason: CookieReason::Denied,
+                ..
+            } => FailureKind::WebCookiesDenied,
+            PluginError::Cookies { .. } => FailureKind::WebCookies,
+            PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
+                FailureKind::Network
             }
-            ExtractError::Proxy(_)
-            | ExtractError::System(_)
-            | ExtractError::Replacing
-            | ExtractError::Cancelled => FailureKind::Other,
+            PluginError::Broken(_) | PluginError::Crashed(_) => FailureKind::Plugin,
+            PluginError::Disk(_) => FailureKind::Disk,
+            PluginError::Unsupported(_) | PluginError::Other(_) => FailureKind::WebExtract,
+            PluginError::Proxy(_)
+            | PluginError::System(_)
+            | PluginError::Replacing
+            | PluginError::Cancelled => FailureKind::Other,
         }
     }
 
@@ -271,8 +387,8 @@ impl FailureKind {
 
     /// 用户处理了外面的情况（网络恢复、腾出空间、挪走挡路的文件、重新登录网盘、等网盘额度恢复）后再试，有没有可能
     /// 成功；不需要处理什么的暂时性故障（408、429、5xx、超时、停滞、云端下载失败、校验不符）同样算，网页视频的要登录、
-    /// 地区限制、被拦截、浏览器的 Cookie 没读出、解析失败、被拒、组件坏了（登录、换代理出口、照说明处理或换浏览器、
-    /// 更新或重装组件之后）与认不出选中的画质（网站有时少给）也算。证书、内容不对、来源变了、放不进 MP4、没有可写出的、不支持、网盘接口变了、网页视频没了与其余再试也
+    /// 地区限制、被拦截、浏览器的 Cookie 没读出、解析失败、被拒、插件没装或坏了（登录、换代理出口、照说明处理或换浏览器、
+    /// 给了权限、装上、更新或重装插件之后）与认不出选中的画质（网站有时少给）也算。证书、内容不对、来源变了、放不进 MP4、没有可写出的、不支持、网盘接口变了、网页视频没了与其余再试也
     /// 一样的不算：它们要改请求头、换输出、改为续录、升级应用，或只能放弃。核心的 `Error::retryable` 只说「什么都不改」时，这里多算了要用户先处理的。
     pub fn retry_helps(self) -> bool {
         match self {
@@ -288,11 +404,12 @@ impl FailureKind {
             | FailureKind::WebLogin
             | FailureKind::WebGeo
             | FailureKind::WebExtract
-            | FailureKind::WebComponents
             | FailureKind::WebChanged
             | FailureKind::WebDenied
             | FailureKind::WebBlocked
             | FailureKind::WebCookies
+            | FailureKind::WebCookiesDenied
+            | FailureKind::Plugin
             | FailureKind::Other => true,
             FailureKind::WebGone
             | FailureKind::CloudApi
@@ -324,11 +441,12 @@ impl FailureKind {
             | FailureKind::Other => true,
             FailureKind::Certificate
             | FailureKind::WebCookies
+            | FailureKind::WebCookiesDenied
             | FailureKind::WebGeo
             | FailureKind::WebExtract
             | FailureKind::WebGone
             | FailureKind::WebChanged
-            | FailureKind::WebComponents
+            | FailureKind::Plugin
             | FailureKind::CloudLogin
             | FailureKind::CloudQuota
             | FailureKind::CloudFailed
@@ -353,9 +471,9 @@ impl FailureKind {
         )
     }
 
-    /// 在存储里的写法：`status:<状态码>` 或种类名。存储格式的一部分：存储的 failure 列有 CHECK 列出全部写法，改写法或
+    /// 在存储与控制协议里的写法：`status:<状态码>` 或种类名。存储格式的一部分：存储的 failure 列有 CHECK 列出全部写法，改写法或
     /// 加种类要随表结构一起改（已发布的表结构版本只能追加迁移），旧版本应用因此打不开新写法的存储，而不是读出认不出的行。
-    pub(crate) fn code(self) -> String {
+    pub fn code(self) -> String {
         match self {
             FailureKind::Status(code) => format!("status:{code}"),
             FailureKind::Network => "network".into(),
@@ -383,7 +501,8 @@ impl FailureKind {
             FailureKind::WebDenied => "web-denied".into(),
             FailureKind::WebBlocked => "web-blocked".into(),
             FailureKind::WebCookies => "web-cookies".into(),
-            FailureKind::WebComponents => "web-components".into(),
+            FailureKind::WebCookiesDenied => "web-cookies-denied".into(),
+            FailureKind::Plugin => "plugin".into(),
             FailureKind::Other => "other".into(),
         }
     }
@@ -416,7 +535,8 @@ impl FailureKind {
             "web-denied" => FailureKind::WebDenied,
             "web-blocked" => FailureKind::WebBlocked,
             "web-cookies" => FailureKind::WebCookies,
-            "web-components" => FailureKind::WebComponents,
+            "web-cookies-denied" => FailureKind::WebCookiesDenied,
+            "plugin" => FailureKind::Plugin,
             "other" => FailureKind::Other,
             _ => FailureKind::Status(code.strip_prefix("status:")?.parse().ok()?),
         })
@@ -454,7 +574,8 @@ pub(crate) fn every() -> Vec<FailureKind> {
         FailureKind::WebDenied,
         FailureKind::WebBlocked,
         FailureKind::WebCookies,
-        FailureKind::WebComponents,
+        FailureKind::WebCookiesDenied,
+        FailureKind::Plugin,
         FailureKind::Other,
     ];
     for kind in &all {
@@ -485,7 +606,8 @@ pub(crate) fn every() -> Vec<FailureKind> {
             | FailureKind::WebDenied
             | FailureKind::WebBlocked
             | FailureKind::WebCookies
-            | FailureKind::WebComponents
+            | FailureKind::WebCookiesDenied
+            | FailureKind::Plugin
             | FailureKind::Other => {}
         }
     }
@@ -569,6 +691,38 @@ mod tests {
             problem: WorkDirProblem::Unaligned { track: 1 },
         };
         assert_eq!(FailureKind::of(&unaligned), FailureKind::SourceChanged);
+    }
+
+    /// 连接失败的说明按走没走代理写怎么办：自己取地址连不上、超时的，与解析时认出细类的同一套。
+    #[test]
+    fn connection_failures_say_what_to_change_by_the_route() {
+        let refused = http(HttpErrorKind::Connect("connection refused".to_owned()));
+        let direct = Failure::of_identify(&refused, true);
+        assert_eq!(direct.kind, FailureKind::Network);
+        assert!(direct.message.contains("改用代理"), "{}", direct.message);
+        assert!(direct.message.contains("connection refused"));
+        let proxied = Failure::of_identify(&http(HttpErrorKind::Timeout), false);
+        assert!(proxied.message.contains("更换节点"), "{}", proxied.message);
+        // 别的错误照原样
+        let missing = http(HttpErrorKind::Status(404));
+        assert_eq!(Failure::of_identify(&missing, true), Failure::of(&missing));
+        let reset = Failure::of_plugin(&PluginError::Connection {
+            fault: ConnectionFault::Reset,
+            direct: true,
+            detail: "EOF".to_owned(),
+        });
+        assert_eq!(reset.kind, FailureKind::Network);
+        assert!(reset.message.contains("改用代理") && reset.message.contains("EOF"));
+        let rejected = PluginError::Connection {
+            fault: ConnectionFault::Proxy,
+            direct: false,
+            detail: "407".to_owned(),
+        };
+        assert!(
+            Failure::of_plugin(&rejected)
+                .message
+                .contains("用户名与密码")
+        );
     }
 
     #[test]
