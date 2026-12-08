@@ -78,8 +78,7 @@ CI 在 macOS、Windows、Linux 上跑格式、clippy、文档与测试；与平�
 
 没改版本号的 PR 合并进 `main` 时，标签已在，不发版。
 
-安装包没有 Apple 与 Windows 的代码签名与公证（需要开发者账号，到时在 `desktop.yml` 里加）；防篡改靠上面的 minisign
-签名。
+macOS 安装包在 `desktop.yml` 中由 Apple `Developer ID` 签名、公证并钉上票据（凭据经 `APPLE_*` Secrets 注入，见 `scripts/macos_sign.py`）；Windows 与 Linux 安装包暂未代码签名。所有平台的应用内更新均额外校验上面的 minisign 发布签名。
 
 ## 手动打包
 

@@ -91,6 +91,7 @@ jobs:
     uses: ./.github/workflows/desktop.yml
     with:
       ref: ${{ github.sha }}
+    secrets: inherit
 
   publish:
     needs: [plan, package]

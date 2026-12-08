@@ -54,16 +54,15 @@ Solen 是用 Rust 写的原生桌面应用，界面由 GPUI 与 wgpu 直接绘�
 
 | 平台 | 安装包 | 要求与说明 |
 |---|---|---|
-| macOS | `Solen_<版本>_aarch64.dmg` | macOS 11 及以上，Apple 芯片 |
+| macOS | `Solen_<版本>_aarch64.dmg` | macOS 11 及以上，Apple 芯片；已由 Apple `Developer ID` 签名与公证 |
 | Windows | `solen_<版本>_x64-setup.exe` | Windows 10 / 11 x64（Inno Setup 7 深色安装向导）；装在当前用户下（默认 `%USERPROFILE%\Solen`，无需管理员）。数据保存在安装目录的 `data` 文件夹中，支持免安装便携模式；内置网页使用系统 WebView2 |
 | Linux | `solen_<版本>_amd64.deb` | 在 Ubuntu 24.04 上构建；依赖 WebKitGTK 4.1、GTK 3 |
 
-安装包目前没有代码签名，第一次打开时：
+第一次打开与从旧版升级时：
 
-- **macOS**：提示「已损坏」或「无法验证开发者」时，把应用拖进「应用程序」后执行
-  `xattr -dr com.apple.quarantine /Applications/Solen.app`。从 `0.5.x` 升级时，首次启动会自动将 `~/Library/Application Support/hs-dlx` 迁入 `solen`。若所装插件需要读取本机浏览器登录信息，须在「系统设置 → 隐私与
-  安全性 → 完全磁盘访问权限」里打开 Solen；在启用正式签名公证前，每次更新后需在那里重新勾选一次。
-- **Windows**：SmartScreen 拦下时点「更多信息 → 仍要运行」。从旧版升级时，首次启动会自动将 `%APPDATA%\solen` 或
+- **macOS**：安装包已由 Apple `Developer ID` 签名与公证，把应用拖进「应用程序」即可直接打开。从 `0.5.x` 升级时，首次启动会自动将 `~/Library/Application Support/hs-dlx` 迁入 `solen`。若所装插件需要读取本机浏览器登录信息，须在「系统设置 → 隐私与
+  安全性 → 完全磁盘访问权限」里打开 Solen（从无正式签名的 `0.5.x` 升级时需重新开启一次，此后的版本升级不再丢失该授权）。
+- **Windows**：安装包暂未代码签名，SmartScreen 拦下时点「更多信息 → 仍要运行」。从旧版升级时，首次启动会自动将 `%APPDATA%\solen` 或
   `%APPDATA%\hs-dlx` 下的旧数据迁入安装目录的 `data` 文件夹。
 - **Linux**：`sudo apt install ./solen_<版本>_amd64.deb`（从 `0.5.x` 升级时首次启动自动将 `~/.local/share/hs-dlx` 迁入 `solen`）。托盘图标走 StatusNotifierItem，纯 GNOME 需安装 AppIndicator
   扩展。
@@ -149,13 +148,13 @@ Solen 内置通用插件机制，主应用本身不包含任何特定站点解�
 
 | 版本 | 状态 | 内容 |
 |---|---|---|
-| 0.6 | 即将发布 | **以任务为中心、插件系统与控制协议**：单入口自动推进与多行粘贴、日蚀 / 血月新视觉语言、内置网页直链找流、通用插件系统与沙盒隔离、本机 WebSocket 控制协议、Windows Inno Setup 安装程序与数据跟着安装目录走 |
+| 0.6 | 即将发布 | **以任务为中心、插件系统与控制协议**：单入口自动推进与多行粘贴、日蚀 / 血月新视觉语言、内置网页直链找流、通用插件系统与沙盒隔离、本机 WebSocket 控制协议、macOS Developer ID 签名与公证、Windows Inno Setup 安装程序与数据跟着安装目录走 |
 | 0.7 | 规划中 | **浏览器扩展**（接管下载、媒体嗅探）、兼容 aria2 的 JSON-RPC；**批量下载**（导入列表、地址模板、播放列表与频道整批下）；下载队列、全局限速、计划任务、按类型分目录、Windows 插件隔离 |
 | 0.8 | 规划中 | **边下边播与远程**：边下边播；局域网 Web 端控制与串流；无界面运行（NAS、Docker） |
 | 0.9 | 规划中 | **视频深度**：DASH（点播与直播）、多音轨与字幕、HLS 输出 MKV、只下一段、直播回看、去广告、HTTP-FLV 直播录制 |
 | 0.10 | 规划中 | **搜索插件**：插件提供视频与磁力搜索界面，搜到即下或边下边播（由独立第三方仓库承载，主应用不带资源） |
 
-穿插在各版之间：macOS Developer ID 签名与公证、115 / 迅雷云离线、英文界面、HLS 与文件的无损提取纯音频。
+穿插在各版之间：Windows 代码签名、115 / 迅雷云离线、英文界面、HLS 与文件的无损提取纯音频。
 
 ## 技术栈与结构
 

@@ -1,7 +1,8 @@
 name: desktop
 
 # 桌面应用的安装包：macOS 出 .dmg、Linux 出 deb（cargo-packager，配置见 apps/desktop/Cargo.toml），Windows 出 Inno Setup
-# 安装程序（packaging/windows/solen.iss），作为本次运行的构建产物上传，名为 solen-<系统>-<架构>。没有签名与公证。不出
+# 安装程序（packaging/windows/solen.iss），作为本次运行的构建产物上传，名为 solen-<系统>-<架构>。macOS 安装包经 Apple
+# Developer ID Application 签名（hardened runtime）、公证并钉上票据；Windows 与 Linux 暂未代码签名。不出
 # AppImage：它会带上打包机器的 WebKitGTK，而 WebKitGTK 按编译时写死的路径起辅助进程，在别的发行版上网页起不来。
 on:
   # 手动试打包：打所选分支的最新提交
@@ -32,7 +33,7 @@ jobs:
           - os: ubuntu-24.04
             formats: deb
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       # 手动触发时 inputs.ref 为空，取所选分支
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +79,64 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+      # macOS：导入 Developer ID Application 证书至临时钥匙串并存储 notarytool API 凭据（见 scripts/macos_sign.py）。
+      # 任一 Secret 缺失即报错终止，不出未签名公证的 macOS 安装包。
+      - name: 配置 Apple Developer ID 签名与公证凭据（macOS）
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!var}" ]; then
+              echo "::error::缺少仓库 Secret ${var}，无法对 macOS 安装包执行签名与公证"
+              exit 1
+            fi
+          done
+          CERTIFICATE_PATH="${RUNNER_TEMP}/build_certificate.p12"
+          API_KEY_PATH="${RUNNER_TEMP}/notary_api_key.p8"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+
+          (umask 077 && printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${CERTIFICATE_PATH}")
+          (umask 077 && printf '%s\n' "${APPLE_API_KEY}" > "${API_KEY_PATH}")
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${CERTIFICATE_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          python3 - "${KEYCHAIN_PATH}" <<'PY'
+          import subprocess, sys
+          kc = sys.argv[1]
+          out = subprocess.check_output(["security", "list-keychains", "-d", "user"], text=True)
+          existing = [line.strip().strip('"') for line in out.splitlines() if line.strip().strip('"')]
+          subprocess.run(["security", "list-keychains", "-d", "user", "-s", kc, *existing], check=True)
+          PY
+
+          if ! security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | grep -q "Developer ID Application"; then
+            echo "::error::导入的证书中未找到有效的 Developer ID Application 签名身份"
+            rm -f "${CERTIFICATE_PATH}" "${API_KEY_PATH}"
+            exit 1
+          fi
+
+          xcrun notarytool store-credentials "solen-notary" \
+            --key "${API_KEY_PATH}" \
+            --key-id "${APPLE_API_KEY_ID}" \
+            --issuer "${APPLE_API_ISSUER}" \
+            --keychain "${KEYCHAIN_PATH}"
+          rm -f "${CERTIFICATE_PATH}" "${API_KEY_PATH}"
+
+          {
+            echo "SOLEN_SIGN_IDENTITY=Developer ID Application"
+            echo "SOLEN_NOTARY_PROFILE=solen-notary"
+            echo "SOLEN_NOTARY_KEYCHAIN=${KEYCHAIN_PATH}"
+          } >> "${GITHUB_ENV}"
+
       # cargo-packager 的版本只写在这里（macOS 与 Linux 用）。从源码装：它不在 install-action 内置的工具里，那边会退回
       # cargo-binstall 去取别人预编译的程序
       - name: cargo-packager
@@ -88,6 +147,10 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: apps/desktop
         run: cargo packager --release --formats ${{ matrix.formats }}
+
+      - name: 签名、公证并核对磁盘映像（macOS）
+        if: runner.os == 'macOS'
+        run: uv run --no-project --python 3.12 python -I scripts/macos_sign.py dmg target/release
 
       # Windows：下载并校验锁定版本的 Inno Setup 7.1.1（runner 预装版本为 6.x，缺少 7.x 的内置简繁中文与深色背景支持）
       - name: Inno Setup 7.1.1（Windows）
@@ -121,3 +184,11 @@ jobs:
             target/release/*.dmg
             target/release/*-setup.exe
             target/release/*.deb
+
+      - name: 清理临时签名钥匙串（macOS）
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/build_certificate.p12" "$RUNNER_TEMP/notary_api_key.p8"
+          if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          fi

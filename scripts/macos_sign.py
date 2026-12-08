@@ -10,7 +10,8 @@
 SOLEN_SIGN_IDENTITY 为 codesign 认的签名身份（钥匙串里证书的名字或其中一段，如 `Developer ID Application`），没设时
 什么也不做（本机开发用的包，没签名）。设了时 SOLEN_NOTARY_PROFILE 必须也设：为 `xcrun notarytool store-credentials`
 存进钥匙串的凭据的名字；为 `none` 时只签名不公证（本机试用：包只能在签名的这台机器与认得这个证书的机器上直接打开），
-不是发版的包。任何一步失败、超时即以非 0 退出。
+不是发版的包。凭据存在临时钥匙串（如 CI）时另设 SOLEN_NOTARY_KEYCHAIN 为该钥匙串文件的路径。任何一步失败、超时即以非 0
+退出。
 """
 
 import argparse
@@ -78,8 +79,9 @@ def machos(app: Path) -> list[Path]:
     return sorted(found, key=lambda path: len(path.parts), reverse=True)
 
 
-def notarize(path: Path, profile: str) -> None:
+def notarize(path: Path, profile: str, keychain: str | None) -> None:
     """把 `path`（.app 或 .dmg）交给苹果公证、等结果，通过了即钉上票据；没通过时带上苹果的日志报错退出。"""
+    keychain_args = ("--keychain", keychain) if keychain else ()
     with tempfile.TemporaryDirectory() as scratch:
         submitted = path
         if path.suffix == ".app":
@@ -93,6 +95,7 @@ def notarize(path: Path, profile: str) -> None:
             str(submitted),
             "--keychain-profile",
             profile,
+            *keychain_args,
             "--wait",
             "--timeout",
             NOTARY_WAIT,
@@ -109,7 +112,7 @@ def notarize(path: Path, profile: str) -> None:
         # 等到时限还没结论：苹果那边照样在做，还没有日志
         fail(f"{path.name} 等了 {NOTARY_WAIT} 还没公证完（提交 {submission}），稍后用 notarytool info 查")
     if status != "Accepted":
-        log = said("xcrun", "notarytool", "log", str(submission), "--keychain-profile", profile)
+        log = said("xcrun", "notarytool", "log", str(submission), "--keychain-profile", profile, *keychain_args)
         fail(f"{path.name} 没通过公证（{status}）：{log}")
     run("xcrun", "stapler", "staple", str(path))
 
@@ -127,7 +130,7 @@ def check_app(app: Path, *, notarized: bool) -> None:
             fail(f"Gatekeeper 不认 {app.name} 是公证过的：{assessed}")
 
 
-def hook(app: Path, identity: str, profile: str | None) -> None:
+def hook(app: Path, identity: str, profile: str | None, keychain: str | None) -> None:
     """见模块说明的 `hook`。"""
     if os.environ.get("CARGO_PACKAGER_FORMAT") != "dmg" or sys.platform != "darwin":
         return
@@ -139,11 +142,11 @@ def hook(app: Path, identity: str, profile: str | None) -> None:
         sign(path, identity, runtime=True)
     sign(app, identity, runtime=True)
     if profile:
-        notarize(app, profile)
+        notarize(app, profile, keychain)
     check_app(app, notarized=bool(profile))
 
 
-def dmg(out: Path, identity: str, profile: str | None) -> None:
+def dmg(out: Path, identity: str, profile: str | None, keychain: str | None) -> None:
     """见模块说明的 `dmg`。"""
     dmgs = sorted(out.glob("Solen_*.dmg"), key=lambda path: path.stat().st_mtime)
     if not dmgs:
@@ -151,7 +154,7 @@ def dmg(out: Path, identity: str, profile: str | None) -> None:
     image = dmgs[-1]
     sign(image, identity, runtime=False)
     if profile:
-        notarize(image, profile)
+        notarize(image, profile, keychain)
         run("xcrun", "stapler", "validate", str(image))
         assessed = said(
             "spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", str(image)
@@ -181,10 +184,11 @@ def main() -> None:
         fail(f"设了 SOLEN_SIGN_IDENTITY 就要设 SOLEN_NOTARY_PROFILE（只签名不公证时设为 {NO_NOTARY}）")
     if profile == NO_NOTARY:
         profile = None
+    keychain = os.environ.get("SOLEN_NOTARY_KEYCHAIN") or None
     if args.step == "hook":
-        hook(args.target, identity, profile)
+        hook(args.target, identity, profile, keychain)
     else:
-        dmg(args.target, identity, profile)
+        dmg(args.target, identity, profile, keychain)
 
 
 if __name__ == "__main__":
