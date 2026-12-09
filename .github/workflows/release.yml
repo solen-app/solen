@@ -97,6 +97,8 @@ jobs:
     needs: [plan, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      published: ${{ steps.gate.outputs.go }}
     permissions:
       contents: write
     env:
@@ -133,14 +135,15 @@ jobs:
           merge-multiple: true
           path: dist
 
-      # 三个平台各一个安装包，少了就是打包产物的名字或格式变了
+      # 四份发布产物（macOS dmg、Windows setup.exe、Windows 便携 zip、Linux deb），少了就是打包产物的名字或格式变了
       - name: 校验和
         if: steps.gate.outputs.go == 'true'
         working-directory: dist
         run: |
           count=$(find . -maxdepth 1 -type f | wc -l)
-          if [ "$count" -ne 3 ]; then echo "::error::安装包应为 3 个，实有 $count 个"; ls -la; exit 1; fi
+          if [ "$count" -ne 4 ]; then echo "::error::发布产物应为 4 个，实有 $count 个"; ls -la; exit 1; fi
           sha256sum -- * > SHA256SUMS
+          python3 "$GITHUB_WORKSPACE/scripts/sync_packages.py" render --version "$VERSION" --sums SHA256SUMS --out "$RUNNER_TEMP/packages-check"
           cat SHA256SUMS
 
       # 给每个安装包签名（minisign，可信注释为「solen <版本> <文件名>」，应用更新时逐字核对，见
@@ -188,3 +191,111 @@ jobs:
           ids=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
           if [ "$(printf '%s\n' "$ids" | grep -c .)" -ne 1 ]; then echo "::error::$TAG 的草稿应为 1 个：$ids"; exit 1; fi
           gh api -X PATCH "repos/$GH_REPO/releases/$ids" -F draft=false --jq .html_url
+
+  # 公开 Release 之后异步同步三家包管理器：任一未配置 Secret 时提示跳过，不阻塞主发版
+  sync-packages:
+    needs: [plan, publish]
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: v${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 下载 SHA256SUMS 并生成包管理器清单
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          python3 scripts/sync_packages.py render \
+            --version "$VERSION" \
+            --sums "$RUNNER_TEMP/SHA256SUMS" \
+            --out "$RUNNER_TEMP/packages"
+
+      - name: 同步 Homebrew Tap（solen-app/homebrew-tap）
+        env:
+          SYNC_TOKEN: ${{ secrets.PACKAGE_SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::notice::未配置 PACKAGE_SYNC_TOKEN，跳过同步 solen-app/homebrew-tap"
+            exit 0
+          fi
+          repo_dir="$RUNNER_TEMP/homebrew-tap"
+          git clone "https://x-access-token:${SYNC_TOKEN}@github.com/solen-app/homebrew-tap.git" "$repo_dir"
+          cp "$RUNNER_TEMP/packages/homebrew/Casks/solen.rb" "$repo_dir/Casks/solen.rb"
+          cd "$repo_dir"
+          if git diff --quiet; then
+            echo "solen-app/homebrew-tap 已是 $VERSION"
+            exit 0
+          fi
+          git config user.name "solen-release-bot"
+          git config user.email "bot@solenapp.org"
+          git add Casks/solen.rb
+          git commit -m "chore: update solen to ${VERSION}"
+          git push origin main
+
+      - name: 同步 Scoop Bucket（solen-app/scoop-bucket）
+        env:
+          SYNC_TOKEN: ${{ secrets.PACKAGE_SYNC_TOKEN }}
+        run: |
+          if [ -z "$SYNC_TOKEN" ]; then
+            echo "::notice::未配置 PACKAGE_SYNC_TOKEN，跳过同步 solen-app/scoop-bucket"
+            exit 0
+          fi
+          if ! GH_TOKEN="$SYNC_TOKEN" gh api repos/solen-app/scoop-bucket >/dev/null 2>&1; then
+            echo "::notice::仓库 solen-app/scoop-bucket 尚未创建，跳过 Scoop 同步"
+            exit 0
+          fi
+          repo_dir="$RUNNER_TEMP/scoop-bucket"
+          git clone "https://x-access-token:${SYNC_TOKEN}@github.com/solen-app/scoop-bucket.git" "$repo_dir"
+          mkdir -p "$repo_dir/bucket"
+          cp "$RUNNER_TEMP/packages/scoop/bucket/solen.json" "$repo_dir/bucket/solen.json"
+          cd "$repo_dir"
+          if git diff --quiet && [ -z "$(git status --porcelain bucket/solen.json)" ]; then
+            echo "solen-app/scoop-bucket 已是 $VERSION"
+            exit 0
+          fi
+          git config user.name "solen-release-bot"
+          git config user.email "bot@solenapp.org"
+          git add bucket/solen.json
+          git commit -m "chore: update solen to ${VERSION}"
+          git push origin main
+
+      - name: 提交 WinGet 清单 PR（microsoft/winget-pkgs）
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          WINGET_FORK: ${{ vars.WINGET_FORK }}
+        run: |
+          if [ -z "$WINGET_TOKEN" ] || [ -z "$WINGET_FORK" ]; then
+            echo "::notice::未配置 WINGET_TOKEN 或 vars.WINGET_FORK，跳过自动提交 WinGet PR"
+            exit 0
+          fi
+          branch="solen-${VERSION}"
+          title="New version: Solen.Solen version ${VERSION}"
+          existing=$(GH_TOKEN="$WINGET_TOKEN" gh pr list --repo microsoft/winget-pkgs --state open --search "in:title \"${title}\"" --json number --jq 'length')
+          if [ "$existing" != "0" ]; then
+            echo "microsoft/winget-pkgs 已有打开的 ${VERSION} PR，跳过重复提交"
+            exit 0
+          fi
+          GH_TOKEN="$WINGET_TOKEN" gh api -X POST "repos/${WINGET_FORK}/merge-upstream" -f branch=master >/dev/null || true
+          repo_dir="$RUNNER_TEMP/winget-pkgs"
+          git clone --depth=1 --branch master "https://x-access-token:${WINGET_TOKEN}@github.com/${WINGET_FORK}.git" "$repo_dir"
+          cd "$repo_dir"
+          git checkout -b "$branch"
+          dest="manifests/s/Solen/Solen/${VERSION}"
+          mkdir -p "$dest"
+          cp "$RUNNER_TEMP/packages/winget/${dest}/"* "$dest/"
+          git config user.name "solen-release-bot"
+          git config user.email "bot@solenapp.org"
+          git add "$dest"
+          git commit -m "$title"
+          git push -f origin "$branch"
+          fork_owner="${WINGET_FORK%%/*}"
+          GH_TOKEN="$WINGET_TOKEN" gh pr create \
+            --repo microsoft/winget-pkgs \
+            --base master \
+            --head "${fork_owner}:${branch}" \
+            --title "$title" \
+            --body "Automated release manifest for Solen v${VERSION}."

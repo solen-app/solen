@@ -919,6 +919,9 @@ impl Handle {
         feed: &UpdateFeed,
         release: &Release,
     ) -> Result<UpdateDownload, Error> {
+        if let Some(managed) = &feed.managed_by {
+            return Err(Error::Update(managed.hint()));
+        }
         let package = release.package.clone().ok_or_else(|| {
             Error::Update("此平台不支持自动更新，请到下载页下载新版本".to_owned())
         })?;

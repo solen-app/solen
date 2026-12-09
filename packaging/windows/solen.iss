@@ -1,8 +1,9 @@
 ﻿; Solen Windows 安装脚本（Inno Setup 7.1.1+）
 ;
 ; 由 scripts/windows_installer.py 调用 ISCC.exe 编译，需通过 /D 传入：
-;   AppVersion  工作区版本号，如 0.6.0
+;   AppVersion  工作区版本号，如 0.6.1
 ;   RepoRoot    仓库根目录绝对路径
+;   CrtDir      随带的 Microsoft Visual C++ 运行库 DLL 目录（vcruntime140.dll 等）
 ;   OutDir      安装包输出目录（默认 target\release）
 
 #ifndef AppVersion
@@ -10,6 +11,9 @@
 #endif
 #ifndef RepoRoot
   #error "必须传入 /DRepoRoot=<仓库根目录>"
+#endif
+#ifndef CrtDir
+  #error "必须传入 /DCrtDir=<MSVC 运行库 DLL 目录>"
 #endif
 #ifndef OutDir
   #define OutDir RepoRoot + "\target\release"
@@ -100,6 +104,9 @@ Name: "{app}\data"
 
 [Files]
 Source: "{#RepoRoot}\target\release\solen.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#CrtDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#CrtDir}\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#CrtDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\apps\desktop\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

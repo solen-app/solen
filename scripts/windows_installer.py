@@ -1,7 +1,10 @@
-"""用 Inno Setup 7 构建 Solen 的 Windows 安装程序（`solen_<版本>_x64-setup.exe`）。
+"""用 Inno Setup 7 构建 Solen 的 Windows 安装程序与便携压缩包。
 
+产物为 `solen_<版本>_x64-setup.exe` 与 `solen_<版本>_x64.zip`。
 Windows 上不再经 cargo-packager 生成 NSIS 模板，而是先以 `--locked` 编译 release 二进制，
-再调用 Inno Setup 7.1+ 的 `ISCC.exe` 编译 `packaging/windows/solen.iss`。
+从 MSVC `VCToolsRedistDir` 收集应用本地（App-Local）可再发行运行库 DLL（`vcruntime140.dll`、
+`vcruntime140_1.dll`、`msvcp140.dll`）确保纯净 Windows 零依赖启动，再调用 Inno Setup 7.1+ 的
+`ISCC.exe` 编译 `packaging/windows/solen.iss`，并同步打包供免安装使用与 Scoop 解压的便携压缩包。
 """
 
 from __future__ import annotations
@@ -14,12 +17,22 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "packaging" / "windows" / "solen.iss"
 BACKGROUND = ROOT / "packaging" / "windows" / "installer-bg.png"
 MIN_INNO_VERSION = (7, 1)
+
+# 静态核对 PE 导入表得到的非系统 MSVC 运行库 DLL（App-Local Deployment，微软 REDIST 许可允许随程序分发）
+MSVC_CRT_DLLS = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+# 确定性便携压缩包固定时间戳（2026-01-01 00:00:00）
+ZIP_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
 
 # 常见的 Inno Setup 7 安装位置（按优先级排列）
 DEFAULT_ISCC_CANDIDATES = (
@@ -41,6 +54,11 @@ def workspace_version(cargo_toml: Path = ROOT / "Cargo.toml") -> str:
 def expected_output_name(version: str) -> str:
     """与 `crates/app/src/update.rs` 及发版流程一致的 Windows 安装包文件名。"""
     return f"solen_{version}_x64-setup.exe"
+
+
+def expected_portable_name(version: str) -> str:
+    """Windows 便携压缩包与 Scoop 安装源使用的文件名。"""
+    return f"solen_{version}_x64.zip"
 
 
 def parse_inno_version(banner: str) -> tuple[int, int] | None:
@@ -66,6 +84,48 @@ def find_iscc(explicit: str | None = None) -> Path:
     if in_path:
         return Path(in_path)
     sys.exit("找不到 Inno Setup 7 的 ISCC.exe（可设置环境变量 SOLEN_ISCC 或安装 Inno Setup 7.1+）")
+
+
+def _verify_crt_dir(crt_dir: Path) -> Path:
+    """校验目录中包含全部必需的 MSVC 运行库 DLL。"""
+    if not crt_dir.is_dir():
+        sys.exit(f"指定的 MSVC 运行库目录不存在：{crt_dir}")
+    missing = [name for name in MSVC_CRT_DLLS if not (crt_dir / name).is_file()]
+    if missing:
+        sys.exit(f"MSVC 运行库目录 {crt_dir} 缺少必要文件：{', '.join(missing)}")
+    return crt_dir
+
+
+def find_msvc_crt_dir(
+    explicit: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """定位包含 x64 App-Local MSVC 运行库 DLL 的目录。
+
+    优先级：显式参数 `--crt-dir` → `SOLEN_MSVC_CRT_DIR` → `VCToolsRedistDir/x64/Microsoft.VC14*.CRT`。
+    """
+    source = os.environ if env is None else env
+    raw = explicit or source.get("SOLEN_MSVC_CRT_DIR")
+    if raw:
+        return _verify_crt_dir(Path(raw))
+
+    redist_root = source.get("VCToolsRedistDir")
+    if not redist_root:
+        sys.exit(
+            "未设置 VCToolsRedistDir 或 SOLEN_MSVC_CRT_DIR，无法定位 MSVC 运行库 DLL（请先加载 vcvarsall x64 环境）"
+        )
+    x64_dir = Path(redist_root) / "x64"
+    if not x64_dir.is_dir():
+        sys.exit(f"VCToolsRedistDir 下缺少 x64 目录：{x64_dir}")
+    candidates = sorted(
+        (path for path in x64_dir.iterdir() if path.is_dir() and re.fullmatch(r"Microsoft\.VC14\d+\.CRT", path.name)),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    for candidate in candidates:
+        if all((candidate / name).is_file() for name in MSVC_CRT_DLLS):
+            return candidate
+    sys.exit(f"在 {x64_dir} 未找到包含 {', '.join(MSVC_CRT_DLLS)} 的 Microsoft.VC14*.CRT 目录")
 
 
 def verify_iscc_version(iscc: Path) -> tuple[int, int]:
@@ -96,30 +156,80 @@ def verify_iscc_version(iscc: Path) -> tuple[int, int]:
     return version
 
 
-def build_command(iscc: Path, version: str, out_dir: Path, repo_root: Path = ROOT) -> list[str]:
+def build_command(
+    iscc: Path,
+    version: str,
+    out_dir: Path,
+    crt_dir: Path,
+    repo_root: Path = ROOT,
+) -> list[str]:
     """组装调用 `ISCC.exe` 的命令行参数。"""
     return [
         str(iscc),
         f"--define=AppVersion={version}",
         f"--define=RepoRoot={repo_root}",
+        f"--define=CrtDir={crt_dir}",
         f"--define=OutDir={out_dir}",
         str(repo_root / "packaging" / "windows" / "solen.iss"),
     ]
 
 
+def _write_zip_entry(archive: zipfile.ZipFile, arcname: str, data: bytes, *, is_dir: bool = False) -> None:
+    info = zipfile.ZipInfo(arcname, date_time=ZIP_TIMESTAMP)
+    info.compress_type = zipfile.ZIP_STORED if is_dir else zipfile.ZIP_DEFLATED
+    info.external_attr = (0o40755 << 16) | 0x10 if is_dir else (0o100644 << 16)
+    archive.writestr(info, data)
+
+
+def build_portable_zip(
+    out_zip: Path,
+    binary: Path,
+    crt_dir: Path,
+    licenses_dir: Path,
+) -> Path:
+    """构建确定性的 Windows 便携压缩包（同时作为 Scoop 安装源）。
+
+    内含 `solen.exe`、必需 MSVC 运行库 DLL、`LICENSES/`、`.solen-managed-by`（内容 `portable`）与空 `data/` 目录。
+    """
+    _verify_crt_dir(crt_dir)
+    if not binary.is_file():
+        sys.exit(f"缺少编译产物：{binary}")
+    if not (licenses_dir / "NOTICE.txt").is_file():
+        sys.exit(f"缺少第三方声明：{licenses_dir / 'NOTICE.txt'}")
+
+    entries: list[tuple[str, bytes, bool]] = [
+        (".solen-managed-by", b"portable\n", False),
+        ("data/", b"", True),
+        ("solen.exe", binary.read_bytes(), False),
+    ]
+    entries.extend((dll, (crt_dir / dll).read_bytes(), False) for dll in MSVC_CRT_DLLS)
+    entries.extend(
+        (f"LICENSES/{file_path.relative_to(licenses_dir).as_posix()}", file_path.read_bytes(), False)
+        for file_path in sorted(p for p in licenses_dir.rglob("*") if p.is_file())
+    )
+
+    entries.sort(key=lambda item: item[0])
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for arcname, data, is_dir in entries:
+            _write_zip_entry(archive, arcname, data, is_dir=is_dir)
+    return out_zip
+
+
 def main(argv: list[str] | None = None) -> int:
-    """解析命令行参数，编译 Release 二进制并调用 Inno Setup 7 生成安装程序。"""
+    """解析命令行参数，编译 Release 二进制，打包 Inno Setup 安装程序与便携压缩包。"""
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="使用 Inno Setup 7 打包 Windows 安装程序")
+    parser = argparse.ArgumentParser(description="使用 Inno Setup 7 打包 Windows 安装程序与便携压缩包")
     parser.add_argument("--iscc", help="ISCC.exe 路径（默认读 SOLEN_ISCC 或常见路径）")
+    parser.add_argument("--crt-dir", help="MSVC 运行库 DLL 目录（默认读 SOLEN_MSVC_CRT_DIR 或 VCToolsRedistDir）")
     parser.add_argument(
         "--out-dir",
         type=Path,
         default=ROOT / "target" / "release",
-        help="安装程序输出目录（默认 target/release）",
+        help="安装程序与便携压缩包输出目录（默认 target/release）",
     )
     parser.add_argument(
         "--skip-build",
@@ -144,18 +254,20 @@ def main(argv: list[str] | None = None) -> int:
     binary = ROOT / "target" / "release" / "solen.exe"
     if not binary.is_file():
         sys.exit(f"缺少编译产物：{binary}")
-    licenses_notice = ROOT / "apps" / "desktop" / "LICENSES" / "NOTICE.txt"
-    if not licenses_notice.is_file():
-        sys.exit(f"缺少第三方声明：{licenses_notice}")
+    licenses_dir = ROOT / "apps" / "desktop" / "LICENSES"
+    if not (licenses_dir / "NOTICE.txt").is_file():
+        sys.exit(f"缺少第三方声明：{licenses_dir / 'NOTICE.txt'}")
 
+    crt_dir = find_msvc_crt_dir(args.crt_dir)
     iscc = find_iscc(args.iscc)
     inno_ver = verify_iscc_version(iscc)
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = build_command(iscc, version, out_dir)
+    cmd = build_command(iscc, version, out_dir, crt_dir)
+    out_name = expected_output_name(version)
     sys.stdout.write(
-        f"使用 Inno Setup {inno_ver[0]}.{inno_ver[1]} ({iscc}) 编译 {expected_output_name(version)}\n",
+        f"使用 Inno Setup {inno_ver[0]}.{inno_ver[1]} ({iscc}) 与运行库 ({crt_dir}) 编译 {out_name}\n",
     )
     subprocess.run(cmd, cwd=ROOT, check=True)
 
@@ -163,6 +275,10 @@ def main(argv: list[str] | None = None) -> int:
     if not installer.is_file():
         sys.exit(f"Inno Setup 执行完成，但未生成预期安装包：{installer}")
     sys.stdout.write(f"已生成：{installer}（{installer.stat().st_size} 字节）\n")
+
+    portable = out_dir / expected_portable_name(version)
+    build_portable_zip(portable, binary, crt_dir, licenses_dir)
+    sys.stdout.write(f"已生成：{portable}（{portable.stat().st_size} 字节）\n")
     return 0
 
 

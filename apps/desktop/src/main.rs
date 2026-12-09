@@ -172,6 +172,9 @@ fn main() {
     // 报，渲染器收住后只停掉背景（见 solen_scene::panics_contained）
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if !solen_scene::panics_contained() {
+            let _logged = solen_app::write_crash_log(env!("CARGO_PKG_VERSION"), info);
+        }
         report(info);
         if !solen_scene::panics_contained() {
             std::process::abort();
@@ -202,6 +205,7 @@ fn main() {
                 .and_then(|arguments| {
                     let data_dir = resolve_data_dir()
                         .ok_or_else(|| Failure::new("启动失败", "找不到应用数据目录"))?;
+                    solen_app::set_crash_dir(data_dir.crashes());
                     Ok((arguments, data_dir))
                 })
                 .and_then(|(Arguments { link, control_port }, data_dir)| {

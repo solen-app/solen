@@ -1,8 +1,9 @@
-"""验证 Windows Inno Setup 打包脚本、`.iss` 关键契约与日蚀背景图规格。"""
+"""验证 Windows Inno Setup 打包脚本、`.iss` 关键契约、MSVC 运行库随带与便携 ZIP 规格。"""
 
 from __future__ import annotations
 
 import struct
+import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
@@ -13,9 +14,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_workspace_version_and_output_name() -> None:
+def test_workspace_version_and_output_names() -> None:
     version = wi.workspace_version()
     assert wi.expected_output_name(version) == f"solen_{version}_x64-setup.exe"
+    assert wi.expected_portable_name(version) == f"solen_{version}_x64.zip"
 
 
 def test_parse_inno_version() -> None:
@@ -30,11 +32,13 @@ def test_parse_inno_version() -> None:
 def test_build_command_passes_required_defines(tmp_path: Path) -> None:
     iscc = tmp_path / "ISCC.exe"
     out_dir = tmp_path / "out"
-    cmd = wi.build_command(iscc, "0.6.0", out_dir, tmp_path)
+    crt_dir = tmp_path / "crt"
+    cmd = wi.build_command(iscc, "0.6.1", out_dir, crt_dir, tmp_path)
     assert cmd == [
         str(iscc),
-        "--define=AppVersion=0.6.0",
+        "--define=AppVersion=0.6.1",
         f"--define=RepoRoot={tmp_path}",
+        f"--define=CrtDir={crt_dir}",
         f"--define=OutDir={out_dir}",
         str(tmp_path / "packaging" / "windows" / "solen.iss"),
     ]
@@ -46,11 +50,65 @@ def test_find_iscc_rejects_missing_explicit_path(tmp_path: Path) -> None:
         wi.find_iscc(str(missing))
 
 
+def test_find_msvc_crt_dir_resolves_latest_vc14_and_rejects_incomplete(tmp_path: Path) -> None:
+    redist = tmp_path / "Redist" / "MSVC" / "14.44"
+    old_crt = redist / "x64" / "Microsoft.VC142.CRT"
+    new_crt = redist / "x64" / "Microsoft.VC143.CRT"
+    old_crt.mkdir(parents=True)
+    new_crt.mkdir(parents=True)
+    for dll in wi.MSVC_CRT_DLLS:
+        (old_crt / dll).write_bytes(b"old")
+        (new_crt / dll).write_bytes(b"new")
+
+    found = wi.find_msvc_crt_dir(env={"VCToolsRedistDir": str(redist)})
+    assert found == new_crt
+
+    # 缺少单个 DLL 时显式指定必须失败
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    (incomplete / "vcruntime140.dll").write_bytes(b"only-one")
+    with pytest.raises(SystemExit, match=r"msvcp140\.dll"):
+        wi.find_msvc_crt_dir(explicit=str(incomplete), env={})
+
+
+def test_build_portable_zip_contains_exe_crt_licenses_marker_and_data_dir(tmp_path: Path) -> None:
+    binary = tmp_path / "solen.exe"
+    binary.write_bytes(b"MZ-fake-solen")
+    crt_dir = tmp_path / "crt"
+    crt_dir.mkdir()
+    for dll in wi.MSVC_CRT_DLLS:
+        (crt_dir / dll).write_bytes(f"dll-{dll}".encode())
+    licenses = tmp_path / "LICENSES"
+    licenses.mkdir()
+    (licenses / "NOTICE.txt").write_text("notice", encoding="utf-8")
+    (licenses / "LICENSE.txt").write_text("mit", encoding="utf-8")
+
+    out_a = tmp_path / "a.zip"
+    out_b = tmp_path / "b.zip"
+    wi.build_portable_zip(out_a, binary, crt_dir, licenses)
+    wi.build_portable_zip(out_b, binary, crt_dir, licenses)
+    assert out_a.read_bytes() == out_b.read_bytes(), "便携压缩包应具备确定性字节输出"
+
+    with zipfile.ZipFile(out_a) as archive:
+        names = set(archive.namelist())
+        assert {
+            "solen.exe",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            ".solen-managed-by",
+            "data/",
+            "LICENSES/NOTICE.txt",
+            "LICENSES/LICENSE.txt",
+        } <= names
+        assert archive.read(".solen-managed-by") == b"portable\n"
+
+
 def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
     raw = wi.SCRIPT.read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf"), "含中文字符的 .iss 脚本必须带 UTF-8 BOM，避免在英文代码页 Windows 上乱码"
     text = raw.decode("utf-8-sig")
-    # 强制深色 + 日蚀底色 + 背景图 + 简繁英三语 + 当前用户免管理员 + 禁网络盘与 UNC
+    # 强制深色 + 日蚀底色 + 背景图 + 简繁英三语 + 当前用户免管理员 + 禁网络盘与 UNC + MSVC CRT 随带
     for required in [
         "AppId=io.github.solen-app.solen",
         "OutputBaseFilename=solen_{#AppVersion}_x64-setup",
@@ -72,6 +130,9 @@ def test_iss_script_enforces_design_and_upgrade_invariants() -> None:
         r'MessagesFile: "compiler:Languages\ChineseTraditional.isl"',
         'MessagesFile: "compiler:Default.isl"',
         'Name: "{app}\\data"',
+        r'Source: "{#CrtDir}\vcruntime140.dll"; DestDir: "{app}"',
+        r'Source: "{#CrtDir}\vcruntime140_1.dll"; DestDir: "{app}"',
+        r'Source: "{#CrtDir}\msvcp140.dll"; DestDir: "{app}"',
         "GenerateUniqueName(",
         "CreateDir(ProbeDir)",
         "HasCommandLineSwitch('/NS')",

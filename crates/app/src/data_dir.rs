@@ -70,6 +70,11 @@ impl DataDir {
         self.root.join("update")
     }
 
+    /// 崩溃日志目录（`<root>/crashes`）。
+    pub fn crashes(&self) -> PathBuf {
+        self.root.join("crashes")
+    }
+
     /// 内置网页用户数据目录（`<root>/webview`，Windows 上交给 WebView2 使用）。
     pub fn webview(&self) -> PathBuf {
         self.root.join("webview")

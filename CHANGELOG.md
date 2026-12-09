@@ -5,6 +5,17 @@
 
 ## [Unreleased]
 
+### 新增
+
+- Windows 随带应用本地 Microsoft Visual C++ 运行库（`vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140.dll`），纯净 Windows 系统安装或解压后无需额外安装运行库即可启动，并同步提供 Windows 便携压缩包（`solen_<版本>_x64.zip`）
+- 通用安装来源识别（程序旁 `.solen-managed-by` 标记）：由 Scoop、便携版或系统包管理器安装时，照常检查并提示新版本，禁用应用内原地覆盖安装，并按来源给出对应升级指引与升级命令一键复制；控制协议 `app.info` 新增 `managedBy` 字段
+- 未捕获异常自动落盘脱敏后的本地崩溃日志至 `<数据目录>/crashes/`（保留最近 10 份）
+
+### 改进
+
+- 检测到软件渲染（如虚拟机或远程桌面环境的 `DeviceType::Cpu` 适配器）时直接切换为纯色背景，不再等待渲染超时或持续空转唤醒
+- 发版工作流新增包管理器清单同步脚本与自动同步作业（Homebrew Tap、Scoop Bucket 与 WinGet）
+
 ## [0.6.0] - 2026-12-08
 
 `hs-dlx` 更名为 **Solen**（仓库迁至 `solen-app/solen`）。这一版以任务为中心重做整个应用与视觉界面：粘贴链接即成为任务并按单一入口自动推进，只在需要选择或操作时停下；网页视频解析拆分为通用插件系统，支持多仓库与子进程沙盒隔离；内置网页支持多任务并发与 MP4 / WebM 等直链视频找流；新增本机 WebSocket 控制协议；macOS 安装包正式启用 Apple `Developer ID` 代码签名与公证；Windows 切换为 Inno Setup 7 深色安装程序，应用数据跟随安装目录存放。

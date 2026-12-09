@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{Context, Div, IntoElement as _, ParentElement as _, Styled as _, div, px};
+use gpui_kit::{
+    ClipboardItem, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div, px,
+};
 
 use super::{SettingsView, row};
 use crate::updates::UpdateState;
@@ -44,12 +46,13 @@ impl SettingsView {
 
     /// 更新一行：自动检查的开关，与查到的新版本、下载与安装到了哪一步。
     pub(super) fn render_updates(&self, cx: &mut Context<Self>) -> Div {
-        let (auto, state, restarting) = {
+        let (auto, state, restarting, managed_by) = {
             let updates = self.updates.read(cx);
             (
                 updates.auto(),
                 updates.state().clone(),
                 updates.restarting(),
+                updates.managed_by().cloned(),
             )
         };
         let chips = div()
@@ -104,21 +107,39 @@ impl SettingsView {
                     widgets::stats(vec![Stat::new("新版本", release.version.to_string())], 1)
                         .into_any_element(),
                 );
-                match &release.package {
-                    Some(package) => {
-                        lines.push(
-                            widgets::caption(format!(
-                                "下载 {}；安装时重启应用，运行中的任务会暂停，重启后需手动继续",
-                                crate::format::bytes(package.size)
-                            ))
-                            .into_any_element(),
+                if let Some(managed) = &managed_by {
+                    lines.push(widgets::caption(managed.hint()).into_any_element());
+                    if let Some(command) = managed.upgrade_command() {
+                        buttons.push(
+                            Button::new("update-copy-command", "复制升级命令", Kind::Primary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        command.to_owned(),
+                                    ));
+                                    this.tasks.update(cx, |tasks, cx| {
+                                        tasks.tell(format!("已复制升级命令：{command}"), cx);
+                                    });
+                                }))
+                                .into_any_element(),
                         );
-                        buttons.push(install("更新并重启", cx));
                     }
-                    None => lines.push(
-                        widgets::caption("此平台不支持自动更新，请到下载页下载新版本")
-                            .into_any_element(),
-                    ),
+                } else {
+                    match &release.package {
+                        Some(package) => {
+                            lines.push(
+                                widgets::caption(format!(
+                                    "下载 {}；安装时重启应用，运行中的任务会暂停，重启后需手动继续",
+                                    crate::format::bytes(package.size)
+                                ))
+                                .into_any_element(),
+                            );
+                            buttons.push(install("更新并重启", cx));
+                        }
+                        None => lines.push(
+                            widgets::caption("此平台不支持自动更新，请到下载页下载新版本")
+                                .into_any_element(),
+                        ),
+                    }
                 }
                 buttons.push(page(&release.page, "更新内容", cx));
             }
@@ -164,7 +185,7 @@ impl SettingsView {
                 lines.push(widgets::error_text(reason.clone()).into_any_element());
                 match release {
                     Some(release) => {
-                        if release.package.is_some() {
+                        if managed_by.is_none() && release.package.is_some() {
                             buttons.push(install("重试", cx));
                         }
                         buttons.push(page(&release.page, "前往下载页", cx));
@@ -173,9 +194,16 @@ impl SettingsView {
                 }
             }
         }
+        let subtitle = match &managed_by {
+            Some(managed) => format!(
+                "由 {} 管理安装与升级 · 从 GitHub 检查，使用「下载」中的代理设置",
+                managed.label()
+            ),
+            None => "从 GitHub 检查，使用「下载」中的代理设置".to_owned(),
+        };
         row(
             "更新",
-            Some("从 GitHub 检查，使用「下载」中的代理设置"),
+            Some(subtitle.as_str()),
             div()
                 .flex()
                 .flex_col()
@@ -218,7 +246,7 @@ impl SettingsView {
         let path = crate::format::path(self.tasks.read(cx).data_dir(), self.home.as_deref());
         row(
             "数据目录",
-            Some("任务库、插件与内置网页数据存放于此"),
+            Some("任务库、插件、崩溃日志与内置网页数据存放于此"),
             div()
                 .flex()
                 .flex_col()

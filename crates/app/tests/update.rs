@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::extract::{Path as Segment, State};
 use axum::http::StatusCode;
 use hs_m3u8_core::{Proxy, Url};
-use solen_app::{Error, Service, Store, TorrentNetwork, UpdateFeed};
+use solen_app::{Error, ManagedBy, Service, Store, TorrentNetwork, UpdateFeed};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/update");
 const NAMES: [&str; 2] = ["Solen_99.0.0_aarch64.dmg", "solen_99.0.0_x64-setup.exe"];
@@ -89,6 +89,7 @@ fn feed(latest: Url, dir: &Path) -> UpdateFeed {
         latest,
         public_key: key.lines().nth(1).unwrap().to_owned(),
         dir: dir.to_path_buf(),
+        managed_by: None,
     }
 }
 
@@ -147,5 +148,17 @@ fn updates_are_found_downloaded_and_verified() {
     assert!(error.to_string().contains("与签名不符"), "{error}");
     let left = downloads.join(release.package.unwrap().name);
     assert!(!left.exists(), "签名不符的文件没删");
+
+    // 由外部包管理器安装时仍可检查出新版本，但禁止应用内下载与覆盖安装
+    let mut managed = good;
+    managed.managed_by = Some(ManagedBy::Scoop);
+    let release = wait(&rt, service.check_update(&managed).unwrap())
+        .unwrap()
+        .expect("外部管理时照常检查到 99.0.0");
+    let blocked = service.download_update(&managed, &release).err().unwrap();
+    assert!(
+        blocked.to_string().contains("scoop update solen"),
+        "{blocked}"
+    );
     drop(service);
 }

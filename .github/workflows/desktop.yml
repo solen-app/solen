@@ -183,6 +183,7 @@ jobs:
           path: |
             target/release/*.dmg
             target/release/*-setup.exe
+            target/release/*_x64.zip
             target/release/*.deb
 
       - name: 清理临时签名钥匙串（macOS）

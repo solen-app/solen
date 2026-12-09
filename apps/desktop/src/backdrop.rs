@@ -30,10 +30,14 @@ const MAX_STEP: Duration = Duration::from_millis(100);
 /// 毫秒内。
 const STALL: Duration = Duration::from_secs(10);
 
-/// 背景停了的原因：建不起 GPU 渲染器、画某一帧时 GPU 出错，或渲染线程卡住。停了之后这个进程里的窗口都用纯色底，
-/// 重开窗口也不再试；原因只报一次。
-#[derive(Debug)]
-pub struct Stopped(pub String);
+/// 背景停了的原因：检测到软件渲染主动降级、建不起 GPU 渲染器、画某一帧时 GPU 出错，或渲染线程卡住。
+/// 停了之后这个进程里的窗口都用纯色底，重开窗口也不再试；原因只报一次。
+#[derive(Debug, Clone)]
+pub struct Stopped {
+    pub reason: String,
+    /// 为真表示适配器是软件渲染（虚拟机 / 远程桌面），属预期降级而非 GPU 故障
+    pub software: bool,
+}
 
 /// 背景的渲染线程与交接：整个进程只有一个，第一次打开主窗口时起，之后的主窗口接着用。它只在渲染器出错时退出，
 /// 否则随进程结束；卡在驱动里时一直卡着，背景随之因 [`STALL`] 停掉，也不会再起第二个。
@@ -73,7 +77,7 @@ struct State {
     /// 画好、界面还没取走的一帧（只留最新的）；画面超出 GPU 允许的边长、这一帧没画时为 `Some(None)`
     finished: Option<Option<Painted>>,
     /// 背景停了的原因：渲染器出错（此后渲染线程已退出），或界面判定它卡住了。设了就不再清掉
-    failed: Option<String>,
+    failed: Option<Stopped>,
 }
 
 /// 一帧的参数与画它时窗口的大小（逻辑点）。
@@ -184,18 +188,21 @@ impl Backdrop {
             } else if let Some(waited) = &mut self.waiting {
                 *waited += elapsed;
                 if *waited > STALL && state.failed.is_none() {
-                    state.failed = Some(format!("GPU {} 秒没有画出一帧", STALL.as_secs()));
+                    state.failed = Some(Stopped {
+                        reason: format!("GPU {} 秒没有画出一帧", STALL.as_secs()),
+                        software: false,
+                    });
                 }
             }
             (finished, state.failed.clone())
         };
-        if let Some(reason) = failed {
+        if let Some(stopped) = failed {
             self.stopped = true;
             board.shown = None;
             return if TOLD.swap(true, Ordering::Relaxed) {
                 Ok(true)
             } else {
-                Err(Stopped(reason))
+                Err(stopped)
             };
         }
         let changed = match finished {
@@ -264,8 +271,18 @@ impl Shared {
 fn work(shared: &Shared) {
     let mut renderer = match Renderer::new() {
         Ok(renderer) => renderer,
+        Err(solen_scene::Error::SoftwareAdapter(name)) => {
+            shared.lock().failed = Some(Stopped {
+                reason: name,
+                software: true,
+            });
+            return;
+        }
         Err(error) => {
-            shared.lock().failed = Some(error.to_string());
+            shared.lock().failed = Some(Stopped {
+                reason: error.to_string(),
+                software: false,
+            });
             return;
         }
     };
@@ -307,7 +324,10 @@ fn work(shared: &Shared) {
         match painted {
             Ok(painted) => state.finished = Some(painted),
             Err(reason) => {
-                state.failed.get_or_insert(reason);
+                state.failed.get_or_insert(Stopped {
+                    reason,
+                    software: false,
+                });
                 return;
             }
         }

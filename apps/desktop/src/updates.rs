@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{Context, Entity, Subscription, Task};
-use solen_app::{Release, Restart, UpdateFeed, Version};
+use solen_app::{ManagedBy, Release, Restart, UpdateFeed, Version};
 
 use crate::tasks::Tasks;
 
@@ -19,6 +19,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// `dir`。调试构建里同时设了环境变量 `SOLEN_UPDATE_FEED`（最新 Release 的地址）与 `SOLEN_UPDATE_KEY`（minisign 公钥）
 /// 时换成它们，用于在本机走一遍更新；发布构建只认这里写死的。
 pub fn feed(dir: PathBuf) -> UpdateFeed {
+    let managed_by = solen_app::detect_managed_by();
     #[cfg(debug_assertions)]
     if let (Ok(latest), Ok(public_key)) = (
         std::env::var("SOLEN_UPDATE_FEED"),
@@ -28,6 +29,7 @@ pub fn feed(dir: PathBuf) -> UpdateFeed {
             latest: hs_m3u8_core::Url::parse(&latest).expect("SOLEN_UPDATE_FEED 要是地址"),
             public_key,
             dir,
+            managed_by,
         };
     }
     UpdateFeed {
@@ -41,6 +43,7 @@ pub fn feed(dir: PathBuf) -> UpdateFeed {
             .expect("minisign 公钥文件的第二行是公钥")
             .to_owned(),
         dir,
+        managed_by,
     }
 }
 
@@ -151,6 +154,11 @@ impl Updates {
         self.auto
     }
 
+    /// 外部包管理器或便携版标记；存在时禁止应用内原地覆盖安装。
+    pub fn managed_by(&self) -> Option<&ManagedBy> {
+        self.feed.managed_by.as_ref()
+    }
+
     /// 点了重启、在等退出。
     pub fn restarting(&self) -> bool {
         self.restarting.is_some()
@@ -238,6 +246,9 @@ impl Updates {
     /// 下载新版本的安装包、验签名、装上，再重启（见 [`Updates::restart_now`]）。不是有新版本可装（或上次没成可再试）时
     /// 什么也不做。
     pub fn install(&mut self, cx: &mut Context<Self>) {
+        if self.feed.managed_by.is_some() {
+            return;
+        }
         let release = match &self.state {
             UpdateState::Available(release)
             | UpdateState::Failed {
