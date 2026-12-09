@@ -20,13 +20,13 @@ pub fn set_crash_dir(dir: PathBuf) {
     let _already = CRASH_DIR.set(dir);
 }
 
-/// 将未捕获 panic 的脱敏报告写入崩溃日志目录（未注册目录时回退至系统临时目录），
+/// 将未捕获 panic 的脱敏报告写入崩溃日志目录（未注册目录时直接写入系统临时目录，不创建共享固定子目录），
 /// 返回写入的文件路径；写入失败时返回 `None`。
 pub fn write_crash_log(version: &str, info: &std::panic::PanicHookInfo<'_>) -> Option<PathBuf> {
-    let dir = CRASH_DIR
-        .get()
-        .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("solen-crashes"));
+    let (dir, prune) = match CRASH_DIR.get() {
+        Some(dir) => (dir.clone(), true),
+        None => (std::env::temp_dir(), false),
+    };
     let thread = std::thread::current()
         .name()
         .unwrap_or("unnamed")
@@ -42,12 +42,15 @@ pub fn write_crash_log(version: &str, info: &std::panic::PanicHookInfo<'_>) -> O
         .or_else(|| info.payload().downcast_ref::<&str>().copied())
         .unwrap_or("non-string panic payload");
     let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-    write_crash_report(&dir, version, &thread, &location, payload, &backtrace)
+    write_crash_report(
+        &dir, prune, version, &thread, &location, payload, &backtrace,
+    )
 }
 
 /// 将已采集的崩溃信息格式化并写入 `dir`，按需清理超出上限的旧日志。
 fn write_crash_report(
     dir: &Path,
+    prune: bool,
     version: &str,
     thread: &str,
     location: &str,
@@ -61,51 +64,54 @@ fn write_crash_report(
         .unwrap_or(0);
     let pid = std::process::id();
     let report = format_crash_report(now, pid, version, thread, location, message, backtrace);
-    let path = next_crash_path(dir, now, pid);
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .ok()?;
+    let (path, mut file) = create_crash_file(dir, now, pid)?;
     file.write_all(report.as_bytes()).ok()?;
     let _synced = file.sync_all();
-    prune_old_logs(dir, MAX_CRASH_LOGS);
+    if prune {
+        prune_old_logs(dir, MAX_CRASH_LOGS);
+    }
     Some(path)
 }
 
-/// 选取不重名的崩溃日志路径（同一秒同 PID 极少并发 panic 时附加递增序号）。
-fn next_crash_path(dir: &Path, unix_secs: u64, pid: u32) -> PathBuf {
-    let base = dir.join(format!("crash-{unix_secs:010}-{pid}.log"));
-    if !base.exists() {
-        return base;
-    }
-    for seq in 1..1000u32 {
-        let candidate = dir.join(format!("crash-{unix_secs:010}-{pid}-{seq}.log"));
-        if !candidate.exists() {
-            return candidate;
+/// 以原子 `create_new` 循环创建不重名的崩溃日志文件，消除同秒并发 panic 的 TOCTOU 竞态。
+/// 固定零填充时间戳、PID 与序号，确保字典序与创建先后严格一致。
+fn create_crash_file(dir: &Path, unix_secs: u64, pid: u32) -> Option<(PathBuf, fs::File)> {
+    for seq in 0..1000u32 {
+        let candidate = dir.join(format!("solen-crash-{unix_secs:010}-{pid:06}-{seq:03}.log"));
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Some((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
         }
     }
-    base
+    None
 }
 
-/// 清理 `dir` 中超出 `keep` 份的较早 `crash-*.log` 文件。
+/// 清理 `dir` 中超出 `keep` 份的较早崩溃日志文件（仅处理普通文件，跳过子目录）。
 fn prune_old_logs(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut logs: Vec<PathBuf> = entries
         .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("crash-") && name.ends_with(".log"))
+                .is_some_and(|name| {
+                    (name.starts_with("solen-crash-") || name.starts_with("crash-"))
+                        && name.ends_with(".log")
+                })
         })
         .collect();
     if logs.len() <= keep {
         return;
     }
-    // 文件名带零填充时间戳，按字典序升序即由旧到新
     logs.sort();
     let remove = logs.len().saturating_sub(keep);
     for old in logs.into_iter().take(remove) {
@@ -302,14 +308,20 @@ mod tests {
             fs::remove_dir_all(&dir).unwrap();
         }
         fs::create_dir_all(&dir).unwrap();
-        // 预先放入 12 份旧日志与 1 份无关文件
+        // 预先放入 12 份旧日志、1 份无关文件与 1 个同名形态子目录
         for i in 0..12u32 {
-            fs::write(dir.join(format!("crash-00000000{i:02}-1.log")), "old").unwrap();
+            fs::write(
+                dir.join(format!("solen-crash-00000000{i:02}-000001-000.log")),
+                "old",
+            )
+            .unwrap();
         }
         fs::write(dir.join("keep.txt"), "unrelated").unwrap();
+        fs::create_dir(dir.join("solen-crash-0000000099-000001-000.log")).unwrap();
 
         let written = write_crash_report(
             &dir,
+            true,
             "0.6.1",
             "main",
             "src/main.rs:10:5",
@@ -323,18 +335,29 @@ mod tests {
         assert!(text.contains("<redacted>@example.com"), "{text}");
         assert!(!text.contains("secret"), "{text}");
 
+        // 同秒同 PID 连续创建递增序号且字典序由旧到新
+        let (p0, _) = create_crash_file(&dir, 1_700_000_000, 42).unwrap();
+        let (p1, _) = create_crash_file(&dir, 1_700_000_000, 42).unwrap();
+        assert!(p0 < p1);
+        prune_old_logs(&dir, MAX_CRASH_LOGS);
+
         let crash_files: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("crash-") && name.ends_with(".log"))
+            .filter(|name| name.starts_with("solen-crash-") && name.ends_with(".log"))
             .collect();
         assert_eq!(crash_files.len(), MAX_CRASH_LOGS);
         assert!(dir.join("keep.txt").is_file());
-        // 最早的 3 份旧日志应被清理
-        assert!(!dir.join("crash-0000000000-1.log").exists());
-        assert!(!dir.join("crash-0000000001-1.log").exists());
-        assert!(!dir.join("crash-0000000002-1.log").exists());
+        assert!(
+            dir.join("solen-crash-0000000099-000001-000.log").is_dir(),
+            "子目录不应被计入或删除"
+        );
+        // 最早的旧日志应被清理
+        assert!(!dir.join("solen-crash-0000000000-000001-000.log").exists());
+        assert!(!dir.join("solen-crash-0000000001-000001-000.log").exists());
+        assert!(!dir.join("solen-crash-0000000002-000001-000.log").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

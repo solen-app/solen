@@ -39,8 +39,9 @@ pub enum ManagedBy {
 }
 
 impl ManagedBy {
-    /// 从 `.solen-managed-by` 文件文本解析安装来源；忽略空行与 `#` 注释行，取首条有效值。
+    /// 从 `.solen-managed-by` 文件文本解析安装来源；先剥离可能存在的 UTF-8 BOM，忽略空行与 `#` 注释行，取首条有效值。
     pub fn parse(text: &str) -> Option<ManagedBy> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let line = text
             .lines()
             .map(str::trim)
@@ -128,21 +129,46 @@ pub fn detect_managed_by() -> Option<ManagedBy> {
     detect_managed_by_in(exe.parent())
 }
 
-/// 在给定可执行文件目录 `exe_dir`（以及 macOS `.app` 的 `../Resources`）查找 `.solen-managed-by` 标记。
+/// 判断 `dir` 是否为 macOS `.app/Contents/MacOS` 目录结构。
+fn is_macos_app_macos_dir(dir: &Path) -> bool {
+    let Some(contents) = dir
+        .file_name()
+        .filter(|name| *name == "MacOS")
+        .and_then(|_| dir.parent())
+    else {
+        return false;
+    };
+    contents
+        .file_name()
+        .filter(|name| *name == "Contents")
+        .and_then(|_| contents.parent())
+        .and_then(|bundle| bundle.extension())
+        .is_some_and(|ext| ext == "app")
+}
+
+/// 最多读取 `MANAGED_BY_LIMIT` 字节（不依赖全量 `fs::read`，防止大文件或特殊文件耗尽内存）。
+fn read_bounded_marker(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MANAGED_BY_LIMIT as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// 在给定可执行文件目录 `exe_dir`（以及 macOS `*.app/Contents/MacOS` 对应的 `../Resources`）查找 `.solen-managed-by` 标记。
 ///
 /// 标记文件不存在时返回 `None`；存在但无法读取或内容无效时保守返回外部管理占位，
 /// 避免标记损坏时意外执行原地覆盖安装。
 pub fn detect_managed_by_in(exe_dir: Option<&Path>) -> Option<ManagedBy> {
     let dir = exe_dir?;
     let mut candidates = vec![dir.join(MANAGED_BY_FILE)];
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && is_macos_app_macos_dir(dir) {
         candidates.push(dir.join("../Resources").join(MANAGED_BY_FILE));
     }
     for path in candidates {
-        match std::fs::read(&path) {
+        match read_bounded_marker(&path) {
             Ok(bytes) => {
-                let slice = &bytes[..bytes.len().min(MANAGED_BY_LIMIT)];
-                let text = String::from_utf8_lossy(slice);
+                let text = String::from_utf8_lossy(&bytes);
                 return Some(
                     ManagedBy::parse(&text)
                         .unwrap_or_else(|| ManagedBy::Other("外部包管理器".to_owned())),
@@ -919,7 +945,11 @@ mod tests {
     fn managed_by_parses_known_and_custom_markers() {
         assert_eq!(ManagedBy::parse("scoop\n"), Some(ManagedBy::Scoop));
         assert_eq!(
-            ManagedBy::parse("# comment\n\n  PORTABLE  \r\n"),
+            ManagedBy::parse("\u{feff}scoop\r\n"),
+            Some(ManagedBy::Scoop)
+        );
+        assert_eq!(
+            ManagedBy::parse("\u{feff}# comment\n\n  PORTABLE  \r\n"),
             Some(ManagedBy::Portable)
         );
         assert_eq!(ManagedBy::parse("brew"), Some(ManagedBy::Homebrew));
@@ -956,6 +986,19 @@ mod tests {
             detect_managed_by_in(Some(&dir)),
             Some(ManagedBy::Other("外部包管理器".to_owned()))
         );
+
+        // 超长标记文件只读前 MANAGED_BY_LIMIT 字节即可识别
+        let mut oversized = b"\xef\xbb\xbfportable\n".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', 4096));
+        std::fs::write(dir.join(MANAGED_BY_FILE), oversized).unwrap();
+        assert_eq!(detect_managed_by_in(Some(&dir)), Some(ManagedBy::Portable));
+
+        // 仅真正的 *.app/Contents/MacOS 目录判定为 macOS app 包结构
+        assert!(is_macos_app_macos_dir(Path::new(
+            "/Applications/Solen.app/Contents/MacOS"
+        )));
+        assert!(!is_macos_app_macos_dir(Path::new("/usr/local/bin")));
+        assert!(!is_macos_app_macos_dir(Path::new("/tmp/Contents/MacOS")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
