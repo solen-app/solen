@@ -2,6 +2,7 @@
 //! solen-torrent（BT）之上，不依赖界面框架。
 
 mod actions;
+mod crash;
 pub mod curl;
 mod data_dir;
 mod diagnosis;
@@ -27,6 +28,7 @@ mod update;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
+pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
 pub use error::Error;
@@ -65,7 +67,7 @@ pub use torrent::{
     TorrentPhase, TorrentProgress,
 };
 pub use update::{
-    INSTALLED_BEFORE_RESTART, Package, Release, Restart, UpdateFeed, Version,
-    record_failure as record_update_failure, sweep as sweep_update,
-    take_failure as take_update_failure,
+    INSTALLED_BEFORE_RESTART, MANAGED_BY_FILE, ManagedBy, Package, Release, Restart, UpdateFeed,
+    Version, detect_managed_by, detect_managed_by_in, record_failure as record_update_failure,
+    sweep as sweep_update, take_failure as take_update_failure,
 };

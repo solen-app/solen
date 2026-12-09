@@ -436,6 +436,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
+            "managedBy": solen_app::detect_managed_by().map(|managed| managed.id().to_owned()),
         })),
         Call::Quit(call::Quit { force }) => {
             let quitting = context.host.quit(force);

@@ -54,7 +54,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugins.options` | `id`，`key` | `{ options }`：`choice` 设置项的可选项 |
 | `plugins.setSetting` | `id`，`key`，`value` | |
 | `plugins.setSite` | `host`，`plugin` | |
-| `app.info` | | `{ protocol, version, pid }` |
+| `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
 - `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。

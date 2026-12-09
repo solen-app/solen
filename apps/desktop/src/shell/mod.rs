@@ -205,24 +205,29 @@ impl Shell {
         let frames = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(backdrop::FRAME).await;
-                let ticked = this.update_in(cx, |this, _, cx| {
-                    let changed = if this.backdrop.stopped() {
-                        false
-                    } else {
-                        match this.backdrop.tick(cx) {
-                            Ok(changed) => changed,
-                            Err(backdrop::Stopped(error)) => {
-                                this.tell(format!("动态背景无法启用，已改用纯色背景：{error}"), cx);
-                                true
-                            }
+                let keep_going = this.update_in(cx, |this, _, cx| {
+                    if this.backdrop.stopped() {
+                        return false;
+                    }
+                    let changed = match this.backdrop.tick(cx) {
+                        Ok(changed) => changed,
+                        Err(backdrop::Stopped { reason, software }) => {
+                            let message = if software {
+                                format!("检测到软件渲染（{reason}），已切换为纯色背景")
+                            } else {
+                                format!("动态背景无法启用，已改用纯色背景：{reason}")
+                            };
+                            this.tell(message, cx);
+                            true
                         }
                     };
                     if changed {
                         cx.notify();
                     }
+                    !this.backdrop.stopped()
                 });
-                // 窗口关了
-                if ticked.is_err() {
+                // 窗口关了或动态背景已停用：退出循环避免后台空转唤醒
+                if !matches!(keep_going, Ok(true)) {
                     break;
                 }
             }

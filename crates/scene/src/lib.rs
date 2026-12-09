@@ -51,6 +51,9 @@ pub enum Error {
     /// 这台机器没有能用的 GPU 适配器（或驱动不支持）
     #[error("没有能用的 GPU：{0}")]
     NoAdapter(String),
+    /// 适配器为软件渲染（虚拟机、远程桌面或无硬件加速），不启用实时着色器
+    #[error("软件渲染（{0}）")]
+    SoftwareAdapter(String),
     #[error("建 GPU 设备失败：{0}")]
     NoDevice(String),
     /// 画面的宽或高为 0，或超过设备允许的纹理边长
@@ -115,6 +118,10 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|error| Error::NoAdapter(error.to_string()))?;
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return Err(Error::SoftwareAdapter(info.name));
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("solen-scene"),
             ..Default::default()

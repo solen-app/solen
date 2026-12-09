@@ -21,6 +21,166 @@ const SIGNATURE_LIMIT: u64 = 4 << 10;
 /// 读安装包验签时每次读多少字节。
 const READ_CHUNK: usize = 1 << 20;
 
+/// 程序旁标记安装来源的文件名（纯文本，第一行有效内容为来源名，如 `scoop`、`portable`、`deb`、`rpm`）。
+/// 存在该文件时禁用应用内原地覆盖更新，改为按来源给出对应的升级方式。
+pub const MANAGED_BY_FILE: &str = ".solen-managed-by";
+/// 读取 `.solen-managed-by` 时的字节上限，防止意外大文件被读入内存。
+const MANAGED_BY_LIMIT: usize = 256;
+
+/// 外部包管理器或便携分发来源：由其管理安装与升级时，应用只提示新版本而不执行原地覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedBy {
+    Scoop,
+    Portable,
+    Homebrew,
+    Deb,
+    Rpm,
+    Other(String),
+}
+
+impl ManagedBy {
+    /// 从 `.solen-managed-by` 文件文本解析安装来源；先剥离可能存在的 UTF-8 BOM，忽略空行与 `#` 注释行，取首条有效值。
+    pub fn parse(text: &str) -> Option<ManagedBy> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+        let cleaned: String = line
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(64)
+            .collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        Some(match cleaned.to_ascii_lowercase().as_str() {
+            "scoop" => ManagedBy::Scoop,
+            "portable" => ManagedBy::Portable,
+            "homebrew" | "brew" => ManagedBy::Homebrew,
+            "deb" | "apt" => ManagedBy::Deb,
+            "rpm" | "dnf" => ManagedBy::Rpm,
+            _ => ManagedBy::Other(cleaned.to_owned()),
+        })
+    }
+
+    /// 面向协议与日志的规范来源标识。
+    pub fn id(&self) -> &str {
+        match self {
+            ManagedBy::Scoop => "scoop",
+            ManagedBy::Portable => "portable",
+            ManagedBy::Homebrew => "homebrew",
+            ManagedBy::Deb => "deb",
+            ManagedBy::Rpm => "rpm",
+            ManagedBy::Other(name) => name.as_str(),
+        }
+    }
+
+    /// 面向界面的来源名称。
+    pub fn label(&self) -> &str {
+        match self {
+            ManagedBy::Scoop => "Scoop",
+            ManagedBy::Portable => "便携版",
+            ManagedBy::Homebrew => "Homebrew",
+            ManagedBy::Deb => ".deb 软件包",
+            ManagedBy::Rpm => ".rpm 软件包",
+            ManagedBy::Other(name) => name.as_str(),
+        }
+    }
+
+    /// 可一键复制的包管理器升级命令；便携版或未知来源返回 `None`。
+    pub fn upgrade_command(&self) -> Option<&'static str> {
+        match self {
+            ManagedBy::Scoop => Some("scoop update solen"),
+            ManagedBy::Homebrew => Some("brew upgrade --cask solen"),
+            ManagedBy::Portable | ManagedBy::Deb | ManagedBy::Rpm | ManagedBy::Other(_) => None,
+        }
+    }
+
+    /// 面向用户的升级说明。
+    pub fn hint(&self) -> String {
+        match self {
+            ManagedBy::Scoop => {
+                "由 Scoop 安装，请运行 scoop update solen 升级（已禁用应用内覆盖安装）".to_owned()
+            }
+            ManagedBy::Portable => {
+                "当前为便携版，请前往下载页下载新版压缩包替换程序文件（保留 data 目录）".to_owned()
+            }
+            ManagedBy::Homebrew => {
+                "由 Homebrew 管理，请运行 brew upgrade --cask solen 升级".to_owned()
+            }
+            ManagedBy::Deb => {
+                "由系统 .deb 软件包安装，请下载新版软件包或通过系统包管理器升级".to_owned()
+            }
+            ManagedBy::Rpm => {
+                "由系统 .rpm 软件包安装，请下载新版软件包或通过系统包管理器升级".to_owned()
+            }
+            ManagedBy::Other(name) => {
+                format!("由 {name} 管理安装与升级，请通过该渠道更新（已禁用应用内覆盖安装）")
+            }
+        }
+    }
+}
+
+/// 检查当前可执行文件所在目录是否带有 [`.solen-managed-by`](MANAGED_BY_FILE) 标记。
+pub fn detect_managed_by() -> Option<ManagedBy> {
+    let exe = std::env::current_exe().ok()?;
+    detect_managed_by_in(exe.parent())
+}
+
+/// 判断 `dir` 是否为 macOS `.app/Contents/MacOS` 目录结构。
+fn is_macos_app_macos_dir(dir: &Path) -> bool {
+    let Some(contents) = dir
+        .file_name()
+        .filter(|name| *name == "MacOS")
+        .and_then(|_| dir.parent())
+    else {
+        return false;
+    };
+    contents
+        .file_name()
+        .filter(|name| *name == "Contents")
+        .and_then(|_| contents.parent())
+        .and_then(|bundle| bundle.extension())
+        .is_some_and(|ext| ext == "app")
+}
+
+/// 最多读取 `MANAGED_BY_LIMIT` 字节（不依赖全量 `fs::read`，防止大文件或特殊文件耗尽内存）。
+fn read_bounded_marker(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MANAGED_BY_LIMIT as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// 在给定可执行文件目录 `exe_dir`（以及 macOS `*.app/Contents/MacOS` 对应的 `../Resources`）查找 `.solen-managed-by` 标记。
+///
+/// 标记文件不存在时返回 `None`；存在但无法读取或内容无效时保守返回外部管理占位，
+/// 避免标记损坏时意外执行原地覆盖安装。
+pub fn detect_managed_by_in(exe_dir: Option<&Path>) -> Option<ManagedBy> {
+    let dir = exe_dir?;
+    let mut candidates = vec![dir.join(MANAGED_BY_FILE)];
+    if cfg!(target_os = "macos") && is_macos_app_macos_dir(dir) {
+        candidates.push(dir.join("../Resources").join(MANAGED_BY_FILE));
+    }
+    for path in candidates {
+        match read_bounded_marker(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                return Some(
+                    ManagedBy::parse(&text)
+                        .unwrap_or_else(|| ManagedBy::Other("外部包管理器".to_owned())),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Some(ManagedBy::Other("外部包管理器".to_owned())),
+        }
+    }
+    None
+}
+
 /// 更新从哪里查、用哪个公钥验、下载到哪。
 #[derive(Debug, Clone)]
 pub struct UpdateFeed {
@@ -31,6 +191,8 @@ pub struct UpdateFeed {
     /// 下载的安装包与 macOS 挂载磁盘映像的目录，每次启动时清掉（[`sweep`]）；退出后没装上的原因写在它旁边的
     /// `<目录名>.failed`（[`take_failure`]）
     pub dir: PathBuf,
+    /// 外部安装来源标记（见 [`detect_managed_by`]）；为 `Some` 时允许检查更新，禁止下载和原地覆盖安装
+    pub managed_by: Option<ManagedBy>,
 }
 
 /// 版本号 `主.次.修订`。
@@ -777,5 +939,66 @@ mod tests {
             r"C:\Users\Alice\Solen"
         );
         assert_eq!(windows_dir_param(Path::new(r"D:\")), r"D:\");
+    }
+
+    #[test]
+    fn managed_by_parses_known_and_custom_markers() {
+        assert_eq!(ManagedBy::parse("scoop\n"), Some(ManagedBy::Scoop));
+        assert_eq!(
+            ManagedBy::parse("\u{feff}scoop\r\n"),
+            Some(ManagedBy::Scoop)
+        );
+        assert_eq!(
+            ManagedBy::parse("\u{feff}# comment\n\n  PORTABLE  \r\n"),
+            Some(ManagedBy::Portable)
+        );
+        assert_eq!(ManagedBy::parse("brew"), Some(ManagedBy::Homebrew));
+        assert_eq!(ManagedBy::parse("deb"), Some(ManagedBy::Deb));
+        assert_eq!(ManagedBy::parse("rpm"), Some(ManagedBy::Rpm));
+        assert_eq!(
+            ManagedBy::parse("Nix"),
+            Some(ManagedBy::Other("Nix".to_owned()))
+        );
+        assert_eq!(ManagedBy::parse("   \n# only comment\n"), None);
+        assert_eq!(
+            ManagedBy::Scoop.upgrade_command(),
+            Some("scoop update solen")
+        );
+        assert_eq!(ManagedBy::Portable.upgrade_command(), None);
+        assert!(ManagedBy::Scoop.hint().contains("scoop update solen"));
+    }
+
+    #[test]
+    fn detect_managed_by_reads_marker_and_fails_safe_when_empty() {
+        let dir = std::env::temp_dir().join(format!("solen-managed-by-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(detect_managed_by_in(Some(&dir)), None);
+
+        std::fs::write(dir.join(MANAGED_BY_FILE), "scoop\n").unwrap();
+        assert_eq!(detect_managed_by_in(Some(&dir)), Some(ManagedBy::Scoop));
+
+        // 标记文件存在但内容为空时保守拦截原地更新
+        std::fs::write(dir.join(MANAGED_BY_FILE), "   \n").unwrap();
+        assert_eq!(
+            detect_managed_by_in(Some(&dir)),
+            Some(ManagedBy::Other("外部包管理器".to_owned()))
+        );
+
+        // 超长标记文件只读前 MANAGED_BY_LIMIT 字节即可识别
+        let mut oversized = b"\xef\xbb\xbfportable\n".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', 4096));
+        std::fs::write(dir.join(MANAGED_BY_FILE), oversized).unwrap();
+        assert_eq!(detect_managed_by_in(Some(&dir)), Some(ManagedBy::Portable));
+
+        // 仅真正的 *.app/Contents/MacOS 目录判定为 macOS app 包结构
+        assert!(is_macos_app_macos_dir(Path::new(
+            "/Applications/Solen.app/Contents/MacOS"
+        )));
+        assert!(!is_macos_app_macos_dir(Path::new("/usr/local/bin")));
+        assert!(!is_macos_app_macos_dir(Path::new("/tmp/Contents/MacOS")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

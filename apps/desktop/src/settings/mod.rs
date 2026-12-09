@@ -472,7 +472,7 @@ fn mode_of(proxy: &Proxy) -> Mode {
 }
 
 /// 一行：左边是名字与它管什么（`about`），右边是 `content`；窄时 `content` 在名字下面。
-fn row(title: &'static str, about: Option<&'static str>, content: Div) -> Div {
+fn row(title: &'static str, about: Option<&str>, content: Div) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -492,7 +492,7 @@ fn row(title: &'static str, about: Option<&'static str>, content: Div) -> Div {
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(theme::ink_2())
-                        .child(about)
+                        .child(about.to_owned())
                 })),
         )
         .child(content.flex_1().min_w(px(CONTENT_MIN)))
