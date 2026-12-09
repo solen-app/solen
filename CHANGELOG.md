@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-09
+
+维护与分发补齐版：Windows 安装包与新增的便携压缩包随带 Microsoft Visual C++ 运行库实现纯净系统零依赖启动，新增通用安装来源标记防止 Scoop / 便携版误触发原地覆盖更新，补齐未捕获异常脱敏崩溃日志与软件渲染自动降级。
+
 ### 新增
 
 - Windows 随带应用本地 Microsoft Visual C++ 运行库（`vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140.dll`），纯净 Windows 系统安装或解压后无需额外安装运行库即可启动，并同步提供 Windows 便携压缩包（`solen_<版本>_x64.zip`）

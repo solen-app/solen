@@ -56,6 +56,13 @@ Solen 是用 Rust 写的原生桌面应用，界面由 GPUI 与 wgpu 直接绘�
 brew install --cask solen-app/tap/solen
 ```
 
+### 通过 Scoop 安装（Windows）
+
+```powershell
+scoop bucket add solen https://github.com/solen-app/scoop-bucket
+scoop install solen/solen
+```
+
 ### 下载安装包
 
 到 [Releases](https://github.com/solen-app/solen/releases/latest) 下载对应平台的安装包：
@@ -63,7 +70,8 @@ brew install --cask solen-app/tap/solen
 | 平台 | 安装包 | 要求与说明 |
 |---|---|---|
 | macOS | `Solen_<版本>_aarch64.dmg` | macOS 11 及以上，Apple 芯片；已由 Apple `Developer ID` 签名与公证 |
-| Windows | `solen_<版本>_x64-setup.exe` | Windows 10 / 11 x64（Inno Setup 7 深色安装向导）；装在当前用户下（默认 `%USERPROFILE%\Solen`，无需管理员）。数据保存在安装目录的 `data` 文件夹中，支持免安装便携模式；内置网页使用系统 WebView2 |
+| Windows（安装版） | `solen_<版本>_x64-setup.exe` | Windows 10 / 11 x64（Inno Setup 7 深色安装向导，随带 MSVC 运行库）；装在当前用户下（默认 `%USERPROFILE%\Solen`，无需管理员），数据保存在安装目录的 `data` 文件夹中 |
+| Windows（便携版） | `solen_<版本>_x64.zip` | 解压即用（自带 `data` 目录与 MSVC 运行库），不写注册表，升级时下载新版替换程序文件并保留 `data` 目录即可 |
 | Linux | `solen_<版本>_amd64.deb` | 在 Ubuntu 24.04 上构建；依赖 WebKitGTK 4.1、GTK 3 |
 
 第一次打开与从旧版升级时：
