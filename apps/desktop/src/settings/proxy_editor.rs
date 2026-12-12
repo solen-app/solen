@@ -35,6 +35,135 @@ pub enum ProxyEditorEvent {
     Changed,
 }
 
+pub(super) fn port_error() -> &'static str {
+    tr!(
+        "端口应为 1 到 65535 之间的整数",
+        "連接埠應為 1 到 65535 之間的整數",
+        "Enter a port number from 1 to 65535"
+    )
+}
+
+enum Problem {
+    Probe(ProxyProbeError),
+    Address,
+    Username,
+    Password,
+    Check(String),
+}
+
+impl Problem {
+    fn text(&self) -> String {
+        use ProxyProbeError as E;
+        let error = match self {
+            Self::Address => {
+                return tr!("代理地址无效", "代理位址無效", "Invalid proxy address").to_owned();
+            }
+            Self::Username => {
+                return tr!(
+                    "此地址不支持用户名",
+                    "此位址不支援使用者名稱",
+                    "This address does not support a username"
+                )
+                .to_owned();
+            }
+            Self::Password => {
+                return tr!(
+                    "此地址不支持密码",
+                    "此位址不支援密碼",
+                    "This address does not support a password"
+                )
+                .to_owned();
+            }
+            Self::Check(error) => {
+                return tr_format!(
+                    "检测代理时出错：{error}",
+                    "檢測代理時出錯：{error}",
+                    "Proxy check failed. {error}"
+                );
+            }
+            Self::Probe(error) => error,
+        };
+        match error {
+            E::EmptyHost => tr!(
+                "请填写代理的主机，本机为 127.0.0.1",
+                "請輸入代理伺服器主機，本機為 127.0.0.1",
+                "Enter the proxy host. Use 127.0.0.1 for this computer."
+            )
+            .to_owned(),
+            E::Port => port_error().to_owned(),
+            E::Invalid { at, error } => tr_format!(
+                "{at} 不是有效的主机与端口：{error}",
+                "{at} 不是有效的主機與連接埠：{error}",
+                "Invalid host or port {at}. {error}"
+            ),
+            E::CredentialsTooLong => tr!(
+                "SOCKS5 的用户名与密码各不能超过 255 字节",
+                "SOCKS5 的使用者名稱與密碼各不得超過 255 位元組",
+                "SOCKS5 usernames and passwords are limited to 255 bytes each."
+            )
+            .to_owned(),
+            E::Unreachable { at, error } => tr_format!(
+                "无法连接 {at}（{error}），请检查代理软件是否运行、端口是否正确",
+                "無法連線至 {at}（{error}），請確認代理軟體已執行且連接埠正確",
+                "Cannot connect to {at} ({error}). Check that the proxy is running and the port is correct."
+            ),
+            E::Timeout { at, seconds } => tr_format!(
+                "{seconds} 秒内无法连接 {at}，请检查主机与端口",
+                "{seconds} 秒內無法連線至 {at}，請檢查主機與連接埠",
+                "Connection to {at} timed out after {seconds} seconds. Check the host and port."
+            ),
+            E::Disconnected { at, error } => tr_format!(
+                "代理 {at} 认证时断开了：{error}",
+                "代理伺服器 {at} 在驗證時中斷連線：{error}",
+                "Proxy {at} disconnected during authentication. {error}"
+            ),
+            E::NoReply(at) => tr_format!(
+                "代理 {at} 认证时未响应",
+                "代理伺服器 {at} 在驗證時未回應",
+                "Proxy {at} did not respond during authentication."
+            ),
+            E::NotSocks(at) => tr_format!(
+                "{at} 不是 SOCKS5 代理",
+                "{at} 不是 SOCKS5 代理伺服器",
+                "{at} is not a SOCKS5 proxy."
+            ),
+            E::NotHttp(at) => tr_format!(
+                "{at} 不是 HTTP 代理",
+                "{at} 不是 HTTP 代理伺服器",
+                "{at} is not an HTTP proxy."
+            ),
+            E::Status { at, code } => tr_format!(
+                "{at} 对 CONNECT 返回 HTTP {code}，不是代理",
+                "{at} 對 CONNECT 傳回 HTTP {code}，不是代理伺服器",
+                "{at} returned HTTP {code} to CONNECT and is not a proxy."
+            ),
+            E::ConnectTimeout { at, seconds } => tr_format!(
+                "{at} {seconds} 秒内未响应 CONNECT，可能不是 HTTP 代理或无法连接外网",
+                "{at} {seconds} 秒內未回應 CONNECT，可能不是 HTTP 代理伺服器或無法對外連線",
+                "No reply to CONNECT from {at} in {seconds} seconds. This may not be an HTTP proxy or it may be unable to reach the internet."
+            ),
+            E::LoginNeeded => tr!(
+                "此代理需要用户名与密码",
+                "此代理伺服器需要使用者名稱與密碼",
+                "This proxy requires a username and password."
+            )
+            .to_owned(),
+            E::LoginRefused => tr!(
+                "代理的用户名或密码不正确",
+                "代理伺服器的使用者名稱或密碼不正確",
+                "Incorrect proxy username or password."
+            )
+            .to_owned(),
+            E::HttpOnly => tr!(
+                "此端口是 HTTP 代理，请填写 SOCKS5 或混合端口",
+                "此連接埠是 HTTP 代理，請輸入 SOCKS5 或混合連接埠",
+                "This port uses HTTP. Enter a SOCKS5 or mixed proxy port."
+            )
+            .to_owned(),
+        }
+    }
+}
+
 pub struct ProxyEditor {
     tasks: Entity<Tasks>,
     /// BT 用：只认 SOCKS5，不给选协议
@@ -51,7 +180,7 @@ pub struct ProxyEditor {
     /// 在认时有（释放即取消）
     identifying: Option<Task<()>>,
     /// 上次没认出的原因
-    error: Option<String>,
+    error: Option<Problem>,
     _typed: Vec<Subscription>,
 }
 
@@ -172,19 +301,13 @@ impl ProxyEditor {
 
     /// 主机框里是完整的代理地址时拆进各框、协议照它写的；是 `主机:端口`（不是 IPv6 地址）时拆成两框。认不出的完整
     /// 地址为原因。
-    fn split_host(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn split_host(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), Problem> {
         let text = self.host.read(cx).value().trim().to_owned();
         if text.contains("://") {
             let url = Url::parse(&text)
                 .ok()
                 .filter(|url| url.host_str().is_some())
-                .ok_or_else(|| {
-                    tr_format!(
-                        "{text} 不是代理地址",
-                        "{text} 不是代理位址",
-                        "Invalid proxy address · {text}"
-                    )
-                })?;
+                .ok_or(Problem::Address)?;
             self.choice = written_choice(&url);
             self.fill(&url, window, cx);
             self.edited = true;
@@ -218,18 +341,12 @@ impl ProxyEditor {
         }
         let host = self.host.read(cx).value().trim().to_owned();
         let port = self.port.read(cx).value().trim().to_owned();
-        let Ok(port) = port.parse::<u16>() else {
-            self.error = Some(
-                tr!(
-                    "端口应为 1 到 65535 之间的整数",
-                    "連接埠應為 1 到 65535 之間的整數",
-                    "Enter a port number from 1 to 65535"
-                )
-                .to_owned(),
-            );
+        let Ok(port) = port.parse::<std::num::NonZeroU16>() else {
+            self.error = Some(Problem::Probe(ProxyProbeError::Port));
             cx.notify();
             return;
         };
+        let port = port.get();
         let username = self.username.read(cx).value().to_string();
         let login = (self.login && !username.is_empty()).then(|| ProxyLogin {
             username,
@@ -261,18 +378,13 @@ impl ProxyEditor {
                 this.identifying = None;
                 match result {
                     Ok(Ok(url)) => this.identified(url, cx),
-                    Ok(Err(ProxyProbeError::LoginNeeded)) => {
-                        this.login = true;
-                        this.error = Some(ProxyProbeError::LoginNeeded.to_string());
+                    Ok(Err(error)) => {
+                        if error == ProxyProbeError::LoginNeeded {
+                            this.login = true;
+                        }
+                        this.error = Some(Problem::Probe(error));
                     }
-                    Ok(Err(error)) => this.error = Some(error.to_string()),
-                    Err(error) => {
-                        this.error = Some(tr_format!(
-                            "检测代理时出错：{error}",
-                            "檢測代理時出錯：{error}",
-                            "Proxy check failed. {error}"
-                        ))
-                    }
+                    Err(error) => this.error = Some(Problem::Check(error.to_string())),
                 }
                 cx.notify();
             });
@@ -296,36 +408,29 @@ fn written_choice(url: &Url) -> Choice {
 }
 
 /// 照写的协议拼地址，不核对。
-fn written(scheme: &str, host: &str, port: u16, login: Option<&ProxyLogin>) -> Result<Url, String> {
+fn written(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    login: Option<&ProxyLogin>,
+) -> Result<Url, Problem> {
     let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]")
     } else {
         host.to_owned()
     };
-    let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|error| {
-        tr_format!(
-            "{host}:{port} 不是有效的主机与端口：{error}",
-            "{host}:{port} 不是有效的主機與連接埠：{error}",
-            "Invalid host or port {host}:{port}. {error}"
-        )
+    let at = format!("{host}:{port}");
+    let mut url = Url::parse(&format!("{scheme}://{at}")).map_err(|error| {
+        Problem::Probe(ProxyProbeError::Invalid {
+            at,
+            error: error.to_string(),
+        })
     })?;
     if let Some(login) = login {
-        url.set_username(&login.username).map_err(|()| {
-            tr!(
-                "此地址不支持用户名",
-                "此位址不支援使用者名稱",
-                "This address does not support a username"
-            )
-            .to_owned()
-        })?;
-        url.set_password(Some(&login.password)).map_err(|()| {
-            tr!(
-                "此地址不支持密码",
-                "此位址不支援密碼",
-                "This address does not support a password"
-            )
-            .to_owned()
-        })?;
+        url.set_username(&login.username)
+            .map_err(|()| Problem::Username)?;
+        url.set_password(Some(&login.password))
+            .map_err(|()| Problem::Password)?;
     }
     Ok(url)
 }
@@ -434,6 +539,10 @@ impl Render for ProxyEditor {
             .child(address)
             .children(protocols)
             .child(login)
-            .children(self.error.clone().map(widgets::error_text))
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|reason| widgets::error_text(reason.text())),
+            )
     }
 }

@@ -2,11 +2,73 @@
 
 use crate::TaskId;
 
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IoAction {
+    #[error("创建")]
+    Create,
+    #[error("加锁")]
+    Lock,
+    #[error("设置权限")]
+    SetPermissions,
+    #[error("检查")]
+    Check,
+    #[error("启动")]
+    Start,
+    #[error("打开")]
+    Open,
+    #[error("规整")]
+    Normalize,
+    #[error("读取")]
+    Read,
+    #[error("删除")]
+    Delete,
+}
+#[derive(Debug, thiserror::Error)]
+pub enum TimeoutAction {
+    #[error("检测网络")]
+    Network,
+    #[error("读{0}的任务目录")]
+    Inspect(TaskId),
+    #[error("放弃{0}")]
+    Discard(TaskId),
+    #[error("检查保存目录 {}", .0.display())]
+    CheckFolder(std::path::PathBuf),
+}
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepositoryError {
+    #[error("请填写 GitHub 仓库地址（<所有者>/<仓库>）")]
+    Empty,
+    #[error("仅支持 GitHub 仓库地址（github.com/<所有者>/<仓库>）")]
+    Host,
+    #[error("GitHub 仓库地址不能包含查询参数或片段")]
+    Query,
+    #[error("GitHub 仓库地址应为 https://github.com/<所有者>/<仓库>")]
+    Format,
+    #[error("默认官方插件仓库不可移除")]
+    Builtin,
+    #[error("仓库地址无法解析：{0}")]
+    Parse(String),
+    #[error("插件仓库 {0} 已添加")]
+    Duplicate(String),
+    #[error("尚未添加插件仓库 {0}")]
+    Missing(String),
+    #[error("最多可添加 {0} 个第三方插件仓库")]
+    Limit(usize),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// 调用方给的值不合要求（如没法存的选轨偏好、不是 UTF-8 的输出路径）
     #[error("参数不合要求：{0}")]
     InvalidInput(String),
+    #[error("保存目录应为绝对路径：{}", .0.display())]
+    RelativeFolder(std::path::PathBuf),
+    #[error("内置网页同时开 {} 到 {} 个：{}", crate::Settings::WEB_PAGES.start(), crate::Settings::WEB_PAGES.end(), .0)]
+    WebPages(u8),
+    #[error(transparent)]
+    Repository(#[from] RepositoryError),
     #[error("参数不合要求：{0}")]
     Intake(#[from] crate::intake::InputError),
     /// 任务存储读写失败（盘满、文件被删、权限）；照原样报出，不可重试与否看包着的原因
@@ -44,7 +106,7 @@ pub enum Error {
     /// 磁盘操作超时（如网络盘没有响应）：`action` 为在做什么；可重试
     #[error("{action}超过 {} 秒没有结果", .after.as_secs())]
     TimedOut {
-        action: String,
+        action: TimeoutAction,
         after: std::time::Duration,
     },
     /// 放弃时任务目录删了、存储里的记录没删掉：`leftovers` 为核心报出的残留（之后不再报），`cause` 为删记录时的错误；
@@ -76,6 +138,8 @@ pub enum Error {
     /// 应用更新没成（查不到、下载不了、签名不符、装不上）：说明里写明哪一步与原因；已装的版本不受影响
     #[error("更新：{0}")]
     Update(String),
+    #[error("无法获取最新版本：{0}")]
+    UpdateCheck(#[source] hs_m3u8_core::Error),
     /// 应用更新换到一半，新旧两份都没在原来的位置：说明里写明各在哪、怎么处理；不能再试
     #[error("更新未完成：{0}")]
     UpdateStranded(String),
@@ -122,7 +186,7 @@ pub enum Error {
     /// 运行时；照原样报出
     #[error("{action} {path} 失败：{cause}")]
     Io {
-        action: &'static str,
+        action: IoAction,
         path: std::path::PathBuf,
         cause: std::io::Error,
     },

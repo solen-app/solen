@@ -69,7 +69,11 @@ impl Fault {
 impl From<Error> for Fault {
     fn from(error: Error) -> Fault {
         let (code, name, task) = match &error {
-            Error::Intake(_) | Error::InvalidInput(_) => (1, "invalid-input", None),
+            Error::Intake(_)
+            | Error::Repository(_)
+            | Error::RelativeFolder(_)
+            | Error::WebPages(_)
+            | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
             Error::Corrupt(_) => (3, "corrupt", None),
             Error::NotFound(id) => (4, "not-found", Some(*id)),
@@ -88,7 +92,7 @@ impl From<Error> for Fault {
             Error::InUse(_) => (17, "in-use", None),
             Error::Core(_) => (18, "core", None),
             Error::Torrent(_) => (19, "torrent", None),
-            Error::Update(_) => (20, "update", None),
+            Error::Update(_) | Error::UpdateCheck(_) => (20, "update", None),
             Error::UpdateStranded(_) => (21, "update-stranded", None),
             Error::Seeding(id) => (22, "seeding", Some(*id)),
             Error::TorrentTaken(id) => (23, "torrent-taken", Some(*id)),
@@ -106,6 +110,7 @@ impl From<Error> for Fault {
         };
         use solen_app::intake::{InputError, MAX_LINES};
         let mut parameters = match &error {
+            Error::UpdateCheck(_) => json!({"action":"check"}),
             Error::Intake(problem) => match problem {
                 InputError::Empty => json!({"reason":"empty"}),
                 InputError::TooMany(n) => {
@@ -132,7 +137,41 @@ impl From<Error> for Fault {
             } => {
                 json!({"path":path.to_string_lossy(),"action":action,"osError":cause.raw_os_error()})
             }
-            Error::TimedOut { action, after } => json!({"action":action,"seconds":after.as_secs()}),
+            Error::TimedOut { action, after } => {
+                use solen_app::TimeoutAction::*;
+                let mut params = match action {
+                    Network => json!({"action":"network"}),
+                    Inspect(id) => json!({"action":"inspect","task":id.0}),
+                    Discard(id) => json!({"action":"discard","task":id.0}),
+                    CheckFolder(path) => {
+                        json!({"action":"check-folder","path":path.to_string_lossy()})
+                    }
+                };
+                params["seconds"] = json!(after.as_secs());
+                params
+            }
+            Error::RelativeFolder(path) => {
+                json!({"reason":"relative-folder","path":path.to_string_lossy()})
+            }
+            Error::WebPages(value) => {
+                json!({"reason":"out-of-range","field":"webPages","value":value,"min":solen_app::Settings::WEB_PAGES.start(),"max":solen_app::Settings::WEB_PAGES.end()})
+            }
+            Error::Repository(problem) => {
+                use solen_app::RepositoryError::*;
+                match problem {
+                    Parse(_) => json!({"reason":"repository","cause":"parse"}),
+                    Duplicate(name) => {
+                        json!({"reason":"repository","cause":"duplicate","repository":name})
+                    }
+                    Missing(name) => {
+                        json!({"reason":"repository","cause":"missing","repository":name})
+                    }
+                    Limit(max) => json!({"reason":"repository","cause":"limit","max":max}),
+                    Empty | Host | Query | Format | Builtin => {
+                        json!({"reason":"repository","cause":problem})
+                    }
+                }
+            }
             Error::PluginBusy(id) | Error::PluginNotFound(id) => json!({"plugin":id}),
             Error::Permissions { id, missing } => json!({"plugin":id,"missing":missing}),
             Error::WorkDirLeft { leftovers, .. } | Error::RecordNotDeleted { leftovers, .. } => {

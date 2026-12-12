@@ -226,6 +226,15 @@ impl PluginsView {
                 _ => {}
             },
         );
+        cx.observe_global_in::<crate::i18n::LocaleChanged>(
+            window,
+            |this: &mut Self, window, cx| {
+                if let Some(selected) = this.selected.clone() {
+                    this.sync_settings_for(&selected.id, window, cx);
+                }
+            },
+        )
+        .detach();
         let mut view = PluginsView {
             tasks,
             installed,
@@ -835,11 +844,9 @@ impl PluginsView {
         if enable {
             match self.tasks.read(cx).service().plugin_enable_overlaps(&id) {
                 Ok(overlaps) if !overlaps.is_empty() => {
-                    let name = self.plugin_name(&id);
                     let sites = default_overlap_picks(&overlaps, &id);
                     self.modal = Some(Modal::Confirm(Box::new(ConfirmModal::Enable {
                         id,
-                        name,
                         overlaps,
                         sites,
                         error: None,
@@ -921,20 +928,25 @@ impl PluginsView {
                 }
                 SettingKind::Secret => {
                     let has_value = setting.value.as_bool().unwrap_or(false);
-                    let placeholder = move || {
-                        if has_value {
-                            tr!(
-                                "已设置，输入新值以替换",
-                                "已設定，輸入新值以替換",
-                                "Saved. Enter a new value to replace it."
-                            )
-                        } else {
-                            tr!("输入密钥", "輸入金鑰", "Enter a secret")
-                        }
+                    let placeholder = if has_value {
+                        tr!(
+                            "已设置，输入新值以替换",
+                            "已設定，輸入新值以替換",
+                            "Saved. Enter a new value to replace it."
+                        )
+                    } else {
+                        tr!("输入密钥", "輸入金鑰", "Enter a secret")
                     };
-                    if !self.settings_inputs.contains_key(&key) {
-                        let input =
-                            cx.new(|cx| crate::i18n::input(window, cx, placeholder).masked(true));
+                    if let Some(input) = self.settings_inputs.get(&key) {
+                        input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx)
+                        });
+                    } else {
+                        let input = cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .placeholder(placeholder)
+                                .masked(true)
+                        });
                         let (pid, skey) = key.clone();
                         let sub = cx.subscribe_in(
                             &input,

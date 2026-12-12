@@ -461,7 +461,7 @@ fn lines_that_cannot_become_tasks_are_refused_one_by_one() {
         .block_on(service.paste(url.as_str(), Path::new("out"), 1))
         .unwrap();
     assert!(
-        matches!(refused.as_slice(), [Err(rejected)] if matches!(*rejected.reason, Error::InvalidInput(_))),
+        matches!(refused.as_slice(), [Err(rejected)] if matches!(*rejected.reason, Error::RelativeFolder(_))),
         "{refused:?}"
     );
     assert!(service.tasks().unwrap().is_empty());
@@ -973,7 +973,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             assert!(
                 matches!(
                     service.choose(id, wrong.clone()),
-                    Err(Error::InvalidInput(_))
+                    Err(Error::InvalidInput(_) | Error::RelativeFolder(_))
                 ),
                 "{wrong:?}"
             );

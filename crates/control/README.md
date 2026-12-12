@@ -110,6 +110,6 @@ HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按�
 
 ## 错误
 
-客户端使用 `error.message` 和 `error.data.parameters` 对象生成提示。参数按错误类型包含任务编号 `task`、插件编号 `plugin`、未确认权限 `missing`、路径 `path` 或超时秒数 `seconds` 等。粘贴超过行数上限时，`invalid-input` 携带 `{"reason":"too-many-lines","count":51,"limit":50}`。cURL 与专用链接解析失败时，`reason` 为 `invalid-curl` 或 `invalid-link`，`cause` 区分具体原因，例如 `{"reason":"invalid-curl","cause":"missing-value","option":"-H"}`。任务失败时 `status.reason` 保持原有写法，`status.parameters.status` 为 HTTP 状态码（如有），`status.retryHelps` 表示处理故障后重试是否可能成功。诊断原文不参与程序判断。
+客户端使用 `error.message` 和 `error.data.parameters` 对象生成提示。参数按错误类型包含任务编号 `task`、插件编号 `plugin`、未确认权限 `missing`、路径 `path` 或超时秒数 `seconds` 等。文件操作和超时的 `action` 为语言无关的标识（例如 `read`、`set-permissions`、`check-folder`）。仓库输入错误给出 `reason: "repository"` 和 `cause`，内置网页数量越界给出 `reason: "out-of-range"`、`field`、`value`、`min` 和 `max`。粘贴超过行数上限时，`invalid-input` 携带 `{"reason":"too-many-lines","count":51,"limit":50}`。cURL 与专用链接解析失败时，`reason` 为 `invalid-curl` 或 `invalid-link`，`cause` 区分具体原因，例如 `{"reason":"invalid-curl","cause":"missing-value","option":"-H"}`。任务失败时 `status.reason` 保持原有写法，`status.parameters.status` 为 HTTP 状态码（如有），浏览器 Cookie 读取失败时 `status.parameters.cause` 给出插件报告的细类（旧记录可能没有），`status.retryHelps` 表示处理故障后重试是否可能成功。诊断原文不参与程序判断。
 
 `error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，连接数已满为 -32002，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。

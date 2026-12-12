@@ -713,7 +713,7 @@ impl Shared {
             Some(raw) => registry
                 .find_repo(raw)
                 .cloned()
-                .ok_or_else(|| Error::InvalidInput(format!("尚未添加插件仓库 {raw}"))),
+                .ok_or_else(|| crate::RepositoryError::Missing(raw.to_owned()).into()),
         }
     }
 
@@ -2209,13 +2209,11 @@ impl Handle {
             {
                 let registry = lock(&shared.plugins.registry);
                 if registry.find_repo(&repo_name).is_some() {
-                    return Err(Error::InvalidInput(format!("插件仓库 {repo_name} 已添加")));
+                    return Err(crate::RepositoryError::Duplicate(repo_name).into());
                 }
                 let extra_count = registry.repos.iter().filter(|r| !r.builtin).count();
                 if extra_count >= MAX_PLUGIN_REPOS {
-                    return Err(Error::InvalidInput(format!(
-                        "最多可添加 {MAX_PLUGIN_REPOS} 个第三方插件仓库"
-                    )));
+                    return Err(crate::RepositoryError::Limit(MAX_PLUGIN_REPOS).into());
                 }
             }
             let view = shared.fetch_and_parse_index(&repo_name).await?;
@@ -2229,13 +2227,11 @@ impl Handle {
                 let mut store = lock(&shared.store);
                 let mut registry = lock(&shared.plugins.registry);
                 if registry.find_repo(&repo_name).is_some() {
-                    return Err(Error::InvalidInput(format!("插件仓库 {repo_name} 已添加")));
+                    return Err(crate::RepositoryError::Duplicate(repo_name).into());
                 }
                 let extra_count = registry.repos.iter().filter(|r| !r.builtin).count();
                 if extra_count >= MAX_PLUGIN_REPOS {
-                    return Err(Error::InvalidInput(format!(
-                        "最多可添加 {MAX_PLUGIN_REPOS} 个第三方插件仓库"
-                    )));
+                    return Err(crate::RepositoryError::Limit(MAX_PLUGIN_REPOS).into());
                 }
                 shared.write_in(&mut store, |tx| {
                     store::add_plugin_repo(tx, &repo_name, added_at)
@@ -2258,13 +2254,13 @@ impl Handle {
     pub fn remove_plugin_repo(&self, repository: &str) -> Result<(), Error> {
         let repo_name = parse_github_repository(repository)?;
         if repo_name.eq_ignore_ascii_case(&self.shared.plugins.repository) {
-            return Err(Error::InvalidInput("默认官方插件仓库不可移除".to_owned()));
+            return Err(crate::RepositoryError::Builtin.into());
         }
         let changed: Vec<String> = {
             let mut store = lock(&self.shared.store);
             let mut registry = lock(&self.shared.plugins.registry);
             if registry.find_repo(&repo_name).is_none() {
-                return Err(Error::InvalidInput(format!("尚未添加插件仓库 {repo_name}")));
+                return Err(crate::RepositoryError::Missing(repo_name).into());
             }
             self.shared
                 .write_in(&mut store, |tx| store::remove_plugin_repo(tx, &repo_name))?;

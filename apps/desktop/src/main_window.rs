@@ -234,7 +234,7 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
         return true;
     };
     let departure = tasks.read(cx).departure();
-    let leave = Leave::Window { back: back(cx) };
+    let leave = Leave::Window;
     let close = shell.update(cx, |shell, cx| shell.leave(leave, departure, window, cx));
     if close {
         cx.defer(move |cx| {
@@ -251,7 +251,7 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
 /// 主窗口关掉后怎么回来（写进关窗时的提示）；回不来时为 None（不给在后台继续）。macOS 上总能点程序坞里的图标；
 /// Linux 上托盘建得起也可能看不见（桌面没有托盘宿主），只算再次打开应用（要收得了转交）。
 #[cfg(target_os = "macos")]
-fn back(cx: &App) -> Option<&'static str> {
+pub(crate) fn back(cx: &App) -> Option<&'static str> {
     Some(if Tray::installed(cx) {
         tr!(
             "点菜单栏或程序坞里的图标回到窗口",
@@ -268,7 +268,7 @@ fn back(cx: &App) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "windows")]
-fn back(cx: &App) -> Option<&'static str> {
+pub(crate) fn back(cx: &App) -> Option<&'static str> {
     let reopen = tasks(cx).is_some_and(|tasks| tasks.read(cx).receives_handoffs());
     match (Tray::installed(cx), reopen) {
         (true, true) => Some(tr!(
@@ -291,7 +291,7 @@ fn back(cx: &App) -> Option<&'static str> {
 }
 
 #[cfg(target_os = "linux")]
-fn back(cx: &App) -> Option<&'static str> {
+pub(crate) fn back(cx: &App) -> Option<&'static str> {
     let reopen = tasks(cx).is_some_and(|tasks| tasks.read(cx).receives_handoffs());
     match (Tray::installed(cx), reopen) {
         (true, true) => Some(tr!(

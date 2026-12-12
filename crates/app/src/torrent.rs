@@ -745,8 +745,8 @@ impl Bt {
             .name("solen-bt-alerts".into())
             .spawn(move || pumped.pump())
             .map_err(|cause| Error::Io {
-                action: "启动",
-                path: "BT 事件线程".into(),
+                action: crate::IoAction::Start,
+                path: "solen-bt-alerts".into(),
                 cause,
             })?;
         *running = Some(Running {

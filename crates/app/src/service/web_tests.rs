@@ -422,7 +422,7 @@ fn a_single_format_is_repacked_when_asked() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = runtime.block_on(start_page());
     let folder = dir.join("out");
-    let draft = web_draft(
+    let mut draft = web_draft(
         &base,
         folder.clone(),
         Some(key("0")),
@@ -430,9 +430,12 @@ fn a_single_format_is_repacked_when_asked() {
         Container::Mp4,
         "mp4",
     );
+    if let DraftKind::Web(web) = &mut draft.kind {
+        web.title = "...".into();
+    }
     let id = create(&service, draft);
     assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
-    let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+    let output = std::fs::read(folder.join("page.mp4")).unwrap();
     assert_eq!(&output[4..8], b"ftyp");
 }
 

@@ -291,7 +291,13 @@ impl Shared {
             _ => {
                 let ext = output
                     .extension()
-                    .expect("输出的名字新建时带扩展名")
+                    .filter(|ext| !ext.is_empty())
+                    .ok_or_else(|| {
+                        Stop::failed(
+                            FailureKind::Malformed,
+                            format!("输出文件缺少扩展名 · {}", output.display()),
+                        )
+                    })?
                     .to_string_lossy();
                 work_dir.join(format!("merged.{ext}"))
             }
@@ -854,7 +860,7 @@ pub(super) async fn saved_web(
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |cause| crate::Error::Io {
-            action: "读取",
+            action: crate::IoAction::Read,
             path,
             cause,
         }
@@ -895,7 +901,7 @@ pub(super) async fn remove_work_dir(work_dir: &Path) -> Result<(), crate::Error>
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(cause) => Err(crate::Error::Io {
-            action: "删除",
+            action: crate::IoAction::Delete,
             path: work_dir.to_path_buf(),
             cause,
         }),
@@ -1006,7 +1012,21 @@ fn output_taken(output: &Path) -> Stop {
 /// 删源，这里删掉）。其余情况标记作废、删掉：输出在则是别人的。
 async fn placed(work_dir: &Path, source: &Path, output: &Path) -> Result<bool, Stop> {
     let marker = work_dir.join(PLACING);
-    if !exists(&marker).await? {
+    let target = match tokio::fs::read(&marker).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Stop::disk(&marker, &error)),
+    };
+    // 空标记只能证明任务目录同名的原输出。切换容器保留任务目录，不能据此认领新路径。
+    let matches = if target.is_empty() {
+        output.file_name().is_some() && crate::naming::file_work_dir(output) == work_dir
+    } else {
+        output
+            .to_str()
+            .is_some_and(|path| path.as_bytes() == target)
+    };
+    if !matches {
+        remove(&marker).await?;
         return Ok(false);
     }
     let ours = match (exists(source).await?, exists(output).await?) {
@@ -1034,7 +1054,10 @@ async fn placed(work_dir: &Path, source: &Path, output: &Path) -> Result<bool, S
 /// 时失败）再删源；文件系统不支持硬链接时改名前再看一次输出在不在。
 async fn place(work_dir: &Path, source: &Path, output: &Path) -> Result<(), Stop> {
     let marker = work_dir.join(PLACING);
-    tokio::fs::write(&marker, b"")
+    let target = output
+        .to_str()
+        .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出路径无法表示为 UTF-8"))?;
+    tokio::fs::write(&marker, target.as_bytes())
         .await
         .map_err(|error| Stop::disk(&marker, &error))?;
     match tokio::fs::hard_link(source, output).await {
@@ -1192,14 +1215,25 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_placing_is_recognized_only_with_the_marker() {
         let dir = dir("placed");
-        let (work, source, output) = (
-            dir.join("work"),
-            dir.join("work/merged.mp4"),
-            dir.join("out.mp4"),
-        );
+        let output = dir.join("out.mp4");
+        let work = crate::naming::file_work_dir(&output);
+        std::fs::create_dir(&work).unwrap();
+        let source = work.join("merged.mp4");
         let marker = work.join(PLACING);
         std::fs::write(&output, b"x").unwrap();
         assert!(!placed(&work, &source, &output).await.ok().unwrap());
+        let other = output.with_extension("mkv");
+        std::fs::write(&other, b"unrelated").unwrap();
+        for old in ["", output.to_str().unwrap()] {
+            std::fs::write(&marker, old).unwrap();
+            assert!(
+                !placed(&work, &work.join("merged.mkv"), &other)
+                    .await
+                    .ok()
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        }
         std::fs::write(&marker, b"").unwrap();
         assert!(placed(&work, &source, &output).await.ok().unwrap());
         std::fs::hard_link(&output, &source).unwrap();

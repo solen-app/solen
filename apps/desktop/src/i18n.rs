@@ -303,6 +303,23 @@ pub fn error(err: &solen_app::Error) -> String {
             path.display().to_string(),
         ),
         E::TimedOut { action, after } => {
+            use solen_app::TimeoutAction::*;
+            let action = match action {
+                Network => tr!("检测网络", "檢測網路", "Network test").to_owned(),
+                Inspect(id) => tr_format!(
+                    "读取任务 {} 的目录",
+                    "讀取任務 {} 的目錄",
+                    "Read folder for task {}",
+                    id.0
+                ),
+                Discard(id) => tr_format!("放弃任务 {}", "放棄任務 {}", "Discard task {}", id.0),
+                CheckFolder(path) => tr_format!(
+                    "检查保存目录 {}",
+                    "檢查儲存目錄 {}",
+                    "Check download folder {}",
+                    path.display()
+                ),
+            };
             return tr_format!(
                 "{action} 超过 {} 秒没有结果",
                 "{action} 超過 {} 秒沒有結果",
@@ -316,7 +333,21 @@ pub fn error(err: &solen_app::Error) -> String {
             cause,
         } => (
             tr!("文件操作失败", "檔案操作失敗", "File operation failed"),
-            format!("{action} {} · {cause}", path.display()),
+            {
+                use solen_app::IoAction::*;
+                let action = match action {
+                    Create => tr!("创建", "建立", "Create"),
+                    Lock => tr!("加锁", "鎖定", "Lock"),
+                    SetPermissions => tr!("设置权限", "設定權限", "Set permissions"),
+                    Check => tr!("检查", "檢查", "Check"),
+                    Start => tr!("启动", "啟動", "Start"),
+                    Open => tr!("打开", "開啟", "Open"),
+                    Normalize => tr!("规整", "正規化", "Normalize"),
+                    Read => tr!("读取", "讀取", "Read"),
+                    Delete => tr!("删除", "刪除", "Delete"),
+                };
+                format!("{action} {} · {cause}", path.display())
+            },
         ),
         E::WorkDirLeft { leftovers, .. } => (
             tr!(
@@ -352,6 +383,83 @@ pub fn error(err: &solen_app::Error) -> String {
             ),
             error(cause),
         ),
+        E::RelativeFolder(path) => (
+            tr!(
+                "保存目录应为绝对路径",
+                "儲存目錄應為絕對路徑",
+                "Use an absolute path for the download folder"
+            ),
+            path.display().to_string(),
+        ),
+        E::WebPages(value) => {
+            let range = solen_app::Settings::WEB_PAGES;
+            return tr_format!(
+                "内置网页数量应在 {} 到 {} 之间，当前为 {value}",
+                "內建網頁數量應在 {} 到 {} 之間，目前為 {value}",
+                "Enter a page count between {} and {}. Received {value}.",
+                range.start(),
+                range.end()
+            );
+        }
+        E::Repository(problem) => {
+            use solen_app::RepositoryError::*;
+            return match problem {
+                Empty => tr!(
+                    "请填写 GitHub 仓库地址（<所有者>/<仓库>）",
+                    "請輸入 GitHub 儲存庫位址（<擁有者>/<儲存庫>）",
+                    "Enter a GitHub repository in owner/repository format."
+                ),
+                Host => tr!(
+                    "仅支持 GitHub 仓库地址（github.com/<所有者>/<仓库>）",
+                    "僅支援 GitHub 儲存庫位址（github.com/<擁有者>/<儲存庫>）",
+                    "Only GitHub repositories are supported."
+                ),
+                Query => tr!(
+                    "GitHub 仓库地址不能包含查询参数或片段",
+                    "GitHub 儲存庫位址不得包含查詢參數或片段",
+                    "Remove the query string and fragment from the GitHub URL."
+                ),
+                Format => tr!(
+                    "GitHub 仓库地址应为 https://github.com/<所有者>/<仓库>",
+                    "GitHub 儲存庫位址應為 https://github.com/<擁有者>/<儲存庫>",
+                    "Use owner/repository or https://github.com/owner/repository."
+                ),
+                Builtin => tr!(
+                    "默认官方插件仓库不可移除",
+                    "無法移除預設的官方外掛儲存庫",
+                    "The default plugin repository cannot be removed."
+                ),
+                Parse(cause) => {
+                    return tr_format!(
+                        "仓库地址无法解析：{cause}",
+                        "無法解析儲存庫位址：{cause}",
+                        "Could not parse the repository URL. {cause}"
+                    );
+                }
+                Duplicate(name) => {
+                    return tr_format!(
+                        "插件仓库 {name} 已添加",
+                        "已新增外掛儲存庫 {name}",
+                        "Plugin repository {name} has already been added."
+                    );
+                }
+                Missing(name) => {
+                    return tr_format!(
+                        "尚未添加插件仓库 {name}",
+                        "尚未新增外掛儲存庫 {name}",
+                        "Plugin repository {name} has not been added."
+                    );
+                }
+                Limit(max) => {
+                    return tr_format!(
+                        "最多可添加 {max} 个第三方插件仓库",
+                        "最多可新增 {max} 個第三方外掛儲存庫",
+                        "You can add up to {max} third-party plugin repositories."
+                    );
+                }
+            }
+            .to_owned();
+        }
         E::InvalidInput(reason) => (tr!("参数无效", "參數無效", "Invalid input"), reason.clone()),
         E::Store(cause) => (
             tr!(
@@ -366,6 +474,16 @@ pub fn error(err: &solen_app::Error) -> String {
             reason.clone(),
         ),
         E::Torrent(reason) => ("BT", reason.clone()),
+        E::UpdateCheck(cause) => {
+            let failure = crate::format::failure(solen_app::FailureKind::of(cause));
+            return tr_format!(
+                "无法检查更新 · {}（{}）",
+                "無法檢查更新 · {}（{}）",
+                "Could not check for updates · {} ({})",
+                failure.reason,
+                failure.short
+            );
+        }
         E::Update(reason) => (tr!("更新失败", "更新失敗", "Update failed"), reason.clone()),
         E::UpdateStranded(reason) => (
             tr!("更新未完成", "更新未完成", "Update incomplete"),

@@ -124,7 +124,7 @@ fn trouble(
         _ => text.advice,
     };
     let plugin = match (&row.task.spec.kind, failure.kind) {
-        (Kind::Web(web), FailureKind::WebCookies | FailureKind::WebCookiesDenied) => {
+        (Kind::Web(web), FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied) => {
             Some((web.plugin.clone(), true))
         }
         (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
@@ -137,9 +137,67 @@ fn trouble(
     };
     Trouble {
         reason: text.reason,
-        advice: advice.map_or_else(|| failure.message.clone(), str::to_owned),
+        advice: match failure.kind {
+            FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &failure.message),
+            FailureKind::WebCookiesDenied => {
+                cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
+            }
+            _ => advice.map_or_else(|| failure.message.clone(), str::to_owned),
+        },
         cookies: failure.kind == FailureKind::WebCookiesDenied,
         plugin,
+    }
+}
+
+fn cookie_help(reason: solen_app::plugin::CookieReason, raw: &str) -> String {
+    use solen_app::plugin::CookieReason as R;
+    let help = match reason {
+        R::Missing => tr!(
+            "未找到 Cookie，请确认已用所选浏览器打开过网站",
+            "找不到 Cookie，請確認已使用所選瀏覽器開啟過網站",
+            "No cookies found. Open the site in the selected browser."
+        ),
+        R::Denied if cfg!(target_os = "macos") => tr!(
+            "系统未允许 Solen 读取浏览器数据，请检查「系统设置 → 隐私与安全性 → 完全磁盘访问权限」",
+            "系統不允許 Solen 讀取瀏覽器資料，請檢查「系統設定 → 隱私權與安全性 → 完整磁碟存取權」",
+            "Solen cannot read browser data. Check System Settings → Privacy & Security → Full Disk Access."
+        ),
+        R::Denied => tr!(
+            "没有权限读取浏览器的数据目录",
+            "沒有權限讀取瀏覽器的資料目錄",
+            "Access to the browser data folder was denied."
+        ),
+        R::Keychain => tr!(
+            "请在钥匙串提示中允许读取浏览器 Cookie 密钥后重试",
+            "請在鑰匙圈提示中允許讀取瀏覽器 Cookie 密鑰後再試",
+            "Allow access to the browser cookie key in Keychain and retry."
+        ),
+        R::Keyring => tr!(
+            "无法从系统密钥环获取 Cookie 解密密钥",
+            "無法從系統金鑰環取得 Cookie 解密金鑰",
+            "Could not retrieve the cookie decryption key from the system keyring."
+        ),
+        R::Encrypted => tr!(
+            "应用绑定加密限制了 Cookie 读取，请改用 Firefox 或在内置网页中登录",
+            "應用程式繫結加密限制了 Cookie 讀取，請改用 Firefox 或透過內建網頁登入",
+            "App-bound encryption prevents cookie access. Try Firefox or sign in using the built-in browser."
+        ),
+        R::Locked => tr!(
+            "Cookie 数据库正被占用，请关闭浏览器后重试",
+            "Cookie 資料庫使用中，請關閉瀏覽器後再試",
+            "The cookie database is locked. Close the browser and retry."
+        ),
+        R::Stalled => tr!(
+            "读取 Cookie 超时，请检查系统授权窗口或关闭浏览器后重试",
+            "讀取 Cookie 逾時，請檢查系統授權視窗或關閉瀏覽器後再試",
+            "Reading cookies timed out. Check for a permission prompt or close the browser and retry."
+        ),
+        R::Other => return raw.to_owned(),
+    };
+    if raw.is_empty() {
+        help.to_owned()
+    } else {
+        format!("{help} · {raw}")
     }
 }
 

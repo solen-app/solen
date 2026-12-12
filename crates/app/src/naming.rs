@@ -274,7 +274,7 @@ fn free_stem(
                 return Ok(true);
             }
             let exists = path.try_exists().map_err(|cause| Error::Io {
-                action: "检查",
+                action: crate::IoAction::Check,
                 path: path.clone(),
                 cause,
             })?;

@@ -564,8 +564,8 @@ impl Service {
             .thread_name("solen-engine")
             .build()
             .map_err(|cause| Error::Io {
-                action: "启动",
-                path: "tokio 运行时".into(),
+                action: crate::IoAction::Start,
+                path: "Tokio".into(),
                 cause,
             })?;
         let engine = {
@@ -767,7 +767,7 @@ impl Handle {
     /// 按拆好的一条 `intake` 建一个还没定下的任务并开始准备，返回存进存储的任务（准备中）；`at` 为新建时间（Unix
     /// 秒）。之后服务自己往下走：认地址、解析、取种子信息、在内置网页里找流，到要用户决定的一步停下等（[`Status::Waiting`]，可选项见
     /// [`Handle::stage`]，选择经 [`Handle::choose`]），都定了即定下是哪种任务并开始下载；每一步以 [`Event`] 报来。
-    /// 请求头不合要求、保存目录不是绝对路径、磁力链接用不了、种子文件不是种子时报 [`Error::InvalidInput`]，种子文件
+    /// 保存目录不是绝对路径时报 [`Error::RelativeFolder`]，请求头不合要求、磁力链接用不了、种子文件不是种子时报 [`Error::InvalidInput`]，种子文件
     /// 读不出时报 [`Error::Io`]，种子已在某个任务里时报 [`Error::TorrentTaken`]，正在退出时报 [`Error::Closed`]。
     /// 返回的句柄在任何执行器上都可等待。
     pub fn add(&self, intake: Intake, at: i64) -> JoinHandle<Result<Task, Error>> {
@@ -908,7 +908,7 @@ impl Handle {
             tokio::time::timeout(NETWORK_CHECK_TIMEOUT, shared.check_network())
                 .await
                 .map_err(|_| Error::TimedOut {
-                    action: "检测网络".to_owned(),
+                    action: crate::TimeoutAction::Network,
                     after: NETWORK_CHECK_TIMEOUT,
                 })?
         }))
@@ -944,7 +944,7 @@ impl Handle {
     }
 
     /// 查 `feed` 上有没有比本应用新的版本，经设置里的代理；没有时为 None。返回的句柄在任何执行器上都可等待，释放它即
-    /// 取消。查不到等见 [`Error::Update`]；读不出设置时直接报错。
+    /// 取消。查不到等见 [`Error::UpdateCheck`] 和 [`Error::Update`]；读不出设置时直接报错。
     pub fn check_update(
         &self,
         feed: &UpdateFeed,
@@ -1225,7 +1225,7 @@ impl Handle {
             tokio::time::timeout(INSPECT_TIMEOUT, shared.engine.inspect(&work_dir))
                 .await
                 .map_err(|_| Error::TimedOut {
-                    action: format!("读{id}的任务目录"),
+                    action: crate::TimeoutAction::Inspect(id),
                     after: INSPECT_TIMEOUT,
                 })?
                 .map_err(Error::from)
@@ -1247,7 +1247,7 @@ impl Handle {
             )
             .await
             .map_err(|_| Error::TimedOut {
-                action: format!("读{id}的任务目录"),
+                action: crate::TimeoutAction::Inspect(id),
                 after: INSPECT_TIMEOUT,
             })?
         })
@@ -1346,7 +1346,7 @@ impl Handle {
                 .await
                 .unwrap_or_else(|_| {
                     Err(Error::TimedOut {
-                        action: format!("放弃{id}"),
+                        action: crate::TimeoutAction::Discard(id),
                         after: DISCARD_TIMEOUT,
                     })
                 });
@@ -1814,8 +1814,8 @@ impl Shared {
     async fn check_network(self: &Arc<Self>) -> Result<crate::NetworkReport, Error> {
         use crate::netcheck::{self, DHT_BOOTSTRAP, Udp};
         let socket = |error: std::io::Error| Error::Io {
-            action: "打开",
-            path: "检测网络用的 UDP 套接字".into(),
+            action: crate::IoAction::Open,
+            path: "UDP".into(),
             cause: error,
         };
         let engine = self.bt.existing();
@@ -1847,12 +1847,31 @@ impl Shared {
             })
         };
         let udp_trackers = async {
+            use crate::language::diagnostic;
             match self.bt.public() {
-                PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list).await,
-                PublicTrackers::Off => Err("不添加公共 tracker".to_owned()),
-                PublicTrackers::Idle => Err("公共 tracker 列表在 BT 用过之后才取".to_owned()),
-                PublicTrackers::Fetching => Err("正在获取公共 tracker 列表".to_owned()),
-                PublicTrackers::Failed(why) => Err(format!("公共 tracker 列表获取失败（{why}）")),
+                PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list)
+                    .await
+                    .map_err(|why| diagnostic!("{why}", "{why}", "{why}")),
+                PublicTrackers::Off => Err(diagnostic!(
+                    "未启用公共 tracker",
+                    "未啟用公共 tracker",
+                    "Public trackers are disabled"
+                )),
+                PublicTrackers::Idle => Err(diagnostic!(
+                    "首次使用 BT 时获取公共 tracker 列表",
+                    "首次使用 BT 時取得公共 tracker 清單",
+                    "The public tracker list is fetched on first use of BitTorrent"
+                )),
+                PublicTrackers::Fetching => Err(diagnostic!(
+                    "正在获取公共 tracker 列表",
+                    "正在取得公共 tracker 清單",
+                    "Fetching the public tracker list"
+                )),
+                PublicTrackers::Failed(why) => Err(diagnostic!(
+                    "公共 tracker 列表获取失败（{why}）",
+                    "無法取得公共 tracker 清單（{why}）",
+                    "Could not fetch the public tracker list ({why})"
+                )),
             }
         };
         let proxy_url = self.bt.proxy_url();
@@ -2186,14 +2205,11 @@ impl Shared {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
         if !draft.folder.is_absolute() {
-            return Err(Error::InvalidInput(format!(
-                "保存目录不是绝对路径：{}",
-                draft.folder.display()
-            )));
+            return Err(Error::RelativeFolder(draft.folder));
         }
         // 规整成与核心算任务目录时相同的写法（去掉 `.` 与重复的分隔符），取名查的与插入时比较的才是同一个路径
         let folder = std::path::absolute(&draft.folder).map_err(|cause| Error::Io {
-            action: "规整",
+            action: crate::IoAction::Normalize,
             path: draft.folder.clone(),
             cause,
         })?;
@@ -2246,7 +2262,11 @@ impl Shared {
             (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
             (DraftKind::Cloud { .. }, _) => unreachable!("云离线的草稿上面已交给 create_cloud"),
             (DraftKind::Web(web), _) => {
-                format!("{}.{}", naming::clean_title(&web.title), web.ext)
+                format!(
+                    "{}.{}",
+                    naming::task_title(&draft.url, Some(&web.title)),
+                    web.ext
+                )
             }
         };
         let preference = match &draft.kind {
@@ -2964,7 +2984,7 @@ async fn named<T: Send + 'static>(
     tokio::time::timeout(NAMING_TIMEOUT, tokio::task::spawn_blocking(choose))
         .await
         .map_err(|_| Error::TimedOut {
-            action: format!("检查保存目录 {}", folder.display()),
+            action: crate::TimeoutAction::CheckFolder(folder.to_owned()),
             after: NAMING_TIMEOUT,
         })?
         .expect("取名不会 panic，运行时关闭时本任务也一起丢弃")

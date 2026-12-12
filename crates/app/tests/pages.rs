@@ -925,7 +925,7 @@ fn tasks_take_turns_at_the_page_seats() {
     rig.service.set_web_pages(1).unwrap();
     assert!(matches!(
         rig.service.set_web_pages(4),
-        Err(Error::InvalidInput(_))
+        Err(Error::WebPages(4))
     ));
     settle(&mut rig, 3, &[c, d, a], &[(e, queued(0))]);
 

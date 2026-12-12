@@ -36,24 +36,18 @@ pub struct RepoIndex {
 pub fn parse_github_repository(raw: &str) -> Result<String, Error> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Error::InvalidInput(
-            "请填写 GitHub 仓库地址（<所有者>/<仓库>）".to_owned(),
-        ));
+        return Err(crate::RepositoryError::Empty.into());
     }
     let repo = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let url = Url::parse(trimmed)
-            .map_err(|error| Error::InvalidInput(format!("仓库地址无法解析：{error}")))?;
+            .map_err(|error| crate::RepositoryError::Parse(error.to_string()))?;
         let host = url.host_str().unwrap_or_default();
         if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
         {
-            return Err(Error::InvalidInput(
-                "仅支持 GitHub 仓库地址（github.com/<所有者>/<仓库>）".to_owned(),
-            ));
+            return Err(crate::RepositoryError::Host.into());
         }
         if url.query().is_some() || url.fragment().is_some() {
-            return Err(Error::InvalidInput(
-                "GitHub 仓库地址不能包含查询参数或片段".to_owned(),
-            ));
+            return Err(crate::RepositoryError::Query.into());
         }
         let segments: Vec<&str> = url
             .path()
@@ -62,9 +56,7 @@ pub fn parse_github_repository(raw: &str) -> Result<String, Error> {
             .filter(|s| !s.is_empty())
             .collect();
         let [owner, name] = segments.as_slice() else {
-            return Err(Error::InvalidInput(
-                "GitHub 仓库地址应为 https://github.com/<所有者>/<仓库>".to_owned(),
-            ));
+            return Err(crate::RepositoryError::Format.into());
         };
         let name = name.strip_suffix(".git").unwrap_or(name);
         format!("{owner}/{name}")
@@ -97,9 +89,7 @@ pub(crate) fn validate_repository(repository: &str) -> Result<(), Error> {
     if ok {
         Ok(())
     } else {
-        Err(Error::InvalidInput(format!(
-            "GitHub 仓库 {repository:?} 应为 <所有者>/<仓库>"
-        )))
+        Err(crate::RepositoryError::Format.into())
     }
 }
 

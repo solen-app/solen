@@ -425,7 +425,7 @@ pub fn failure(kind: FailureKind) -> FailureText {
                 "Switch proxy servers and retry."
             )),
         ),
-        FailureKind::WebCookies => (
+        FailureKind::WebCookies(_) => (
             "Cookie",
             tr!(
                 "无法读取浏览器的登录信息",

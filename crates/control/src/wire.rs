@@ -102,6 +102,8 @@ fn status(status: &Status) -> Value {
             "reason": failure.kind.code(),
             "parameters": match failure.kind {
                 solen_app::FailureKind::Status(status) => json!({"status":status}),
+                solen_app::FailureKind::WebCookies(Some(reason)) => json!({"cause":reason}),
+                solen_app::FailureKind::WebCookiesDenied => json!({"cause":"denied"}),
                 _ => json!({}),
             },
             "retryHelps": failure.kind.retry_helps(),

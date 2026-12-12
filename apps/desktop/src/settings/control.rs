@@ -21,7 +21,7 @@ pub(super) struct ControlSettings {
     /// 令牌明着写出来
     shown: bool,
     /// 哪一行最近一次没做成与原因
-    error: Option<(Line, String)>,
+    error: Option<(Line, ControlError)>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -30,6 +30,11 @@ enum Line {
     Enabled,
     Port,
     Token,
+}
+
+enum ControlError {
+    Port,
+    Operation(String),
 }
 
 impl ControlSettings {
@@ -62,32 +67,36 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let done = self.control.control.clone().update(cx, act);
-        self.control.error = done.err().map(|reason| (line, reason));
+        self.control.error = done
+            .err()
+            .map(|reason| (line, ControlError::Operation(reason)));
         cx.notify();
     }
 
     fn save_control_port(&mut self, cx: &mut Context<Self>) {
-        let port = self.control.port.read(cx).value().trim().parse();
-        self.change_control(
-            Line::Port,
-            |control, cx| {
-                let port: NonZeroU16 = port.map_err(|_| {
-                    tr!(
-                        "端口应为 1 到 65535 之间的整数",
-                        "連接埠應為 1 到 65535 之間的整數",
-                        "Enter a port number from 1 to 65535"
-                    )
-                    .to_owned()
-                })?;
-                control.set_port(port, cx)
-            },
-            cx,
-        );
+        let Ok(port) = self
+            .control
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<NonZeroU16>()
+        else {
+            self.control.error = Some((Line::Port, ControlError::Port));
+            cx.notify();
+            return;
+        };
+        self.change_control(Line::Port, |control, cx| control.set_port(port, cx), cx);
     }
 
     fn control_error(&self, line: Line) -> Option<Div> {
         let (at, reason) = self.control.error.as_ref()?;
-        (*at == line).then(|| widgets::error_text(reason.clone()))
+        (*at == line).then(|| {
+            widgets::error_text(match reason {
+                ControlError::Port => super::proxy_editor::port_error().to_owned(),
+                ControlError::Operation(detail) => detail.clone(),
+            })
+        })
     }
 
     pub(super) fn render_control(&self, cx: &mut Context<Self>) -> Vec<Div> {

@@ -336,6 +336,9 @@ impl Stop {
             // 种子已在别的任务里：再试也一样
             Error::Intake(_)
             | Error::InvalidInput(_)
+            | Error::RelativeFolder(_)
+            | Error::Repository(_)
+            | Error::WebPages(_)
             | Error::Corrupt(_)
             | Error::TorrentTaken(_) => FailureKind::Unrecoverable,
             Error::Io { .. } | Error::TimedOut { .. } => FailureKind::Disk,
@@ -418,22 +421,9 @@ fn live_format(formats: &[Format]) -> Option<&Format> {
         })
 }
 
-/// 还没定下的任务在知道更好的名字之前的标题：磁力链接为显示名（`dn`，整理成文件主名），没有时为「磁力链接」；种子
-/// 文件为去掉 `.torrent` 的文件名；其余由地址得出（[`naming::task_title`]）。
+/// 种子文件取文件主名，其余由地址得出。磁力链接在校验时取显示名或信息哈希。
 pub(super) fn pending_title(url: &Url) -> String {
     match url.scheme() {
-        "magnet" => {
-            let name = url
-                .query_pairs()
-                .find(|(key, _)| key == "dn")
-                .map(|(_, name)| naming::clean_title(&name))
-                .unwrap_or_default();
-            if name.is_empty() {
-                "磁力链接".to_owned()
-            } else {
-                name
-            }
-        }
         "file" => url
             .to_file_path()
             .ok()
@@ -442,7 +432,7 @@ pub(super) fn pending_title(url: &Url) -> String {
                     .map(|stem| naming::clean_title(&stem.to_string_lossy()))
             })
             .filter(|stem| !stem.is_empty())
-            .unwrap_or_else(|| "种子文件".to_owned()),
+            .unwrap_or_else(|| "torrent".to_owned()),
         _ => naming::task_title(url, None),
     }
 }
@@ -515,10 +505,7 @@ fn absolute(folder: &Path) -> Result<(), Error> {
     if folder.is_absolute() {
         Ok(())
     } else {
-        Err(Error::InvalidInput(format!(
-            "保存目录应为绝对路径：{}",
-            folder.display()
-        )))
+        Err(Error::RelativeFolder(folder.to_owned()))
     }
 }
 
@@ -687,7 +674,7 @@ impl Shared {
         }
         // 规整成与核心算任务目录时相同的写法（去掉 `.` 与重复的分隔符）
         let folder = std::path::absolute(&folder).map_err(|cause| Error::Io {
-            action: "规整",
+            action: crate::IoAction::Normalize,
             path: folder.clone(),
             cause,
         })?;
@@ -710,7 +697,7 @@ impl Shared {
                     // 大种子有几 MB，在阻塞线程上读与解析
                     let (resume, info) = tokio::task::spawn_blocking(move || {
                         let bytes = std::fs::read(&path).map_err(|cause| Error::Io {
-                            action: "读",
+                            action: crate::IoAction::Read,
                             path,
                             cause,
                         })?;
@@ -726,7 +713,15 @@ impl Shared {
         } else {
             None
         };
-        let title = pending_title(&url);
+        let title = match &torrent {
+            Some((info_hash, None)) => url
+                .query_pairs()
+                .find(|(key, _)| key == "dn")
+                .map(|(_, name)| naming::clean_title(&name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| info_hash.clone()),
+            _ => pending_title(&url),
+        };
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);

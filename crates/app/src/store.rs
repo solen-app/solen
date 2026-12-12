@@ -41,14 +41,33 @@ const MIGRATIONS: [Migration; 14] = [
     rebuild_with_cloud,
     rebuild_with_web,
     rebuild_with_pending,
-    add_language,
+    localize_tasks_and_settings,
 ];
 
 /// 第 14 版。NULL 跟随系统，不把当前机器的语言写入用户偏好。
-fn add_language(tx: &Transaction<'_>) -> Result<(), Error> {
+fn localize_tasks_and_settings(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(
-        "ALTER TABLE settings ADD COLUMN language TEXT CHECK (language IN ('zh-Hans', 'zh-Hant', 'en'));",
+        "ALTER TABLE settings ADD COLUMN language TEXT CHECK (language IN ('zh-Hans', 'zh-Hant', 'en'));
+         ALTER TABLE task ADD COLUMN cookie_reason TEXT
+            CHECK (cookie_reason IS NULL OR (failure IS 'web-cookies' AND json_valid(cookie_reason)));",
     )?;
+    // MKV 已替代 MP4 时，旧输出的封装失败不能阻止继续合并。任务目录仍指向原有分轨。
+    let mut switched = tx.prepare(
+        "SELECT id, web_path FROM task WHERE kind = 'web' AND web_container = 'matroska'
+         AND status = 'failed' AND failure = 'mp4-unsupported'",
+    )?;
+    let paths = switched
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, path) in paths {
+        let title = Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::Corrupt(format!("任务 {id} 的输出路径缺少文件名")))?;
+        tx.execute("UPDATE task SET title = ?2, status = 'paused', error = NULL, failure = NULL WHERE id = ?1", params![id,title])?;
+    }
     Ok(())
 }
 
@@ -1021,16 +1040,18 @@ impl Store {
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(io("创建", dir))?;
+            std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
         }
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
-        let lock = File::create(&lock_path).map_err(io("创建", &lock_path))?;
+        let lock = File::create(&lock_path).map_err(io(crate::IoAction::Create, &lock_path))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(Error::InUse(path.to_path_buf())),
-            Err(TryLockError::Error(cause)) => return Err(io("加锁", &lock_path)(cause)),
+            Err(TryLockError::Error(cause)) => {
+                return Err(io(crate::IoAction::Lock, &lock_path)(cause));
+            }
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -1096,7 +1117,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        file_accepts_ranges, torrent_info_hash, torrent_root, torrent_seeding, cloud_provider, \
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
-                       web_plugin";
+                       web_plugin, cookie_reason";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1660,7 +1681,7 @@ pub fn settle(
                          cloud_job = ?25, cloud_folder = ?26, cloud_root = ?27, cloud_user = ?28,
                          cloud_before = ?29, web_extractor = ?30, web_video_id = ?31, web_video = ?32,
                          web_audio = ?33, web_container = ?34, web_path = ?35, web_plugin = ?36,
-                         status = 'running', error = NULL, failure = NULL, folder = NULL, ask = NULL,
+                         status = 'running', error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
                          pending_torrent = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![
@@ -2015,9 +2036,16 @@ pub fn set_status(tx: &Transaction<'_>, id: TaskId, status: &Status) -> Result<(
         Status::Done => ("done", None, None, None),
         Status::DiscardUnfinished => ("discard-unfinished", None, None, None),
     };
+    let cookie_reason = match status {
+        Status::Failed(Failure {
+            kind: FailureKind::WebCookies(Some(reason)),
+            ..
+        }) => Some(to_json(reason)),
+        _ => None,
+    };
     let changed = tx.execute(
-        "UPDATE task SET status = ?2, error = ?3, failure = ?4, ask = ?5 WHERE id = ?1",
-        params![id.0, name, error, failure, ask],
+        "UPDATE task SET status = ?2, error = ?3, failure = ?4, ask = ?5, cookie_reason = ?6 WHERE id = ?1",
+        params![id.0, name, error, failure, ask, cookie_reason],
     )?;
     if changed == 0 {
         return Err(Error::NotFound(id));
@@ -2412,6 +2440,7 @@ struct Row {
     finished_at: Option<i64>,
     active_ms: i64,
     web_plugin: Option<String>,
+    cookie_reason: Option<String>,
 }
 
 impl Row {
@@ -2465,6 +2494,7 @@ impl Row {
             finished_at: row.get(45)?,
             active_ms: row.get(46)?,
             web_plugin: row.get(47)?,
+            cookie_reason: row.get(48)?,
         })
     }
 
@@ -2659,7 +2689,16 @@ impl Row {
             ("running", None, None, None) if settled => Status::Running,
             ("paused", None, None, None) => Status::Paused,
             ("failed", Some(message), Some(code), None) => Status::Failed(Failure {
-                kind: FailureKind::parse(&code).ok_or_else(|| corrupt("失败的种类"))?,
+                kind: match FailureKind::parse(&code).ok_or_else(|| corrupt("失败的种类"))? {
+                    FailureKind::WebCookies(_) => FailureKind::WebCookies(
+                        self.cookie_reason
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| corrupt("Cookie 读取失败的原因"))?,
+                    ),
+                    other => other,
+                },
                 message,
             }),
             ("done", None, None, None) if settled => Status::Done,
@@ -3193,7 +3232,7 @@ fn to_json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).expect("只含字符串、整数、数组与枚举，序列化不会失败")
 }
 
-fn io(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
+fn io(action: crate::IoAction, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
     let path = path.to_path_buf();
     move |cause| Error::Io {
         action,
@@ -3208,7 +3247,7 @@ fn restrict_to_owner(path: &Path) -> Result<(), Error> {
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(io("设置权限", path))?;
+            .map_err(io(crate::IoAction::SetPermissions, path))?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -4006,6 +4045,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn upgrading_resumes_only_web_tasks_switched_away_from_failed_mp4() {
+        let path = scratch("v13-web").join("tasks.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in &MIGRATIONS[..13] {
+            migration(&tx).unwrap();
+        }
+        let spec = web_spec(Some("137"), None);
+        let format = to_json(&StoredFormat::from(
+            spec.web().unwrap().video.as_ref().unwrap(),
+        ));
+        for (container, output, work) in [
+            ("matroska", "改.mkv", "改.mp4.hsdl"),
+            ("mp4", "原.mp4", "原.mp4.hsdl"),
+        ] {
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, web_extractor, web_video_id, web_video, web_container,
+                 web_path, web_plugin, work_dir, status, error, failure, created_at)
+                 VALUES ('web', '节目.mp4', 'https://example.test/', '[]', 'example', 'x', ?1, ?2, ?3,
+                         'example', ?4, 'failed', 'codec', 'mp4-unsupported', 1)",
+                 params![format, container, text(output), text(work)],
+            ).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 13).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        let switched = get(&tx, TaskId(1)).unwrap().unwrap();
+        assert_eq!(switched.status, Status::Paused);
+        assert_eq!(switched.spec.title, "改.mkv");
+        assert_eq!(switched.work_dir, Some(m("改.mp4.hsdl")));
+        assert!(matches!(
+            get(&tx, TaskId(2)).unwrap().unwrap().status,
+            Status::Failed(Failure {
+                kind: FailureKind::Mp4Unsupported,
+                ..
+            })
+        ));
+    }
+
     /// 网页视频任务写进去读得回；视频与音频都没选、没有任务目录的写不进；输出占着路径。
     #[test]
     fn web_tasks_round_trip() {
@@ -4044,7 +4125,8 @@ mod tests {
             FailureKind::WebChanged,
             FailureKind::WebDenied,
             FailureKind::WebBlocked,
-            FailureKind::WebCookies,
+            FailureKind::WebCookies(None),
+            FailureKind::WebCookies(Some(solen_plugin::CookieReason::Locked)),
             FailureKind::WebCookiesDenied,
             FailureKind::Plugin,
         ] {

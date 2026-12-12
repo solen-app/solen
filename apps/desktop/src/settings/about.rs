@@ -265,7 +265,7 @@ impl SettingsView {
                 lines.push(widgets::error_text(reason.clone()).into_any_element());
             }
             UpdateState::Failed { release, reason } => {
-                lines.push(widgets::error_text(reason.clone()).into_any_element());
+                lines.push(widgets::error_text(crate::i18n::error(reason)).into_any_element());
                 match release {
                     Some(release) => {
                         if managed_by.is_none() && release.package.is_some() {
@@ -413,6 +413,11 @@ fn source_name(managed: &solen_app::ManagedBy) -> &str {
         ManagedBy::Portable => tr!("便携版", "可攜版", "Portable"),
         ManagedBy::Deb => tr!(".deb 软件包", ".deb 套件", ".deb package"),
         ManagedBy::Rpm => tr!(".rpm 软件包", ".rpm 套件", ".rpm package"),
+        ManagedBy::Unknown => tr!(
+            "外部包管理器",
+            "外部套件管理員",
+            "an external package manager"
+        ),
         ManagedBy::Scoop | ManagedBy::Homebrew | ManagedBy::Other(_) => managed.label(),
     }
 }

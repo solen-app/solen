@@ -44,7 +44,6 @@ pub(super) enum ConfirmModal {
     /// 启用已停用插件时新出现重合主机
     Enable {
         id: String,
-        name: String,
         overlaps: Vec<HostOverlap>,
         sites: BTreeMap<String, String>,
         error: Option<String>,
@@ -151,12 +150,12 @@ impl PluginsView {
                 )
             }
             ConfirmModal::Enable {
-                name,
+                id,
                 overlaps,
                 sites,
                 error,
-                ..
             } => {
+                let name = self.plugin_name(id);
                 let title = tr_format!("启用 {name}", "啟用 {name}", "Enable {name}");
                 let body = vec![
                     widgets::note(

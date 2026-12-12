@@ -121,7 +121,7 @@ pub(crate) struct Proxied {
 pub(crate) struct Measured {
     pub dht: Dht,
     /// UDP 的 tracker 握手；没测成时为原因（公共 tracker 列表还没取到、收发出错等）
-    pub trackers: Result<Ratio, String>,
+    pub trackers: Result<Ratio, ReportText>,
     /// IPv6：没有公网地址时为 None；有时为 IPv6 的 DHT 引导节点（解析不出的不算），没测成（开不了套接字、收发出错）
     /// 时为原因
     pub ipv6: Option<Result<Ratio, String>>,
@@ -380,6 +380,7 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
             NetItem::UdpTrackers,
             CheckLevel::Warn,
             diagnostic!(
+                why,
                 "UDP tracker 检测失败：{why}",
                 "UDP tracker 檢測失敗：{why}",
                 "UDP tracker test failed · {why}"
@@ -1306,7 +1307,7 @@ mod tests {
         assert!(!text(&tun, NetItem::Incoming).contains("运营商级 NAT"));
         // 公共 tracker 列表没取到：写明原因，不说「BT 用过之后才取」
         let mut failed = healthy();
-        failed.trackers = Err("公共 tracker 列表没取到（连不上）".into());
+        failed.trackers = Err(diagnostic!("连不上", "無法連線", "Connection failed"));
         assert!(text(&report(&failed), NetItem::UdpTrackers).contains("连不上"));
         // 经 TUN 的假地址经别的代理到不了：不说代理没转发
         let mut proxied_tun = dht_of(ratio(4, 0), ratio(0, 0));

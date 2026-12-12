@@ -33,7 +33,7 @@ pub use actions::{Action, Plan, Situation, plan};
 pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
-pub use error::Error;
+pub use error::{Error, IoAction, RepositoryError, TimeoutAction};
 pub use failure::{Failure, FailureKind, maybe_a_page};
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
