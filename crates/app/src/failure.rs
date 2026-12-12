@@ -277,10 +277,11 @@ impl FailureKind {
             },
             CoreError::Select(_) => FailureKind::SourceChanged,
             CoreError::Playlist { .. }
+            | CoreError::Mpd { .. }
             | CoreError::KeyLength { .. }
             | CoreError::Integrity { .. } => FailureKind::Malformed,
             CoreError::Unsupported(unsupported) => match unsupported {
-                Unsupported::Mp4(_) => FailureKind::Mp4Unsupported,
+                Unsupported::Merge(_) => FailureKind::Mp4Unsupported,
                 Unsupported::EmptyPlaylist(_)
                 | Unsupported::NoTargetDuration(_)
                 | Unsupported::Encryption { .. }
@@ -288,6 +289,9 @@ impl FailureKind {
                 | Unsupported::IFramesOnly { .. }
                 | Unsupported::DeltaUpdate { .. }
                 | Unsupported::Hls(_)
+                | Unsupported::Dash { .. }
+                | Unsupported::NoSegmentIndex(_)
+                | Unsupported::SubtitleFormat { .. }
                 | Unsupported::InitChangesWithinGroup { .. }
                 | Unsupported::DiscontinuityMismatch { .. }
                 | Unsupported::NoMergeableGroup(_)
@@ -299,9 +303,11 @@ impl FailureKind {
                 FailureKind::Unsupported
             }
             CoreError::NothingRecorded => FailureKind::NothingToWrite,
-            CoreError::InvalidInput(_) | CoreError::LiveNotEnabled | CoreError::Hook { .. } => {
-                FailureKind::Unrecoverable
-            }
+            CoreError::ClipBeyondEnd { .. }
+            | CoreError::ClipLive
+            | CoreError::InvalidInput(_)
+            | CoreError::LiveNotEnabled
+            | CoreError::Hook { .. } => FailureKind::Unrecoverable,
             CoreError::HttpClientInit(_) | CoreError::Cancelled => FailureKind::Other,
         }
     }
@@ -356,7 +362,7 @@ impl FailureKind {
             RemuxError::Io { .. } | RemuxError::OpenOutput { .. } => FailureKind::Disk,
             RemuxError::Unsupported(_) => FailureKind::Mp4Unsupported,
             RemuxError::Cancelled => FailureKind::Other,
-            RemuxError::Init(_)
+            RemuxError::Subtitle { .. } | RemuxError::EmptyClip | RemuxError::ClipBeyondEnd { .. }
             | RemuxError::NoGroups
             | RemuxError::StreamsCount { .. }
             | RemuxError::TrackCount { .. }
@@ -368,7 +374,7 @@ impl FailureKind {
             | RemuxError::Fmp4 { .. }
             | RemuxError::Fmp4OpenEnded { .. }
             | RemuxError::OpenInput { .. }
-            | RemuxError::DuplicateKind { .. }
+            | RemuxError::DuplicateVideo { .. }
             | RemuxError::UnplacedPacket { .. }
             | RemuxError::RejectedOptions(_)
             | RemuxError::Read { .. }

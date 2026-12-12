@@ -11,8 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hs_m3u8_core::remux::{FileInput, Streams, WriteProgress};
 use hs_m3u8_core::{
-    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, OutputOptions, Proxy,
-    Source, Target, Url,
+    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, Proxy, Source, Url,
 };
 use solen_plugin::{
     Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
@@ -117,6 +116,7 @@ impl Lane<'_> {
         match self.streams {
             Streams::Video => "视频",
             Streams::Audio => "音频",
+            Streams::Subtitles => "字幕",
             Streams::All => "唯一",
         }
     }
@@ -596,7 +596,7 @@ impl Shared {
                     if let Some(guard) = &hook_guard {
                         source.hooks = guard.hooks.clone();
                     }
-                    let mut output = OutputOptions::new(Target::Mp4(file.to_path_buf()));
+                    let mut output = crate::OutputSpec::Mp4(file.to_path_buf()).options();
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
                     request.live = None;
@@ -702,6 +702,7 @@ impl Shared {
         let received = control.progress().borrow().received;
         match result {
             Ok(output) => {
+                self.events.report_output(ctx.id, &output);
                 lock(ctx.leftovers).extend(output.leftovers);
                 Ok(received)
             }
@@ -763,6 +764,7 @@ impl Shared {
             inputs,
             merged.to_path_buf(),
             container,
+            None,
             ctx.cancel.child_token(),
             progress,
         )
@@ -798,9 +800,11 @@ impl Shared {
                 ));
             }
         };
+        self.events.report_unused(id, &report);
         Ok(report.streams.iter().find_map(|stream| match stream.shape {
             hs_m3u8_core::remux::Shape::Video { width, height, .. } => Some((width, height)),
-            hs_m3u8_core::remux::Shape::Audio { .. } => None,
+            hs_m3u8_core::remux::Shape::Audio { .. }
+            | hs_m3u8_core::remux::Shape::Subtitle { .. } => None,
         }))
     }
 

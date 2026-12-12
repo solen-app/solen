@@ -123,7 +123,7 @@ mod tests {
                 ..SegmentCounts::default()
             },
             writing: Some(Writing {
-                mp4: Some(FileCount {
+                merged: Some(FileCount {
                     done: 159,
                     total: 160,
                 }),

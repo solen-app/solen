@@ -60,7 +60,11 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     let audio: Vec<Chip> = master
         .audio
         .iter()
-        .filter(|audio| audio.separate && Some(&audio.group) == selected.audio_group.as_ref())
+        .filter(|audio| {
+            audio.separate
+                && !audio.alternate
+                && Some(&audio.group) == selected.audio_group.as_ref()
+        })
         .map(|audio| {
             let name = audio
                 .name

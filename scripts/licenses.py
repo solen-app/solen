@@ -13,20 +13,20 @@ THIRD-PARTY-RUST.txt 收录桌面应用（solen）在各发布平台（deny.toml
 一份。收录的文件要对得上 crate 声明的许可证表达式：每个子句（可任选其一的几种许可证）至少有一种的原文在里面（按
 LICENSE_MARKS 里各许可证条款的特征认）；包里的对不上时，加上 third_party/crate-licenses/<名字>-<版本>/ 下的再认，仍
 对不上即失败。补的文件在 THIRD-PARTY-RUST.txt 里标出。NOTICE.txt 里 FFmpeg 的版本与源码包的 SHA-256 取自
-编译它的 hs-m3u8 构建脚本（见 hs_m3u8.py），并列出只能按 MPL-2.0 取用的 crate 的源码出处。
+hs-m3u8-ffmpeg-sys 的 Cargo 元数据，并列出只能按 MPL-2.0 取用的 crate 的源码出处。
 """
 
 import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, NoReturn
 
-from hs_m3u8 import FfmpegScript, cargo, ffmpeg_script
 from runtime import PYTHON_RELEASE, PYTHON_VERSION, QUICKJS_VERSION
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -118,7 +118,6 @@ LICENSE_MARKS = {
         )
     ),
     "Unlicense": Marks(("this is free and unencumbered software released into the public domain",)),
-    "WTFPL": Marks(("do what the fuck you want to public license", "you just do what the fuck you want to")),
     "Zlib": Marks(
         (
             "this software is provided 'as-is', without any express or implied warranty",
@@ -141,6 +140,11 @@ class Crate:
     def label(self) -> str:
         """名字与版本。"""
         return f"{self.name} {self.version}"
+
+
+def cargo(*args: str) -> str:
+    """在仓库根目录运行 cargo，返回按 UTF-8 解码的标准输出（不随系统的区域编码）；失败时抛 CalledProcessError。"""
+    return subprocess.run(["cargo", *args], cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8", check=True).stdout
 
 
 def release_targets() -> list[str]:
@@ -168,17 +172,20 @@ def dependencies(root: str, target: str) -> set[tuple[str, str]]:
     return found
 
 
-def crates(names: set[tuple[str, str]]) -> list[Crate]:
-    """`names` 里工作区之外的 crate，按名字与版本排序；有 crate 没写 `license`（只写了 `license-file`）时失败。"""
+def crates(names: set[tuple[str, str]]) -> tuple[list[Crate], str]:
+    """`names` 里工作区之外的 crate，按名字与版本排序，以及静态链接的 FFmpeg 声明。"""
     metadata = json.loads(cargo("metadata", "--format-version", "1", "--locked"))
     members = set(metadata["workspace_members"])
     found: list[Crate] = []
+    ffmpeg: list[str] = []
     for package in metadata["packages"]:
         if (package["name"], package["version"]) not in names or package["id"] in members:
             continue
         if not package["license"]:
             message = f"{package['name']} {package['version']} 没写 license（SPDX 表达式），要人工核对它的许可证"
             raise SystemExit(message)
+        if package["name"] == "hs-m3u8-ffmpeg-sys":
+            ffmpeg.append(ffmpeg_section(package["repository"], package["metadata"]["ffmpeg"]))
         found.append(
             Crate(
                 name=package["name"],
@@ -188,7 +195,10 @@ def crates(names: set[tuple[str, str]]) -> list[Crate]:
                 directory=Path(package["manifest_path"]).parent,
             )
         )
-    return sorted(found, key=lambda crate: (crate.name, crate.version))
+    if len(ffmpeg) != 1:
+        message = f"产物依赖 {len(ffmpeg)} 个 hs-m3u8-ffmpeg-sys，应为 1 个"
+        raise SystemExit(message)
+    return sorted(found, key=lambda crate: (crate.name, crate.version)), ffmpeg[0]
 
 
 def is_text_of(license_id: str, text: str) -> bool:
@@ -350,17 +360,6 @@ class Clauses:
         return {frozenset([word])}
 
 
-def ffmpeg_release(script: FfmpegScript) -> tuple[str, str]:
-    """静态链接的 FFmpeg 的版本与源码包的 SHA-256，取自编译它的构建脚本 `script`。"""
-    text = script.path.read_text(encoding="utf-8")
-    version = re.search(r"^VERSION=(\S+)$", text, re.MULTILINE)
-    sha256 = re.search(r"^SHA256=(\S+)$", text, re.MULTILINE)
-    if version is None or sha256 is None:
-        message = f"{script.path} 里找不到 VERSION= 或 SHA256="
-        raise SystemExit(message)
-    return version[1], sha256[1]
-
-
 LIBTORRENT_SCRIPT = ROOT / "third_party/libtorrent/build.sh"
 LIBTORRENT_LICENSES = ROOT / "third_party/libtorrent/licenses"
 
@@ -383,27 +382,28 @@ def mpl_crates(crates: list[Crate]) -> list[Crate]:
     return [crate for crate in crates if frozenset(["MPL-2.0"]) in Clauses(crate.license).result]
 
 
-def ffmpeg_section() -> str:
-    """NOTICE.txt 里 FFmpeg 的一段。"""
-    script = ffmpeg_script()
-    version, sha256 = ffmpeg_release(script)
-    tarball = f"ffmpeg-{version}.tar.xz"
+def ffmpeg_section(repository: str, metadata: dict[str, str]) -> str:
+    """从 hs-m3u8-ffmpeg-sys 的 package.metadata.ffmpeg 生成 NOTICE.txt 的 FFmpeg 声明。"""
+    version = metadata["version"]
+    release = metadata["release"]
+    sha256 = metadata["source-sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256) or not release.startswith(f"ffmpeg-{version}-"):
+        message = f"hs-m3u8-ffmpeg-sys 的 FFmpeg 发布信息无效：{metadata}"
+        raise SystemExit(message)
     return f"""\
 1. FFmpeg {version}（https://ffmpeg.org），按 GNU Lesser General Public License（LGPL）2.1 或更高版本授权，全文见
-   FFmpeg-LGPL-2.1.txt。FFmpeg 的源码未作修改，只编译了转封装用到的组件，configure 参数见 hs-m3u8 的构建脚本：
-   {script.url()}
-   对应的源码包 {tarball} 可从
-   https://ffmpeg.org/releases/{tarball} 取得，SHA-256 为
+   FFmpeg-LGPL-2.1.txt。预编译静态库、源码包 ffmpeg-{version}.tar.xz 和构建脚本 build.sh 见
+   {repository}/releases/tag/{release}
+   各目标压缩包中的 configure.txt 记录了编译参数。源码包的 SHA-256 为
    {sha256}。
 
-   换用修改过的 FFmpeg：按 build.sh 里的 configure 参数编译修改过的 FFmpeg 源码并安装到某个目录，再在本项目源码目录
-   里以 FFMPEG_DIR=<该目录> cargo build --release -p solen 重新构建。
+   要换用修改过的 FFmpeg，按对应目标的参数编译并安装静态库，将 FFMPEG_DIR 设为其安装目录，
+   在 Solen 源码目录运行 cargo build --locked --release -p solen 重新链接。
 """
 
 
-def desktop_notice(crates: list[Crate]) -> str:
+def desktop_notice(crates: list[Crate], ffmpeg: str) -> str:
     """桌面应用的 NOTICE.txt 的内容；`crates` 为它依赖的 crate。"""
-    ffmpeg = ffmpeg_section()
     bt = libtorrent_versions()
     mpl = "".join(
         f"\n   - {crate.label()}：源码见 {crate.repository} 与 https://crates.io/crates/{crate.name}/{crate.version}"
@@ -507,7 +507,7 @@ def quickjs_licenses() -> str:
     )
 
 
-def found_crates(root: str) -> list[Crate]:
+def found_crates(root: str) -> tuple[list[Crate], str]:
     """`root` 在各发布平台上依赖的 crate（合计）。"""
     names: set[tuple[str, str]] = set()
     for target in release_targets():
@@ -520,10 +520,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="生成或核对随桌面应用分发的声明")
     parser.add_argument("--check", action="store_true", help="只核对，不写文件")
     args = parser.parse_args()
-    desktop = found_crates(DESKTOP.root)
+    desktop, ffmpeg = found_crates(DESKTOP.root)
     out = DESKTOP.out
     expected = {
-        out / "NOTICE.txt": desktop_notice(desktop),
+        out / "NOTICE.txt": desktop_notice(desktop, ffmpeg),
         out / "THIRD-PARTY-RUST.txt": third_party("Solen 桌面应用", desktop),
         out / "LICENSE.txt": read_text(ROOT / "LICENSE"),
         out / "FFmpeg-LGPL-2.1.txt": read_text(ROOT / "third_party/ffmpeg/LGPL-2.1.txt"),

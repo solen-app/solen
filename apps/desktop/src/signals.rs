@@ -71,6 +71,23 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
         };
         found.push((Level::Info, text));
     }
+    if let Some(reason) = &now.merge_unsupported
+        && before.is_none_or(|b| b.merge_unsupported.as_ref() != Some(reason))
+    {
+        found.push((
+            Level::Warn,
+            format!("录制继续，当前格式无法合并（{reason}）"),
+        ));
+    }
+    for (index, track) in now.tracks.iter().enumerate() {
+        if track.unrecorded_tail
+            && !before
+                .and_then(|b| b.tracks.get(index))
+                .is_some_and(|old| old.unrecorded_tail)
+        {
+            found.push((Level::Warn, format!("轨道 {} 的字幕已中断", index + 1)));
+        }
+    }
     let gaps_before = before.map_or(0, |b| b.segments.gap);
     if now.segments.gap > gaps_before {
         found.push((
@@ -363,6 +380,7 @@ fn failure(failure: &FetchFailure) -> String {
             HttpErrorKind::InvalidRequest(_) => "请求不合法".to_owned(),
         },
         FetchErrorKind::Incomplete => "内容不完整".to_owned(),
+        FetchErrorKind::Rejected(reason) => format!("校验失败（{reason}）"),
     }
 }
 

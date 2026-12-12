@@ -14,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hs_m3u8_core::hls::{AudioChoice, Preference as TrackPreference};
+use hs_m3u8_core::hls::Preference as TrackPreference;
 use hs_m3u8_core::{Proxy, Url};
 use solen_app::plugin::{Bundle, Bundled, ClaimDecision, ClaimIndex, PluginClaims};
 use solen_app::web::{Preference, VideoCodec};
@@ -446,7 +446,7 @@ fn an_hls_stream_downloads_and_plays() {
     let answer = Answer::Hls {
         preference: TrackPreference {
             variant: lowest.choice(),
-            audio: AudioChoice::Default,
+            ..TrackPreference::default()
         },
         output: OutputKind::Mp4,
         folder: rig.out(),

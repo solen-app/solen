@@ -225,7 +225,6 @@ flowchart TD
 WebKitGTK 4.1、GTK 3、xkbcommon 与 fontconfig 开发包；Windows 打包另需 Inno Setup 7.1+。
 
 ```sh
-make ffmpeg          # 编译静态链接的精简 FFmpeg（只需一次）
 make libtorrent      # 编译 BT 引擎用的 libtorrent 与 OpenSSL（只需一次，需 CMake、Ninja、Perl）
 make runtime         # 备好随应用带的 Python 与 QuickJS-NG（只需一次）
 cargo run -p solen   # 运行
@@ -233,7 +232,7 @@ make check           # 全部检查（含格式、依赖方向、抑制检查、
 make package         # 构建本机平台的安装包
 ```
 
-各平台的环境准备、检查项、分支与发版流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+首次构建由下载核心获取并校验对应平台的 FFmpeg 静态库。缓存、离线构建、各平台的环境准备、检查项、分支与发版流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 使用须知
 

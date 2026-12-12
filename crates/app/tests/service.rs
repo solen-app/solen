@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
-use hs_m3u8_core::hls::{AudioChoice, Preference};
+use hs_m3u8_core::hls::Preference;
 use hs_m3u8_core::{Saved, Url};
 use solen_app::{
     Answer, Ask, Error, Event, FailureKind, Kind, Offer, OutputKind, OutputSpec, Recognized,
@@ -1016,7 +1016,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             Answer::Hls {
                 preference: Preference {
                     variant: low.choice(),
-                    audio: AudioChoice::Default,
+                    ..Preference::default()
                 },
                 output: OutputKind::Hls,
                 folder: folder.clone(),

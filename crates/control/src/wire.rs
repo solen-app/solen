@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use hs_m3u8_core::{FileProgress, Probe, Progress, Proxy, Stage as JobStage};
+use hs_m3u8_core::{
+    FileProgress, Probe, Progress, Proxy, SegmentCounts, Stage as JobStage, TrackKind,
+};
 use serde_json::{Value, json};
 use solen_app::plugin::{
     HostOverlap, Index, InstallProgress, InstallStage, Isolation, Listing, OptionItem, Release,
@@ -273,6 +275,8 @@ fn probe(probe: &Probe) -> Value {
                             "resolution": variant.resolution.map(|size| (size.width, size.height)),
                             "codecs": variant.codecs,
                             "audioGroup": variant.audio_group,
+                            "frameRate": variant.frame_rate,
+                            "videoRange": variant.video_range,
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -286,6 +290,9 @@ fn probe(probe: &Probe) -> Value {
                             "name": audio.name,
                             "language": audio.language,
                             "default": audio.default,
+                            "bandwidth": audio.bandwidth,
+                            "alternate": audio.alternate,
+                            "separate": audio.separate,
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -463,6 +470,7 @@ pub fn event(event: &Event) -> Notice {
                 "unsaved": unsaved,
             }),
         ),
+        Event::MediaWarning { id, text } => note(Some(*id), text.clone()),
         Event::TotalUnsaved { id, error } => {
             note(Some(*id), format!("任务的分片数未能保存：{error}"))
         }
@@ -495,15 +503,40 @@ fn job_stage(stage: JobStage) -> &'static str {
     }
 }
 
+fn segments(count: SegmentCounts) -> Value {
+    json!({
+        "done": count.done,
+        "total": count.total,
+        "failed": count.failed,
+        "expired": count.expired,
+        "gap": count.gap,
+    })
+}
+
 fn hls_progress(progress: &Progress) -> Value {
+    let tracks: Vec<_> = progress
+        .tracks
+        .iter()
+        .map(|track| {
+            json!({
+                "kind": match track.kind {
+                    TrackKind::Video => "video",
+                    TrackKind::Audio => "audio",
+                    TrackKind::Subtitles => "subtitles",
+                },
+                "segments": segments(track.segments),
+                "bytes": track.bytes,
+                "unrecordedTail": track.unrecorded_tail,
+            })
+        })
+        .collect();
     json!({
         "kind": "hls",
         "stage": job_stage(progress.stage),
-        "segments": {
-            "done": progress.segments.done,
-            "total": progress.segments.total,
-            "failed": progress.segments.failed,
-        },
+        "segments": segments(progress.segments),
+        "tracks": tracks,
+        "refreshErrors": progress.refresh_errors.iter().map(|error| error.as_ref().map(ToString::to_string)).collect::<Vec<_>>(),
+        "mergeUnsupported": progress.merge_unsupported.as_ref().map(ToString::to_string),
         "duration": millis(progress.duration),
         "bytes": progress.bytes,
         "received": progress.received,
