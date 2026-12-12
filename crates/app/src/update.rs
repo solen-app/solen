@@ -146,13 +146,14 @@ fn is_macos_app_macos_dir(dir: &Path) -> bool {
         .is_some_and(|ext| ext == "app")
 }
 
-/// 最多读取 `MANAGED_BY_LIMIT` 字节（不依赖全量 `fs::read`，防止大文件或特殊文件耗尽内存）。
-fn read_bounded_marker(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_marker(file: std::fs::File) -> std::io::Result<Option<ManagedBy>> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     file.take(MANAGED_BY_LIMIT as u64).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok(ManagedBy::parse(&String::from_utf8_lossy(&bytes)))
 }
 
 /// 在给定可执行文件目录 `exe_dir`（以及 macOS `*.app/Contents/MacOS` 对应的 `../Resources`）查找 `.solen-managed-by` 标记。
@@ -166,17 +167,15 @@ pub fn detect_managed_by_in(exe_dir: Option<&Path>) -> Option<ManagedBy> {
         candidates.push(dir.join("../Resources").join(MANAGED_BY_FILE));
     }
     for path in candidates {
-        match read_bounded_marker(&path) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                return Some(
-                    ManagedBy::parse(&text)
-                        .unwrap_or_else(|| ManagedBy::Other("外部包管理器".to_owned())),
-                );
-            }
+        let marker = match crate::file::open_no_follow(&path) {
+            Ok(file) => read_marker(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Some(ManagedBy::Other("外部包管理器".to_owned())),
-        }
+            Err(error) => Err(error),
+        };
+        return Some(match marker {
+            Ok(Some(source)) => source,
+            Ok(None) | Err(_) => ManagedBy::Other("外部包管理器".to_owned()),
+        });
     }
     None
 }
@@ -992,6 +991,17 @@ mod tests {
         oversized.extend(std::iter::repeat_n(b'x', 4096));
         std::fs::write(dir.join(MANAGED_BY_FILE), oversized).unwrap();
         assert_eq!(detect_managed_by_in(Some(&dir)), Some(ManagedBy::Portable));
+
+        #[cfg(unix)]
+        {
+            let marker = dir.join(MANAGED_BY_FILE);
+            std::fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(dir.join("missing"), marker).unwrap();
+            assert!(matches!(
+                detect_managed_by_in(Some(&dir)),
+                Some(ManagedBy::Other(_))
+            ));
+        }
 
         // 仅真正的 *.app/Contents/MacOS 目录判定为 macOS app 包结构
         assert!(is_macos_app_macos_dir(Path::new(

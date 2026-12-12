@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
+use hs_m3u8_core::hls::{Preference, RenditionChoice, Renditions, VariantChoice};
 use hs_m3u8_core::{
     CancellationToken, Error as CoreError, FileInfo, Probe, Proxy, Resource, Source, Url,
     check_option_header,
@@ -447,38 +447,66 @@ pub(super) fn pending_title(url: &Url) -> String {
 
 /// 没让用户选轨时 HLS 的选轨：来源默认选中的变体与音频（按身份）；来源本身是媒体播放列表时为最高画质、默认音频。
 fn default_preference(probe: &Probe) -> Preference {
-    match &probe.master {
-        Some(master) => Preference {
-            variant: master.selected.variant.choice(),
-            audio: master
-                .selected
-                .audio
-                .as_ref()
-                .map_or(AudioChoice::Default, |audio| audio.choice()),
-        },
-        None => Preference {
-            variant: VariantChoice::Best,
-            audio: AudioChoice::Default,
-        },
+    let Some(master) = &probe.master else {
+        return Preference::default();
+    };
+    let audio = match master.selected.audio.as_slice() {
+        [] => Renditions::Default,
+        [audio] => Renditions::These(vec![audio.choice()]),
+        _ => unreachable!("来源默认最多选中一条独立音轨"),
+    };
+    Preference {
+        variant: master.selected.variant.choice(),
+        audio,
+        ..Preference::default()
     }
 }
 
-/// 选轨 `preference` 的变体与音频是不是 `probe` 给出的可选项：变体为最高画质或其中一个的身份，音频为默认、按语言或
-/// 其中一个的身份。
+/// 只接受本次探测提供的画质与所属音轨。未指定画质时按探测的默认画质核对音频组。
 fn offered(probe: &Probe, preference: &Preference) -> bool {
-    let variants = probe.master.iter().flat_map(|master| &master.variants);
-    let audio = probe.master.iter().flat_map(|master| &master.audio);
-    let variant = preference.variant == VariantChoice::Best
-        || variants
-            .into_iter()
-            .any(|variant| variant.choice() == preference.variant);
-    let audio = matches!(
-        preference.audio,
-        AudioChoice::Default | AudioChoice::Language(_)
-    ) || audio
-        .into_iter()
-        .any(|audio| audio.choice() == preference.audio);
-    variant && audio
+    if preference.subtitles != Renditions::None {
+        return false;
+    }
+    let variant = if preference.variant == VariantChoice::Best {
+        probe.master.as_ref().map(|master| &master.selected.variant)
+    } else {
+        let Some(variant) = probe
+            .master
+            .iter()
+            .flat_map(|master| &master.variants)
+            .find(|variant| variant.choice() == preference.variant)
+        else {
+            return false;
+        };
+        Some(variant)
+    };
+    let Renditions::These(choices) = &preference.audio else {
+        return preference.audio == Renditions::Default;
+    };
+    let [choice] = choices.as_slice() else {
+        return false;
+    };
+    let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
+        // 没有音频组时，核心忽略语言偏好，保留混在变体中的音频。
+        return matches!(choice, RenditionChoice::Language(_));
+    };
+    probe
+        .master
+        .iter()
+        .flat_map(|master| &master.audio)
+        .any(|audio| {
+            &audio.group == group
+                && match choice {
+                    RenditionChoice::Language(language) => {
+                        !audio.alternate
+                            && audio
+                                .language
+                                .as_ref()
+                                .is_some_and(|found| found.eq_ignore_ascii_case(language))
+                    }
+                    _ => audio.choice() == *choice,
+                }
+        })
 }
 
 fn absolute(folder: &Path) -> Result<(), Error> {

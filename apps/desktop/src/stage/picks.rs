@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use hs_m3u8_core::Probe;
-use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
+use hs_m3u8_core::hls::Preference;
 use solen_app::{Answer, Offer, OutputKind, Recognized, StreamOption};
 
 /// 一个等用户的任务此刻的选择。
@@ -132,7 +132,7 @@ impl Picks {
         let folder = self.folder.clone();
         Ok(match offer {
             Offer::Quality(probe) => Answer::Hls {
-                preference: self.preference(probe),
+                preference: self.preference(probe)?,
                 output: self.output,
                 folder,
             },
@@ -155,7 +155,7 @@ impl Picks {
             }
             Offer::Confirm(Recognized::File(_)) => Answer::File { folder },
             Offer::Confirm(Recognized::Hls(probe)) => Answer::Hls {
-                preference: self.preference(probe),
+                preference: self.preference(probe)?,
                 output: self.output,
                 folder,
             },
@@ -169,22 +169,8 @@ impl Picks {
     }
 
     /// HLS 的选轨：有主播放列表时按身份选中的变体与音频，否则来源本身。
-    fn preference(&self, probe: &Probe) -> Preference {
-        match &probe.master {
-            Some(master) => Preference {
-                variant: master
-                    .variants
-                    .get(self.tier)
-                    .map_or(VariantChoice::Best, |variant| variant.choice()),
-                audio: self
-                    .audio
-                    .map_or(AudioChoice::Default, |audio| master.audio[audio].choice()),
-            },
-            None => Preference {
-                variant: VariantChoice::Best,
-                audio: AudioChoice::Default,
-            },
-        }
+    fn preference(&self, probe: &Probe) -> Result<Preference, &'static str> {
+        solen_app::track_preference(probe, probe.master.as_ref().map(|_| self.tier), self.audio)
     }
 }
 

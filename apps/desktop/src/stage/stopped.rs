@@ -86,10 +86,11 @@ fn trouble(
     around: &Around<'_>,
 ) -> Trouble {
     let advice = match (&row.task.spec.kind, failure.kind) {
-        (Kind::Web(web), FailureKind::Mp4Unsupported) => Some(match web.container {
-            Container::Original => "放弃后重新粘贴网页，选择其他画质",
-            Container::Mp4 | Container::Matroska => "可以改用 MKV，已下载的内容保留",
-        }),
+        (Kind::Web(web), FailureKind::Mp4Unsupported) => match web.container {
+            Container::Original => Some("放弃后重新粘贴网页，选择其他画质"),
+            Container::Mp4 => Some("可以改用 MKV，已下载的内容保留"),
+            Container::Matroska => None,
+        },
         (Kind::Web(_), FailureKind::WebLogin) => Some(
             "在网页中登录后自动继续；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
         ),

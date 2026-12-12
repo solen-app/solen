@@ -4,7 +4,6 @@
 //! - `on_init` / `on_segment`：将分片写入任务目录下的专属临时子目录，交给插件的 `segment` 操作处理后读回并立即删除临时文件。
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +17,8 @@ use solen_plugin::{
     Format, HookKind as PluginHookKind, HookSession, KeyRequest, PluginError, Runner,
     SegmentRequest,
 };
+
+use crate::file::open_no_follow;
 
 /// 插件写出分片输出文件的硬上限（512 MiB），防止恶意或异常插件写出超大文件耗尽内存。
 const MAX_SEGMENT_OUTPUT: u64 = 512 << 20;
@@ -250,7 +251,7 @@ impl HlsHooks {
             .block_on(session.segment(&request, &self.cancel))
             .map_err(|error| Box::new(PluginHookError(error)) as HookError)?;
 
-        let file = open_regular_no_follow(&output).map_err(|error| {
+        let file = open_no_follow(&output).map_err(|error| {
             let err = match error.kind() {
                 std::io::ErrorKind::NotFound => {
                     PluginError::Crashed("插件未写出处理后的分片文件".to_owned())
@@ -312,26 +313,6 @@ impl HlsHooks {
 
 /// 离开作用域时清理一对分片输入/输出临时文件，避免失败或取消时残留。
 struct TempFiles(PathBuf, PathBuf);
-
-/// 原子打开不跟随符号链接的只读文件句柄，配合后续 `file.metadata()` 消除 `symlink_metadata` 到 `open` 之间的 TOCTOU。
-fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // O_NOFOLLOW 拒绝打开符号链接；O_NONBLOCK 防止恶意插件换成命名管道（FIFO）时阻塞线程。
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT：打开重解析点本身而不跟随目标，后续 `file.metadata().file_type().is_file()` 会将其拒掉。
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    opts.open(path)
-}
 
 fn is_symlink_open_error(error: &std::io::Error) -> bool {
     #[cfg(unix)]
@@ -407,7 +388,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_regular_no_follow_rejects_symlink() {
+    fn open_no_follow_rejects_symlink() {
         let dir = std::env::temp_dir().join(format!("solen-hooks-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -415,7 +396,7 @@ mod tests {
         let link = dir.join("seg-0.out");
         std::fs::write(&target, b"secret").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let err = open_regular_no_follow(&link).unwrap_err();
+        let err = open_no_follow(&link).unwrap_err();
         assert!(is_symlink_open_error(&err), "预期 ELOOP，实际：{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

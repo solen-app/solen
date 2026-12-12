@@ -273,7 +273,7 @@ impl Row {
     pub fn writing(&self) -> Option<(Output, FileCount)> {
         let writing = self.progress.as_ref()?.writing?;
         writing
-            .mp4
+            .merged
             .map(|count| (Output::Mp4, count))
             .or(writing.hls.map(|count| (Output::Hls, count)))
     }
@@ -609,6 +609,11 @@ pub mod sample {
             live,
             segments,
             bytes: 4_000_000,
+            tracks: vec![hs_m3u8_core::TrackSaved {
+                kind: hs_m3u8_core::TrackKind::Video,
+                segments,
+                bytes: 4_000_000,
+            }],
             duration: Duration::from_secs(40),
         })
     }

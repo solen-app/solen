@@ -401,6 +401,11 @@ impl Tasks {
                 }
                 self.ended(id, status, result, total, problems, cx);
             }
+            Event::MediaWarning { id, text } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.signal(Level::Warn, text);
+                }
+            }
             Event::TotalUnsaved { id, error } => {
                 let title = self.title(id);
                 self.add_notice(format!("「{title}」的总片数保存失败：{error}；不影响下载"));

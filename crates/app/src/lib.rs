@@ -8,6 +8,7 @@ mod data_dir;
 mod diagnosis;
 mod error;
 mod failure;
+mod file;
 pub mod intake;
 mod legacy;
 mod naming;
@@ -45,7 +46,7 @@ pub use plugins::{
     PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
     SettingValue, SiteChoice, parse_github_repository,
 };
-pub use preference::StoredPreference;
+pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
     Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, GitHub, Handle, Offer,

@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use hs_m3u8_core::hls::Preference;
-use hs_m3u8_core::{OutputOptions, Target, Url};
+use hs_m3u8_core::{MergedFile, OutputOptions, Target, Url, remux::Container};
 
 use crate::Failure;
 use crate::preference::StoredPreference;
@@ -312,10 +312,17 @@ impl OutputSpec {
     /// 核心的输出选项，任务目录取核心的默认位置（与输出同级的 `<主名>.hsdl`）。新建任务时由此定下任务目录，记在
     /// [`Task::work_dir`]，之后照它指定。
     pub fn options(&self) -> OutputOptions {
+        let file = |path| MergedFile {
+            path,
+            container: Container::Mp4,
+        };
         OutputOptions::new(match self.clone() {
-            OutputSpec::Mp4(path) => Target::Mp4(path),
+            OutputSpec::Mp4(path) => Target::File(file(path)),
             OutputSpec::Hls(path) => Target::Hls(path),
-            OutputSpec::Both { mp4, hls } => Target::Both { mp4, hls },
+            OutputSpec::Both { mp4, hls } => Target::Both {
+                file: file(mp4),
+                hls,
+            },
         })
     }
 }

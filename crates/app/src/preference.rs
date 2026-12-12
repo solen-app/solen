@@ -1,9 +1,12 @@
 //! 选轨偏好在任务存储里的写法：核心的 [`Preference`] 没有序列化形式，这里是它的镜像。
 //!
-//! 只存跨次拉取仍有效的偏好：变体为最高画质或按身份（[`VariantKey`]），音频为默认、按语言或按身份。按下标选
+//! 只存跨次拉取仍有效的偏好：变体为最高画质或按身份（[`VariantKey`]），音频与字幕按默认、语言或身份选取。按下标选
 //! （`Index`）只对同一份主播放列表有效，重开应用、续传时可能选到别的，不存。
 
-use hs_m3u8_core::hls::{AudioChoice, AudioKey, Preference, Resolution, VariantChoice, VariantKey};
+use hs_m3u8_core::Probe;
+use hs_m3u8_core::hls::{
+    Preference, RenditionChoice, RenditionKey, Renditions, Resolution, VariantChoice, VariantKey,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -13,7 +16,9 @@ use crate::Error;
 #[serde(deny_unknown_fields)]
 pub struct StoredPreference {
     variant: StoredVariant,
-    audio: StoredAudio,
+    audio: StoredRendition,
+    #[serde(default, skip_serializing_if = "StoredRendition::is_none")]
+    subtitles: StoredRendition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,9 +40,11 @@ enum StoredVariant {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
-enum StoredAudio {
+enum StoredRendition {
+    #[default]
+    None,
     Default,
     Language(String),
     Stable {
@@ -59,6 +66,9 @@ impl TryFrom<&Preference> for StoredPreference {
     fn try_from(preference: &Preference) -> Result<Self, Error> {
         let variant = match &preference.variant {
             VariantChoice::Best => StoredVariant::Best,
+            VariantChoice::Preferred(_) => {
+                return Err(Error::InvalidInput("请先选定画质".to_owned()));
+            }
             VariantChoice::Index(_) => {
                 return Err(Error::InvalidInput(
                     "按下标选的变体不能存：重开后可能选到别的".to_owned(),
@@ -87,31 +97,58 @@ impl TryFrom<&Preference> for StoredPreference {
                 occurrence: *occurrence,
             },
         };
-        let audio = match &preference.audio {
-            AudioChoice::Default => StoredAudio::Default,
-            AudioChoice::Language(language) => StoredAudio::Language(language.clone()),
-            AudioChoice::Index(_) => {
+        Ok(StoredPreference {
+            variant,
+            audio: StoredRendition::try_from(&preference.audio)?,
+            subtitles: StoredRendition::try_from(&preference.subtitles)?,
+        })
+    }
+}
+
+impl StoredRendition {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+impl TryFrom<&Renditions> for StoredRendition {
+    type Error = Error;
+
+    fn try_from(selection: &Renditions) -> Result<Self, Error> {
+        let choices = match selection {
+            Renditions::None => return Ok(Self::None),
+            Renditions::Default => return Ok(Self::Default),
+            Renditions::These(choices) => choices,
+            _ => return Err(Error::InvalidInput("请先选定音轨或字幕".to_owned())),
+        };
+        let [choice] = choices.as_slice() else {
+            return Err(Error::InvalidInput("指定音轨或字幕时须各选一条".to_owned()));
+        };
+        Ok(match choice {
+            RenditionChoice::Language(language) => StoredRendition::Language(language.clone()),
+            RenditionChoice::Index(_) => {
                 return Err(Error::InvalidInput(
-                    "按下标选的音频不能存：重开后可能选到别的".to_owned(),
+                    "无法按序号保存音轨或字幕，列表顺序可能变化".to_owned(),
                 ));
             }
-            AudioChoice::Matching(AudioKey::Stable { id, occurrence }) => StoredAudio::Stable {
-                id: id.clone(),
-                occurrence: *occurrence,
-            },
-            AudioChoice::Matching(AudioKey::Attributes {
+            RenditionChoice::Matching(RenditionKey::Stable { id, occurrence }) => {
+                StoredRendition::Stable {
+                    id: id.clone(),
+                    occurrence: *occurrence,
+                }
+            }
+            RenditionChoice::Matching(RenditionKey::Attributes {
                 group,
                 name,
                 language,
                 occurrence,
-            }) => StoredAudio::Attributes {
+            }) => StoredRendition::Attributes {
                 group: group.clone(),
                 name: name.clone(),
                 language: language.clone(),
                 occurrence: *occurrence,
             },
-        };
-        Ok(StoredPreference { variant, audio })
+        })
     }
 }
 
@@ -142,32 +179,104 @@ impl From<&StoredPreference> for Preference {
                 occurrence: *occurrence,
             }),
         };
-        let audio = match &stored.audio {
-            StoredAudio::Default => AudioChoice::Default,
-            StoredAudio::Language(language) => AudioChoice::Language(language.clone()),
-            StoredAudio::Stable { id, occurrence } => AudioChoice::Matching(AudioKey::Stable {
-                id: id.clone(),
-                occurrence: *occurrence,
-            }),
-            StoredAudio::Attributes {
+        Preference {
+            variant,
+            audio: Renditions::from(&stored.audio),
+            subtitles: Renditions::from(&stored.subtitles),
+        }
+    }
+}
+
+impl From<&StoredRendition> for Renditions {
+    fn from(stored: &StoredRendition) -> Self {
+        let choice = match stored {
+            StoredRendition::None => return Self::None,
+            StoredRendition::Default => return Self::Default,
+            StoredRendition::Language(language) => RenditionChoice::Language(language.clone()),
+            StoredRendition::Stable { id, occurrence } => {
+                RenditionChoice::Matching(RenditionKey::Stable {
+                    id: id.clone(),
+                    occurrence: *occurrence,
+                })
+            }
+            StoredRendition::Attributes {
                 group,
                 name,
                 language,
                 occurrence,
-            } => AudioChoice::Matching(AudioKey::Attributes {
+            } => RenditionChoice::Matching(RenditionKey::Attributes {
                 group: group.clone(),
                 name: name.clone(),
                 language: language.clone(),
                 occurrence: *occurrence,
             }),
         };
-        Preference { variant, audio }
+        Self::These(vec![choice])
     }
+}
+
+/// 将本次探测的序号转换成可续传的身份。未指定画质时音轨须属于最高画质的音频组。
+pub fn track_preference(
+    probe: &Probe,
+    variant: Option<usize>,
+    audio: Option<usize>,
+) -> Result<Preference, &'static str> {
+    let Some(master) = &probe.master else {
+        return if variant.is_none() && audio.is_none() {
+            Ok(Preference::default())
+        } else {
+            Err("此来源没有可选轨道")
+        };
+    };
+    let mut preference = Preference::default();
+    let selected = if let Some(index) = variant {
+        let info = master.variants.get(index).ok_or("画质序号超出范围")?;
+        preference.variant = info.choice();
+        info
+    } else {
+        &master.selected.variant
+    };
+    if let Some(index) = audio {
+        let info = master.audio.get(index).ok_or("音轨序号超出范围")?;
+        if selected.audio_group.as_ref() != Some(&info.group) {
+            return Err("该画质不包含所选音轨");
+        }
+        preference.audio = Renditions::These(vec![info.choice()]);
+    }
+    Ok(preference)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_audio_retains_its_selection_without_subtitles() {
+        for (audio, expected) in [
+            (r#""default""#, Renditions::Default),
+            (
+                r#"{"language":"zh"}"#,
+                Renditions::These(vec![RenditionChoice::Language("zh".into())]),
+            ),
+            (
+                r#"{"stable":{"id":"en","occurrence":1}}"#,
+                Renditions::These(vec![RenditionChoice::Matching(RenditionKey::Stable {
+                    id: "en".into(),
+                    occurrence: 1,
+                })]),
+            ),
+        ] {
+            let json = format!(r#"{{"variant":"best","audio":{audio}}}"#);
+            let stored: StoredPreference = serde_json::from_str(&json).unwrap();
+            let preference = Preference::from(&stored);
+            assert_eq!(preference.audio, expected);
+            assert_eq!(preference.subtitles, Renditions::None);
+            assert_eq!(
+                serde_json::to_string(&StoredPreference::try_from(&preference).unwrap()).unwrap(),
+                json
+            );
+        }
+    }
 
     #[test]
     fn stored_preferences_round_trip_and_index_choices_are_rejected() {
@@ -184,12 +293,15 @@ mod tests {
                     audio_group: Some("aud".into()),
                     occurrence: 1,
                 }),
-                audio: AudioChoice::Matching(AudioKey::Attributes {
-                    group: "aud".into(),
-                    name: Some("English".into()),
-                    language: Some("en".into()),
-                    occurrence: 0,
-                }),
+                audio: Renditions::These(vec![RenditionChoice::Matching(
+                    RenditionKey::Attributes {
+                        group: "aud".into(),
+                        name: Some("English".into()),
+                        language: Some("en".into()),
+                        occurrence: 0,
+                    },
+                )]),
+                subtitles: Renditions::Default,
             },
             Preference {
                 variant: VariantChoice::Matching(VariantKey::Stable {
@@ -197,7 +309,8 @@ mod tests {
                     audio_group: None,
                     occurrence: 0,
                 }),
-                audio: AudioChoice::Language("zh".into()),
+                audio: Renditions::These(vec![RenditionChoice::Language("zh".into())]),
+                ..Preference::default()
             },
         ];
         for preference in preferences {
@@ -209,11 +322,16 @@ mod tests {
         for rejected in [
             Preference {
                 variant: VariantChoice::Index(0),
-                audio: AudioChoice::Default,
+                ..Preference::default()
             },
             Preference {
                 variant: VariantChoice::Best,
-                audio: AudioChoice::Index(0),
+                audio: Renditions::These(vec![RenditionChoice::Index(0)]),
+                ..Preference::default()
+            },
+            Preference {
+                subtitles: Renditions::These(vec![]),
+                ..Preference::default()
             },
         ] {
             assert!(matches!(

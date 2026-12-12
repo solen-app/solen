@@ -20,13 +20,13 @@ rules=(
   # 子进程隔离只封装操作系统沙盒原语，不知道任何业务、下载核心与界面
   "solen-sandbox hs-m3u8-core solen-app solen-plugin solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite"
   # 插件只管清单、认领、协议、安装校验与进程，不知道下载核心、任务、存储、控制协议与界面
-  "solen-plugin hs-m3u8-core hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy solen-app solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite"
+  "solen-plugin hs-m3u8-core hs-m3u8-hls hs-m3u8-dash hs-m3u8-remux hs-m3u8-subtitle hs-m3u8-sysproxy hs-m3u8-ffmpeg-sys solen-app solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-torrent solen-cloud rusqlite"
 )
 
 # 每行：<包> <不得直接依赖的包>...：只经由 core 的再导出（core::hls、core::remux）使用
 direct_rules=(
-  "solen-app hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
-  "solen hs-m3u8-hls hs-m3u8-remux hs-m3u8-sysproxy"
+  "solen-app hs-m3u8-hls hs-m3u8-dash hs-m3u8-remux hs-m3u8-subtitle hs-m3u8-sysproxy hs-m3u8-ffmpeg-sys"
+  "solen hs-m3u8-hls hs-m3u8-dash hs-m3u8-remux hs-m3u8-subtitle hs-m3u8-sysproxy hs-m3u8-ffmpeg-sys"
 )
 
 tree() {

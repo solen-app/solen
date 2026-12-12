@@ -3,9 +3,6 @@ scripts/licenses.py 收录进 apps/desktop/LICENSES/THIRD-PARTY-RUST.txt，在�
 文件取自该版本发布时的提交（包里 `.cargo_vcs_info.json` 记的）在源码仓库根目录的许可证文件（包所在目录没有时）；
 源码里也没有的，取 SPDX License List（spdx/license-list-data v3.29.0 的 text/）的标准文本，逐条写明。
 
-- ffmpeg-sys-next 9.0.0：包里与源码仓库都没有许可证文件，Cargo.toml 写的是 WTFPL；取同一作者的 ffmpeg-next 9.0.0
-  包里的 LICENSE（WTFPL 原文）
-
 - accesskit 0.24.1：AccessKit/accesskit@a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969
 - accesskit_atspi_common 0.19.1、accesskit_consumer 0.38.0、accesskit_macos 0.26.3、accesskit_unix 0.22.1、
   accesskit_windows 0.34.0：AccessKit/accesskit@c88605b96d04431f9c3c792464a0f2f253480e94

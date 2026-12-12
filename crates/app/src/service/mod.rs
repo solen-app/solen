@@ -166,6 +166,8 @@ pub enum Event {
         leftovers: Vec<Leftover>,
         unsaved: Option<String>,
     },
+    /// 合并时未写入的音视频流或直播中断的字幕，输出仍可用。
+    MediaWarning { id: TaskId, text: String },
     /// 运行中记点播的总片数时存储写不进（`error` 为原因）；任务照常运行，停下时随结束状态再写一次
     TotalUnsaved { id: TaskId, error: String },
     /// 新建任务时存储写不进，已开始的任务取消了，但磁盘上留下了东西：没删干净的任务目录，或取消前已写出的输出。它们
@@ -201,6 +203,50 @@ impl Outbox {
         let (sender, receiver) = mpsc::unbounded_channel();
         lock(&self.0).push(sender);
         receiver
+    }
+
+    fn report_unused(&self, id: TaskId, report: &hs_m3u8_core::remux::MediaReport) {
+        for stream in &report.unused {
+            let language = stream
+                .language
+                .as_ref()
+                .map_or_else(String::new, |language| format!(" · {language}"));
+            self.send(Event::MediaWarning {
+                id,
+                text: format!(
+                    "{}中的{}流 {}（{}{language}）未写入合并文件",
+                    stream.at,
+                    stream.shape.kind(),
+                    stream.index,
+                    stream.shape.codec()
+                ),
+            });
+        }
+    }
+
+    fn report_output(&self, id: TaskId, output: &Output) {
+        if let Some(file) = &output.merged {
+            self.report_unused(id, &file.report);
+        }
+        if let Some(live) = &output.live {
+            for tail in &live.unrecorded_tails {
+                let track = tail.track + 1;
+                let session = tail.session + 1;
+                let text = match tail.at {
+                    Some(at) => {
+                        let seconds = at.as_secs();
+                        format!(
+                            "第 {session} 段录制的轨道 {track} 在约 {:02}:{:02}:{:02} 后未录到字幕",
+                            seconds / 3600,
+                            seconds / 60 % 60,
+                            seconds % 60
+                        )
+                    }
+                    None => format!("第 {session} 段录制的轨道 {track} 未写入字幕"),
+                };
+                self.send(Event::MediaWarning { id, text });
+            }
+        }
     }
 
     fn send(&self, event: Event) {
@@ -1134,7 +1180,7 @@ impl Handle {
             };
             spec.output = OutputSpec::Hls(hls);
             store::set_output(tx, id, &spec.output)?;
-            Ok(task)
+            clear_mp4_failure(tx, task)
         })
     }
 
@@ -1157,8 +1203,8 @@ impl Handle {
             }
             spec.container = crate::web::Container::Matroska;
             spec.path = spec.path.with_extension("mkv");
-            store::set_web_output(tx, id, spec.container, &spec.path)?;
-            Ok(task)
+            task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
+            clear_mp4_failure(tx, task)
         })
     }
 
@@ -2671,6 +2717,7 @@ impl Shared {
             };
             let (status, result, leftovers) = match result {
                 Ok(output) => {
+                    shared.events.report_output(id, &output);
                     let result = finished_result(&output, last.duration);
                     (Status::Done, Some(result), output.leftovers)
                 }
@@ -2923,25 +2970,26 @@ async fn named<T: Send + 'static>(
         .expect("取名不会 panic，运行时关闭时本任务也一起丢弃")
 }
 
-/// 输出写出的路径：MP4 与本地 HLS 目录。
+/// 输出写出的路径包括合并文件、本地 HLS 目录和另存的字幕。
 fn written(output: &Output) -> Vec<PathBuf> {
     output
-        .mp4
+        .merged
         .iter()
-        .map(|mp4| mp4.path.clone())
+        .map(|file| file.path.clone())
         .chain(output.hls.clone())
+        .chain(output.subtitle_files.iter().map(|file| file.path.clone()))
         .collect()
 }
 
-/// 完成时要记下的结果：MP4 里视频流的时长与宽高，没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
+/// 完成时要记下的结果：合并文件里视频流的时长与宽高，没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
 fn finished_result(output: &Output, declared: Duration) -> Finished {
-    let video = output.mp4.as_ref().and_then(|mp4| {
-        mp4.report
+    let video = output.merged.as_ref().and_then(|file| {
+        file.report
             .streams
             .iter()
             .find_map(|stream| match stream.shape {
                 Shape::Video { width, height, .. } => Some((stream.duration, (width, height))),
-                Shape::Audio { .. } => None,
+                Shape::Audio { .. } | Shape::Subtitle { .. } => None,
             })
     });
     Finished {
@@ -2953,6 +3001,15 @@ fn finished_result(output: &Output, declared: Duration) -> Finished {
             .map(|(_, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
     }
+}
+
+/// 切换输出和继续下载是两个独立操作。切换后 MP4 封装失败的任务可直接继续，其他失败原因仍然有效。
+fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error> {
+    if matches!(&task.status, Status::Failed(f) if f.kind == crate::FailureKind::Mp4Unsupported) {
+        task.status = Status::Paused;
+        store::set_status(tx, task.id, &task.status)?;
+    }
+    Ok(task)
 }
 
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {

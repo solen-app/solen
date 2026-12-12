@@ -11,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, SplitSink};
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
-use hs_m3u8_core::hls::{AudioChoice, Preference as Tracks, VariantChoice};
+use hs_m3u8_core::hls::Preference as Tracks;
 use hs_m3u8_core::{Probe, Proxy, Url};
 use serde_json::{Value, json};
 use solen_app::web::Preference;
@@ -585,26 +585,7 @@ fn tracks(
         }
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
-    let master = probe.master.as_ref();
-    let missing = |what: &str, index: usize| {
-        Fault::invalid_params(format!("可选项中没有第 {index} 个{what}"))
-    };
-    Ok(Tracks {
-        variant: match variant {
-            None => VariantChoice::Best,
-            Some(index) => master
-                .and_then(|master| master.variants.get(index))
-                .ok_or_else(|| missing("变体", index))?
-                .choice(),
-        },
-        audio: match audio {
-            None => AudioChoice::Default,
-            Some(index) => master
-                .and_then(|master| master.audio.get(index))
-                .ok_or_else(|| missing("音轨", index))?
-                .choice(),
-        },
-    })
+    solen_app::track_preference(&probe, variant, audio).map_err(Fault::invalid_params)
 }
 
 /// 要改的设置；有一项不对时都不改。

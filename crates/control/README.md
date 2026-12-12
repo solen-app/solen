@@ -83,7 +83,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 
-`variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。`folder` 不写时为添加任务时的保存目录。
+`variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`folder` 不写时为添加任务时的保存目录。
 
 ## 通知
 
@@ -98,6 +98,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
+
+HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。
 
 同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
 

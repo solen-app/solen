@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse as _, Response};
-use hs_m3u8_core::hls::{AudioChoice, Preference};
+use hs_m3u8_core::hls::{Preference, RenditionChoice, Renditions};
 use hs_m3u8_core::{Saved, Url};
 use solen_app::{
     Answer, Ask, Error, Event, FailureKind, Kind, Offer, OutputKind, OutputSpec, Recognized,
@@ -89,8 +89,10 @@ async fn serve(State(files): State<Files>, uri: Uri) -> Response {
 }
 
 const MASTER: &str = "#EXTM3U\n\
-    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nindex.m3u8?low\n\
-    #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720\nindex.m3u8\n";
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\"\n\
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"b\",NAME=\"Chinese\",LANGUAGE=\"zh\"\n\
+    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8?low\n\
+    #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"b\"\nindex.m3u8\n";
 
 impl Server {
     async fn start(gate_open: bool) -> Server {
@@ -1010,19 +1012,24 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
         .iter()
         .min_by_key(|variant| variant.bandwidth)
         .unwrap();
-    let chosen = service
-        .choose(
-            id,
-            Answer::Hls {
-                preference: Preference {
-                    variant: low.choice(),
-                    audio: AudioChoice::Default,
-                },
-                output: OutputKind::Hls,
-                folder: folder.clone(),
-            },
-        )
-        .unwrap();
+    let select = |language: &str| Answer::Hls {
+        preference: Preference {
+            variant: low.choice(),
+            audio: Renditions::These(vec![RenditionChoice::Language(language.to_owned())]),
+            ..Preference::default()
+        },
+        output: OutputKind::Hls,
+        folder: folder.clone(),
+    };
+    assert!(matches!(
+        service.choose(id, select("zh")),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(
+        service.task(id).unwrap().status,
+        Status::Waiting(Ask::Quality)
+    );
+    let chosen = service.choose(id, select("EN")).unwrap();
     assert_eq!(chosen.status, Status::Preparing);
     assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
     let done = service.task(id).unwrap();

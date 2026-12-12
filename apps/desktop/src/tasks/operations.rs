@@ -147,7 +147,7 @@ impl Tasks {
                 // HLS 为 MP4 与本地 HLS 目录，文件任务为文件，BT 与云离线为内容的根
                 let outputs: Vec<PathBuf> = spec.outputs().into_iter().map(PathBuf::from).collect();
                 let video = match &spec.kind {
-                    Kind::Hls(hls) => hls.output.options().target.mp4().is_some(),
+                    Kind::Hls(hls) => hls.output.options().target.file().is_some(),
                     Kind::Web(_) => true,
                     Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
                 };

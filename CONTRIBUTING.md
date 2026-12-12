@@ -3,22 +3,29 @@
 ## 环境
 
 - Rust：版本与组件由 `rust-toolchain.toml` 固定。
-- [uv](https://docs.astral.sh/uv/)：版本见 `pyproject.toml` 的 `required-version`，运行仓库里的 Python 脚本（第三方声明、图标、
-  找 FFmpeg 的构建脚本、发版）。
+- [uv](https://docs.astral.sh/uv/)：版本见 `pyproject.toml` 的 `required-version`，运行仓库里的 Python 脚本（第三方声明、图标、运行时、发版）。
 - Linux：WebKitGTK 4.1、GTK 3、xkbcommon 与 fontconfig 的开发包，包名见 `.github/workflows/check.yml`。
 - 编译 libtorrent 与 OpenSSL：CMake、Ninja、Perl。
-- Windows：带 VC 工具的 Visual Studio 与 MSYS2（`make`、编译 FFmpeg 与 libtorrent 用），OpenSSL 的配置要 Windows 原生的
+- Windows：带 VC 工具的 Visual Studio 与 MSYS2（编译 libtorrent 用），OpenSSL 的配置要 Windows 原生的
   Perl（Strawberry Perl），做法见 `.github/actions/msvc-env` 与 `.github/workflows/check.yml`。
 - `make check` 另要 cargo-deny 与 cargo-llvm-cov，`make fuzz` 另要 cargo-fuzz，`make package` 在 macOS / Linux 上另要 cargo-packager、在 Windows 上另要 Inno Setup 7.1+；版本分别见 `check.yml` 与 `desktop.yml`。
 
-FFmpeg 用 hs-m3u8（`Cargo.lock` 固定的提交）里的构建脚本编译成静态库，装到 `third_party/ffmpeg/dist`。第一次与升级
-hs-m3u8 之后运行 `make ffmpeg`；装的不是当前那份脚本编出来的时，构建前的检查会失败并提示。
+下载核心来自 crates.io，版本由 `Cargo.lock` 固定。macOS arm64、Windows x64 MSVC 和 Linux x64 / arm64 glibc
+构建时，`hs-m3u8-ffmpeg-sys` 从 GitHub Release 下载 FFmpeg 静态库并校验 SHA-256，使用随包提供的绑定。
+
+- 默认缓存位于用户缓存目录的 `hs-m3u8-ffmpeg` 下，可用 `HS_M3U8_FFMPEG_CACHE_DIR` 指定绝对路径。
+- 支持 `HTTPS_PROXY`、`ALL_PROXY` 等代理变量。`HS_M3U8_FFMPEG_MIRROR` 可替换下载地址的
+  `https://github.com/x-haose/hs-m3u8/releases/download` 前缀，镜像须保留标签、文件名和原始内容。
+- 离线构建前先备齐下面两项依赖并联网运行一次 `cargo build --locked -p solen`。离线时设
+  `CARGO_NET_OFFLINE=true` 后运行同一命令。单独传 `--offline` 无法约束构建脚本，环境变量会让缓存缺失或损坏时直接报错。
+- 自行编译时按 [第三方声明](apps/desktop/LICENSES/NOTICE.txt) 中的版本与参数构建，设置 `FFMPEG_DIR` 指向
+  含 `lib` 和 `include` 的安装目录。库版本必须与绑定一致。
 
 BT 引擎（`crates/torrent`）用的 libtorrent、OpenSSL 静态库与 Boost 的头文件由 `third_party/libtorrent/build.sh` 编译，装到
-`third_party/libtorrent/dist`（十几分钟）。第一次与改了这个脚本之后运行 `make libtorrent`，检查同样核对。
+`third_party/libtorrent/dist`（十几分钟）。第一次与改了这个脚本之后运行 `make libtorrent`，构建前会核对脚本版本。
 
 网页视频要的 Python（python-build-standalone）与 QuickJS-NG 由 `scripts/runtime.py` 下载、核对、裁剪后放到
-`third_party/runtime/dist`，桌面应用构建时编进程序。第一次与改了这个脚本之后运行 `make runtime`，检查同样核对。
+`third_party/runtime/dist`，桌面应用构建时编进程序。第一次与改了这个脚本之后运行 `make runtime`，构建前会核对脚本版本。
 
 ## 检查
 

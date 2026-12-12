@@ -1,4 +1,4 @@
-//! 崩溃日志落盘：应用发生未捕获 panic 时写入 `<data_dir>/crashes/crash-<unix>-<pid>.log`，
+//! 崩溃日志落盘：应用发生未捕获 panic 时写入 `<data_dir>/crashes/solen-crash-<unix>-<pid>-<序号>.log`，
 //! 对消息中的凭据片段做基础脱敏，并自动轮转保留最近 [`MAX_CRASH_LOGS`] 份。
 //!
 //! 写入失败只静默放弃，绝不在 panic hook 中引发二次 panic。
@@ -66,7 +66,7 @@ fn write_crash_report(
     let report = format_crash_report(now, pid, version, thread, location, message, backtrace);
     let (path, mut file) = create_crash_file(dir, now, pid)?;
     file.write_all(report.as_bytes()).ok()?;
-    let _synced = file.sync_all();
+    file.sync_all().ok()?;
     if prune {
         prune_old_logs(dir, MAX_CRASH_LOGS);
     }
@@ -76,13 +76,13 @@ fn write_crash_report(
 /// 以原子 `create_new` 循环创建不重名的崩溃日志文件，消除同秒并发 panic 的 TOCTOU 竞态。
 /// 固定零填充时间戳、PID 与序号，确保字典序与创建先后严格一致。
 fn create_crash_file(dir: &Path, unix_secs: u64, pid: u32) -> Option<(PathBuf, fs::File)> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     for seq in 0..1000u32 {
         let candidate = dir.join(format!("solen-crash-{unix_secs:010}-{pid:06}-{seq:03}.log"));
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidate)
-        {
+        match options.open(&candidate) {
             Ok(file) => return Some((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -329,6 +329,14 @@ mod tests {
             "frame 0",
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&written).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
         let text = fs::read_to_string(&written).unwrap();
         assert!(text.contains("version: 0.6.1"), "{text}");
         assert!(text.contains("location: src/main.rs:10:5"), "{text}");

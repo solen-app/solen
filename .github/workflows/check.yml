@@ -25,14 +25,14 @@ jobs:
         if: runner.os == 'Windows'
         uses: ./.github/actions/msvc-env
 
-      - name: MSYS2（Windows）
+      - name: libtorrent 的 MSYS2 环境（Windows）
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: MSYS
           path-type: inherit
           update: false
-          install: make diffutils xz
+          install: xz
 
       # 桌面应用（GPUI）链接的系统库：fontconfig（构建脚本经 pkg-config 找，连带 freetype）、xkbcommon 与它的 X11 部分；
       # 内置网页（wry）要 WebKitGTK 4.1 与 GTK 3
@@ -40,14 +40,19 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev
 
-      # 仓库里 Python 脚本（第三方声明、图标、找 FFmpeg 的构建脚本）的开发工具；uv 的版本取 pyproject.toml 的
+      # 仓库里 Python 脚本（第三方声明、图标、运行时）的开发工具；uv 的版本取 pyproject.toml 的
       # required-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
-      - name: FFmpeg
-        uses: ./.github/actions/ffmpeg
+      - name: 缓存 FFmpeg 预编译包
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          cache-key: ${{ runner.os }}-${{ runner.arch }}
+          path: |
+            ~/Library/Caches/hs-m3u8-ffmpeg
+            ~/AppData/Local/hs-m3u8-ffmpeg
+            ~/.cache/hs-m3u8-ffmpeg
+          key: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: libtorrent
         uses: ./.github/actions/libtorrent
@@ -81,7 +86,7 @@ jobs:
         if: runner.os == 'macOS'
         run: make rs_fmt rs_clippy rs_doc rs_test
 
-      # Windows 的 make 只在 MSYS2 里，而 MSYS2 的 link.exe 会遮住 MSVC 的链接器，所以直接运行与 Makefile 的
+      # Windows 在 MSVC 环境里直接运行与 Makefile 的
       # rs_fmt、rs_clippy、rs_doc、rs_test 相同的命令。每条命令单独一步：PowerShell 里一步跑几条命令时，只有最后一条的
       # 退出码算数
       # 同 Makefile 里 rs_clippy、rs_doc、rs_test 经 runtime_present 依赖的 py_env：插件测试要项目的 .venv。上面
