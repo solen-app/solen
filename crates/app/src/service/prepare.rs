@@ -480,22 +480,33 @@ fn offered(probe: &Probe, preference: &Preference) -> bool {
         };
         Some(variant)
     };
-    match &preference.audio {
-        Renditions::Default => true,
-        Renditions::These(choices) => match choices.as_slice() {
-            [RenditionChoice::Language(_)] => true,
-            [choice] => probe
-                .master
-                .iter()
-                .flat_map(|master| &master.audio)
-                .any(|audio| {
-                    variant.and_then(|v| v.audio_group.as_ref()) == Some(&audio.group)
-                        && audio.choice() == *choice
-                }),
-            _ => false,
-        },
-        _ => false,
-    }
+    let Renditions::These(choices) = &preference.audio else {
+        return preference.audio == Renditions::Default;
+    };
+    let [choice] = choices.as_slice() else {
+        return false;
+    };
+    let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
+        // 没有音频组时，核心忽略语言偏好，保留混在变体中的音频。
+        return matches!(choice, RenditionChoice::Language(_));
+    };
+    probe
+        .master
+        .iter()
+        .flat_map(|master| &master.audio)
+        .any(|audio| {
+            &audio.group == group
+                && match choice {
+                    RenditionChoice::Language(language) => {
+                        !audio.alternate
+                            && audio
+                                .language
+                                .as_ref()
+                                .is_some_and(|found| found.eq_ignore_ascii_case(language))
+                    }
+                    _ => audio.choice() == *choice,
+                }
+        })
 }
 
 fn absolute(folder: &Path) -> Result<(), Error> {

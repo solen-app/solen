@@ -384,8 +384,7 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
                 (Container::Matroska, "mkv".to_owned())
             }
         }
-        // HLS 下完的内容随下载方式不同：自己的引擎写 MP4，交回插件的是各分片接起来的（多为 TS）；下载方式每次运行
-        // 按重新解析的结果定，建任务时定不下来，所以一律转封装成 MP4（插件给 HLS 的扩展名可能是 `m3u8`）
+        // 单路 HLS 默认转封装成 MP4。插件可能返回拼接的 TS，扩展名可能是 `m3u8`。
         None if main.protocol == Protocol::Hls => (Container::Mp4, "mp4".to_owned()),
         None => (
             Container::Original,

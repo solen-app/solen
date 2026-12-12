@@ -594,6 +594,8 @@ fn a_stopped_merging_task_switches_to_matroska() {
     let web = switched.spec.web().unwrap();
     assert_eq!(web.container, Container::Matroska);
     assert_eq!(web.path, dir.join("out").join("两路.mkv"));
+    assert_eq!(switched.spec.title, "两路.mkv");
+    assert!(matches!(switched.status, Status::Failed(_)));
     assert_eq!(service.task(ids[0]).unwrap().spec, switched.spec);
     assert!(matches!(
         service.switch_web_to_matroska(ids[1]),

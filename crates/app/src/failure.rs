@@ -2,8 +2,8 @@
 
 use hs_m3u8_core::remux::Error as RemuxError;
 use hs_m3u8_core::{
-    Error as CoreError, FetchFailure, HttpErrorKind, RefreshReason, StallReason, Unsupported,
-    WorkDirProblem,
+    Error as CoreError, FetchFailure, HttpErrorKind, MergeUnsupported, RefreshReason, StallReason,
+    Unsupported, WorkDirProblem,
 };
 use solen_plugin::{ConnectionFault, CookieReason, PluginError};
 
@@ -18,11 +18,20 @@ pub struct Failure {
 impl Failure {
     /// 核心报的错误；若内嵌了插件回调错误，按插件错误归类。
     pub fn of(error: &CoreError) -> Failure {
+        Self::classify(error, |_| FailureKind::Mp4Unsupported)
+    }
+
+    /// 网页视频只能改用 MKV，缺少关键帧等与容器无关的问题须直接显示原因。
+    pub(crate) fn of_web(error: &CoreError) -> Failure {
+        Self::classify(error, web_merge)
+    }
+
+    fn classify(error: &CoreError, merge: fn(&MergeUnsupported) -> FailureKind) -> Failure {
         if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
             return Failure::of_plugin(plugin);
         }
         Failure {
-            kind: FailureKind::of(error),
+            kind: FailureKind::classify(error, merge),
             message: error.to_string(),
         }
     }
@@ -180,7 +189,7 @@ pub enum FailureKind {
     Stalled,
     /// 没有可写出的：直播没录到可合并的分片，或只写出已录的时任务目录里是点播的下载；接着下载或录制可以，再写出也一样
     NothingToWrite,
-    /// 内容放不进 MP4：改存本地 HLS 可以，已下的分片照样用
+    /// 内容无法写入 MP4。可保留分片改存本地 HLS，网页视频可改用 MKV。
     Mp4Unsupported,
     /// 来源用了不支持的特性或形式：DRM 等加密、只有关键帧的轨、增量更新的播放列表、不是 HLS；网页视频的播放列表、
     /// 直播、没有能下的格式
@@ -225,19 +234,38 @@ pub enum FailureKind {
     Other,
 }
 
+fn web_merge(reason: &MergeUnsupported) -> FailureKind {
+    use hs_m3u8_core::remux::Container;
+    match reason {
+        MergeUnsupported::Codec {
+            container: Container::Mp4,
+            ..
+        }
+        | MergeUnsupported::Mp3SampleRate { .. }
+        | MergeUnsupported::SubtitleTooLong { .. }
+        | MergeUnsupported::Eac3ShortFrames { .. }
+        | MergeUnsupported::Eac3Substreams { .. } => FailureKind::Mp4Unsupported,
+        _ => FailureKind::Unsupported,
+    }
+}
+
 impl FailureKind {
     pub fn of(error: &CoreError) -> FailureKind {
+        Self::classify(error, |_| FailureKind::Mp4Unsupported)
+    }
+
+    fn classify(error: &CoreError, merge: fn(&MergeUnsupported) -> FailureKind) -> FailureKind {
         if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
             return FailureKind::of_plugin(plugin);
         }
         match error {
             CoreError::Http { kind, .. } => FailureKind::of_http(kind),
             CoreError::Segment { cause, .. } | CoreError::Key { cause, .. } => {
-                FailureKind::of(cause)
+                Self::classify(cause, merge)
             }
-            CoreError::Cleanup { failure, .. } => FailureKind::of(failure),
+            CoreError::Cleanup { failure, .. } => Self::classify(failure, merge),
             // 调接口（网盘）没拿到完整的响应：按原因
-            CoreError::Call { cause, .. } => FailureKind::of(cause),
+            CoreError::Call { cause, .. } => Self::classify(cause, merge),
             CoreError::LiveStalled { cause, .. } => match cause {
                 // 刷新或下载一直被服务器拒绝时按状态码
                 StallReason::RefreshFailed(RefreshReason::Http(failure))
@@ -281,7 +309,7 @@ impl FailureKind {
             | CoreError::KeyLength { .. }
             | CoreError::Integrity { .. } => FailureKind::Malformed,
             CoreError::Unsupported(unsupported) => match unsupported {
-                Unsupported::Merge(_) => FailureKind::Mp4Unsupported,
+                Unsupported::Merge(reason) => merge(reason),
                 Unsupported::EmptyPlaylist(_)
                 | Unsupported::NoTargetDuration(_)
                 | Unsupported::Encryption { .. }
@@ -356,11 +384,11 @@ impl FailureKind {
         }
     }
 
-    /// 合并（写 MP4、核对能否合并）时的错误。
+    /// 合并完整文件时，核心将容器限制也放在 Remux 错误中。
     fn of_remux(error: &RemuxError) -> FailureKind {
         match error {
             RemuxError::Io { .. } | RemuxError::OpenOutput { .. } => FailureKind::Disk,
-            RemuxError::Unsupported(_) => FailureKind::Mp4Unsupported,
+            RemuxError::Unsupported(reason) => web_merge(reason),
             RemuxError::Cancelled => FailureKind::Other,
             RemuxError::Subtitle { .. } | RemuxError::EmptyClip | RemuxError::ClipBeyondEnd { .. }
             | RemuxError::NoGroups

@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hs_m3u8_core::remux::{FileInput, Streams, WriteProgress};
+use hs_m3u8_core::remux::{Container as Mux, FileInput, Streams, WriteProgress};
 use hs_m3u8_core::{
-    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, Proxy, Source, Url,
+    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, MergedFile,
+    OutputOptions, Proxy, Source, Target, Url,
 };
 use solen_plugin::{
     Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
@@ -86,7 +87,7 @@ impl Stop {
         }
         match error {
             hs_m3u8_core::Error::Cancelled => Stop::Paused,
-            error => Stop::Failed(Failure::of(error)),
+            error => Stop::Failed(Failure::of_web(error)),
         }
     }
 
@@ -150,6 +151,16 @@ fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
             streams: Streams::All,
         }],
         (None, None) => unreachable!("存储的约束保证视频与音频至少有一个"),
+    }
+}
+
+impl Container {
+    /// 分轨与合并使用相同容器，改用 MKV 后可直接重试未写出的 HLS 分轨。
+    fn mux(self) -> Mux {
+        match self {
+            Container::Matroska => Mux::Matroska,
+            Container::Mp4 | Container::Original => Mux::Mp4,
+        }
     }
 }
 
@@ -596,7 +607,10 @@ impl Shared {
                     if let Some(guard) = &hook_guard {
                         source.hooks = guard.hooks.clone();
                     }
-                    let mut output = crate::OutputSpec::Mp4(file.to_path_buf()).options();
+                    let mut output = OutputOptions::new(Target::File(MergedFile {
+                        path: file.to_path_buf(),
+                        container: ctx.spec.container.mux(),
+                    }));
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
                     request.live = None;
@@ -666,7 +680,7 @@ impl Shared {
         }
     }
 
-    /// HLS 引擎下一路（点播），写成 MP4。
+    /// HLS 点播的一路，回调在任务结束后关闭。
     async fn fetch_hls(
         &self,
         request: JobRequest,
@@ -724,10 +738,6 @@ impl Shared {
         files: &[PathBuf],
         merged: &Path,
     ) -> Result<Option<(u32, u32)>, Stop> {
-        let container = match ctx.spec.container {
-            Container::Matroska => hs_m3u8_core::remux::Container::Matroska,
-            Container::Mp4 | Container::Original => hs_m3u8_core::remux::Container::Mp4,
-        };
         let mut total = 0;
         for file in files {
             total += size_of(file).await?;
@@ -763,7 +773,7 @@ impl Shared {
         let report = match hs_m3u8_core::merge_files(
             inputs,
             merged.to_path_buf(),
-            container,
+            ctx.spec.container.mux(),
             None,
             ctx.cancel.child_token(),
             progress,

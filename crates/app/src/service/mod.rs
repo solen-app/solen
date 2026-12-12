@@ -1180,7 +1180,7 @@ impl Handle {
             };
             spec.output = OutputSpec::Hls(hls);
             store::set_output(tx, id, &spec.output)?;
-            Ok(task)
+            clear_mp4_failure(tx, task)
         })
     }
 
@@ -1203,8 +1203,8 @@ impl Handle {
             }
             spec.container = crate::web::Container::Matroska;
             spec.path = spec.path.with_extension("mkv");
-            store::set_web_output(tx, id, spec.container, &spec.path)?;
-            Ok(task)
+            task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
+            clear_mp4_failure(tx, task)
         })
     }
 
@@ -3001,6 +3001,15 @@ fn finished_result(output: &Output, declared: Duration) -> Finished {
             .map(|(_, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
     }
+}
+
+/// 切换输出和继续下载是两个独立操作。切换后 MP4 封装失败的任务可直接继续，其他失败原因仍然有效。
+fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error> {
+    if matches!(&task.status, Status::Failed(f) if f.kind == crate::FailureKind::Mp4Unsupported) {
+        task.status = Status::Paused;
+        store::set_status(tx, task.id, &task.status)?;
+    }
+    Ok(task)
 }
 
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {
