@@ -24,8 +24,8 @@ const CHOICE_HEIGHT: f32 = 44.;
 /// 要走的是什么。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Leave {
-    /// 关主窗口；`back` 为关掉后怎么回到窗口（写进说明），有路回来时才能在后台继续
-    Window { back: Option<&'static str> },
+    /// 有路回到窗口时可以在后台继续。
+    Window,
     /// 退出应用
     App,
 }
@@ -52,12 +52,126 @@ enum After {
 
 /// 正在问的。
 pub(super) struct Question {
-    title: String,
-    detail: String,
-    /// 第一项为默认的，回车即它；另有「取消」，Esc 即它
-    choices: Vec<(&'static str, Choice)>,
+    prompt: Prompt,
     /// 问之前的焦点：不退出时回到那里
     before: Option<FocusHandle>,
+}
+
+enum Prompt {
+    Unsaved(Box<solen_app::Error>),
+    Busy {
+        background: bool,
+        busy: usize,
+        recording: bool,
+        pages: usize,
+    },
+}
+
+impl Prompt {
+    fn choices(&self, cx: &gpui_kit::App) -> Vec<Choice> {
+        let Self::Busy {
+            background,
+            recording,
+            ..
+        } = self
+        else {
+            return vec![Choice::Leave];
+        };
+        let mut choices = Vec::new();
+        if *background && crate::main_window::back(cx).is_some() {
+            choices.push(Choice::Background);
+        }
+        choices.push(Choice::Pause);
+        if *recording {
+            choices.push(Choice::StopRecordings);
+        }
+        choices
+    }
+
+    fn text(&self, cx: &gpui_kit::App) -> (String, String) {
+        match self {
+            Self::Unsaved(error) => {
+                let error = crate::i18n::error(error);
+                (
+                    tr!(
+                        "有任务的状态未能写入存储",
+                        "部分任務狀態未能儲存",
+                        "Some task states could not be saved"
+                    )
+                    .to_owned(),
+                    tr_format!(
+                        "现在退出，这些任务下次打开时显示为已暂停。原因：{error}",
+                        "現在結束，這些任務下次開啟時顯示為已暫停。原因：{error}",
+                        "If you quit now, these tasks will appear paused next time. {error}"
+                    ),
+                )
+            }
+            Self::Busy {
+                background,
+                busy,
+                recording,
+                pages,
+            } => {
+                let mut detail = Vec::new();
+                if *background && let Some(back) = crate::main_window::back(cx) {
+                    detail.push(tr_format!(
+                        "在后台继续时，{back}。",
+                        "在背景繼續時，{back}。",
+                        "While Solen runs in the background, {back}."
+                    ));
+                    if *pages > 0 {
+                        detail.push(tr_format!(
+                            "{pages} 个任务需要内置网页，窗口打开后才继续。",
+                            "{pages} 個任務需要內建網頁，視窗開啟後才繼續。",
+                            "Tasks that need an open window will resume when you return ({pages})."
+                        ));
+                    }
+                }
+                detail.push(
+                    tr!(
+                        "暂停的任务下次打开后可以继续。",
+                        "暫停的任務下次開啟後可以繼續。",
+                        "Resume paused tasks when you reopen Solen."
+                    )
+                    .to_owned(),
+                );
+                if *recording {
+                    detail.push(
+                        tr!(
+                            "录制暂停期间的直播内容无法补录。",
+                            "錄製暫停期間的直播內容無法補錄。",
+                            "Live content missed while paused cannot be recovered."
+                        )
+                        .to_owned(),
+                    );
+                }
+                (
+                    tr_format!(
+                        "还有 {busy} 个任务未停止",
+                        "還有 {busy} 個任務未停止",
+                        "Still active · {busy}"
+                    ),
+                    detail.join(tr!("", "", " ")),
+                )
+            }
+        }
+    }
+}
+
+impl Choice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Leave => tr!("仍然退出", "仍然結束", "Quit anyway"),
+            Self::Background => tr!("在后台继续", "在背景繼續", "Keep running in background"),
+            Self::Pause => tr!("全部暂停并退出", "全部暫停並結束", "Pause all and quit"),
+            Self::StopRecordings => tr!(
+                "停止录制、写出后退出",
+                "停止錄製、輸出後結束",
+                "Save recordings and quit"
+            ),
+            Self::Cancel => tr!("取消", "取消", "Cancel"),
+        }
+    }
 }
 
 impl Shell {
@@ -70,101 +184,44 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match departure {
-            Departure::Now => true,
+        let (asked, prompt) = match departure {
+            Departure::Now => return true,
             Departure::Underway => {
                 if leave == Leave::App {
                     self.tasks
                         .update(cx, |tasks, _| tasks.request_quit_while_asking());
                 }
-                false
+                return false;
             }
-            Departure::Unsaved(error) => {
-                // 没有要等的任务时关窗即退出应用
-                self.ask(
-                    Asked::App,
-                    "有任务的状态未能写入存储".to_owned(),
-                    format!("现在退出，这些任务下次打开时显示为已暂停。原因：{error}"),
-                    vec![("仍然退出", Choice::Leave)],
-                    window,
-                    cx,
-                );
-                false
-            }
+            Departure::Unsaved(error) => (Asked::App, Prompt::Unsaved(Box::new(error))),
             Departure::Busy { busy, recording } => {
-                self.ask_busy(leave, busy, recording, window, cx);
-                false
+                let asked = match leave {
+                    Leave::App => Asked::App,
+                    Leave::Window => Asked::Window {
+                        quit_requested: false,
+                    },
+                };
+                let background = leave == Leave::Window;
+                let pages = self
+                    .tasks
+                    .read(cx)
+                    .rows()
+                    .iter()
+                    .filter(|row| needs_window(row))
+                    .count();
+                (
+                    asked,
+                    Prompt::Busy {
+                        busy,
+                        recording,
+                        background,
+                        pages,
+                    },
+                )
             }
-        }
-    }
-
-    /// 还有 `busy` 个任务没停下（`recording` 为有在录的直播）：问在后台继续（关窗且有路回来时）、全部暂停或停止
-    /// 录制并写出后退出。
-    fn ask_busy(
-        &mut self,
-        leave: Leave,
-        busy: usize,
-        recording: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // 能撤回的（在后台继续、暂停）在前
-        let back = match leave {
-            Leave::Window { back } => back,
-            Leave::App => None,
         };
-        let mut choices = Vec::new();
-        let mut detail = Vec::new();
-        if let Some(back) = back {
-            choices.push(("在后台继续", Choice::Background));
-            detail.push(format!("在后台继续时，{back}。"));
-            let pages = self
-                .tasks
-                .read(cx)
-                .rows()
-                .iter()
-                .filter(|row| needs_window(row))
-                .count();
-            if pages > 0 {
-                detail.push(format!("{pages} 个任务需要内置网页，窗口打开后才继续。"));
-            }
-        }
-        choices.push(("全部暂停并退出", Choice::Pause));
-        detail.push("暂停的任务下次打开后可以继续。".to_owned());
-        if recording {
-            choices.push(("停止录制、写出后退出", Choice::StopRecordings));
-            detail.push("录制暂停期间的直播内容无法补录。".to_owned());
-        }
-        let asked = match leave {
-            Leave::App => Asked::App,
-            Leave::Window { .. } => Asked::Window {
-                quit_requested: false,
-            },
-        };
-        self.ask(
-            asked,
-            format!("还有 {busy} 个任务未停止"),
-            detail.concat(),
-            choices,
-            window,
-            cx,
-        );
-    }
-
-    /// 盖上面板问；面板开着时焦点在它上面。
-    fn ask(
-        &mut self,
-        asked: Asked,
-        title: String,
-        detail: String,
-        choices: Vec<(&'static str, Choice)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         self.question = Some(Question {
-            title,
-            detail,
-            choices,
+            prompt,
             before: window.focused(cx),
         });
         self.question_focus.focus(window, cx);
@@ -173,16 +230,14 @@ impl Shell {
             cx.notify();
         });
         cx.notify();
+        false
     }
 
     /// 选默认的一项。
     pub(super) fn answer_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, choice)) = self
-            .question
-            .as_ref()
-            .and_then(|question| question.choices.first())
-        {
-            self.answer(*choice, window, cx);
+        if let Some(question) = &self.question {
+            let choice = question.prompt.choices(cx)[0];
+            self.answer(choice, window, cx);
         }
     }
 
@@ -231,11 +286,14 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let question = self.question.as_ref()?;
+        let (title, detail) = question.prompt.text(cx);
         let choices = question
-            .choices
-            .iter()
+            .prompt
+            .choices(cx)
+            .into_iter()
             .enumerate()
-            .map(|(index, &(label, choice))| {
+            .map(|(index, choice)| {
+                let label = choice.label();
                 let button = if index == 0 {
                     Button::new(("leave", index), label, Kind::Primary).size(Size::Large)
                 } else {
@@ -259,18 +317,20 @@ impl Shell {
                 div()
                     .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(question.title.clone()),
+                    .child(title),
             )
-            .child(widgets::note(question.detail.clone(), false).line_height(px(22.)))
+            .child(widgets::note(detail, false).line_height(px(22.)))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.))
                     .children(choices)
-                    .child(Button::new("leave-cancel", "取消", Kind::Text).on_click(
-                        cx.listener(|this, _, window, cx| this.cancel_leaving(window, cx)),
-                    )),
+                    .child(
+                        Button::new("leave-cancel", Choice::Cancel.label(), Kind::Text).on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_leaving(window, cx)),
+                        ),
+                    ),
             );
         Some(
             div()

@@ -116,7 +116,10 @@ pub fn parse(input: &str) -> Vec<Block> {
 pub fn render(input: &str) -> Div {
     let blocks = parse(input);
     if blocks.is_empty() {
-        return widgets::note("暂无说明内容", false);
+        return widgets::note(
+            tr!("暂无说明内容", "暫無說明內容", "No documentation available"),
+            false,
+        );
     }
     div()
         .flex()

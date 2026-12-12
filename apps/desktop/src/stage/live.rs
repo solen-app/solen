@@ -18,26 +18,30 @@ pub(super) fn scene(row: &Row, _around: &Around<'_>) -> Scene {
     };
     let size = format::bytes(amount.bytes);
     let line = match clock::day(row.task.created_at) {
-        Some(at) => format!("{at} 开始 · {size}"),
+        Some(at) => tr_format!(
+            "{at} 开始 · {size}",
+            "{at} 開始 · {size}",
+            "Started {at} · {size}"
+        ),
         None => size,
     };
     let bitrate = if rate > 0. {
         let (number, unit) = stats::split(format::bitrate((rate * 8.) as u64));
-        Stat::new("码率", number).unit(unit)
+        Stat::new(tr!("码率", "碼率", "Bitrate"), number).unit(unit)
     } else {
-        Stat::new("码率", "—")
+        Stat::new(tr!("码率", "碼率", "Bitrate"), "—")
     };
     Scene {
         stats: vec![
             bitrate,
-            stats::bytes("已录", amount.bytes),
-            stats::count("分片", amount.done, None),
+            stats::bytes(tr!("已录", "已錄", "Recorded"), amount.bytes),
+            stats::count(tr!("分片", "分片", "Segment"), amount.done, None),
             breaks(row),
         ],
         gaps: Some(row.breaks.this_hour(recorded)),
         ..Scene::new(
             Readout {
-                state: "录制中".into(),
+                state: tr!("录制中", "錄製中", "Recording").into(),
                 tone: theme::live(),
                 big: stopped::time(recorded),
                 line,
@@ -58,10 +62,10 @@ fn breaks(row: &Row) -> Stat {
         .as_ref()
         .is_some_and(|progress| progress.refresh_errors.iter().any(Option::is_some));
     let count = row.breaks.count();
-    let stat = Stat::new("断流", count.to_string());
+    let stat = Stat::new(tr!("断流", "斷流", "Interruptions"), count.to_string());
     match (lost, count) {
-        (true, _) => stat.unit("次 · 正在重连"),
-        (false, 0) => stat.unit("次"),
-        (false, _) => stat.unit("次 · 已接上"),
+        (true, _) => stat.unit(tr!("次 · 正在重连", "次 · 正在重連", " · Reconnecting")),
+        (false, 0) => stat.unit(tr!("次", "次", "")),
+        (false, _) => stat.unit(tr!("次 · 已接上", "次 · 已接上", " · Restored")),
     }
 }

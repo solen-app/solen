@@ -597,6 +597,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         folder,
         proxy,
         theme,
+        language,
         seeding,
         upload_limit,
         torrent_proxy,
@@ -614,6 +615,16 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
     let torrent_proxy = match torrent_proxy {
         None => None,
         Some(address) => Some(address.as_deref().map(url).transpose()?),
+    };
+    let language = match language.as_deref() {
+        None => None,
+        Some("system") => Some(Setting::Language(None)),
+        Some(tag) => Some(Setting::Language(Some(
+            solen_app::Language::from_tag(tag).ok_or_else(|| {
+                Fault::invalid_params("language must be system, zh-Hans, zh-Hant or en")
+                    .with_parameters(json!({"field":"language"}))
+            })?,
+        ))),
     };
     let theme = theme.map(|theme| match theme {
         call::Theme::Eclipse => Theme::Eclipse,
@@ -637,6 +648,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         folder.map(Setting::Folder),
         proxy.map(Setting::Proxy),
         theme.map(Setting::Theme),
+        language,
         seeding.map(Setting::Seeding),
         upload_limit.map(Setting::UploadLimit),
         torrent_proxy.map(Setting::TorrentProxy),

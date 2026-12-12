@@ -12,8 +12,24 @@ use crate::theme;
 
 /// 窗口的根：字体（[`super::SANS`]）里没有的字（中文）落到系统界面字体；数字一律用等宽字形，跳动时不左右晃。
 pub fn typeset<E: Styled>(mut root: E) -> E {
+    #[cfg(target_os = "macos")]
+    let (sc, tc) = ("PingFang SC", "PingFang TC");
+    #[cfg(target_os = "windows")]
+    let (sc, tc) = ("Microsoft YaHei UI", "Microsoft JhengHei UI");
+    #[cfg(target_os = "linux")]
+    let (sc, tc) = ("Noto Sans CJK SC", "Noto Sans CJK TC");
+    let mut fonts = [
+        sc,
+        tc,
+        ".SystemUIFont",
+        "Noto Sans CJK JP",
+        "Noto Sans CJK KR",
+    ];
+    if crate::i18n::current() == solen_app::Language::Hant {
+        fonts.swap(0, 1);
+    }
     root.text_style().font_fallbacks =
-        Some(FontFallbacks::from_fonts(vec![".SystemUIFont".to_owned()]));
+        Some(FontFallbacks::from_fonts(fonts.map(str::to_owned).into()));
     root.font_family(super::SANS)
         .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
 }
@@ -47,7 +63,7 @@ pub fn copy_link(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.text_color(theme::ink()))
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
-        .child("复制")
+        .child(tr!("复制", "複製", "Copy"))
 }
 
 /// 实心的小圆点，`size` 为直径。

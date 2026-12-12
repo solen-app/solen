@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+Categories={{categories}}
+Exec={{exec}} {{exec_arg}}
+Icon={{icon}}
+Terminal=false
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}
+GenericName=Download Manager
+GenericName[zh]=下载管理器
+GenericName[zh_CN]=下载管理器
+GenericName[zh_SG]=下载管理器
+GenericName[zh_TW]=下載管理員
+GenericName[zh_HK]=下載管理員
+GenericName[zh_MO]=下載管理員
+Comment=Download files, torrents and streaming media
+Comment[zh]=下载文件、种子和流媒体
+Comment[zh_CN]=下载文件、种子和流媒体
+Comment[zh_SG]=下载文件、种子和流媒体
+Comment[zh_TW]=下載檔案、種子與串流媒體
+Comment[zh_HK]=下載檔案、種子與串流媒體
+Comment[zh_MO]=下載檔案、種子與串流媒體

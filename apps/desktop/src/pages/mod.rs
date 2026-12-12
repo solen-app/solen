@@ -129,7 +129,7 @@ impl Page for Remote {
         Box::pin(async {
             answer
                 .await
-                .unwrap_or_else(|_| Err("网页已关闭".to_owned()))
+                .unwrap_or_else(|_| Err(tr!("网页已关闭", "網頁已關閉", "Page closed").to_owned()))
         })
     }
 }

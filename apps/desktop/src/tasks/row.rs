@@ -140,17 +140,16 @@ impl Row {
         let mut signals = Vec::new();
         signals::push(
             &mut signals,
-            at,
+            Some(at),
             Level::Info,
-            format!("新建 · 保存为 {file_name}"),
+            signals::Message::Added(file_name.clone()),
         );
-        // 打开应用时就已失败的：完整的错误只在存储里，补进信号
         if let Status::Failed(failure) = &task.status {
             signals::push(
                 &mut signals,
-                "上次".to_owned(),
+                None,
                 Level::Error,
-                failure.message.clone(),
+                signals::Message::Raw(failure.message.clone()),
             );
         }
         Row {
@@ -197,9 +196,9 @@ impl Row {
         self.task = task;
     }
 
-    pub fn signal(&mut self, level: Level, text: String) {
+    pub fn signal(&mut self, level: Level, message: signals::Message) {
         let at = crate::clock::now("%H:%M:%S");
-        signals::push(&mut self.signals, at, level, text);
+        signals::push(&mut self.signals, Some(at), level, message);
     }
 
     /// 定下的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
@@ -541,26 +540,30 @@ pub fn folder(spec: &TaskSpec) -> PathBuf {
     }
 }
 
-/// 存成了什么：HLS 为输出的种类，文件任务为「文件」，BT 任务为「BT」，云离线任务为「PikPak 云离线」，网页视频为
-/// 「网页视频」。
-pub fn saved_as(spec: &TaskSpec) -> &'static str {
-    match &spec.kind {
-        Kind::Hls(hls) => match hls.output {
-            OutputSpec::Mp4(_) => "MP4",
-            OutputSpec::Hls(_) => "本地 HLS",
-            OutputSpec::Both { .. } => "MP4 与本地 HLS",
-        },
-        Kind::Pending(_) => "待确定",
-        Kind::File(_) => "文件",
-        Kind::Torrent(_) => "BT",
-        Kind::Cloud(_) => "PikPak 云离线",
-        Kind::Web(_) => "网页视频",
-    }
+pub(crate) fn hls_summary(output: &OutputSpec, result: &Finished) -> String {
+    let label = match output {
+        OutputSpec::Mp4(_) => "MP4",
+        OutputSpec::Hls(_) => tr!("本地 HLS", "本地 HLS", "Local HLS"),
+        OutputSpec::Both { .. } => tr!("MP4 与本地 HLS", "MP4 與本地 HLS", "MP4 and local HLS"),
+    };
+    summary(label, result)
 }
 
 /// 完成时的说明：存成了什么、视频的宽高与大小（`MP4 · 1920×1080 · 1.4 GB`）。
 pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
-    let mut parts = vec![saved_as(spec).to_owned()];
+    let label = match &spec.kind {
+        Kind::Hls(hls) => return hls_summary(&hls.output, result),
+        Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
+        Kind::File(_) => tr!("文件", "檔案", "File"),
+        Kind::Torrent(_) => "BT",
+        Kind::Cloud(_) => tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download"),
+        Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
+    };
+    summary(label, result)
+}
+
+fn summary(label: &str, result: &Finished) -> String {
+    let mut parts = vec![label.to_owned()];
     if let Some((width, height)) = result.resolution {
         parts.push(format!("{width}×{height}"));
     }

@@ -54,7 +54,13 @@ impl EventEmitter<PasteEvent> for PasteBar {}
 impl PasteBar {
     pub fn new(tasks: Entity<Tasks>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("粘贴链接、磁力或 curl 命令，可以一次粘贴多条")
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "粘贴链接、磁力或 curl 命令，可以一次粘贴多条",
+                    "貼上連結、磁力或 curl 指令，可以一次貼上多條",
+                    "Paste links, magnets or cURL"
+                )
+            })
         });
         let typed = cx.subscribe_in(
             &input,
@@ -117,11 +123,21 @@ impl PasteBar {
             let mut lines: Vec<String> = refused
                 .iter()
                 .take(SHOWN_REFUSALS)
-                .map(|refusal| format!("{}：{}", first_line(&refusal.text), refusal.reason))
+                .map(|refusal| {
+                    tr_format!(
+                        "{}：{}",
+                        "{}：{}",
+                        "{} · {}",
+                        first_line(&refusal.text),
+                        refusal.reason
+                    )
+                })
                 .collect();
             if refused.len() > SHOWN_REFUSALS {
-                lines.push(format!(
+                lines.push(tr_format!(
                     "另有 {} 行未能新建",
+                    "另有 {} 行未能新建",
+                    "Additional rejected lines · {}",
                     refused.len() - SHOWN_REFUSALS
                 ));
             }
@@ -180,7 +196,7 @@ impl PasteBar {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开".into()),
+            prompt: Some(tr!("打开", "開啟", "Open").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
@@ -189,12 +205,39 @@ impl PasteBar {
                 let path = match result {
                     Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.swap_remove(0),
                     Ok(Ok(_)) => return,
-                    Ok(Err(error)) => return this.refuse(format!("无法打开文件选择：{error}"), cx),
-                    Err(_) => return this.refuse("文件选择没有返回结果".to_owned(), cx),
+                    Ok(Err(error)) => {
+                        return this.refuse(
+                            tr_format!(
+                                "无法打开文件选择：{error}",
+                                "無法開啟檔案選擇：{error}",
+                                "Could not open the file picker. {error}"
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        return this.refuse(
+                            tr!(
+                                "文件选择没有返回结果",
+                                "檔案選擇沒有回傳結果",
+                                "The file picker did not respond"
+                            )
+                            .to_owned(),
+                            cx,
+                        );
+                    }
                 };
                 match Url::from_file_path(&path) {
                     Ok(url) => cx.emit(PasteEvent::Submit(url.to_string())),
-                    Err(()) => this.refuse(format!("不是绝对路径：{}", path.display()), cx),
+                    Err(()) => this.refuse(
+                        tr_format!(
+                            "不是绝对路径：{}",
+                            "不是絕對路徑：{}",
+                            "Expected an absolute path. {}",
+                            path.display()
+                        ),
+                        cx,
+                    ),
                 }
             });
         })
@@ -207,7 +250,7 @@ impl PasteBar {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择".into()),
+            prompt: Some(tr!("选择", "選擇", "Choose").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
@@ -219,11 +262,28 @@ impl PasteBar {
                         this.tasks
                             .update(cx, |tasks, cx| tasks.set_folder(folder, cx))
                             .err()
-                            .map(|error| format!("保存目录更改失败：{error}"))
+                            .map(|error| {
+                                tr_format!(
+                                    "保存目录更改失败：{error}",
+                                    "儲存目錄更改失敗：{error}",
+                                    "Could not change folder. {error}"
+                                )
+                            })
                     }
                     Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(format!("无法打开目录选择：{error}")),
-                    Err(_) => Some("目录选择没有返回结果".to_owned()),
+                    Ok(Err(error)) => Some(tr_format!(
+                        "无法打开目录选择：{error}",
+                        "無法開啟目錄選擇：{error}",
+                        "Could not open the folder picker. {error}"
+                    )),
+                    Err(_) => Some(
+                        tr!(
+                            "目录选择没有返回结果",
+                            "目錄選擇沒有回傳結果",
+                            "The folder picker did not respond"
+                        )
+                        .to_owned(),
+                    ),
                 };
                 if let Some(problem) = problem {
                     this.refuse(problem, cx);
@@ -296,9 +356,13 @@ impl Render for PasteBar {
                     .on_click(cx.listener(|this, _, window, cx| this.change_folder(window, cx))),
             )
             .child(
-                Button::new("open-torrent", "种子文件", Kind::Text)
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_torrent(window, cx))),
+                Button::new(
+                    "open-torrent",
+                    tr!("种子文件", "種子檔案", "Torrent file"),
+                    Kind::Text,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, window, cx| this.open_torrent(window, cx))),
             )
             .child(widgets::kbd(PASTE_KEY));
         div()

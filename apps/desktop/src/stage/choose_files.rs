@@ -46,15 +46,16 @@ pub(super) fn scene(
     let mut groups = Vec::new();
     if pikpak {
         groups.push(Group {
-            caption: "下载方式",
+            caption: tr!("下载方式", "下載方式", "Method"),
             body: GroupBody::Chips(vec![
                 Chip {
-                    label: "本机 BT".to_owned(),
+                    label: tr!("本机 BT", "本機 BT", "Local BT").to_owned(),
                     selected: !cloud,
                     pick: Pick::Cloud(false),
                 },
                 Chip {
-                    label: "PikPak 云离线".to_owned(),
+                    label: tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download")
+                        .to_owned(),
                     selected: cloud,
                     pick: Pick::Cloud(true),
                 },
@@ -64,25 +65,38 @@ pub(super) fn scene(
     groups.push(choose::folder(picks, around));
     let start = if cloud {
         Act::Start {
-            label: "交给 PikPak 云离线".to_owned(),
+            label: tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak").to_owned(),
             detail: None,
             ready: true,
         }
     } else {
         Act::Start {
-            label: format!("开始下载 · {count} 个文件"),
+            label: tr_format!(
+                "开始下载 · {count} 个文件",
+                "開始下載 · {count} 個檔案",
+                "Download · Files {count}"
+            ),
             detail: Some(format::bytes(bytes)),
             ready: count > 0,
         }
     };
     let mut scene = choose::waiting(
         Readout {
-            state: "选择文件".into(),
+            state: tr!("选择文件", "選擇檔案", "Choose files").into(),
             tone: tone(),
             big: Big::bytes(bytes),
-            line: format!("{} 个文件中已选 {count} 个", info.files.len()),
+            line: tr_format!(
+                "{} 个文件中已选 {count} 个",
+                "{} 個檔案中已選 {count} 個",
+                "{count} of {} files selected",
+                info.files.len()
+            ),
         },
-        steps::waiting(row, Ask::Files, &["下载", "做种"]),
+        steps::waiting(
+            row,
+            Ask::Files,
+            &[tr!("下载", "下載", "Download"), tr!("做种", "做種", "Seed")],
+        ),
         Some(Choosing {
             options: Options::Files(items),
             groups,
@@ -90,9 +104,11 @@ pub(super) fn scene(
         vec![DISCARD, start],
     );
     if cloud {
-        scene
-            .notes
-            .push(Note::plain("云离线下载整个种子，不按所选文件"));
+        scene.notes.push(Note::plain(tr!(
+            "云离线下载整个种子，不按所选文件",
+            "雲離線下載整個種子，不按所選檔案",
+            "Cloud downloads include the entire torrent regardless of selection."
+        )));
     }
     scene.disc = DiscAt::Aside;
     scene

@@ -37,22 +37,32 @@ fn line(row: &Row, index: usize, file: &CloudFile, progress: Option<&CloudProgre
     let now = match progress {
         Some(CloudProgress::Fetching {
             index: at, file, ..
-        }) if *at == index => Some(format!("取回中 · {}", percent(file.bytes))),
+        }) if *at == index => Some(tr_format!(
+            "取回中 · {}",
+            "取回中 · {}",
+            "Fetching · {}",
+            percent(file.bytes)
+        )),
         Some(CloudProgress::Verifying {
             index: at, checked, ..
-        }) if *at == index => Some(format!("校验中 · {}", percent(*checked))),
+        }) if *at == index => Some(tr_format!(
+            "校验中 · {}",
+            "驗證中 · {}",
+            "Verifying · {}",
+            percent(*checked)
+        )),
         _ => None,
     };
     let active = now.is_some();
     let state = now.unwrap_or_else(|| {
         if file.done {
-            "已校验"
+            tr!("已校验", "已驗證", "Verified")
         } else if file.skipped {
-            "已从网盘删除"
+            tr!("已从网盘删除", "已從雲端硬碟刪除", "Removed from cloud")
         } else if file.fetched {
-            "待校验"
+            tr!("待校验", "待驗證", "Awaiting verification")
         } else {
-            "等待"
+            tr!("等待", "等待", "Waiting")
         }
         .to_owned()
     });

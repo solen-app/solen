@@ -90,7 +90,14 @@ impl Control {
         control.update(cx, |control, cx| {
             if let Err(error) = control.open(port, cx) {
                 control.tasks.update(cx, |tasks, cx| {
-                    tasks.tell(format!("外部控制未能开启：{error}"), cx);
+                    tasks.tell(
+                        tr_format!(
+                            "外部控制未能开启：{error}",
+                            "外部控制未能開啟：{error}",
+                            "Could not start external control. {error}"
+                        ),
+                        cx,
+                    );
                 });
             }
         });
@@ -103,12 +110,18 @@ impl Control {
 
     fn open(&mut self, port: Option<u16>, cx: &mut Context<Self>) -> Result<(), String> {
         // 上次异常退出留下的，里面的端口已连不上
-        solen_control::forget(&self.file)
-            .map_err(|error| format!("无法删除 {}：{error}", self.file.display()))?;
+        solen_control::forget(&self.file).map_err(|error| {
+            tr_format!(
+                "无法删除 {}：{error}",
+                "無法刪除 {}：{error}",
+                "Could not delete {}. {error}",
+                self.file.display()
+            )
+        })?;
         let settings = self
             .service(cx)
             .settings()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::i18n::error(&error))?;
         let port = match port {
             Some(port) => port,
             None if settings.control_enabled => settings.control_port.get(),
@@ -125,7 +138,10 @@ impl Control {
     /// 存着的令牌；还没有时生成一个存进去。
     fn token(&self, cx: &App) -> Result<String, String> {
         let service = self.service(cx);
-        match service.control_token().map_err(|error| error.to_string())? {
+        match service
+            .control_token()
+            .map_err(|error| crate::i18n::error(&error))?
+        {
             Some(token) => Ok(token),
             None => self.renew(cx),
         }
@@ -136,7 +152,7 @@ impl Control {
         let token = solen_control::new_token()?;
         self.service(cx)
             .set_control_token(&token)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::i18n::error(&error))?;
         Ok(token)
     }
 
@@ -178,7 +194,11 @@ impl Control {
             return Ok(());
         };
         match before.map(|(port, token)| self.start(port, token, cx)) {
-            Some(Err(again)) => Err(format!("{reason}；也未能恢复：{again}")),
+            Some(Err(again)) => Err(tr_format!(
+                "{reason}；也未能恢复：{again}",
+                "{reason}；也未能恢復：{again}",
+                "{reason}. Recovery also failed. {again}"
+            )),
             Some(Ok(())) | None => Err(reason),
         }
     }
@@ -201,7 +221,9 @@ impl Control {
     /// 开或关，成了才存进设置。
     pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let service = self.service(cx);
-        let settings = service.settings().map_err(|error| error.to_string())?;
+        let settings = service
+            .settings()
+            .map_err(|error| crate::i18n::error(&error))?;
         if !self.by_argument {
             if !enabled {
                 self.running = None;
@@ -213,7 +235,7 @@ impl Control {
         cx.notify();
         service
             .set_control_enabled(enabled)
-            .map_err(|error| error.to_string())
+            .map_err(|error| crate::i18n::error(&error))
     }
 
     /// 换端口，开着时换成了才存进设置。
@@ -227,7 +249,7 @@ impl Control {
         }
         self.service(cx)
             .set_control_port(port)
-            .map_err(|error| error.to_string())
+            .map_err(|error| crate::i18n::error(&error))
     }
 
     /// 换一个令牌：旧的不再能用，连着的程序断开。

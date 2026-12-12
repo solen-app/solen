@@ -3183,7 +3183,7 @@ if __name__ == "__main__":
     // 6. 默认仓库不可移除；重开 Service 后第三方仓库列表持久化；移除第三方仓库不影响已装插件运行
     assert!(matches!(
         service.remove_plugin_repo("solen-app/plugins"),
-        Err(Error::InvalidInput(_))
+        Err(Error::Repository(solen_app::RepositoryError::Builtin))
     ));
     service.close().unwrap();
     drop(events);

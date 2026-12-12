@@ -13,6 +13,8 @@ pub struct Settings {
     /// 探测与开始任务时请求经的代理；任务开始后不随设置改变，暂停再继续后才换
     pub proxy: Proxy,
     pub theme: Theme,
+    /// None 跟随系统首选语言。
+    pub language: Option<crate::Language>,
     /// BT 任务下完之后做不做种
     pub seeding: Seeding,
     /// 整个 BT 会话的上传限速，字节每秒；None 为不限
@@ -48,6 +50,7 @@ impl Default for Settings {
             folder: None,
             proxy: Proxy::System,
             theme: Theme::Eclipse,
+            language: None,
             seeding: Seeding::default(),
             upload_limit: None,
             check_updates: true,

@@ -17,7 +17,13 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         Kind::Pending(_) => String::new(),
         _ => kept.line,
     };
-    let state = |text: &'static str| if row.resuming { "正在继续" } else { text };
+    let state = |text: &'static str| {
+        if row.resuming {
+            tr!("正在继续", "正在繼續", "Resuming")
+        } else {
+            text
+        }
+    };
     let share = kept.share.unwrap_or(0.);
     let mut notes = kept.note.map(Note::warn).into_iter().collect::<Vec<_>>();
     let (readout, mode, step, trouble) = match &row.task.status {
@@ -25,7 +31,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             let text = format::failure(failure.kind);
             (
                 Readout {
-                    state: state("需要处理").into(),
+                    state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
                     tone: theme::warn(),
                     big: Big::Phrase(text.short.clone()),
                     line,
@@ -38,12 +44,18 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             )
         }
         Status::DiscardUnfinished => {
-            notes.push(Note::warn("部分文件没有删除，原因见提示。处理后再放弃一次"));
+            notes.push(Note::warn(tr!(
+                "部分文件没有删除，原因见提示。处理后再放弃一次",
+                "部分檔案沒有刪除，原因見提示。處理後再放棄一次",
+                "Some files remain. Check the notice, resolve the issue and discard again."
+            )));
             (
                 Readout {
-                    state: "需要处理".into(),
+                    state: tr!("需要处理", "需要處理", "Needs attention").into(),
                     tone: theme::warn(),
-                    big: Big::Phrase("放弃未完成".to_owned()),
+                    big: Big::Phrase(
+                        tr!("放弃未完成", "放棄未完成", "Discard incomplete").to_owned(),
+                    ),
                     line: String::new(),
                 },
                 Mode::Failed { progress: None },
@@ -53,7 +65,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         }
         _ => (
             Readout {
-                state: state("已暂停").into(),
+                state: state(tr!("已暂停", "已暫停", "Paused")).into(),
                 tone: theme::ink_2(),
                 big: kept.big,
                 line,
@@ -87,20 +99,32 @@ fn trouble(
 ) -> Trouble {
     let advice = match (&row.task.spec.kind, failure.kind) {
         (Kind::Web(web), FailureKind::Mp4Unsupported) => match web.container {
-            Container::Original => Some("放弃后重新粘贴网页，选择其他画质"),
-            Container::Mp4 => Some("可以改用 MKV，已下载的内容保留"),
+            Container::Original => Some(tr!(
+                "放弃后重新粘贴网页，选择其他画质",
+                "放棄後重新貼上網頁，選擇其他畫質",
+                "Discard the task, paste the URL again and choose a different quality."
+            )),
+            Container::Mp4 => Some(tr!(
+                "可以改用 MKV，已下载的内容保留",
+                "可以改用 MKV，已下載的內容保留",
+                "Switch to MKV and keep your downloaded data."
+            )),
             Container::Matroska => None,
         },
-        (Kind::Web(_), FailureKind::WebLogin) => Some(
+        (Kind::Web(_), FailureKind::WebLogin) => Some(tr!(
             "在网页中登录后自动继续；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
-        ),
-        (Kind::Pending(_), FailureKind::WebLogin) => Some(
+            "在網頁中登入後自動繼續；也可以把 Cookie 加入請求標頭，或在外掛設定中選擇已登入的瀏覽器",
+            "Sign in on the page to resume automatically. You can also add a Cookie header or select a signed-in browser in plugin settings."
+        )),
+        (Kind::Pending(_), FailureKind::WebLogin) => Some(tr!(
             "重试时会打开网页供登录；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
-        ),
+            "重試時會開啟網頁供登入；也可以把 Cookie 加入請求標頭，或在外掛設定中選擇已登入的瀏覽器",
+            "Retry to open the sign-in page. You can also add a Cookie header or select a signed-in browser in plugin settings."
+        )),
         _ => text.advice,
     };
     let plugin = match (&row.task.spec.kind, failure.kind) {
-        (Kind::Web(web), FailureKind::WebCookies | FailureKind::WebCookiesDenied) => {
+        (Kind::Web(web), FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied) => {
             Some((web.plugin.clone(), true))
         }
         (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
@@ -113,9 +137,67 @@ fn trouble(
     };
     Trouble {
         reason: text.reason,
-        advice: advice.map_or_else(|| failure.message.clone(), str::to_owned),
+        advice: match failure.kind {
+            FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &failure.message),
+            FailureKind::WebCookiesDenied => {
+                cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
+            }
+            _ => advice.map_or_else(|| failure.message.clone(), str::to_owned),
+        },
         cookies: failure.kind == FailureKind::WebCookiesDenied,
         plugin,
+    }
+}
+
+fn cookie_help(reason: solen_app::plugin::CookieReason, raw: &str) -> String {
+    use solen_app::plugin::CookieReason as R;
+    let help = match reason {
+        R::Missing => tr!(
+            "未找到 Cookie，请确认已用所选浏览器打开过网站",
+            "找不到 Cookie，請確認已使用所選瀏覽器開啟過網站",
+            "No cookies found. Open the site in the selected browser."
+        ),
+        R::Denied if cfg!(target_os = "macos") => tr!(
+            "系统未允许 Solen 读取浏览器数据，请检查「系统设置 → 隐私与安全性 → 完全磁盘访问权限」",
+            "系統不允許 Solen 讀取瀏覽器資料，請檢查「系統設定 → 隱私權與安全性 → 完整磁碟存取權」",
+            "Solen cannot read browser data. Check System Settings → Privacy & Security → Full Disk Access."
+        ),
+        R::Denied => tr!(
+            "没有权限读取浏览器的数据目录",
+            "沒有權限讀取瀏覽器的資料目錄",
+            "Access to the browser data folder was denied."
+        ),
+        R::Keychain => tr!(
+            "请在钥匙串提示中允许读取浏览器 Cookie 密钥后重试",
+            "請在鑰匙圈提示中允許讀取瀏覽器 Cookie 密鑰後再試",
+            "Allow access to the browser cookie key in Keychain and retry."
+        ),
+        R::Keyring => tr!(
+            "无法从系统密钥环获取 Cookie 解密密钥",
+            "無法從系統金鑰環取得 Cookie 解密金鑰",
+            "Could not retrieve the cookie decryption key from the system keyring."
+        ),
+        R::Encrypted => tr!(
+            "应用绑定加密限制了 Cookie 读取，请改用 Firefox 或在内置网页中登录",
+            "應用程式繫結加密限制了 Cookie 讀取，請改用 Firefox 或透過內建網頁登入",
+            "App-bound encryption prevents cookie access. Try Firefox or sign in using the built-in browser."
+        ),
+        R::Locked => tr!(
+            "Cookie 数据库正被占用，请关闭浏览器后重试",
+            "Cookie 資料庫使用中，請關閉瀏覽器後再試",
+            "The cookie database is locked. Close the browser and retry."
+        ),
+        R::Stalled => tr!(
+            "读取 Cookie 超时，请检查系统授权窗口或关闭浏览器后重试",
+            "讀取 Cookie 逾時，請檢查系統授權視窗或關閉瀏覽器後再試",
+            "Reading cookies timed out. Check for a permission prompt or close the browser and retry."
+        ),
+        R::Other => return raw.to_owned(),
+    };
+    if raw.is_empty() {
+        help.to_owned()
+    } else {
+        format!("{help} · {raw}")
     }
 }
 
@@ -145,13 +227,20 @@ impl Kept {
 
 /// 读数里停着的速度与剩余。
 fn idle_cells() -> Vec<Stat> {
-    vec![Stat::new("速度", "—"), stats::left_time(None)]
+    vec![
+        Stat::new(tr!("速度", "速度", "Speed"), "—"),
+        stats::left_time(None),
+    ]
 }
 
 fn kept(row: &Row) -> Kept {
     if let Disk::Unreadable(reason) = &row.disk {
         return Kept {
-            note: Some(format!("无法读取已下载的内容：{reason}")),
+            note: Some(tr_format!(
+                "无法读取已下载的内容：{reason}",
+                "無法讀取已下載的內容：{reason}",
+                "Could not read downloaded data. {reason}"
+            )),
             ..Kept::nothing("")
         };
     }
@@ -159,17 +248,36 @@ fn kept(row: &Row) -> Kept {
         Kind::Pending(_) => Kept::nothing(""),
         Kind::Hls(_) => kept_hls(row),
         Kind::File(_) if !row.resumable() => Kept {
-            note: Some("服务器不支持续传，继续时从头下载".to_owned()),
+            note: Some(
+                tr!(
+                    "服务器不支持续传，继续时从头下载",
+                    "伺服器不支援續傳，繼續時從頭下載",
+                    "The server cannot resume. Continuing restarts the download."
+                )
+                .to_owned(),
+            ),
             ..Kept::nothing("")
         },
         Kind::Torrent(_) if matches!(&row.disk, Disk::Torrent(saved) if !saved.trusted) => {
-            Kept::nothing("继续时重新校验")
+            Kept::nothing(tr!(
+                "继续时重新校验",
+                "繼續時重新驗證",
+                "Files will be verified on resume"
+            ))
         }
         Kind::Cloud(cloud) if matches!(&row.disk, Disk::Cloud(files) if files.is_empty()) => {
             Kept::nothing(if cloud.job.is_some() {
-                "PikPak 尚未下载完成"
+                tr!(
+                    "PikPak 尚未下载完成",
+                    "PikPak 尚未下載完成",
+                    "PikPak download incomplete"
+                )
             } else {
-                "尚未提交到 PikPak"
+                tr!(
+                    "尚未提交到 PikPak",
+                    "尚未提交到 PikPak",
+                    "Not yet sent to PikPak"
+                )
             })
         }
         Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => kept_bytes(row),
@@ -180,8 +288,8 @@ fn kept(row: &Row) -> Kept {
 fn kept_bytes(row: &Row) -> Kept {
     let Some(amount) = FileAmount::of(row).filter(|amount| amount.bytes > 0) else {
         return Kept::nothing(match row.disk {
-            Disk::Unread => "正在读取",
-            _ => "还没有下载内容",
+            Disk::Unread => tr!("正在读取", "正在讀取", "Reading"),
+            _ => tr!("还没有下载内容", "還沒有下載內容", "Nothing downloaded yet"),
         });
     };
     let share = amount.fraction();
@@ -190,7 +298,7 @@ fn kept_bytes(row: &Row) -> Kept {
         big: share.map_or_else(|| Big::bytes(amount.bytes), Big::percent),
         line: match amount.total {
             Some(total) => format!("{} / {}", format::bytes(amount.bytes), format::bytes(total)),
-            None => "已下载".to_owned(),
+            None => tr!("已下载", "已下載", "Downloaded").to_owned(),
         },
         note: None,
         cells: idle_cells(),
@@ -200,12 +308,16 @@ fn kept_bytes(row: &Row) -> Kept {
 fn kept_hls(row: &Row) -> Kept {
     let Some(amount) = Amount::of(row).filter(|amount| amount.done > 0) else {
         return Kept::nothing(match row.disk {
-            Disk::Unread => "正在读取",
+            Disk::Unread => tr!("正在读取", "正在讀取", "Reading"),
             // 存储里记着总片数说明下过；macOS 上外接盘卸下与目录被删分不出来
             Disk::Read(None) if row.task.total.is_some() => {
-                "找不到任务目录，磁盘未连接或目录已删除"
+                tr!(
+                    "找不到任务目录，磁盘未连接或目录已删除",
+                    "找不到任務目錄，磁碟未連接或目錄已刪除",
+                    "Task folder missing. The drive may be disconnected or the folder deleted."
+                )
             }
-            _ => "还没有下载内容",
+            _ => tr!("还没有下载内容", "還沒有下載內容", "Nothing downloaded yet"),
         });
     };
     let (done, size) = (amount.done, format::bytes(amount.bytes));
@@ -213,17 +325,17 @@ fn kept_hls(row: &Row) -> Kept {
         return Kept {
             share: None,
             big: time(amount.duration),
-            line: format!("已录 · {size}"),
+            line: tr_format!("已录 · {size}", "已錄 · {size}", "Recorded · {size}"),
             note: None,
             cells: vec![
-                stats::bytes("大小", amount.bytes),
-                stats::count("分片", done, None),
+                stats::bytes(tr!("大小", "大小", "Size"), amount.bytes),
+                stats::count(tr!("分片", "分片", "Segment"), done, None),
             ],
         };
     }
     let total = (amount.total > 0).then_some(amount.total);
     let mut cells = idle_cells();
-    cells.push(stats::count("分片", done, total));
+    cells.push(stats::count(tr!("分片", "分片", "Segment"), done, total));
     Kept {
         share: total.map(|_| amount.fraction()),
         big: if total.is_some() {
@@ -232,8 +344,16 @@ fn kept_hls(row: &Row) -> Kept {
             Big::bytes(amount.bytes)
         },
         line: match total {
-            Some(total) => format!("{done} / {total} 片 · {size}"),
-            None => format!("已下载 {done} 片"),
+            Some(total) => tr_format!(
+                "{done} / {total} 片 · {size}",
+                "{done} / {total} 片 · {size}",
+                "Segments · {done} / {total} · {size}"
+            ),
+            None => tr_format!(
+                "已下载 {done} 片",
+                "已下載 {done} 片",
+                "Segments downloaded · {done}"
+            ),
         },
         note: None,
         cells,

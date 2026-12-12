@@ -212,6 +212,8 @@ pub struct Patch {
     /// `system`、`direct` 或代理地址
     pub proxy: Option<String>,
     pub theme: Option<Theme>,
+    #[serde(default, deserialize_with = "present")]
+    pub language: Option<String>,
     pub seeding: Option<Seeding>,
     /// 字节每秒；null 为不限
     #[serde(default, deserialize_with = "present")]

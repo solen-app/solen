@@ -137,7 +137,14 @@ impl Tab {
                     self.address = url;
                 }
                 Engine::LoadFailed(reason) => self.failed(reason),
-                Engine::Crashed => self.failed("网页进程意外退出".to_owned()),
+                Engine::Crashed => self.failed(
+                    tr!(
+                        "网页进程意外退出",
+                        "網頁程序意外結束",
+                        "The web process quit unexpectedly"
+                    )
+                    .to_owned(),
+                ),
                 Engine::Responded { url, status } => self.judge.responded(url, status),
                 Engine::Completed(status) => {
                     let decided = self.judge.completed(status);
@@ -167,7 +174,13 @@ impl Tab {
         if titled && self.failure.is_none() {
             match self.webview.read(cx).raw().url() {
                 Ok(url) => self.address = url,
-                Err(error) => self.error = Some(format!("无法读取网页地址：{error}")),
+                Err(error) => {
+                    self.error = Some(tr_format!(
+                        "无法读取网页地址：{error}",
+                        "無法讀取網頁位址：{error}",
+                        "Could not read the page URL. {error}"
+                    ))
+                }
             }
         }
         if finished && self.top.is_some() {
@@ -242,7 +255,11 @@ impl Tab {
     pub(super) fn put_on_screen(&mut self, on_screen: bool, cx: &App) {
         self.on_screen = on_screen;
         if !on_screen && let Err(error) = self.webview.read(cx).hide() {
-            self.error = Some(format!("无法收起网页：{error}"));
+            self.error = Some(tr_format!(
+                "无法收起网页：{error}",
+                "無法收起網頁：{error}",
+                "Could not hide the page. {error}"
+            ));
         }
         self.silence(cx);
     }
@@ -250,13 +267,23 @@ impl Tab {
     /// 在屏幕上时放视频与音频，否则由网页引擎暂停（macOS）或静音（Windows、Linux）。
     fn silence(&mut self, cx: &App) {
         if let Err(error) = self.webview.read(cx).silence_media(!self.on_screen) {
-            self.error = Some(format!("无法暂停或恢复网页播放：{error}"));
+            self.error = Some(tr_format!(
+                "无法暂停或恢复网页播放：{error}",
+                "無法暫停或恢復網頁播放：{error}",
+                "Could not pause or resume playback. {error}"
+            ));
         }
     }
 
     pub fn back(&mut self, cx: &App) {
         let done = self.webview.read(cx).raw().go_back();
-        self.error = done.err().map(|error| format!("无法后退：{error}"));
+        self.error = done.err().map(|error| {
+            tr_format!(
+                "无法后退：{error}",
+                "無法後退：{error}",
+                "Could not go back. {error}"
+            )
+        });
     }
 
     /// 刷新；还没显示过任何页面时重新打开。
@@ -268,14 +295,26 @@ impl Tab {
             webview.load_url(self.opened.as_str())
         };
         self.failure = None;
-        self.error = done.err().map(|error| format!("无法刷新：{error}"));
+        self.error = done.err().map(|error| {
+            tr_format!(
+                "无法刷新：{error}",
+                "無法重新整理：{error}",
+                "Could not reload. {error}"
+            )
+        });
     }
 
     /// 用户要处理拦下的那一件：新窗口的地址就在这个网页里打开；下载由调用方另建任务。
     pub fn take_blocked(&mut self, cx: &App) {
         if let Some(Blocked::Popup(url)) = self.blocked.take() {
             let done = self.webview.read(cx).raw().load_url(url.as_str());
-            self.error = done.err().map(|error| format!("无法打开：{error}"));
+            self.error = done.err().map(|error| {
+                tr_format!(
+                    "无法打开：{error}",
+                    "無法開啟：{error}",
+                    "Could not open. {error}"
+                )
+            });
         }
     }
 }

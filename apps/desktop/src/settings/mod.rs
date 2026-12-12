@@ -69,12 +69,12 @@ impl Section {
 
     fn label(self) -> &'static str {
         match self {
-            Section::Download => "下载",
+            Section::Download => tr!("下载", "下載", "Download"),
             Section::Torrent => "BT",
-            Section::Cloud => "网盘",
-            Section::Appearance => "外观",
-            Section::Control => "外部控制",
-            Section::About => "更新与关于",
+            Section::Cloud => tr!("网盘", "雲端硬碟", "Cloud"),
+            Section::Appearance => tr!("外观", "外觀", "Appearance"),
+            Section::Control => tr!("外部控制", "外部控制", "External control"),
+            Section::About => tr!("更新与关于", "更新與關於", "Updates and about"),
         }
     }
 
@@ -120,6 +120,8 @@ pub struct SettingsView {
     proxy_error: Option<String>,
     /// 外观最近一次没存进去的原因
     theme_error: Option<String>,
+    language: Option<solen_app::Language>,
+    language_error: Option<String>,
     /// 存着的做种设置与上传限速
     seeding: Seeding,
     upload_limit: Option<NonZeroU32>,
@@ -247,6 +249,8 @@ impl SettingsView {
             folder_error: None,
             proxy_error: None,
             theme_error: None,
+            language: settings.language,
+            language_error: None,
             seeding: settings.seeding,
             upload_limit: settings.upload_limit,
             seeding_error: None,
@@ -297,6 +301,7 @@ impl SettingsView {
             self.network_report = None;
             self.network_check = None;
         }
+        self.language = settings.language;
         self.seeding = settings.seeding;
         self.upload_limit = settings.upload_limit;
         self.flow.confirm = settings.confirm_before_start;
@@ -333,7 +338,7 @@ impl Render for SettingsView {
                 ]
             }
             Section::Cloud => vec![self.render_pikpak(cx)],
-            Section::Appearance => vec![self.render_theme(cx)],
+            Section::Appearance => vec![self.render_language(cx), self.render_theme(cx)],
             Section::Control => self.render_control(cx),
             Section::About => vec![
                 self.render_updates(cx),
@@ -366,7 +371,11 @@ impl Render for SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(title("设置").px(px(14.)).pb(px(18.)))
+                .child(
+                    title(tr!("设置", "設定", "Settings"))
+                        .px(px(14.))
+                        .pb(px(18.)),
+                )
                 .children(items)
         };
         let head = div()
@@ -383,7 +392,7 @@ impl Render for SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        Button::new("close-settings", "关闭", Kind::Text)
+                        Button::new("close-settings", tr!("关闭", "關閉", "Close"), Kind::Text)
                             .size(Size::Small)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismissed))),
                     )

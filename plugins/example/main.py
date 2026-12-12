@@ -49,8 +49,20 @@ def options(_ctx: Context, req: Mapping[str, object]) -> Mapping[str, object]:
         fail("unsupported", f"未知设置项：{key}")
     return {
         "options": [
-            {"value": "main", "label": "主线路", "enabled": True, "reason": None},
-            {"value": "backup", "label": "备用线路", "enabled": True, "reason": None},
+            {
+                "value": "main",
+                "label": "主线路",
+                "label_i18n": {"zh-Hant": "主線路", "en": "Primary"},
+                "enabled": True,
+                "reason": None,
+            },
+            {
+                "value": "backup",
+                "label": "备用线路",
+                "label_i18n": {"zh-Hant": "備用線路", "en": "Backup"},
+                "enabled": True,
+                "reason": None,
+            },
         ]
     }
 

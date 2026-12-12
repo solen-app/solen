@@ -35,15 +35,15 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
     let start_detail = streams.get(picks.tier).and_then(picked_detail);
     choose::waiting(
         Readout {
-            state: "选择视频流".into(),
+            state: tr!("选择视频流", "選擇影音串流", "Choose stream").into(),
             tone: tone(),
             big: Big::Figure {
                 number: streams.len().to_string(),
-                unit: Some("条".to_owned()),
+                unit: Some(tr!("条", "條", "streams").to_owned()),
             },
-            line: "在网页中找到".to_owned(),
+            line: tr!("在网页中找到", "在網頁中找到", "Found on page").to_owned(),
         },
-        steps::waiting(row, Ask::Stream, &["下载"]),
+        steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
             options: Options::Streams(items),
             groups: Vec::new(),
@@ -54,7 +54,7 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
                 Act::OpenPage,
                 DISCARD,
                 Act::Start {
-                    label: "使用这条".to_owned(),
+                    label: tr!("使用这条", "使用這條", "Use stream").to_owned(),
                     detail: start_detail,
                     ready: picks.stream_usable_in(streams),
                 },
@@ -72,12 +72,12 @@ fn describe_stream(stream: &StreamOption) -> String {
     match &stream.probed {
         Ok(StreamMedia::Hls(probe)) => parts.extend(format::describe(probe)),
         Ok(StreamMedia::File(info)) => {
-            parts.push(
-                info.length
-                    .map_or_else(|| "大小未知".to_owned(), format::bytes),
-            );
+            parts.push(info.length.map_or_else(
+                || tr!("大小未知", "大小未知", "Unknown size").to_owned(),
+                format::bytes,
+            ));
             if !info.accepts_ranges {
-                parts.push("不支持续传".to_owned());
+                parts.push(tr!("不支持续传", "不支援續傳", "Cannot resume").to_owned());
             }
         }
         Err(reason) => parts.push(reason.clone()),
@@ -93,7 +93,11 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
                 .master
                 .as_ref()
                 .map_or(1, |master| master.variants.len());
-            Some(format!("{tiers} 档清晰度"))
+            Some(tr_format!(
+                "{tiers} 档清晰度",
+                "{tiers} 檔解析度",
+                "Quality options · {tiers}"
+            ))
         }
         StreamMedia::File(info) => {
             let mut parts = Vec::new();
@@ -141,7 +145,7 @@ fn file_format_tag(info: &FileInfo) -> String {
     from_mime
         .or_else(|| info.file_name.as_deref().and_then(ext_tag))
         .or_else(|| guess_url_tag(&info.url))
-        .unwrap_or("视频")
+        .unwrap_or(tr!("视频", "影片", "Video"))
         .to_owned()
 }
 

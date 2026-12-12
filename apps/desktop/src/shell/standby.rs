@@ -32,15 +32,21 @@ impl Shell {
         let bar_width = BAR_WIDTH.min(width - 2. * SIDE);
         let tasks = self.tasks.read(cx);
         let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
-            Ok(Proxy::System) => "网络跟随系统".to_owned(),
-            Ok(Proxy::Direct) => "网络直连".to_owned(),
-            Ok(Proxy::Url(_)) => "网络使用指定代理".to_owned(),
-            Err(reason) => format!("无法读取网络设置：{reason}"),
+            Ok(Proxy::System) => tr!("网络跟随系统", "網路跟隨系統", "System proxy").to_owned(),
+            Ok(Proxy::Direct) => tr!("网络直连", "網路直接連線", "Direct connection").to_owned(),
+            Ok(Proxy::Url(_)) => {
+                tr!("网络使用指定代理", "網路使用指定代理", "Custom proxy").to_owned()
+            }
+            Err(reason) => tr_format!(
+                "无法读取网络设置：{reason}",
+                "無法讀取網路設定：{reason}",
+                "Could not read network settings. {reason}"
+            ),
         };
         let pikpak = match &tasks.pikpak().user {
-            Some(Ok(_)) => "PikPak 已登录".to_owned(),
+            Some(Ok(_)) => tr!("PikPak 已登录", "PikPak 已登入", "PikPak signed in").to_owned(),
             Some(Err(reason)) => reason.clone(),
-            None => "PikPak 未登录".to_owned(),
+            None => tr!("PikPak 未登录", "PikPak 未登入", "PikPak signed out").to_owned(),
         };
         let disc = stage::disc(
             point(px(center.0), px(center.1)),
@@ -48,10 +54,17 @@ impl Shell {
             Mode::Standby,
             stage::readout(
                 &Readout {
-                    state: "就绪".into(),
+                    state: tr!("就绪", "就緒", "Ready").into(),
                     tone: theme::accent(),
-                    big: Big::Phrase("粘贴链接开始".to_owned()),
-                    line: "m3u8、有视频的网页、文件、磁力与种子".to_owned(),
+                    big: Big::Phrase(
+                        tr!("粘贴链接开始", "貼上連結開始", "Paste a link").to_owned(),
+                    ),
+                    line: tr!(
+                        "m3u8、有视频的网页、文件、磁力与种子",
+                        "m3u8、有影片的網頁、檔案、磁力與種子",
+                        "HLS, web video, files, magnets and torrents"
+                    )
+                    .to_owned(),
                 },
                 radius,
             ),
@@ -77,8 +90,10 @@ impl Shell {
             .gap(px(22.))
             .text_size(px(12.))
             .text_color(theme::ink_3())
-            .child(format!(
+            .child(tr_format!(
                 "保存到 {}",
+                "儲存到 {}",
+                "Save to {}",
                 format::path(tasks.folder(), self.home.as_deref())
             ))
             .child(network)

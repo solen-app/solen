@@ -23,7 +23,7 @@ pub use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
 pub use crate::manifest::{
     ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadedPlugin,
     Manifest, ManifestError, Op, PROTOCOL_VERSION, Permission, Refuse, RuntimeKind, SettingDef,
-    SettingKind, UnisolatedReason, validate_rel_path,
+    SettingKind, Translations, UnisolatedReason, validate_rel_path,
 };
 pub use crate::protocol::{
     ClaimAnswer, ConnectionFault, Cookie, CookieReason, DownloadBy, DownloadRequest, Entry, Format,

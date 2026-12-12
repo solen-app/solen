@@ -188,7 +188,13 @@ impl PluginsView {
             )
         };
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索插件，或粘贴网址查找支持的插件")
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "搜索插件，或粘贴网址查找支持的插件",
+                    "搜尋外掛，或貼上網址查找支援的外掛",
+                    "Search plugins or paste a URL"
+                )
+            })
         });
         let search_sub = cx.subscribe_in(
             &search,
@@ -220,6 +226,15 @@ impl PluginsView {
                 _ => {}
             },
         );
+        cx.observe_global_in::<crate::i18n::LocaleChanged>(
+            window,
+            |this: &mut Self, window, cx| {
+                if let Some(selected) = this.selected.clone() {
+                    this.sync_settings_for(&selected.id, window, cx);
+                }
+            },
+        )
+        .detach();
         let mut view = PluginsView {
             tasks,
             installed,
@@ -311,7 +326,11 @@ impl PluginsView {
                         .cloned()
                         .map(|repo| RepoIndex {
                             repo,
-                            result: Err(format!("获取插件仓库索引时出错：{join}")),
+                            result: Err(tr_format!(
+                                "获取插件仓库索引时出错：{join}",
+                                "獲取外掛儲存庫索引時出錯：{join}",
+                                "Could not fetch the plugin index. {join}"
+                            )),
                         })
                         .collect(),
                 };
@@ -465,8 +484,11 @@ impl PluginsView {
     /// 插件 `id` 给人看的名字（优先已装清单，其次仓库索引，再次编号）。
     pub(super) fn plugin_name(&self, id: &str) -> String {
         self.installed_info(id)
-            .map(|info| info.name.clone())
-            .or_else(|| self.listing_for(id, None).map(|(_, l)| l.name.clone()))
+            .map(|info| crate::i18n::plugin(&info.name, &info.name_i18n).to_owned())
+            .or_else(|| {
+                self.listing_for(id, None)
+                    .map(|(_, l)| crate::i18n::plugin(&l.name, &l.name_i18n).to_owned())
+            })
             .unwrap_or_else(|| id.to_owned())
     }
 
@@ -488,7 +510,7 @@ impl PluginsView {
                     }
                     let item = PluginItem {
                         id: &info.id,
-                        name: &info.name,
+                        name: crate::i18n::plugin(&info.name, &info.name_i18n),
                         repository: found.map(|(repo, _)| repo),
                         installed: Some(info),
                         installed_elsewhere: false,
@@ -544,7 +566,7 @@ impl PluginsView {
                             let found = self.listing_for_installed(info);
                             items.push(PluginItem {
                                 id: &info.id,
-                                name: &info.name,
+                                name: crate::i18n::plugin(&info.name, &info.name_i18n),
                                 repository: found.map(|(repo, _)| repo),
                                 installed: Some(info),
                                 installed_elsewhere: false,
@@ -559,7 +581,7 @@ impl PluginsView {
                     let found = self.listing_for_installed(info);
                     items.push(PluginItem {
                         id: &info.id,
-                        name: &info.name,
+                        name: crate::i18n::plugin(&info.name, &info.name_i18n),
                         repository: found.map(|(repo, _)| repo),
                         installed: Some(info),
                         installed_elsewhere: false,
@@ -573,7 +595,7 @@ impl PluginsView {
                         let found = self.listing_for_installed(info);
                         items.push(PluginItem {
                             id: &info.id,
-                            name: &info.name,
+                            name: crate::i18n::plugin(&info.name, &info.name_i18n),
                             repository: found.map(|(repo, _)| repo),
                             installed: Some(info),
                             installed_elsewhere: false,
@@ -613,7 +635,10 @@ impl PluginsView {
         };
         PluginItem {
             id: &listing.id,
-            name: installed.map_or(listing.name.as_str(), |i| i.name.as_str()),
+            name: installed.map_or(
+                crate::i18n::plugin(&listing.name, &listing.name_i18n),
+                |i| crate::i18n::plugin(&i.name, &i.name_i18n),
+            ),
             repository: Some(repo),
             installed,
             installed_elsewhere,
@@ -666,8 +691,12 @@ impl PluginsView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(inspection)) => Ok(inspection),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("检查插件信息时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "检查插件信息时出错：{join}",
+                    "檢查外掛資訊時出錯：{join}",
+                    "Plugin check failed. {join}"
+                )),
             };
             let _closed = this.update_in(cx, |this, window, cx| {
                 this.inspecting = None;
@@ -722,8 +751,12 @@ impl PluginsView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(inspection)) => Ok(inspection),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("检查插件更新时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "检查插件更新时出错：{join}",
+                    "檢查外掛更新時出錯：{join}",
+                    "Update check failed. {join}"
+                )),
             };
             let _closed = this.update_in(cx, |this, window, cx| {
                 this.inspecting = None;
@@ -795,7 +828,7 @@ impl PluginsView {
             .service()
             .update_plugin(&id, Accept::default())
         {
-            self.detail_error = Some(error.to_string());
+            self.detail_error = Some(crate::i18n::error(&error));
         }
     }
 
@@ -811,11 +844,9 @@ impl PluginsView {
         if enable {
             match self.tasks.read(cx).service().plugin_enable_overlaps(&id) {
                 Ok(overlaps) if !overlaps.is_empty() => {
-                    let name = self.plugin_name(&id);
                     let sites = default_overlap_picks(&overlaps, &id);
                     self.modal = Some(Modal::Confirm(Box::new(ConfirmModal::Enable {
                         id,
-                        name,
                         overlaps,
                         sites,
                         error: None,
@@ -826,7 +857,7 @@ impl PluginsView {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    self.detail_error = Some(error.to_string());
+                    self.detail_error = Some(crate::i18n::error(&error));
                     cx.notify();
                     return;
                 }
@@ -838,7 +869,7 @@ impl PluginsView {
                 .service()
                 .set_plugin_enabled(&id, enable, &BTreeMap::new())
         {
-            self.detail_error = Some(error.to_string());
+            self.detail_error = Some(crate::i18n::error(&error));
         }
         cx.notify();
     }
@@ -898,11 +929,19 @@ impl PluginsView {
                 SettingKind::Secret => {
                     let has_value = setting.value.as_bool().unwrap_or(false);
                     let placeholder = if has_value {
-                        "已设置，输入新值以替换"
+                        tr!(
+                            "已设置，输入新值以替换",
+                            "已設定，輸入新值以替換",
+                            "Saved. Enter a new value to replace it."
+                        )
                     } else {
-                        "输入密钥"
+                        tr!("输入密钥", "輸入金鑰", "Enter a secret")
                     };
-                    if !self.settings_inputs.contains_key(&key) {
+                    if let Some(input) = self.settings_inputs.get(&key) {
+                        input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx)
+                        });
+                    } else {
                         let input = cx.new(|cx| {
                             InputState::new(window, cx)
                                 .placeholder(placeholder)
@@ -961,8 +1000,12 @@ impl PluginsView {
             let task = cx.spawn(async move |this, cx| {
                 let result = match handle.await {
                     Ok(Ok(options)) => Ok(options),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(join) => Err(format!("读取可选项时出错：{join}")),
+                    Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                    Err(join) => Err(tr_format!(
+                        "读取可选项时出错：{join}",
+                        "讀取可選項時出錯：{join}",
+                        "Could not load options. {join}"
+                    )),
                 };
                 let _closed = this.update(cx, |this, cx| {
                     let state = match result {
@@ -1008,7 +1051,14 @@ impl PluginsView {
                     self.readme = Some((
                         sel.clone(),
                         url_str,
-                        ReadmeState::Failed("仓库索引中的说明文档地址无效".to_owned()),
+                        ReadmeState::Failed(
+                            tr!(
+                                "仓库索引中的说明文档地址无效",
+                                "儲存庫索引中的說明文件位址無效",
+                                "Invalid documentation URL in repository index"
+                            )
+                            .to_owned(),
+                        ),
                     ));
                     return;
                 }
@@ -1022,8 +1072,12 @@ impl PluginsView {
         self._readme_task = cx.spawn(async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(body)) => Ok(body),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("读取说明文档时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "读取说明文档时出错：{join}",
+                    "讀取說明文件時出錯：{join}",
+                    "Could not load documentation. {join}"
+                )),
             };
             let _closed = this.update(cx, |this, cx| {
                 if this
@@ -1066,8 +1120,15 @@ impl PluginsView {
         };
         let value = input.read(cx).value().to_string();
         if value.is_empty() {
-            self.settings_errors
-                .insert(pair, "请输入密钥，或点击「清除」移除已存的值".to_owned());
+            self.settings_errors.insert(
+                pair,
+                tr!(
+                    "请输入密钥，或点击「清除」移除已存的值",
+                    "請輸入金鑰，或按一下「清除」移除已存的值",
+                    "Enter a secret or select Clear to remove the saved value."
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -1097,7 +1158,8 @@ impl PluginsView {
                 true
             }
             Err(error) => {
-                self.settings_errors.insert(pair, error.to_string());
+                self.settings_errors
+                    .insert(pair, crate::i18n::error(&error));
                 cx.notify();
                 false
             }
@@ -1167,8 +1229,18 @@ fn matches_text_query(item: &PluginItem<'_>, query: &str) -> bool {
     }
     let desc = item
         .installed
-        .and_then(|info| info.description.as_deref())
-        .or_else(|| item.listing.and_then(|l| l.description.as_deref()));
+        .and_then(|info| {
+            info.description_i18n
+                .get(crate::i18n::current().tag())
+                .or(info.description.as_deref())
+        })
+        .or_else(|| {
+            item.listing.and_then(|l| {
+                l.description_i18n
+                    .get(crate::i18n::current().tag())
+                    .or(l.description.as_deref())
+            })
+        });
     if desc.is_some_and(contains) {
         return true;
     }

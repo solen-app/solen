@@ -36,7 +36,13 @@ impl HeadersEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("名称: 值，回车添加；可粘贴 curl 命令")
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "名称: 值，回车添加；可粘贴 curl 命令",
+                    "名稱: 值，按 Enter 新增；可貼上 curl 指令",
+                    "Name: value — press Enter to add, or paste cURL"
+                )
+            })
         });
         let typed = cx.subscribe_in(
             &input,
@@ -97,7 +103,14 @@ impl HeadersEditor {
         if curl::is_command(text) {
             return self.add(text);
         }
-        self.error = Some("剪贴板中没有 curl 命令".to_owned());
+        self.error = Some(
+            tr!(
+                "剪贴板中没有 curl 命令",
+                "剪貼簿中沒有 curl 指令",
+                "No cURL command on the clipboard"
+            )
+            .to_owned(),
+        );
         false
     }
 
@@ -115,10 +128,10 @@ impl HeadersEditor {
 
     /// 加入 curl 命令 `text` 里的请求头；命令认不出、或与 [`HeadersEditor::target`] 不同源时一条也不加。
     fn add_command(&mut self, text: &str) -> Result<(), String> {
-        let request = curl::parse(text).map_err(|error| error.to_string())?;
+        let request = curl::parse(text).map_err(|error| crate::i18n::curl_error(&error))?;
         request
             .check_target(&self.target)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::i18n::curl_error(&error))?;
         for header in request.headers {
             merge(&mut self.headers, header);
         }
@@ -129,7 +142,14 @@ impl HeadersEditor {
 
 /// 输入框下面对 curl 命令里没带上的请求头的说明；都带上了时为 None。
 fn dropped_note(dropped: &[String]) -> Option<String> {
-    (!dropped.is_empty()).then(|| format!("未采用命令中的 {}，由下载器设置", dropped.join("、")))
+    (!dropped.is_empty()).then(|| {
+        tr_format!(
+            "未采用命令中的 {}，由下载器设置",
+            "未採用指令中的 {}，由下載器設定",
+            "Solen sets {} and ignores the values in the command.",
+            dropped.join(tr!("、", "、", ", "))
+        )
+    })
 }
 
 /// 把 `header` 加到 `headers` 末尾，同名的（不分大小写）先去掉。
@@ -145,7 +165,12 @@ const SECRET: [&str; 6] = ["cookie", "auth", "token", "key", "secret", "session"
 fn shown(name: &str, value: &str) -> String {
     let name = name.to_ascii_lowercase();
     if SECRET.iter().any(|word| name.contains(word)) {
-        format!("已填 {} 个字符", value.chars().count())
+        tr_format!(
+            "已填 {} 个字符",
+            "已填 {} 個字元",
+            "Characters entered · {}",
+            value.chars().count()
+        )
     } else {
         value.to_owned()
     }
@@ -153,9 +178,14 @@ fn shown(name: &str, value: &str) -> String {
 
 /// 把「名称: 值」拆开并校验；名称与值两边的空白去掉。
 fn parse(text: &str) -> Result<(String, String), String> {
-    let (name, value) = text
-        .split_once(':')
-        .ok_or_else(|| "格式应为「名称: 值」".to_owned())?;
+    let (name, value) = text.split_once(':').ok_or_else(|| {
+        tr!(
+            "格式应为「名称: 值」",
+            "格式應為「名稱: 值」",
+            "Use the format “Name: value”"
+        )
+        .to_owned()
+    })?;
     let (name, value) = (name.trim(), value.trim());
     check_option_header(name, value)?;
     Ok((name.to_owned(), value.to_owned()))

@@ -27,11 +27,11 @@ impl Category {
 
     pub fn label(self) -> &'static str {
         match self {
-            Category::All => "全部",
-            Category::Resolve => "解析",
-            Category::Download => "下载",
-            Category::Hooks => "密钥与分片",
-            Category::Search => "搜索",
+            Category::All => tr!("全部", "全部", "All"),
+            Category::Resolve => tr!("解析", "解析", "Resolve"),
+            Category::Download => tr!("下载", "下載", "Download"),
+            Category::Hooks => tr!("密钥与分片", "金鑰與分片", "Keys and segments"),
+            Category::Search => tr!("搜索", "搜尋", "Search"),
         }
     }
 
@@ -67,11 +67,11 @@ pub fn ops_summary(ops: &[Op]) -> String {
     };
     for op in ops {
         match op {
-            Op::Resolve => push("解析"),
-            Op::Download => push("下载"),
-            Op::Key => push("取密钥"),
-            Op::Segment => push("处理分片"),
-            Op::Search => push("搜索"),
+            Op::Resolve => push(tr!("解析", "解析", "Resolve")),
+            Op::Download => push(tr!("下载", "下載", "Download")),
+            Op::Key => push(tr!("取密钥", "取金鑰", "Get keys")),
+            Op::Segment => push(tr!("处理分片", "處理分片", "Process segments")),
+            Op::Search => push(tr!("搜索", "搜尋", "Search")),
             Op::Claim | Op::Options => {}
         }
     }
@@ -85,8 +85,12 @@ pub fn ops_summary(ops: &[Op]) -> String {
 /// 权限简称（用于四格读数与列表摘要）。
 pub fn permission_name(permission: Permission) -> &'static str {
     match permission {
-        Permission::BrowserCookies => "读取浏览器登录信息",
-        Permission::AnyHost => "匹配任意主机",
+        Permission::BrowserCookies => tr!(
+            "读取浏览器登录信息",
+            "讀取瀏覽器登入資訊",
+            "Read browser sign-in data"
+        ),
+        Permission::AnyHost => tr!("匹配任意主机", "匹配任意主機", "Match any host"),
     }
 }
 
@@ -94,29 +98,41 @@ pub fn permission_name(permission: Permission) -> &'static str {
 pub fn permission_detail(permission: Permission) -> &'static str {
     match permission {
         Permission::BrowserCookies => {
-            "读取本机浏览器的登录信息（需访问浏览器数据与钥匙串，此插件不隔离）"
+            tr!(
+                "读取本机浏览器的登录信息（需访问浏览器数据与钥匙串，此插件不隔离）",
+                "讀取本機瀏覽器的登入資訊（需訪問瀏覽器資料與鑰匙圈，此外掛不隔離）",
+                "Read browser sign-in data, including browser files and keychain access. This disables the sandbox."
+            )
         }
-        Permission::AnyHost => "允许按正则匹配不限主机的网址",
+        Permission::AnyHost => tr!(
+            "允许按正则匹配不限主机的网址",
+            "允許按正則匹配不限主機的網址",
+            "Match URLs on any host using regular expressions"
+        ),
     }
 }
 
 /// 四格读数里的权限汇总：未声明时为「无」。
 pub fn permissions_summary(permissions: &[Permission]) -> String {
     if permissions.is_empty() {
-        "无".to_owned()
+        tr!("无", "無", "None").to_owned()
     } else {
         permissions
             .iter()
             .map(|p| permission_name(*p))
             .collect::<Vec<_>>()
-            .join("、")
+            .join(tr!("、", "、", ", "))
     }
 }
 
 /// 来源展示文案。
 pub fn source_label(source: &PluginSource) -> String {
     match source {
-        PluginSource::Repo { repository, .. } => format!("插件仓库 {repository}"),
+        PluginSource::Repo { repository, .. } => tr_format!(
+            "插件仓库 {repository}",
+            "外掛儲存庫 {repository}",
+            "Repository {repository}"
+        ),
         PluginSource::GitHub {
             repository,
             tag,
@@ -125,18 +141,27 @@ pub fn source_label(source: &PluginSource) -> String {
             if path.is_empty() {
                 format!("GitHub {repository}@{tag}")
             } else {
-                format!("GitHub {repository}@{tag}（{path}）")
+                tr_format!(
+                    "GitHub {repository}@{tag}（{path}）",
+                    "GitHub {repository}@{tag}（{path}）",
+                    "GitHub {repository}@{tag} ({path})"
+                )
             }
         }
-        PluginSource::Local { dir } => format!("本地目录 {}", dir.display()),
+        PluginSource::Local { dir } => tr_format!(
+            "本地目录 {}",
+            "本地目錄 {}",
+            "Local folder {}",
+            dir.display()
+        ),
     }
 }
 
 /// 渠道展示名：常见渠道译为书面中文，其余原样显示。
 pub fn channel_label(channel: &str) -> String {
     match channel {
-        "stable" => "稳定版".to_owned(),
-        "nightly" => "每夜版".to_owned(),
+        "stable" => tr!("稳定版", "穩定版", "Stable").to_owned(),
+        "nightly" => tr!("每夜版", "每夜版", "Nightly").to_owned(),
         other => other.to_owned(),
     }
 }
@@ -183,9 +208,24 @@ pub fn listing_hosts(listing: &Listing) -> (Vec<HostPattern>, bool) {
 pub fn hosts_summary(count: usize, any_host: bool) -> Option<String> {
     match (count, any_host) {
         (0, false) => None,
-        (0, true) => Some("支持匹配规则的任意网站".to_owned()),
-        (n, false) => Some(format!("支持 {n} 个网站")),
-        (n, true) => Some(format!("支持 {n} 个网站及任意主机规则")),
+        (0, true) => Some(
+            tr!(
+                "支持匹配规则的任意网站",
+                "支援匹配規則的任意網站",
+                "Matches URL patterns on any site"
+            )
+            .to_owned(),
+        ),
+        (n, false) => Some(tr_format!(
+            "支持 {n} 个网站",
+            "支援 {n} 個網站",
+            "Sites · {n}"
+        )),
+        (n, true) => Some(tr_format!(
+            "支持 {n} 个网站及任意主机规则",
+            "支援 {n} 個網站及任意主機規則",
+            "Sites · {n} plus any-host rules"
+        )),
     }
 }
 

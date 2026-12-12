@@ -9,6 +9,23 @@ use crate::{Error, curl, special_link};
 /// 一次粘贴最多多少行（空行不算）。
 pub const MAX_LINES: usize = 50;
 
+/// 一次粘贴或其中一行无法解析。保留失败类别与行数供各端显示。
+#[derive(Debug, thiserror::Error)]
+pub enum InputError {
+    #[error("没有链接")]
+    Empty,
+    #[error("一次最多 {MAX_LINES} 行，当前 {0} 行")]
+    TooMany(usize),
+    #[error("仅支持 http、https 链接、磁力链接与种子文件")]
+    Unsupported,
+    #[error("专用链接中的地址不是 http 或 https：{0}")]
+    Scheme(String),
+    #[error("{0}")]
+    InvalidLink(special_link::SpecialLinkError),
+    #[error("{0}")]
+    Curl(curl::CurlError),
+}
+
 /// 拆好的一条：要建的一个任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Intake {
@@ -26,17 +43,17 @@ pub struct Intake {
 pub struct Rejected {
     /// 那一行（整段不收时为整段）
     pub text: String,
-    /// 原因：不是链接、行数太多为 [`Error::InvalidInput`]，种子已在别的任务里为 [`Error::TorrentTaken`]，其余为建任务
+    /// 原因：不是链接、行数太多为 [`Error::Intake`]，种子已在别的任务里为 [`Error::TorrentTaken`]，其余为建任务
     /// 时的错误
     pub reason: Box<Error>,
 }
 
 /// 把粘贴的文字 `text` 拆成要建的任务，都存到 `folder`：整段是 curl 命令时为一条（带上命令里的请求头）；否则每个
 /// 非空行一条，某一行不是链接时只那一行不收。没有非空行、超过 [`MAX_LINES`] 行、或 curl 命令拆不出时整段不收
-/// （[`Error::InvalidInput`]）。
+/// （[`Error::Intake`]）。
 pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>, Error> {
     if curl::is_command(text) {
-        let request = curl::parse(text).map_err(|error| Error::InvalidInput(error.to_string()))?;
+        let request = curl::parse(text).map_err(InputError::Curl)?;
         return Ok(vec![Ok(Intake {
             url: request.url,
             headers: request.headers,
@@ -49,13 +66,10 @@ pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>,
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
-        return Err(Error::InvalidInput("没有链接".to_owned()));
+        return Err(InputError::Empty.into());
     }
     if lines.len() > MAX_LINES {
-        return Err(Error::InvalidInput(format!(
-            "一次最多 {MAX_LINES} 行，当前 {} 行",
-            lines.len()
-        )));
+        return Err(InputError::TooMany(lines.len()).into());
     }
     Ok(lines
         .into_iter()
@@ -67,7 +81,7 @@ pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>,
             }),
             Err(why) => Err(Rejected {
                 text: line.to_owned(),
-                reason: Box::new(Error::InvalidInput(why)),
+                reason: Box::new(why.into()),
             }),
         })
         .collect())
@@ -75,18 +89,16 @@ pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>,
 
 /// 一行文字里的链接：磁力链接或种子文件的地址（见 [`torrent_link`]），迅雷等专用链接里的地址（见
 /// [`special_link::unwrap`]），或 http(s) 链接；都不是时为给用户的原因。
-fn link(line: &str) -> Result<Url, String> {
+fn link(line: &str) -> Result<Url, InputError> {
     if let Some(url) = torrent_link(line) {
         return Ok(url);
     }
     let inner = special_link::unwrap(line)
         .transpose()
-        .map_err(|error| error.to_string())?;
+        .map_err(InputError::InvalidLink)?;
     match inner {
-        Some(inner) => {
-            http_link(&inner).ok_or_else(|| format!("专用链接中的地址不是 http 或 https：{inner}"))
-        }
-        None => http_link(line).ok_or_else(|| "仅支持 http、https 链接与磁力链接".to_owned()),
+        Some(inner) => http_link(&inner).ok_or(InputError::Scheme(inner)),
+        None => http_link(line).ok_or(InputError::Unsupported),
     }
 }
 
@@ -177,7 +189,7 @@ mod tests {
         assert_eq!(intake.folder, folder());
         assert!(matches!(
             split("curl", &folder()),
-            Err(Error::InvalidInput(_))
+            Err(Error::Intake(InputError::Curl(_)))
         ));
     }
 
@@ -186,7 +198,7 @@ mod tests {
     fn empty_and_oversized_pastes_are_refused_whole() {
         assert!(matches!(
             split(" \n\n", &folder()),
-            Err(Error::InvalidInput(_))
+            Err(Error::Intake(InputError::Empty))
         ));
         let lines = |count: usize| {
             (0..count)
@@ -200,7 +212,7 @@ mod tests {
         );
         assert!(matches!(
             split(&lines(MAX_LINES + 1), &folder()),
-            Err(Error::InvalidInput(_))
+            Err(Error::Intake(InputError::TooMany(n))) if n == MAX_LINES + 1
         ));
     }
 }

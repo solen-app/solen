@@ -17,6 +17,7 @@ pub enum Setting {
     Folder(PathBuf),
     Proxy(Proxy),
     Theme(Theme),
+    Language(Option<crate::Language>),
     Seeding(Seeding),
     UploadLimit(Option<NonZeroU32>),
     CheckUpdates(bool),
@@ -31,10 +32,9 @@ pub enum Setting {
 impl Setting {
     fn check(&self) -> Result<(), Error> {
         match self {
-            Setting::Folder(folder) if !folder.is_absolute() => Err(Error::InvalidInput(format!(
-                "保存目录应为绝对路径：{}",
-                folder.display()
-            ))),
+            Setting::Folder(folder) if !folder.is_absolute() => {
+                Err(Error::RelativeFolder(folder.clone()))
+            }
             Setting::Proxy(Proxy::Url(url)) => {
                 Proxy::check_url(url).map_err(|error| Error::InvalidInput(error.to_string()))
             }
@@ -42,11 +42,7 @@ impl Setting {
                 crate::socks::check(url).map_err(Error::InvalidInput)
             }
             Setting::WebPages(pages) if !Settings::WEB_PAGES.contains(pages) => {
-                Err(Error::InvalidInput(format!(
-                    "内置网页同时开 {} 到 {} 个：{pages}",
-                    Settings::WEB_PAGES.start(),
-                    Settings::WEB_PAGES.end()
-                )))
+                Err(Error::WebPages(*pages))
             }
             _ => Ok(()),
         }
@@ -56,6 +52,7 @@ impl Setting {
         match self {
             Setting::Folder(folder) => store::set_folder(tx, folder),
             Setting::Proxy(proxy) => store::set_proxy(tx, proxy),
+            Setting::Language(language) => store::set_language(tx, *language),
             Setting::Theme(theme) => store::set_theme(tx, *theme),
             Setting::Seeding(seeding) => store::set_seeding(tx, *seeding),
             Setting::UploadLimit(limit) => store::set_upload_limit(tx, *limit),
@@ -103,6 +100,7 @@ impl Shared {
                 // 用到时读存储里的，或在上面生效了
                 Setting::Folder(_)
                 | Setting::Theme(_)
+                | Setting::Language(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebPreference(_)
                 | Setting::ConfirmBeforeStart(_)
@@ -127,7 +125,7 @@ impl Handle {
         self.shared.configure(changes)
     }
 
-    /// 记下新建任务默认保存到的目录；不是绝对路径时报 [`Error::InvalidInput`]。
+    /// 记下新建任务默认保存到的目录；不是绝对路径时报 [`Error::RelativeFolder`]。
     pub fn set_folder(&self, folder: &Path) -> Result<(), Error> {
         self.configure(vec![Setting::Folder(folder.to_path_buf())])
     }
@@ -175,7 +173,7 @@ impl Handle {
     }
 
     /// 记下同时最多开几个内置网页（见 [`Settings::web_pages`]）：调大时排着的随即放行，调小时已开着的不关、等它们
-    /// 自己结束。不在 1 到 3 之间时报 [`Error::InvalidInput`]。
+    /// 自己结束。不在 1 到 3 之间时报 [`Error::WebPages`]。
     pub fn set_web_pages(&self, pages: u8) -> Result<(), Error> {
         self.configure(vec![Setting::WebPages(pages)])
     }

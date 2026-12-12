@@ -42,7 +42,7 @@ impl Shell {
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
-                format!("可用 {}", format::bytes(*bytes)),
+                tr_format!("可用 {}", "可用 {}", "{} free", format::bytes(*bytes)),
                 *bytes < LOW_SPACE,
             ),
             Err(reason) => (reason.clone(), true),
@@ -98,7 +98,11 @@ impl Shell {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_updates(window, cx);
                             }))
-                            .child(format!("新版本 {version}"))
+                            .child(tr_format!(
+                                "新版本 {version}",
+                                "新版本 {version}",
+                                "New version {version}"
+                            ))
                     }))
                     .child(
                         div()

@@ -37,7 +37,7 @@ impl SettingsView {
                 self.flow.error = None;
                 change(&mut self.flow);
             }
-            Err(error) => self.flow.error = Some((line, error.to_string())),
+            Err(error) => self.flow.error = Some((line, crate::i18n::error(&error))),
         }
         cx.notify();
     }
@@ -60,8 +60,12 @@ impl SettingsView {
 
     pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Div {
         let chips = [
-            ("confirm-off", "直接开始", false),
-            ("confirm-on", "先确认", true),
+            (
+                "confirm-off",
+                tr!("直接开始", "直接開始", "Start immediately"),
+                false,
+            ),
+            ("confirm-on", tr!("先确认", "先確認", "Ask first"), true),
         ]
         .map(|(id, label, value)| {
             widgets::chip(
@@ -80,8 +84,12 @@ impl SettingsView {
             )
         });
         row(
-            "开始下载",
-            Some("适用于没有可选项的任务"),
+            tr!("开始下载", "開始下載", "Start download"),
+            Some(tr!(
+                "适用于没有可选项的任务",
+                "適用於沒有可選項的任務",
+                "For tasks with no options to select"
+            )),
             self.flow_choices(Line::Confirm, chips.into()),
         )
     }
@@ -92,7 +100,7 @@ impl SettingsView {
             .map(|count| {
                 widgets::chip(
                     ("web-pages", usize::from(count)),
-                    format!("{count} 个"),
+                    tr_format!("{count} 个", "{count} 個", "{count}"),
                     pages == count,
                     Toward::Right,
                     cx.listener(move |this, _, _, cx| {
@@ -106,16 +114,28 @@ impl SettingsView {
             })
             .collect();
         row(
-            "内置网页",
-            Some("同时打开的数量，超出的任务排队"),
+            tr!("内置网页", "內建網頁", "Browser pages"),
+            Some(tr!(
+                "同时打开的数量，超出的任务排队",
+                "同時開啟的數量，超出的任務排隊",
+                "Maximum open pages. Additional tasks wait in line."
+            )),
             self.flow_choices(Line::Pages, chips),
         )
     }
 
     pub(super) fn render_preference(&self, cx: &mut Context<Self>) -> Div {
         let chips = [
-            ("web-compatible", "兼容优先", Preference::Compatible),
-            ("web-quality", "画质优先", Preference::Quality),
+            (
+                "web-compatible",
+                tr!("兼容优先", "相容優先", "Compatibility"),
+                Preference::Compatible,
+            ),
+            (
+                "web-quality",
+                tr!("画质优先", "畫質優先", "Quality"),
+                Preference::Quality,
+            ),
         ]
         .map(|(id, label, value)| {
             widgets::chip(
@@ -134,8 +154,12 @@ impl SettingsView {
             )
         });
         row(
-            "网页视频的画质",
-            Some("兼容优先为 H.264 与 AAC，画质优先多为 AV1 或 VP9"),
+            tr!("网页视频的画质", "網頁影片的畫質", "Web video quality"),
+            Some(tr!(
+                "兼容优先为 H.264 与 AAC，画质优先多为 AV1 或 VP9",
+                "相容優先為 H.264 與 AAC，畫質優先多為 AV1 或 VP9",
+                "Compatibility favors H.264 and AAC. Quality usually selects AV1 or VP9."
+            )),
             self.flow_choices(Line::Preference, chips.into()),
         )
     }

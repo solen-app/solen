@@ -65,12 +65,17 @@ icons = [
 ]
 resources = [
   { src = "LICENSES", target = "LICENSES" },
+  { src = "assets/en.lproj", target = "en.lproj" },
+  { src = "assets/zh-Hans.lproj", target = "zh-Hans.lproj" },
+  { src = "assets/zh-Hant.lproj", target = "zh-Hant.lproj" },
 ]
 
 # 与 FFmpeg 预编译库的 MACOSX_DEPLOYMENT_TARGET 一致
 [package.metadata.packager.macos]
+info-plist-path = "assets/Info.plist"
 minimum-system-version = "11.0"
 
 [package.metadata.packager.deb]
+desktop-template = "assets/solen.desktop"
 # 网页嵌入（WebKitGTK）与窗口（GTK、xkbcommon）用到的系统库
-depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon-x11-0"]
+depends = ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon-x11-0", "fonts-noto-cjk"]

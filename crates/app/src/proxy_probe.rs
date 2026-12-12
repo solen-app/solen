@@ -43,15 +43,30 @@ pub enum ProxyWanted {
 /// 认不出时的原因。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProxyProbeError {
-    /// 填的不是主机与端口（为原因）
-    #[error("{0}")]
-    Invalid(String),
-    /// 解析不出主机、连不上、连上就断（为原因）：多为代理软件没开或端口不对
-    #[error("{0}")]
-    Unreachable(String),
-    /// 连得上，但两种协议都不像（为原因）
-    #[error("{0}")]
-    NotProxy(String),
+    #[error("请填写代理的主机，本机为 127.0.0.1")]
+    EmptyHost,
+    #[error("端口应在 1 到 65535 之间")]
+    Port,
+    #[error("{at} 不是主机与端口：{error}")]
+    Invalid { at: String, error: String },
+    #[error("SOCKS5 的用户名与密码各不能超过 255 字节")]
+    CredentialsTooLong,
+    #[error("无法连接 {at}（{error}），请检查代理软件是否运行、端口是否正确")]
+    Unreachable { at: String, error: String },
+    #[error("{seconds} 秒内无法连接 {at}，请检查主机与端口")]
+    Timeout { at: String, seconds: u64 },
+    #[error("代理 {at} 认证时断开了：{error}")]
+    Disconnected { at: String, error: String },
+    #[error("代理 {0} 认证时没回应")]
+    NoReply(String),
+    #[error("{0} 不是 SOCKS5 代理")]
+    NotSocks(String),
+    #[error("{0} 不是 HTTP 代理")]
+    NotHttp(String),
+    #[error("{at} 对 CONNECT 回了 HTTP {code}：不是代理")]
+    Status { at: String, code: u16 },
+    #[error("{at} {seconds} 秒内没回应 CONNECT：不是 HTTP 代理，或代理连外面一直没有结果")]
+    ConnectTimeout { at: String, seconds: u64 },
     /// 是要的协议，但要用户名与密码，没给
     #[error("此代理需要用户名与密码")]
     LoginNeeded,
@@ -80,14 +95,10 @@ pub async fn identify(
 ) -> Result<Url, ProxyProbeError> {
     let host = host.trim();
     if host.is_empty() {
-        return Err(ProxyProbeError::Invalid(
-            "请填写代理的主机，本机为 127.0.0.1".to_owned(),
-        ));
+        return Err(ProxyProbeError::EmptyHost);
     }
     if port == 0 {
-        return Err(ProxyProbeError::Invalid(
-            "端口应在 1 到 65535 之间".to_owned(),
-        ));
+        return Err(ProxyProbeError::Port);
     }
     let bracketed = if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]")
@@ -110,8 +121,11 @@ pub async fn identify(
         ProxyProtocol::Socks5 => "socks5h",
         ProxyProtocol::Http => "http",
     };
-    let mut url = Url::parse(&format!("{scheme}://{at}"))
-        .map_err(|error| ProxyProbeError::Invalid(format!("{at} 不是主机与端口：{error}")))?;
+    let mut url =
+        Url::parse(&format!("{scheme}://{at}")).map_err(|error| ProxyProbeError::Invalid {
+            at,
+            error: error.to_string(),
+        })?;
     if let Some(login) = login {
         // 能设主机的地址都能设用户名与密码；按百分号编码写进去
         url.set_username(&login.username)
@@ -159,9 +173,19 @@ fn worse(socks: ProxyProbeError, http: ProxyProbeError, ties: ProxyProtocol) -> 
     let rank = |error: &ProxyProbeError| match error {
         ProxyProbeError::LoginRefused => 0,
         ProxyProbeError::LoginNeeded => 1,
-        ProxyProbeError::Unreachable(_) => 2,
-        ProxyProbeError::Invalid(_) | ProxyProbeError::HttpOnly => 3,
-        ProxyProbeError::NotProxy(_) => 4,
+        ProxyProbeError::Unreachable { .. }
+        | ProxyProbeError::Timeout { .. }
+        | ProxyProbeError::Disconnected { .. }
+        | ProxyProbeError::NoReply(_) => 2,
+        ProxyProbeError::EmptyHost
+        | ProxyProbeError::Port
+        | ProxyProbeError::Invalid { .. }
+        | ProxyProbeError::CredentialsTooLong
+        | ProxyProbeError::HttpOnly => 3,
+        ProxyProbeError::NotSocks(_)
+        | ProxyProbeError::NotHttp(_)
+        | ProxyProbeError::Status { .. }
+        | ProxyProbeError::ConnectTimeout { .. } => 4,
     };
     match rank(&socks).cmp(&rank(&http)) {
         std::cmp::Ordering::Less => socks,
@@ -176,13 +200,14 @@ fn worse(socks: ProxyProbeError, http: ProxyProbeError, ties: ProxyProtocol) -> 
 async fn connect(at: &str) -> Result<TcpStream, ProxyProbeError> {
     match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(at)).await {
         Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(error)) => Err(ProxyProbeError::Unreachable(format!(
-            "无法连接 {at}（{error}），请检查代理软件是否运行、端口是否正确"
-        ))),
-        Err(_) => Err(ProxyProbeError::Unreachable(format!(
-            "{} 秒内无法连接 {at}，请检查主机与端口",
-            CONNECT_TIMEOUT.as_secs()
-        ))),
+        Ok(Err(error)) => Err(ProxyProbeError::Unreachable {
+            at: at.to_owned(),
+            error: error.to_string(),
+        }),
+        Err(_) => Err(ProxyProbeError::Timeout {
+            at: at.to_owned(),
+            seconds: CONNECT_TIMEOUT.as_secs(),
+        }),
     }
 }
 
@@ -200,7 +225,7 @@ async fn socks5(at: &str, login: Option<&ProxyLogin>) -> Result<ProxyProtocol, P
         stream.read_exact(&mut reply).await?;
         Ok::<_, std::io::Error>((stream, reply))
     };
-    let not_socks = || ProxyProbeError::NotProxy(format!("{at} 不是 SOCKS5 代理"));
+    let not_socks = || ProxyProbeError::NotSocks(at.to_owned());
     let (mut stream, reply) = match tokio::time::timeout(SOCKS_REPLY_TIMEOUT, talk).await {
         Ok(Ok(talked)) => talked,
         // 断开或没回：不说 SOCKS5（HTTP 代理收到这几个字节多半断开或等着）
@@ -225,12 +250,11 @@ async fn socks5(at: &str, login: Option<&ProxyLogin>) -> Result<ProxyProtocol, P
             match tokio::time::timeout(SOCKS_REPLY_TIMEOUT, talk).await {
                 Ok(Ok([1, 0])) => Ok(ProxyProtocol::Socks5),
                 Ok(Ok(_)) => Err(ProxyProbeError::LoginRefused),
-                Ok(Err(error)) => Err(ProxyProbeError::Unreachable(format!(
-                    "代理 {at} 认证时断开了：{error}"
-                ))),
-                Err(_) => Err(ProxyProbeError::Unreachable(format!(
-                    "代理 {at} 认证时没回应"
-                ))),
+                Ok(Err(error)) => Err(ProxyProbeError::Disconnected {
+                    at: at.to_owned(),
+                    error: error.to_string(),
+                }),
+                Err(_) => Err(ProxyProbeError::NoReply(at.to_owned())),
             }
         }
         // 不接受免认证：没给用户名与密码时为要登录，给了而它也不接受用户名密码时为不认
@@ -241,9 +265,7 @@ async fn socks5(at: &str, login: Option<&ProxyLogin>) -> Result<ProxyProtocol, P
 
 /// RFC 1929 的用户名与密码各最长 255 字节。
 fn credential_len(text: &str) -> Result<u8, ProxyProbeError> {
-    u8::try_from(text.len()).map_err(|_| {
-        ProxyProbeError::Invalid("SOCKS5 的用户名与密码各不能超过 255 字节".to_owned())
-    })
+    u8::try_from(text.len()).map_err(|_| ProxyProbeError::CredentialsTooLong)
 }
 
 /// 发 CONNECT 到 [`CONNECT_TARGET`]（有 `login` 时带 Basic 认证）：回 200 为 HTTP 代理，407 为要登录（带了时为不认）。
@@ -273,13 +295,13 @@ async fn http(at: &str, login: Option<&ProxyLogin>) -> Result<ProxyProtocol, Pro
     let head = match tokio::time::timeout(REPLY_TIMEOUT, talk).await {
         Ok(Ok(head)) => head,
         Ok(Err(_)) => {
-            return Err(ProxyProbeError::NotProxy(format!("{at} 不是 HTTP 代理")));
+            return Err(ProxyProbeError::NotHttp(at.to_owned()));
         }
         Err(_) => {
-            return Err(ProxyProbeError::NotProxy(format!(
-                "{at} {} 秒内没回应 CONNECT：不是 HTTP 代理，或代理连外面一直没有结果",
-                REPLY_TIMEOUT.as_secs()
-            )));
+            return Err(ProxyProbeError::ConnectTimeout {
+                at: at.to_owned(),
+                seconds: REPLY_TIMEOUT.as_secs(),
+            });
         }
     };
     let line = String::from_utf8_lossy(&head);
@@ -292,10 +314,11 @@ async fn http(at: &str, login: Option<&ProxyLogin>) -> Result<ProxyProtocol, Pro
         (Some(200 | 502 | 503 | 504), _) => Ok(ProxyProtocol::Http),
         (Some(407), None) => Err(ProxyProbeError::LoginNeeded),
         (Some(407), Some(_)) => Err(ProxyProbeError::LoginRefused),
-        (Some(code), _) => Err(ProxyProbeError::NotProxy(format!(
-            "{at} 对 CONNECT 回了 HTTP {code}：不是代理"
-        ))),
-        (None, _) => Err(ProxyProbeError::NotProxy(format!("{at} 不是 HTTP 代理"))),
+        (Some(code), _) => Err(ProxyProbeError::Status {
+            at: at.to_owned(),
+            code,
+        }),
+        (None, _) => Err(ProxyProbeError::NotHttp(at.to_owned())),
     }
 }
 
@@ -456,9 +479,10 @@ mod tests {
         // 报 HTTP 那一路的：带着回的状态
         assert_eq!(
             identify("127.0.0.1", web, None, ProxyWanted::Any).await,
-            Err(ProxyProbeError::NotProxy(format!(
-                "127.0.0.1:{web} 对 CONNECT 回了 HTTP 405：不是代理"
-            )))
+            Err(ProxyProbeError::Status {
+                at: format!("127.0.0.1:{web}"),
+                code: 405
+            })
         );
         // 只要 SOCKS5（BT）时报 SOCKS5 那一路的
         assert_eq!(
@@ -469,9 +493,7 @@ mod tests {
                 ProxyWanted::Only(ProxyProtocol::Socks5)
             )
             .await,
-            Err(ProxyProbeError::NotProxy(format!(
-                "127.0.0.1:{web} 不是 SOCKS5 代理"
-            )))
+            Err(ProxyProbeError::NotSocks(format!("127.0.0.1:{web}")))
         );
         // 开过又关掉的端口：没人在听
         let closed = TcpListener::bind("127.0.0.1:0")
@@ -482,11 +504,11 @@ mod tests {
             .port();
         assert!(matches!(
             identify("127.0.0.1", closed, None, ProxyWanted::Any).await,
-            Err(ProxyProbeError::Unreachable(_))
+            Err(ProxyProbeError::Unreachable { .. })
         ));
         assert!(matches!(
             identify(" ", 1080, None, ProxyWanted::Any).await,
-            Err(ProxyProbeError::Invalid(_))
+            Err(ProxyProbeError::EmptyHost)
         ));
     }
 }

@@ -36,24 +36,18 @@ pub struct RepoIndex {
 pub fn parse_github_repository(raw: &str) -> Result<String, Error> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(Error::InvalidInput(
-            "请填写 GitHub 仓库地址（<所有者>/<仓库>）".to_owned(),
-        ));
+        return Err(crate::RepositoryError::Empty.into());
     }
     let repo = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let url = Url::parse(trimmed)
-            .map_err(|error| Error::InvalidInput(format!("仓库地址无法解析：{error}")))?;
+            .map_err(|error| crate::RepositoryError::Parse(error.to_string()))?;
         let host = url.host_str().unwrap_or_default();
         if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
         {
-            return Err(Error::InvalidInput(
-                "仅支持 GitHub 仓库地址（github.com/<所有者>/<仓库>）".to_owned(),
-            ));
+            return Err(crate::RepositoryError::Host.into());
         }
         if url.query().is_some() || url.fragment().is_some() {
-            return Err(Error::InvalidInput(
-                "GitHub 仓库地址不能包含查询参数或片段".to_owned(),
-            ));
+            return Err(crate::RepositoryError::Query.into());
         }
         let segments: Vec<&str> = url
             .path()
@@ -62,9 +56,7 @@ pub fn parse_github_repository(raw: &str) -> Result<String, Error> {
             .filter(|s| !s.is_empty())
             .collect();
         let [owner, name] = segments.as_slice() else {
-            return Err(Error::InvalidInput(
-                "GitHub 仓库地址应为 https://github.com/<所有者>/<仓库>".to_owned(),
-            ));
+            return Err(crate::RepositoryError::Format.into());
         };
         let name = name.strip_suffix(".git").unwrap_or(name);
         format!("{owner}/{name}")
@@ -97,9 +89,7 @@ pub(crate) fn validate_repository(repository: &str) -> Result<(), Error> {
     if ok {
         Ok(())
     } else {
-        Err(Error::InvalidInput(format!(
-            "GitHub 仓库 {repository:?} 应为 <所有者>/<仓库>"
-        )))
+        Err(crate::RepositoryError::Format.into())
     }
 }
 
@@ -195,10 +185,12 @@ pub struct PluginInfo {
     pub id: String,
     /// 清单的名字；还没装上时为索引里的，索引里也没有时为编号
     pub name: String,
+    pub name_i18n: solen_plugin::Translations,
     /// 清单里的作者；还没装上或未声明时为 None
     pub author: Option<String>,
     /// 清单里的一句说明；还没装上或未声明时为 None
     pub description: Option<String>,
+    pub description_i18n: solen_plugin::Translations,
     /// 在用的版本；还没装上时为 None
     pub version: Option<String>,
     /// 从哪装的；这次运行里第一次装、还没装上（在装或没装成，还没记进存储）时为 None
@@ -250,9 +242,11 @@ pub struct PluginUrlMatch {
 pub struct Inspection {
     pub id: String,
     pub name: String,
+    pub name_i18n: solen_plugin::Translations,
     pub version: String,
     pub author: Option<String>,
     pub description: Option<String>,
+    pub description_i18n: solen_plugin::Translations,
     pub source: PluginSource,
     pub commit: Option<String>,
     pub ops: Vec<Op>,
@@ -273,6 +267,7 @@ pub struct Inspection {
 pub struct PluginOffer {
     pub id: String,
     pub name: String,
+    pub name_i18n: solen_plugin::Translations,
     /// 要装的版本；坏了要重装的为在用的
     pub version: Option<String>,
     /// 来自哪个插件仓库；从 GitHub、本地目录装的为 None

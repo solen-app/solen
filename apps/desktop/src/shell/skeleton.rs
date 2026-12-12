@@ -387,7 +387,7 @@ impl Shell {
                     .bg(theme::bg())
                     .border_1()
                     .border_color(theme::outline())
-                    .child(widgets::caption("请求头"))
+                    .child(widgets::caption(tr!("请求头", "請求標頭", "Headers")))
                     .child(
                         div()
                             .flex_1()
@@ -400,12 +400,19 @@ impl Shell {
                             .flex()
                             .justify_end()
                             .gap(px(10.))
-                            .child(Button::new("headers-cancel", "取消", Kind::Text).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.editing_headers = None;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                Button::new(
+                                    "headers-cancel",
+                                    tr!("取消", "取消", "Cancel"),
+                                    Kind::Text,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.editing_headers = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                             .child(
                                 Button::new("headers-save", save_label(row), Kind::Primary)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -545,7 +552,7 @@ impl Shell {
                         .gap(px(8.))
                         .child(widgets::field(path).w(px(220.)))
                         .child(
-                            Button::new("folder", "更改", Kind::Secondary)
+                            Button::new("folder", tr!("更改", "更改", "Change"), Kind::Secondary)
                                 .size(Size::Small)
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.pick_folder(id, cx)),
@@ -591,19 +598,27 @@ impl Shell {
             .items_center()
             .gap(px(12.))
             .child(
-                Button::new("back-to-list", "‹ 任务", Kind::Secondary)
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.viewing = false;
-                        cx.notify();
-                    })),
+                Button::new(
+                    "back-to-list",
+                    tr!("‹ 任务", "‹ 任務", "‹ Tasks"),
+                    Kind::Secondary,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.viewing = false;
+                    cx.notify();
+                })),
             )
             .when(others > 0, |line| {
                 line.child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme::warn())
-                        .child(format!("{others} 个等你处理")),
+                        .child(tr_format!(
+                            "{others} 个等你处理",
+                            "{others} 個等你處理",
+                            "{others} need attention"
+                        )),
                 )
             })
     }
@@ -683,20 +698,24 @@ impl Shell {
                     .items_center()
                     .gap(px(4.))
                     .px(px(12.))
-                    .child(widgets::caption("文件").flex_1())
+                    .child(widgets::caption(tr!("文件", "檔案", "File")).flex_1())
                     .child(
-                        Button::new("all-files", "全选", Kind::Text)
+                        Button::new("all-files", tr!("全选", "全選", "Select all"), Kind::Text)
                             .size(Size::Small)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pick(id, Pick::AllFiles(true), cx)
                             })),
                     )
                     .child(
-                        Button::new("no-files", "全不选", Kind::Text)
-                            .size(Size::Small)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick(id, Pick::AllFiles(false), cx)
-                            })),
+                        Button::new(
+                            "no-files",
+                            tr!("全不选", "全不選", "Deselect all"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick(id, Pick::AllFiles(false), cx)
+                        })),
                     ),
             )
             .child(
@@ -720,9 +739,9 @@ impl Shell {
         }
         if let Some((plugin_id, settings)) = trouble.plugin {
             let label = if settings {
-                "打开插件设置"
+                tr!("打开插件设置", "開啟外掛設定", "Plugin settings")
             } else {
-                "查看插件详情"
+                tr!("查看插件详情", "查看外掛詳情", "Plugin details")
             };
             extras.push(
                 Button::new("trouble-plugin", label, Kind::Secondary)
@@ -781,36 +800,43 @@ impl Shell {
                 .size(Size::Small)
                 .on_click(cx.listener(move |this, _, _, cx| this.diagnose(id, run, cx)))
         };
-        let body: AnyElement =
-            match shown.map(|diagnosis| &diagnosis.result) {
-                None => button("诊断网络与节点").into_any_element(),
-                Some(None) => widgets::note("正在诊断…", false).into_any_element(),
-                Some(Some(Err(reason))) => div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(widgets::error_text(reason.clone()))
-                    .child(button("重新诊断"))
-                    .into_any_element(),
-                Some(Some(Ok(checks))) => div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(8.))
-                    .children(checks.iter().map(|check| {
-                        widgets::check_line(check.level, &check.text).into_any_element()
-                    }))
-                    .child(button("重新诊断"))
-                    .into_any_element(),
-            };
+        let body: AnyElement = match shown.map(|diagnosis| &diagnosis.result) {
+            None => button(tr!(
+                "诊断网络与节点",
+                "診斷網路與節點",
+                "Check network and peers"
+            ))
+            .into_any_element(),
+            Some(None) => {
+                widgets::note(tr!("正在诊断…", "正在診斷…", "Checking…"), false).into_any_element()
+            }
+            Some(Some(Err(reason))) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(widgets::error_text(reason.clone()))
+                .child(button(tr!("重新诊断", "重新診斷", "Check again")))
+                .into_any_element(),
+            Some(Some(Ok(checks))) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .children(checks.iter().map(|check| {
+                    widgets::check_line(check.level, check.text.get(crate::i18n::current()))
+                        .into_any_element()
+                }))
+                .child(button(tr!("重新诊断", "重新診斷", "Check again")))
+                .into_any_element(),
+        };
         Some(
             div()
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(px(8.))
-                .child(widgets::caption("诊断"))
+                .child(widgets::caption(tr!("诊断", "診斷", "Diagnostics")))
                 .child(body),
         )
     }
@@ -821,8 +847,12 @@ impl Shell {
         let running = cx.spawn(async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(checks)) => Ok(checks),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("诊断时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "诊断时出错：{join}",
+                    "診斷時出錯：{join}",
+                    "Diagnostics failed. {join}"
+                )),
             };
             // 诊断期间窗口关掉时不再需要结果
             let _closed = this.update(cx, |this, cx| {
@@ -883,7 +913,7 @@ fn cloud_files(files: Vec<FileLine>, scroll: &UniformListScrollHandle) -> impl I
                     .child(
                         div()
                             .flex_none()
-                            .w(px(110.))
+                            .w(px(160.))
                             .text_color(state)
                             .child(file.state.clone()),
                     )
@@ -931,12 +961,17 @@ fn gap_ring(gaps: Vec<f32>, center: (f32, f32), radius: f32, cx: &Context<Shell>
 /// 改请求头的面板上保存按钮写什么：还没定下的从头准备；停着的看改了请求头要不要接着跑。
 fn save_label(row: &Row) -> String {
     if !super::operations::resumes_after_headers(row) {
-        "保存".to_owned()
+        tr!("保存", "儲存", "Save").to_owned()
     } else if row.task.spec.pending().is_some() {
-        "保存并重新检测".to_owned()
+        tr!("保存并重新检测", "儲存並重新檢測", "Save and recheck").to_owned()
     } else {
         let failed = matches!(row.task.status, Status::Failed(_));
-        format!("保存并{}", resume_label(failed, row.task.write_only))
+        tr_format!(
+            "保存并{}",
+            "儲存並{}",
+            "Save and {}",
+            resume_label(failed, row.task.write_only)
+        )
     }
 }
 
@@ -998,10 +1033,14 @@ fn title(row: &Row, layout: Layout) -> Div {
     let kind = match &spec.kind {
         solen_app::Kind::Pending(_) => None,
         solen_app::Kind::Hls(_) => Some("HLS"),
-        solen_app::Kind::File(_) => Some("文件"),
+        solen_app::Kind::File(_) => Some(tr!("文件", "檔案", "File")),
         solen_app::Kind::Torrent(_) => Some("BT"),
-        solen_app::Kind::Cloud(_) => Some("PikPak 云离线"),
-        solen_app::Kind::Web(_) => Some("网页视频"),
+        solen_app::Kind::Cloud(_) => Some(tr!(
+            "PikPak 云离线",
+            "PikPak 雲離線",
+            "PikPak cloud download"
+        )),
+        solen_app::Kind::Web(_) => Some(tr!("网页视频", "網頁影片", "Web video")),
     };
     let source = format::source(&spec.url);
     let (top, width, lines) = if layout.single {

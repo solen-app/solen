@@ -7,6 +7,8 @@ mod acts;
 mod choosing;
 mod column;
 mod keys;
+#[cfg(target_os = "macos")]
+pub use keys::OpenSettings;
 mod list;
 mod notices;
 mod operations;
@@ -213,9 +215,9 @@ impl Shell {
                         Ok(changed) => changed,
                         Err(backdrop::Stopped { reason, software }) => {
                             let message = if software {
-                                format!("检测到软件渲染（{reason}），已切换为纯色背景")
+                                tr_format!("检测到软件渲染（{reason}），已切换为纯色背景", "檢測到軟體渲染（{reason}），已切換為純色背景", "Software rendering detected ({reason}). Using a solid background.")
                             } else {
-                                format!("动态背景无法启用，已改用纯色背景：{reason}")
+                                tr_format!("动态背景无法启用，已改用纯色背景：{reason}", "動態背景無法啟用，已改用純色背景：{reason}", "Dynamic background unavailable. Using a solid background. {reason}")
                             };
                             this.tell(message, cx);
                             true
@@ -354,7 +356,15 @@ impl Shell {
         match text.filter(|text| !text.trim().is_empty()) {
             Some(text) => self.submit(text, window, cx),
             None => self.paste.update(cx, |paste, cx| {
-                paste.refuse("剪贴板中没有文字".to_owned(), cx)
+                paste.refuse(
+                    tr!(
+                        "剪贴板中没有文字",
+                        "剪貼簿中沒有文字",
+                        "No text on clipboard"
+                    )
+                    .to_owned(),
+                    cx,
+                )
             }),
         }
     }
@@ -560,7 +570,14 @@ impl Shell {
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
-                self.tell(format!("无法读取设置：{error}"), cx);
+                self.tell(
+                    tr_format!(
+                        "无法读取设置：{error}",
+                        "無法讀取設定：{error}",
+                        "Could not read settings. {error}"
+                    ),
+                    cx,
+                );
                 return;
             }
         };

@@ -97,27 +97,31 @@ pub(super) fn stale(row: &Row) -> Scene {
         unreachable!("只对等用户的任务调用")
     };
     let what = match ask {
-        Ask::Quality => "选择清晰度",
-        Ask::Files => "选择文件",
-        Ask::Stream => "选择视频流",
-        Ask::Confirm => "开始前确认",
-        Ask::Components => "安装插件",
-        Ask::Page(PageAsk::Challenge) => "人机验证",
-        Ask::Page(PageAsk::Login) => "登录网站",
-        Ask::Page(PageAsk::Play) => "播放视频",
+        Ask::Quality => tr!("选择清晰度", "選擇解析度", "Select quality"),
+        Ask::Files => tr!("选择文件", "選擇檔案", "Choose files"),
+        Ask::Stream => tr!("选择视频流", "選擇影音串流", "Choose stream"),
+        Ask::Confirm => tr!("开始前确认", "開始前確認", "Confirm before starting"),
+        Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
+        Ask::Page(PageAsk::Challenge) => tr!("人机验证", "人機驗證", "Verification"),
+        Ask::Page(PageAsk::Login) => tr!("登录网站", "登入網站", "Sign in to site"),
+        Ask::Page(PageAsk::Play) => tr!("播放视频", "播放影片", "Play video"),
     };
     waiting(
         Readout {
-            state: "等你处理".into(),
+            state: tr!("等你处理", "等你處理", "Needs attention").into(),
             tone: theme::warn(),
             big: Big::Phrase(what.to_owned()),
             line: match ask {
-                Ask::Page(_) => "网页已关闭",
-                _ => "可选项需要重新检测",
+                Ask::Page(_) => tr!("网页已关闭", "網頁已關閉", "Page closed"),
+                _ => tr!(
+                    "可选项需要重新检测",
+                    "可選項需要重新檢測",
+                    "Options must be checked again"
+                ),
             }
             .to_owned(),
         },
-        steps::waiting(row, ask, &["下载"]),
+        steps::waiting(row, ask, &[tr!("下载", "下載", "Download")]),
         None,
         vec![DISCARD, Act::Do(Action::Resume, Rank::Primary)],
     )
@@ -140,7 +144,7 @@ pub(super) fn waiting(
 /// 「保存到」一组。
 pub(super) fn folder(picks: &Picks, around: &Around<'_>) -> Group {
     Group {
-        caption: "保存到",
+        caption: tr!("保存到", "儲存到", "Save to"),
         body: GroupBody::Folder(format::path(&picks.folder, around.home)),
     }
 }

@@ -45,7 +45,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择".into()),
+            prompt: Some(tr!("选择", "選擇", "Choose").into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -55,8 +55,23 @@ impl Shell {
                     this.pick(id, Pick::Folder(paths.swap_remove(0)), cx);
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => this.tell(format!("无法打开目录选择：{error}"), cx),
-                Err(_) => this.tell("目录选择没有返回结果".to_owned(), cx),
+                Ok(Err(error)) => this.tell(
+                    tr_format!(
+                        "无法打开目录选择：{error}",
+                        "無法開啟目錄選擇：{error}",
+                        "Could not open the folder picker. {error}"
+                    ),
+                    cx,
+                ),
+                Err(_) => this.tell(
+                    tr!(
+                        "目录选择没有返回结果",
+                        "目錄選擇沒有回傳結果",
+                        "The folder picker did not respond"
+                    )
+                    .to_owned(),
+                    cx,
+                ),
             });
         })
         .detach();

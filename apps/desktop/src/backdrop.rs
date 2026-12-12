@@ -189,7 +189,12 @@ impl Backdrop {
                 *waited += elapsed;
                 if *waited > STALL && state.failed.is_none() {
                     state.failed = Some(Stopped {
-                        reason: format!("GPU {} 秒没有画出一帧", STALL.as_secs()),
+                        reason: tr_format!(
+                            "GPU {} 秒没有画出一帧",
+                            "GPU {} 秒沒有畫出一幀",
+                            "No frame from the GPU in {} s",
+                            STALL.as_secs()
+                        ),
                         software: false,
                     });
                 }

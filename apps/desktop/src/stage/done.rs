@@ -15,26 +15,37 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let mut cells = Vec::new();
     if let Some(result) = result {
         cells.extend(
-            result
-                .duration
-                .map(|duration| Stat::new("时长", format::clock(duration))),
+            result.duration.map(|duration| {
+                Stat::new(tr!("时长", "時長", "Duration"), format::clock(duration))
+            }),
         );
-        cells.push(stats::bytes("大小", result.bytes));
-        cells.extend(
-            result
-                .resolution
-                .map(|(width, height)| Stat::new("画面", format!("{width}×{height}"))),
-        );
+        cells.push(stats::bytes(tr!("大小", "大小", "Size"), result.bytes));
+        cells.extend(result.resolution.map(|(width, height)| {
+            Stat::new(
+                tr!("画面", "畫面", "Resolution"),
+                format!("{width}×{height}"),
+            )
+        }));
     }
     let output = main_output(&row.task.spec).map(Path::to_path_buf);
-    cells.extend(output.map(|output| Stat::text("保存为", format::path(&output, around.home))));
+    cells.extend(output.map(|output| {
+        Stat::text(
+            tr!("保存为", "儲存為", "Saved as"),
+            format::path(&output, around.home),
+        )
+    }));
     let mut notes = Vec::new();
     // 存储里没有完成时刻的（0.6.0 之前完成的）不写
     if let Some(at) = row.task.finished_at.and_then(clock::day) {
         notes.push(Note::plain(if row.task.active.is_zero() {
-            format!("{at} 完成")
+            tr_format!("{at} 完成", "{at} 完成", "Completed {at}")
         } else {
-            format!("{at} 完成 · 用时 {}", format::duration(row.task.active))
+            tr_format!(
+                "{at} 完成 · 用时 {}",
+                "{at} 完成 · 用時 {}",
+                "Completed {at} · Took {}",
+                format::duration(row.task.active)
+            )
         }));
     }
     let skipped = match &row.disk {
@@ -42,25 +53,31 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         _ => 0,
     };
     if skipped > 0 {
-        notes.push(Note::warn(format!(
-            "{skipped} 个文件已从网盘删除，没有取回"
+        notes.push(Note::warn(tr_format!(
+            "{skipped} 个文件已从网盘删除，没有取回",
+            "{skipped} 個檔案已從雲端硬碟刪除，沒有取回",
+            "Files removed from cloud storage and skipped · {skipped}"
         )));
     }
     if row.present.as_ref().is_some_and(|at| at.shown.is_none()) {
-        notes.push(Note::warn("文件已不在原处"));
+        notes.push(Note::warn(tr!(
+            "文件已不在原处",
+            "檔案已不在原處",
+            "File no longer at this location"
+        )));
     }
     let big = match result {
         Some(result) => result
             .duration
             .map_or_else(|| Big::bytes(result.bytes), stopped::time),
-        None => Big::Phrase("下载完成".to_owned()),
+        None => Big::Phrase(tr!("下载完成", "下載完成", "Download complete").to_owned()),
     };
     Scene {
         stats: cells,
         notes,
         ..Scene::new(
             Readout {
-                state: "已完成".into(),
+                state: tr!("已完成", "已完成", "Completed").into(),
                 tone: theme::ink_2(),
                 big,
                 line: result.map_or_else(
@@ -69,7 +86,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 ),
             },
             Mode::Done,
-            steps::finished(row, &[("完成", Step::Done)]),
+            steps::finished(row, &[(tr!("完成", "完成", "Done"), Step::Done)]),
         )
     }
 }
@@ -84,38 +101,66 @@ pub(super) fn seeding(row: &Row, around: &Around<'_>) -> Scene {
                 number: format::ratio(progress.uploaded, progress.wanted),
                 unit: None,
             },
-            format!("分享率 · 已上传 {}", format::bytes(progress.uploaded)),
+            tr_format!(
+                "分享率 · 已上传 {}",
+                "分享率 · 已上傳 {}",
+                "Ratio · Uploaded {}",
+                format::bytes(progress.uploaded)
+            ),
         ),
         (Some(progress), None) => match progress.phase {
-            TorrentPhase::Checking { progress: share } => {
-                (Big::percent(share), "校验已下载的文件".to_owned())
-            }
-            _ => (Big::none(), "加入 BT 会话".to_owned()),
+            TorrentPhase::Checking { progress: share } => (
+                Big::percent(share),
+                tr!(
+                    "校验已下载的文件",
+                    "驗證已下載的檔案",
+                    "Verifying downloaded files"
+                )
+                .to_owned(),
+            ),
+            _ => (
+                Big::none(),
+                tr!("加入 BT 会话", "加入 BT 會話", "Joining BT session").to_owned(),
+            ),
         },
-        (None, _) => (Big::none(), "加入 BT 会话".to_owned()),
+        (None, _) => (
+            Big::none(),
+            tr!("加入 BT 会话", "加入 BT 會話", "Joining BT session").to_owned(),
+        ),
     };
     let upload = uploading.map_or(0., |progress| progress.upload_rate as f64);
     let mut cells = Vec::new();
     if let Some(progress) = uploading {
-        cells.push(stats::speed("上传", upload, None));
+        cells.push(stats::speed(tr!("上传", "上傳", "Upload"), upload, None));
         // 两边都下完了的节点互相断开（libtorrent 的 close_redundant_connections），连着的都是在下的
-        cells.push(Stat::new("节点", progress.peers.to_string()));
         cells.push(Stat::new(
-            "已做种",
+            tr!("节点", "節點", "Peers"),
+            progress.peers.to_string(),
+        ));
+        cells.push(Stat::new(
+            tr!("已做种", "已做種", "Seeding time"),
             format::duration(std::time::Duration::from_secs(progress.seeding_seconds)),
         ));
     }
     cells.extend(
         around
             .seeding
-            .map(|seeding| Stat::text("停止条件", until(seeding))),
+            .map(|seeding| Stat::text(tr!("停止条件", "停止條件", "Stop at"), until(seeding))),
     );
     let mut notes = Vec::new();
     if let Some(problem) = progress.and_then(|progress| progress.proxy_problem.as_ref()) {
-        notes.push(Note::warn(format!("BT 代理：{problem}")));
+        notes.push(Note::warn(tr_format!(
+            "BT 代理：{problem}",
+            "BT 代理：{problem}",
+            "BT proxy · {problem}"
+        )));
     }
     if let Some(error) = progress.and_then(|progress| progress.tracker_error.as_ref()) {
-        notes.push(Note::warn(format!("tracker 报错：{error}")));
+        notes.push(Note::warn(tr_format!(
+            "tracker 报错：{error}",
+            "tracker 報錯：{error}",
+            "Tracker error · {error}"
+        )));
     }
     Scene {
         stats: cells,
@@ -123,13 +168,13 @@ pub(super) fn seeding(row: &Row, around: &Around<'_>) -> Scene {
         diagnose: true,
         ..Scene::new(
             Readout {
-                state: "做种中".into(),
+                state: tr!("做种中", "做種中", "Seeding").into(),
                 tone: theme::deep(),
                 big,
                 line,
             },
             Mode::Seeding { upload },
-            steps::finished(row, &[("做种", Step::Now)]),
+            steps::finished(row, &[(tr!("做种", "做種", "Seed"), Step::Now)]),
         )
     }
 }
@@ -141,23 +186,29 @@ fn until(seeding: Seeding) -> String {
         minutes,
     } = seeding
     else {
-        return "下载完成后停止".to_owned();
+        return tr!("下载完成后停止", "下載完成後停止", "Stop after download").to_owned();
     };
-    let ratio =
-        ratio_percent.map(|percent| format!("分享率 {:.1}", f64::from(percent.get()) / 100.));
+    let ratio = ratio_percent.map(|percent| {
+        tr_format!(
+            "分享率 {:.1}",
+            "分享率 {:.1}",
+            "Ratio {:.1}",
+            f64::from(percent.get()) / 100.
+        )
+    });
     let time = minutes.map(|minutes| {
         let minutes = minutes.get();
         if minutes % 60 == 0 {
-            format!("{} 小时", minutes / 60)
+            tr_format!("{} 小时", "{} 小時", "{} h", minutes / 60)
         } else {
-            format!("{minutes} 分钟")
+            tr_format!("{minutes} 分钟", "{minutes} 分鐘", "{minutes} min")
         }
     });
     let parts: Vec<String> = ratio.into_iter().chain(time).collect();
     if parts.is_empty() {
-        "手动停止".to_owned()
+        tr!("手动停止", "手動停止", "Stop manually").to_owned()
     } else {
-        parts.join(" 或 ")
+        parts.join(tr!(" 或 ", " 或 ", " or "))
     }
 }
 

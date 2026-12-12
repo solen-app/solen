@@ -14,13 +14,15 @@ use crate::widgets::{Button, CONTAINER_RADIUS, Kind, Size};
 use crate::{format, theme};
 
 /// 在文件管理器里显示输出，各平台的叫法。
-const REVEAL: &str = if cfg!(target_os = "macos") {
-    "在访达中显示"
-} else if cfg!(target_os = "windows") {
-    "在资源管理器中显示"
-} else {
-    "在文件夹中显示"
-};
+fn reveal() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr!("在访达中显示", "在 Finder 中顯示", "Show in Finder")
+    } else if cfg!(target_os = "windows") {
+        tr!("在资源管理器中显示", "在檔案總管中顯示", "Show in Explorer")
+    } else {
+        tr!("在文件夹中显示", "在資料夾中顯示", "Show in folder")
+    }
+}
 
 impl Shell {
     /// 操作一行里的一个按钮。
@@ -31,7 +33,11 @@ impl Shell {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
             Act::More(actions) => return self.more(row, actions.clone(), cx),
-            Act::Offload => Button::new("offload", "交给 PikPak 云离线", Kind::Secondary),
+            Act::Offload => Button::new(
+                "offload",
+                tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
+                Kind::Secondary,
+            ),
             Act::Start {
                 label,
                 detail,
@@ -40,15 +46,36 @@ impl Shell {
                 .size(Size::Large)
                 .when_some(detail.clone(), |button, detail| button.detail(detail))
                 .disabled(!ready),
-            Act::SkipInstall => Button::new("skip-install", "不安装", Kind::Secondary),
+            Act::SkipInstall => Button::new(
+                "skip-install",
+                tr!("不安装", "不安裝", "Skip install"),
+                Kind::Secondary,
+            ),
             Act::ViewPlugin { settings, .. } => Button::new(
                 "view-plugin",
-                if *settings { "插件设置" } else { "查看" },
+                if *settings {
+                    tr!("插件设置", "外掛設定", "Plugin settings")
+                } else {
+                    tr!("查看", "查看", "View")
+                },
                 Kind::Text,
             ),
-            Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text),
-            Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary).size(Size::Large),
-            Act::SkipLogin => Button::new("skip-login", "不登录", Kind::Text),
+            Act::OpenPage => Button::new(
+                "open-page",
+                tr!("打开网页", "開啟網頁", "Open page"),
+                Kind::Text,
+            ),
+            Act::ShowPage => Button::new(
+                "show-page",
+                tr!("打开网页", "開啟網頁", "Open page"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
+            Act::SkipLogin => Button::new(
+                "skip-login",
+                tr!("不登录", "不登入", "Skip sign-in"),
+                Kind::Text,
+            ),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -102,9 +129,13 @@ impl Shell {
         let toggle = Act::More(actions.clone());
         div()
             .relative()
-            .child(Button::new("more", "更多", Kind::Text).on_click(
-                cx.listener(move |this, _, window, cx| this.run(id, toggle.clone(), window, cx)),
-            ))
+            .child(
+                Button::new("more", tr!("更多", "更多", "More"), Kind::Text).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.run(id, toggle.clone(), window, cx)
+                    }),
+                ),
+            )
             .when(open, |more| {
                 more.child(
                     div()
@@ -137,7 +168,14 @@ impl Shell {
         let failed = matches!(row.task.status, Status::Failed(_));
         let recorded = || {
             // 不知道已录多久（任务目录读不出、还没报进度）时不写
-            Amount::of(row).map(|amount| format!("已录 {}", format::clock(amount.duration)))
+            Amount::of(row).map(|amount| {
+                tr_format!(
+                    "已录 {}",
+                    "已錄 {}",
+                    "Recorded {}",
+                    format::clock(amount.duration)
+                )
+            })
         };
         let mut detail = None;
         let mut kind = match rank {
@@ -148,45 +186,103 @@ impl Shell {
         };
         let confirming = needs_confirm(row) && self.confirm_discard == Some(id);
         let (key, label): (&'static str, SharedString) = match action {
-            Action::PasteCurl => ("paste-curl", "粘贴 curl 并重试".into()),
-            Action::EditHeaders if row.task.spec.headers.is_empty() => {
-                ("headers", "添加请求头".into())
-            }
-            Action::EditHeaders => ("headers", "修改请求头".into()),
+            Action::PasteCurl => (
+                "paste-curl",
+                tr!(
+                    "粘贴 curl 并重试",
+                    "貼上 curl 並重試",
+                    "Paste cURL and retry"
+                )
+                .into(),
+            ),
+            Action::EditHeaders if row.task.spec.headers.is_empty() => (
+                "headers",
+                tr!("添加请求头", "新增請求標頭", "Add headers").into(),
+            ),
+            Action::EditHeaders => (
+                "headers",
+                tr!("修改请求头", "修改請求標頭", "Edit headers").into(),
+            ),
             Action::WriteRecorded => {
                 detail = recorded();
-                ("write-recorded", "写出已录的内容".into())
+                (
+                    "write-recorded",
+                    tr!("写出已录的内容", "輸出已錄的內容", "Save recording").into(),
+                )
             }
-            Action::SwitchToHls => ("switch-hls", "改存本地 HLS".into()),
-            Action::SwitchToMatroska => ("switch-mkv", "改用 MKV".into()),
+            Action::SwitchToHls => (
+                "switch-hls",
+                tr!("改存本地 HLS", "改存本地 HLS", "Use local HLS").into(),
+            ),
+            Action::SwitchToMatroska => {
+                ("switch-mkv", tr!("改用 MKV", "改用 MKV", "Use MKV").into())
+            }
             Action::InstallPlugin => ("install-plugin", self.install_plugin_label(row, cx)),
             Action::Resume if matches!(row.task.status, Status::Waiting(_)) => {
-                ("resume", "重新检测".into())
+                ("resume", tr!("重新检测", "重新檢測", "Check again").into())
             }
             Action::Resume => ("resume", resume_label(failed, row.task.write_only).into()),
-            Action::OpenFolder => ("open-folder", "打开保存目录".into()),
-            Action::LogIn => ("log-in", "重新登录 PikPak".into()),
-            Action::OpenPage => ("open-login", "在网页中登录".into()),
-            Action::LocalTorrent => ("local-torrent", "改用本机 BT".into()),
-            Action::Pause if row.logging_in() => ("pause", "取消登录".into()),
-            Action::Pause => ("pause", "暂停".into()),
+            Action::OpenFolder => (
+                "open-folder",
+                tr!("打开保存目录", "開啟儲存目錄", "Open folder").into(),
+            ),
+            Action::LogIn => (
+                "log-in",
+                tr!(
+                    "重新登录 PikPak",
+                    "重新登入 PikPak",
+                    "Sign in to PikPak again"
+                )
+                .into(),
+            ),
+            Action::OpenPage => (
+                "open-login",
+                tr!("在网页中登录", "在網頁中登入", "Sign in on page").into(),
+            ),
+            Action::LocalTorrent => (
+                "local-torrent",
+                tr!("改用本机 BT", "改用本機 BT", "Use local BT").into(),
+            ),
+            Action::Pause if row.logging_in() => (
+                "pause",
+                tr!("取消登录", "取消登入", "Cancel sign-in").into(),
+            ),
+            Action::Pause => ("pause", tr!("暂停", "暫停", "Pause").into()),
             Action::Stop => {
                 detail = recorded();
-                ("stop", "停止并写出".into())
+                (
+                    "stop",
+                    tr!("停止并写出", "停止並輸出", "Stop and save").into(),
+                )
             }
             Action::Discard if confirming => {
                 kind = Kind::Warn;
-                ("discard", "再次点击以删除已下载的内容".into())
+                (
+                    "discard",
+                    tr!(
+                        "再次点击以删除已下载的内容",
+                        "再次按一下以刪除已下載的內容",
+                        "Click again to delete downloaded data"
+                    )
+                    .into(),
+                )
             }
-            Action::Discard if row.task.status == Status::DiscardUnfinished => {
-                ("discard", "再次放弃".into())
-            }
-            Action::Discard => ("discard", "放弃任务".into()),
-            Action::Forget => ("forget", "从列表移除".into()),
-            Action::Seed => ("seed", "做种".into()),
-            Action::StopSeeding => ("stop-seeding", "停止做种".into()),
-            Action::Play => ("play", "播放".into()),
-            Action::Reveal => ("reveal", REVEAL.into()),
+            Action::Discard if row.task.status == Status::DiscardUnfinished => (
+                "discard",
+                tr!("再次放弃", "再次放棄", "Retry discard").into(),
+            ),
+            Action::Discard => ("discard", tr!("放弃任务", "放棄任務", "Discard").into()),
+            Action::Forget => (
+                "forget",
+                tr!("从列表移除", "從清單移除", "Remove from list").into(),
+            ),
+            Action::Seed => ("seed", tr!("做种", "做種", "Seed").into()),
+            Action::StopSeeding => (
+                "stop-seeding",
+                tr!("停止做种", "停止做種", "Stop seeding").into(),
+            ),
+            Action::Play => ("play", tr!("播放", "播放", "Play").into()),
+            Action::Reveal => ("reveal", reveal().into()),
         };
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
@@ -246,7 +342,12 @@ impl Shell {
 
     fn install_plugin_label(&self, row: &Row, cx: &Context<Self>) -> SharedString {
         let Some(web) = row.task.spec.web() else {
-            return "安装插件并重试".into();
+            return tr!(
+                "安装插件并重试",
+                "安裝外掛並重試",
+                "Install plugin and retry"
+            )
+            .into();
         };
         let found = self
             .tasks
@@ -256,11 +357,27 @@ impl Shell {
             .into_iter()
             .find(|info| info.id == web.plugin);
         match found {
-            Some(info) if matches!(info.state, PluginState::Broken(_)) => {
-                format!("重新安装 {} 并重试", info.name).into()
-            }
-            Some(info) => format!("安装 {} 并重试", info.name).into(),
-            None => format!("安装 {} 并重试", web.plugin).into(),
+            Some(info) if matches!(info.state, PluginState::Broken(_)) => tr_format!(
+                "重新安装 {} 并重试",
+                "重新安裝 {} 並重試",
+                "Reinstall {} and retry",
+                crate::i18n::plugin(&info.name, &info.name_i18n)
+            )
+            .into(),
+            Some(info) => tr_format!(
+                "安装 {} 并重试",
+                "安裝 {} 並重試",
+                "Install {} and retry",
+                crate::i18n::plugin(&info.name, &info.name_i18n)
+            )
+            .into(),
+            None => tr_format!(
+                "安装 {} 并重试",
+                "安裝 {} 並重試",
+                "Install {} and retry",
+                web.plugin
+            )
+            .into(),
         }
     }
 }

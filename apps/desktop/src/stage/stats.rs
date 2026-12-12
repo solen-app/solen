@@ -33,7 +33,7 @@ pub fn speed(label: &'static str, speed: f64, history: Option<Vec<f64>>) -> Stat
 /// 下载速度：按这一行最近几秒的进度算，下面是最近 60 秒的折线。
 pub fn download_speed(row: &Row, now: Instant) -> Stat {
     speed(
-        "速度",
+        tr!("速度", "速度", "Speed"),
         row.rate.bytes_per_second(now),
         Some(row.rate.history(now).to_vec()),
     )
@@ -51,14 +51,17 @@ pub fn left_bytes(row: &Row, now: Instant, left: Option<u64>) -> Stat {
 /// 剩余：`left` 为估出的时长；估不出时写「—」。
 pub fn left_time(left: Option<Duration>) -> Stat {
     Stat::new(
-        "剩余",
+        tr!("剩余", "剩餘", "Time left"),
         left.map_or_else(|| "—".to_owned(), format::duration),
     )
 }
 
 /// 保存到：输出所在的目录（主目录缩写成 `~`）。
 pub fn saved_to(row: &Row, around: &Around<'_>) -> Stat {
-    Stat::text("保存到", format::path(&folder(&row.task.spec), around.home))
+    Stat::text(
+        tr!("保存到", "儲存到", "Save to"),
+        format::path(&folder(&row.task.spec), around.home),
+    )
 }
 
 /// 已完成的与合计（`354` `/ 480`）；不知道合计时只写已完成的。

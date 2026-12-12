@@ -51,6 +51,12 @@ pub fn options(cx: &App) -> WindowOptions {
 
 /// 接管 `tasks`、`pages`（已注册给服务）与 `updates` 到应用退出，并把后打开的实例转交来的交给主窗口；之后才能开主窗口。
 pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        cx.on_action(|_: &OpenMain, cx| reopen(cx));
+        cx.on_action(|_: &QuitApp, cx| quit(cx));
+        menus(cx);
+    }
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
         TasksEvent::Configured(settings) => configured(settings, cx),
@@ -65,14 +71,40 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
     });
 }
 
+#[cfg(target_os = "macos")]
+gpui_kit::actions!(app_menu, [OpenMain, QuitApp]);
+
+#[cfg(target_os = "macos")]
+fn menus(cx: &mut App) {
+    use gpui_kit::{Menu, MenuItem};
+    cx.set_menus([Menu::new("Solen").items([
+        MenuItem::action(
+            tr!("打开主窗口", "開啟主視窗", "Open main window"),
+            OpenMain,
+        ),
+        MenuItem::action(tr!("设置", "設定", "Settings"), crate::shell::OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action(tr!("退出 Solen", "結束 Solen", "Quit Solen"), QuitApp),
+    ])]);
+}
+
 /// 设置改成了 `settings`：外观、内置网页的代理与自动检查更新随即照它。
 fn configured(settings: &Settings, cx: &mut App) {
     let Some((tasks, updates)) = tasks(cx).zip(updates(cx)) else {
         return;
     };
-    if theme::current() != settings.theme {
+    let language = settings
+        .language
+        .unwrap_or_else(solen_app::Language::system);
+    let changed = crate::i18n::current() != language;
+    if changed {
+        crate::i18n::set(language, cx);
+        #[cfg(target_os = "macos")]
+        menus(cx);
+    }
+    if changed || theme::current() != settings.theme {
         theme::set(settings.theme);
-        Tray::theme_changed(&tasks, cx);
+        Tray::appearance_changed(&tasks, cx);
         cx.refresh_windows();
     }
     if let Some(route) = WebRoute::existing(cx) {
@@ -133,7 +165,14 @@ pub fn show(
 /// 点托盘或程序坞要回到窗口：开着时带到前面，关着时重新打开。开不了时提示原因（下次窗口打开时看得到）。
 pub fn reopen(cx: &mut App) {
     if let Some(Err(error)) = show(None, cx) {
-        tell(format!("无法打开窗口：{error}"), cx);
+        tell(
+            tr_format!(
+                "无法打开窗口：{error}",
+                "無法開啟視窗：{error}",
+                "Could not open the window. {error}"
+            ),
+            cx,
+        );
     }
 }
 
@@ -170,7 +209,14 @@ fn with_shell(cx: &mut App, act: impl FnOnce(&mut Shell, &mut Window, &mut Conte
         })
     });
     if let Err(error) = done {
-        tell(format!("无法打开窗口：{error}"), cx);
+        tell(
+            tr_format!(
+                "无法打开窗口：{error}",
+                "無法開啟視窗：{error}",
+                "Could not open the window. {error}"
+            ),
+            cx,
+        );
     }
 }
 
@@ -188,7 +234,7 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
         return true;
     };
     let departure = tasks.read(cx).departure();
-    let leave = Leave::Window { back: back(cx) };
+    let leave = Leave::Window;
     let close = shell.update(cx, |shell, cx| shell.leave(leave, departure, window, cx));
     if close {
         cx.defer(move |cx| {
@@ -205,31 +251,59 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
 /// 主窗口关掉后怎么回来（写进关窗时的提示）；回不来时为 None（不给在后台继续）。macOS 上总能点程序坞里的图标；
 /// Linux 上托盘建得起也可能看不见（桌面没有托盘宿主），只算再次打开应用（要收得了转交）。
 #[cfg(target_os = "macos")]
-fn back(cx: &App) -> Option<&'static str> {
+pub(crate) fn back(cx: &App) -> Option<&'static str> {
     Some(if Tray::installed(cx) {
-        "点菜单栏或程序坞里的图标回到窗口"
+        tr!(
+            "点菜单栏或程序坞里的图标回到窗口",
+            "點選單列或 Dock裡的圖示回到視窗",
+            "click the menu bar or Dock icon to return"
+        )
     } else {
-        "点程序坞里的图标回到窗口"
+        tr!(
+            "点程序坞里的图标回到窗口",
+            "點選 Dock裡的圖示回到視窗",
+            "click the Dock icon to return"
+        )
     })
 }
 
 #[cfg(target_os = "windows")]
-fn back(cx: &App) -> Option<&'static str> {
+pub(crate) fn back(cx: &App) -> Option<&'static str> {
     let reopen = tasks(cx).is_some_and(|tasks| tasks.read(cx).receives_handoffs());
     match (Tray::installed(cx), reopen) {
-        (true, true) => Some("点通知区域的图标或再次打开应用回到窗口"),
-        (true, false) => Some("点通知区域的图标回到窗口"),
-        (false, true) => Some("再次打开应用回到窗口"),
+        (true, true) => Some(tr!(
+            "点通知区域的图标或再次打开应用回到窗口",
+            "點通知區域的圖示或再次開啟應用程式回到視窗",
+            "click the notification area icon or reopen Solen to return"
+        )),
+        (true, false) => Some(tr!(
+            "点通知区域的图标回到窗口",
+            "點通知區域的圖示回到視窗",
+            "click the notification area icon to return"
+        )),
+        (false, true) => Some(tr!(
+            "再次打开应用回到窗口",
+            "再次開啟應用程式回到視窗",
+            "reopen Solen to return"
+        )),
         (false, false) => None,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn back(cx: &App) -> Option<&'static str> {
+pub(crate) fn back(cx: &App) -> Option<&'static str> {
     let reopen = tasks(cx).is_some_and(|tasks| tasks.read(cx).receives_handoffs());
     match (Tray::installed(cx), reopen) {
-        (true, true) => Some("点托盘图标或再次打开应用回到窗口"),
-        (false, true) => Some("再次打开应用回到窗口"),
+        (true, true) => Some(tr!(
+            "点托盘图标或再次打开应用回到窗口",
+            "點系統匣圖示或再次開啟應用程式回到視窗",
+            "click the tray icon or reopen Solen to return"
+        )),
+        (false, true) => Some(tr!(
+            "再次打开应用回到窗口",
+            "再次開啟應用程式回到視窗",
+            "reopen Solen to return"
+        )),
         (_, false) => None,
     }
 }

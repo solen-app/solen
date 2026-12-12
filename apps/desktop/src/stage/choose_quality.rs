@@ -70,10 +70,10 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
                 .name
                 .clone()
                 .or_else(|| audio.language.clone())
-                .unwrap_or_else(|| format!("音轨 {}", audio.index + 1));
+                .unwrap_or_else(|| tr_format!("音轨 {}", "音軌 {}", "Track {}", audio.index + 1));
             Chip {
                 label: if audio.default {
-                    format!("{name} · 默认")
+                    tr_format!("{name} · 默认", "{name} · 預設", "{name} · Default")
                 } else {
                     name
                 },
@@ -87,7 +87,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     let mut groups = Vec::new();
     if !audio.is_empty() {
         groups.push(Group {
-            caption: "音轨",
+            caption: tr!("音轨", "音軌", "Audio track"),
             body: GroupBody::Chips(audio),
         });
     }
@@ -95,23 +95,23 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     groups.push(choose::folder(picks, around));
     let tier = format::variant(selected);
     let verb = if probe.live {
-        "开始录制"
+        tr!("开始录制", "開始錄製", "Start recording")
     } else {
-        "开始下载"
+        tr!("开始下载", "開始下載", "Start download")
     };
     let last = if picks.output == OutputKind::Hls {
-        "写出本地 HLS"
+        tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS")
     } else {
-        "写出 MP4"
+        tr!("写出 MP4", "輸出 MP4", "Save MP4")
     };
     let mut scene = choose::waiting(
         Readout {
-            state: "选择清晰度".into(),
+            state: tr!("选择清晰度", "選擇解析度", "Select quality").into(),
             tone: tone(),
             big: Big::Phrase(tier.clone()),
             line: size(picks.tier),
         },
-        steps::waiting(row, Ask::Quality, &["下载", last]),
+        steps::waiting(row, Ask::Quality, &[tr!("下载", "下載", "Download"), last]),
         Some(Choosing {
             options: Options::Tiers { items, rings },
             groups,
@@ -139,7 +139,11 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
 pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around<'_>) -> Scene {
     let size = |option: &Choice| {
         option.size.map(|size| {
-            let approx = if size.exact { "" } else { "约 " };
+            let approx = if size.exact {
+                ""
+            } else {
+                tr!("约 ", "約 ", "≈ ")
+            };
             format!("{approx}{}", format::bytes(size.bytes))
         })
     };
@@ -164,7 +168,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
     let tier = web_tier(option);
     choose::waiting(
         Readout {
-            state: "选择画质".into(),
+            state: tr!("选择画质", "選擇畫質", "Choose quality").into(),
             tone: tone(),
             big: Big::Phrase(tier.clone()),
             line: [Some(codecs(option)), size(option)]
@@ -173,7 +177,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
                 .collect::<Vec<_>>()
                 .join(" · "),
         },
-        steps::waiting(row, Ask::Quality, &["下载"]),
+        steps::waiting(row, Ask::Quality, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
             options: Options::Tiers {
                 items,
@@ -186,7 +190,11 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
             .chain([
                 DISCARD,
                 Act::Start {
-                    label: format!("开始下载 · {tier}"),
+                    label: tr_format!(
+                        "开始下载 · {tier}",
+                        "開始下載 · {tier}",
+                        "Download · {tier}"
+                    ),
                     detail: size(option),
                     ready: true,
                 },
@@ -198,7 +206,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
 /// 「输出」一组：MP4、本地 HLS、两者。
 pub(super) fn outputs(selected: OutputKind) -> Group {
     Group {
-        caption: "输出",
+        caption: tr!("输出", "輸出", "Output"),
         body: GroupBody::Chips(
             [OutputKind::Mp4, OutputKind::Hls, OutputKind::Both]
                 .into_iter()
@@ -215,7 +223,7 @@ pub(super) fn outputs(selected: OutputKind) -> Group {
 /// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道高度的为「原画」。
 pub fn web_tier(option: &Choice) -> String {
     let resolution = match (option.video.is_some(), option.height) {
-        (false, _) => "音频".to_owned(),
+        (false, _) => tr!("音频", "音訊", "Audio").to_owned(),
         (true, Some(height)) => {
             let fps = option
                 .fps
@@ -223,7 +231,7 @@ pub fn web_tier(option: &Choice) -> String {
                 .map_or_else(String::new, |fps| format!("{}", fps.round()));
             format!("{height}p{fps}")
         }
-        (true, None) => "原画".to_owned(),
+        (true, None) => tr!("原画", "原畫", "Original").to_owned(),
     };
     let hdr = option
         .dynamic_range
@@ -240,7 +248,7 @@ fn codecs(option: &Choice) -> String {
         VideoCodec::Vp9 => "VP9".to_owned(),
         VideoCodec::Av1 => "AV1".to_owned(),
         VideoCodec::Other(name) => name.clone(),
-        VideoCodec::Unknown => "视频".to_owned(),
+        VideoCodec::Unknown => tr!("视频", "影片", "Video").to_owned(),
     });
     let audio = option.audio_codec.as_ref().map(|codec| match codec {
         AudioCodec::Aac => "AAC".to_owned(),
@@ -252,7 +260,7 @@ fn codecs(option: &Choice) -> String {
         AudioCodec::Alac => "ALAC".to_owned(),
         AudioCodec::Vorbis => "Vorbis".to_owned(),
         AudioCodec::Other(name) => name.clone(),
-        AudioCodec::Unknown => "音频".to_owned(),
+        AudioCodec::Unknown => tr!("音频", "音訊", "Audio").to_owned(),
     });
     let streams = [video, audio]
         .into_iter()

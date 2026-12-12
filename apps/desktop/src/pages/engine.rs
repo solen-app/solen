@@ -28,8 +28,14 @@ pub fn build(
     cx: &mut App,
 ) -> Result<Built, String> {
     if let Some(dir) = &data_dir {
-        std::fs::create_dir_all(dir)
-            .map_err(|error| format!("无法创建内置网页数据目录 {}：{error}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|error| {
+            tr_format!(
+                "无法创建内置网页数据目录 {}：{error}",
+                "無法建立內建網頁資料目錄 {}：{error}",
+                "Could not create web data folder {}. {error}",
+                dir.display()
+            )
+        })?;
     }
     let (inbox, events) = Inbox::new();
     let on_event = {
@@ -104,7 +110,13 @@ pub fn build(
         window,
         cx,
     )
-    .map_err(|error| format!("无法创建网页：{error}"))?;
+    .map_err(|error| {
+        tr_format!(
+            "无法创建网页：{error}",
+            "無法建立網頁：{error}",
+            "Could not open the browser. {error}"
+        )
+    })?;
     Ok(Built {
         webview: cx.new(|_| webview),
         inbox,
