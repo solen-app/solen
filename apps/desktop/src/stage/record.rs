@@ -13,8 +13,12 @@ pub fn record(row: &Row) -> Div {
     widgets::record(
         "stage-signal",
         row.signals.iter().rev().take(SHOWN).map(|signal| Line {
-            at: signal.at.clone().into(),
-            text: signal.text.clone().into(),
+            at: signal
+                .at
+                .clone()
+                .unwrap_or_else(|| tr!("上次", "上次", "Previous").to_owned())
+                .into(),
+            text: signal.message.text().into(),
             repeat: signal.repeat,
             warn: signal.level != Level::Info,
         }),

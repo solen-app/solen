@@ -1012,25 +1012,35 @@ fn output_taken(output: &Path) -> Stop {
 /// 删源，这里删掉）。其余情况标记作废、删掉：输出在则是别人的。
 async fn placed(work_dir: &Path, source: &Path, output: &Path) -> Result<bool, Stop> {
     let marker = work_dir.join(PLACING);
-    let target = match tokio::fs::read(&marker).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(Stop::disk(&marker, &error)),
-    };
-    // 空标记只能证明任务目录同名的原输出。切换容器保留任务目录，不能据此认领新路径。
-    let matches = if target.is_empty() {
-        output.file_name().is_some() && crate::naming::file_work_dir(output) == work_dir
-    } else {
-        output
-            .to_str()
-            .is_some_and(|path| path.as_bytes() == target)
-    };
-    if !matches {
-        remove(&marker).await?;
+    let file = marker.clone();
+    let output_path = output.to_str().expect("存储中的输出路径是 UTF-8");
+    let limit = output_path.len() as u64 + 1;
+    let target = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let file = match crate::file::open_no_follow(&file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("placing must be a regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    })
+    .await
+    .expect("读取标记的阻塞任务不会 panic")
+    .map_err(|error| Stop::disk(&marker, &error))?;
+    let Some(target) = target else {
         return Ok(false);
-    }
+    };
+    // 空标记没有记录输出路径。切换容器后只有源和输出仍是同一个文件才能证明已经换上。
     let ours = match (exists(source).await?, exists(output).await?) {
-        (false, true) => true,
+        (false, true) if target.is_empty() => {
+            output.file_name().is_some() && crate::naming::file_work_dir(output) == work_dir
+        }
+        (false, true) => output_path.as_bytes() == target,
         (true, true) => {
             let (a, b) = (source.to_path_buf(), output.to_path_buf());
             let same = tokio::task::spawn_blocking(move || same_file::is_same_file(&a, &b))
@@ -1057,9 +1067,19 @@ async fn place(work_dir: &Path, source: &Path, output: &Path) -> Result<(), Stop
     let target = output
         .to_str()
         .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出路径无法表示为 UTF-8"))?;
-    tokio::fs::write(&marker, target.as_bytes())
-        .await
-        .map_err(|error| Stop::disk(&marker, &error))?;
+    let target = target.to_owned();
+    let path = marker.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(target.as_bytes())
+    })
+    .await
+    .expect("写入标记的阻塞任务不会 panic")
+    .map_err(|error| Stop::disk(&marker, &error))?;
     match tokio::fs::hard_link(source, output).await {
         Ok(()) => remove(source).await,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1210,7 +1230,25 @@ mod tests {
         assert!(work.join(PLACING).exists());
     }
 
-    /// 上次换上后中断：有标记、源不在而输出在，或两者是同一个文件（硬链接后没删源），都算换上了；输出是别的文件或
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_marker_link_is_neither_read_nor_overwritten() {
+        let dir = dir("placing-link");
+        let output = dir.join("out.mp4");
+        let work = crate::naming::file_work_dir(&output);
+        std::fs::create_dir(&work).unwrap();
+        let source = work.join("merged.mp4");
+        let target = dir.join("unrelated");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, work.join(PLACING)).unwrap();
+        assert!(placed(&work, &source, &output).await.is_err());
+        std::fs::write(&source, b"ours").unwrap();
+        assert!(place(&work, &source, &output).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(!output.exists());
+    }
+
+    /// 上次换上后中断：目标匹配、源不在而输出在，或两者是同一个文件（硬链接后没删源），都算换上了；输出是别的文件或
     /// 没有标记时不算，作废的标记删掉。
     #[tokio::test]
     async fn an_interrupted_placing_is_recognized_only_with_the_marker() {
@@ -1234,6 +1272,14 @@ mod tests {
             );
             assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
         }
+        let merged = work.join("merged.mkv");
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&merged, b"ours").unwrap();
+        std::fs::hard_link(&merged, &other).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        assert!(placed(&work, &merged, &other).await.ok().unwrap());
+        assert!(!merged.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"ours");
         std::fs::write(&marker, b"").unwrap();
         assert!(placed(&work, &source, &output).await.ok().unwrap());
         std::fs::hard_link(&output, &source).unwrap();

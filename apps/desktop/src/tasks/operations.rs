@@ -11,8 +11,7 @@ use tokio::sync::oneshot;
 
 use super::Tasks;
 use super::row::{Disk, Present, Row};
-use crate::format;
-use crate::signals::Level;
+use crate::signals::{Kept, Level, Message};
 
 /// 一次粘贴的结果。
 pub struct Pasted {
@@ -328,15 +327,7 @@ impl Tasks {
         let started = match self.service.install_task_plugin(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                row.signal(
-                    Level::Info,
-                    tr!(
-                        "安装插件并重试",
-                        "安裝外掛並重試",
-                        "Install plugin and retry"
-                    )
-                    .to_owned(),
-                );
+                row.signal(Level::Info, Message::Install);
                 true
             }
             Err(error) => {
@@ -373,15 +364,7 @@ impl Tasks {
         let started = match self.service.write_recorded(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                row.signal(
-                    Level::Info,
-                    tr!(
-                        "停止续录，写出已录的内容",
-                        "停止續錄，輸出已錄的內容",
-                        "Stopping and saving recording"
-                    )
-                    .to_owned(),
-                );
+                row.signal(Level::Info, Message::StopRecording);
                 true
             }
             Err(error) => {
@@ -491,60 +474,33 @@ impl Tasks {
             ));
             return;
         }
-        let already = match &row.disk {
-            Disk::Read(Some(Saved::Hls(saved))) => (saved.segments > 0)
-                .then(|| tr_format!("{} 片", "{} 片", "Segments · {}", saved.segments)),
-            Disk::Read(Some(Saved::File(saved))) => {
-                (saved.bytes > 0).then(|| format::bytes(saved.bytes))
-            }
-            Disk::Cloud(files) => {
-                let done: u64 = files.iter().filter(|f| f.done).map(|f| f.size).sum();
-                (done > 0).then(|| format::bytes(done))
-            }
-            Disk::Web(bytes) => (*bytes > 0).then(|| format::bytes(*bytes)),
-            // BT 的说法另写，见下面
-            Disk::Torrent(_) | Disk::Read(None) | Disk::Unread | Disk::Unreadable(_) => None,
-        };
-        let label = if row.task.spec.pending().is_some() {
-            tr!("重新准备", "重新準備", "Prepare again")
-        } else {
-            resume_label(
-                matches!(row.task.status, Status::Failed(_)),
-                row.task.write_only,
-            )
-        };
         match self.service.resume(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                let text = match (&row.disk, already) {
-                    (Disk::Torrent(saved), _) if !saved.trusted => {
-                        tr_format!(
-                            "{label}：重新校验已下载的文件",
-                            "{label}：重新驗證已下載的檔案",
-                            "{label} · Verifying downloaded files"
-                        )
+                let bytes = |n| (n > 0).then_some(Kept::Bytes(n));
+                let kept = match &row.disk {
+                    Disk::Read(Some(Saved::Hls(saved))) => {
+                        (saved.segments > 0).then_some(Kept::Segments(saved.segments))
                     }
-                    (Disk::Torrent(saved), _) if saved.info.done > 0 => {
-                        tr_format!(
-                            "{label}：已有 {}",
-                            "{label}：已有 {}",
-                            "{label} · {} available",
-                            format::bytes(saved.info.done)
-                        )
+                    Disk::Read(Some(Saved::File(saved))) => bytes(saved.bytes),
+                    Disk::Cloud(files) => {
+                        let done: u64 = files.iter().filter(|f| f.done).map(|f| f.size).sum();
+                        (done > 0).then_some(Kept::Cloud(done))
                     }
-                    (Disk::Cloud(_), Some(already)) => tr_format!(
-                        "{label}：已取回 {already}",
-                        "{label}：已取回 {already}",
-                        "{label} · {already} fetched"
-                    ),
-                    (_, Some(already)) => tr_format!(
-                        "{label}：已有 {already}",
-                        "{label}：已有 {already}",
-                        "{label} · {already} available"
-                    ),
-                    (_, None) => label.to_owned(),
+                    Disk::Web(done) => bytes(*done),
+                    Disk::Torrent(saved) if !saved.trusted => Some(Kept::Verify),
+                    Disk::Torrent(saved) => bytes(saved.info.done),
+                    Disk::Read(None) | Disk::Unread | Disk::Unreadable(_) => None,
                 };
-                row.signal(Level::Info, text);
+                row.signal(
+                    Level::Info,
+                    Message::Resume {
+                        kept,
+                        pending: row.task.spec.pending().is_some(),
+                        failed: matches!(row.task.status, Status::Failed(_)),
+                        write_only: row.task.write_only,
+                    },
+                );
             }
             Err(error) => self.add_notice(tr_format!(
                 "继续「{title}」失败：{}",

@@ -21,12 +21,13 @@ pub use self::breaks::hour_share;
 pub use self::operations::{Pasted, Refusal, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
+pub(crate) use self::row::hls_summary;
 pub use self::row::{
     Amount, Disk, FileAmount, Output, Row, Walked, finished_text, folder, main_output,
 };
 #[cfg(test)]
 pub use self::row::{Present, sample};
-use crate::signals::Level;
+use crate::signals::{Level, Message};
 use crate::wait::within;
 
 /// 多久读一次保存目录所在盘的可用空间。
@@ -281,15 +282,7 @@ impl Tasks {
                     if progress.stage == Stage::Recording
                         && let Some(session) = row.breaks.observe(row.progress.as_ref(), &progress)
                     {
-                        row.signal(
-                            Level::Warn,
-                            tr_format!(
-                                "与来源衔接中断，开始会话 {}",
-                                "與來源銜接中斷，開始會話 {}",
-                                "Stream interrupted. Starting session {}",
-                                session + 1
-                            ),
-                        );
+                        row.signal(Level::Warn, Message::NewSession(session + 1));
                     }
                     row.progress = Some(*progress);
                 }
@@ -374,74 +367,28 @@ impl Tasks {
                     row.task.seeding = true;
                     // 下载时的进度不再适用
                     row.torrent_progress = None;
-                    row.signal(
-                        Level::Info,
-                        tr!("开始做种", "開始做種", "Started seeding").to_owned(),
-                    );
+                    row.signal(Level::Info, Message::Seeding);
                 }
             }
             Event::SeedingNotSaved { id, reason } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(
-                        Level::Warn,
-                        tr_format!(
-                            "做种进度保存失败：{reason}",
-                            "做種進度儲存失敗：{reason}",
-                            "Could not save seeding progress. {reason}"
-                        ),
-                    );
+                    row.signal(Level::Warn, Message::SeedSave(reason));
                 }
             }
             Event::SeedingEnded { id, end, unsaved } => {
                 let title = self.title(id);
                 if let Some(row) = self.row_mut(id) {
                     row.task.seeding = false;
-                    let uploaded = row.torrent_progress.as_ref().map(|progress| {
-                        tr_format!(
-                            "已上传 {} · 分享率 {}",
-                            "已上傳 {} · 分享率 {}",
-                            "Uploaded {} · Ratio {}",
-                            crate::format::bytes(progress.uploaded),
-                            crate::format::ratio(progress.uploaded, progress.wanted)
-                        )
-                    });
-                    let (level, text) = match end {
-                        SeedEnd::Reached => (
-                            Level::Info,
-                            tr!(
-                                "已达到做种条件，停止做种",
-                                "已達到做種條件，停止做種",
-                                "Seeding target reached. Stopped seeding."
-                            )
-                            .to_owned(),
-                        ),
-                        SeedEnd::Stopped => (
-                            Level::Info,
-                            tr!("停止做种", "停止做種", "Stop seeding").to_owned(),
-                        ),
-                        SeedEnd::Incomplete => (
-                            Level::Warn,
-                            tr!(
-                                "磁盘上的文件不完整，停止做种",
-                                "磁碟上的檔案不完整，停止做種",
-                                "Files on disk are incomplete. Stopped seeding."
-                            )
-                            .to_owned(),
-                        ),
-                        SeedEnd::Failed(message) => (
-                            Level::Error,
-                            tr_format!(
-                                "做种出错：{message}",
-                                "做種出錯：{message}",
-                                "Seeding failed. {message}"
-                            ),
-                        ),
+                    let totals = row
+                        .torrent_progress
+                        .as_ref()
+                        .map(|p| (p.uploaded, p.wanted));
+                    let level = match end {
+                        SeedEnd::Reached | SeedEnd::Stopped => Level::Info,
+                        SeedEnd::Incomplete => Level::Warn,
+                        SeedEnd::Failed(_) => Level::Error,
                     };
-                    let text = match uploaded {
-                        Some(uploaded) => format!("{text} · {uploaded}"),
-                        None => text,
-                    };
-                    row.signal(level, text);
+                    row.signal(level, Message::SeedEnded(end, totals));
                 }
                 if let Some(error) = unsaved {
                     self.add_notice(tr_format!("「{title}」的做种状态保存失败（{error}），下次打开后可能继续做种", "「{title}」的做種狀態儲存失敗（{error}），下次開啟後可能繼續做種", "Could not save seeding status for “{title}” ({error}). Seeding may resume on next launch."
@@ -478,7 +425,7 @@ impl Tasks {
             }
             Event::MediaWarning { id, text } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.signal(Level::Warn, text);
+                    row.signal(Level::Warn, Message::Raw(text));
                 }
             }
             Event::TotalUnsaved { id, error } => {
@@ -585,18 +532,9 @@ impl Tasks {
             row.preparation = None;
         }
         if preparing && row.task.status == Status::Running {
-            row.signal(
-                Level::Info,
-                tr_format!(
-                    "开始下载 · 保存为 {}",
-                    "開始下載 · 儲存為 {}",
-                    "Download started · Saving as {}",
-                    row.file_name
-                ),
-            );
+            row.signal(Level::Info, Message::Download(row.file_name.clone()));
         } else if settled && row.file_name != name {
-            let text = tr_format!("保存为 {}", "儲存為 {}", "Saving as {}", row.file_name);
-            row.signal(Level::Info, text);
+            row.signal(Level::Info, Message::Renamed(row.file_name.clone()));
         }
         if state(&row.task.status) == was {
             return;
@@ -903,46 +841,19 @@ fn ended_signal(
     status: &Status,
     spec: &solen_app::TaskSpec,
     result: Option<&Finished>,
-) -> (Level, String) {
+) -> (Level, Message) {
     match status {
         Status::Done => (
             Level::Info,
             match (result, spec.hls()) {
-                (None, _) => tr!("完成", "完成", "Done").to_owned(),
-                (Some(r), Some(_)) => {
-                    tr_format!("写出 {}", "輸出 {}", "Saved {}", finished_text(spec, r))
-                }
-                (Some(r), None) => tr_format!(
-                    "下载完成 · {}",
-                    "下載完成 · {}",
-                    "Download complete · {}",
-                    crate::format::bytes(r.bytes)
-                ),
+                (None, _) => Message::Done,
+                (Some(r), Some(hls)) => Message::Written(hls.output.clone(), r.clone()),
+                (Some(r), None) => Message::Downloaded(r.bytes),
             },
         ),
-        Status::Paused if spec.torrent().is_some() || spec.cloud().is_some() => (
-            Level::Info,
-            tr!(
-                "已暂停，已下载的内容保留",
-                "已暫停，已下載的內容保留",
-                "Paused. Downloaded data retained."
-            )
-            .to_owned(),
-        ),
-        Status::Paused => (
-            Level::Info,
-            tr!(
-                "已暂停，已下载的内容保留",
-                "已暫停，已下載的內容保留",
-                "Paused. Downloaded data retained."
-            )
-            .to_owned(),
-        ),
-        Status::Failed(failure) => (Level::Error, failure.message.clone()),
-        Status::Waiting(_) => (
-            Level::Info,
-            tr!("等待处理", "等待處理", "Waiting for input").to_owned(),
-        ),
+        Status::Paused => (Level::Info, Message::Paused),
+        Status::Failed(failure) => (Level::Error, Message::Raw(failure.message.clone())),
+        Status::Waiting(_) => (Level::Info, Message::Waiting),
         Status::Preparing | Status::Running | Status::DiscardUnfinished => {
             unreachable!(
                 "任务服务只在任务停下后发结束事件，停下的状态不会是准备中、运行中或放弃没做完"
