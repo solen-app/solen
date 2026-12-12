@@ -156,7 +156,14 @@ impl Tasks {
     /// 选了退出，但面板开着期间再次打开过应用：不退出了，提示原因。
     pub fn stay_after_reopen(&mut self) {
         self.stay();
-        self.add_notice("应用被再次打开，已取消退出".to_owned());
+        self.add_notice(
+            tr!(
+                "应用被再次打开，已取消退出",
+                "應用程式被再次開啟，已取消結束",
+                "Quit canceled because Solen was reopened"
+            )
+            .to_owned(),
+        );
     }
 
     /// 不退出：在等答复的系统退出请求随之取消（注销、关机不再进行）。
@@ -184,8 +191,7 @@ impl Tasks {
         }
         match self.service.flush() {
             Ok(()) => self.leave(cx),
-            Err(error) => self.cancel_quit(format!(
-                "有任务的状态保存失败（{error}），已取消退出；再次关闭窗口时可以选择仍然退出"
+            Err(error) => self.cancel_quit(tr_format!("有任务的状态保存失败（{error}），已取消退出；再次关闭窗口时可以选择仍然退出", "有任務的狀態儲存失敗（{error}），已取消結束；再次關閉視窗時可以選擇仍然結束", "Quit canceled. Some task states could not be saved ({error}). Close the window again to quit anyway."
             )),
         }
     }

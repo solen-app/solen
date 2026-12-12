@@ -16,16 +16,25 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             stats: vec![stats::saved_to(row, around)],
             ..Scene::new(
                 Readout {
-                    state: "下载中".into(),
+                    state: tr!("下载中", "下載中", "Downloading").into(),
                     tone: tone(),
                     big: Big::none(),
-                    line: "加入 BT 会话".to_owned(),
+                    line: tr!("加入 BT 会话", "加入 BT 會話", "Joining BT session").to_owned(),
                 },
                 Mode::Downloading {
                     progress: 0.,
                     speed,
                 },
-                steps::running(row, steps::sequence(&["下载", "收尾"], 0)),
+                steps::running(
+                    row,
+                    steps::sequence(
+                        &[
+                            tr!("下载", "下載", "Download"),
+                            tr!("收尾", "收尾", "Finishing"),
+                        ],
+                        0,
+                    ),
+                ),
             )
         };
     };
@@ -43,56 +52,77 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         (progress.pieces > 0).then(|| progress.reachable as f32 / progress.pieces as f32);
     let (state, tone_now, big, line, shown, stages, at) = match progress.phase {
         TorrentPhase::Checking { progress: share } => (
-            "校验中",
+            tr!("校验中", "驗證中", "Verifying"),
             tone(),
             Big::percent(share),
-            "校验磁盘上已有的文件".to_owned(),
+            tr!(
+                "校验磁盘上已有的文件",
+                "驗證磁碟上已有的檔案",
+                "Verifying existing files"
+            )
+            .to_owned(),
             share,
-            &["校验", "下载", "收尾"][..],
+            &[
+                tr!("校验", "驗證", "Verify"),
+                tr!("下载", "下載", "Download"),
+                tr!("收尾", "收尾", "Finishing"),
+            ][..],
             0,
         ),
         TorrentPhase::Downloading if progress.peers == 0 => (
-            "查找节点",
+            tr!("查找节点", "查找節點", "Finding peers"),
             tone(),
             Big::percent(fraction),
             format!(
                 "{amount} · {}",
                 if progress.tracker_error.is_some() {
-                    "tracker 报错"
+                    tr!("tracker 报错", "tracker 報錯", "Tracker error")
                 } else {
-                    "尚未连接节点"
+                    tr!("尚未连接节点", "尚未連接節點", "No connected peers")
                 }
             ),
             fraction,
-            &["下载", "收尾"][..],
+            &[
+                tr!("下载", "下載", "Download"),
+                tr!("收尾", "收尾", "Finishing"),
+            ][..],
             0,
         ),
         TorrentPhase::Downloading if progress.scarce => (
-            "资源不足",
+            tr!("资源不足", "資源不足", "Incomplete"),
             crate::theme::warn(),
             Big::percent(fraction),
             amount,
             fraction,
-            &["下载", "收尾"][..],
+            &[
+                tr!("下载", "下載", "Download"),
+                tr!("收尾", "收尾", "Finishing"),
+            ][..],
             0,
         ),
         TorrentPhase::Downloading => (
-            "下载中",
+            tr!("下载中", "下載中", "Downloading"),
             tone(),
             Big::percent(fraction),
             amount,
             fraction,
-            &["下载", "收尾"][..],
+            &[
+                tr!("下载", "下載", "Download"),
+                tr!("收尾", "收尾", "Finishing"),
+            ][..],
             0,
         ),
         // 做种在任务完成之后，那时不在这里画
         TorrentPhase::Finishing | TorrentPhase::Seeding => (
-            "收尾",
+            tr!("收尾", "收尾", "Finishing"),
             tone(),
             Big::percent(1.),
-            "正在保存续传数据".to_owned(),
+            tr!("正在保存续传数据", "正在儲存續傳資料", "Saving resume data").to_owned(),
             1.,
-            &["下载", "收尾"][..],
+            &[
+                tr!("下载", "下載", "Download"),
+                tr!("收尾", "收尾", "Finishing"),
+            ][..],
             1,
         ),
     };
@@ -100,23 +130,42 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     if progress.scarce
         && let Some(share) = reachable
     {
-        notes.push(Note::warn(format!(
+        notes.push(Note::warn(tr_format!(
             "在线节点只有 {}% 的内容，需要等待更多节点上线",
+            "線上節點只有 {}% 的內容，需要等待更多節點上線",
+            "Online peers have only {}% of the content. Waiting for more peers.",
             (share * 100.).floor()
         )));
     }
     if let Some(error) = &progress.tracker_error {
-        notes.push(Note::warn(format!("tracker 报错：{error}")));
+        notes.push(Note::warn(tr_format!(
+            "tracker 报错：{error}",
+            "tracker 報錯：{error}",
+            "Tracker error · {error}"
+        )));
     }
     if let Some(problem) = &progress.proxy_problem {
-        notes.push(Note::warn(format!("BT 代理：{problem}")));
+        notes.push(Note::warn(tr_format!(
+            "BT 代理：{problem}",
+            "BT 代理：{problem}",
+            "BT proxy · {problem}"
+        )));
     }
     let stats = vec![
         stats::download_speed(row, around.now),
-        stats::speed("上传", progress.upload_rate as f64, None),
-        Stat::new("节点", progress.peers.to_string()).unit(format!("做种 {}", progress.seeds)),
+        stats::speed(
+            tr!("上传", "上傳", "Upload"),
+            progress.upload_rate as f64,
+            None,
+        ),
+        Stat::new(tr!("节点", "節點", "Peers"), progress.peers.to_string()).unit(tr_format!(
+            "做种 {}",
+            "做種 {}",
+            "Seeds {}",
+            progress.seeds
+        )),
         Stat::new(
-            "可下载",
+            tr!("可下载", "可下載", "Availability"),
             reachable.map_or_else(
                 || "—".to_owned(),
                 |share| format!("{}", (share * 100.).floor()),

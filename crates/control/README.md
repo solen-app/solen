@@ -57,6 +57,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
+- `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。
 - `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
@@ -103,6 +104,12 @@ HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按�
 
 同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
 
+## 本地化
+
+插件的 `name`、`description`、设置项 `title`、选项 `label`、禁用原因 `reason` 和版本摘要 `summary` 可附带同名的 `_i18n` 对象。按 `effectiveLanguage` 取值，缺少对应键时使用原字段。隔离方式见 `isolation.isolated` 与 `isolation.detail`，其中包含 `backend` 或 `reason` 及相关的 `symbol`、`path`。
+
 ## 错误
+
+客户端使用 `error.message` 和 `error.data.parameters` 对象生成提示。参数按错误类型包含任务编号 `task`、插件编号 `plugin`、未确认权限 `missing`、路径 `path` 或超时秒数 `seconds` 等。粘贴超过行数上限时，`invalid-input` 携带 `{"reason":"too-many-lines","count":51,"limit":50}`。cURL 与专用链接解析失败时，`reason` 为 `invalid-curl` 或 `invalid-link`，`cause` 区分具体原因，例如 `{"reason":"invalid-curl","cause":"missing-value","option":"-H"}`。任务失败时 `status.reason` 保持原有写法，`status.parameters.status` 为 HTTP 状态码（如有），`status.retryHelps` 表示处理故障后重试是否可能成功。诊断原文不参与程序判断。
 
 `error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，连接数已满为 -32002，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。

@@ -35,8 +35,13 @@ pub struct Refusal {
 fn refusal(error: Error) -> String {
     match error {
         Error::InvalidInput(reason) => reason,
-        Error::TorrentTaken(_) => "这个种子已在任务里".to_owned(),
-        error => error.to_string(),
+        Error::TorrentTaken(_) => tr!(
+            "这个种子已在任务里",
+            "這個種子已在任務裡",
+            "This torrent is already in the task list"
+        )
+        .to_owned(),
+        error => crate::i18n::error(&error),
     }
 }
 
@@ -46,15 +51,22 @@ fn now_seconds() -> Result<i64, String> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .ok_or_else(|| "系统时钟早于 1970 年，无法新建任务".to_owned())
+        .ok_or_else(|| {
+            tr!(
+                "系统时钟早于 1970 年，无法新建任务",
+                "系統時鐘早於 1970 年，無法新建任務",
+                "Cannot add tasks. The system clock is set before 1970."
+            )
+            .to_owned()
+        })
 }
 
 /// 继续一个停着的任务的叫法：选了只写出的改回续录叫继续录制，失败的叫重试，暂停的叫继续。
 pub fn resume_label(failed: bool, write_only: bool) -> &'static str {
     match (write_only, failed) {
-        (true, _) => "继续录制",
-        (false, true) => "重试",
-        (false, false) => "继续",
+        (true, _) => tr!("继续录制", "繼續錄製", "Resume recording"),
+        (false, true) => tr!("重试", "重試", "Retry"),
+        (false, false) => tr!("继续", "繼續", "Resume"),
     }
 }
 
@@ -68,7 +80,12 @@ impl Tasks {
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Pasted>, String> {
         if self.quitting() {
-            return Err("正在退出，无法新建任务".to_owned());
+            return Err(tr!(
+                "正在退出，无法新建任务",
+                "正在結束，無法新建任務",
+                "Cannot add tasks while quitting"
+            )
+            .to_owned());
         }
         let at = now_seconds()?;
         let (reply, pasted) = oneshot::channel();
@@ -100,7 +117,11 @@ impl Tasks {
                         created: Vec::new(),
                         refused: vec![Refusal {
                             text: whole,
-                            reason: format!("新建时出错：{join}"),
+                            reason: tr_format!(
+                                "新建时出错：{join}",
+                                "新建時出錯：{join}",
+                                "Could not add task. {join}"
+                            ),
                             existing: None,
                         }],
                     },
@@ -230,7 +251,11 @@ impl Tasks {
                 let disk = match result {
                     Ok(Ok(disk)) => disk,
                     Ok(Err(error)) => Disk::Unreadable(error.to_string()),
-                    Err(join) => Disk::Unreadable(format!("读取时出错：{join}")),
+                    Err(join) => Disk::Unreadable(tr_format!(
+                        "读取时出错：{join}",
+                        "讀取時出錯：{join}",
+                        "Could not read data. {join}"
+                    )),
                 };
                 // 读的期间任务又运行过、停下了的，这次读到的已过时，停下时另读了
                 if let Some(row) = this.row_mut(id)
@@ -252,7 +277,15 @@ impl Tasks {
     /// 读目录）时为 true；读完后开始不了的原因写进提示。
     pub fn resume(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         if self.quitting() {
-            self.tell("正在退出，无法继续任务".to_owned(), cx);
+            self.tell(
+                tr!(
+                    "正在退出，无法继续任务",
+                    "正在結束，無法繼續任務",
+                    "Cannot resume tasks while quitting"
+                )
+                .to_owned(),
+                cx,
+            );
             return false;
         }
         let Some(row) = self.row_mut(id) else {
@@ -278,7 +311,15 @@ impl Tasks {
     pub fn install_task_plugin(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         let title = self.title(id);
         if self.quitting() {
-            self.tell("正在退出，无法继续任务".to_owned(), cx);
+            self.tell(
+                tr!(
+                    "正在退出，无法继续任务",
+                    "正在結束，無法繼續任務",
+                    "Cannot resume tasks while quitting"
+                )
+                .to_owned(),
+                cx,
+            );
             return false;
         }
         if !self.row(id).is_some_and(Row::idle) {
@@ -287,11 +328,24 @@ impl Tasks {
         let started = match self.service.install_task_plugin(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                row.signal(Level::Info, "安装插件并重试".to_owned());
+                row.signal(
+                    Level::Info,
+                    tr!(
+                        "安装插件并重试",
+                        "安裝外掛並重試",
+                        "Install plugin and retry"
+                    )
+                    .to_owned(),
+                );
                 true
             }
             Err(error) => {
-                self.add_notice(format!("继续「{title}」失败：{error}"));
+                self.add_notice(tr_format!(
+                    "继续「{title}」失败：{}",
+                    "繼續「{title}」失敗：{}",
+                    "Could not resume “{title}”. {}",
+                    crate::i18n::error(&error)
+                ));
                 false
             }
         };
@@ -303,7 +357,14 @@ impl Tasks {
     pub fn write_recorded(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         let title = self.title(id);
         if self.quitting() {
-            self.tell(format!("正在退出，「{title}」未写出"), cx);
+            self.tell(
+                tr_format!(
+                    "正在退出，「{title}」未写出",
+                    "正在結束，「{title}」未輸出",
+                    "Quitting without saving “{title}”"
+                ),
+                cx,
+            );
             return false;
         }
         if !self.row(id).is_some_and(Row::idle) {
@@ -312,11 +373,24 @@ impl Tasks {
         let started = match self.service.write_recorded(id) {
             Ok(_) => {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
-                row.signal(Level::Info, "停止续录，写出已录的内容".to_owned());
+                row.signal(
+                    Level::Info,
+                    tr!(
+                        "停止续录，写出已录的内容",
+                        "停止續錄，輸出已錄的內容",
+                        "Stopping and saving recording"
+                    )
+                    .to_owned(),
+                );
                 true
             }
             Err(error) => {
-                self.add_notice(format!("「{title}」写出已录的内容失败：{error}"));
+                self.add_notice(tr_format!(
+                    "「{title}」写出已录的内容失败：{}",
+                    "「{title}」輸出已錄的內容失敗：{}",
+                    "Could not save the recording for “{title}”. {}",
+                    crate::i18n::error(&error)
+                ));
                 false
             }
         };
@@ -328,7 +402,14 @@ impl Tasks {
     pub fn switch_to_matroska(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         let title = self.title(id);
         if self.quitting() {
-            self.tell(format!("正在退出，「{title}」未改用 MKV"), cx);
+            self.tell(
+                tr_format!(
+                    "正在退出，「{title}」未改用 MKV",
+                    "正在結束，「{title}」未改用 MKV",
+                    "Quitting without switching “{title}” to MKV"
+                ),
+                cx,
+            );
             return false;
         }
         if !self.row(id).is_some_and(Row::idle) {
@@ -337,7 +418,15 @@ impl Tasks {
         match self.service.switch_web_to_matroska(id) {
             Ok(_) => {}
             Err(error) => {
-                self.tell(format!("「{title}」无法改用 MKV：{error}"), cx);
+                self.tell(
+                    tr_format!(
+                        "「{title}」无法改用 MKV：{}",
+                        "「{title}」無法改用 MKV：{}",
+                        "Could not switch “{title}” to MKV. {}",
+                        crate::i18n::error(&error)
+                    ),
+                    cx,
+                );
                 return false;
             }
         }
@@ -349,7 +438,14 @@ impl Tasks {
     pub fn switch_to_hls(&mut self, id: TaskId, cx: &mut Context<Self>) -> bool {
         let title = self.title(id);
         if self.quitting() {
-            self.tell(format!("正在退出，「{title}」未改存本地 HLS"), cx);
+            self.tell(
+                tr_format!(
+                    "正在退出，「{title}」未改存本地 HLS",
+                    "正在結束，「{title}」未改存本地 HLS",
+                    "Quitting without switching “{title}” to local HLS"
+                ),
+                cx,
+            );
             return false;
         }
         let Some(live) = self.row(id).filter(|row| row.idle()).map(Row::recording) else {
@@ -358,7 +454,15 @@ impl Tasks {
         match self.service.switch_to_hls(id) {
             Ok(_) => {}
             Err(error) => {
-                self.tell(format!("「{title}」无法改存本地 HLS：{error}"), cx);
+                self.tell(
+                    tr_format!(
+                        "「{title}」无法改存本地 HLS：{}",
+                        "「{title}」無法改存本地 HLS：{}",
+                        "Could not switch “{title}” to local HLS. {}",
+                        crate::i18n::error(&error)
+                    ),
+                    cx,
+                );
                 return false;
             }
         }
@@ -380,13 +484,16 @@ impl Tasks {
             return;
         }
         if quitting {
-            self.add_notice(format!("正在退出，「{title}」未继续"));
+            self.add_notice(tr_format!(
+                "正在退出，「{title}」未继续",
+                "正在結束，「{title}」未繼續",
+                "Quitting without resuming “{title}”"
+            ));
             return;
         }
         let already = match &row.disk {
-            Disk::Read(Some(Saved::Hls(saved))) => {
-                (saved.segments > 0).then(|| format!("{} 片", saved.segments))
-            }
+            Disk::Read(Some(Saved::Hls(saved))) => (saved.segments > 0)
+                .then(|| tr_format!("{} 片", "{} 片", "Segments · {}", saved.segments)),
             Disk::Read(Some(Saved::File(saved))) => {
                 (saved.bytes > 0).then(|| format::bytes(saved.bytes))
             }
@@ -399,7 +506,7 @@ impl Tasks {
             Disk::Torrent(_) | Disk::Read(None) | Disk::Unread | Disk::Unreadable(_) => None,
         };
         let label = if row.task.spec.pending().is_some() {
-            "重新准备"
+            tr!("重新准备", "重新準備", "Prepare again")
         } else {
             resume_label(
                 matches!(row.task.status, Status::Failed(_)),
@@ -411,18 +518,40 @@ impl Tasks {
                 let row = self.row_mut(id).expect("上面刚找到这一行");
                 let text = match (&row.disk, already) {
                     (Disk::Torrent(saved), _) if !saved.trusted => {
-                        format!("{label}：重新校验已下载的文件")
+                        tr_format!(
+                            "{label}：重新校验已下载的文件",
+                            "{label}：重新驗證已下載的檔案",
+                            "{label} · Verifying downloaded files"
+                        )
                     }
                     (Disk::Torrent(saved), _) if saved.info.done > 0 => {
-                        format!("{label}：已有 {}", format::bytes(saved.info.done))
+                        tr_format!(
+                            "{label}：已有 {}",
+                            "{label}：已有 {}",
+                            "{label} · {} available",
+                            format::bytes(saved.info.done)
+                        )
                     }
-                    (Disk::Cloud(_), Some(already)) => format!("{label}：已取回 {already}"),
-                    (_, Some(already)) => format!("{label}：已有 {already}"),
+                    (Disk::Cloud(_), Some(already)) => tr_format!(
+                        "{label}：已取回 {already}",
+                        "{label}：已取回 {already}",
+                        "{label} · {already} fetched"
+                    ),
+                    (_, Some(already)) => tr_format!(
+                        "{label}：已有 {already}",
+                        "{label}：已有 {already}",
+                        "{label} · {already} available"
+                    ),
                     (_, None) => label.to_owned(),
                 };
                 row.signal(Level::Info, text);
             }
-            Err(error) => self.add_notice(format!("继续「{title}」失败：{error}")),
+            Err(error) => self.add_notice(tr_format!(
+                "继续「{title}」失败：{}",
+                "繼續「{title}」失敗：{}",
+                "Could not resume “{title}”. {}",
+                crate::i18n::error(&error)
+            )),
         }
     }
 
@@ -435,7 +564,12 @@ impl Tasks {
     pub fn seed(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if let Err(error) = self.service.seed(id) {
             let title = self.title(id);
-            self.add_notice(format!("「{title}」无法开始做种：{error}"));
+            self.add_notice(tr_format!(
+                "「{title}」无法开始做种：{}",
+                "「{title}」無法開始做種：{}",
+                "Could not seed “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
         }
         cx.notify();
     }
@@ -444,7 +578,12 @@ impl Tasks {
     pub fn offload(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if let Err(error) = self.service.offload(id, solen_app::CloudProvider::PikPak) {
             let title = self.title(id);
-            self.add_notice(format!("「{title}」无法交给 PikPak 云离线：{error}"));
+            self.add_notice(tr_format!(
+                "「{title}」无法交给 PikPak 云离线：{}",
+                "「{title}」無法交給 PikPak 雲離線：{}",
+                "Could not send “{title}” to PikPak. {}",
+                crate::i18n::error(&error)
+            ));
         }
         cx.notify();
     }
@@ -461,7 +600,12 @@ impl Tasks {
             Ok(_) => true,
             Err(error) => {
                 let title = self.title(id);
-                self.add_notice(format!("「{title}」无法开始：{error}"));
+                self.add_notice(tr_format!(
+                    "「{title}」无法开始：{}",
+                    "「{title}」無法開始：{}",
+                    "Could not start “{title}”. {}",
+                    crate::i18n::error(&error)
+                ));
                 false
             }
         };
@@ -472,12 +616,25 @@ impl Tasks {
     /// 因网站要登录而失败的任务 `id` 到网页里登录（见 [`solen_app::Handle::open_page`]）；开不了时提示原因。
     pub fn open_page(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if self.quitting() {
-            self.tell("正在退出，无法打开网页".to_owned(), cx);
+            self.tell(
+                tr!(
+                    "正在退出，无法打开网页",
+                    "正在結束，無法開啟網頁",
+                    "Cannot open a page while quitting"
+                )
+                .to_owned(),
+                cx,
+            );
             return;
         }
         if let Err(error) = self.service.open_page(id) {
             let title = self.title(id);
-            self.add_notice(format!("「{title}」无法打开登录网页：{error}"));
+            self.add_notice(tr_format!(
+                "「{title}」无法打开登录网页：{}",
+                "「{title}」無法開啟登入網頁：{}",
+                "Could not open the sign-in page for “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
         }
         cx.notify();
     }
@@ -486,7 +643,12 @@ impl Tasks {
     pub fn stop_seeding(&mut self, id: TaskId, cx: &mut Context<Self>) {
         if let Err(error) = self.service.stop_seeding(id) {
             let title = self.title(id);
-            self.add_notice(format!("「{title}」无法停止做种：{error}"));
+            self.add_notice(tr_format!(
+                "「{title}」无法停止做种：{}",
+                "「{title}」無法停止做種：{}",
+                "Could not stop seeding “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
         }
         cx.notify();
     }
@@ -509,15 +671,31 @@ impl Tasks {
             let _gone = this.update(cx, |this, cx| {
                 let problem = match result {
                     Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(format!("移除「{title}」失败：{error}")),
-                    Err(join) => Some(format!("移除「{title}」时出错：{join}")),
+                    Ok(Err(error)) => Some(tr_format!(
+                        "移除「{title}」失败：{}",
+                        "移除「{title}」失敗：{}",
+                        "Could not remove “{title}”. {}",
+                        crate::i18n::error(&error)
+                    )),
+                    Err(join) => Some(tr_format!(
+                        "移除「{title}」时出错：{join}",
+                        "移除「{title}」時出錯：{join}",
+                        "Error removing “{title}”. {join}"
+                    )),
                 };
                 if let Some(row) = this.row_mut(id) {
                     row.forgetting = false;
                 }
                 if let Some(text) = problem {
                     if this.quitting() {
-                        this.cancel_quit("移除失败，已取消退出".to_owned());
+                        this.cancel_quit(
+                            tr!(
+                                "移除失败，已取消退出",
+                                "移除失敗，已取消結束",
+                                "Quit canceled. Removal failed."
+                            )
+                            .to_owned(),
+                        );
                     }
                     this.add_notice(text);
                 }
@@ -547,7 +725,12 @@ impl Tasks {
             }
             Err(error) => {
                 let title = self.title(id);
-                self.add_notice(format!("修改「{title}」的请求头失败：{error}"));
+                self.add_notice(tr_format!(
+                    "修改「{title}」的请求头失败：{}",
+                    "修改「{title}」的請求標頭失敗：{}",
+                    "Could not change headers for “{title}”. {}",
+                    crate::i18n::error(&error)
+                ));
                 false
             }
         };

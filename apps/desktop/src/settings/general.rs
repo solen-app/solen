@@ -38,7 +38,7 @@ impl SettingsView {
             }
             Err(error) => {
                 self.mode = mode_of(&self.proxy);
-                self.proxy_error = Some(error.to_string());
+                self.proxy_error = Some(crate::i18n::error(&error));
             }
         }
     }
@@ -48,7 +48,7 @@ impl SettingsView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择".into()),
+            prompt: Some(tr!("选择", "選擇", "Choose").into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -64,9 +64,22 @@ impl SettingsView {
                     }
                     Ok(Ok(_)) => {}
                     Ok(Err(error)) => {
-                        this.folder_error = Some(format!("无法打开目录选择：{error}"))
+                        this.folder_error = Some(tr_format!(
+                            "无法打开目录选择：{error}",
+                            "無法開啟目錄選擇：{error}",
+                            "Could not open the folder picker. {error}"
+                        ))
                     }
-                    Err(_) => this.folder_error = Some("目录选择没有返回结果".to_owned()),
+                    Err(_) => {
+                        this.folder_error = Some(
+                            tr!(
+                                "目录选择没有返回结果",
+                                "目錄選擇沒有回傳結果",
+                                "The folder picker did not respond"
+                            )
+                            .to_owned(),
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -78,10 +91,26 @@ impl SettingsView {
         // 选了指定代理、还没存进地址，或改了地址还没保存：写明此刻照旧按什么走
         let edited = self.address.read(cx).edited();
         let unsaved = match (self.mode, &self.proxy) {
-            (Mode::Custom, Proxy::System) => Some("保存前仍跟随系统".to_owned()),
-            (Mode::Custom, Proxy::Direct) => Some("保存前仍为直连".to_owned()),
-            (Mode::Custom, Proxy::Url(url)) if edited => Some(format!(
+            (Mode::Custom, Proxy::System) => Some(
+                tr!(
+                    "保存前仍跟随系统",
+                    "儲存前仍跟隨系統",
+                    "Using the system proxy until saved"
+                )
+                .to_owned(),
+            ),
+            (Mode::Custom, Proxy::Direct) => Some(
+                tr!(
+                    "保存前仍为直连",
+                    "儲存前仍為直接連線",
+                    "Using a direct connection until saved"
+                )
+                .to_owned(),
+            ),
+            (Mode::Custom, Proxy::Url(url)) if edited => Some(tr_format!(
                 "更改尚未保存，仍使用 {}",
+                "更改尚未儲存，仍使用 {}",
+                "Unsaved changes. Still using {}",
                 hs_m3u8_core::bare_url(url)
             )),
             _ => None,
@@ -95,14 +124,28 @@ impl SettingsView {
                 cx.listener(move |this, _, _, cx| this.pick(mode, cx)),
             )
         };
-        let now = |value: String| widgets::stats(vec![Stat::text("当前", value)], 1);
+        let now = |value: String| {
+            widgets::stats(vec![Stat::text(tr!("当前", "目前", "Current"), value)], 1)
+        };
         let line = match self.mode {
             Mode::System => self.system.as_ref().map(|route| match route {
-                Route::Proxy(proxy, source) => now(format!("{proxy}（{source}）")),
-                Route::Direct(why) => now(format!("直连 · {why}")),
+                Route::Proxy(proxy, source) => {
+                    let source = crate::route::source_name(source);
+                    now(tr_format!(
+                        "{proxy}（{source}）",
+                        "{proxy}（{source}）",
+                        "{proxy} ({source})"
+                    ))
+                }
+                Route::Direct => now(tr!(
+                    "直连 · 系统未设置代理",
+                    "直接連線 · 系統未設定代理伺服器",
+                    "Direct · No system proxy"
+                )
+                .to_owned()),
                 Route::Broken(why) => widgets::error_text(why.clone()),
             }),
-            Mode::Direct => Some(now("不使用代理".to_owned())),
+            Mode::Direct => Some(now(tr!("不使用代理", "不使用代理", "No proxy").to_owned())),
             Mode::Custom => Some(
                 div()
                     .flex()
@@ -113,8 +156,8 @@ impl SettingsView {
             ),
         };
         row(
-            "代理",
-            Some("用于探测、下载与内置网页；BT 的代理在「BT」中设置"),
+            tr!("代理", "代理", "Proxy"),
+            Some(tr!("用于探测、下载与内置网页；BT 的代理在「BT」中设置", "用於探測、下載與內建網頁；BT 的代理在「BT」中設定", "For detection, downloads and web pages. Set the BT proxy under BT.")),
             div()
                 .flex()
                 .flex_col()
@@ -124,18 +167,17 @@ impl SettingsView {
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
-                    .child(chip("proxy-system", "跟随系统", Mode::System, cx))
-                    .child(chip("proxy-direct", "直连", Mode::Direct, cx))
-                    .child(chip("proxy-custom", "指定代理", Mode::Custom, cx)),
+                    .child(chip("proxy-system", tr!("跟随系统", "跟隨系統", "System default"), Mode::System, cx))
+                    .child(chip("proxy-direct", tr!("直连", "直接連線", "Direct"), Mode::Direct, cx))
+                    .child(chip("proxy-custom", tr!("指定代理", "指定代理", "Custom"), Mode::Custom, cx)),
             )
             .children(line)
             .children(self.proxy_error.clone().map(widgets::error_text))
             .child(widgets::caption(
                 match solen_webview::custom_proxy_supported() {
-                    Ok(()) if solen_webview::PROXY_FIXED_FOR_PROCESS => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需重启应用".to_owned(),
-                    Ok(()) => "下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需全部关闭后重新打开".to_owned(),
-                    Err(reason) => format!(
-                        "下载中的任务暂停再继续后生效；{reason}，直连或指定代理时内置网页无法打开"
+                    Ok(()) if solen_webview::PROXY_FIXED_FOR_PROCESS => tr!("下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需重启应用", "下載中的任務暫停再繼續後生效；已開啟的內建網頁在直接連線與指定代理之間切換立即生效，與跟隨系統之間切換需重新啟動應用程式", "Pause and resume downloads to apply. Switching between direct and custom applies to open pages immediately. Restart Solen when switching to or from the system proxy.").to_owned(),
+                    Ok(()) => tr!("下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需全部关闭后重新打开", "下載中的任務暫停再繼續後生效；已開啟的內建網頁在直接連線與指定代理之間切換立即生效，與跟隨系統之間切換需全部關閉後重新開啟", "Pause and resume downloads to apply. Switching between direct and custom applies to open pages immediately. Close and reopen all pages when switching to or from the system proxy.").to_owned(),
+                    Err(reason) => tr_format!("下载中的任务暂停再继续后生效；{reason}，直连或指定代理时内置网页无法打开", "下載中的任務暫停再繼續後生效；{reason}，直接連線或指定代理時內建網頁無法開啟", "Pause and resume downloads to apply. {reason}. Web pages are unavailable with direct or custom connections."
                     ),
                 },
             )),
@@ -145,8 +187,12 @@ impl SettingsView {
     /// 「保存到」一行。
     pub(super) fn render_folder(&self, cx: &mut Context<Self>) -> Div {
         row(
-            "保存到",
-            Some("新建任务的默认位置，每个任务可单独更改"),
+            tr!("保存到", "儲存到", "Save to"),
+            Some(tr!(
+                "新建任务的默认位置，每个任务可单独更改",
+                "新建任務的預設位置，每個任務可單獨更改",
+                "Default folder for new tasks. Each task can use a different folder."
+            )),
             div()
                 .flex()
                 .flex_col()
@@ -164,8 +210,12 @@ impl SettingsView {
                             .flex_1(),
                         )
                         .child(
-                            Button::new("settings-folder", "更改", Kind::Secondary)
-                                .on_click(cx.listener(|this, _, _, cx| this.change_folder(cx))),
+                            Button::new(
+                                "settings-folder",
+                                tr!("更改", "更改", "Change"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.change_folder(cx))),
                         ),
                 )
                 .children(self.folder_error.clone().map(widgets::error_text)),

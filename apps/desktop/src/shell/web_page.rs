@@ -106,10 +106,19 @@ impl Shell {
         };
         // 登录用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录
         let leave = if login {
-            Button::new("skip-login", "不登录", Kind::Text).on_click(answer(Answer::SkipLogin))
+            Button::new(
+                "skip-login",
+                tr!("不登录", "不登入", "Skip sign-in"),
+                Kind::Text,
+            )
+            .on_click(answer(Answer::SkipLogin))
         } else {
-            Button::new("discard", "放弃任务", Kind::Text)
-                .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
+            Button::new(
+                "discard",
+                tr!("放弃任务", "放棄任務", "Discard"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
         };
         let disc = stage::disc(
             point(px(left + DISC_LEFT), px(DISC_TOP + down)),
@@ -151,22 +160,33 @@ impl Shell {
             )
             .child(leave)
             .child(
-                Button::new("fold-page", "收起网页", Kind::Secondary).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.folded = Some((id, tab_id, since));
-                        cx.notify();
-                    },
-                )),
+                Button::new(
+                    "fold-page",
+                    tr!("收起网页", "收起網頁", "Hide page"),
+                    Kind::Secondary,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.folded = Some((id, tab_id, since));
+                    cx.notify();
+                })),
             )
             .children(usable.map(|usable| {
-                Button::new("streams-found", "选择视频流", Kind::Primary)
-                    .detail(format!("{usable} 条"))
-                    .disabled(usable == 0)
-                    .on_click(answer(Answer::Found))
+                Button::new(
+                    "streams-found",
+                    tr!("选择视频流", "選擇影音串流", "Choose stream"),
+                    Kind::Primary,
+                )
+                .detail(tr_format!("{usable} 条", "{usable} 條", "{usable}"))
+                .disabled(usable == 0)
+                .on_click(answer(Answer::Found))
             }))
             .children(login.then(|| {
-                Button::new("logged-in", "已登录，继续", Kind::Primary)
-                    .on_click(answer(Answer::LoggedIn))
+                Button::new(
+                    "logged-in",
+                    tr!("已登录，继续", "已登入，繼續", "Signed in, continue"),
+                    Kind::Primary,
+                )
+                .on_click(answer(Answer::LoggedIn))
             }));
         // 原生网页盖住下边的圆角，下边不留圆角
         let web = div()
@@ -252,8 +272,16 @@ impl Shell {
     /// 网页要做而没放行的事。
     fn blocked_bar(&self, id: TaskId, blocked: &Blocked, cx: &Context<Self>) -> Div {
         let (what, url, label) = match blocked {
-            Blocked::Popup(url) => ("已拦截新窗口", url, "在此打开"),
-            Blocked::Download(url) => ("已拦截下载", url, "新建任务"),
+            Blocked::Popup(url) => (
+                tr!("已拦截新窗口", "已攔截新視窗", "Pop-up blocked"),
+                url,
+                tr!("在此打开", "在此開啟", "Open here"),
+            ),
+            Blocked::Download(url) => (
+                tr!("已拦截下载", "已攔截下載", "Download blocked"),
+                url,
+                tr!("新建任务", "新建任務", "New task"),
+            ),
         };
         let blocked = blocked.clone();
         bar()

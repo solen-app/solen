@@ -917,7 +917,7 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
     };
     let check = public_check(task.id);
     assert_eq!(
-        (check.level, check.text.as_str()),
+        (check.level, check.text.get(solen_app::Language::Hans)),
         (CheckLevel::Ok, "已添加 1 个公共 tracker，1 个已响应")
     );
 
@@ -965,7 +965,10 @@ fn public_trackers_go_to_bare_magnet_links_and_never_to_private_torrents() {
         Some(Status::Done)
     );
     rt.block_on(seeding(&mut events, task.id));
-    assert_eq!(public_check(task.id).text, "私有种子不添加公共 tracker");
+    assert_eq!(
+        public_check(task.id).text.get(solen_app::Language::Hans),
+        "私有种子不添加公共 tracker"
+    );
     assert!(own.announced(&private_id));
     assert!(
         !public.announced(&private_id),

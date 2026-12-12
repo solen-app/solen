@@ -7,6 +7,8 @@ pub enum Error {
     /// 调用方给的值不合要求（如没法存的选轨偏好、不是 UTF-8 的输出路径）
     #[error("参数不合要求：{0}")]
     InvalidInput(String),
+    #[error("参数不合要求：{0}")]
+    Intake(#[from] crate::intake::InputError),
     /// 任务存储读写失败（盘满、文件被删、权限）；照原样报出，不可重试与否看包着的原因
     #[error("任务存储出错：{0}")]
     Store(#[from] rusqlite::Error),

@@ -20,62 +20,74 @@ impl Shell {
         width: f32,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let quitting =
-            (tasks.quit() == Quit::Waiting).then(|| {
-                ui::card(theme::outline())
+        let quitting = (tasks.quit() == Quit::Waiting).then(|| {
+            ui::card(theme::outline())
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(tr_format!(
+                    "正在退出，等待 {} 个任务停止",
+                    "正在結束，等待 {} 個任務停止",
+                    "Quitting · Waiting for {} to stop",
+                    tasks.busy()
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "quit-now",
+                                tr!("立即退出", "立即結束", "Quit now"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tasks.update(cx, |tasks, cx| tasks.leave(cx))
+                            })),
+                        )
+                        .child(
+                            Button::new(
+                                "stay",
+                                tr!("取消退出", "取消結束", "Cancel quit"),
+                                Kind::Text,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tasks.update(cx, |tasks, cx| {
+                                    tasks.stay();
+                                    cx.notify();
+                                })
+                            })),
+                        ),
+                )
+        });
+        // 只显示最近几条；关掉一条露出更早的
+        let notices: Vec<_> = tasks
+            .notices()
+            .iter()
+            .rev()
+            .take(SHOWN)
+            .rev()
+            .map(|notice| {
+                let id = notice.id;
+                ui::card(theme::alpha(theme::warn(), 0.35))
                     .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(format!("正在退出，等待 {} 个任务停止", tasks.busy()))
+                    .items_start()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                Button::new("quit-now", "立即退出", Kind::Secondary).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.tasks.update(cx, |tasks, cx| tasks.leave(cx))
-                                    }),
-                                ),
-                            )
-                            .child(Button::new("stay", "取消退出", Kind::Text).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.tasks.update(cx, |tasks, cx| {
-                                        tasks.stay();
-                                        cx.notify();
-                                    })
-                                }),
-                            )),
+                            .flex_1()
+                            .min_w_0()
+                            .child(SharedString::from(notice.text.clone())),
                     )
-            });
-        // 只显示最近几条；关掉一条露出更早的
-        let notices: Vec<_> =
-            tasks
-                .notices()
-                .iter()
-                .rev()
-                .take(SHOWN)
-                .rev()
-                .map(|notice| {
-                    let id = notice.id;
-                    ui::card(theme::alpha(theme::warn(), 0.35))
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(SharedString::from(notice.text.clone())),
-                        )
-                        .child(Button::new(("dismiss", id), "关闭", Kind::Text).on_click(
-                            cx.listener(move |this, _, _, cx| {
+                    .child(
+                        Button::new(("dismiss", id), tr!("关闭", "關閉", "Close"), Kind::Text)
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tasks
                                     .update(cx, |tasks, cx| tasks.dismiss_notice(id, cx))
-                            }),
-                        ))
-                })
-                .collect();
+                            })),
+                    )
+            })
+            .collect();
         div()
             .absolute()
             .bottom(px(PAD))

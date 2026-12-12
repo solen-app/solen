@@ -196,6 +196,7 @@ struct Entry {
     row: Option<PluginRow>,
     /// 给人看的名字：清单的，没有清单时为索引里的或编号
     name: String,
+    name_i18n: solen_plugin::Translations,
     /// 装着时读出的定义（版本目录里的）；读不出时为 None（状态为坏了）
     plugin: Option<LoadedPlugin>,
     /// 装好、启用、读得出时的进程管理器；换了版本、设置或停用时换掉（旧进程随最后一个用它的任务结束）
@@ -402,6 +403,10 @@ impl Plugins {
                 Entry {
                     row: Some(row),
                     name,
+                    name_i18n: plugin
+                        .as_ref()
+                        .map(|p| p.manifest.name_i18n.clone())
+                        .unwrap_or_default(),
                     plugin,
                     runner,
                     state,
@@ -578,11 +583,11 @@ impl Plugins {
     }
 
     /// 插件 `id` 给人看的名字；没有这个插件时为编号。
-    pub(super) fn name(&self, id: &str) -> String {
-        lock(&self.registry)
-            .entries
-            .get(id)
-            .map_or_else(|| id.to_owned(), |entry| entry.name.clone())
+    pub(super) fn name(&self, id: &str) -> (String, solen_plugin::Translations) {
+        lock(&self.registry).entries.get(id).map_or_else(
+            || (id.to_owned(), Default::default()),
+            |entry| (entry.name.clone(), entry.name_i18n.clone()),
+        )
     }
 
     /// 看插件的变化（见 [`Plugins::changes`] 字段）。
@@ -906,6 +911,7 @@ impl Shared {
         PluginOffer {
             id: id.to_owned(),
             name: listing.name.clone(),
+            name_i18n: listing.name_i18n.clone(),
             version: release.map(|release| release.version.clone()),
             repository: Some(repository.to_owned()),
             permissions: listing.permissions.clone(),
@@ -934,6 +940,7 @@ impl Shared {
         PluginOffer {
             id: id.to_owned(),
             name: entry.map_or_else(|| id.to_owned(), |entry| entry.name.clone()),
+            name_i18n: entry.map(|e| e.name_i18n.clone()).unwrap_or_default(),
             version: entry
                 .and_then(|entry| entry.installed())
                 .map(|slot| slot.version.clone()),
@@ -1135,6 +1142,7 @@ impl Shared {
                 .or_insert_with(|| Entry {
                     row: None,
                     name: id.to_owned(),
+                    name_i18n: Default::default(),
                     plugin: None,
                     runner: None,
                     state: PluginState::Pending,
@@ -1275,6 +1283,7 @@ impl Shared {
                         && entry.row.is_none()
                     {
                         entry.name = listing.name.clone();
+                        entry.name_i18n = listing.name_i18n.clone();
                     }
                 }
                 let package = Package::Release {
@@ -1531,6 +1540,7 @@ impl Shared {
             };
             let entry = registry.entries.get_mut(id).expect("上面取到过");
             entry.name = plugin.manifest.name.clone();
+            entry.name_i18n = plugin.manifest.name_i18n.clone();
             entry.plugin = Some(plugin);
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
@@ -1619,6 +1629,7 @@ impl Shared {
             };
             let entry = registry.entries.get_mut(id).expect("上面取到过");
             entry.name = plugin.manifest.name.clone();
+            entry.name_i18n = plugin.manifest.name_i18n.clone();
             entry.plugin = Some(plugin);
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
@@ -2778,9 +2789,11 @@ impl Shared {
                 let inspection = Inspection {
                     id: listing.id.clone(),
                     name: listing.name.clone(),
+                    name_i18n: listing.name_i18n.clone(),
                     version: release.version.clone(),
                     author: listing.author.clone(),
                     description: listing.description.clone(),
+                    description_i18n: listing.description_i18n.clone(),
                     source: PluginSource::Repo {
                         repository: repo.repository,
                         channel,
@@ -2880,9 +2893,11 @@ fn staged_inspection(
     Ok(Inspection {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
+        name_i18n: manifest.name_i18n.clone(),
         version: manifest.version.clone(),
         author: manifest.author.clone(),
         description: manifest.description.clone(),
+        description_i18n: manifest.description_i18n.clone(),
         source,
         commit,
         ops: manifest.ops.clone(),
@@ -3068,8 +3083,12 @@ fn info(id: &str, entry: &Entry) -> PluginInfo {
     PluginInfo {
         id: id.to_owned(),
         name: entry.name.clone(),
+        name_i18n: entry.name_i18n.clone(),
         author: manifest.and_then(|manifest| manifest.author.clone()),
         description: manifest.and_then(|manifest| manifest.description.clone()),
+        description_i18n: manifest
+            .map(|m| m.description_i18n.clone())
+            .unwrap_or_default(),
         version: entry.installed().map(|slot| slot.version.clone()),
         source: row.map(|row| row.source.clone()),
         commit: row.and_then(|row| row.commit.clone()),

@@ -27,7 +27,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 13] = [
+const MIGRATIONS: [Migration; 14] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -41,7 +41,24 @@ const MIGRATIONS: [Migration; 13] = [
     rebuild_with_cloud,
     rebuild_with_web,
     rebuild_with_pending,
+    add_language,
 ];
+
+/// 第 14 版。NULL 跟随系统，不把当前机器的语言写入用户偏好。
+fn add_language(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN language TEXT CHECK (language IN ('zh-Hans', 'zh-Hant', 'en'));",
+    )?;
+    Ok(())
+}
+
+pub fn set_language(tx: &Transaction<'_>, language: Option<crate::Language>) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET language = ?1 WHERE id = 1",
+        [language.map(crate::Language::tag)],
+    )?;
+    Ok(())
+}
 
 fn create_task_table(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(
@@ -2786,6 +2803,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         u8,
         bool,
         Option<u16>,
+        Option<String>,
     );
     let (
         folder,
@@ -2802,10 +2820,11 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         web_pages,
         control_enabled,
         control_port,
+        language,
     ): Columns = tx.query_row(
             "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                     torrent_proxy, web_preference, confirm_before_start, web_pages, control_enabled,
-                    control_port
+                    control_port, language
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -2824,6 +2843,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                     row.get(11)?,
                     row.get(12)?,
                     row.get(13)?,
+                    row.get(14)?,
                 ))
             },
         )?;
@@ -2869,6 +2889,13 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         folder,
         proxy: parse_proxy(&proxy)?,
         theme: parse_theme(&theme)?,
+        language: language
+            .as_deref()
+            .map(|tag| {
+                crate::Language::from_tag(tag)
+                    .ok_or_else(|| Error::Corrupt("设置里的界面语言".into()))
+            })
+            .transpose()?,
         seeding,
         upload_limit,
         check_updates,
@@ -4306,6 +4333,14 @@ mod tests {
         set_folder(&tx, &m("影片")).unwrap();
         let proxy = Proxy::Url(hs_m3u8_core::Url::parse("http://127.0.0.1:7890").unwrap());
         set_proxy(&tx, &proxy).unwrap();
+        set_language(&tx, Some(crate::Language::Hant)).unwrap();
+        assert_eq!(settings(&tx).unwrap().language, Some(crate::Language::Hant));
+        assert!(
+            tx.execute("UPDATE settings SET language = 'zh' WHERE id = 1", [])
+                .is_err()
+        );
+        set_language(&tx, None).unwrap();
+        assert_eq!(settings(&tx).unwrap().language, None);
         set_theme(&tx, Theme::BloodMoon).unwrap();
         let read = settings(&tx).unwrap();
         assert_eq!(read.folder.as_deref(), Some(m("影片").as_path()));

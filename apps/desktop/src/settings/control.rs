@@ -71,8 +71,14 @@ impl SettingsView {
         self.change_control(
             Line::Port,
             |control, cx| {
-                let port: NonZeroU16 =
-                    port.map_err(|_| "端口应为 1 到 65535 之间的整数".to_owned())?;
+                let port: NonZeroU16 = port.map_err(|_| {
+                    tr!(
+                        "端口应为 1 到 65535 之间的整数",
+                        "連接埠應為 1 到 65535 之間的整數",
+                        "Enter a port number from 1 to 65535"
+                    )
+                    .to_owned()
+                })?;
                 control.set_port(port, cx)
             },
             cx,
@@ -95,45 +101,50 @@ impl SettingsView {
         } else {
             running.is_some()
         };
-        let chips = [("control-off", "关闭", false), ("control-on", "开启", true)].map(
-            |(id, label, value)| {
-                widgets::chip(
-                    id,
-                    label,
-                    on == value,
-                    Toward::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        this.change_control(
-                            Line::Enabled,
-                            |control, cx| control.set_enabled(value, cx),
-                            cx,
-                        );
-                    }),
-                )
-            },
-        );
+        let chips = [
+            ("control-off", tr!("关闭", "關閉", "Off"), false),
+            ("control-on", tr!("开启", "開啟", "On"), true),
+        ]
+        .map(|(id, label, value)| {
+            widgets::chip(
+                id,
+                label,
+                on == value,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.change_control(
+                        Line::Enabled,
+                        |control, cx| control.set_enabled(value, cx),
+                        cx,
+                    );
+                }),
+            )
+        });
         let state = running.as_ref().map(|(port, _)| {
             widgets::caption(if by_argument {
-                format!(
-                    "本次由启动参数开启，端口 {port}，已连接 {connected} 个程序；更改开关与端口后下次打开应用时生效"
+                tr_format!("本次由启动参数开启，端口 {port}，已连接 {connected} 个程序；更改开关与端口后下次打开应用时生效", "本次由啟動參數開啟，連接埠 {port}，已連接 {connected} 個程式；更改開關與連接埠後下次開啟應用程式時生效", "Started from the command line on port {port}. Connected clients · {connected}. Changes take effect next launch."
                 )
             } else {
-                format!("已连接 {connected} 个程序")
+                tr_format!("已连接 {connected} 个程序", "已連接 {connected} 個程式", "Connected clients · {connected}")
             })
         });
         let column = || div().flex().flex_col().gap(px(12.));
         let line = || div().flex().items_center().gap(px(8.));
         let mut rows = vec![
             row(
-                "外部控制",
-                Some("本机上持有令牌的程序可以添加和管理任务、更改设置"),
+                tr!("外部控制", "外部控制", "External control"),
+                Some(tr!(
+                    "本机上持有令牌的程序可以添加和管理任务、更改设置",
+                    "本機上持有權杖的程式可以新增和管理任務、更改設定",
+                    "Local programs with the token can manage tasks and change settings."
+                )),
                 column()
                     .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
                     .children(state)
                     .children(self.control_error(Line::Enabled)),
             ),
             row(
-                "端口",
+                tr!("端口", "連接埠", "Port"),
                 None,
                 column()
                     .child(
@@ -145,11 +156,16 @@ impl SettingsView {
                                     .child(Input::new(&self.control.port).appearance(false)),
                             )
                             .child(
-                                Button::new("control-port", "保存", Kind::Secondary).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                Button::new(
+                                    "control-port",
+                                    tr!("保存", "儲存", "Save"),
+                                    Kind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.save_control_port(cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     )
                     .children(self.control_error(Line::Port)),
@@ -163,8 +179,12 @@ impl SettingsView {
                 "•".repeat(24)
             };
             rows.push(row(
-                "令牌",
-                Some("重置后已连接的程序会断开"),
+                tr!("令牌", "權杖", "Token"),
+                Some(tr!(
+                    "重置后已连接的程序会断开",
+                    "重設後已連接的程式會斷開",
+                    "Resetting disconnects all clients."
+                )),
                 column()
                     // 小一号：64 个字符一行放得下
                     .child(widgets::field(text).text_size(px(11.)))
@@ -173,7 +193,11 @@ impl SettingsView {
                             .child(
                                 Button::new(
                                     "control-show",
-                                    if shown { "隐藏" } else { "显示" },
+                                    if shown {
+                                        tr!("隐藏", "隱藏", "Hide")
+                                    } else {
+                                        tr!("显示", "顯示", "Show")
+                                    },
                                     Kind::Secondary,
                                 )
                                 .on_click(cx.listener(
@@ -184,26 +208,32 @@ impl SettingsView {
                                 )),
                             )
                             .child(
-                                Button::new("control-copy", "复制", Kind::Secondary).on_click(
-                                    move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            token.clone(),
-                                        ));
-                                    },
-                                ),
+                                Button::new(
+                                    "control-copy",
+                                    tr!("复制", "複製", "Copy"),
+                                    Kind::Secondary,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));
+                                }),
                             )
                             .child(
-                                Button::new("control-reset", "重置", Kind::Secondary).on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                Button::new(
+                                    "control-reset",
+                                    tr!("重置", "重設", "Reset"),
+                                    Kind::Secondary,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.change_control(Line::Token, Control::reset_token, cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             ),
                     )
                     .children(self.control_error(Line::Token)),
             ));
         } else if let Some(error) = self.control_error(Line::Token) {
-            rows.push(row("令牌", None, error));
+            rows.push(row(tr!("令牌", "權杖", "Token"), None, error));
         }
         rows
     }

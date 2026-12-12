@@ -43,12 +43,16 @@ impl PluginsView {
                     .gap(px(8.))
                     .when(single, |left| {
                         left.child(
-                            Button::new("plugins-back", "‹ 插件", Kind::Secondary)
-                                .size(Size::Small)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.single_viewing = false;
-                                    cx.notify();
-                                })),
+                            Button::new(
+                                "plugins-back",
+                                tr!("‹ 插件", "‹ 外掛", "‹ Plugins"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.single_viewing = false;
+                                cx.notify();
+                            })),
                         )
                     }),
             )
@@ -58,7 +62,7 @@ impl PluginsView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        Button::new("close-plugins", "关闭", Kind::Text)
+                        Button::new("close-plugins", tr!("关闭", "關閉", "Close"), Kind::Text)
                             .size(Size::Small)
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(PluginsEvent::Dismissed);
@@ -83,7 +87,11 @@ impl PluginsView {
                         .justify_center()
                         .text_size(px(13.))
                         .text_color(theme::ink_3())
-                        .child("在左侧选择一个插件查看详情"),
+                        .child(tr!(
+                            "在左侧选择一个插件查看详情",
+                            "在左側選擇一個外掛查看詳情",
+                            "Select a plugin to see its details"
+                        )),
                 );
         };
         let selected_id = sel.id.as_str();
@@ -94,7 +102,11 @@ impl PluginsView {
         let (installed, installed_elsewhere) = self.split_installed(&sel);
         if installed.is_none() && listing.is_none() {
             let empty_msg = match &self.index {
-                super::IndexState::Loading => format!("正在加载插件 {selected_id} 的信息…"),
+                super::IndexState::Loading => tr_format!(
+                    "正在加载插件 {selected_id} 的信息…",
+                    "正在載入外掛 {selected_id} 的資訊…",
+                    "Loading {selected_id}…"
+                ),
                 super::IndexState::Ready(list) => {
                     let failed_reason = sel.repository.as_deref().and_then(|target| {
                         list.iter()
@@ -102,9 +114,17 @@ impl PluginsView {
                             .and_then(|entry| entry.result.as_ref().err())
                     });
                     if let Some(reason) = failed_reason {
-                        format!("无法加载插件 {selected_id}：{reason}")
+                        tr_format!(
+                            "无法加载插件 {selected_id}：{reason}",
+                            "無法載入外掛 {selected_id}：{reason}",
+                            "Could not load {selected_id}. {reason}"
+                        )
                     } else {
-                        format!("未找到插件 {selected_id}")
+                        tr_format!(
+                            "未找到插件 {selected_id}",
+                            "未找到外掛 {selected_id}",
+                            "Plugin {selected_id} not found"
+                        )
                     }
                 }
             };
@@ -129,15 +149,25 @@ impl PluginsView {
         }
 
         let name = installed
-            .map(|info| info.name.as_str())
-            .or_else(|| listing.map(|l| l.name.as_str()))
+            .map(|info| crate::i18n::plugin(&info.name, &info.name_i18n))
+            .or_else(|| listing.map(|l| crate::i18n::plugin(&l.name, &l.name_i18n)))
             .unwrap_or(selected_id);
         let author = installed
             .and_then(|info| info.author.as_deref())
             .or_else(|| listing.and_then(|l| l.author.as_deref()));
         let description = installed
-            .and_then(|info| info.description.as_deref())
-            .or_else(|| listing.and_then(|l| l.description.as_deref()));
+            .and_then(|info| {
+                info.description_i18n
+                    .get(crate::i18n::current().tag())
+                    .or(info.description.as_deref())
+            })
+            .or_else(|| {
+                listing.and_then(|l| {
+                    l.description_i18n
+                        .get(crate::i18n::current().tag())
+                        .or(l.description.as_deref())
+                })
+            });
         let follow = installed
             .and_then(|info| info.follow.as_deref())
             .or_else(|| listing.and_then(|l| l.follow.as_deref()));
@@ -159,7 +189,11 @@ impl PluginsView {
             .or_else(|| active_release.map(|r| r.commit.as_str()));
         let source_text = installed
             .and_then(|info| info.source.as_ref().map(text::source_label))
-            .or_else(|| listing_repo.map(|repo| format!("插件仓库 {repo}")));
+            .or_else(|| {
+                listing_repo.map(|repo| {
+                    tr_format!("插件仓库 {repo}", "外掛儲存庫 {repo}", "Repository {repo}")
+                })
+            });
 
         let mut subtitle: Vec<String> = Vec::new();
         if let Some(author) = author {
@@ -191,10 +225,19 @@ impl PluginsView {
         let updated_at = active_release.map_or(0, |r| r.updated_at);
 
         let stats_cells = vec![
-            Stat::text("类型", text::ops_summary(ops)),
-            Stat::text("更新于", text::updated_label(updated_at)),
-            Stat::text("运行", isolation.to_string()),
-            Stat::text("权限", text::permissions_summary(permissions)),
+            Stat::text(tr!("类型", "類型", "Type"), text::ops_summary(ops)),
+            Stat::text(
+                tr!("更新于", "更新於", "Updated"),
+                text::updated_label(updated_at),
+            ),
+            Stat::text(
+                tr!("运行", "執行", "Isolation"),
+                crate::i18n::isolation(isolation),
+            ),
+            Stat::text(
+                tr!("权限", "權限", "Access"),
+                text::permissions_summary(permissions),
+            ),
         ];
 
         let mut sections: Vec<AnyElement> = Vec::new();
@@ -229,7 +272,7 @@ impl PluginsView {
                 .source
                 .as_ref()
                 .map(text::source_label)
-                .unwrap_or_else(|| "其他来源".to_owned());
+                .unwrap_or_else(|| tr!("其他来源", "其他來源", "Other source").to_owned());
             let jump_id = selected_id.to_owned();
             let jump_repo = match &other.source {
                 Some(PluginSource::Repo { repository, .. }) => Some(repository.clone()),
@@ -254,12 +297,11 @@ impl PluginsView {
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(theme::ink_2())
-                            .child(format!(
-                                "本机已安装同名插件（来源：{other_source}）；从当前仓库安装将替换已安装版本。"
+                            .child(tr_format!("本机已安装同名插件（来源：{other_source}）；从当前仓库安装将替换已安装版本。", "本機已安裝同名外掛（來源：{other_source}）；從目前儲存庫安裝將替換已安裝版本。", "A plugin with this ID is installed from {other_source}. Installing from this repository will replace it."
                             )),
                     )
                     .child(
-                        Button::new("detail-view-installed", "查看已安装", Kind::Secondary)
+                        Button::new("detail-view-installed", tr!("查看已安装", "查看已安裝", "View installed"), Kind::Secondary)
                             .size(Size::Small)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.pick_selected(jump_id.clone(), jump_repo.clone(), window, cx);
@@ -415,11 +457,17 @@ impl PluginsView {
                                     .child(format::plugin_install(progress)),
                             )
                             .child(
-                                Button::new("detail-cancel-job", "取消", Kind::Secondary)
-                                    .size(Size::Small)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                Button::new(
+                                    "detail-cancel-job",
+                                    tr!("取消", "取消", "Cancel"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.tasks.read(cx).service().cancel_plugin_job(&cancel_id);
-                                    })),
+                                    },
+                                )),
                             )
                             .into_any_element(),
                     );
@@ -427,7 +475,7 @@ impl PluginsView {
                 PluginState::Pending => {
                     lines.push(
                         widgets::note(
-                            "该插件从旧版本数据迁移而来，等待从插件仓库安装。点击下方「安装」立即补装。",
+                            tr!("该插件从旧版本数据迁移而来，等待从插件仓库安装。点击下方「安装」立即补装。", "該外掛從舊版本資料遷移而來，等待從外掛儲存庫安裝。按一下下方「安裝」立即補裝。", "This plugin was migrated from an earlier version. Select Install to get it from the repository."),
                             true,
                         )
                         .into_any_element(),
@@ -435,19 +483,41 @@ impl PluginsView {
                 }
                 PluginState::Failed(reason) => {
                     lines.push(
-                        widgets::note(format!("上次安装失败：{reason}"), true).into_any_element(),
+                        widgets::note(
+                            tr_format!(
+                                "上次安装失败：{reason}",
+                                "上次安裝失敗：{reason}",
+                                "Last installation failed. {reason}"
+                            ),
+                            true,
+                        )
+                        .into_any_element(),
                     );
                 }
                 PluginState::UpdateFailed(reason) => {
                     lines.push(
-                        widgets::note(format!("上次更新失败（当前版本照常可用）：{reason}"), true)
-                            .into_any_element(),
+                        widgets::note(
+                            tr_format!(
+                                "上次更新失败（当前版本照常可用）：{reason}",
+                                "上次更新失敗（目前版本照常可用）：{reason}",
+                                "Last update failed. The installed version still works. {reason}"
+                            ),
+                            true,
+                        )
+                        .into_any_element(),
                     );
                 }
                 PluginState::Broken(reason) => {
                     lines.push(
-                        widgets::note(format!("插件无法运行，需要重新安装：{reason}"), true)
-                            .into_any_element(),
+                        widgets::note(
+                            tr_format!(
+                                "插件无法运行，需要重新安装：{reason}",
+                                "外掛無法執行，需要重新安裝：{reason}",
+                                "This plugin cannot run. Reinstall it. {reason}"
+                            ),
+                            true,
+                        )
+                        .into_any_element(),
                     );
                 }
                 PluginState::Ready => {}
@@ -456,7 +526,7 @@ impl PluginsView {
         if let Some(pkg) = follow {
             lines.push(
                 widgets::note(
-                    format!("跟随上游包 {pkg} 自动发版，新版本不经仓库维护者逐版审阅。"),
+                    tr_format!("跟随上游包 {pkg} 自动发版，新版本不经仓库维护者逐版审阅。", "跟隨上游包 {pkg} 自動發版，新版本不經儲存庫維護者逐版審閱。", "Updates follow {pkg} automatically without individual review by repository maintainers."),
                     false,
                 )
                 .into_any_element(),
@@ -492,11 +562,11 @@ impl PluginsView {
                     channel: None,
                 };
                 let label = if inspecting {
-                    "正在检查…"
+                    tr!("正在检查…", "正在檢查…", "Checking…")
                 } else if installed_elsewhere {
-                    "从此仓库安装"
+                    tr!("从此仓库安装", "從此儲存庫安裝", "Install from here")
                 } else {
-                    "安装"
+                    tr!("安装", "安裝", "Install")
                 };
                 buttons.push(
                     Button::new("detail-install", label, Kind::Primary)
@@ -514,15 +584,19 @@ impl PluginsView {
                 if !has_version || matches!(info.state, PluginState::Broken(_)) {
                     let action_id = pid.clone();
                     let label = if matches!(info.state, PluginState::Broken(_)) {
-                        "重新安装"
+                        tr!("重新安装", "重新安裝", "Reinstall")
                     } else {
-                        "安装"
+                        tr!("安装", "安裝", "Install")
                     };
                     let from = repo_install_from(id, info, listing_repo, listing);
                     buttons.push(
                         Button::new(
                             "detail-repair",
-                            if inspecting { "正在检查…" } else { label },
+                            if inspecting {
+                                tr!("正在检查…", "正在檢查…", "Checking…")
+                            } else {
+                                label
+                            },
                             Kind::Warn,
                         )
                         .disabled(busy)
@@ -537,9 +611,9 @@ impl PluginsView {
                         Button::new(
                             "detail-update",
                             if inspecting {
-                                "正在检查…".to_owned()
+                                tr!("正在检查…", "正在檢查…", "Checking…").to_owned()
                             } else {
-                                format!("更新至 {}", avail.version)
+                                tr_format!("更新至 {}", "更新至 {}", "Update to {}", avail.version)
                             },
                             Kind::Primary,
                         )
@@ -552,12 +626,20 @@ impl PluginsView {
                 } else if matches!(info.source, Some(PluginSource::Local { .. })) {
                     let reload_id = pid.clone();
                     buttons.push(
-                        Button::new("detail-reload-local", "从本地目录重新安装", Kind::Secondary)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_update(reload_id.clone(), window, cx);
-                            }))
-                            .into_any_element(),
+                        Button::new(
+                            "detail-reload-local",
+                            tr!(
+                                "从本地目录重新安装",
+                                "從本地目錄重新安裝",
+                                "Reinstall from folder"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_update(reload_id.clone(), window, cx);
+                        }))
+                        .into_any_element(),
                     );
                 }
 
@@ -567,7 +649,11 @@ impl PluginsView {
                     buttons.push(
                         Button::new(
                             "detail-toggle",
-                            if info.enabled { "停用" } else { "启用" },
+                            if info.enabled {
+                                tr!("停用", "停用", "Disable")
+                            } else {
+                                tr!("启用", "啟用", "Enable")
+                            },
                             Kind::Secondary,
                         )
                         .disabled(busy)
@@ -583,7 +669,11 @@ impl PluginsView {
                     buttons.push(
                         Button::new(
                             "detail-rollback",
-                            format!("换回上一版（{prev}）"),
+                            tr_format!(
+                                "换回上一版（{prev}）",
+                                "換回上一版（{prev}）",
+                                "Restore {prev}"
+                            ),
                             Kind::Secondary,
                         )
                         .disabled(busy)
@@ -594,7 +684,7 @@ impl PluginsView {
                                 .service()
                                 .rollback_plugin(&rollback_id)
                                 .err()
-                                .map(|error| error.to_string());
+                                .map(|error| crate::i18n::error(&error));
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -604,20 +694,24 @@ impl PluginsView {
                 if has_version {
                     let data_id = pid.clone();
                     buttons.push(
-                        Button::new("detail-data-dir", "打开数据目录", Kind::Secondary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                match this.tasks.read(cx).service().plugin_data_dir(&data_id) {
-                                    Ok(dir) => {
-                                        this.detail_error = None;
-                                        cx.open_with_system(&dir);
-                                    }
-                                    Err(error) => {
-                                        this.detail_error = Some(error.to_string());
-                                    }
+                        Button::new(
+                            "detail-data-dir",
+                            tr!("打开数据目录", "開啟資料目錄", "Open data folder"),
+                            Kind::Secondary,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.tasks.read(cx).service().plugin_data_dir(&data_id) {
+                                Ok(dir) => {
+                                    this.detail_error = None;
+                                    cx.open_with_system(&dir);
                                 }
-                                cx.notify();
-                            }))
-                            .into_any_element(),
+                                Err(error) => {
+                                    this.detail_error = Some(crate::i18n::error(&error));
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element(),
                     );
                 }
 
@@ -627,9 +721,13 @@ impl PluginsView {
                     Button::new(
                         "detail-uninstall",
                         if confirming {
-                            "再次点击以卸载并删除数据"
+                            tr!(
+                                "再次点击以卸载并删除数据",
+                                "再次按一下以卸載並刪除資料",
+                                "Click again to uninstall and delete data"
+                            )
                         } else {
-                            "卸载"
+                            tr!("卸载", "卸載", "Uninstall")
                         },
                         if confirming { Kind::Warn } else { Kind::Text },
                     )
@@ -642,7 +740,7 @@ impl PluginsView {
                                 .service()
                                 .uninstall_plugin(&uninstall_id)
                                 .err()
-                                .map(|error| error.to_string());
+                                .map(|error| crate::i18n::error(&error));
                         } else {
                             this.confirm_uninstall = Some(uninstall_id.clone());
                         }
@@ -689,7 +787,11 @@ impl PluginsView {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(widgets::caption("更新渠道"))
+                        .child(widgets::caption(tr!(
+                            "更新渠道",
+                            "更新渠道",
+                            "Update channel"
+                        )))
                         .child(div().flex().flex_wrap().gap(px(6.)).children(
                             channels.into_iter().map(|channel| {
                                 let selected = channel == current_channel;
@@ -708,7 +810,7 @@ impl PluginsView {
                                             .service()
                                             .set_plugin_channel(&pid, &channel)
                                             .err()
-                                            .map(|error| error.to_string());
+                                            .map(|error| crate::i18n::error(&error));
                                         cx.notify();
                                     }),
                                 )
@@ -721,10 +823,18 @@ impl PluginsView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(widgets::caption("自动更新"))
-                    .child(div().flex().gap(px(6.)).children(
-                        [("auto-on", "开启", true), ("auto-off", "关闭", false)].map(
-                            |(key, label, value)| {
+                    .child(widgets::caption(tr!(
+                        "自动更新",
+                        "自動更新",
+                        "Automatic updates"
+                    )))
+                    .child(
+                        div().flex().gap(px(6.)).children(
+                            [
+                                ("auto-on", tr!("开启", "開啟", "On"), true),
+                                ("auto-off", tr!("关闭", "關閉", "Off"), false),
+                            ]
+                            .map(|(key, label, value)| {
                                 let pid = pid_auto.clone();
                                 widgets::chip(
                                     SharedString::from(format!("{key}-{id}")),
@@ -738,13 +848,13 @@ impl PluginsView {
                                             .service()
                                             .set_plugin_auto_update(&pid, value)
                                             .err()
-                                            .map(|error| error.to_string());
+                                            .map(|error| crate::i18n::error(&error));
                                         cx.notify();
                                     }),
                                 )
-                            },
+                            }),
                         ),
-                    )),
+                    ),
             )
     }
 
@@ -763,7 +873,7 @@ impl PluginsView {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(widgets::caption("设置"))
+            .child(widgets::caption(tr!("设置", "設定", "Settings")))
             .children(
                 info.settings
                     .iter()
@@ -779,7 +889,7 @@ impl PluginsView {
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(widgets::caption("设置"))
+                .child(widgets::caption(tr!("设置", "設定", "Settings")))
                 .children(
                     info.settings
                         .iter()
@@ -806,24 +916,30 @@ impl PluginsView {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .children([("开启", true), ("关闭", false)].map(|(label, val)| {
-                        let pid = id.to_owned();
-                        let skey = key.clone();
-                        widgets::chip(
-                            format!("set-bool-{id}-{key}-{val}"),
-                            label,
-                            current == val,
-                            Toward::Right,
-                            cx.listener(move |this, _, _, cx| {
-                                this.save_setting_value(
-                                    &pid,
-                                    &skey,
-                                    serde_json::Value::Bool(val),
-                                    cx,
-                                );
-                            }),
-                        )
-                    }))
+                    .children(
+                        [
+                            (tr!("开启", "開啟", "On"), true),
+                            (tr!("关闭", "關閉", "Off"), false),
+                        ]
+                        .map(|(label, val)| {
+                            let pid = id.to_owned();
+                            let skey = key.clone();
+                            widgets::chip(
+                                format!("set-bool-{id}-{key}-{val}"),
+                                label,
+                                current == val,
+                                Toward::Right,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.save_setting_value(
+                                        &pid,
+                                        &skey,
+                                        serde_json::Value::Bool(val),
+                                        cx,
+                                    );
+                                }),
+                            )
+                        }),
+                    )
                     .into_any_element()
             }
             SettingKind::Enum { options, .. } => {
@@ -838,7 +954,7 @@ impl PluginsView {
                         let val = opt.value.clone();
                         widgets::chip(
                             format!("set-enum-{id}-{key}-{idx}"),
-                            opt.label.clone(),
+                            crate::i18n::plugin(&opt.label, &opt.label_i18n).to_owned(),
                             current == opt.value,
                             Toward::Right,
                             cx.listener(move |this, _, _, cx| {
@@ -871,7 +987,7 @@ impl PluginsView {
                         .child(
                             Button::new(
                                 format!("set-str-save-{id}-{key}"),
-                                "保存",
+                                tr!("保存", "儲存", "Save"),
                                 Kind::Secondary,
                             )
                             .size(Size::Small)
@@ -909,7 +1025,7 @@ impl PluginsView {
                         .child(
                             Button::new(
                                 format!("set-secret-save-{id}-{key}"),
-                                "保存",
+                                tr!("保存", "儲存", "Save"),
                                 Kind::Secondary,
                             )
                             .size(Size::Small)
@@ -923,7 +1039,7 @@ impl PluginsView {
                             row.child(
                                 Button::new(
                                     format!("set-secret-clear-{id}-{key}"),
-                                    "清除",
+                                    tr!("清除", "清除", "Clear"),
                                     Kind::Text,
                                 )
                                 .size(Size::Small)
@@ -958,7 +1074,9 @@ impl PluginsView {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::ink())
-                    .child(setting.def.title.clone()),
+                    .child(
+                        crate::i18n::plugin(&setting.def.title, &setting.def.title_i18n).to_owned(),
+                    ),
             )
             .child(control)
             .when_some(error, |col, msg| col.child(widgets::error_text(msg)))
@@ -974,39 +1092,68 @@ impl PluginsView {
         cx: &Context<Self>,
     ) -> AnyElement {
         if !info.enabled {
-            return widgets::note("启用插件后可读取可选项", false).into_any_element();
+            return widgets::note(
+                tr!(
+                    "启用插件后可读取可选项",
+                    "啟用外掛後可讀取可選項",
+                    "Enable this plugin to load options"
+                ),
+                false,
+            )
+            .into_any_element();
         }
         if !matches!(
             info.state,
             PluginState::Ready | PluginState::UpdateFailed(_)
         ) {
-            return widgets::note("插件就绪后可读取可选项", false).into_any_element();
+            return widgets::note(
+                tr!(
+                    "插件就绪后可读取可选项",
+                    "外掛就緒後可讀取可選項",
+                    "Options will be available when the plugin is ready"
+                ),
+                false,
+            )
+            .into_any_element();
         }
         let pair = (id.to_owned(), key.to_owned());
         let refresh_id = id.to_owned();
-        let refresh_btn = Button::new(format!("choice-refresh-{id}-{key}"), "刷新选项", Kind::Text)
-            .size(Size::Small)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.ensure_choices_for(&refresh_id, true, cx);
-            }));
+        let refresh_btn = Button::new(
+            format!("choice-refresh-{id}-{key}"),
+            tr!("刷新选项", "重新整理選項", "Refresh options"),
+            Kind::Text,
+        )
+        .size(Size::Small)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.ensure_choices_for(&refresh_id, true, cx);
+        }));
 
         match self.choice_options.get(&pair) {
-            None | Some(ChoiceState::Loading) => {
-                widgets::note("正在读取可选项…", false).into_any_element()
-            }
+            None | Some(ChoiceState::Loading) => widgets::note(
+                tr!("正在读取可选项…", "正在讀取可選項…", "Loading options…"),
+                false,
+            )
+            .into_any_element(),
             Some(ChoiceState::Failed(reason)) => div()
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(px(6.))
-                .child(widgets::error_text(format!("无法读取可选项：{reason}")))
+                .child(widgets::error_text(tr_format!(
+                    "无法读取可选项：{reason}",
+                    "無法讀取可選項：{reason}",
+                    "Could not load options. {reason}"
+                )))
                 .child(refresh_btn)
                 .into_any_element(),
             Some(ChoiceState::Ready(options)) if options.is_empty() => div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(widgets::note("暂无可选项", false))
+                .child(widgets::note(
+                    tr!("暂无可选项", "暫無可選項", "No options available"),
+                    false,
+                ))
                 .child(refresh_btn)
                 .into_any_element(),
             Some(ChoiceState::Ready(options)) => {
@@ -1021,7 +1168,7 @@ impl PluginsView {
                             let val = opt.value.clone();
                             widgets::chip(
                                 format!("choice-{id}-{key}-{idx}"),
-                                opt.label.clone(),
+                                crate::i18n::plugin(&opt.label, &opt.label_i18n).to_owned(),
                                 current == opt.value,
                                 Toward::Right,
                                 cx.listener(move |this, _, _, cx| {
@@ -1035,8 +1182,17 @@ impl PluginsView {
                             )
                             .into_any_element()
                         } else {
-                            if let Some(reason) = &opt.reason {
-                                disabled_notes.push(format!("{}：{reason}", opt.label));
+                            if let Some(reason) = opt
+                                .reason_i18n
+                                .get(crate::i18n::current().tag())
+                                .or(opt.reason.as_deref())
+                            {
+                                disabled_notes.push(tr_format!(
+                                    "{}：{reason}",
+                                    "{}：{reason}",
+                                    "{} · {reason}",
+                                    crate::i18n::plugin(&opt.label, &opt.label_i18n)
+                                ));
                             }
                             div()
                                 .h(px(30.))
@@ -1049,7 +1205,7 @@ impl PluginsView {
                                 .text_size(px(12.5))
                                 .text_color(theme::ink_3())
                                 .opacity(0.6)
-                                .child(opt.label.clone())
+                                .child(crate::i18n::plugin(&opt.label, &opt.label_i18n).to_owned())
                                 .into_any_element()
                         }
                     })
@@ -1069,7 +1225,7 @@ impl PluginsView {
                             .child(refresh_btn),
                     )
                     .when(!disabled_notes.is_empty(), |col| {
-                        col.child(widgets::caption(disabled_notes.join("；")))
+                        col.child(widgets::caption(disabled_notes.join(tr!("；", "；", ". "))))
                     })
                     .into_any_element()
             }
@@ -1120,10 +1276,17 @@ impl PluginsView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(widgets::caption(format!(
+            .child(widgets::caption(tr_format!(
                 "支持的网站{}",
+                "支援的網站{}",
+                "Supported sites{}",
                 if total_normal + overlaps.len() > 0 {
-                    format!("（{} 个）", total_normal + overlaps.len())
+                    tr_format!(
+                        "（{} 个）",
+                        "（{} 個）",
+                        " ({})",
+                        total_normal + overlaps.len()
+                    )
                 } else {
                     String::new()
                 }
@@ -1135,7 +1298,11 @@ impl PluginsView {
                         .flex_col()
                         .gap(px(8.))
                         .child(widgets::note(
-                            "以下网站同时由多个已启用插件支持，可按网站指定默认使用的插件：",
+                            tr!(
+                                "以下网站同时由多个已启用插件支持，可按网站指定默认使用的插件：",
+                                "以下網站同時由多個已啟用外掛支援，可按網站指定預設使用的外掛：",
+                                "Multiple plugins support these sites. Choose a default for each."
+                            ),
                             true,
                         ))
                         .children(overlaps.into_iter().map(|site| {
@@ -1176,7 +1343,7 @@ impl PluginsView {
                                                     .service()
                                                     .set_site_plugin(&host_key, &picked)
                                                     .err()
-                                                    .map(|error| error.to_string());
+                                                    .map(|error| crate::i18n::error(&error));
                                                 cx.notify();
                                             }),
                                         )
@@ -1211,9 +1378,13 @@ impl PluginsView {
                         Button::new(
                             "toggle-hosts",
                             if expanded {
-                                "收起网站列表".to_owned()
+                                tr!("收起网站列表", "收起網站清單", "Show fewer sites").to_owned()
                             } else {
-                                format!("展开全部 {total_normal} 个网站")
+                                tr_format!(
+                                    "展开全部 {total_normal} 个网站",
+                                    "展開全部 {total_normal} 個網站",
+                                    "Show all {total_normal} sites"
+                                )
                             },
                             Kind::Text,
                         )
@@ -1226,7 +1397,11 @@ impl PluginsView {
                 )
             })
             .when(any_host, |sec| {
-                sec.child(widgets::caption("另包含按正则匹配任意主机的规则。"))
+                sec.child(widgets::caption(tr!(
+                    "另包含按正则匹配任意主机的规则。",
+                    "另包含按正則匹配任意主機的規則。",
+                    "Also matches URL patterns on any host."
+                )))
             })
             .when(
                 total_normal == 0
@@ -1235,7 +1410,13 @@ impl PluginsView {
                         .sites
                         .iter()
                         .all(|s| !s.plugins.iter().any(|p| p == id)),
-                |sec| sec.child(widgets::caption("未声明特定网站")),
+                |sec| {
+                    sec.child(widgets::caption(tr!(
+                        "未声明特定网站",
+                        "未聲明特定網站",
+                        "No specific sites listed"
+                    )))
+                },
             )
     }
 
@@ -1243,11 +1424,18 @@ impl PluginsView {
     fn render_readme_section(&self, sel: &SelectedPlugin, cx: &Context<Self>) -> Div {
         let body: AnyElement = match &self.readme {
             Some((cached_sel, _, state)) if cached_sel.same(sel) => match state {
-                ReadmeState::Loading => widgets::note("正在加载说明…", false).into_any_element(),
+                ReadmeState::Loading => widgets::note(
+                    tr!("正在加载说明…", "正在載入說明…", "Loading documentation…"),
+                    false,
+                )
+                .into_any_element(),
                 ReadmeState::Ready(Some(text)) => readme::render(text).into_any_element(),
-                ReadmeState::Ready(None) => {
-                    widgets::caption("该插件未提供说明文档").into_any_element()
-                }
+                ReadmeState::Ready(None) => widgets::caption(tr!(
+                    "该插件未提供说明文档",
+                    "該外掛未提供說明文件",
+                    "This plugin has no documentation"
+                ))
+                .into_any_element(),
                 ReadmeState::Failed(reason) => {
                     let retry_sel = sel.clone();
                     div()
@@ -1255,18 +1443,32 @@ impl PluginsView {
                         .flex_col()
                         .items_start()
                         .gap(px(8.))
-                        .child(widgets::error_text(format!("无法加载说明文档：{reason}")))
+                        .child(widgets::error_text(tr_format!(
+                            "无法加载说明文档：{reason}",
+                            "無法載入說明文件：{reason}",
+                            "Could not load documentation. {reason}"
+                        )))
                         .child(
-                            Button::new("readme-retry", "重试", Kind::Secondary)
-                                .size(Size::Small)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            Button::new(
+                                "readme-retry",
+                                tr!("重试", "重試", "Retry"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     this.ensure_readme(&retry_sel, true, cx);
-                                })),
+                                },
+                            )),
                         )
                         .into_any_element()
                 }
             },
-            _ => widgets::note("正在加载说明…", false).into_any_element(),
+            _ => widgets::note(
+                tr!("正在加载说明…", "正在載入說明…", "Loading documentation…"),
+                false,
+            )
+            .into_any_element(),
         };
 
         div()
@@ -1276,7 +1478,7 @@ impl PluginsView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(widgets::caption("说明"))
+            .child(widgets::caption(tr!("说明", "說明", "Documentation")))
             .child(body)
     }
 }
@@ -1290,7 +1492,11 @@ fn render_history_section(listing: &Listing) -> Div {
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(widgets::caption("版本记录"))
+        .child(widgets::caption(tr!(
+            "版本记录",
+            "版本記錄",
+            "Version history"
+        )))
         .children(listing.history.iter().map(|entry| {
             div()
                 .flex()
@@ -1323,7 +1529,7 @@ fn render_history_section(listing: &Listing) -> Div {
                         .flex_1()
                         .min_w_0()
                         .text_color(theme::ink_2())
-                        .child(entry.summary.clone()),
+                        .child(crate::i18n::plugin(&entry.summary, &entry.summary_i18n).to_owned()),
                 )
         }))
 }

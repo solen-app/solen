@@ -10,7 +10,15 @@ use crate::widgets::Stat;
 use crate::{format, theme};
 
 /// 云离线的各步。
-pub(super) const STAGES: [&str; 5] = ["提交", "网盘下载", "读取文件列表", "取回", "校验"];
+pub(super) fn stages() -> [&'static str; 5] {
+    [
+        tr!("提交", "提交", "Submit"),
+        tr!("网盘下载", "雲端硬碟下載", "Cloud download"),
+        tr!("读取文件列表", "讀取檔案清單", "List files"),
+        tr!("取回", "取回", "Fetch"),
+        tr!("校验", "驗證", "Verify"),
+    ]
+}
 
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let speed = row.rate.bytes_per_second(around.now);
@@ -18,7 +26,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let fraction = amount.as_ref().and_then(FileAmount::fraction).unwrap_or(0.);
     let which = |index: usize, count: usize| {
         if count > 1 {
-            format!("第 {} / {count} 个文件 · ", index + 1)
+            tr_format!(
+                "第 {} / {count} 个文件 · ",
+                "第 {} / {count} 個檔案 · ",
+                "File {} / {count} · ",
+                index + 1
+            )
         } else {
             String::new()
         }
@@ -30,15 +43,17 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             format::bytes(amount.total.unwrap_or(0))
         )
     };
-    let file = |index: usize, count: usize| stats::count("文件", index + 1, Some(count));
+    let file = |index: usize, count: usize| {
+        stats::count(tr!("文件", "檔案", "File"), index + 1, Some(count))
+    };
     let mut notes = Vec::new();
     let (state, color, big, line, shown, at, cells): (_, _, _, _, _, _, Vec<Stat>) =
         match (row.cloud_progress.as_ref(), amount.as_ref()) {
             (None, _) => (
-                "下载中",
+                tr!("下载中", "下載中", "Downloading"),
                 tone(),
                 Big::none(),
-                "连接 PikPak".to_owned(),
+                tr!("连接 PikPak", "連接 PikPak", "Connecting to PikPak").to_owned(),
                 0.,
                 0,
                 Vec::new(),
@@ -46,11 +61,39 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             (Some(CloudProgress::Remote { phase, percent }), _) => {
                 let share = f32::from(*percent) / 100.;
                 let (state, color, line) = match phase {
-                    CloudPhase::Queued => ("网盘排队", dim(), "PikPak 已接受，正在排队"),
-                    CloudPhase::Running => ("网盘下载中", dim(), "PikPak 正在下载，完成后取回本机"),
+                    CloudPhase::Queued => (
+                        tr!("网盘排队", "雲端硬碟排隊", "Queued in cloud"),
+                        dim(),
+                        tr!(
+                            "PikPak 已接受，正在排队",
+                            "PikPak 已接受，正在排隊",
+                            "Queued on PikPak"
+                        ),
+                    ),
+                    CloudPhase::Running => (
+                        tr!("网盘下载中", "雲端硬碟下載中", "Cloud download"),
+                        dim(),
+                        tr!(
+                            "PikPak 正在下载，完成后取回本机",
+                            "PikPak 正在下載，完成後取回本機",
+                            "Downloading on PikPak before transfer"
+                        ),
+                    ),
                     CloudPhase::Paused => {
-                        notes.push(Note::warn("已在 PikPak 中暂停，恢复后继续"));
-                        ("网盘已暂停", theme::warn(), "请在 PikPak 中恢复")
+                        notes.push(Note::warn(tr!(
+                            "已在 PikPak 中暂停，恢复后继续",
+                            "已在 PikPak 中暫停，恢復後繼續",
+                            "Paused in PikPak. Resume there to continue."
+                        )));
+                        (
+                            tr!("网盘已暂停", "雲端硬碟已暫停", "Cloud paused"),
+                            theme::warn(),
+                            tr!(
+                                "请在 PikPak 中恢复",
+                                "請在 PikPak 中恢復",
+                                "Resume in PikPak"
+                            ),
+                        )
                     }
                 };
                 (
@@ -64,25 +107,35 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 )
             }
             (Some(CloudProgress::Listing), _) => (
-                "读取文件列表",
+                tr!("读取文件列表", "讀取檔案清單", "List files"),
                 tone(),
                 Big::none(),
-                "PikPak 下载完成，读取文件列表".to_owned(),
+                tr!(
+                    "PikPak 下载完成，读取文件列表",
+                    "PikPak 下載完成，讀取檔案清單",
+                    "PikPak download complete. Listing files…"
+                )
+                .to_owned(),
                 0.,
                 2,
                 Vec::new(),
             ),
             (Some(CloudProgress::Skipped { output, .. }), _) => (
-                "取回中",
+                tr!("取回中", "取回中", "Fetching"),
                 tone(),
                 Big::percent(fraction),
-                format!("{} 已从网盘删除，跳过", output.display()),
+                tr_format!(
+                    "{} 已从网盘删除，跳过",
+                    "{} 已從雲端硬碟刪除，跳過",
+                    "{} removed from cloud storage. Skipping.",
+                    output.display()
+                ),
                 fraction,
                 3,
                 Vec::new(),
             ),
             (Some(CloudProgress::Fetching { index, count, .. }), Some(amount)) => (
-                "取回中",
+                tr!("取回中", "取回中", "Fetching"),
                 tone(),
                 Big::percent(fraction),
                 format!("{}{}", which(*index, *count), taken(amount)),
@@ -99,10 +152,16 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 ],
             ),
             (Some(CloudProgress::Verifying { index, count, .. }), Some(amount)) => (
-                "校验中",
+                tr!("校验中", "驗證中", "Verifying"),
                 tone(),
                 Big::percent(fraction),
-                format!("{}按 GCID 校验 · {}", which(*index, *count), taken(amount)),
+                tr_format!(
+                    "{}按 GCID 校验 · {}",
+                    "{}按 GCID 驗證 · {}",
+                    "{}Checking GCID · {}",
+                    which(*index, *count),
+                    taken(amount)
+                ),
                 fraction,
                 4,
                 vec![file(*index, *count)],
@@ -128,7 +187,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 progress: shown,
                 speed,
             },
-            steps::running(row, steps::sequence(&STAGES, at)),
+            steps::running(row, steps::sequence(&stages(), at)),
         )
     }
 }

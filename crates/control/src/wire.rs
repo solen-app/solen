@@ -100,6 +100,11 @@ fn status(status: &Status) -> Value {
         Status::Failed(failure) => json!({
             "kind": "failed",
             "reason": failure.kind.code(),
+            "parameters": match failure.kind {
+                solen_app::FailureKind::Status(status) => json!({"status":status}),
+                _ => json!({}),
+            },
+            "retryHelps": failure.kind.retry_helps(),
             "text": failure.message,
         }),
         Status::Done => json!({ "kind": "done" }),
@@ -121,12 +126,14 @@ fn step(step: &Step) -> Value {
         Step::Installing {
             plugin,
             name,
+            name_i18n,
             progress,
         } => {
             json!({
                 "kind": "installing",
                 "plugin": plugin,
                 "name": name,
+                "name_i18n": name_i18n,
                 "progress": install(*progress),
             })
         }
@@ -211,6 +218,7 @@ fn offer(offer: &Offer) -> Value {
                 "kind": "components",
                 "id": offer.id,
                 "name": offer.name,
+                "name_i18n": offer.name_i18n,
                 "version": offer.version,
                 "repository": offer.repository,
                 "permissions": offer.permissions,
@@ -357,6 +365,8 @@ pub fn settings(settings: &Settings) -> Value {
             Proxy::Direct => "direct",
             Proxy::Url(url) => url.as_str(),
         },
+        "language": settings.language.map_or("system", solen_app::Language::tag),
+        "effectiveLanguage": settings.language.unwrap_or_else(solen_app::Language::system).tag(),
         "theme": match settings.theme {
             Theme::Eclipse => "eclipse",
             Theme::BloodMoon => "blood-moon",
@@ -657,7 +667,22 @@ fn web_progress(progress: &WebProgress) -> Value {
 }
 
 fn isolation(iso: Isolation) -> Value {
+    use solen_app::plugin::{SandboxUnsupportedReason as Reason, UnisolatedReason};
+    let detail = match iso {
+        Isolation::Isolated(backend) => json!({"backend": backend.to_string()}),
+        Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission) => {
+            json!({"reason":"browser-cookies"})
+        }
+        Isolation::Unisolated(UnisolatedReason::Platform(reason)) => match reason {
+            Reason::Windows | Reason::OtherPlatform => json!({"reason":"unsupported-platform"}),
+            Reason::MissingSymbol(symbol) => json!({"reason":"missing-symbol","symbol":symbol}),
+            Reason::MissingHelper(path) => json!({"reason":"missing-helper","path":path}),
+            Reason::KernelUnsupported => json!({"reason":"kernel-unsupported"}),
+            Reason::KernelDisabled => json!({"reason":"kernel-disabled"}),
+        },
+    };
     json!({
+        "detail": detail,
         "isolated": iso.is_isolated(),
         "text": iso.to_string(),
     })
@@ -731,6 +756,7 @@ fn setting_value(item: &SettingValue) -> Value {
     };
     value["key"] = json!(item.def.key);
     value["title"] = json!(item.def.title);
+    value["title_i18n"] = json!(item.def.title_i18n);
     value["value"] = item.value.clone();
     value
 }
@@ -748,6 +774,9 @@ pub fn plugin_info(info: &PluginInfo) -> Value {
         "id": info.id,
         "name": info.name,
         "version": info.version,
+        "name_i18n": info.name_i18n,
+        "description": info.description,
+        "description_i18n": info.description_i18n,
         "source": info.source.as_ref().map(plugin_source),
         "commit": info.commit,
         "enabled": info.enabled,
@@ -782,8 +811,10 @@ pub fn inspection(info: &Inspection) -> Value {
         "id": info.id,
         "name": info.name,
         "version": info.version,
+        "name_i18n": info.name_i18n,
         "author": info.author,
         "description": info.description,
+        "description_i18n": info.description_i18n,
         "source": plugin_source(&info.source),
         "commit": info.commit,
         "ops": info.ops,
@@ -830,14 +861,17 @@ fn listing(item: &Listing) -> Value {
                 "channel": h.channel,
                 "publishedAt": h.published_at,
                 "summary": h.summary,
+                "summary_i18n": h.summary_i18n,
             })
         })
         .collect();
     json!({
         "id": item.id,
         "name": item.name,
+        "name_i18n": item.name_i18n,
         "author": item.author,
         "description": item.description,
+        "description_i18n": item.description_i18n,
         "ops": item.ops,
         "runtimes": item.runtimes,
         "permissions": item.permissions,

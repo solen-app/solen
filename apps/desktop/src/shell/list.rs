@@ -58,10 +58,10 @@ impl Group {
 
     fn title(self) -> &'static str {
         match self {
-            Group::Waiting => "等你处理",
-            Group::Active => "进行中",
-            Group::Paused => "已暂停",
-            Group::Done => "已完成",
+            Group::Waiting => tr!("等你处理", "等你處理", "Needs attention"),
+            Group::Active => tr!("进行中", "進行中", "Active"),
+            Group::Paused => tr!("已暂停", "已暫停", "Paused"),
+            Group::Done => tr!("已完成", "已完成", "Completed"),
         }
     }
 }
@@ -111,6 +111,8 @@ impl EventEmitter<ListEvent> for TaskList {}
 
 impl TaskList {
     pub fn new(tasks: Entity<Tasks>, cx: &mut Context<Self>) -> TaskList {
+        cx.observe_global::<crate::i18n::LocaleChanged>(|_, cx| cx.notify())
+            .detach();
         let observing = cx.observe(&tasks, |this: &mut Self, _, cx| this.sync(cx));
         let mut list = TaskList {
             tasks,
@@ -465,7 +467,7 @@ pub fn waiting(rows: &[Row]) -> impl Iterator<Item = (&Row, String)> {
         let ask = match &row.task.status {
             Status::Waiting(ask) => ask_label(*ask, offer(row)).to_owned(),
             Status::Failed(failure) => format::failure(failure.kind).reason.to_owned(),
-            _ => "放弃未完成".to_owned(),
+            _ => tr!("放弃未完成", "放棄未完成", "Discard incomplete").to_owned(),
         };
         Some((row, ask))
     })
@@ -578,7 +580,11 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
     if row.discarding {
         return Look {
             mark: Mark::Progress(0., theme::alpha(theme::ink(), 0.34)),
-            detail: format!("{source} · 放弃中"),
+            detail: tr_format!(
+                "{source} · 放弃中",
+                "{source} · 放棄中",
+                "{source} · Discarding"
+            ),
             right: Right::None,
         };
     }
@@ -589,12 +595,21 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
                 _ => None,
             };
             let right = match step {
-                Some(Step::Page { .. }) => text(format!("网页 {} / {}", pages.0, pages.1)),
+                Some(Step::Page { .. }) => text(tr_format!(
+                    "网页 {} / {}",
+                    "網頁 {} / {}",
+                    "Pages {} / {}",
+                    pages.0,
+                    pages.1
+                )),
                 _ => text(pasted_ago(unix - row.task.created_at)),
             };
             Look {
                 mark: Mark::Seeking,
-                detail: step.map_or_else(|| "准备中".to_owned(), step_text),
+                detail: step.map_or_else(
+                    || tr!("准备中", "準備中", "Preparing").to_owned(),
+                    step_text,
+                ),
                 right,
             }
         }
@@ -610,10 +625,15 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
             let amount = Amount::of(row).unwrap_or_default();
             Look {
                 mark: Mark::Live,
-                detail: format!("{source} · 录制中 · {}", format::bytes(amount.bytes)),
+                detail: tr_format!(
+                    "{source} · 录制中 · {}",
+                    "{source} · 錄製中 · {}",
+                    "{source} · Recording · {}",
+                    format::bytes(amount.bytes)
+                ),
                 right: Right::Text {
                     main: format::clock(amount.duration),
-                    sub: Some("已录".to_owned()),
+                    sub: Some(tr!("已录", "已錄", "Recorded").to_owned()),
                     color: theme::ink(),
                 },
             }
@@ -636,7 +656,7 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
         Status::Paused => {
             let fraction = kept_share(row);
             let amount = if row.task.spec.pending().is_some() {
-                Some("继续时重新准备".to_owned())
+                Some(tr!("继续时重新准备", "繼續時重新準備", "Recheck on resume").to_owned())
             } else {
                 kept_amount(row)
             };
@@ -645,9 +665,9 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
                 detail: join([Some(source), Some(kind(row)), amount]),
                 right: text(
                     if row.resuming {
-                        "正在继续"
+                        tr!("正在继续", "正在繼續", "Resuming")
                     } else {
-                        "已暂停"
+                        tr!("已暂停", "已暫停", "Paused")
                     }
                     .to_owned(),
                 ),
@@ -655,15 +675,17 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
         }
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
-            let kept = kept_amount(row).map(|amount| format!("已下载 {amount}"));
+            let kept = kept_amount(row).map(|amount| {
+                tr_format!("已下载 {amount}", "已下載 {amount}", "Downloaded {amount}")
+            });
             Look {
                 mark: Mark::Needs,
                 detail: join([Some(source), Some(text.reason.to_owned()), kept]),
                 right: Right::Text {
                     main: if row.resuming {
-                        "正在继续".to_owned()
+                        tr!("正在继续", "正在繼續", "Resuming").to_owned()
                     } else if row.logging_in() {
-                        "登录中".to_owned()
+                        tr!("登录中", "登入中", "Signing in").to_owned()
                     } else {
                         text.short
                     },
@@ -674,14 +696,20 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
         }
         Status::DiscardUnfinished => Look {
             mark: Mark::Needs,
-            detail: format!("{source} · 放弃未完成，需要再次放弃"),
+            detail: tr_format!(
+                "{source} · 放弃未完成，需要再次放弃",
+                "{source} · 放棄未完成，需要再次放棄",
+                "{source} · Discard incomplete. Try again."
+            ),
             right: Right::None,
         },
         Status::Done if row.task.seeding => {
             let progress = row.torrent_progress.as_ref();
             let uploaded = progress.map_or_else(String::new, |progress| {
-                format!(
+                tr_format!(
                     " · 已上传 {} · 分享率 {}",
+                    " · 已上傳 {} · 分享率 {}",
+                    " · Uploaded {} · Ratio {}",
                     format::bytes(progress.uploaded),
                     format::ratio(progress.uploaded, progress.wanted)
                 )
@@ -712,16 +740,41 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
 /// 准备中的一步。
 fn step_text(step: &Step) -> String {
     match step {
-        Step::Identifying => "正在识别地址".to_owned(),
-        Step::Resolving { .. } => "正在解析网页".to_owned(),
-        Step::Installing { name, .. } => format!("正在安装 {name}"),
-        Step::Metadata(progress) => format!("正在获取种子信息 · {} 个节点", progress.peers),
-        Step::PageQueued { ahead: 0, .. } => "等待网页".to_owned(),
-        Step::PageQueued { ahead, .. } => format!("等待网页 · 前面 {ahead} 个"),
-        Step::Page { found: 0 } => "正在网页中查找视频流".to_owned(),
-        Step::Page { found } => format!("正在网页中查找视频流 · 找到 {found} 条"),
-        Step::Probing => "正在检测视频流".to_owned(),
-        Step::Starting => "正在开始下载".to_owned(),
+        Step::Identifying => tr!("正在识别地址", "正在識別位址", "Checking link").to_owned(),
+        Step::Resolving { .. } => tr!("正在解析网页", "正在解析網頁", "Resolving page").to_owned(),
+        Step::Installing {
+            name, name_i18n, ..
+        } => {
+            let name = crate::i18n::plugin(name, name_i18n);
+            tr_format!("正在安装 {name}", "正在安裝 {name}", "Installing {name}")
+        }
+        Step::Metadata(progress) => tr_format!(
+            "正在获取种子信息 · {} 个节点",
+            "正在獲取種子資訊 · {} 個節點",
+            "Getting metadata · Peers {}",
+            progress.peers
+        ),
+        Step::PageQueued { ahead: 0, .. } => {
+            tr!("等待网页", "等待網頁", "Waiting for browser").to_owned()
+        }
+        Step::PageQueued { ahead, .. } => tr_format!(
+            "等待网页 · 前面 {ahead} 个",
+            "等待網頁 · 前面 {ahead} 個",
+            "Waiting for browser · {ahead} ahead"
+        ),
+        Step::Page { found: 0 } => tr!(
+            "正在网页中查找视频流",
+            "正在網頁中查找影音串流",
+            "Looking for streams"
+        )
+        .to_owned(),
+        Step::Page { found } => tr_format!(
+            "正在网页中查找视频流 · 找到 {found} 条",
+            "正在網頁中查找影音串流 · 找到 {found} 條",
+            "Looking for streams · {found} found"
+        ),
+        Step::Probing => tr!("正在检测视频流", "正在檢測影音串流", "Checking streams").to_owned(),
+        Step::Starting => tr!("正在开始下载", "正在開始下載", "Starting download").to_owned(),
     }
 }
 
@@ -733,61 +786,113 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
                 .master
                 .as_ref()
                 .map_or(1, |master| master.variants.len());
-            format!("找到 {count} 档清晰度")
+            tr_format!(
+                "找到 {count} 档清晰度",
+                "找到 {count} 檔解析度",
+                "Quality options · {count}"
+            )
         }
         (Ask::Quality, Some(Offer::WebQuality(resolved))) => {
-            format!("找到 {} 档画质", resolved.choices.len())
+            tr_format!(
+                "找到 {} 档画质",
+                "找到 {} 檔畫質",
+                "Quality options · {}",
+                resolved.choices.len()
+            )
         }
-        (Ask::Quality, _) => "等待选择画质".to_owned(),
-        (Ask::Files, Some(Offer::Files { info, .. })) => format!("{} 个文件", info.files.len()),
-        (Ask::Files, _) => "等待选择文件".to_owned(),
+        (Ask::Quality, _) => tr!("等待选择画质", "等待選擇畫質", "Choose quality").to_owned(),
+        (Ask::Files, Some(Offer::Files { info, .. })) => {
+            tr_format!("{} 个文件", "{} 個檔案", "Files · {}", info.files.len())
+        }
+        (Ask::Files, _) => tr!("等待选择文件", "等待選擇檔案", "Choose files").to_owned(),
         (Ask::Stream, Some(Offer::Streams(streams))) => {
-            format!("找到 {} 条视频流", streams.len())
+            tr_format!(
+                "找到 {} 条视频流",
+                "找到 {} 條影音串流",
+                "Streams found · {}",
+                streams.len()
+            )
         }
-        (Ask::Stream, _) => "等待选择视频流".to_owned(),
-        (Ask::Confirm, _) => "开始前确认".to_owned(),
-        (Ask::Page(_), Some(Offer::Browsing(_))) => "在网页中选择视频流".to_owned(),
-        (Ask::Page(PageAsk::Challenge), _) => "网站要求人机验证".to_owned(),
-        (Ask::Page(PageAsk::Login), _) => "网站要求登录".to_owned(),
-        (Ask::Page(PageAsk::Play), _) => "网页中未找到视频，需要点击播放".to_owned(),
-        (Ask::Components, Some(Offer::Components(offer))) => format!("需要安装 {}", offer.name),
-        (Ask::Components, _) => "需要安装插件".to_owned(),
+        (Ask::Stream, _) => tr!("等待选择视频流", "等待選擇影音串流", "Choose stream").to_owned(),
+        (Ask::Confirm, _) => tr!("开始前确认", "開始前確認", "Confirm before starting").to_owned(),
+        (Ask::Page(_), Some(Offer::Browsing(_))) => tr!(
+            "在网页中选择视频流",
+            "在網頁中選擇影音串流",
+            "Select a stream on the page"
+        )
+        .to_owned(),
+        (Ask::Page(PageAsk::Challenge), _) => tr!(
+            "网站要求人机验证",
+            "網站要求人機驗證",
+            "Human verification required"
+        )
+        .to_owned(),
+        (Ask::Page(PageAsk::Login), _) => {
+            tr!("网站要求登录", "網站要求登入", "This site requires sign-in").to_owned()
+        }
+        (Ask::Page(PageAsk::Play), _) => tr!(
+            "网页中未找到视频，需要点击播放",
+            "網頁中未找到影片，需要按一下播放",
+            "No video found. Play the video on the page."
+        )
+        .to_owned(),
+        (Ask::Components, Some(Offer::Components(offer))) => {
+            tr_format!(
+                "需要安装 {}",
+                "需要安裝 {}",
+                "Requires {}",
+                crate::i18n::plugin(&offer.name, &offer.name_i18n)
+            )
+        }
+        (Ask::Components, _) => tr!("需要安装插件", "需要安裝外掛", "Plugin required").to_owned(),
     }
 }
 
 /// 等用户的任务右边的按钮。
 fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
     match ask {
-        Ask::Page(_) if matches!(offer, Some(Offer::Browsing(_))) => "选视频流",
-        Ask::Quality => "选画质",
-        Ask::Files => "选文件",
-        Ask::Stream => "选视频流",
-        Ask::Confirm => "确认",
-        Ask::Page(PageAsk::Challenge) => "验证",
-        Ask::Page(PageAsk::Login) => "登录",
-        Ask::Page(PageAsk::Play) => "播放",
-        Ask::Components => "安装插件",
+        Ask::Page(_) if matches!(offer, Some(Offer::Browsing(_))) => {
+            tr!("选视频流", "選影音串流", "Choose stream")
+        }
+        Ask::Quality => tr!("选画质", "選畫質", "Choose quality"),
+        Ask::Files => tr!("选文件", "選檔案", "Choose files"),
+        Ask::Stream => tr!("选视频流", "選影音串流", "Choose stream"),
+        Ask::Confirm => tr!("确认", "確認", "Confirm"),
+        Ask::Page(PageAsk::Challenge) => tr!("验证", "驗證", "Verify"),
+        Ask::Page(PageAsk::Login) => tr!("登录", "登入", "Sign in"),
+        Ask::Page(PageAsk::Play) => tr!("播放", "播放", "Play"),
+        Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
     }
 }
 
 /// 粘贴了多久（`seconds` 秒）：一分钟内写「刚刚粘贴」。
 fn pasted_ago(seconds: i64) -> String {
     match seconds {
-        ..60 => "刚刚粘贴".to_owned(),
-        60..3600 => format!("{} 分钟前粘贴", seconds / 60),
-        _ => format!("{} 小时前粘贴", seconds / 3600),
+        ..60 => tr!("刚刚粘贴", "剛剛貼上", "Just pasted").to_owned(),
+        60..3600 => tr_format!(
+            "{} 分钟前粘贴",
+            "{} 分鐘前貼上",
+            "Pasted {} min ago",
+            seconds / 60
+        ),
+        _ => tr_format!(
+            "{} 小时前粘贴",
+            "{} 小時前貼上",
+            "Pasted {} h ago",
+            seconds / 3600
+        ),
     }
 }
 
 /// 任务的种类；还没定下的为「待确定」。
 fn kind(row: &Row) -> String {
     match &row.task.spec.kind {
-        Kind::Pending(_) => "待确定",
+        Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
         Kind::Hls(_) => "HLS",
-        Kind::File(_) => "文件",
+        Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
-        Kind::Cloud(_) => "云离线",
-        Kind::Web(_) => "网页视频",
+        Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud download"),
+        Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
     }
     .to_owned()
 }
@@ -796,23 +901,37 @@ fn kind(row: &Row) -> String {
 /// 知道时为 None。
 fn running_amount(row: &Row) -> Option<String> {
     if row.written_share().is_some() {
-        return Some("写出中".to_owned());
+        return Some(tr!("写出中", "輸出中", "Saving").to_owned());
     }
     if let Some(amount) = Amount::of(row) {
         return match amount.total {
             0 if amount.done == 0 => None,
-            0 => Some(format!("{} 片", amount.done)),
-            total => Some(format!("{} / {total} 片", amount.done)),
+            0 => Some(tr_format!("{} 片", "{} 片", "Segments · {}", amount.done)),
+            total => Some(tr_format!(
+                "{} / {total} 片",
+                "{} / {total} 片",
+                "Segments · {} / {total}",
+                amount.done
+            )),
         };
     }
     if let Some(CloudProgress::Remote { percent, .. }) = row.cloud_progress.as_ref() {
-        return Some(format!("网盘下载中 {percent}%"));
+        return Some(tr_format!(
+            "网盘下载中 {percent}%",
+            "雲端硬碟下載中 {percent}%",
+            "Cloud download {percent}%"
+        ));
     }
     let bytes = FileAmount::of(row).map(|amount| bytes_text(&amount));
     match row.torrent_progress.as_ref() {
         Some(progress) if progress.phase == TorrentPhase::Downloading => Some(match bytes {
-            Some(bytes) => format!("{} 个节点 · {bytes}", progress.peers),
-            None => format!("{} 个节点", progress.peers),
+            Some(bytes) => tr_format!(
+                "{} 个节点 · {bytes}",
+                "{} 個節點 · {bytes}",
+                "Peers · {} · {bytes}",
+                progress.peers
+            ),
+            None => tr_format!("{} 个节点", "{} 個節點", "Peers · {}", progress.peers),
         }),
         _ => bytes,
     }
@@ -822,12 +941,24 @@ fn running_amount(row: &Row) -> Option<String> {
 fn kept_amount(row: &Row) -> Option<String> {
     if let Some(amount) = Amount::of(row) {
         if row.recording() {
-            return (amount.done > 0).then(|| format!("已录 {}", format::clock(amount.duration)));
+            return (amount.done > 0).then(|| {
+                tr_format!(
+                    "已录 {}",
+                    "已錄 {}",
+                    "Recorded {}",
+                    format::clock(amount.duration)
+                )
+            });
         }
         return match amount.total {
             _ if amount.done == 0 => None,
-            0 => Some(format!("{} 片", amount.done)),
-            total => Some(format!("{} / {total} 片", amount.done)),
+            0 => Some(tr_format!("{} 片", "{} 片", "Segments · {}", amount.done)),
+            total => Some(tr_format!(
+                "{} / {total} 片",
+                "{} / {total} 片",
+                "Segments · {} / {total}",
+                amount.done
+            )),
         };
     }
     FileAmount::of(row)
@@ -870,7 +1001,7 @@ fn speed(row: &Row, now: Instant) -> Right {
     };
     Right::Text {
         main: format!("{}/s", format::bytes(rate as u64)),
-        sub: left.map(|left| format!("剩余 {}", format::duration(left))),
+        sub: left.map(|left| tr_format!("剩余 {}", "剩餘 {}", "{} left", format::duration(left))),
         color: theme::ink(),
     }
 }

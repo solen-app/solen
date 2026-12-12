@@ -41,7 +41,10 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
             .url
             .query_pairs()
             .find(|(name, _)| name == "dn")
-            .map_or_else(|| "磁力链接".to_owned(), |(_, name)| name.into_owned()),
+            .map_or_else(
+                || tr!("磁力链接", "磁力連結", "Magnet link").to_owned(),
+                |(_, name)| name.into_owned(),
+            ),
         _ => format!(
             "{}{}",
             clip.url.host_str().unwrap_or_default(),
@@ -55,12 +58,11 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
         .gap(px(10.))
         .px(px(4.))
         .text_size(px(12.))
-        .child(
-            div()
-                .flex_none()
-                .text_color(theme::ink_3())
-                .child("剪贴板中有一条链接"),
-        )
+        .child(div().flex_none().text_color(theme::ink_3()).child(tr!(
+            "剪贴板中有一条链接",
+            "剪貼簿中有一條連結",
+            "Link on clipboard"
+        )))
         .child(
             widgets::mono(div())
                 .min_w_0()
@@ -69,10 +71,14 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
                 .child(shown),
         )
         .child(
-            Button::new("use-clipboard", "新建任务", Kind::Secondary)
-                .size(Size::Small)
-                .detail("↵")
-                .on_click(cx.listener(|this, _, window, cx| this.use_clipboard(window, cx))),
+            Button::new(
+                "use-clipboard",
+                tr!("新建任务", "新建任務", "New task"),
+                Kind::Secondary,
+            )
+            .size(Size::Small)
+            .detail("↵")
+            .on_click(cx.listener(|this, _, window, cx| this.use_clipboard(window, cx))),
         )
         .into_any_element()
 }

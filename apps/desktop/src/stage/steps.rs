@@ -13,22 +13,22 @@ pub type Item = (SharedString, Step);
 /// 准备时走过的一步叫什么。
 fn label(walked: Walked) -> &'static str {
     match walked {
-        Walked::Identify => "识别地址",
-        Walked::Resolve => "解析网页",
-        Walked::Install => "安装插件",
-        Walked::Metadata => "获取种子信息",
-        Walked::PageQueue => "等待网页",
-        Walked::Page => "查找视频流",
-        Walked::Probe => "检测",
+        Walked::Identify => tr!("识别地址", "識別位址", "Check link"),
+        Walked::Resolve => tr!("解析网页", "解析網頁", "Resolving page"),
+        Walked::Install => tr!("安装插件", "安裝外掛", "Install plugin"),
+        Walked::Metadata => tr!("获取种子信息", "獲取種子資訊", "Get metadata"),
+        Walked::PageQueue => tr!("等待网页", "等待網頁", "Waiting for browser"),
+        Walked::Page => tr!("查找视频流", "查找影音串流", "Find streams"),
+        Walked::Probe => tr!("检测", "檢測", "Check"),
         Walked::Ask(ask) => match ask {
-            Ask::Quality => "选画质",
-            Ask::Files => "选文件",
-            Ask::Stream => "选视频流",
-            Ask::Confirm => "确认",
-            Ask::Components => "确认安装",
-            Ask::Page(PageAsk::Challenge) => "人机验证",
-            Ask::Page(PageAsk::Login) => "登录",
-            Ask::Page(PageAsk::Play) => "播放视频",
+            Ask::Quality => tr!("选画质", "選畫質", "Choose quality"),
+            Ask::Files => tr!("选文件", "選檔案", "Choose files"),
+            Ask::Stream => tr!("选视频流", "選影音串流", "Choose stream"),
+            Ask::Confirm => tr!("确认", "確認", "Confirm"),
+            Ask::Components => tr!("确认安装", "確認安裝", "Confirm install"),
+            Ask::Page(PageAsk::Challenge) => tr!("人机验证", "人機驗證", "Verification"),
+            Ask::Page(PageAsk::Login) => tr!("登录", "登入", "Sign in"),
+            Ask::Page(PageAsk::Play) => tr!("播放视频", "播放影片", "Play video"),
         },
     }
 }
@@ -39,9 +39,9 @@ fn walked(row: &Row) -> Vec<&'static str> {
         return row.trail.iter().map(|walked| label(*walked)).collect();
     }
     vec![match row.task.spec.url.scheme() {
-        "magnet" => "获取种子信息",
-        "file" => "读取种子",
-        _ => "识别地址",
+        "magnet" => tr!("获取种子信息", "獲取種子資訊", "Get metadata"),
+        "file" => tr!("读取种子", "讀取種子", "Read torrent"),
+        _ => tr!("识别地址", "識別位址", "Check link"),
     }]
 }
 
@@ -82,7 +82,7 @@ pub fn preparing(row: &Row, doing: Doing) -> Vec<Item> {
     } else {
         Step::Waiting
     };
-    items.push(("下载".into(), download));
+    items.push((tr!("下载", "下載", "Download").into(), download));
     items
 }
 
@@ -102,22 +102,33 @@ pub fn running(row: &Row, stages: impl IntoIterator<Item = (&'static str, Step)>
 /// 定下的任务 `row` 下载的各步。
 pub fn stages(row: &Row) -> Vec<&'static str> {
     match &row.task.spec.kind {
-        Kind::Pending(_) => vec!["下载"],
+        Kind::Pending(_) => vec![tr!("下载", "下載", "Download")],
         Kind::Hls(hls) => vec![
             if row.recording() || row.task.write_only {
-                "录制"
+                tr!("录制", "錄製", "Record")
             } else {
-                "下载"
+                tr!("下载", "下載", "Download")
             },
             match hls.output {
-                OutputSpec::Hls(_) => "写出本地 HLS",
-                OutputSpec::Mp4(_) | OutputSpec::Both { .. } => "写出 MP4",
+                OutputSpec::Hls(_) => tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS"),
+                OutputSpec::Mp4(_) | OutputSpec::Both { .. } => {
+                    tr!("写出 MP4", "輸出 MP4", "Save MP4")
+                }
             },
         ],
-        Kind::File(_) => vec!["下载", "写入文件"],
-        Kind::Torrent(_) => vec!["下载", "收尾"],
-        Kind::Cloud(_) => super::running_cloud::STAGES.to_vec(),
-        Kind::Web(_) => vec!["下载", "合并"],
+        Kind::File(_) => vec![
+            tr!("下载", "下載", "Download"),
+            tr!("写入文件", "寫入檔案", "Saving file"),
+        ],
+        Kind::Torrent(_) => vec![
+            tr!("下载", "下載", "Download"),
+            tr!("收尾", "收尾", "Finishing"),
+        ],
+        Kind::Cloud(_) => super::running_cloud::stages().to_vec(),
+        Kind::Web(_) => vec![
+            tr!("下载", "下載", "Download"),
+            tr!("合并", "合併", "Merge"),
+        ],
     }
 }
 
@@ -131,9 +142,9 @@ pub fn halted(row: &Row, step: Step) -> Vec<Item> {
     };
     labels.extend(stages(row));
     let why = if step == Step::Paused {
-        "已暂停"
+        tr!("已暂停", "已暫停", "Paused")
     } else {
-        "未完成"
+        tr!("未完成", "未完成", "Incomplete")
     };
     labels
         .into_iter()
@@ -178,7 +189,10 @@ pub fn waiting(row: &Row, ask: Ask, after: &[&'static str]) -> Vec<Item> {
         .filter(|text| *text != stop)
         .map(|text| (text.into(), Step::Done))
         .collect();
-    items.push((format!("{stop} · 待处理").into(), Step::Stopped));
+    items.push((
+        tr_format!("{stop} · 待处理", "{stop} · 待處理", "{stop} · Pending").into(),
+        Step::Stopped,
+    ));
     items.extend(
         after
             .iter()

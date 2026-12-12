@@ -2,8 +2,10 @@
   "protocol": 1,
   "id": "example",
   "name": "示例站点",
+  "name_i18n": {"zh-Hant": "範例網站", "en": "Example site"},
   "version": "1.0.0",
   "description": "演示插件协议第 1 版（媒体格式、重定向、列表、动态认领与设置项）的最小完整插件",
+  "description_i18n": {"zh-Hant": "展示第 1 版協定的媒體格式、重新導向、清單、動態認領與設定。", "en": "Protocol v1 example with media formats, redirects, lists, dynamic claims and settings."},
   "author": "solen",
   "entry": "main.py",
   "ops": ["resolve", "download", "claim", "options"],
@@ -12,6 +14,7 @@
     {
       "key": "line",
       "title": "下载线路",
+      "title_i18n": {"zh-Hant": "下載線路", "en": "Download route"},
       "type": "choice",
       "default": "main"
     }

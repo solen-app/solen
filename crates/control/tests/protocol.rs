@@ -371,6 +371,7 @@ fn a_task_is_pasted_chosen_and_downloaded() {
             .unwrap();
         let id = pasted["lines"][0]["id"].as_i64().unwrap();
         assert_eq!(pasted["lines"][1]["error"]["message"], "invalid-input");
+        assert_eq!(pasted["lines"][1]["error"]["data"]["parameters"]["reason"], "unsupported-link");
         let asked = client
             .until(|method, params| method == "task.stage" && params["stage"]["kind"] == "asking")
             .await;
@@ -410,7 +411,11 @@ fn settings_change_together_or_not_at_all() {
     rig.rt.block_on(async {
         let mut client = rig.client().await;
         let before = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(before["language"], "system");
         for wrong in [
+            json!({ "theme": "blood-moon", "language": "zh-TW" }),
+            json!({ "theme": "blood-moon", "language": null }),
+            json!({ "language": "en", "webPages": 9 }),
             json!({ "theme": "blood-moon", "torrentProxy": "socks5://" }),
             json!({ "theme": "blood-moon", "proxy": "不是地址" }),
             json!({ "theme": "blood-moon", "webPages": 9 }),
@@ -421,8 +426,11 @@ fn settings_change_together_or_not_at_all() {
             client.call("settings.get", json!({})).await.unwrap(),
             before
         );
-        let right = json!({ "theme": "blood-moon", "webPages": 1 });
+        let right = json!({ "theme": "blood-moon", "webPages": 1, "language":"zh-Hant" });
         client.call("settings.set", right).await.unwrap();
+        let saved = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(saved["language"], "zh-Hant");
+        assert_eq!(saved["effectiveLanguage"], "zh-Hant");
         // 一起改只报一次
         let changed = |(method, _): &&(String, Value)| method == "settings.changed";
         assert_eq!(client.notices.iter().filter(changed).count(), 1);
@@ -506,6 +514,7 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .await
             .unwrap();
         assert_eq!(inspected["id"], "example");
+        assert_eq!(inspected["name_i18n"]["en"], "Example site");
         assert_eq!(inspected["isolation"]["isolated"], cfg!(unix));
 
         client
@@ -539,7 +548,8 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .call("plugins.options", json!({ "id": "example", "key": "line" }))
             .await
             .unwrap();
-        assert!(!opts["options"].as_array().unwrap().is_empty());
+        assert_eq!(opts["options"][0]["label_i18n"]["zh-Hant"], "主線路");
+        assert_eq!(opts["options"][0]["value"], "main");
 
         client
             .call(
@@ -557,6 +567,9 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .unwrap();
         let after_disable = client.call("plugins.list", json!({})).await.unwrap();
         assert_eq!(after_disable["plugins"][0]["enabled"], false);
+        let line = &after_disable["plugins"][0]["settings"][0];
+        assert_eq!(line["title_i18n"]["en"], "Download route");
+        assert_eq!(line["value"], "backup");
 
         client
             .call("plugins.uninstall", json!({ "id": "example" }))

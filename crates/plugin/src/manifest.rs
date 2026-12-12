@@ -18,6 +18,37 @@ const MAX_ID_LEN: usize = 64;
 #[error("{0}")]
 pub struct ManifestError(pub String);
 
+/// 插件提供的显示文本。键与设置值、媒体标题、权限和诊断信息均不参与翻译。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+pub struct Translations(std::sync::Arc<BTreeMap<String, String>>);
+
+impl TryFrom<BTreeMap<String, String>> for Translations {
+    type Error = ManifestError;
+
+    fn try_from(entries: BTreeMap<String, String>) -> Result<Self, ManifestError> {
+        for (tag, text) in &entries {
+            if !matches!(tag.as_str(), "en" | "zh-Hans" | "zh-Hant") {
+                return Err(ManifestError(format!("不支持的语言标识 {tag}")));
+            }
+            if text.trim().is_empty() || text.chars().any(char::is_control) {
+                return Err(ManifestError(format!("{tag} 译文为空或含控制字符")));
+            }
+        }
+        Ok(Self(entries.into()))
+    }
+}
+
+impl Translations {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, tag: &str) -> Option<&str> {
+        self.0.get(tag).map(String::as_str)
+    }
+}
+
 impl ManifestError {
     fn new(message: impl Into<String>) -> Self {
         Self(message.into())
@@ -170,6 +201,8 @@ pub struct ChannelSpec {
 pub struct EnumOption {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub label_i18n: crate::Translations,
 }
 
 /// 插件声明的一项设置。
@@ -177,6 +210,8 @@ pub struct EnumOption {
 pub struct SettingDef {
     pub key: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub title_i18n: crate::Translations,
     #[serde(flatten)]
     pub kind: SettingKind,
 }
@@ -386,9 +421,13 @@ pub struct Manifest {
     pub protocol: u32,
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub name_i18n: crate::Translations,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub description_i18n: crate::Translations,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     pub entry: String,
@@ -821,6 +860,28 @@ fn requirement_package_name(spec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn option_translations_preserve_values_and_validate_language_and_text() {
+        use serde_json::{from_value, json, to_value};
+        let original = json!({"value":"a", "label":"线路"});
+        let mut input = original.clone();
+        let option: EnumOption = from_value(input.clone()).unwrap();
+        assert_eq!(to_value(option).unwrap(), original);
+        input["label_i18n"] = json!({"en":"Route","zh-Hant":"線路"});
+        let option: EnumOption = from_value(input.clone()).unwrap();
+        assert_eq!(option.label_i18n.get("en"), Some("Route"));
+        assert_eq!(option.label_i18n.get("zh-Hans"), None);
+        assert_eq!(to_value(option).unwrap(), input);
+        for invalid in [
+            json!({"zh":"线路"}),
+            json!({"en":"  "}),
+            json!({"en":"a\nb"}),
+        ] {
+            input["label_i18n"] = invalid;
+            assert!(from_value::<EnumOption>(input.clone()).is_err());
+        }
+    }
 
     #[test]
     fn minimal_manifest_parses_and_validates() {

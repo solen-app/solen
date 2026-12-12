@@ -197,11 +197,16 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         scene.acts = planned(row, around.plugin_installable);
     }
     if row.discarding {
-        scene.readout.state = "放弃中".into();
+        scene.readout.state = tr!("放弃中", "放棄中", "Discarding").into();
         scene.readout.line = if row.task.spec.pending().is_some() {
-            "正在删除任务".to_owned()
+            tr!("正在删除任务", "正在刪除任務", "Deleting task").to_owned()
         } else {
-            "正在停止并删除已下载的内容".to_owned()
+            tr!(
+                "正在停止并删除已下载的内容",
+                "正在停止並刪除已下載的內容",
+                "Stopping and deleting downloaded data"
+            )
+            .to_owned()
         };
         scene.trouble = None;
         scene.gaps = None;

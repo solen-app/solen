@@ -93,11 +93,15 @@ impl PluginsView {
                 ..
             } => {
                 let verb = if inspection.installed.is_some() {
-                    "重新安装"
+                    tr!("重新安装", "重新安裝", "Reinstall")
                 } else {
-                    "安装"
+                    tr!("安装", "安裝", "Install")
                 };
-                let title = format!("{verb} {} {}", inspection.name, inspection.version);
+                let title = format!(
+                    "{verb} {} {}",
+                    crate::i18n::plugin(&inspection.name, &inspection.name_i18n),
+                    inspection.version
+                );
                 let subtitle = inspection_subtitle(inspection);
                 let body = self.render_inspection_body(
                     inspection,
@@ -118,17 +122,33 @@ impl PluginsView {
                 ..
             } => {
                 let title = if old_version.is_empty() {
-                    format!("更新 {} 至 {}", inspection.name, inspection.version)
+                    tr_format!(
+                        "更新 {} 至 {}",
+                        "更新 {} 至 {}",
+                        "Update {} to {}",
+                        crate::i18n::plugin(&inspection.name, &inspection.name_i18n),
+                        inspection.version
+                    )
                 } else {
-                    format!(
+                    tr_format!(
                         "更新 {}（{} → {}）",
-                        inspection.name, old_version, inspection.version
+                        "更新 {}（{} → {}）",
+                        "Update {} ({} → {})",
+                        crate::i18n::plugin(&inspection.name, &inspection.name_i18n),
+                        old_version,
+                        inspection.version
                     )
                 };
                 let subtitle = inspection_subtitle(inspection);
                 let highlight: BTreeSet<Permission> = new_permissions.iter().copied().collect();
                 let body = self.render_inspection_body(inspection, &highlight, overlaps, sites, cx);
-                (title, Some(subtitle), body, "确认更新", error.as_deref())
+                (
+                    title,
+                    Some(subtitle),
+                    body,
+                    tr!("确认更新", "確認更新", "Confirm update"),
+                    error.as_deref(),
+                )
             }
             ConfirmModal::Enable {
                 name,
@@ -137,17 +157,23 @@ impl PluginsView {
                 error,
                 ..
             } => {
-                let title = format!("启用 {name}");
+                let title = tr_format!("启用 {name}", "啟用 {name}", "Enable {name}");
                 let body = vec![
                     widgets::note(
-                        "启用该插件后，以下网站将同时由多个已启用插件支持，请逐个选择默认使用的插件：",
+                        tr!("启用该插件后，以下网站将同时由多个已启用插件支持，请逐个选择默认使用的插件：", "啟用該外掛後，以下網站將同時由多個已啟用外掛支援，請逐個選擇預設使用的外掛：", "Enabling this plugin adds another handler for these sites. Choose a default for each."),
                         false,
                     )
                     .into_any_element(),
                     self.render_overlap_picker(overlaps, sites, cx)
                         .into_any_element(),
                 ];
-                (title, None, body, "启用", error.as_deref())
+                (
+                    title,
+                    None,
+                    body,
+                    tr!("启用", "啟用", "Enable"),
+                    error.as_deref(),
+                )
             }
         };
 
@@ -209,12 +235,11 @@ impl PluginsView {
                     .justify_end()
                     .gap(px(10.))
                     .child(
-                        Button::new("confirm-cancel", "取消", Kind::Text).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        Button::new("confirm-cancel", tr!("取消", "取消", "Cancel"), Kind::Text)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = None;
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
                         Button::new("confirm-accept", primary_label, Kind::Primary).on_click(
@@ -239,11 +264,19 @@ impl PluginsView {
         // 任意代码与本机运行隔离方式
         let (run_text, run_warn) = match inspection.isolation {
             Isolation::Isolated(_) => (
-                "插件是任意代码。在这台设备上将以沙盒隔离方式运行：只读插件包，仅可读写插件自身数据目录并访问网络。",
+                tr!(
+                    "插件是任意代码。在这台设备上将以沙盒隔离方式运行：只读插件包，仅可读写插件自身数据目录并访问网络。",
+                    "外掛是任意程式碼。在這台裝置上將以沙箱隔離方式執行：只讀外掛包，僅可讀寫外掛自身資料目錄並訪問網路。",
+                    "Plugins run arbitrary code. On this device the sandbox allows reading the package, writing only to the plugin’s own data folder and accessing the network."
+                ),
                 false,
             ),
             Isolation::Unisolated(_) => (
-                "插件是任意代码。在这台设备上未启用沙盒隔离，运行权限与本应用相同。",
+                tr!(
+                    "插件是任意代码。在这台设备上未启用沙盒隔离，运行权限与本应用相同。",
+                    "外掛是任意程式碼。在這台裝置上未啟用沙箱隔離，執行權限與本應用程式相同。",
+                    "Plugins run arbitrary code. On this device the plugin runs without a sandbox and has the same privileges as Solen."
+                ),
                 true,
             ),
         };
@@ -267,9 +300,11 @@ impl PluginsView {
                 .flex_col()
                 .gap(px(4.))
                 .child(widgets::note(run_text, run_warn))
-                .child(widgets::caption(format!(
+                .child(widgets::caption(tr_format!(
                     "运行方式：{}",
-                    inspection.isolation
+                    "執行方式：{}",
+                    "Isolation · {}",
+                    crate::i18n::isolation(inspection.isolation)
                 )))
                 .into_any_element(),
         );
@@ -280,17 +315,36 @@ impl PluginsView {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(widgets::caption("申请的权限"))
-                .child(widgets::note("未申请额外权限", false))
+                .child(widgets::caption(tr!(
+                    "申请的权限",
+                    "申請的權限",
+                    "Requested permissions"
+                )))
+                .child(widgets::note(
+                    tr!(
+                        "未申请额外权限",
+                        "未申請額外權限",
+                        "No additional permissions"
+                    ),
+                    false,
+                ))
         } else {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(widgets::caption("申请的权限"))
+                .child(widgets::caption(tr!(
+                    "申请的权限",
+                    "申請的權限",
+                    "Requested permissions"
+                )))
                 .children(inspection.permissions.iter().map(|perm| {
                     let is_new = new_permissions.contains(perm);
-                    let prefix = if is_new { "【新增】" } else { "• " };
+                    let prefix = if is_new {
+                        tr!("【新增】", "【新增】", "New · ")
+                    } else {
+                        "• "
+                    };
                     widgets::note(
                         format!("{prefix}{}", text::permission_detail(*perm)),
                         is_new || *perm == Permission::BrowserCookies,
@@ -301,16 +355,28 @@ impl PluginsView {
 
         // 依赖库
         let deps_text = match inspection.dependencies {
-            Some((0, _)) => "无额外依赖库".to_owned(),
-            Some((count, size)) => format!("需要安装 {count} 个依赖库，约 {}", format::bytes(size)),
-            None => "依赖库信息暂不可用".to_owned(),
+            Some((0, _)) => {
+                tr!("无额外依赖库", "無額外相依套件", "No extra dependencies").to_owned()
+            }
+            Some((count, size)) => tr_format!(
+                "需要安装 {count} 个依赖库，约 {}",
+                "需要安裝 {count} 個相依套件，約 {}",
+                "Dependencies to install · {count} (about {})",
+                format::bytes(size)
+            ),
+            None => tr!(
+                "依赖库信息暂不可用",
+                "相依套件資訊暫不可用",
+                "Dependency details unavailable"
+            )
+            .to_owned(),
         };
         items.push(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(widgets::caption("依赖库"))
+                .child(widgets::caption(tr!("依赖库", "相依套件", "Dependencies")))
                 .child(widgets::note(deps_text, false))
                 .into_any_element(),
         );
@@ -326,7 +392,7 @@ impl PluginsView {
                     .border_1()
                     .border_color(theme::alpha(theme::warn(), 0.35))
                     .child(widgets::note(
-                        format!("{pkg} 的新版本自动上架，不经仓库维护者审阅。"),
+                        tr_format!("{pkg} 的新版本自动上架，不经仓库维护者审阅。", "{pkg} 的新版本自動上架，不經儲存庫維護者審閱。", "New releases of {pkg} are published automatically without review by repository maintainers."),
                         true,
                     ))
                     .into_any_element(),
@@ -340,7 +406,11 @@ impl PluginsView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(widgets::caption("以下网站与已启用插件重合，请选择默认插件"))
+                    .child(widgets::caption(tr!(
+                        "以下网站与已启用插件重合，请选择默认插件",
+                        "以下網站與已啟用外掛重合，請選擇預設外掛",
+                        "Other plugins support these sites. Choose a default for each."
+                    )))
                     .child(self.render_overlap_picker(overlaps, sites, cx))
                     .into_any_element(),
             );
@@ -488,7 +558,7 @@ impl PluginsView {
                         | ConfirmModal::Update { error, .. }
                         | ConfirmModal::Enable { error, .. } => error,
                     };
-                    *slot = Some(error.to_string());
+                    *slot = Some(crate::i18n::error(&error));
                 }
                 cx.notify();
             }
@@ -499,10 +569,15 @@ impl PluginsView {
 fn inspection_subtitle(inspection: &Inspection) -> String {
     let mut parts = vec![text::source_label(&inspection.source)];
     if let Some(commit) = &inspection.commit {
-        parts.push(format!("提交 {}", text::short_commit(commit)));
+        parts.push(tr_format!(
+            "提交 {}",
+            "提交 {}",
+            "Commit {}",
+            text::short_commit(commit)
+        ));
     }
     if let Some(author) = &inspection.author {
-        parts.push(format!("作者 {author}"));
+        parts.push(tr_format!("作者 {author}", "作者 {author}", "By {author}"));
     }
     parts.join(" · ")
 }

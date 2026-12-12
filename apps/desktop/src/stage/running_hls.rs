@@ -20,48 +20,68 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             solen_app::OutputSpec::Hls(_) => Output::Hls,
             solen_app::OutputSpec::Mp4(_) | solen_app::OutputSpec::Both { .. } => Output::Mp4,
         })) {
-        Some(Output::Hls) => "写出本地 HLS",
-        Some(Output::Mp4) | None => "写出 MP4",
+        Some(Output::Hls) => tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS"),
+        Some(Output::Mp4) | None => tr!("写出 MP4", "輸出 MP4", "Save MP4"),
     };
     let (state, big, line, fraction) = if let Some(written) = written {
         let line = writing.map_or_else(
-            || "不联网".to_owned(),
-            |(_, count)| format!("已写 {} / {} 个文件 · 不联网", count.done, count.total),
+            || tr!("不联网", "不聯網", "Offline").to_owned(),
+            |(_, count)| {
+                tr_format!(
+                    "已写 {} / {} 个文件 · 不联网",
+                    "已寫 {} / {} 個檔案 · 不聯網",
+                    "Files saved · {} / {} · Offline",
+                    count.done,
+                    count.total
+                )
+            },
         );
         (last, Big::percent(written), line, written)
     } else if row.task.write_only {
         // 核心报出进度之前按停下时知道的
         let recorded = amount.duration.max(row.recorded_before_writing);
         (
-            "准备写出",
+            tr!("准备写出", "準備輸出", "Preparing to save"),
             super::stopped::time(recorded),
-            "不联网，写出已录的内容".to_owned(),
+            tr!(
+                "不联网，写出已录的内容",
+                "不聯網，輸出已錄的內容",
+                "Saving recording offline"
+            )
+            .to_owned(),
             0.,
         )
     } else if stage == Stage::Preparing || amount.total == 0 {
-        ("下载中", Big::none(), "拉取播放列表".to_owned(), 0.)
+        (
+            tr!("下载中", "下載中", "Downloading"),
+            Big::none(),
+            tr!("拉取播放列表", "拉取播放清單", "Fetching playlist").to_owned(),
+            0.,
+        )
     } else {
-        let line = format!(
+        let line = tr_format!(
             "{} / {} 片 · {}",
+            "{} / {} 片 · {}",
+            "Segments · {} / {} · {}",
             amount.done,
             amount.total,
             format::bytes(amount.bytes)
         );
         (
-            "下载中",
+            tr!("下载中", "下載中", "Downloading"),
             Big::percent(amount.fraction()),
             line,
             amount.fraction(),
         )
     };
     let segments = stats::count(
-        "分片",
+        tr!("分片", "分片", "Segment"),
         amount.done,
         (amount.total > 0).then_some(amount.total),
     );
     let stats = if written.is_some() {
         vec![
-            stats::bytes("已下载", amount.bytes),
+            stats::bytes(tr!("已下载", "已下載", "Downloaded"), amount.bytes),
             segments,
             stats::saved_to(row, around),
         ]

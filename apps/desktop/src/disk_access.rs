@@ -24,13 +24,19 @@ pub fn button() -> Option<Div> {
             .gap(px(8.))
             .child(
                 div().flex().child(
-                    Button::new("open-full-disk-access", "打开系统设置", Kind::Secondary)
-                        .on_click(|_, _, cx| open_settings(cx)),
+                    Button::new(
+                        "open-full-disk-access",
+                        tr!("打开系统设置", "開啟系統設定", "Open System Settings"),
+                        Kind::Secondary,
+                    )
+                    .on_click(|_, _, cx| open_settings(cx)),
                 ),
             )
-            .child(widgets::caption(
+            .child(widgets::caption(tr!(
                 "同时在 Finder 里选中 Solen：列表里没有它时，把它拖进列表",
-            ))
+                "同時在 Finder 裡選中 Solen：清單裡沒有它時，把它拖進清單",
+                "Solen is selected in Finder. If it’s missing from the list, drag it there."
+            )))
     })
 }
 

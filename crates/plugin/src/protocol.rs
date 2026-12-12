@@ -345,10 +345,14 @@ pub enum ClaimAnswer {
 pub struct OptionItem {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub label_i18n: crate::Translations,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub reason_i18n: crate::Translations,
 }
 
 fn default_true() -> bool {

@@ -66,8 +66,17 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
             .map(|s| format!(" · {}", format::variant(&s.variant)))
             .unwrap_or_default();
         let text = match now.stage {
-            Stage::Recording => format!("开始录制{quality}"),
-            _ => format!("开始下载{quality} · {} 片", now.segments.total),
+            Stage::Recording => tr_format!(
+                "开始录制{quality}",
+                "開始錄製{quality}",
+                "Recording started{quality}"
+            ),
+            _ => tr_format!(
+                "开始下载{quality} · {} 片",
+                "開始下載{quality} · {} 片",
+                "Download started{quality} · Segments {}",
+                now.segments.total
+            ),
         };
         found.push((Level::Info, text));
     }
@@ -76,7 +85,11 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     {
         found.push((
             Level::Warn,
-            format!("录制继续，当前格式无法合并（{reason}）"),
+            tr_format!(
+                "录制继续，当前格式无法合并（{reason}）",
+                "錄製繼續，目前格式無法合併（{reason}）",
+                "Still recording. Cannot merge in this format ({reason})."
+            ),
         ));
     }
     for (index, track) in now.tracks.iter().enumerate() {
@@ -85,15 +98,25 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
                 .and_then(|b| b.tracks.get(index))
                 .is_some_and(|old| old.unrecorded_tail)
         {
-            found.push((Level::Warn, format!("轨道 {} 的字幕已中断", index + 1)));
+            found.push((
+                Level::Warn,
+                tr_format!(
+                    "轨道 {} 的字幕已中断",
+                    "軌道 {} 的字幕已中斷",
+                    "Subtitles interrupted on track {}",
+                    index + 1
+                ),
+            ));
         }
     }
     let gaps_before = before.map_or(0, |b| b.segments.gap);
     if now.segments.gap > gaps_before {
         found.push((
             Level::Info,
-            format!(
+            tr_format!(
                 "{} 片被来源标记为缺失，不下载",
+                "{} 片被來源標記為缺失，不下載",
+                "Segments marked missing by the source and skipped · {}",
                 now.segments.gap - gaps_before
             ),
         ));
@@ -104,8 +127,10 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     if now.segments.failed > failed_before {
         found.push((
             Level::Warn,
-            format!(
+            tr_format!(
                 "{} 片无法获取，无法补录",
+                "{} 片無法獲取，無法補錄",
+                "Unrecoverable segments · {}",
                 now.segments.failed - failed_before
             ),
         ));
@@ -114,8 +139,10 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     if now.segments.expired > expired_before {
         found.push((
             Level::Warn,
-            format!(
+            tr_format!(
                 "{} 片在刷新前已过期，无法补录",
+                "{} 片在重新整理前已過期，無法補錄",
+                "Segments expired before refresh · {}",
                 now.segments.expired - expired_before
             ),
         ));
@@ -123,7 +150,12 @@ pub fn between(before: Option<&Progress>, now: &Progress) -> Vec<(Level, String)
     if now.stage == Stage::Writing && before.is_none_or(|b| b.stage != Stage::Writing) {
         found.push((
             Level::Info,
-            format!("{} 片下载完成，开始写出", now.segments.done),
+            tr_format!(
+                "{} 片下载完成，开始写出",
+                "{} 片下載完成，開始輸出",
+                "Downloaded {} segments. Saving…",
+                now.segments.done
+            ),
         ));
     }
     found
@@ -134,9 +166,19 @@ pub fn between_file(before: Option<&FileProgress>, now: &FileProgress) -> Vec<(L
     let mut found = Vec::new();
     if before.is_none_or(|b| b.limit == 0) && now.limit > 0 {
         let text = if now.limit == 1 {
-            "开始下载 · 1 个连接（服务器不支持分段或未提供大小）".to_owned()
+            tr!(
+                "开始下载 · 1 个连接（服务器不支持分段或未提供大小）",
+                "開始下載 · 1 個連接（伺服器不支援分段或未提供大小）",
+                "Using one connection. No range support or file size."
+            )
+            .to_owned()
         } else {
-            format!("开始下载 · 最多 {} 个连接", now.limit)
+            tr_format!(
+                "开始下载 · 最多 {} 个连接",
+                "開始下載 · 最多 {} 個連接",
+                "Using up to {} connections",
+                now.limit
+            )
         };
         found.push((Level::Info, text));
     }
@@ -145,8 +187,10 @@ pub fn between_file(before: Option<&FileProgress>, now: &FileProgress) -> Vec<(L
     {
         found.push((
             Level::Warn,
-            format!(
+            tr_format!(
                 "服务器限制连接数（{}），降到 {} 个",
+                "伺服器限制連線數（{}），降到 {} 個",
+                "Server limited connections ({}). Reduced to {}.",
                 failure(&FetchFailure::Http(throttled.failure.clone())),
                 throttled.limit
             ),
@@ -154,7 +198,15 @@ pub fn between_file(before: Option<&FileProgress>, now: &FileProgress) -> Vec<(L
     }
     found.extend(retries(before.map_or(&[], |b| &b.retrying), &now.retrying));
     if now.stage == Stage::Writing && before.is_none_or(|b| b.stage != Stage::Writing) {
-        found.push((Level::Info, "下载完成，写入文件".to_owned()));
+        found.push((
+            Level::Info,
+            tr!(
+                "下载完成，写入文件",
+                "下載完成，寫入檔案",
+                "Download complete. Saving file…"
+            )
+            .to_owned(),
+        ));
     }
     found
 }
@@ -164,11 +216,17 @@ pub fn between_file(before: Option<&FileProgress>, now: &FileProgress) -> Vec<(L
 pub fn between_web(before: Option<&WebProgress>, now: &WebProgress) -> Vec<(Level, String)> {
     let line = match (before, now) {
         (Some(WebProgress::Resolving), WebProgress::Resolving) => None,
-        (_, WebProgress::Resolving) => Some("解析网页".to_owned()),
+        (_, WebProgress::Resolving) => {
+            Some(tr!("解析网页", "解析網頁", "Resolving page").to_owned())
+        }
         (Some(WebProgress::Waiting { .. }), WebProgress::Waiting { .. }) => None,
         (_, WebProgress::Waiting { until }) => {
             let at = crate::clock::local(*until, "%H:%M:%S").unwrap_or_default();
-            Some(format!("网站要求等待片头广告，{at} 开始下载"))
+            Some(tr_format!(
+                "网站要求等待片头广告，{at} 开始下载",
+                "網站要求等待片頭廣告，{at} 開始下載",
+                "Waiting for a pre-roll ad. Download starts at {at}."
+            ))
         }
         (Some(WebProgress::Fetching { part: was, .. }), WebProgress::Fetching { part, .. })
             if was == part =>
@@ -176,12 +234,19 @@ pub fn between_web(before: Option<&WebProgress>, now: &WebProgress) -> Vec<(Leve
             None
         }
         (_, WebProgress::Fetching { part, parts, .. }) => Some(match (*parts, *part) {
-            (1, _) => "开始下载".to_owned(),
-            (_, 0) => "下载视频".to_owned(),
-            _ => "下载音频".to_owned(),
+            (1, _) => tr!("开始下载", "開始下載", "Start download").to_owned(),
+            (_, 0) => tr!("下载视频", "下載影片", "Downloading video").to_owned(),
+            _ => tr!("下载音频", "下載音訊", "Downloading audio").to_owned(),
         }),
         (Some(WebProgress::Merging { .. }), WebProgress::Merging { .. }) => None,
-        (_, WebProgress::Merging { .. }) => Some("合并视频与音频".to_owned()),
+        (_, WebProgress::Merging { .. }) => Some(
+            tr!(
+                "合并视频与音频",
+                "合併影片與音訊",
+                "Merging video and audio"
+            )
+            .to_owned(),
+        ),
     };
     line.map(|line| (Level::Info, line)).into_iter().collect()
 }
@@ -198,16 +263,45 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
             };
             if was != Some(*phase) {
                 let (level, text) = match phase {
-                    CloudPhase::Queued => (Level::Info, "PikPak 已接受，正在排队"),
-                    CloudPhase::Running => (Level::Info, "PikPak 正在下载，完成后取回本机"),
-                    CloudPhase::Paused => (Level::Warn, "离线下载已在 PikPak 中暂停，恢复后继续"),
+                    CloudPhase::Queued => (
+                        Level::Info,
+                        tr!(
+                            "PikPak 已接受，正在排队",
+                            "PikPak 已接受，正在排隊",
+                            "Queued on PikPak"
+                        ),
+                    ),
+                    CloudPhase::Running => (
+                        Level::Info,
+                        tr!(
+                            "PikPak 正在下载，完成后取回本机",
+                            "PikPak 正在下載，完成後取回本機",
+                            "Downloading on PikPak before transfer"
+                        ),
+                    ),
+                    CloudPhase::Paused => (
+                        Level::Warn,
+                        tr!(
+                            "离线下载已在 PikPak 中暂停，恢复后继续",
+                            "離線下載已在 PikPak 中暫停，恢復後繼續",
+                            "Paused on PikPak. Resume there to continue."
+                        ),
+                    ),
                 };
                 found.push((level, text.to_owned()));
             }
         }
         CloudProgress::Listing => {
             if before != Some(now) {
-                found.push((Level::Info, "PikPak 下载完成，读取文件列表".to_owned()));
+                found.push((
+                    Level::Info,
+                    tr!(
+                        "PikPak 下载完成，读取文件列表",
+                        "PikPak 下載完成，讀取檔案清單",
+                        "PikPak download complete. Listing files…"
+                    )
+                    .to_owned(),
+                ));
             }
         }
         CloudProgress::Fetching {
@@ -224,7 +318,12 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
             if same.is_none() && *count > 1 {
                 found.push((
                     Level::Info,
-                    format!("取回第 {} / {count} 个文件", index + 1),
+                    tr_format!(
+                        "取回第 {} / {count} 个文件",
+                        "取回第 {} / {count} 個檔案",
+                        "Fetching file {} / {count}",
+                        index + 1
+                    ),
                 ));
             }
             found.extend(between_file(same, file));
@@ -232,7 +331,12 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
         CloudProgress::Skipped { output, .. } => {
             found.push((
                 Level::Warn,
-                format!("{} 已从网盘删除，跳过", output.display()),
+                tr_format!(
+                    "{} 已从网盘删除，跳过",
+                    "{} 已從雲端硬碟刪除，跳過",
+                    "{} removed from cloud storage. Skipping.",
+                    output.display()
+                ),
             ));
         }
         CloudProgress::Verifying { index, count, .. } => {
@@ -240,11 +344,18 @@ pub fn between_cloud(before: Option<&CloudProgress>, now: &CloudProgress) -> Vec
                 matches!(before, Some(CloudProgress::Verifying { index: at, .. }) if at == index);
             if !again {
                 let which = if *count > 1 {
-                    format!("第 {} 个文件", index + 1)
+                    tr_format!("第 {} 个文件", "第 {} 個檔案", "File {}", index + 1)
                 } else {
-                    "文件".to_owned()
+                    tr!("文件", "檔案", "File").to_owned()
                 };
-                found.push((Level::Info, format!("按 GCID 校验{which}")));
+                found.push((
+                    Level::Info,
+                    tr_format!(
+                        "按 GCID 校验{which}",
+                        "驗證 GCID{which}",
+                        "Verifying GCID · {which}"
+                    ),
+                ));
             }
         }
     }
@@ -260,31 +371,74 @@ pub fn between_torrent(
     let checking = |p: &TorrentProgress| matches!(p.phase, TorrentPhase::Checking { .. });
     let mut found = Vec::new();
     if checking(now) && !before.is_some_and(checking) {
-        found.push((Level::Info, "校验磁盘上已有的文件".to_owned()));
+        found.push((
+            Level::Info,
+            tr!(
+                "校验磁盘上已有的文件",
+                "驗證磁碟上已有的檔案",
+                "Verifying existing files"
+            )
+            .to_owned(),
+        ));
     }
     if before.is_some_and(checking) && !checking(now) {
         found.push((
             Level::Info,
-            format!("校验完成 · 已有 {}", format::bytes(now.done)),
+            tr_format!(
+                "校验完成 · 已有 {}",
+                "驗證完成 · 已有 {}",
+                "Verified · {} available",
+                format::bytes(now.done)
+            ),
         ));
     }
     let scarce = |p: &TorrentProgress| p.scarce;
     match (before.is_some_and(scarce), now.scarce) {
-        (false, true) => found.push((Level::Warn, "在线节点的内容不完整".to_owned())),
+        (false, true) => found.push((
+            Level::Warn,
+            tr!(
+                "在线节点的内容不完整",
+                "線上節點的內容不完整",
+                "Peers have only part of the content"
+            )
+            .to_owned(),
+        )),
         (true, false) if now.reachable == now.pieces => {
-            found.push((Level::Info, "在线节点的内容已完整".to_owned()));
+            found.push((
+                Level::Info,
+                tr!(
+                    "在线节点的内容已完整",
+                    "線上節點的內容已完整",
+                    "Peers have all the content"
+                )
+                .to_owned(),
+            ));
         }
         _ => {}
     }
     if let Some(error) = &now.tracker_error
         && before.is_none_or(|b| b.tracker_error.as_ref() != Some(error))
     {
-        found.push((Level::Warn, format!("tracker 报错：{error}")));
+        found.push((
+            Level::Warn,
+            tr_format!(
+                "tracker 报错：{error}",
+                "tracker 報錯：{error}",
+                "Tracker error · {error}"
+            ),
+        ));
     }
     if let Some(problem) = &now.proxy_problem
         && before.is_none_or(|b| b.proxy_problem.as_ref() != Some(problem))
     {
-        found.push((Level::Warn, format!("BT 代理：{problem}")));
+        found.push((
+            Level::Warn,
+            tr_format!(
+                "BT 代理：{problem}",
+                "BT 代理：{problem}",
+                "BT proxy · {problem}"
+            ),
+        ));
     }
     found
 }
@@ -315,14 +469,18 @@ fn retries(before: &[Retrying], now: &[Retrying]) -> Vec<(Level, String)> {
         .map(|((what, why), retries)| {
             let delay = retries.iter().map(|r| r.delay).min().expect("每组至少一条");
             let text = match retries.as_slice() {
-                [one] => format!(
+                [one] => tr_format!(
                     "{}，{}后第 {} 次重试",
+                    "{}，{}後第 {} 次重試",
+                    "{} · Retry {2} in {1}",
                     joined(what, &why),
                     seconds(delay),
                     one.retry
                 ),
-                many => format!(
+                many => tr_format!(
                     "{} 个{}，{}后重试",
+                    "{} 個{}，{}後重試",
+                    "{} × {} · Retrying in {}",
                     many.len(),
                     joined(what, &why),
                     seconds(delay)
@@ -335,12 +493,12 @@ fn retries(before: &[Retrying], now: &[Retrying]) -> Vec<(Level, String)> {
 
 fn purpose(purpose: Purpose) -> &'static str {
     match purpose {
-        Purpose::Playlist => "播放列表",
-        Purpose::Key => "密钥",
-        Purpose::Init => "init 段",
-        Purpose::Segment => "分片",
-        Purpose::File => "文件的一段",
-        Purpose::Call => "接口",
+        Purpose::Playlist => tr!("播放列表", "播放清單", "Playlist"),
+        Purpose::Key => tr!("密钥", "金鑰", "Key"),
+        Purpose::Init => tr!("init 段", "init 段", "Init segment"),
+        Purpose::Segment => tr!("分片", "分片", "Segment"),
+        Purpose::File => tr!("文件的一段", "檔案的一段", "File range"),
+        Purpose::Call => tr!("接口", "介面", "API"),
     }
 }
 
@@ -357,9 +515,9 @@ fn joined(what: &str, why: &str) -> String {
 fn seconds(delay: Duration) -> String {
     let secs = delay.as_secs_f64();
     if secs < 10.0 {
-        format!("{secs:.1} 秒")
+        tr_format!("{secs:.1} 秒", "{secs:.1} 秒", "{secs:.1} s")
     } else {
-        format!("{secs:.0} 秒")
+        tr_format!("{secs:.0} 秒", "{secs:.0} 秒", "{secs:.0} s")
     }
 }
 
@@ -368,19 +526,40 @@ fn failure(failure: &FetchFailure) -> String {
     match failure.kind() {
         FetchErrorKind::Http(kind) => match kind {
             HttpErrorKind::Status(code) => format!("HTTP {code}"),
-            HttpErrorKind::Timeout => "超时".to_owned(),
-            HttpErrorKind::Connect(_) => "无法连接服务器".to_owned(),
-            HttpErrorKind::Transport(_) => "传输中断".to_owned(),
-            HttpErrorKind::Certificate(_) => "证书校验失败".to_owned(),
-            HttpErrorKind::Redirect(_) => "重定向失败".to_owned(),
-            HttpErrorKind::Proxy(_) => "被代理拒绝".to_owned(),
-            HttpErrorKind::RangeIgnored(_) | HttpErrorKind::RangeMismatch(_) => {
-                "字节范围不符".to_owned()
+            HttpErrorKind::Timeout => tr!("超时", "超時", "Timeout").to_owned(),
+            HttpErrorKind::Connect(_) => tr!(
+                "无法连接服务器",
+                "無法連接伺服器",
+                "Cannot connect to server"
+            )
+            .to_owned(),
+            HttpErrorKind::Transport(_) => {
+                tr!("传输中断", "傳輸中斷", "Transfer interrupted").to_owned()
             }
-            HttpErrorKind::InvalidRequest(_) => "请求不合法".to_owned(),
+            HttpErrorKind::Certificate(_) => {
+                tr!("证书校验失败", "憑證驗證失敗", "Certificate check failed").to_owned()
+            }
+            HttpErrorKind::Redirect(_) => {
+                tr!("重定向失败", "重定向失敗", "Redirect failed").to_owned()
+            }
+            HttpErrorKind::Proxy(_) => {
+                tr!("被代理拒绝", "被代理拒絕", "Proxy refused connection").to_owned()
+            }
+            HttpErrorKind::RangeIgnored(_) | HttpErrorKind::RangeMismatch(_) => {
+                tr!("字节范围不符", "位元組範圍不符", "Range mismatch").to_owned()
+            }
+            HttpErrorKind::InvalidRequest(_) => {
+                tr!("请求不合法", "請求不合法", "Invalid request").to_owned()
+            }
         },
-        FetchErrorKind::Incomplete => "内容不完整".to_owned(),
-        FetchErrorKind::Rejected(reason) => format!("校验失败（{reason}）"),
+        FetchErrorKind::Incomplete => {
+            tr!("内容不完整", "內容不完整", "Incomplete content").to_owned()
+        }
+        FetchErrorKind::Rejected(reason) => tr_format!(
+            "校验失败（{reason}）",
+            "驗證失敗（{reason}）",
+            "Verification failed ({reason})"
+        ),
     }
 }
 

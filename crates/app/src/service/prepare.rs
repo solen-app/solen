@@ -56,6 +56,7 @@ pub enum Step {
     Installing {
         plugin: String,
         name: String,
+        name_i18n: solen_plugin::Translations,
         progress: InstallProgress,
     },
     /// 磁力链接在取种子信息
@@ -333,9 +334,10 @@ impl Stop {
         let kind = match error {
             Error::Core(error) => return Stop::Failed(Failure::of(error)),
             // 种子已在别的任务里：再试也一样
-            Error::InvalidInput(_) | Error::Corrupt(_) | Error::TorrentTaken(_) => {
-                FailureKind::Unrecoverable
-            }
+            Error::Intake(_)
+            | Error::InvalidInput(_)
+            | Error::Corrupt(_)
+            | Error::TorrentTaken(_) => FailureKind::Unrecoverable,
             Error::Io { .. } | Error::TimedOut { .. } => FailureKind::Disk,
             Error::PathTaken(_) => FailureKind::OutputTaken,
             Error::NotLoggedIn => FailureKind::CloudLogin,
@@ -781,6 +783,7 @@ impl Shared {
             Entry::Install(offer) => Step::Installing {
                 plugin: offer.id.clone(),
                 name: offer.name.clone(),
+                name_i18n: offer.name_i18n.clone(),
                 progress: InstallProgress::at(InstallStage::Preparing),
             },
             Entry::Page => Step::PageQueued {
@@ -1294,11 +1297,13 @@ impl Shared {
             changes.borrow_and_update();
             match self.plugins.state(id) {
                 Some(PluginState::Installing(progress) | PluginState::Updating(progress)) => {
+                    let (name, name_i18n) = self.plugins.name(id);
                     self.step(
                         flow,
                         Step::Installing {
                             plugin: id.to_owned(),
-                            name: self.plugins.name(id),
+                            name,
+                            name_i18n,
                             progress,
                         },
                     );

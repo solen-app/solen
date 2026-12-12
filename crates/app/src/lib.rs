@@ -10,6 +10,7 @@ mod error;
 mod failure;
 mod file;
 pub mod intake;
+mod language;
 mod legacy;
 mod naming;
 mod netcheck;
@@ -35,6 +36,7 @@ pub use diagnosis::{Check, CheckItem, CheckLevel};
 pub use error::Error;
 pub use failure::{Failure, FailureKind, maybe_a_page};
 pub use intake::{Intake, Rejected};
+pub use language::{Language, ReportText};
 pub use naming::{file_name, task_title, title_of};
 pub use netcheck::{NetCheck, NetItem, NetworkReport};
 pub use page::{

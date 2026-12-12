@@ -9,14 +9,21 @@ use solen_app::plugin::{InstallProgress, InstallStage};
 
 /// 在运行的任务数 `running` 与合计速度 `speed`（字节每秒）：「2 个进行中 · ↓ 18.4 MB/s」；没有在运行的任务时为 None。
 pub fn activity(running: usize, speed: f64) -> Option<String> {
-    (running > 0).then(|| format!("{running} 个进行中 · ↓ {}/s", bytes(speed as u64)))
+    (running > 0).then(|| {
+        tr_format!(
+            "{running} 个进行中 · ↓ {}/s",
+            "{running} 個進行中 · ↓ {}/s",
+            "{running} active · ↓ {}/s",
+            bytes(speed as u64)
+        )
+    })
 }
 
 /// 任务的来源：磁力链接、种子文件，其余为地址的主机。
 pub fn source(url: &hs_m3u8_core::Url) -> String {
     match url.scheme() {
-        "magnet" => "磁力链接".to_owned(),
-        "file" => "种子文件".to_owned(),
+        "magnet" => tr!("磁力链接", "磁力連結", "Magnet link").to_owned(),
+        "file" => tr!("种子文件", "種子檔案", "Torrent file").to_owned(),
         _ => url.host_str().unwrap_or_default().to_owned(),
     }
 }
@@ -53,11 +60,11 @@ pub fn duration(duration: Duration) -> String {
     let total = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
     let (h, m, s) = (total / 3600, total / 60 % 60, total % 60);
     if h > 0 {
-        format!("{h} 小时 {m} 分")
+        tr_format!("{h} 小时 {m} 分", "{h} 小時 {m} 分", "{h} h {m} min")
     } else if m > 0 {
-        format!("{m} 分 {s} 秒")
+        tr_format!("{m} 分 {s} 秒", "{m} 分 {s} 秒", "{m} min {s} s")
     } else {
-        format!("{s} 秒")
+        tr_format!("{s} 秒", "{s} 秒", "{s} s")
     }
 }
 
@@ -74,7 +81,7 @@ pub fn bitrate(bits_per_second: u64) -> String {
 /// 照变体的码率（BANDWIDTH，播放列表里写的峰值）与时长估的大小的上限：`至多约 1.9 GB`。
 pub fn size_bound(bits_per_second: u64, duration: Duration) -> String {
     let size = (bits_per_second as f64 * duration.as_secs_f64() / 8.0) as u64;
-    format!("至多约 {}", bytes(size))
+    tr_format!("至多约 {}", "至多約 {}", "Up to about {}", bytes(size))
 }
 
 /// 一档清晰度的简称：有分辨率时为高度（如 1080p），否则为码率，都没有时为它在主播放列表里的序号。
@@ -82,7 +89,7 @@ pub fn variant(v: &VariantInfo) -> String {
     match (v.resolution, v.bandwidth) {
         (Some(r), _) => format!("{}p", r.height),
         (None, Some(bw)) => bitrate(bw),
-        (None, None) => format!("第 {} 档", v.index + 1),
+        (None, None) => tr_format!("第 {} 档", "第 {} 檔", "Quality {}", v.index + 1),
     }
 }
 
@@ -102,19 +109,36 @@ pub fn path(path: &Path, home: Option<&Path>) -> String {
 /// 「正在连接」。
 pub fn plugin_install(progress: &InstallProgress) -> String {
     let (doing, downloading) = match progress.stage {
-        InstallStage::Preparing => ("准备", false),
-        InstallStage::Runtime => ("解压插件运行时", false),
-        InstallStage::Package => ("下载插件包", true),
-        InstallStage::Dependencies => ("下载依赖库", true),
-        InstallStage::Setup => ("安装依赖库", false),
-        InstallStage::Checking => ("检查插件", false),
+        InstallStage::Preparing => (tr!("准备", "準備", "Preparing"), false),
+        InstallStage::Runtime => (
+            tr!(
+                "解压插件运行时",
+                "解壓外掛執行環境",
+                "Unpacking plugin runtime"
+            ),
+            false,
+        ),
+        InstallStage::Package => (tr!("下载插件包", "下載外掛包", "Downloading plugin"), true),
+        InstallStage::Dependencies => (
+            tr!("下载依赖库", "下載相依套件", "Downloading dependencies"),
+            true,
+        ),
+        InstallStage::Setup => (
+            tr!("安装依赖库", "安裝相依套件", "Installing dependencies"),
+            false,
+        ),
+        InstallStage::Checking => (tr!("检查插件", "檢查外掛", "Checking plugin"), false),
     };
     let amount = match progress.total {
         // 下载的还没收到字节：大小来自索引或锁文件，先知道
-        _ if downloading && progress.bytes == 0 => " · 正在连接…".to_owned(),
+        _ if downloading && progress.bytes == 0 => {
+            tr!(" · 正在连接…", " · 正在連接…", " · Connecting…").to_owned()
+        }
         Some(0) => String::new(),
-        Some(total) => format!(
+        Some(total) => tr_format!(
             " · {} / {}（{}%）",
+            " · {} / {}（{}%）",
+            " · {} / {} ({}%)",
             bytes(progress.bytes),
             bytes(total),
             progress.bytes.min(total) * 100 / total
@@ -140,12 +164,37 @@ pub fn failure(kind: FailureKind) -> FailureText {
         FailureKind::Status(code) => {
             let (reason, advice) = match code {
                 401 | 403 => (
-                    "服务器拒绝了请求",
-                    "可能缺少 Referer 或 Cookie。在浏览器的开发者工具中对该视频的请求选择「复制为 cURL」，再点\
-                     「粘贴 curl 并重试」",
+                    tr!(
+                        "服务器拒绝了请求",
+                        "伺服器拒絕了請求",
+                        "The server rejected the request"
+                    ),
+                    tr!(
+                        "可能缺少 Referer 或 Cookie。在浏览器的开发者工具中对该视频的请求选择「复制为 cURL」，再点「粘贴 curl 并重试」",
+                        "可能缺少 Referer 或 Cookie。在瀏覽器的開發者工具中對該影片的請求選擇「複製為 cURL」，再點「貼上 curl 並重試」",
+                        "The Referer or Cookie header may be missing. In your browser’s developer tools, choose “Copy as cURL” for the video request, then select “Paste cURL and retry”."
+                    ),
                 ),
-                404 | 410 => ("服务器上已没有这个地址", "链接可能已过期，请重新获取链接"),
-                _ => ("服务器没有正常回应", "请稍后重试"),
+                404 | 410 => (
+                    tr!(
+                        "服务器上已没有这个地址",
+                        "伺服器上已沒有這個位址",
+                        "The address is no longer available"
+                    ),
+                    tr!(
+                        "链接可能已过期，请重新获取链接",
+                        "連結可能已過期，請重新獲取連結",
+                        "The link may have expired. Get a new link and try again."
+                    ),
+                ),
+                _ => (
+                    tr!(
+                        "服务器没有正常回应",
+                        "伺服器沒有正常回應",
+                        "Unexpected server response"
+                    ),
+                    tr!("请稍后重试", "請稍後重試", "Try again later."),
+                ),
             };
             return FailureText {
                 short: code.to_string(),
@@ -154,103 +203,317 @@ pub fn failure(kind: FailureKind) -> FailureText {
             };
         }
         FailureKind::Network => (
-            "网络",
-            "无法连接服务器或传输中断",
-            Some("请检查网络或代理后重试"),
+            tr!("网络", "網路", "Network"),
+            tr!(
+                "无法连接服务器或传输中断",
+                "無法連接伺服器或傳輸中斷",
+                "Could not connect or the transfer was interrupted"
+            ),
+            Some(tr!(
+                "请检查网络或代理后重试",
+                "請檢查網路或代理後重試",
+                "Check your network or proxy and try again."
+            )),
         ),
-        FailureKind::Certificate => ("证书", "服务器的证书不受信任", None),
+        FailureKind::Certificate => (
+            tr!("证书", "憑證", "Certificate"),
+            tr!(
+                "服务器的证书不受信任",
+                "伺服器的憑證不受信任",
+                "The server certificate is untrusted"
+            ),
+            None,
+        ),
         FailureKind::Disk => (
-            "磁盘",
-            "读写本机文件出错",
-            Some("请检查可用空间、权限与磁盘是否连接，再重试"),
+            tr!("磁盘", "磁碟", "Disk"),
+            tr!(
+                "读写本机文件出错",
+                "讀寫本機檔案出錯",
+                "Could not read or write a local file"
+            ),
+            Some(tr!(
+                "请检查可用空间、权限与磁盘是否连接，再重试",
+                "請檢查可用空間、權限與磁碟是否連接，再重試",
+                "Check free space, permissions and the drive connection, then retry."
+            )),
         ),
         FailureKind::OutputTaken => (
-            "已存在",
-            "保存位置已有同名的文件或文件夹",
-            Some("移走或改名后重试"),
+            tr!("已存在", "已存在", "Exists"),
+            tr!(
+                "保存位置已有同名的文件或文件夹",
+                "儲存位置已有同名的檔案或資料夾",
+                "A file or folder with this name already exists"
+            ),
+            Some(tr!(
+                "移走或改名后重试",
+                "移走或改名後重試",
+                "Move or rename it and try again."
+            )),
         ),
         FailureKind::SourceChanged => (
-            "不符",
-            "来源与已下载的内容接不上",
-            Some("点播需要放弃后重新下载，直播可以写出已录的内容"),
+            tr!("不符", "不符", "Mismatch"),
+            tr!(
+                "来源与已下载的内容接不上",
+                "來源與已下載的內容不符",
+                "The source no longer matches the downloaded data"
+            ),
+            Some(tr!(
+                "点播需要放弃后重新下载，直播可以写出已录的内容",
+                "點播需要放棄後重新下載，直播可以輸出已錄的內容",
+                "Discard and restart on-demand downloads. For live streams, you can save the recording so far."
+            )),
         ),
         FailureKind::Malformed => (
-            "内容",
-            "取到的不是视频内容",
-            Some("可能是错误页或登录页，通常需要补充 Cookie"),
+            tr!("内容", "內容", "Content"),
+            tr!(
+                "取到的不是视频内容",
+                "取到的不是影片內容",
+                "The response did not contain video"
+            ),
+            Some(tr!(
+                "可能是错误页或登录页，通常需要补充 Cookie",
+                "可能是錯誤頁或登入頁，通常需要補充 Cookie",
+                "This may be a login or error page. Try adding a Cookie header."
+            )),
         ),
         FailureKind::Stalled => (
-            "停滞",
-            "直播长时间没有新内容",
-            Some("可以写出已录的内容，或继续录制"),
+            tr!("停滞", "停滯", "Stalled"),
+            tr!(
+                "直播长时间没有新内容",
+                "直播長時間沒有新內容",
+                "No new content from the live stream"
+            ),
+            Some(tr!(
+                "可以写出已录的内容，或继续录制",
+                "可以輸出已錄的內容，或繼續錄製",
+                "Save the recording so far or resume recording."
+            )),
         ),
         FailureKind::Mp4Unsupported => (
-            "不兼容",
-            "内容无法写入 MP4",
-            Some("可以改存本地 HLS，已下载的内容保留"),
+            tr!("不兼容", "不相容", "Format"),
+            tr!(
+                "内容无法写入 MP4",
+                "內容無法寫入 MP4",
+                "This content cannot be saved as MP4"
+            ),
+            Some(tr!(
+                "可以改存本地 HLS，已下载的内容保留",
+                "可以改存本地 HLS，已下載的內容保留",
+                "Switch to local HLS to keep your downloaded data."
+            )),
         ),
         FailureKind::NotExpected => (
-            "已变",
-            "地址对应的文件已变更",
-            Some("链接可能已过期或登录失效，请更新请求头，或重新获取链接"),
+            tr!("已变", "已變", "Changed"),
+            tr!(
+                "地址对应的文件已变更",
+                "位址對應的檔案已變更",
+                "The file at this address has changed"
+            ),
+            Some(tr!(
+                "链接可能已过期或登录失效，请更新请求头，或重新获取链接",
+                "連結可能已過期或登入失效，請更新請求標頭，或重新獲取連結",
+                "The link or login may have expired. Update the headers or get a new link."
+            )),
         ),
-        FailureKind::NothingToWrite => ("无内容", "没有可写出的已录内容", Some("继续录制后再写出")),
-        FailureKind::Unsupported => ("不支持", "不支持这个来源", None),
-        FailureKind::Unrecoverable => ("失败", "任务无法继续", None),
-        FailureKind::CloudLogin => ("登录", "PikPak 的登录已失效", Some("重新登录后重试")),
+        FailureKind::NothingToWrite => (
+            tr!("无内容", "無內容", "Empty"),
+            tr!(
+                "没有可写出的已录内容",
+                "沒有可輸出的已錄內容",
+                "No recording to save"
+            ),
+            Some(tr!(
+                "继续录制后再写出",
+                "繼續錄製後再輸出",
+                "Resume recording before saving."
+            )),
+        ),
+        FailureKind::Unsupported => (
+            tr!("不支持", "不支援", "Unsupported"),
+            tr!(
+                "不支持这个来源",
+                "不支援這個來源",
+                "This source is unsupported"
+            ),
+            None,
+        ),
+        FailureKind::Unrecoverable => (
+            tr!("失败", "失敗", "Failed"),
+            tr!("任务无法继续", "任務無法繼續", "This task cannot resume"),
+            None,
+        ),
+        FailureKind::CloudLogin => (
+            tr!("登录", "登入", "Sign in"),
+            tr!(
+                "PikPak 的登录已失效",
+                "PikPak 的登入已失效",
+                "Your PikPak session expired"
+            ),
+            Some(tr!(
+                "重新登录后重试",
+                "重新登入後重試",
+                "Sign in again and retry."
+            )),
+        ),
         FailureKind::CloudQuota => (
-            "额度",
-            "PikPak 的额度已用完",
-            Some("离线次数、空间或流量恢复后重试，或改用本机 BT"),
+            tr!("额度", "額度", "Quota"),
+            tr!(
+                "PikPak 的额度已用完",
+                "PikPak 的額度已用完",
+                "PikPak quota exhausted"
+            ),
+            Some(tr!(
+                "离线次数、空间或流量恢复后重试，或改用本机 BT",
+                "離線次數、空間或流量恢復後重試，或改用本機 BT",
+                "Retry when your quota, storage or bandwidth resets, or use local BitTorrent."
+            )),
         ),
-        FailureKind::CloudFailed => ("云端", "PikPak 离线下载未完成", None),
+        FailureKind::CloudFailed => (
+            tr!("云端", "雲端", "Cloud"),
+            tr!(
+                "PikPak 离线下载未完成",
+                "PikPak 離線下載未完成",
+                "PikPak did not finish the download"
+            ),
+            None,
+        ),
         FailureKind::CloudApi => (
-            "接口",
-            "无法识别 PikPak 返回的内容",
-            Some("请升级应用，或改用本机 BT"),
+            tr!("接口", "介面", "API"),
+            tr!(
+                "无法识别 PikPak 返回的内容",
+                "無法識別 PikPak 回傳的內容",
+                "Unexpected response from PikPak"
+            ),
+            Some(tr!(
+                "请升级应用，或改用本机 BT",
+                "請升級應用程式，或改用本機 BT",
+                "Update Solen or use local BitTorrent."
+            )),
         ),
         FailureKind::Integrity => (
-            "校验",
-            "下载的文件未通过校验",
-            Some("损坏的文件已删除，重试时重新下载"),
+            tr!("校验", "驗證", "Verify"),
+            tr!(
+                "下载的文件未通过校验",
+                "下載的檔案未通過驗證",
+                "File verification failed"
+            ),
+            Some(tr!(
+                "损坏的文件已删除，重试时重新下载",
+                "損壞的檔案已刪除，重試時重新下載",
+                "The damaged file was deleted. Retry to download it again."
+            )),
         ),
         FailureKind::WebLogin => (
-            "登录",
-            "网站要求登录",
-            Some(
+            tr!("登录", "登入", "Sign in"),
+            tr!("网站要求登录", "網站要求登入", "This site requires sign-in"),
+            Some(tr!(
                 "登录网站后把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器；使用代理时可更换节点",
-            ),
+                "登入網站後把 Cookie 加入請求標頭，或在外掛設定中選擇已登入的瀏覽器；使用代理時可更換節點",
+                "Sign in and add a Cookie header or select a signed-in browser in plugin settings. If using a proxy, try another server."
+            )),
         ),
-        FailureKind::WebGeo => ("地区", "网站限制了访问地区", Some("更换代理节点后重试")),
-        FailureKind::WebCookies => ("Cookie", "无法读取浏览器的登录信息", None),
-        FailureKind::WebCookiesDenied => ("权限", "没有权限读取浏览器的登录信息", None),
+        FailureKind::WebGeo => (
+            tr!("地区", "地區", "Region"),
+            tr!(
+                "网站限制了访问地区",
+                "網站限制了訪問地區",
+                "Access is restricted in your region"
+            ),
+            Some(tr!(
+                "更换代理节点后重试",
+                "更換代理節點後重試",
+                "Switch proxy servers and retry."
+            )),
+        ),
+        FailureKind::WebCookies => (
+            "Cookie",
+            tr!(
+                "无法读取浏览器的登录信息",
+                "無法讀取瀏覽器的登入資訊",
+                "Could not read browser sign-in data"
+            ),
+            None,
+        ),
+        FailureKind::WebCookiesDenied => (
+            tr!("权限", "權限", "Access"),
+            tr!(
+                "没有权限读取浏览器的登录信息",
+                "沒有權限讀取瀏覽器的登入資訊",
+                "Permission to read browser sign-in data was denied"
+            ),
+            None,
+        ),
         FailureKind::WebBlocked => (
-            "拦截",
-            "网站拦截了请求",
-            Some("使用代理时请更换节点或改为直连；直连时可能需要登录，或更新解析插件后重试"),
+            tr!("拦截", "攔截", "Blocked"),
+            tr!(
+                "网站拦截了请求",
+                "網站攔截了請求",
+                "The site blocked the request"
+            ),
+            Some(tr!(
+                "使用代理时请更换节点或改为直连；直连时可能需要登录，或更新解析插件后重试",
+                "使用代理時請更換節點或改為直接連線；直接連線時可能需要登入，或更新解析外掛後重試",
+                "Try another proxy server or a direct connection. If already connected directly, sign in or update the resolver plugin."
+            )),
         ),
         FailureKind::WebExtract => (
-            "解析",
-            "无法解析网页",
-            Some("网站可能已改版，请更新解析插件后重试"),
+            tr!("解析", "解析", "Resolve"),
+            tr!("无法解析网页", "無法解析網頁", "Could not resolve the page"),
+            Some(tr!(
+                "网站可能已改版，请更新解析插件后重试",
+                "網站可能已改版，請更新解析外掛後重試",
+                "The site may have changed. Update the resolver plugin and retry."
+            )),
         ),
         FailureKind::WebGone => (
-            "不可用",
-            "视频已不可用",
-            Some("如网页仍可播放，请重新粘贴网页地址"),
+            tr!("不可用", "不可用", "Unavailable"),
+            tr!("视频已不可用", "影片已不可用", "The video is unavailable"),
+            Some(tr!(
+                "如网页仍可播放，请重新粘贴网页地址",
+                "如網頁仍可播放，請重新貼上網頁位址",
+                "If it still plays in your browser, paste the page URL again."
+            )),
         ),
         FailureKind::WebDenied => (
-            "被拒",
-            "网站拒绝了下载地址",
-            Some("重试时重新解析；需要登录的视频请在请求头中补充 Cookie"),
+            tr!("被拒", "被拒", "Denied"),
+            tr!(
+                "网站拒绝了下载地址",
+                "網站拒絕了下載位址",
+                "The site rejected the download URL"
+            ),
+            Some(tr!(
+                "重试时重新解析；需要登录的视频请在请求头中补充 Cookie",
+                "重試時重新解析；需要登入的影片請在請求標頭中補充 Cookie",
+                "Retry to get a new URL. For private videos, add a Cookie header."
+            )),
         ),
         FailureKind::WebChanged => (
-            "画质",
-            "网站不再提供所选的画质",
-            Some("请重试；仍然失败时重新粘贴网页地址"),
+            tr!("画质", "畫質", "Quality"),
+            tr!(
+                "网站不再提供所选的画质",
+                "網站不再提供所選的畫質",
+                "The selected quality is no longer available"
+            ),
+            Some(tr!(
+                "请重试；仍然失败时重新粘贴网页地址",
+                "請重試；仍然失敗時重新貼上網頁位址",
+                "Retry or paste the page URL again."
+            )),
         ),
-        FailureKind::Plugin => ("插件", "所需插件未就绪或无法运行", None),
-        FailureKind::Other => ("失败", "发生错误", None),
+        FailureKind::Plugin => (
+            tr!("插件", "外掛", "Plugin"),
+            tr!(
+                "所需插件未就绪或无法运行",
+                "所需外掛未就緒或無法執行",
+                "The required plugin is unavailable or cannot run"
+            ),
+            None,
+        ),
+        FailureKind::Other => (
+            tr!("失败", "失敗", "Failed"),
+            tr!("发生错误", "發生錯誤", "An error occurred"),
+            None,
+        ),
     };
     FailureText {
         short: short.to_owned(),
@@ -276,16 +539,25 @@ pub fn describe(probe: &Probe) -> Vec<String> {
     }
     match &probe.master {
         Some(master) => {
-            parts.push(format!("{} 档清晰度", master.variants.len()));
+            parts.push(tr_format!(
+                "{} 档清晰度",
+                "{} 檔解析度",
+                "Quality options · {}",
+                master.variants.len()
+            ));
             let audio = master.audio.iter().filter(|audio| audio.separate).count();
             if audio > 0 {
-                parts.push(format!("{audio} 条音轨"));
+                parts.push(tr_format!(
+                    "{audio} 条音轨",
+                    "{audio} 條音軌",
+                    "Audio tracks · {audio}"
+                ));
             }
         }
-        None => parts.push("单一清晰度".to_owned()),
+        None => parts.push(tr!("单一清晰度", "單一解析度", "Single quality").to_owned()),
     }
     if probe.live {
-        parts.push("直播".to_owned());
+        parts.push(tr!("直播", "直播", "Live").to_owned());
     }
     parts
 }
@@ -299,8 +571,8 @@ pub fn probe_duration(probe: &Probe) -> Duration {
 pub fn output(kind: solen_app::OutputKind) -> &'static str {
     match kind {
         solen_app::OutputKind::Mp4 => "MP4",
-        solen_app::OutputKind::Hls => "本地 HLS",
-        solen_app::OutputKind::Both => "两者",
+        solen_app::OutputKind::Hls => tr!("本地 HLS", "本地 HLS", "Local HLS"),
+        solen_app::OutputKind::Both => tr!("两者", "兩者", "Both"),
     }
 }
 

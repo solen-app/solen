@@ -149,7 +149,11 @@ impl Picks {
                     .map(|(file, _)| file.index)
                     .collect();
                 if wanted.is_empty() {
-                    return Err("至少选择一个文件");
+                    return Err(tr!(
+                        "至少选择一个文件",
+                        "至少選擇一個檔案",
+                        "Select at least one file"
+                    ));
                 }
                 Answer::Files { wanted, folder }
             }
@@ -160,7 +164,13 @@ impl Picks {
                 folder,
             },
             Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Stream(self.tier),
-            Offer::Streams(_) => return Err("这条视频流无法使用"),
+            Offer::Streams(_) => {
+                return Err(tr!(
+                    "这条视频流无法使用",
+                    "這條影音串流無法使用",
+                    "This stream is unavailable"
+                ));
+            }
             Offer::Components(_) => Answer::Install,
             Offer::Page(_) | Offer::Browsing(_) => {
                 unreachable!("等用户在网页上动手的没有回答，舞台不给「开始」")

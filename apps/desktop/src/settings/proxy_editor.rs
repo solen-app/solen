@@ -67,9 +67,12 @@ impl ProxyEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let host = cx.new(|cx| InputState::new(window, cx).default_value(LOCAL_HOST));
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("端口"));
-        let username = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码").masked(true));
+        let port = cx.new(|cx| crate::i18n::input(window, cx, || tr!("端口", "連接埠", "Port")));
+        let username =
+            cx.new(|cx| crate::i18n::input(window, cx, || tr!("用户名", "使用者名稱", "Username")));
+        let password = cx.new(|cx| {
+            crate::i18n::input(window, cx, || tr!("密码", "密碼", "Password")).masked(true)
+        });
         let typed = [&host, &port, &username, &password]
             .into_iter()
             .map(|input| {
@@ -175,7 +178,13 @@ impl ProxyEditor {
             let url = Url::parse(&text)
                 .ok()
                 .filter(|url| url.host_str().is_some())
-                .ok_or_else(|| format!("{text} 不是代理地址"))?;
+                .ok_or_else(|| {
+                    tr_format!(
+                        "{text} 不是代理地址",
+                        "{text} 不是代理位址",
+                        "Invalid proxy address · {text}"
+                    )
+                })?;
             self.choice = written_choice(&url);
             self.fill(&url, window, cx);
             self.edited = true;
@@ -210,7 +219,14 @@ impl ProxyEditor {
         let host = self.host.read(cx).value().trim().to_owned();
         let port = self.port.read(cx).value().trim().to_owned();
         let Ok(port) = port.parse::<u16>() else {
-            self.error = Some("端口应为 1 到 65535 之间的整数".to_owned());
+            self.error = Some(
+                tr!(
+                    "端口应为 1 到 65535 之间的整数",
+                    "連接埠應為 1 到 65535 之間的整數",
+                    "Enter a port number from 1 to 65535"
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         };
@@ -250,7 +266,13 @@ impl ProxyEditor {
                         this.error = Some(ProxyProbeError::LoginNeeded.to_string());
                     }
                     Ok(Err(error)) => this.error = Some(error.to_string()),
-                    Err(error) => this.error = Some(format!("检测代理时出错：{error}")),
+                    Err(error) => {
+                        this.error = Some(tr_format!(
+                            "检测代理时出错：{error}",
+                            "檢測代理時出錯：{error}",
+                            "Proxy check failed. {error}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -280,13 +302,30 @@ fn written(scheme: &str, host: &str, port: u16, login: Option<&ProxyLogin>) -> R
     } else {
         host.to_owned()
     };
-    let mut url = Url::parse(&format!("{scheme}://{host}:{port}"))
-        .map_err(|error| format!("{host}:{port} 不是有效的主机与端口：{error}"))?;
+    let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|error| {
+        tr_format!(
+            "{host}:{port} 不是有效的主机与端口：{error}",
+            "{host}:{port} 不是有效的主機與連接埠：{error}",
+            "Invalid host or port {host}:{port}. {error}"
+        )
+    })?;
     if let Some(login) = login {
-        url.set_username(&login.username)
-            .map_err(|()| "此地址不支持用户名".to_owned())?;
-        url.set_password(Some(&login.password))
-            .map_err(|()| "此地址不支持密码".to_owned())?;
+        url.set_username(&login.username).map_err(|()| {
+            tr!(
+                "此地址不支持用户名",
+                "此位址不支援使用者名稱",
+                "This address does not support a username"
+            )
+            .to_owned()
+        })?;
+        url.set_password(Some(&login.password)).map_err(|()| {
+            tr!(
+                "此地址不支持密码",
+                "此位址不支援密碼",
+                "This address does not support a password"
+            )
+            .to_owned()
+        })?;
     }
     Ok(url)
 }
@@ -308,7 +347,11 @@ impl Render for ProxyEditor {
             .child(
                 Button::new(
                     "save-proxy",
-                    if busy { "正在检测…" } else { "保存" },
+                    if busy {
+                        tr!("正在检测…", "正在檢測…", "Checking…")
+                    } else {
+                        tr!("保存", "儲存", "Save")
+                    },
                     Kind::Primary,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -332,7 +375,12 @@ impl Render for ProxyEditor {
                 .flex()
                 .flex_wrap()
                 .gap(px(8.))
-                .child(chip("proxy-auto", "自动判断".to_owned(), Choice::Auto, cx))
+                .child(chip(
+                    "proxy-auto",
+                    tr!("自动判断", "自動判斷", "Auto-detect").to_owned(),
+                    Choice::Auto,
+                    cx,
+                ))
                 .child(chip(
                     "proxy-http",
                     "HTTP".to_owned(),
@@ -364,12 +412,19 @@ impl Render for ProxyEditor {
                 .child(field(&self.password).flex_1())
         } else {
             div().flex().child(
-                Button::new("proxy-login", "需要用户名与密码", Kind::Text).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.login = true;
-                        cx.notify();
-                    },
-                )),
+                Button::new(
+                    "proxy-login",
+                    tr!(
+                        "需要用户名与密码",
+                        "需要使用者名稱和密碼",
+                        "Use a username and password"
+                    ),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.login = true;
+                    cx.notify();
+                })),
             )
         };
         div()

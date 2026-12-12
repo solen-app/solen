@@ -26,9 +26,17 @@ pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
     match offer {
         Offer::Page(ask) => Some(Heading {
             title: match ask {
-                PageAsk::Challenge => "需要完成人机验证",
-                PageAsk::Login => "需要登录网站",
-                PageAsk::Play => "需要在网页中播放视频",
+                PageAsk::Challenge => tr!(
+                    "需要完成人机验证",
+                    "需要完成人機驗證",
+                    "Complete human verification"
+                ),
+                PageAsk::Login => tr!("需要登录网站", "需要登入網站", "Sign in on the site"),
+                PageAsk::Play => tr!(
+                    "需要在网页中播放视频",
+                    "需要在網頁中播放影片",
+                    "Play the video on the page"
+                ),
             },
             detail: format!("{title} · {}", format::source(&row.task.spec.url)),
             steps: steps::waiting(row, Ask::Page(*ask), &steps::stages(row)),
@@ -36,9 +44,9 @@ pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
             login: *ask == PageAsk::Login,
         }),
         Offer::Browsing(streams) => Some(Heading {
-            title: "选择视频流",
+            title: tr!("选择视频流", "選擇影音串流", "Choose stream"),
             detail: format!("{title} · {}", found(streams)),
-            steps: steps::waiting(row, Ask::Stream, &["下载"]),
+            steps: steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
             usable: Some(streams.iter().filter(|one| one.probed.is_ok()).count()),
             login: false,
         }),
@@ -51,22 +59,27 @@ pub(super) fn folded(row: &Row, offer: &Offer) -> Scene {
     let (what, line, ask) = match offer {
         Offer::Page(ask) => (
             match ask {
-                PageAsk::Challenge => "人机验证",
-                PageAsk::Login => "登录网站",
-                PageAsk::Play => "播放视频",
+                PageAsk::Challenge => tr!("人机验证", "人機驗證", "Verification"),
+                PageAsk::Login => tr!("登录网站", "登入網站", "Sign in to site"),
+                PageAsk::Play => tr!("播放视频", "播放影片", "Play video"),
             },
-            "网页已收起".to_owned(),
+            tr!("网页已收起", "網頁已收起", "Page hidden").to_owned(),
             Ask::Page(*ask),
         ),
         Offer::Browsing(streams) => (
-            "选择视频流",
-            format!("网页已收起 · {}", found(streams)),
+            tr!("选择视频流", "選擇影音串流", "Choose stream"),
+            tr_format!(
+                "网页已收起 · {}",
+                "網頁已收起 · {}",
+                "Page hidden · {}",
+                found(streams)
+            ),
             Ask::Stream,
         ),
         _ => unreachable!("只对要用户在网页里动手的调用"),
     };
     let readout = Readout {
-        state: "等你处理".into(),
+        state: tr!("等你处理", "等你處理", "Needs attention").into(),
         tone: theme::warn(),
         big: Big::Phrase(what.to_owned()),
         line,
@@ -93,16 +106,28 @@ pub(super) fn folded(row: &Row, offer: &Offer) -> Scene {
 /// 定下的任务 `row` 到网页里登录、走到 `step`（没报来时为 None）：排着网页的名额，或登录好了正要继续。
 pub(super) fn logging_in(row: &Row, step: Option<&Step>) -> Scene {
     let (big, line) = match step {
-        Some(Step::PageQueued { away: true, .. }) => ("等待网页", "打开主窗口后继续".to_owned()),
-        Some(Step::PageQueued { ahead, .. }) if *ahead > 0 => {
-            ("等待网页", format!("前面 {ahead} 个"))
-        }
-        Some(Step::Starting) => ("正在继续", String::new()),
-        Some(_) | None => ("等待网页", String::new()),
+        Some(Step::PageQueued { away: true, .. }) => (
+            tr!("等待网页", "等待網頁", "Waiting for browser"),
+            tr!(
+                "打开主窗口后继续",
+                "開啟主視窗後繼續",
+                "Open the main window to resume"
+            )
+            .to_owned(),
+        ),
+        Some(Step::PageQueued { ahead, .. }) if *ahead > 0 => (
+            tr!("等待网页", "等待網頁", "Waiting for browser"),
+            tr_format!("前面 {ahead} 个", "前面 {ahead} 個", "{ahead} ahead"),
+        ),
+        Some(Step::Starting) => (tr!("正在继续", "正在繼續", "Resuming"), String::new()),
+        Some(_) | None => (
+            tr!("等待网页", "等待網頁", "Waiting for browser"),
+            String::new(),
+        ),
     };
     Scene::new(
         Readout {
-            state: "登录网站".into(),
+            state: tr!("登录网站", "登入網站", "Sign in to site").into(),
             tone: tone(),
             big: Big::Phrase(big.to_owned()),
             line,
@@ -115,7 +140,7 @@ pub(super) fn logging_in(row: &Row, step: Option<&Step>) -> Scene {
 /// 在网页里找到几条流。
 fn found(streams: &[StreamOption]) -> String {
     match streams.len() {
-        0 => "尚未找到视频流".to_owned(),
-        count => format!("已找到 {count} 条"),
+        0 => tr!("尚未找到视频流", "尚未找到影音串流", "No streams yet").to_owned(),
+        count => tr_format!("已找到 {count} 条", "已找到 {count} 條", "{count} found"),
     }
 }

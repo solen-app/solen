@@ -1,0 +1,516 @@
+//! 界面语言只影响显示。文本在绘制时选择，格式参数由三份 format! 在编译期分别检查。
+use gpui_kit::{App, Context, Global, Window, component::input::InputState};
+use solen_app::Language;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static CURRENT: AtomicU8 = AtomicU8::new(Language::Hans as u8);
+
+pub fn current() -> Language {
+    let value = CURRENT.load(Ordering::Relaxed);
+    [Language::Hans, Language::Hant, Language::English]
+        .into_iter()
+        .find(|lang| *lang as u8 == value)
+        .expect("界面语言只能写入 Language 的枚举值")
+}
+
+pub struct LocaleChanged;
+impl Global for LocaleChanged {}
+
+pub fn set(language: Language, cx: &mut App) {
+    CURRENT.store(language as u8, Ordering::Relaxed);
+    gpui_kit::component::set_locale(match language {
+        Language::Hans => "zh-CN",
+        Language::Hant => "zh-TW",
+        Language::English => "en",
+    });
+    cx.set_global(LocaleChanged);
+}
+
+/// 输入框跨多次绘制存活。切换语言只更新占位提示，保留内容、焦点和选区。
+pub fn input(
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+    label: impl Fn() -> &'static str + 'static,
+) -> InputState {
+    let state = InputState::new(window, cx).placeholder(label());
+    cx.observe_global_in::<LocaleChanged>(window, move |state, window, cx| {
+        state.set_placeholder(label(), window, cx);
+    })
+    .detach();
+    state
+}
+
+macro_rules! tr {
+    ($hans:expr, $hant:expr, $en:expr $(,)?) => {
+        match $crate::i18n::current() {
+            solen_app::Language::Hans => $hans,
+            solen_app::Language::Hant => $hant,
+            solen_app::Language::English => $en,
+        }
+    };
+}
+
+macro_rules! tr_format {
+    ($hans:literal, $hant:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        tr!(format!($hans $(, $arg)*), format!($hant $(, $arg)*), format!($en $(, $arg)*))
+    };
+}
+
+pub fn plugin<'a>(original: &'a str, translations: &'a solen_app::plugin::Translations) -> &'a str {
+    translations.get(current().tag()).unwrap_or(original)
+}
+
+pub fn isolation(iso: solen_app::plugin::Isolation) -> String {
+    use solen_app::plugin::{Isolation, SandboxUnsupportedReason as Reason, UnisolatedReason};
+    let reason = match iso {
+        Isolation::Isolated(backend) => {
+            return tr_format!(
+                "隔离 · {backend}",
+                "隔離 · {backend}",
+                "Sandboxed · {backend}"
+            );
+        }
+        Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission) => tr!(
+            "需读取浏览器登录信息",
+            "需讀取瀏覽器登入資訊",
+            "browser sign-in access required"
+        )
+        .to_owned(),
+        Isolation::Unisolated(UnisolatedReason::Platform(reason)) => match reason {
+            Reason::Windows | Reason::OtherPlatform => tr!(
+                "当前平台不支持插件隔离",
+                "目前平台不支援外掛隔離",
+                "unsupported on this platform"
+            )
+            .to_owned(),
+            Reason::MissingSymbol(symbol) => tr_format!(
+                "缺少系统接口 {symbol}",
+                "缺少系統介面 {symbol}",
+                "missing system interface {symbol}"
+            ),
+            Reason::MissingHelper(path) => tr_format!(
+                "缺少沙盒组件 {path}",
+                "缺少沙箱元件 {path}",
+                "missing sandbox component {path}"
+            ),
+            Reason::KernelUnsupported => tr!(
+                "内核不支持 Landlock",
+                "核心不支援 Landlock",
+                "kernel lacks Landlock support"
+            )
+            .to_owned(),
+            Reason::KernelDisabled => {
+                tr!("未启用 Landlock", "未啟用 Landlock", "Landlock disabled").to_owned()
+            }
+        },
+    };
+    tr_format!(
+        "未隔离 · {reason}",
+        "未隔離 · {reason}",
+        "No sandbox · {reason}"
+    )
+}
+
+/// 业务错误的参数保留到界面边界。系统、引擎和插件提供的诊断原文附在提示后。
+pub fn error(err: &solen_app::Error) -> String {
+    use solen_app::{
+        Error as E,
+        intake::{InputError, MAX_LINES},
+    };
+    let (title, detail) = match err {
+        E::Intake(problem) => {
+            return match problem {
+                InputError::Empty => tr!("没有链接", "沒有連結", "No links provided").to_owned(),
+                InputError::TooMany(n) => tr_format!(
+                    "一次最多 {MAX_LINES} 行，当前 {n} 行",
+                    "一次最多 {MAX_LINES} 行，目前有 {n} 行",
+                    "Received {n} lines. The limit is {MAX_LINES}."
+                ),
+                InputError::Unsupported => tr!(
+                    "仅支持 HTTP、HTTPS、磁力链接与种子文件",
+                    "僅支援 HTTP、HTTPS、磁力連結與種子檔案",
+                    "Use an HTTP, HTTPS or magnet link, or a torrent file."
+                )
+                .to_owned(),
+                InputError::Scheme(url) => tr_format!(
+                    "专用链接中的地址须为 HTTP 或 HTTPS（{url}）",
+                    "專用連結中的位址須為 HTTP 或 HTTPS（{url}）",
+                    "The embedded URL must use HTTP or HTTPS ({url})."
+                ),
+                InputError::InvalidLink(link) => {
+                    use solen_app::special_link::SpecialLinkError::*;
+                    match link {
+                        NotBase64(prefix) => tr_format!(
+                            "{prefix} 链接不完整，请重新复制",
+                            "{prefix} 連結不完整，請重新複製",
+                            "Copy the complete {prefix} link."
+                        ),
+                        NotUtf8(prefix) => tr_format!(
+                            "{prefix} 链接中的地址不是 UTF-8 编码，请使用原始链接",
+                            "{prefix} 連結中的網址未使用 UTF-8 編碼，請使用原始連結",
+                            "The {prefix} URL is not encoded in UTF-8. Use the original link."
+                        ),
+                        Unwrapped(prefix) => tr_format!(
+                            "{prefix} 链接格式不正确",
+                            "{prefix} 連結格式不正確",
+                            "Invalid {prefix} link format."
+                        ),
+                    }
+                }
+                InputError::Curl(problem) => curl_error(problem),
+            };
+        }
+        E::NotFound(id) => {
+            return tr_format!(
+                "找不到任务 {}",
+                "找不到任務 {}",
+                "Task {} was not found",
+                id.0
+            );
+        }
+        E::Running(id) => {
+            return tr_format!(
+                "任务 {} 正在运行",
+                "任務 {} 正在執行",
+                "Task {} is running",
+                id.0
+            );
+        }
+        E::Discarding(id) => {
+            return tr_format!(
+                "正在放弃任务 {}",
+                "正在放棄任務 {}",
+                "Discarding task {}",
+                id.0
+            );
+        }
+        E::NotFinished(id) => {
+            return tr_format!(
+                "任务 {} 尚未完成，须同时删除任务目录",
+                "任務 {} 尚未完成，須同時刪除任務目錄",
+                "Task {} is incomplete. Discard it along with its folder.",
+                id.0
+            );
+        }
+        E::AlreadyDone(id) => {
+            return tr_format!(
+                "任务 {} 已完成",
+                "任務 {} 已完成",
+                "Task {} has finished",
+                id.0
+            );
+        }
+        E::NotHls(id) => {
+            return tr_format!(
+                "任务 {} 不是 HLS 任务",
+                "任務 {} 不是 HLS 任務",
+                "Task {} does not use HLS",
+                id.0
+            );
+        }
+        E::NoWorkDir(id) => {
+            return tr_format!(
+                "任务 {} 没有任务目录，只能从列表移除",
+                "任務 {} 沒有任務目錄，只能從清單移除",
+                "Task {} has no folder. Remove it from the list.",
+                id.0
+            );
+        }
+        E::Seeding(id) => {
+            return tr_format!(
+                "任务 {} 正在做种",
+                "任務 {} 正在做種",
+                "Task {} is seeding",
+                id.0
+            );
+        }
+        E::TorrentTaken(id) => {
+            return tr_format!(
+                "此种子已在任务 {} 中",
+                "此種子已在任務 {} 中",
+                "Task {} already uses this torrent",
+                id.0
+            );
+        }
+        E::DiscardUnfinished(id) => {
+            return tr_format!(
+                "请再次放弃任务 {} 以完成清理",
+                "請再次放棄任務 {} 以完成清理",
+                "Discard task {} again to finish cleanup.",
+                id.0
+            );
+        }
+        E::Closed => {
+            return tr!(
+                "正在退出，无法开始任务",
+                "正在結束，無法開始任務",
+                "Cannot start tasks while quitting"
+            )
+            .to_owned();
+        }
+        E::NotLoggedIn => {
+            return tr!(
+                "请先登录 PikPak",
+                "請先登入 PikPak",
+                "Sign in to PikPak first."
+            )
+            .to_owned();
+        }
+        E::PluginUnavailable => {
+            return tr!(
+                "此平台不支持插件",
+                "此平台不支援外掛",
+                "Plugins are unavailable on this platform."
+            )
+            .to_owned();
+        }
+        E::PluginNotFound(id) => {
+            return tr_format!(
+                "找不到插件 {id}",
+                "找不到外掛 {id}",
+                "Plugin {id} was not found"
+            );
+        }
+        E::PluginBusy(id) => {
+            return tr_format!(
+                "插件 {id} 正在安装或更新",
+                "外掛 {id} 正在安裝或更新",
+                "Plugin {id} is being installed or updated"
+            );
+        }
+        E::Permissions { id, missing } => {
+            let names = missing
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return tr_format!(
+                "插件 {id} 尚未获准使用 {names}",
+                "外掛 {id} 尚未獲准使用 {names}",
+                "Plugin {id} needs permission for {names}"
+            );
+        }
+        E::PathTaken(path) => (
+            tr!("路径已被占用", "路徑已被占用", "Path already in use"),
+            path.display().to_string(),
+        ),
+        E::InUse(path) => (
+            tr!(
+                "任务库已由另一实例打开",
+                "任務庫已由另一個執行個體開啟",
+                "Another instance has opened the task database"
+            ),
+            path.display().to_string(),
+        ),
+        E::TimedOut { action, after } => {
+            return tr_format!(
+                "{action} 超过 {} 秒没有结果",
+                "{action} 超過 {} 秒沒有結果",
+                "Timed out after {} s · {action}",
+                after.as_secs()
+            );
+        }
+        E::Io {
+            action,
+            path,
+            cause,
+        } => (
+            tr!("文件操作失败", "檔案操作失敗", "File operation failed"),
+            format!("{action} {} · {cause}", path.display()),
+        ),
+        E::WorkDirLeft { leftovers, .. } => (
+            tr!(
+                "任务目录未完全删除，任务仍在列表中",
+                "任務目錄未完全刪除，任務仍在清單中",
+                "Some files remain. The task is still listed."
+            ),
+            leftovers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ),
+        E::RecordNotDeleted {
+            leftovers, cause, ..
+        } => {
+            let mut details = vec![error(cause)];
+            details.extend(leftovers.iter().map(ToString::to_string));
+            (
+                tr!(
+                    "目录已删除，记录未删除，请再次放弃",
+                    "目錄已刪除，記錄未刪除，請再次放棄",
+                    "Folder deleted. Discard again to remove the record."
+                ),
+                details.join(" · "),
+            )
+        }
+        E::ContentLeft { cause, .. } => (
+            tr!(
+                "文件未完全删除，任务仍在列表中",
+                "檔案未完全刪除，任務仍在清單中",
+                "Some files remain. The task is still listed."
+            ),
+            error(cause),
+        ),
+        E::InvalidInput(reason) => (tr!("参数无效", "參數無效", "Invalid input"), reason.clone()),
+        E::Store(cause) => (
+            tr!(
+                "任务库访问失败",
+                "無法存取任務庫",
+                "Cannot access the task database"
+            ),
+            cause.to_string(),
+        ),
+        E::Corrupt(reason) => (
+            tr!("任务库数据无效", "任務庫資料無效", "Invalid task data"),
+            reason.clone(),
+        ),
+        E::Torrent(reason) => ("BT", reason.clone()),
+        E::Update(reason) => (tr!("更新失败", "更新失敗", "Update failed"), reason.clone()),
+        E::UpdateStranded(reason) => (
+            tr!("更新未完成", "更新未完成", "Update incomplete"),
+            reason.clone(),
+        ),
+        E::PluginIndex(reason) => (
+            tr!(
+                "无法读取插件仓库索引",
+                "無法讀取外掛儲存庫索引",
+                "Cannot read plugin index"
+            ),
+            reason.clone(),
+        ),
+        E::Install(cause) => (
+            tr!("插件安装失败", "外掛安裝失敗", "Plugin installation failed"),
+            cause.to_string(),
+        ),
+        E::SitePlugin(cause) => (
+            tr!(
+                "网站的插件选择无效",
+                "網站的外掛選擇無效",
+                "Invalid site plugin selection"
+            ),
+            cause.to_string(),
+        ),
+        E::PikPak(cause) => ("PikPak", cause.to_string()),
+        E::Core(cause) => (
+            crate::format::failure(solen_app::FailureKind::of(cause)).reason,
+            cause.to_string(),
+        ),
+    };
+    format!("{title} · {detail}")
+}
+
+pub fn curl_error(error: &solen_app::curl::CurlError) -> String {
+    use solen_app::curl::CurlError as E;
+    match error {
+        E::NotCurl => tr!(
+            "请输入 curl 命令",
+            "請輸入 curl 指令",
+            "Enter a cURL command."
+        )
+        .to_owned(),
+        E::Unclosed => tr!(
+            "命令不完整，请检查引号和续行符",
+            "指令不完整，請檢查引號和續行符號",
+            "Check the quotes and line breaks in the incomplete cURL command."
+        )
+        .to_owned(),
+        E::Shell(_) => tr!(
+            "仅支持 curl 参数，请移除 shell 语法",
+            "僅支援 curl 參數，請移除 shell 語法",
+            "Remove shell syntax and use literal cURL arguments."
+        )
+        .to_owned(),
+        E::MultipleCommands => tr!(
+            "一次只支持一条 curl 命令",
+            "一次僅支援一條 curl 指令",
+            "Paste one cURL command at a time."
+        )
+        .to_owned(),
+        E::NoUrl => tr!(
+            "命令中没有地址",
+            "指令中沒有網址",
+            "The cURL command needs a URL."
+        )
+        .to_owned(),
+        E::MultipleUrls => tr!(
+            "命令中有多个地址，一次只能下载一个",
+            "指令中有多個網址，一次只能下載一個",
+            "Use a single URL in the cURL command."
+        )
+        .to_owned(),
+        E::Glob => tr!(
+            "如需按原样下载包含 [ ] 或 { } 的地址，请加 -g",
+            "若要保留網址中的 [ ] 或 { }，請加上 -g",
+            "Add -g to use [ ] or { } literally in the URL."
+        )
+        .to_owned(),
+        E::BadUrl(url) => tr_format!(
+            "仅支持 HTTP 或 HTTPS 链接（{url}）",
+            "僅支援 HTTP 或 HTTPS 連結（{url}）",
+            "Use an HTTP or HTTPS URL ({url})."
+        ),
+        E::MissingValue(opt) => tr_format!(
+            "{opt} 后面缺少值",
+            "{opt} 後面缺少值",
+            "Missing value for {opt}."
+        ),
+        E::Method(method) => tr_format!(
+            "仅支持 GET 请求，命令的请求方法是 {method}",
+            "僅支援 GET 請求，指令的請求方法為 {method}",
+            "This command uses {method}. Only GET requests are supported."
+        ),
+        E::Data(opt) => tr_format!(
+            "{opt} 会发送请求体，仅支持不带请求体的 GET 请求",
+            "{opt} 會傳送請求本文，僅支援不含本文的 GET 請求",
+            "Remove {opt}. Only GET requests without a body are supported."
+        ),
+        E::CookieFile(path) => tr_format!(
+            "-b 指定了 Cookie 文件（{path}），请改为 名=值",
+            "-b 指定了 Cookie 檔案（{path}），請改用 名稱=值",
+            "Use -b name=value in place of a cookie file ({path})."
+        ),
+        E::FromFile(opt) => tr_format!(
+            "{opt} 需要读取文件，请把内容直接写入命令",
+            "{opt} 需要讀取檔案，請將內容直接寫入指令",
+            "Enter a value directly for {opt} without a file reference."
+        ),
+        E::NoPassword => tr!(
+            "-u 缺少密码，格式应为 用户名:密码",
+            "-u 缺少密碼，格式應為 使用者名稱:密碼",
+            "Enter both credentials as -u username:password."
+        )
+        .to_owned(),
+        E::UnknownOption(opt) => tr_format!(
+            "不支持参数 {opt}，请删除后重试",
+            "不支援參數 {opt}，請移除後再試",
+            "Remove the unsupported option {opt} and try again."
+        ),
+        E::HeaderFormat(opt) => tr_format!(
+            "{opt} 后面应为「名称: 值」",
+            "{opt} 後面應為「名稱: 值」",
+            "Use the format {opt} 'Name: value'."
+        ),
+        E::Header(detail) => tr_format!(
+            "请求头无效 · {detail}",
+            "請求標頭無效 · {detail}",
+            "Invalid header · {detail}"
+        ),
+        E::DuplicateHeader(name) => tr_format!(
+            "请只保留一条 {name} 请求头",
+            "請只保留一個 {name} 請求標頭",
+            "Keep only one {name} header."
+        ),
+        E::NotUtf8 => tr!(
+            "命令中有非 UTF-8 字符",
+            "指令中有非 UTF-8 字元",
+            "Use UTF-8 text for the command."
+        )
+        .to_owned(),
+        E::CrossOrigin { command, target } => tr_format!(
+            "命令的地址（{command}）与任务的地址（{target}）不同源",
+            "指令的網址（{command}）與任務的網址（{target}）不同源",
+            "The command origin ({command}) must match the task origin ({target})."
+        ),
+    }
+}

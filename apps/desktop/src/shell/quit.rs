@@ -83,9 +83,18 @@ impl Shell {
                 // 没有要等的任务时关窗即退出应用
                 self.ask(
                     Asked::App,
-                    "有任务的状态未能写入存储".to_owned(),
-                    format!("现在退出，这些任务下次打开时显示为已暂停。原因：{error}"),
-                    vec![("仍然退出", Choice::Leave)],
+                    tr!(
+                        "有任务的状态未能写入存储",
+                        "有任務的狀態未能寫入存儲",
+                        "Some task states could not be saved"
+                    )
+                    .to_owned(),
+                    tr_format!(
+                        "现在退出，这些任务下次打开时显示为已暂停。原因：{error}",
+                        "現在結束，這些任務下次開啟時顯示為已暫停。原因：{error}",
+                        "If you quit now, these tasks will appear paused next time. {error}"
+                    ),
+                    vec![(tr!("仍然退出", "仍然結束", "Quit anyway"), Choice::Leave)],
                     window,
                     cx,
                 );
@@ -116,8 +125,15 @@ impl Shell {
         let mut choices = Vec::new();
         let mut detail = Vec::new();
         if let Some(back) = back {
-            choices.push(("在后台继续", Choice::Background));
-            detail.push(format!("在后台继续时，{back}。"));
+            choices.push((
+                tr!("在后台继续", "在背景繼續", "Keep running in background"),
+                Choice::Background,
+            ));
+            detail.push(tr_format!(
+                "在后台继续时，{back}。",
+                "在背景繼續時，{back}。",
+                "While Solen runs in the background, {back}."
+            ));
             let pages = self
                 .tasks
                 .read(cx)
@@ -126,14 +142,42 @@ impl Shell {
                 .filter(|row| needs_window(row))
                 .count();
             if pages > 0 {
-                detail.push(format!("{pages} 个任务需要内置网页，窗口打开后才继续。"));
+                detail.push(tr_format!(
+                    "{pages} 个任务需要内置网页，窗口打开后才继续。",
+                    "{pages} 個任務需要內建網頁，視窗開啟後才繼續。",
+                    "Tasks that need an open window will resume when you return ({pages})."
+                ));
             }
         }
-        choices.push(("全部暂停并退出", Choice::Pause));
-        detail.push("暂停的任务下次打开后可以继续。".to_owned());
+        choices.push((
+            tr!("全部暂停并退出", "全部暫停並結束", "Pause all and quit"),
+            Choice::Pause,
+        ));
+        detail.push(
+            tr!(
+                "暂停的任务下次打开后可以继续。",
+                "暫停的任務下次開啟後可以繼續。",
+                "Resume paused tasks when you reopen Solen."
+            )
+            .to_owned(),
+        );
         if recording {
-            choices.push(("停止录制、写出后退出", Choice::StopRecordings));
-            detail.push("录制暂停期间的直播内容无法补录。".to_owned());
+            choices.push((
+                tr!(
+                    "停止录制、写出后退出",
+                    "停止錄製、輸出後結束",
+                    "Save recordings and quit"
+                ),
+                Choice::StopRecordings,
+            ));
+            detail.push(
+                tr!(
+                    "录制暂停期间的直播内容无法补录。",
+                    "錄製暫停期間的直播內容無法補錄。",
+                    "Live content missed while paused cannot be recovered."
+                )
+                .to_owned(),
+            );
         }
         let asked = match leave {
             Leave::App => Asked::App,
@@ -143,8 +187,12 @@ impl Shell {
         };
         self.ask(
             asked,
-            format!("还有 {busy} 个任务未停止"),
-            detail.concat(),
+            tr_format!(
+                "还有 {busy} 个任务未停止",
+                "還有 {busy} 個任務未停止",
+                "Still active · {busy}"
+            ),
+            detail.join(tr!("", "", " ")),
             choices,
             window,
             cx,
@@ -268,9 +316,12 @@ impl Shell {
                     .flex_col()
                     .gap(px(10.))
                     .children(choices)
-                    .child(Button::new("leave-cancel", "取消", Kind::Text).on_click(
-                        cx.listener(|this, _, window, cx| this.cancel_leaving(window, cx)),
-                    )),
+                    .child(
+                        Button::new("leave-cancel", tr!("取消", "取消", "Cancel"), Kind::Text)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cancel_leaving(window, cx)),
+                            ),
+                    ),
             );
         Some(
             div()

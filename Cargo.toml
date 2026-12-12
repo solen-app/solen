@@ -48,6 +48,8 @@ gpui-kit = "=0.9.1"
 gtk = "0.18"
 # 下载与转封装。HLS、DASH 与 FFmpeg 绑定的配套版本由核心锁定。
 hs-m3u8-core = "0.3.0"
+sys-locale = "0.3.2"
+icu_locale_core = { version = "2.4.0", features = ["alloc"] }
 # 比较路径时统一 Unicode 写法（NFC）
 icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 # 桌面界面的事件时刻按本地时区显示

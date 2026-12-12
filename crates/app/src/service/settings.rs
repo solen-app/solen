@@ -17,6 +17,7 @@ pub enum Setting {
     Folder(PathBuf),
     Proxy(Proxy),
     Theme(Theme),
+    Language(Option<crate::Language>),
     Seeding(Seeding),
     UploadLimit(Option<NonZeroU32>),
     CheckUpdates(bool),
@@ -56,6 +57,7 @@ impl Setting {
         match self {
             Setting::Folder(folder) => store::set_folder(tx, folder),
             Setting::Proxy(proxy) => store::set_proxy(tx, proxy),
+            Setting::Language(language) => store::set_language(tx, *language),
             Setting::Theme(theme) => store::set_theme(tx, *theme),
             Setting::Seeding(seeding) => store::set_seeding(tx, *seeding),
             Setting::UploadLimit(limit) => store::set_upload_limit(tx, *limit),
@@ -103,6 +105,7 @@ impl Shared {
                 // 用到时读存储里的，或在上面生效了
                 Setting::Folder(_)
                 | Setting::Theme(_)
+                | Setting::Language(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebPreference(_)
                 | Setting::ConfirmBeforeStart(_)

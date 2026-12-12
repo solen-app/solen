@@ -33,9 +33,13 @@ pub struct Listing {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub name_i18n: crate::Translations,
+    #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub description_i18n: crate::Translations,
     pub ops: Vec<Op>,
     pub runtimes: Vec<RuntimeKind>,
     #[serde(default)]
@@ -95,6 +99,8 @@ pub struct History {
     pub channel: String,
     pub published_at: i64,
     pub summary: String,
+    #[serde(default)]
+    pub summary_i18n: crate::Translations,
 }
 
 impl Index {

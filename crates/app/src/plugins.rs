@@ -195,10 +195,12 @@ pub struct PluginInfo {
     pub id: String,
     /// 清单的名字；还没装上时为索引里的，索引里也没有时为编号
     pub name: String,
+    pub name_i18n: solen_plugin::Translations,
     /// 清单里的作者；还没装上或未声明时为 None
     pub author: Option<String>,
     /// 清单里的一句说明；还没装上或未声明时为 None
     pub description: Option<String>,
+    pub description_i18n: solen_plugin::Translations,
     /// 在用的版本；还没装上时为 None
     pub version: Option<String>,
     /// 从哪装的；这次运行里第一次装、还没装上（在装或没装成，还没记进存储）时为 None
@@ -250,9 +252,11 @@ pub struct PluginUrlMatch {
 pub struct Inspection {
     pub id: String,
     pub name: String,
+    pub name_i18n: solen_plugin::Translations,
     pub version: String,
     pub author: Option<String>,
     pub description: Option<String>,
+    pub description_i18n: solen_plugin::Translations,
     pub source: PluginSource,
     pub commit: Option<String>,
     pub ops: Vec<Op>,
@@ -273,6 +277,7 @@ pub struct Inspection {
 pub struct PluginOffer {
     pub id: String,
     pub name: String,
+    pub name_i18n: solen_plugin::Translations,
     /// 要装的版本；坏了要重装的为在用的
     pub version: Option<String>,
     /// 来自哪个插件仓库；从 GitHub、本地目录装的为 None

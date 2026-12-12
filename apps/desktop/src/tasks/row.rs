@@ -142,13 +142,17 @@ impl Row {
             &mut signals,
             at,
             Level::Info,
-            format!("新建 · 保存为 {file_name}"),
+            tr_format!(
+                "新建 · 保存为 {file_name}",
+                "新建 · 儲存為 {file_name}",
+                "Added · Saving as {file_name}"
+            ),
         );
         // 打开应用时就已失败的：完整的错误只在存储里，补进信号
         if let Status::Failed(failure) = &task.status {
             signals::push(
                 &mut signals,
-                "上次".to_owned(),
+                tr!("上次", "上次", "Previous").to_owned(),
                 Level::Error,
                 failure.message.clone(),
             );
@@ -547,14 +551,14 @@ pub fn saved_as(spec: &TaskSpec) -> &'static str {
     match &spec.kind {
         Kind::Hls(hls) => match hls.output {
             OutputSpec::Mp4(_) => "MP4",
-            OutputSpec::Hls(_) => "本地 HLS",
-            OutputSpec::Both { .. } => "MP4 与本地 HLS",
+            OutputSpec::Hls(_) => tr!("本地 HLS", "本地 HLS", "Local HLS"),
+            OutputSpec::Both { .. } => tr!("MP4 与本地 HLS", "MP4 與本地 HLS", "MP4 and local HLS"),
         },
-        Kind::Pending(_) => "待确定",
-        Kind::File(_) => "文件",
+        Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
+        Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
-        Kind::Cloud(_) => "PikPak 云离线",
-        Kind::Web(_) => "网页视频",
+        Kind::Cloud(_) => tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download"),
+        Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
     }
 }
 
