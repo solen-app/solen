@@ -8,6 +8,7 @@ mod data_dir;
 mod diagnosis;
 mod error;
 mod failure;
+mod file;
 pub mod intake;
 mod legacy;
 mod naming;
