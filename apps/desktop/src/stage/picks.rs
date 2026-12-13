@@ -48,7 +48,7 @@ impl Picks {
     /// 网页视频为排在第一的画质，流为第一条探测成功的，种子为全部文件。
     pub fn new(offer: &Offer, since: u64, folder: PathBuf) -> Picks {
         let tier = match offer {
-            Offer::Quality { probe, .. } => probe
+            Offer::Quality(probe) => probe
                 .master
                 .as_ref()
                 .map_or(0, |master| master.selected.variant.index),
@@ -94,7 +94,7 @@ impl Picks {
             Pick::Tier(tier) if tier < tiers(offer) => {
                 self.tier = tier;
                 // 换了变体、音频组跟着换了时回到来源默认的音频
-                if let Offer::Quality { probe, .. } = offer
+                if let Offer::Quality(probe) = offer
                     && let Some(master) = &probe.master
                     && let Some(audio) = self.audio
                     && Some(&master.audio[audio].group)
@@ -104,7 +104,7 @@ impl Picks {
                 }
             }
             Pick::Audio(audio) => {
-                if let Offer::Quality { probe, .. } = offer
+                if let Offer::Quality(probe) = offer
                     && let Some(master) = &probe.master
                     && audio < master.audio.len()
                 {
@@ -143,7 +143,7 @@ impl Picks {
     pub fn answer(&self, offer: &Offer) -> Result<Answer, &'static str> {
         let folder = self.folder.clone();
         Ok(match offer {
-            Offer::Quality { probe, .. } => Answer::Hls {
+            Offer::Quality(probe) => Answer::Hls {
                 preference: self.preference(probe)?,
                 output: self.output,
                 audio_only: self.audio_only,
@@ -201,7 +201,7 @@ impl Picks {
 /// `offer` 里可选的档数（[`Pick::Tier`] 的上限）。
 fn tiers(offer: &Offer) -> usize {
     match offer {
-        Offer::Quality { probe, .. } => probe.master.as_ref().map_or(0, |m| m.variants.len()),
+        Offer::Quality(probe) => probe.master.as_ref().map_or(0, |m| m.variants.len()),
         Offer::WebQuality(resolved) => resolved.choices.len(),
         Offer::Streams(streams) => streams.len(),
         Offer::Files { .. }

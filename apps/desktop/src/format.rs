@@ -57,13 +57,42 @@ pub fn source(url: &hs_m3u8_core::Url) -> String {
     }
 }
 
-/// 流媒体任务或播放列表地址的种类标识（`.mpd` 为 `DASH`，其余为 `HLS`）。
-pub fn stream_kind(url: &hs_m3u8_core::Url) -> &'static str {
-    let is_dash = url
+/// 从流媒体地址可辨认的清单种类；无法仅凭地址确认时为 [`StreamKind::Generic`]，避免把无 `.mpd` 扩展名的
+/// DASH 误标为 HLS。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Dash,
+    Hls,
+    Generic,
+}
+
+impl StreamKind {
+    /// 列表、详情与流选项中的简短种类标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamKind::Dash => "DASH",
+            StreamKind::Hls => "HLS",
+            StreamKind::Generic => tr!("视频流", "影音串流", "Stream"),
+        }
+    }
+}
+
+/// 由流媒体地址判断清单种类（`.mpd` 或含 `format=mpd` 为 DASH，`.m3u8` 或含 `format=m3u8` 为 HLS，其余为通用流媒体）。
+pub fn stream_kind(url: &hs_m3u8_core::Url) -> StreamKind {
+    let Some(last) = url
         .path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
-        .is_some_and(|last| last.to_ascii_lowercase().ends_with(".mpd"));
-    if is_dash { "DASH" } else { "HLS" }
+    else {
+        return StreamKind::Generic;
+    };
+    let lower = last.to_ascii_lowercase();
+    if lower.ends_with(".mpd") || lower.contains("format=mpd") {
+        StreamKind::Dash
+    } else if lower.ends_with(".m3u8") || lower.contains("format=m3u8") {
+        StreamKind::Hls
+    } else {
+        StreamKind::Generic
+    }
 }
 
 /// 字节数：1000 进制，保留一位小数（`812 B`、`1.9 GB`）；四舍五入后到 1000 的进到下一级。
@@ -773,6 +802,35 @@ mod tests {
         assert_eq!(
             variant_codec(&make(1920, 1080, None, None, &["vp09.00.41.08"])),
             Some("VP9")
+        );
+    }
+
+    #[test]
+    fn stream_kind_detects_mpd_ams_manifest_m3u8_and_avoids_guessing_hls() {
+        let parse = |s: &str| hs_m3u8_core::Url::parse(s).unwrap();
+        assert_eq!(
+            stream_kind(&parse("https://a.example/v/manifest.mpd?t=1")),
+            StreamKind::Dash
+        );
+        assert_eq!(
+            stream_kind(&parse(
+                "https://a.example/video.ism/manifest(format=mpd-time-csf)"
+            )),
+            StreamKind::Dash
+        );
+        assert_eq!(
+            stream_kind(&parse("https://a.example/v/master.m3u8")),
+            StreamKind::Hls
+        );
+        assert_eq!(
+            stream_kind(&parse(
+                "https://a.example/video.ism/manifest(format=m3u8-cmaf)"
+            )),
+            StreamKind::Hls
+        );
+        assert_eq!(
+            stream_kind(&parse("https://a.example/live/12345")),
+            StreamKind::Generic
         );
     }
 }

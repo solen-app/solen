@@ -56,11 +56,13 @@ pub fn title_of(url: &Url) -> String {
         s.to_owned()
     };
     let last = segments.last().map(|s| stem(s)).unwrap_or_default();
-    let name = if GENERIC.contains(&last.to_ascii_lowercase().as_str()) && segments.len() >= 2 {
-        segments[segments.len() - 2].clone()
-    } else {
-        last
-    };
+    let generic_base = last.split_once('(').map_or(last.as_str(), |(head, _)| head);
+    let name =
+        if GENERIC.contains(&generic_base.to_ascii_lowercase().as_str()) && segments.len() >= 2 {
+            segments[segments.len() - 2].clone()
+        } else {
+            last
+        };
     let clean = clean_title(&name);
     if clean.is_empty() {
         url.host_str().unwrap_or("视频").to_owned()
@@ -494,6 +496,11 @@ mod tests {
         assert_eq!(title("https://a.example/v/keynote.m3u8?t=1"), "keynote");
         assert_eq!(title("https://a.example/v/Keynote.M3U8"), "Keynote");
         assert_eq!(title("https://a.example/coast/ep3/master.m3u8"), "ep3");
+        assert_eq!(title("https://a.example/coast/ep3/manifest.mpd"), "ep3");
+        assert_eq!(
+            title("https://a.example/video.ism/manifest(format=mpd-time-csf)"),
+            "video.ism"
+        );
         assert_eq!(title("https://a.example/a:b.m3u8"), "a_b");
         assert_eq!(title("https://a.example/影片/index.m3u8"), "影片");
         assert_eq!(title("https://a.example/%E5%BD%B1%E7%89%87.m3u8"), "影片");

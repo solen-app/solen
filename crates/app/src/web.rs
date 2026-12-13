@@ -165,21 +165,14 @@ impl Choice {
     }
 }
 
-/// 网页视频画质候选与画质硬上限的匹配结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitMatch {
-    /// 未设上限、没有带分辨率的视频候选，或只有纯音频候选。
-    Unbounded,
-    /// 存在不高于上限的视频候选，值为 `choices` 中最优（最高合规）项的下标。
-    Within(usize),
-    /// 标明了分辨率的视频候选全部高于上限（值为上限像素）。
-    Exceeded(u32),
-}
-
-/// 按画质硬上限检查 `choices`（已按清晰度降序排好，末尾可为只要音频）。
-pub fn match_limit(choices: &[Choice], max_height: Option<NonZeroU32>) -> LimitMatch {
+/// 按画质上限从 `choices`（已按清晰度降序排好，末尾可为只要音频）中选出默认推荐下标（规则同核心
+/// `VariantPreference`）：
+/// - 未设上限或没有标明分辨率的视频候选时取首项（`0`）；
+/// - 存在短边 `<= max_height` 的视频候选时取其中短边最大的（同短边取下标更小者）；
+/// - 标明分辨率的视频候选全部高于上限时，自动回退取短边最小的（最接近上限的最低档，同短边取下标更小者）。
+pub fn pick_preferred(choices: &[Choice], max_height: Option<NonZeroU32>) -> usize {
     let Some(limit) = max_height.map(NonZeroU32::get) else {
-        return LimitMatch::Unbounded;
+        return 0;
     };
     let with_res: Vec<(usize, u32)> = choices
         .iter()
@@ -188,16 +181,20 @@ pub fn match_limit(choices: &[Choice], max_height: Option<NonZeroU32>) -> LimitM
         .filter_map(|(index, choice)| choice.short_side().map(|side| (index, side)))
         .collect();
     if with_res.is_empty() {
-        return LimitMatch::Unbounded;
+        return 0;
     }
-    match with_res
-        .into_iter()
+    if let Some((index, _)) = with_res
+        .iter()
+        .copied()
         .filter(|&(_, side)| side <= limit)
         .max_by(|(i1, s1), (i2, s2)| s1.cmp(s2).then_with(|| i2.cmp(i1)))
     {
-        Some((index, _)) => LimitMatch::Within(index),
-        None => LimitMatch::Exceeded(limit),
+        return index;
     }
+    with_res
+        .into_iter()
+        .min_by(|(i1, s1), (i2, s2)| s1.cmp(s2).then_with(|| i1.cmp(i2)))
+        .map_or(0, |(index, _)| index)
 }
 
 /// 画质的取向。
@@ -839,25 +836,22 @@ mod tests {
         );
     }
 
-    /// 画质上限按短边判断（含竖屏），超限时返回 Exceeded；无独立音频时从混流合成 M4A 音频提取选项。
+    /// 画质上限按短边判断（含竖屏），超限时自动回退到最接近上限的最低档；无独立音频时从混流合成 M4A 音频提取选项。
     #[test]
     fn limit_uses_short_side_and_muxed_video_offers_lossless_audio_extraction() {
         let mut portrait = format("v1080", Some("avc1"), Some("mp4a.40.2"), Some(1920), 4000.0);
         portrait.width = Some(1080);
-        let found = choices(&info(vec![portrait]), Preference::Compatible);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].short_side(), Some(1080));
-        assert_eq!(found[1].video, None);
-        assert_eq!(found[1].container, Container::Mp4);
-        assert_eq!(found[1].ext, "m4a");
-        assert_eq!(
-            match_limit(&found, NonZeroU32::new(1080)),
-            LimitMatch::Within(0)
-        );
-        assert_eq!(
-            match_limit(&found, NonZeroU32::new(720)),
-            LimitMatch::Exceeded(720)
-        );
+        let uhd = format("v2160", Some("avc1"), Some("mp4a.40.2"), Some(2160), 8000.0);
+        let found = choices(&info(vec![uhd, portrait]), Preference::Compatible);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].short_side(), Some(2160));
+        assert_eq!(found[1].short_side(), Some(1080));
+        assert_eq!(found[2].video, None);
+        assert_eq!(found[2].container, Container::Mp4);
+        assert_eq!(found[2].ext, "m4a");
+        assert_eq!(pick_preferred(&found, NonZeroU32::new(1080)), 1);
+        // 全部超限时自动选短边最小的最低档（1080p，下标 1，而非 2160p）
+        assert_eq!(pick_preferred(&found, NonZeroU32::new(720)), 1);
         // 混合竖屏（720×1280，短边 720）与未知宽 1080p 时，上限 1080 应选短边更大的 1080p 而非 720p
         let mut portrait_720 = format("p720", Some("avc1"), Some("mp4a.40.2"), Some(1280), 2000.0);
         portrait_720.width = Some(720);
@@ -866,10 +860,9 @@ mod tests {
             &info(vec![portrait_720, unknown_w_1080]),
             Preference::Compatible,
         );
-        assert_eq!(
-            match_limit(&mixed, NonZeroU32::new(1080)),
-            LimitMatch::Within(1)
-        );
+        assert_eq!(pick_preferred(&mixed, NonZeroU32::new(1080)), 1);
+        // 全部超限（上限 480）时选短边最小的 720p（下标 0）
+        assert_eq!(pick_preferred(&mixed, NonZeroU32::new(480)), 0);
     }
 
     /// 画质优先下的纯音频选项优先高码率（如 Opus）；兼容优先选 AAC（M4A）。

@@ -6,7 +6,7 @@ use solen_app::web::{AudioCodec, Choice, Container, VideoCodec};
 use solen_app::{Ask, OutputKind, Resolved};
 
 use super::choose::{self, Chip, Choosing, Group, GroupBody, Item, Options};
-use super::{Act, Around, Big, DISCARD, DiscAt, Note, Pick, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, DiscAt, Pick, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -14,14 +14,8 @@ use crate::tasks::Row;
 const OUTER_RING: f32 = 1.27;
 const INNER_RING: f32 = 0.6;
 
-/// HLS / DASH 的选清晰度：`probe` 有主播放列表（两档以上或所有候选超过画质上限时停下来选）。
-pub(super) fn hls(
-    row: &Row,
-    probe: &Probe,
-    exceeded_limit: Option<u32>,
-    picks: &Picks,
-    around: &Around<'_>,
-) -> Scene {
+/// HLS / DASH 的选清晰度：`probe` 有主播放列表（两档以上）。
+pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) -> Scene {
     let master = probe.master.as_ref().expect("停下选清晰度时必有主播放列表");
     let duration = format::probe_duration(probe);
     // 高分辨率在前，同分辨率按码率降序
@@ -166,13 +160,6 @@ pub(super) fn hls(
             ])
             .collect(),
     );
-    if let Some(limit) = exceeded_limit {
-        scene.notes.push(Note::warn(tr_format!(
-            "所有画质都高于设定的上限（{limit}p），请改选一档或选择仅音频",
-            "所有畫質都高於設定的上限（{limit}p），請改選一檔或選擇僅音訊",
-            "All options exceed your {limit}p limit. Choose a quality manually or select Audio only."
-        )));
-    }
     scene.disc = DiscAt::Stage { scale };
     scene
 }
@@ -208,7 +195,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
         .collect();
     let option = &resolved.choices[picks.tier];
     let tier = web_tier(option);
-    let mut scene = choose::waiting(
+    choose::waiting(
         Readout {
             state: tr!("选择画质", "選擇畫質", "Choose quality").into(),
             tone: tone(),
@@ -242,15 +229,7 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
                 },
             ])
             .collect(),
-    );
-    if let Some(limit) = resolved.exceeded_limit {
-        scene.notes.push(Note::warn(tr_format!(
-            "所有画质都高于设定的上限（{limit}p），请改选一档或选择音频",
-            "所有畫質都高於設定的上限（{limit}p），請改選一檔或選擇音訊",
-            "All options exceed your {limit}p limit. Choose a quality manually or select Audio."
-        )));
-    }
-    scene
+    )
 }
 
 /// 「输出」一组：MP4、本地 HLS、两者、仅音频 (M4A)。

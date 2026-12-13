@@ -476,8 +476,30 @@ fn quality_limit_and_audio_only_work_over_ws() {
         tokio::spawn(async move { axum::serve(listener, router).await });
 
         let mut client = rig.client().await;
+        // 设定画质上限 720p 且不开启确认：全部候选高于上限时自动选最低档（1080p）直接完成
         client
             .call("settings.set", json!({ "maxHeight": 720 }))
+            .await
+            .unwrap();
+        let auto_pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{address}/master.m3u8") }),
+            )
+            .await
+            .unwrap();
+        let auto_id = auto_pasted["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == auto_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 开启开始前确认：停在 quality 且 selectedVariant 指向最接近上限的最低档（0 = 1080p）
+        client
+            .call("settings.set", json!({ "confirmBeforeStart": true }))
             .await
             .unwrap();
         let pasted = client
@@ -489,11 +511,14 @@ fn quality_limit_and_audio_only_work_over_ws() {
             .unwrap();
         let id = pasted["lines"][0]["id"].as_i64().unwrap();
         let asked = client
-            .until(|method, params| method == "task.stage" && params["stage"]["kind"] == "asking")
+            .until(|method, params| {
+                method == "task.stage"
+                    && params["id"] == id
+                    && params["stage"]["kind"] == "asking"
+            })
             .await;
         assert_eq!(asked["stage"]["offer"]["kind"], "quality");
-        assert_eq!(asked["stage"]["offer"]["exceededLimit"], 720);
-        assert!(asked["stage"]["offer"]["hls"]["selectedVariant"].is_u64());
+        assert_eq!(asked["stage"]["offer"]["hls"]["selectedVariant"], 0);
 
         // 只要音频禁止搭配本地 HLS 输出
         assert_eq!(
@@ -514,7 +539,11 @@ fn quality_limit_and_audio_only_work_over_ws() {
             .await
             .unwrap();
         client
-            .until(|method, params| method == "task.ended" && params["status"]["kind"] == "done")
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == id
+                    && params["status"]["kind"] == "done"
+            })
             .await;
         let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
         assert_eq!(got["task"]["audioOnly"], true);

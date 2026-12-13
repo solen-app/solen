@@ -1225,7 +1225,7 @@ fn title(row: &Row, layout: Layout) -> Div {
     let spec = &row.task.spec;
     let kind = match &spec.kind {
         solen_app::Kind::Pending(_) => None,
-        solen_app::Kind::Hls(_) => Some(format::stream_kind(&spec.url)),
+        solen_app::Kind::Hls(_) => Some(format::stream_kind(&spec.url).label()),
         solen_app::Kind::File(_) => Some(tr!("文件", "檔案", "File")),
         solen_app::Kind::Torrent(_) => Some("BT"),
         solen_app::Kind::Cloud(_) => Some(tr!(

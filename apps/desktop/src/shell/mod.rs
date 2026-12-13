@@ -913,8 +913,7 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
     let taken = match url.scheme() {
         "magnet" => url.query_pairs().any(|(name, _)| name == "xt"),
         "http" | "https" => {
-            let path = url.path().to_ascii_lowercase();
-            path.ends_with(".m3u8") || path.ends_with(".mpd") || claimed(&url)
+            crate::format::stream_kind(&url) != crate::format::StreamKind::Generic || claimed(&url)
         }
         _ => false,
     };
@@ -1033,6 +1032,13 @@ mod tests {
         let only_video = |url: &Url| url.host_str() == Some("video.example");
         assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
         assert!(clipboard_link("https://a.example/v/manifest.mpd?t=1", none).is_some());
+        assert!(
+            clipboard_link(
+                "https://a.example/video.ism/manifest(format=mpd-time-csf)",
+                none
+            )
+            .is_some()
+        );
         assert!(clipboard_link("https://a.example/v/STREAM.MPD", none).is_some());
         assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
         assert!(

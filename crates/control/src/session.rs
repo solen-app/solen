@@ -655,9 +655,9 @@ fn tracks(
     audio: Option<usize>,
 ) -> Result<Tracks, Fault> {
     let probe: Box<Probe> = match handle.stage(id)? {
-        Some(Stage::Asking(
-            Offer::Quality { probe, .. } | Offer::Confirm(Recognized::Hls(probe)),
-        )) => probe,
+        Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
+            probe
+        }
         _ if variant.is_none() && audio.is_none() => return Ok(Tracks::default()),
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };

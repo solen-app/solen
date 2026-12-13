@@ -204,9 +204,9 @@ impl SettingsView {
         row(
             tr!("画质上限", "畫質上限", "Quality limit"),
             Some(tr!(
-                "按分辨率短边限制，所有候选均超过上限时停下等待改选",
-                "依解析度短邊限制，所有候選均超過上限時停下等待改選",
-                "Limits by shorter dimension. Tasks wait for manual selection when all options exceed the limit."
+                "按分辨率短边限制，所有候选均高于上限时自动选最低档",
+                "按解析度短邊限制，所有候選均高於上限時自動選最低檔",
+                "Limits by the shorter video edge. If all options exceed the limit, selects the lowest quality automatically."
             )),
             self.flow_choices(Line::MaxHeight, chips),
         )

@@ -124,12 +124,22 @@ def resolve(ctx, req):
         full = urllib.parse.urljoin(url, src)
         path_part = urllib.parse.urlparse(full).path
         ext = path_part.rsplit(".", 1)[-1] if "." in path_part else "bin"
-        formats.append({
-            "id": str(idx),
-            "url": full,
-            "protocol": "http",
-            "ext": ext,
-        })
+        if ext == "m3u8":
+            formats.append({
+                "id": str(idx),
+                "url": full,
+                "protocol": "hls",
+                "ext": "m4a",
+                "video": "none",
+                "audio": "mp4a.40.2",
+            })
+        else:
+            formats.append({
+                "id": str(idx),
+                "url": full,
+                "protocol": "http",
+                "ext": ext,
+            })
     return {
         "media": {
             "id": "page-1",
@@ -967,6 +977,202 @@ fn single_muxed_web_format_extracts_audio_only_to_m4a() {
     assert!(finished.duration.is_some());
     let out = folder.join("两路.m4a");
     let bytes = std::fs::read(&out).unwrap();
+    assert!(bytes.windows(4).any(|w| w == b"soun"));
+    assert!(!bytes.windows(4).any(|w| w == b"vide"));
+}
+
+/// 升级前遗留的纯音频 HLS 网页任务（`media.hsdl/job.json` 记着 `audio_only = false` 且已有已完成分片）
+/// 续传时不触发 `TracksMismatch`，直接复用已下载分片完成。
+#[test]
+fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
+    use axum::http::header;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    use tokio::sync::Notify;
+
+    let dir = test_dir("legacy-hls-audio-resume");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let audio_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/fmp4_a/audio");
+    let init = std::fs::read(audio_dir.join("init.mp4")).unwrap();
+    let seg0 = std::fs::read(audio_dir.join("seg0.m4s")).unwrap();
+    let seg1 = std::fs::read(audio_dir.join("seg1.m4s")).unwrap();
+    let seg2 = std::fs::read(audio_dir.join("seg2.m4s")).unwrap();
+    let done_hits = Arc::new(AtomicUsize::new(0));
+    let gate_arrived = Arc::new(Notify::new());
+    let gate_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_open = Arc::new(Notify::new());
+
+    let base = runtime.block_on(async {
+        let hits0 = done_hits.clone();
+        let hits1 = done_hits.clone();
+        let arrived = gate_arrived.clone();
+        let release = gate_release.clone();
+        let open = gate_open.clone();
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+            #EXT-X-MAP:URI=\"init.mp4\"\n\
+            #EXTINF:1,\nseg0.m4s\n#EXTINF:1,\nseg1.m4s\n#EXTINF:1,\nseg2.m4s\n#EXT-X-ENDLIST\n";
+        let app = axum::Router::new()
+            .route(
+                "/page",
+                get(|| async {
+                    Html(
+                        "<html><head><title>两路</title></head><body><video>\
+                         <source src=\"/audio.m3u8\" type=\"application/vnd.apple.mpegurl\">\
+                         </video></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/audio.m3u8",
+                get(move || async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        playlist,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/init.mp4",
+                get(move || {
+                    let init = init.clone();
+                    async move { init.into_response() }
+                }),
+            )
+            .route(
+                "/seg0.m4s",
+                get(move || {
+                    let seg0 = seg0.clone();
+                    let hits = hits0.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        seg0.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/seg1.m4s",
+                get(move || {
+                    let seg1 = seg1.clone();
+                    let hits = hits1.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        seg1.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/seg2.m4s",
+                get(move || {
+                    let seg2 = seg2.clone();
+                    let arrived = arrived.clone();
+                    let release = release.clone();
+                    let open = open.clone();
+                    async move {
+                        arrived.notify_one();
+                        while !release.load(Ordering::SeqCst) {
+                            open.notified().await;
+                        }
+                        seg2.into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+
+    let folder = dir.join("out");
+    let work_dir = folder.join("两路.m4a.hsdl");
+    let media_dir = work_dir.join("media.hsdl");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 先以 v0.6.1 的方式（audio_only = false）下载 seg0 并在 seg1 阻塞时取消，留下带已完成分片的旧 job.json
+    runtime.block_on(async {
+        let engine = hs_m3u8_core::Engine::new(NonZeroUsize::new(4).unwrap());
+        let source = hs_m3u8_core::Source::new(base.join("audio.m3u8").unwrap());
+        let mut output = hs_m3u8_core::OutputOptions::new(hs_m3u8_core::Target::File(
+            hs_m3u8_core::MergedFile {
+                path: work_dir.join("media.m4a"),
+                container: hs_m3u8_core::remux::Container::Mp4,
+            },
+        ));
+        output.work_dir = Some(media_dir.clone());
+        let mut req = hs_m3u8_core::JobRequest::new(source, output);
+        req.audio_only = false;
+        let job = engine.start(req).unwrap();
+        let control = job.control();
+        let mut progress = control.progress();
+        // 等待 seg0、seg1 落盘且 seg2 请求已到达门控
+        gate_arrived.notified().await;
+        while progress.borrow().segments.done < 2 {
+            progress.changed().await.unwrap();
+        }
+        control.cancel();
+        let res = job.wait().await;
+        assert!(
+            matches!(res, Err(hs_m3u8_core::Error::Cancelled)),
+            "{res:?}"
+        );
+    });
+    assert!(media_dir.join("job.json").is_file());
+    assert_eq!(done_hits.load(Ordering::SeqCst), 2);
+
+    // 放行 seg2 并清零计数；把已暂停的旧版纯音频 HLS 网页任务写入 store（指向上述 work_dir）并 resume
+    done_hits.store(0, Ordering::SeqCst);
+    gate_release.store(true, Ordering::SeqCst);
+    gate_open.notify_waiters();
+
+    let out = folder.join("两路.m4a");
+    let audio_key = FormatKey {
+        id: "0".to_owned(),
+        ext: Some("m4a".to_owned()),
+        video: Track::Absent,
+        audio: Track::Codec("mp4a.40.2".to_owned()),
+        height: None,
+        language: None,
+        size: None,
+    };
+    let spec = crate::TaskSpec {
+        title: "两路.m4a".to_owned(),
+        url: base.join("page").unwrap(),
+        headers: Vec::new(),
+        kind: crate::Kind::Web(crate::WebSpec {
+            plugin: TEST_PLUGIN.to_owned(),
+            extractor: "HTML5MediaEmbed".to_owned(),
+            video_id: "page-1".to_owned(),
+            video: None,
+            audio: Some(audio_key),
+            container: Container::Mp4,
+            path: out.clone(),
+        }),
+    };
+    let id = service
+        .handle
+        .shared
+        .write(|tx| {
+            let pending = NewPending {
+                title: &spec.title,
+                url: &spec.url,
+                headers: &spec.headers,
+                folder: &folder,
+                torrent: None,
+            };
+            let id = store::insert_pending(tx, &pending, 1)?;
+            store::settle(tx, id, &spec, Some(&work_dir), None)?;
+            store::set_status(tx, id, &Status::Paused)?;
+            Ok(id)
+        })
+        .unwrap();
+    service.resume(id).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    // 续传时核心最多重取 1 片核对内容一致性，不重下全部已完成分片，且不报 TracksMismatch
+    assert_eq!(done_hits.load(Ordering::SeqCst), 1);
+    let bytes = std::fs::read(&out).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
     assert!(bytes.windows(4).any(|w| w == b"soun"));
     assert!(!bytes.windows(4).any(|w| w == b"vide"));
 }

@@ -1178,18 +1178,7 @@ fn step_text(step: &Step) -> String {
 /// 等用户的任务在等什么；可选项还在时写出有几个可选的。
 fn asking(ask: Ask, offer: Option<&Offer>) -> String {
     match (ask, offer) {
-        (
-            Ask::Quality,
-            Some(Offer::Quality {
-                exceeded_limit: Some(limit),
-                ..
-            }),
-        ) => tr_format!(
-            "画质超过上限 {limit}p，请改选",
-            "畫質超過上限 {limit}p，請改選",
-            "Exceeds {limit}p limit · Choose manually"
-        ),
-        (Ask::Quality, Some(Offer::Quality { probe, .. })) => {
+        (Ask::Quality, Some(Offer::Quality(probe))) => {
             let count = probe
                 .master
                 .as_ref()
@@ -1198,14 +1187,6 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
                 "找到 {count} 档清晰度",
                 "找到 {count} 檔解析度",
                 "Quality options · {count}"
-            )
-        }
-        (Ask::Quality, Some(Offer::WebQuality(resolved))) if resolved.exceeded_limit.is_some() => {
-            let limit = resolved.exceeded_limit.unwrap_or(0);
-            tr_format!(
-                "画质超过上限 {limit}p，请改选",
-                "畫質超過上限 {limit}p，請改選",
-                "Exceeds {limit}p limit · Choose manually"
             )
         }
         (Ask::Quality, Some(Offer::WebQuality(resolved))) => {
@@ -1308,7 +1289,7 @@ fn pasted_ago(seconds: i64) -> String {
 fn kind(row: &Row) -> String {
     match &row.task.spec.kind {
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
-        Kind::Hls(_) => format::stream_kind(&row.task.spec.url),
+        Kind::Hls(_) => format::stream_kind(&row.task.spec.url).label(),
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud download"),

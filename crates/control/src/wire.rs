@@ -194,13 +194,9 @@ fn install(progress: InstallProgress) -> Value {
 /// 停下等用户时的可选项；`kind` 与 `tasks.choose` 的 `answer` 怎么对应见 README.md。
 fn offer(offer: &Offer) -> Value {
     match offer {
-        Offer::Quality {
-            probe,
-            exceeded_limit,
-        } => json!({
+        Offer::Quality(probe) => json!({
             "kind": "quality",
             "hls": self::probe(probe),
-            "exceededLimit": exceeded_limit,
         }),
         Offer::WebQuality(resolved) => json!({
             "kind": "web-quality",
@@ -212,7 +208,6 @@ fn offer(offer: &Offer) -> Value {
                 .map(millis),
             "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
             "preferred": resolved.preferred,
-            "exceededLimit": resolved.exceeded_limit,
         }),
         Offer::Files { info, pikpak } => json!({
             "kind": "files",

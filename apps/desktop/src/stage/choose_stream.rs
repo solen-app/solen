@@ -119,7 +119,7 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
 /// 一条流右侧的格式标签（如 `HLS`、`MP4`、`WebM`）。
 fn stream_tag(stream: &StreamOption) -> Option<String> {
     match &stream.probed {
-        Ok(StreamMedia::Hls(_)) => Some(format::stream_kind(&stream.url).to_owned()),
+        Ok(StreamMedia::Hls(_)) => Some(format::stream_kind(&stream.url).label().to_owned()),
         Ok(StreamMedia::File(info)) => Some(file_format_tag(info)),
         Err(_) => guess_url_tag(&stream.url).map(str::to_owned),
     }
@@ -150,6 +150,11 @@ fn file_format_tag(info: &FileInfo) -> String {
 }
 
 fn guess_url_tag(url: &Url) -> Option<&'static str> {
+    match format::stream_kind(url) {
+        format::StreamKind::Dash => return Some("DASH"),
+        format::StreamKind::Hls => return Some("HLS"),
+        format::StreamKind::Generic => {}
+    }
     let last = url
         .path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))?;

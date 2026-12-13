@@ -940,7 +940,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
         let (service, mut events) = service(&store);
         let id = paste(&rt, &service, url.as_str(), &folder).id;
         let offer = rt.block_on(asked(&mut events, id));
-        let Offer::Quality { probe, .. } = &offer else {
+        let Offer::Quality(probe) = &offer else {
             panic!("两档的 HLS 等选画质：{offer:?}");
         };
         assert_eq!(probe.master.as_ref().unwrap().variants.len(), 2);
@@ -999,7 +999,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
         Err(Error::InvalidInput(_))
     ));
     assert_eq!(service.resume(id).unwrap().status, Status::Preparing);
-    let Offer::Quality { probe, .. } = rt.block_on(asked(&mut events, id)) else {
+    let Offer::Quality(probe) = rt.block_on(asked(&mut events, id)) else {
         panic!("重新准备后还是等选画质");
     };
     assert_eq!(
@@ -1408,14 +1408,9 @@ fn dash_vod_and_live_download_and_finish() {
         &folder,
     )
     .id;
-    let Offer::Quality {
-        probe,
-        exceeded_limit,
-    } = rt.block_on(asked(&mut events, vod))
-    else {
+    let Offer::Quality(probe) = rt.block_on(asked(&mut events, vod)) else {
         panic!("两档 DASH 点播应停在选画质");
     };
-    assert_eq!(exceeded_limit, None);
     assert!(!probe.live);
     let variants = &probe.master.as_ref().unwrap().variants;
     assert_eq!(variants.len(), 2);
@@ -1455,10 +1450,10 @@ fn dash_vod_and_live_download_and_finish() {
     assert!(contains_tag(&live_bytes, b"vide") && contains_tag(&live_bytes, b"soun"));
 }
 
-/// 画质硬上限：符合上限的条目自动按偏好选定并完成，全部超限的条目停下等待改选（不降选最低档）；
-/// 超限条目可改选「仅音频」输出 `.m4a`，且拒绝搭配本地 HLS。
+/// 画质上限：存在合规档时自动选上限内最高档，所有候选均高于上限时自动回退选最接近上限的最低档并锁定具体身份；
+/// 开启开始前确认时停下选画质，可选「仅音频」输出 `.m4a`，且拒绝搭配本地 HLS。
 #[test]
-fn quality_limit_auto_picks_within_limit_and_waits_when_exceeded() {
+fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded() {
     let dir = test_dir("dash-limit");
     let folder = dir.join("out");
     let rt = runtime();
@@ -1478,23 +1473,17 @@ fn quality_limit_auto_picks_within_limit_and_waits_when_exceeded() {
     let exceeded_id = pasted[1].as_ref().unwrap().id;
 
     let mut ok_done = false;
-    let mut exceeded_offer = None;
-    let mut exceeded_waiting = false;
+    let mut exceeded_done = false;
     rt.block_on(async {
-        while !(ok_done && exceeded_offer.is_some() && exceeded_waiting) {
+        while !(ok_done && exceeded_done) {
             match events.recv().await.unwrap() {
                 Event::Ended { id, status, .. } if id == ok_id => {
                     assert_eq!(status, Status::Done);
                     ok_done = true;
                 }
                 Event::Ended { id, status, .. } if id == exceeded_id => {
-                    assert_eq!(status, Status::Waiting(Ask::Quality));
-                    exceeded_waiting = true;
-                }
-                Event::Stage { id, stage } if id == exceeded_id => {
-                    if let Some(Stage::Asking(offer)) = stage.map(|s| *s) {
-                        exceeded_offer = Some(offer);
-                    }
+                    assert_eq!(status, Status::Done);
+                    exceeded_done = true;
                 }
                 _ => {}
             }
@@ -1522,17 +1511,53 @@ fn quality_limit_auto_picks_within_limit_and_waits_when_exceeded() {
     );
     assert!(folder.join("vod.mp4").is_file());
 
-    // 超限的停在 Offer::Quality 且标明 exceeded_limit = Some(720)
-    let Offer::Quality { exceeded_limit, .. } = exceeded_offer.unwrap() else {
-        panic!("超限条目应停在 Offer::Quality");
+    // 全部超限的自动回退选最接近上限的最低档（1080p，而非 2160p）并落盘具体 VariantKey
+    let exceeded_task = service.task(exceeded_id).unwrap();
+    let exceeded_pref = Preference::from(&exceeded_task.spec.hls().unwrap().preference);
+    assert!(
+        matches!(
+            exceeded_pref.variant,
+            hs_m3u8_core::hls::VariantChoice::Matching(hs_m3u8_core::hls::VariantKey::Stable {
+                ref id,
+                ..
+            }) if id == "v1080"
+        ) || matches!(
+            exceeded_pref.variant,
+            hs_m3u8_core::hls::VariantChoice::Matching(hs_m3u8_core::hls::VariantKey::Attributes {
+                resolution: Some(r),
+                ..
+            }) if r.height == 1080
+        ),
+        "{exceeded_pref:?}"
+    );
+    assert!(folder.join("uhd.mp4").is_file());
+
+    // 开启开始前确认后停在选画质，预选为最低档 v1080；验证仅音频校验与 `.m4a` 输出
+    service.set_confirm_before_start(true).unwrap();
+    let audio_id = paste(
+        &rt,
+        &service,
+        server.base.join("uhd.mpd").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    let Offer::Quality(probe) = rt.block_on(asked(&mut events, audio_id)) else {
+        panic!("开启确认时应停在 Offer::Quality");
     };
-    assert_eq!(exceeded_limit, Some(720));
+    assert_eq!(
+        probe.master.as_ref().unwrap().selected.variant.resolution,
+        Some(hs_m3u8_core::hls::Resolution {
+            width: 1920,
+            height: 1080
+        })
+    );
+    rt.block_on(stopped_waiting(&mut events, audio_id));
 
     // 仅音频禁止搭配 Hls / Both 输出
     for bad in [OutputKind::Hls, OutputKind::Both] {
         assert!(matches!(
             service.choose(
-                exceeded_id,
+                audio_id,
                 Answer::Hls {
                     preference: Preference::default(),
                     output: bad,
@@ -1544,10 +1569,10 @@ fn quality_limit_auto_picks_within_limit_and_waits_when_exceeded() {
         ));
     }
 
-    // 改选「仅音频」后完成并写出仅含音轨的 `.m4a`
+    // 选择「仅音频」后完成并写出仅含音轨的 `.m4a`
     service
         .choose(
-            exceeded_id,
+            audio_id,
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Mp4,
@@ -1557,16 +1582,18 @@ fn quality_limit_auto_picks_within_limit_and_waits_when_exceeded() {
         )
         .unwrap();
     assert_eq!(
-        rt.block_on(ended(&mut events, exceeded_id, |_| {})),
+        rt.block_on(ended(&mut events, audio_id, |_| {})),
         Status::Done
     );
-    let done = service.task(exceeded_id).unwrap();
+    let done = service.task(audio_id).unwrap();
     let hls = done.spec.hls().unwrap();
     assert!(hls.audio_only);
-    assert_eq!(hls.output, OutputSpec::Mp4(folder.join("uhd.m4a")));
-    let m4a_bytes = std::fs::read(folder.join("uhd.m4a")).unwrap();
+    let OutputSpec::Mp4(m4a_path) = &hls.output else {
+        panic!("仅音频任务输出应为 MP4/M4A：{hls:?}");
+    };
+    assert_eq!(m4a_path.extension().and_then(|e| e.to_str()), Some("m4a"));
+    let m4a_bytes = std::fs::read(m4a_path).unwrap();
     assert!(contains_tag(&m4a_bytes, b"soun") && !contains_tag(&m4a_bytes, b"vide"));
-    // 已完成的任务不能转本地 HLS，且音频任务即使在失败/暂停态也不允许转本地 HLS
 }
 
 /// 仅音频任务中途暂停、重开服务后照常续传并写出 `.m4a`，拒绝 `switch_to_hls`；普通任务照常续传。

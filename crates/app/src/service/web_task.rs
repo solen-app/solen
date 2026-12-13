@@ -664,7 +664,9 @@ impl Shared {
                     }));
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
-                    request.audio_only = lane.streams == Streams::Audio;
+                    // 仅在从混流格式无损提取原音轨时置 audio_only；原本就是纯音频的 HLS 格式保持 false，
+                    // 确保升级前已写盘（audio_only = false）的纯音频 HLS 路可直接续传而不触发 TracksMismatch。
+                    request.audio_only = lane.streams == Streams::Audio && format.video.maybe();
                     request.live = None;
                     request.speed_limit = *ctx.speed_limit.borrow();
                     let fetched = self.fetch_hls(request, ctx, reporter).await;

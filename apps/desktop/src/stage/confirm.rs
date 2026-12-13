@@ -39,12 +39,13 @@ pub(super) fn scene(
             } else {
                 Big::Phrase(format::clock(format::probe_duration(probe)))
             };
-            let is_dash = format::stream_kind(&row.task.spec.url) == "DASH";
             (
-                if is_dash {
-                    tr!("识别为 DASH", "識別為 DASH", "DASH detected")
-                } else {
-                    tr!("识别为 HLS", "識別為 HLS", "HLS detected")
+                match format::stream_kind(&row.task.spec.url) {
+                    format::StreamKind::Dash => tr!("识别为 DASH", "識別為 DASH", "DASH detected"),
+                    format::StreamKind::Hls => tr!("识别为 HLS", "識別為 HLS", "HLS detected"),
+                    format::StreamKind::Generic => {
+                        tr!("识别为视频流", "識別為影音串流", "Stream detected")
+                    }
                 },
                 big,
                 format::describe(probe).join(" · "),

@@ -109,12 +109,8 @@ pub enum DuplicateChoice {
 /// 停下等用户时给出的可选项；在等什么（[`Ask`]）由它得出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
-    /// HLS / DASH 有两档以上或所有候选都超出画质上限：各档变体、音轨、时长、是否直播
-    Quality {
-        probe: Box<Probe>,
-        /// 所有标明分辨率的视频候选均高于设定的画质上限时为该上限像素；其余为 None
-        exceeded_limit: Option<u32>,
-    },
+    /// HLS / DASH 有两档以上：各档变体、音轨、时长、是否直播
+    Quality(Box<Probe>),
     /// 网页视频解析出的各档画质
     WebQuality(Box<Resolved>),
     /// 种子里有两个以上文件
@@ -164,7 +160,7 @@ impl Offer {
     /// 给出这些可选项时任务在等什么。
     pub fn ask(&self) -> Ask {
         match self {
-            Offer::Quality { .. } | Offer::WebQuality(_) => Ask::Quality,
+            Offer::Quality(_) | Offer::WebQuality(_) => Ask::Quality,
             Offer::Files { .. } => Ask::Files,
             Offer::Confirm(_) => Ask::Confirm,
             Offer::Components(_) => Ask::Components,
@@ -475,40 +471,19 @@ pub(super) fn pending_title(url: &Url) -> String {
     }
 }
 
-/// 没让用户选轨时 HLS / DASH 的选轨：按给定的变体下标（没有时为探测默认选中的变体）与所属音频组的默认音轨
-/// （按身份）；来源本身是媒体播放列表时为最高画质、默认音频。
-fn default_preference(probe: &Probe, variant_index: Option<usize>) -> Preference {
+/// 没让用户选轨时 HLS / DASH 的选轨：锁定探测时按设置偏好与上限选出的变体及其默认独立音轨（按身份）；
+/// 来源本身是媒体播放列表时为最高画质、默认音频。
+fn default_preference(probe: &Probe) -> Preference {
     let Some(master) = &probe.master else {
         return Preference::default();
     };
-    let variant = variant_index
-        .and_then(|index| master.variants.get(index))
-        .unwrap_or(&master.selected.variant);
-    let audio = if variant.index == master.selected.variant.index {
-        match master.selected.audio.as_slice() {
-            [] => Renditions::Default,
-            [audio] => Renditions::These(vec![audio.choice()]),
-            _ => unreachable!("来源默认最多选中一条独立音轨"),
-        }
-    } else if let Some(group) = variant.audio_group.as_deref() {
-        let in_group = || {
-            master
-                .audio
-                .iter()
-                .filter(|audio| audio.group == group && !audio.alternate)
-        };
-        let picked = in_group()
-            .find(|audio| audio.default)
-            .or_else(|| in_group().next());
-        match picked {
-            Some(audio) if audio.separate => Renditions::These(vec![audio.choice()]),
-            _ => Renditions::Default,
-        }
-    } else {
-        Renditions::Default
+    let audio = match master.selected.audio.as_slice() {
+        [] => Renditions::Default,
+        [audio] => Renditions::These(vec![audio.choice()]),
+        _ => unreachable!("来源默认最多选中一条独立音轨"),
     };
     Preference {
-        variant: variant.choice(),
+        variant: master.selected.variant.choice(),
         audio,
         ..Preference::default()
     }
@@ -627,9 +602,9 @@ fn hls_draft(
 }
 
 /// 认出 HLS / DASH（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：
-/// - 设了画质上限且所有标明分辨率的视频候选均超限时，强制停在 [`Offer::Quality`] 等待用户改选（不自动退选最低档）；
-/// - 设了画质上限且存在合规档位、未开开始前确认时，按画质取向自动选定具体变体身份直接开始；
-/// - 未设上限时，两档以上停在 [`Offer::Quality`]（默认预选按取向排出的最优档），单档按开始前确认决定停下或直接开始。
+/// - 设了画质上限且主播放列表有标明分辨率的变体、未开开始前确认时，直接沿用核心按上限与取向选定的变体
+///   （合规最高档，全部超限时自动回退为短边最小的最低档）并锁定具体身份开始；
+/// - 未设上限或开启开始前确认时，两档以上停在 [`Offer::Quality`]，单档按开始前确认决定停下或直接开始。
 pub(super) fn hls_next(
     task: &Task,
     probe: Box<Probe>,
@@ -637,46 +612,33 @@ pub(super) fn hls_next(
     folder: PathBuf,
     settings: &Settings,
 ) -> Next {
-    let matched = probe.master.as_ref().map(|master| {
-        crate::preference::match_playlist(master, settings.max_height, settings.web_preference)
-    });
-    match matched {
-        Some(crate::preference::PlaylistMatch::Exceeded(limit)) => {
-            return Next::ask(Asked {
-                origin,
-                ..Asked::plain(Offer::Quality {
-                    probe,
-                    exceeded_limit: Some(limit),
-                })
-            });
-        }
-        Some(crate::preference::PlaylistMatch::Within(index)) if !settings.confirm_before_start => {
-            let preference = default_preference(&probe, Some(index));
-            return Next::Settle(Box::new(hls_draft(
-                task,
-                &probe,
-                preference,
-                OutputKind::Mp4,
-                false,
-                folder,
-                origin.as_ref(),
-            )));
-        }
-        _ => {}
+    let has_sized_variant = probe
+        .master
+        .as_ref()
+        .is_some_and(|master| master.variants.iter().any(|v| v.resolution.is_some()));
+    if settings.max_height.is_some() && has_sized_variant && !settings.confirm_before_start {
+        let preference = default_preference(&probe);
+        let folder = categorized(task, folder, settings, crate::Category::Video);
+        return Next::Settle(Box::new(hls_draft(
+            task,
+            &probe,
+            preference,
+            OutputKind::Mp4,
+            false,
+            folder,
+            origin.as_ref(),
+        )));
     }
     let several = probe
         .master
         .as_ref()
         .is_some_and(|master| master.variants.len() >= 2);
     let offer = if several {
-        Offer::Quality {
-            probe,
-            exceeded_limit: None,
-        }
+        Offer::Quality(probe)
     } else if settings.confirm_before_start {
         Offer::Confirm(Recognized::Hls(probe))
     } else {
-        let preference = default_preference(&probe, None);
+        let preference = default_preference(&probe);
         let folder = categorized(task, folder, settings, crate::Category::Video);
         return Next::Settle(Box::new(hls_draft(
             task,
@@ -1698,9 +1660,12 @@ impl Shared {
                     .audio
                     .as_ref()
                     .is_some_and(|key| key.video.maybe()));
-        let auto_pick = resolved.exceeded_limit.is_none()
-            && !settings.confirm_before_start
-            && (single_video_only || settings.max_height.is_some());
+        let has_sized_video = resolved
+            .choices
+            .iter()
+            .any(|c| c.video.is_some() && c.short_side().is_some());
+        let auto_pick = !settings.confirm_before_start
+            && (single_video_only || (settings.max_height.is_some() && has_sized_video));
         Ok(if auto_pick {
             let option = &resolved.choices[resolved.preferred];
             let cat = if option.video.is_none() && option.audio.is_some() {
@@ -2106,7 +2071,7 @@ fn entry_for(
         }
         (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
         (
-            Offer::Quality { probe, .. } | Offer::Confirm(Recognized::Hls(probe)),
+            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
             Answer::Hls {
                 preference,
                 output,

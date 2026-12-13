@@ -9,7 +9,7 @@ use solen_plugin::{Media, PluginError, ResolveOutput, ResolveRequest, Runner};
 
 use super::Shared;
 use crate::Error;
-use crate::web::{Choice, Freshness, LimitMatch, Preference, choices, match_limit};
+use crate::web::{Choice, Freshness, Preference, choices, pick_preferred};
 
 /// 一个网页地址解析出的单个媒体及其画质选项。
 #[derive(Debug, Clone, PartialEq)]
@@ -21,8 +21,6 @@ pub struct Resolved {
     pub choices: Vec<Choice>,
     /// 按当前画质取向与上限推荐的默认下标（`choices` 非空时在范围内）
     pub preferred: usize,
-    /// 所有标明分辨率的视频候选均高于设定画质上限时为该上限像素；其余为 None
-    pub exceeded_limit: Option<u32>,
     /// 给出不全的媒体（[`Media::incomplete`]）时换新版为什么没换成；其余情况为 None
     pub freshness: Option<Freshness>,
 }
@@ -154,25 +152,12 @@ fn into_plugin_resolved(
     match output {
         ResolveOutput::Media(media) => {
             let found = choices(&media, preference);
-            let (preferred, exceeded_limit) = match match_limit(&found, max_height) {
-                LimitMatch::Unbounded => (0, None),
-                LimitMatch::Within(index) => (index, None),
-                LimitMatch::Exceeded(limit) => {
-                    let lowest = found
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.video.is_some())
-                        .min_by_key(|(_, c)| c.short_side().unwrap_or(u32::MAX))
-                        .map_or(0, |(index, _)| index);
-                    (lowest, Some(limit))
-                }
-            };
+            let preferred = pick_preferred(&found, max_height);
             PluginResolved::Media(Box::new(Resolved {
                 plugin,
                 media: *media,
                 choices: found,
                 preferred,
-                exceeded_limit,
                 freshness,
             }))
         }

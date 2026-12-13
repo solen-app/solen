@@ -5,11 +5,11 @@
 
 use std::num::NonZeroU32;
 
+use hs_m3u8_core::Probe;
 use hs_m3u8_core::hls::{
     Preference, RenditionChoice, RenditionKey, Renditions, Resolution, VariantChoice, VariantKey,
     VariantOrder, VariantPreference,
 };
-use hs_m3u8_core::{MasterInfo, Probe, VariantInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Settings};
@@ -237,70 +237,6 @@ pub(crate) fn probe_preference(settings: &Settings) -> Preference {
     }
 }
 
-/// 播放列表候选与画质硬上限的匹配结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaylistMatch {
-    /// 未设上限或所有变体均未标明分辨率：沿用按取向选出的默认变体。
-    Unbounded,
-    /// 存在不高于上限的变体，值为按取向选出的最优变体下标。
-    Within(usize),
-    /// 标明了分辨率的视频变体全部超过上限（值为上限像素）。
-    Exceeded(u32),
-}
-
-/// 按画质上限与取向检查主播放列表里的变体（规则同核心 `VariantPreference`）：
-/// - 短边为 `min(width, height)`；
-/// - 标明了分辨率的变体全部高于 `max_height` 时返回 [`PlaylistMatch::Exceeded`]（硬上限，不退选最低档）；
-/// - 否则在满足上限的变体里按分辨率、兼容优先（H.264 / SDR）、帧率是否超过 30 fps、码率选最优。
-pub(crate) fn match_playlist(
-    master: &MasterInfo,
-    max_height: Option<NonZeroU32>,
-    preference: crate::web::Preference,
-) -> PlaylistMatch {
-    let Some(limit) = max_height.map(NonZeroU32::get) else {
-        return PlaylistMatch::Unbounded;
-    };
-    let with_res: Vec<&VariantInfo> = master
-        .variants
-        .iter()
-        .filter(|v| v.resolution.is_some())
-        .collect();
-    if with_res.is_empty() {
-        return PlaylistMatch::Unbounded;
-    }
-    let within: Vec<&VariantInfo> = with_res
-        .into_iter()
-        .filter(|v| v.resolution.is_some_and(|r| r.width.min(r.height) <= limit))
-        .collect();
-    if within.is_empty() {
-        return PlaylistMatch::Exceeded(limit);
-    }
-    let compatible = preference == crate::web::Preference::Compatible;
-    let best = within
-        .into_iter()
-        .max_by_key(|v| variant_sort_key(v, compatible))
-        .expect("within 非空");
-    PlaylistMatch::Within(best.index)
-}
-
-/// 与核心 `hs_m3u8_hls::select::preferred_variant` 一致的排序键。
-fn variant_sort_key(v: &VariantInfo, compatible: bool) -> (Option<(u64, bool, bool, bool)>, u64) {
-    let h264 = |codec: &String| {
-        let family = codec.split('.').next().unwrap_or("");
-        family.eq_ignore_ascii_case("avc1") || family.eq_ignore_ascii_case("avc3")
-    };
-    let range = v.video_range.as_deref();
-    let order = v.resolution.map(|r| {
-        (
-            u64::from(r.width) * u64::from(r.height),
-            compatible && v.codecs.iter().any(h264),
-            compatible && range.is_none_or(|r| r.eq_ignore_ascii_case("SDR")),
-            v.frame_rate.is_some_and(|rate| rate > 30_000),
-        )
-    });
-    (order, v.bandwidth.unwrap_or(0))
-}
-
 /// 将本次探测的序号转换成可续传的身份。未指定画质时锁定按偏好选中的变体（`master.selected.variant`）及其默认音轨。
 pub fn track_preference(
     probe: &Probe,
@@ -337,6 +273,8 @@ pub fn track_preference(
 
 #[cfg(test)]
 mod tests {
+    use hs_m3u8_core::{MasterInfo, VariantInfo};
+
     use super::*;
 
     #[test]
