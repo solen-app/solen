@@ -249,7 +249,7 @@ impl Shared {
                 let saved = self.write_in(&mut store, |tx| store::set_headers(tx, id, &headers));
                 // 继续要任务不在运行表里：先撤掉这一轮的登记，同一把锁内接着继续
                 drop(flow);
-                match saved.and_then(|()| self.resume_in(&mut store, id, Run::Resume)) {
+                match saved.and_then(|()| self.resume_in(&mut store, id, Run::Resume, false)) {
                     Ok(_) | Err(Error::Closed | Error::Discarding(_)) => None,
                     // 开始了而状态没写进存储：这次运行已登记，由它停下时收尾
                     Err(_) if lock(&self.running).contains_key(&id) => None,

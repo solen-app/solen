@@ -73,6 +73,7 @@ impl From<Error> for Fault {
             | Error::Repository(_)
             | Error::RelativeFolder(_)
             | Error::WebPages(_)
+            | Error::MaxConcurrent(_)
             | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
             Error::Corrupt(_) => (3, "corrupt", None),
@@ -155,6 +156,9 @@ impl From<Error> for Fault {
             }
             Error::WebPages(value) => {
                 json!({"reason":"out-of-range","field":"webPages","value":value,"min":solen_app::Settings::WEB_PAGES.start(),"max":solen_app::Settings::WEB_PAGES.end()})
+            }
+            Error::MaxConcurrent(value) => {
+                json!({"reason":"out-of-range","field":"maxConcurrent","value":value,"min":solen_app::Settings::MAX_CONCURRENT.start(),"max":solen_app::Settings::MAX_CONCURRENT.end()})
             }
             Error::Repository(problem) => {
                 use solen_app::RepositoryError::*;

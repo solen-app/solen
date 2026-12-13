@@ -95,6 +95,7 @@ lt::settings_pack settings_of(SessionConfig const& config) {
 	pack.set_str(lt::settings_pack::user_agent, string_of(config.user_agent));
 	pack.set_str(lt::settings_pack::peer_fingerprint, string_of(config.peer_fingerprint));
 	pack.set_int(lt::settings_pack::upload_rate_limit, config.upload_limit);
+	pack.set_int(lt::settings_pack::download_rate_limit, config.download_limit);
 	set_proxy_of(pack, config.proxy);
 	// 协议加密：两个方向都允许，优先加密，对方只会明文时照样连
 	pack.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
@@ -499,6 +500,17 @@ void Session::set_upload_limit(std::int32_t bytes_per_second) const {
 	lt::settings_pack pack;
 	pack.set_int(lt::settings_pack::upload_rate_limit, bytes_per_second);
 	m_session.apply_settings(std::move(pack));
+}
+
+void Session::set_download_limit(std::int32_t bytes_per_second) const {
+	lt::settings_pack pack;
+	pack.set_int(lt::settings_pack::download_rate_limit, bytes_per_second);
+	m_session.apply_settings(std::move(pack));
+}
+
+void Session::set_torrent_download_limit(rust::Str id, std::int32_t bytes_per_second) const {
+	// libtorrent 单种子限速 <= 0（-1）表示不限
+	handle(id).set_download_limit(bytes_per_second <= 0 ? -1 : bytes_per_second);
 }
 
 rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {

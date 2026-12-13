@@ -49,6 +49,10 @@ pub enum Mode {
     Paused {
         progress: f32,
     },
+    /// 排队中：等下载名额；按之前下过的进度点亮，不动
+    Queued {
+        progress: f32,
+    },
     /// 失败：失败时的进度（0 到 1）；不知道进度时为 None，点亮整圈
     Failed {
         progress: Option<f32>,
@@ -113,6 +117,7 @@ impl Mode {
                 ..aim(hour, reach(rate), 1., Hue::Live, 1.)
             },
             Mode::Paused { progress } => aim(progress, 0.25, 0.5, Hue::Accent, 0.),
+            Mode::Queued { progress } => aim(progress, 0.25, 0.45, Hue::Accent, 0.),
             Mode::Failed { progress } => aim(progress.unwrap_or(1.), 0.22, 0.6, Hue::Warn, 0.),
             Mode::Done => aim(1., 0.4, 0.55, Hue::Accent, 0.),
             Mode::Seeding { upload } => aim(1., reach(upload), 0.7, Hue::Deep, 1.),

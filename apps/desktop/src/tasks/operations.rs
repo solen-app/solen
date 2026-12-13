@@ -135,13 +135,82 @@ impl Tasks {
         self.service.pause(id);
     }
 
-    /// 暂停所有在准备、运行的任务；直播录制留着已录的，继续时接着录。
+    /// 暂停所有在排队、准备、运行的任务；直播录制留着已录的，继续时接着录。先暂停排队任务，避免运行任务停下后拉起它们。
     pub fn pause_all(&self) {
+        for row in &self.rows {
+            if row.task.status == Status::Queued {
+                self.service.pause(row.task.id);
+            }
+        }
         for row in &self.rows {
             if matches!(row.task.status, Status::Running | Status::Preparing) {
                 self.service.pause(row.task.id);
             }
         }
+    }
+
+    /// 立即开始排队中的任务（不计入并发上限）；没成时提示原因。
+    pub fn start_now(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        if let Err(error) = self.service.start_now(id) {
+            let title = self.title(id);
+            self.add_notice(tr_format!(
+                "立即开始「{title}」失败：{}",
+                "立即開始「{title}」失敗：{}",
+                "Could not start “{title}” now. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 将排队中的任务移到队列最前；没成时提示原因。
+    pub fn move_to_front(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.move_to_front(&[id]) {
+            let title = self.title(id);
+            self.add_notice(tr_format!(
+                "调整「{title}」排队顺序失败：{}",
+                "調整「{title}」排隊順序失敗：{}",
+                "Could not reorder “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 将排队中的任务移到 `before` 之前（None 表示队尾）；没成时提示原因。
+    pub fn move_in_queue(&mut self, id: TaskId, before: Option<TaskId>, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.move_in_queue(id, before) {
+            let title = self.title(id);
+            self.add_notice(tr_format!(
+                "调整「{title}」排队顺序失败：{}",
+                "調整「{title}」排隊順序失敗：{}",
+                "Could not reorder “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    /// 设置单任务下载限速（字节/秒，None 为不限）；没成时提示原因。
+    pub fn set_task_speed_limit(
+        &mut self,
+        id: TaskId,
+        limit: Option<std::num::NonZeroU64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.service.set_task_speed_limit(id, limit) {
+            let title = self.title(id);
+            self.add_notice(tr_format!(
+                "设置「{title}」限速失败：{}",
+                "設定「{title}」限速失敗：{}",
+                "Could not set speed limit for “{title}”. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
     }
 
     /// 停止直播录制并写出已录的。
@@ -160,8 +229,9 @@ impl Tasks {
         }
         match &row.task.status {
             // 还没定下的任务磁盘上没有东西可读
-            Status::Paused | Status::Failed(_) if row.task.spec.pending().is_some() => {}
-            Status::Paused | Status::Failed(_) => self.inspect(id, false, cx),
+            Status::Paused | Status::Failed(_) | Status::Queued
+                if row.task.spec.pending().is_some() => {}
+            Status::Paused | Status::Failed(_) | Status::Queued => self.inspect(id, false, cx),
             Status::Done => {
                 let spec = &row.task.spec;
                 // HLS 为 MP4 与本地 HLS 目录，文件任务为文件，BT 与云离线为内容的根

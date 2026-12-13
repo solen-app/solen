@@ -54,12 +54,17 @@ impl Tasks {
         self.stays
     }
 
-    /// 有任务在准备、运行、继续、放弃或从列表移除：退出要等它们。新建与粘贴在途的不算：建成的随即暂停（见
+    /// 有任务在准备、排队、运行、继续、放弃或从列表移除：退出要等它们。新建与粘贴在途的不算：建成的随即暂停（见
     /// [`Tasks::apply`]），赶不上的由服务关闭时停下。
     pub fn busy(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| matches!(r.task.status, Status::Running | Status::Preparing) || !r.idle())
+            .filter(|r| {
+                matches!(
+                    r.task.status,
+                    Status::Running | Status::Preparing | Status::Queued
+                ) || !r.idle()
+            })
             .count()
     }
 
@@ -117,10 +122,16 @@ impl Tasks {
         self.quit = Quit::Staying;
     }
 
-    /// 选了退出：暂停在准备、运行的任务（`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃也做完）就
-    /// 退出。停在网页上等用户的留给服务关闭时停下，下次打开仍在等用户。
+    /// 选了退出：先暂停排队中的任务（避免在运行的任务停下后拉起排队任务），再暂停在准备、运行的任务
+    /// （`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃也做完）就退出。停在网页上等用户的留给服务
+    /// 关闭时停下，下次打开仍在等用户。
     pub fn quit_after_stopping(&mut self, stop_recordings: bool, cx: &mut Context<Self>) {
         self.quit = Quit::Waiting;
+        for row in &self.rows {
+            if row.task.status == Status::Queued {
+                self.service.pause(row.task.id);
+            }
+        }
         for row in &self.rows {
             if !matches!(row.task.status, Status::Running | Status::Preparing) {
                 continue;

@@ -6,7 +6,7 @@ use solen_scene::Mode;
 
 use super::{
     Act, Around, Big, DISCARD, Pick, Picks, Rank, Readout, Scene, choose_files, choose_quality,
-    choose_stream, components, confirm, page, steps,
+    choose_stream, components, confirm, duplicate, page, steps,
 };
 use crate::tasks::Row;
 use crate::{format, theme};
@@ -87,6 +87,7 @@ pub(super) fn scene(row: &Row, offer: &Offer, picks: &Picks, around: &Around<'_>
         Offer::Streams(streams) => choose_stream::scene(row, streams, picks),
         Offer::Confirm(recognized) => confirm::scene(row, recognized, picks, around),
         Offer::Components(offer) => components::scene(row, offer),
+        Offer::Duplicate(offer) => duplicate::scene(row, offer),
         Offer::Page(_) | Offer::Browsing(_) => page::folded(row, offer),
     }
 }
@@ -102,6 +103,7 @@ pub(super) fn stale(row: &Row) -> Scene {
         Ask::Stream => tr!("选择视频流", "選擇影音串流", "Choose stream"),
         Ask::Confirm => tr!("开始前确认", "開始前確認", "Confirm before starting"),
         Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
+        Ask::Duplicate => tr!("重名处理", "重名處理", "File exists"),
         Ask::Page(PageAsk::Challenge) => tr!("人机验证", "人機驗證", "Verification"),
         Ask::Page(PageAsk::Login) => tr!("登录网站", "登入網站", "Sign in to site"),
         Ask::Page(PageAsk::Play) => tr!("播放视频", "播放影片", "Play video"),

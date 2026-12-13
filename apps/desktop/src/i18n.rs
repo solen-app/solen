@@ -60,6 +60,20 @@ pub fn plugin<'a>(original: &'a str, translations: &'a solen_app::plugin::Transl
     translations.get(current().tag()).unwrap_or(original)
 }
 
+/// 按类型分目录的 7 类名称。
+pub fn category(category: solen_app::Category) -> &'static str {
+    use solen_app::Category as C;
+    match category {
+        C::Video => tr!("视频", "影片", "Videos"),
+        C::Audio => tr!("音频", "音訊", "Audio"),
+        C::Archive => tr!("压缩包", "壓縮檔", "Archives"),
+        C::Document => tr!("文档", "文件", "Documents"),
+        C::Program => tr!("程序", "程式", "Programs"),
+        C::Torrent => "BT",
+        C::Other => tr!("其他", "其他", "Other"),
+    }
+}
+
 pub fn isolation(iso: solen_app::plugin::Isolation) -> String {
     use solen_app::plugin::{Isolation, SandboxUnsupportedReason as Reason, UnisolatedReason};
     let reason = match iso {
@@ -397,6 +411,16 @@ pub fn error(err: &solen_app::Error) -> String {
                 "内置网页数量应在 {} 到 {} 之间，当前为 {value}",
                 "內建網頁數量應在 {} 到 {} 之間，目前為 {value}",
                 "Enter a page count between {} and {}. Received {value}.",
+                range.start(),
+                range.end()
+            );
+        }
+        E::MaxConcurrent(value) => {
+            let range = solen_app::Settings::MAX_CONCURRENT;
+            return tr_format!(
+                "同时下载数应在 {} 到 {} 之间，当前为 {value}",
+                "同時下載數應在 {} 到 {} 之間，目前為 {value}",
+                "Enter a concurrent limit between {} and {}. Received {value}.",
                 range.start(),
                 range.end()
             );

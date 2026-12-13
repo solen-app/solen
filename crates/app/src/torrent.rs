@@ -600,6 +600,8 @@ pub(crate) struct Bt {
     closed: AtomicBool,
     /// 上传限速（字节每秒，None 为不限）：建会话时照它，之后改了随即照新的；持着 `running` 的锁改与读
     upload_limit: Mutex<Option<NonZeroU32>>,
+    /// 整个 BT 会话的下载限速（字节每秒，None 为不限），由全局限速分配器动态调整
+    download_limit: Mutex<Option<std::num::NonZeroU64>>,
     /// 经的 SOCKS5 代理（None 为直连），同上
     proxy: Mutex<Option<Url>>,
     /// 代理探到的情况；改代理时随之重置
@@ -654,6 +656,7 @@ impl Bt {
         Bt {
             network,
             upload_limit: Mutex::new(upload_limit),
+            download_limit: Mutex::new(None),
             proxy_check: watch::Sender::new(if proxy.is_some() {
                 ProxyCheck::Unchecked
             } else {
@@ -725,6 +728,7 @@ impl Bt {
             user_agent: format!("Solen/{version}"),
             peer_fingerprint: fingerprint(version),
             upload_limit: limit_of(upload_limit),
+            download_limit: download_limit_of(*lock(&self.download_limit)),
             proxy,
             state: saved.dht,
         })
@@ -790,6 +794,18 @@ impl Bt {
                 .engine
                 .session
                 .set_upload_limit(limit_of(upload_limit));
+        }
+    }
+
+    /// 改整个 BT 会话的下载限速（字节每秒，None 为不限）：已建的会话随即照它，之后建的也照它。
+    pub fn set_download_limit(&self, download_limit: Option<std::num::NonZeroU64>) {
+        let running = lock(&self.running);
+        *lock(&self.download_limit) = download_limit;
+        if let Some(running) = &*running {
+            running
+                .engine
+                .session
+                .set_download_limit(download_limit_of(download_limit));
         }
     }
 
@@ -969,6 +985,11 @@ impl Bt {
 }
 
 /// 上传限速在 libtorrent 里的写法：字节每秒，0 为不限；超过 i32 的当作不限。
+/// 下载限速转为 libtorrent 的 `i32`（字节每秒；None 为 0 不限，超过 `i32::MAX` 钳到 `i32::MAX`）。
+fn download_limit_of(limit: Option<std::num::NonZeroU64>) -> i32 {
+    limit.map_or(0, |v| i32::try_from(v.get()).unwrap_or(i32::MAX))
+}
+
 fn limit_of(limit: Option<NonZeroU32>) -> i32 {
     limit.map_or(0, |limit| i32::try_from(limit.get()).unwrap_or(0))
 }
@@ -1178,13 +1199,22 @@ pub(crate) struct Seeder {
 /// 运行一个 BT 任务：由续传数据 `resume`（`trusted` 见 [`Resume::trusted`]）加入种子 `info_hash`，下到 `save_path`，进度
 /// 交给 `each`，直到下完、出错或 `cancel` 取消（暂停）。停下时要到续传数据；下完了而做种的设置 `seeding` 还没到停的
 /// 条件时留在会话里接着做种（[`Ended::seeder`]），否则从会话里移除。
+/// 一次 BT 任务运行所需的控制通道。
+pub(crate) struct RunControls {
+    pub seeding: watch::Receiver<Seeding>,
+    pub speed_limit: watch::Receiver<Option<std::num::NonZeroU64>>,
+    pub cancel: CancellationToken,
+}
+
+/// 运行一个 BT 任务：由续传数据 `resume`（`trusted` 见 [`Resume::trusted`]）加入种子 `info_hash`，下到 `save_path`，进度
+/// 交给 `each`，直到下完、出错或取消（暂停）。停下时要到续传数据；下完了而做种的设置 `seeding` 还没到停的
+/// 条件时留在会话里接着做种（[`Ended::seeder`]），否则从会话里移除。
 pub(crate) async fn run(
     engine: Arc<Engine>,
     info_hash: &str,
     resume: Resume,
     save_path: PathBuf,
-    seeding: &watch::Receiver<Seeding>,
-    cancel: CancellationToken,
+    mut controls: RunControls,
     mut each: impl FnMut(TorrentProgress),
 ) -> Ended {
     let failed = |error: Error| Ended {
@@ -1230,9 +1260,23 @@ pub(crate) async fn run(
     if let Err(error) = added {
         return failed(error);
     }
-    let outcome = drive(&mut owner, &cancel, &mut each).await;
+    let initial_limit = download_limit_of(*controls.speed_limit.borrow_and_update());
+    if let Err(error) = owner
+        .session()
+        .set_torrent_download_limit(&id, initial_limit)
+    {
+        let _removed = owner.remove(Removal::Keep).await;
+        return failed(owner.libtorrent("设置下载限速")(error));
+    }
+    let outcome = drive(
+        &mut owner,
+        &mut controls.speed_limit,
+        &controls.cancel,
+        &mut each,
+    )
+    .await;
     if let Outcome::Finished(wanted) = outcome
-        && !reached(&owner, *seeding.borrow(), wanted)
+        && !reached(&owner, *controls.seeding.borrow(), wanted)
     {
         // 接着做种：存下进度，种子留在会话里
         let (resume, problem) = snapshot(&mut owner).await;
@@ -1418,6 +1462,7 @@ pub(crate) async fn seed(
 /// 运行到下完、出错或取消。
 async fn drive(
     owner: &mut Owner,
+    speed_limit: &mut watch::Receiver<Option<std::num::NonZeroU64>>,
     cancel: &CancellationToken,
     each: &mut impl FnMut(TorrentProgress),
 ) -> Outcome {
@@ -1429,6 +1474,15 @@ async fn drive(
     loop {
         tokio::select! {
             () = cancel.cancelled() => return Outcome::Paused,
+            Ok(()) = speed_limit.changed() => {
+                let limit = download_limit_of(*speed_limit.borrow_and_update());
+                if let Err(error) = owner.session().set_torrent_download_limit(&owner.id, limit) {
+                    return Outcome::Failed(Failure {
+                        kind: FailureKind::Other,
+                        message: owner.libtorrent("设置下载限速")(error).to_string(),
+                    });
+                }
+            }
             routed = owner.next() => match routed {
                 Routed::Alert(alert) => match alert.kind {
                     AlertKind::Finished => return finished(owner),

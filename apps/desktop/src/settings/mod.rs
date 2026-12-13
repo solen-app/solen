@@ -5,10 +5,14 @@ mod about;
 mod appearance;
 mod cloud;
 mod control;
+mod files;
 mod flow;
 mod general;
 mod proxy_editor;
+mod queue;
 mod torrent;
+
+pub use self::queue::{COMMON_LIMITS_MB, SpeedUnit};
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -44,8 +48,10 @@ const SIDE: f32 = 20.;
 /// 设置的一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    /// 保存到、代理、粘贴之后怎么走
+    /// 保存到、代理、分目录、重名、校验、粘贴之后怎么走
     Download,
+    /// 同时下载数、全局限速、内置网页数
+    Queue,
     /// 做种、上传限速、BT 代理、网络检测
     Torrent,
     /// 云离线的网盘账号
@@ -58,8 +64,9 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::Download,
+        Section::Queue,
         Section::Torrent,
         Section::Cloud,
         Section::Appearance,
@@ -70,6 +77,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Section::Download => tr!("下载", "下載", "Download"),
+            Section::Queue => tr!("队列与速度", "佇列與速度", "Queue & speed"),
             Section::Torrent => "BT",
             Section::Cloud => tr!("网盘", "雲端硬碟", "Cloud"),
             Section::Appearance => tr!("外观", "外觀", "Appearance"),
@@ -81,6 +89,7 @@ impl Section {
     fn id(self) -> &'static str {
         match self {
             Section::Download => "settings-download",
+            Section::Queue => "settings-queue",
             Section::Torrent => "settings-torrent",
             Section::Cloud => "settings-cloud",
             Section::Appearance => "settings-appearance",
@@ -151,6 +160,8 @@ pub struct SettingsView {
     _torrent_typed: Subscription,
     /// 正显示的一组
     section: Section,
+    files: files::FileSettings,
+    queue: queue::QueueSettings,
     flow: flow::Flow,
     control: control::ControlSettings,
     /// 设置被别处（控制协议）改了时换上新的
@@ -181,6 +192,8 @@ impl SettingsView {
             },
         );
         let control = control::ControlSettings::new(&settings, window, cx);
+        let files = files::FileSettings::new(&settings);
+        let queue = queue::QueueSettings::new(&settings, window, cx);
         let proxy = settings.proxy;
         let saved = match &proxy {
             Proxy::Url(url) => Some(url),
@@ -270,6 +283,8 @@ impl SettingsView {
             network_report: None,
             _torrent_typed: torrent_typed,
             section: Section::Download,
+            files,
+            queue,
             flow: flow::Flow {
                 confirm: settings.confirm_before_start,
                 preference: settings.web_preference,
@@ -304,6 +319,8 @@ impl SettingsView {
         self.language = settings.language;
         self.seeding = settings.seeding;
         self.upload_limit = settings.upload_limit;
+        self.files.follow(settings);
+        self.queue.follow(settings, window, cx);
         self.flow.confirm = settings.confirm_before_start;
         self.flow.preference = settings.web_preference;
         self.control.enabled = settings.control_enabled;
@@ -324,9 +341,16 @@ impl Render for SettingsView {
             Section::Download => vec![
                 self.render_folder(cx),
                 self.render_proxy(cx),
+                self.render_categorize(cx),
+                self.render_on_duplicate(cx),
+                self.render_checksum(cx),
                 self.render_confirm(cx),
-                self.render_pages(cx),
                 self.render_preference(cx),
+            ],
+            Section::Queue => vec![
+                self.render_max_concurrent(cx),
+                self.render_download_limit(cx),
+                self.render_pages(cx),
             ],
             Section::Torrent => {
                 let [seeding, upload] = self.render_seeding(cx);

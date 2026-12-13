@@ -63,6 +63,7 @@ impl Picks {
             | Offer::Files { .. }
             | Offer::Confirm(_)
             | Offer::Components(_)
+            | Offer::Duplicate(_)
             | Offer::Page(_)
             | Offer::Browsing(_) => 0,
         };
@@ -172,8 +173,8 @@ impl Picks {
                 ));
             }
             Offer::Components(_) => Answer::Install,
-            Offer::Page(_) | Offer::Browsing(_) => {
-                unreachable!("等用户在网页上动手的没有回答，舞台不给「开始」")
+            Offer::Duplicate(_) | Offer::Page(_) | Offer::Browsing(_) => {
+                unreachable!("重名询问和等用户在网页上动手的没有通用回答，舞台不给「开始」")
             }
         })
     }
@@ -193,6 +194,7 @@ fn tiers(offer: &Offer) -> usize {
         Offer::Files { .. }
         | Offer::Confirm(_)
         | Offer::Components(_)
+        | Offer::Duplicate(_)
         | Offer::Page(_)
         | Offer::Browsing(_) => 0,
     }

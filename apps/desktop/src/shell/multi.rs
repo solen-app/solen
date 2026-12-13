@@ -1,0 +1,867 @@
+//! 多选舞台（双栏，稿 Q3）与单栏底部多选操作栏（稿 N1）。
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Stateful, Styled as _,
+    div, point, px,
+};
+use solen_app::{Action, Kind, Situation, Status, TaskId, plan};
+use solen_scene::Mode;
+
+use super::skeleton::Layout;
+use super::{Popover, Shell};
+use crate::stage;
+use crate::tasks::{Amount, FileAmount, Row};
+use crate::ui::TITLE_HEIGHT;
+use crate::widgets::{
+    self, Button, CONTAINER_RADIUS, CONTROL_RADIUS, Kind as ButtonKind, Size, Stat,
+};
+use crate::{format, theme};
+
+/// 多选集合的汇总统计。
+pub(super) struct MultiSummary {
+    pub ids: Vec<TaskId>,
+    pub downloading: usize,
+    pub recording: usize,
+    pub preparing: usize,
+    pub queued: usize,
+    pub paused: usize,
+    pub failed: usize,
+    pub done: usize,
+    pub waiting: usize,
+    pub pausable: usize,
+    pub paused_resumable: usize,
+    pub failed_retryable: usize,
+    pub limitable: usize,
+    pub total_size: u64,
+    pub downloaded: u64,
+    pub speed: f64,
+    pub remaining: Option<Duration>,
+    pub overall_mode: Mode,
+}
+
+fn row_plan(row: &Row) -> solen_app::Plan {
+    plan(
+        &row.task,
+        Situation {
+            recording: row.recording(),
+            offered: row.preparation.is_some(),
+            logging_in: row.logging_in(),
+            pages: true,
+            plugin_installable: false,
+        },
+    )
+}
+
+impl Shell {
+    pub(super) fn multi_summary(&self, now: Instant, cx: &Context<Self>) -> MultiSummary {
+        let ids = self.list.read(cx).multi_selected();
+        let tasks = self.tasks.read(cx);
+        let mut s = MultiSummary {
+            ids: ids.clone(),
+            downloading: 0,
+            recording: 0,
+            preparing: 0,
+            queued: 0,
+            paused: 0,
+            failed: 0,
+            done: 0,
+            waiting: 0,
+            pausable: 0,
+            paused_resumable: 0,
+            failed_retryable: 0,
+            limitable: 0,
+            total_size: 0,
+            downloaded: 0,
+            speed: 0.0,
+            remaining: None,
+            overall_mode: Mode::Paused { progress: 0.0 },
+        };
+        let mut shares = Vec::new();
+        for id in &ids {
+            let Some(row) = tasks.row(*id) else {
+                continue;
+            };
+            let actions = row_plan(row).actions;
+            if actions.contains(&Action::Pause) {
+                s.pausable += 1;
+            }
+            match row.task.status {
+                Status::Running => {
+                    if row.recording() {
+                        s.recording += 1;
+                    } else {
+                        s.downloading += 1;
+                    }
+                    s.speed += row.rate.bytes_per_second(now);
+                    if let Some(sh) = row.progress_share() {
+                        shares.push(sh);
+                    }
+                }
+                Status::Preparing => {
+                    s.preparing += 1;
+                }
+                Status::Queued => {
+                    s.queued += 1;
+                }
+                Status::Paused => {
+                    s.paused += 1;
+                    if actions.contains(&Action::Resume) {
+                        s.paused_resumable += 1;
+                    }
+                }
+                Status::Failed(_) => {
+                    s.failed += 1;
+                    if actions.contains(&Action::Resume) {
+                        s.failed_retryable += 1;
+                    }
+                }
+                Status::Waiting(_) | Status::DiscardUnfinished => {
+                    s.waiting += 1;
+                }
+                Status::Done => {
+                    s.done += 1;
+                }
+            }
+            if !row.task.spec.is_live()
+                && !matches!(row.task.status, Status::Done)
+                && row.task.spec.pending().is_none()
+            {
+                s.limitable += 1;
+            }
+            if let Some(amount) = FileAmount::of(row) {
+                s.downloaded += amount.bytes;
+                s.total_size += amount.total.unwrap_or(amount.bytes);
+            } else if let Some(amount) = Amount::of(row) {
+                s.downloaded += amount.bytes;
+                s.total_size += amount.bytes;
+            } else if let Some(res) = &row.task.result {
+                s.downloaded += res.bytes;
+                s.total_size += res.bytes;
+            }
+        }
+        if s.speed > 0.0 && s.total_size > s.downloaded {
+            s.remaining = Some(Duration::from_secs_f64(
+                (s.total_size - s.downloaded) as f64 / s.speed,
+            ));
+        }
+        let avg = if !shares.is_empty() {
+            shares.iter().sum::<f32>() / shares.len() as f32
+        } else if s.total_size > 0 {
+            (s.downloaded as f64 / s.total_size as f64).min(1.0) as f32
+        } else {
+            0.0
+        };
+        let active = s.downloading + s.recording + s.preparing;
+        s.overall_mode = if active > 0 {
+            Mode::Downloading {
+                progress: avg,
+                speed: s.speed,
+            }
+        } else if s.queued > 0 {
+            Mode::Queued { progress: avg }
+        } else if s.failed > 0 || s.waiting > 0 {
+            Mode::Failed {
+                progress: (avg > 0.0).then_some(avg),
+            }
+        } else if s.done == ids.len() && !ids.is_empty() {
+            Mode::Done
+        } else {
+            Mode::Paused { progress: avg }
+        };
+        s
+    }
+
+    /// 双栏多选舞台（稿 Q3）：列表为主的版式。
+    pub(super) fn render_multi_stage(
+        &self,
+        layout: Layout,
+        now: Instant,
+        cx: &Context<Self>,
+    ) -> Div {
+        let summary = self.multi_summary(now, cx);
+        let count = summary.ids.len();
+        let subtitle = multi_subtitle(&summary);
+
+        let mini_radius = 28.;
+        let disc_center = point(
+            px(layout.left + mini_radius),
+            px(TITLE_HEIGHT + 20. + mini_radius),
+        );
+        let disc = stage::disc(disc_center, mini_radius, summary.overall_mode, div(), cx);
+
+        let stats_row = widgets::stats(
+            vec![
+                if summary.total_size > 0 {
+                    let (n, u) = stage_split_bytes(summary.total_size);
+                    Stat::new(tr!("合计大小", "合計大小", "Total size"), n).unit(u)
+                } else {
+                    Stat::new(tr!("合计大小", "合計大小", "Total size"), "—")
+                },
+                if summary.downloaded > 0 {
+                    let (n, u) = stage_split_bytes(summary.downloaded);
+                    Stat::new(tr!("已下", "已下", "Downloaded"), n).unit(u)
+                } else {
+                    Stat::new(tr!("已下", "已下", "Downloaded"), "—")
+                },
+                if summary.speed > 0.0 {
+                    let (n, u) = stage_split_bytes(summary.speed as u64);
+                    Stat::new(tr!("合计速度", "合計速度", "Total speed"), n).unit(format!("{u}/s"))
+                } else {
+                    Stat::new(tr!("合计速度", "合計速度", "Total speed"), "—")
+                },
+                Stat::new(
+                    tr!("剩余", "剩餘", "Time left"),
+                    summary
+                        .remaining
+                        .map_or_else(|| "—".to_owned(), format::duration),
+                ),
+            ],
+            4,
+        );
+
+        let tasks = self.tasks.read(cx);
+        let table_rows: Vec<Div> = summary
+            .ids
+            .iter()
+            .filter_map(|id| tasks.row(*id))
+            .map(|row| {
+                let rank = (row.task.status == Status::Queued)
+                    .then(|| tasks.queue_rank(row.task.id).unwrap_or(1));
+                multi_table_row(row, rank, now)
+            })
+            .collect();
+
+        // 左侧不适用提示（列出所有与右侧显示按钮对应的跳过项）
+        let mut hints = Vec::new();
+        if summary.paused_resumable > 0 && summary.paused_resumable < count {
+            hints.push(tr_format!(
+                "「继续」对 {} 项不适用",
+                "「繼續」對 {} 項不適用",
+                "Resume skipped for {} items",
+                count - summary.paused_resumable
+            ));
+        }
+        if summary.pausable > 0 && summary.pausable < count {
+            hints.push(tr_format!(
+                "「暂停」对 {} 项不适用",
+                "「暫停」對 {} 項不適用",
+                "Pause skipped for {} items",
+                count - summary.pausable
+            ));
+        }
+        if summary.failed_retryable > 0 && summary.failed_retryable < count {
+            hints.push(tr_format!(
+                "「重试失败项」对 {} 项不适用",
+                "「重試失敗項」對 {} 項不適用",
+                "Retry skipped for {} items",
+                count - summary.failed_retryable
+            ));
+        }
+        let hint_text = (!hints.is_empty()).then(|| hints.join(" · "));
+
+        let remove_btn = if self.confirm_multi_remove {
+            Button::new(
+                "multi-remove",
+                tr_format!(
+                    "再次点击移除 {count} 项",
+                    "再次按一下移除 {count} 項",
+                    "Click again to remove {count}"
+                ),
+                ButtonKind::Warn,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.multi_remove(true, cx)))
+        } else {
+            Button::new(
+                "multi-remove",
+                tr!("移除", "移除", "Remove"),
+                ButtonKind::Text,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.multi_remove(false, cx)))
+        };
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(disc)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(layout.left))
+                    .right(px(layout.margin()))
+                    .top(px(TITLE_HEIGHT + 20.))
+                    .bottom(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    // 标题行（避开左侧小圆盘）
+                    .child(
+                        div()
+                            .h(px(mini_radius * 2.))
+                            .pl(px(mini_radius * 2. + 16.))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(tr_format!(
+                                        "已选 {count} 个任务",
+                                        "已選 {count} 個任務",
+                                        "{count} tasks selected"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme::ink_2())
+                                    .child(subtitle),
+                            ),
+                    )
+                    // 读数一行
+                    .child(stats_row)
+                    // 明细表
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(theme::rule())
+                            .bg(theme::sunken())
+                            .child(
+                                div()
+                                    .h(px(34.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .border_b_1()
+                                    .border_color(theme::rule())
+                                    .text_size(px(11.5))
+                                    .text_color(theme::ink_3())
+                                    .child(div().w(px(18.)).flex_none())
+                                    .child(div().flex_1().child(tr!("名称", "名稱", "Name")))
+                                    .child(div().w(px(150.)).child(tr!("状态", "狀態", "Status")))
+                                    .child(
+                                        div()
+                                            .w(px(110.))
+                                            .text_right()
+                                            .child(tr!("大小", "大小", "Size")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("multi-table")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .children(table_rows),
+                            ),
+                    )
+                    // 分隔线
+                    .child(div().flex_none().h(px(1.)).bg(theme::rule()))
+                    // 底部操作栏
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(theme::ink_3())
+                                    .children(hint_text),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(remove_btn)
+                                    .when(summary.limitable > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-limit",
+                                                tr!("限速", "限速", "Limit"),
+                                                ButtonKind::Text,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.open_multi_speed_popover(window, cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(summary.pausable > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-pause",
+                                                tr!("暂停", "暫停", "Pause"),
+                                                ButtonKind::Secondary,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.multi_pause(cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(summary.paused_resumable > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-resume",
+                                                tr!("继续", "繼續", "Resume"),
+                                                ButtonKind::Secondary,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.multi_resume(cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(summary.queued > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-front",
+                                                tr!("移到最前", "移到最前", "Move to front"),
+                                                ButtonKind::Secondary,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.multi_move_to_front(cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(summary.failed_retryable > 0, |bar| {
+                                        bar.child(
+                                            Button::new(
+                                                "multi-retry",
+                                                tr_format!(
+                                                    "重试失败项 · {}",
+                                                    "重試失敗項 · {}",
+                                                    "Retry failed · {}",
+                                                    summary.failed_retryable
+                                                ),
+                                                ButtonKind::Primary,
+                                            )
+                                            .size(Size::Large)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.multi_retry_failed(cx);
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    /// 窄窗单栏底部多选操作栏（稿 N1，高 56，圆角 16）。
+    pub(super) fn render_single_multi_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let summary = self.multi_summary(Instant::now(), cx);
+        let count = summary.ids.len();
+        let has_more = summary.queued > 0 || summary.failed_retryable > 0 || summary.limitable > 0;
+        div()
+            .id("single-multi-bar")
+            .occlude()
+            .absolute()
+            .left(px(16.))
+            .right(px(16.))
+            .bottom(px(16.))
+            .h(px(56.))
+            .pl(px(16.))
+            .pr(px(10.))
+            .rounded(px(CONTAINER_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::outline())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr_format!(
+                        "已选 {count} 个",
+                        "已選 {count} 個",
+                        "{count} selected"
+                    )),
+            )
+            .when(summary.pausable > 0, |bar| {
+                bar.child(
+                    Button::new(
+                        "s-multi-pause",
+                        tr!("暂停", "暫停", "Pause"),
+                        ButtonKind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| this.multi_pause(cx))),
+                )
+            })
+            .when(summary.paused_resumable > 0, |bar| {
+                bar.child(
+                    Button::new(
+                        "s-multi-resume",
+                        tr!("继续", "繼續", "Resume"),
+                        ButtonKind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| this.multi_resume(cx))),
+                )
+            })
+            .child(
+                Button::new(
+                    "s-multi-remove",
+                    if self.confirm_multi_remove {
+                        tr!("确认移除", "確認移除", "Confirm")
+                    } else {
+                        tr!("移除", "移除", "Remove")
+                    },
+                    if self.confirm_multi_remove {
+                        ButtonKind::Warn
+                    } else {
+                        ButtonKind::Text
+                    },
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let confirmed = this.confirm_multi_remove;
+                    this.multi_remove(confirmed, cx);
+                })),
+            )
+            .when(has_more, |bar| {
+                bar.child(
+                    Button::new(
+                        "s-multi-more",
+                        tr!("更多 ▾", "更多 ▾", "More ▾"),
+                        ButtonKind::Secondary,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_popover(Popover::MultiMore, cx);
+                    })),
+                )
+            })
+    }
+
+    pub(super) fn multi_pause(&mut self, cx: &mut Context<Self>) {
+        let ids = self.list.read(cx).multi_selected();
+        let tasks = self.tasks.read(cx);
+        // 先暂停排队中再暂停运行中
+        for &id in &ids {
+            if tasks
+                .row(id)
+                .is_some_and(|r| r.task.status == Status::Queued)
+            {
+                tasks.pause(id);
+            }
+        }
+        for &id in &ids {
+            if tasks.row(id).is_some_and(|r| {
+                r.task.status != Status::Queued && row_plan(r).actions.contains(&Action::Pause)
+            }) {
+                tasks.pause(id);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn multi_resume(&mut self, cx: &mut Context<Self>) {
+        let ids = self.list.read(cx).multi_selected();
+        self.tasks.update(cx, |tasks, cx| {
+            for id in ids {
+                if tasks.row(id).is_some_and(|row| {
+                    row.task.status == Status::Paused
+                        && row_plan(row).actions.contains(&Action::Resume)
+                }) {
+                    let _ = tasks.resume(id, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn multi_retry_failed(&mut self, cx: &mut Context<Self>) {
+        let ids = self.list.read(cx).multi_selected();
+        self.tasks.update(cx, |tasks, cx| {
+            for id in ids {
+                if tasks.row(id).is_some_and(|row| {
+                    matches!(row.task.status, Status::Failed(_))
+                        && row_plan(row).actions.contains(&Action::Resume)
+                }) {
+                    let _ = tasks.resume(id, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn multi_move_to_front(&mut self, cx: &mut Context<Self>) {
+        let ids = self.list.read(cx).multi_selected();
+        // 逆序移到最前，保持选中项之间的原有相对顺序
+        self.tasks.update(cx, |tasks, cx| {
+            for id in ids.into_iter().rev() {
+                if tasks
+                    .row(id)
+                    .is_some_and(|r| r.task.status == Status::Queued)
+                {
+                    tasks.move_to_front(id, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn multi_remove(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        if !confirmed {
+            self.confirm_multi_remove = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_multi_remove = false;
+        let ids = self.list.read(cx).multi_selected();
+        self.tasks.update(cx, |tasks, cx| {
+            for id in ids {
+                let Some(row) = tasks.row(id) else {
+                    continue;
+                };
+                if row_plan(row).actions.contains(&Action::Forget) {
+                    tasks.forget(id, cx);
+                } else {
+                    tasks.discard(id);
+                }
+            }
+        });
+        self.list.update(cx, |list, cx| list.clear_multi(cx));
+        cx.notify();
+    }
+}
+
+fn multi_subtitle(s: &MultiSummary) -> String {
+    let mut parts = Vec::new();
+    if s.downloading > 0 {
+        parts.push(tr_format!(
+            "{} 下载中",
+            "{} 下載中",
+            "{} downloading",
+            s.downloading
+        ));
+    }
+    if s.recording > 0 {
+        parts.push(tr_format!(
+            "{} 录制中",
+            "{} 錄製中",
+            "{} recording",
+            s.recording
+        ));
+    }
+    if s.preparing > 0 {
+        parts.push(tr_format!(
+            "{} 准备中",
+            "{} 準備中",
+            "{} preparing",
+            s.preparing
+        ));
+    }
+    if s.queued > 0 {
+        parts.push(tr_format!("{} 排队", "{} 排隊", "{} queued", s.queued));
+    }
+    if s.paused > 0 {
+        parts.push(tr_format!("{} 已暂停", "{} 已暫停", "{} paused", s.paused));
+    }
+    if s.failed > 0 {
+        parts.push(tr_format!("{} 失败", "{} 失敗", "{} failed", s.failed));
+    }
+    if s.waiting > 0 {
+        parts.push(tr_format!(
+            "{} 待处理",
+            "{} 待處理",
+            "{} waiting",
+            s.waiting
+        ));
+    }
+    if s.done > 0 {
+        parts.push(tr_format!("{} 已完成", "{} 已完成", "{} done", s.done));
+    }
+    parts.join(" · ")
+}
+
+fn multi_table_row(row: &Row, queue_rank: Option<u32>, now: Instant) -> Div {
+    let (dot_color, status_text, warn) = match &row.task.status {
+        Status::Running => {
+            let rate = row.rate.bytes_per_second(now);
+            let recording = row.recording();
+            (
+                if recording {
+                    theme::live()
+                } else {
+                    theme::accent()
+                },
+                if recording {
+                    tr_format!(
+                        "录制中 · {}/s",
+                        "錄製中 · {}/s",
+                        "Recording · {}/s",
+                        format::bytes(rate as u64)
+                    )
+                } else {
+                    tr_format!(
+                        "下载中 · {}/s",
+                        "下載中 · {}/s",
+                        "Active · {}/s",
+                        format::bytes(rate as u64)
+                    )
+                },
+                false,
+            )
+        }
+        Status::Preparing => (
+            theme::accent(),
+            tr!("准备中", "準備中", "Preparing").to_owned(),
+            false,
+        ),
+        Status::Queued => (
+            theme::outline(),
+            tr_format!(
+                "排队 · 第 {} 位",
+                "排隊 · 第 {} 位",
+                "Queued · #{}",
+                queue_rank.unwrap_or(1)
+            ),
+            false,
+        ),
+        Status::Paused => (
+            theme::ink_3(),
+            tr!("已暂停", "已暫停", "Paused").to_owned(),
+            false,
+        ),
+        Status::Failed(f) => (
+            theme::warn(),
+            format::failure(f.kind).reason.to_owned(),
+            true,
+        ),
+        Status::Waiting(_) | Status::DiscardUnfinished => (
+            theme::warn(),
+            tr!("等你处理", "等你處理", "Needs attention").to_owned(),
+            true,
+        ),
+        Status::Done => (
+            theme::alpha(theme::ink(), 0.34),
+            tr!("已完成", "已完成", "Completed").to_owned(),
+            false,
+        ),
+    };
+    let size_text = if let Some(amount) = FileAmount::of(row) {
+        match amount.total {
+            Some(total) => format!("{} / {}", format::bytes(amount.bytes), format::bytes(total)),
+            None if amount.bytes > 0 => format::bytes(amount.bytes),
+            None => "—".to_owned(),
+        }
+    } else if let Some(res) = &row.task.result {
+        format::bytes(res.bytes)
+    } else if let Some(file) = row.task.spec.file()
+        && let Some(len) = file.expected.length
+    {
+        tr_format!("约 {}", "約 {}", "≈ {}", format::bytes(len))
+    } else {
+        "—".to_owned()
+    };
+    let kind_label = match &row.task.spec.kind {
+        Kind::File(_) => tr!("文件", "檔案", "File"),
+        Kind::Hls(_) => "HLS",
+        Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
+        Kind::Torrent(_) => "BT",
+        Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud"),
+        Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
+    };
+    div()
+        .h(px(46.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .border_t_1()
+        .border_color(theme::rule())
+        .child(
+            div()
+                .w(px(18.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(widgets::dot(dot_color, 8.)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(row.task.spec.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme::ink_3())
+                        .truncate()
+                        .child(format!(
+                            "{} · {kind_label}",
+                            format::source(&row.task.spec.url)
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w(px(150.))
+                .flex_none()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(if warn { theme::warn() } else { theme::ink_2() })
+                .child(status_text),
+        )
+        .child(
+            div()
+                .w(px(110.))
+                .flex_none()
+                .text_right()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(theme::ink_2())
+                .child(size_text),
+        )
+}
+
+fn stage_split_bytes(bytes: u64) -> (String, String) {
+    let text = format::bytes(bytes);
+    match text.split_once(' ') {
+        Some((n, u)) => (n.to_owned(), u.to_owned()),
+        None => (text, String::new()),
+    }
+}

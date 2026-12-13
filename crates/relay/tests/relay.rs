@@ -311,3 +311,42 @@ async fn a_dropped_relay_stops_listening() {
     drop(relay);
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 }
+
+#[tokio::test]
+async fn throttled_relay_enforces_and_updates_download_limit() {
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let payload = vec![b'x'; 64 * 1024];
+    let body = payload.clone();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let _head = read_head(&mut reader).await;
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        reader.get_mut().write_all(header.as_bytes()).await.unwrap();
+        reader.get_mut().write_all(&body).await.unwrap();
+    });
+
+    // 限制为 128 KB/s，传 64 KB 至少应耗时 ~400ms
+    let limit = solen_relay::SpeedLimit::new(NonZeroU64::new(128 * 1024));
+    let route: Route = Arc::new(|_| Ok(Upstream::Direct));
+    let report: Report = Arc::new(|_, _| {});
+    let relay = Relay::start_throttled(route, report, vec![limit.clone()]).unwrap();
+
+    let started = Instant::now();
+    let response = fetch(&relay, &format!("http://{origin}/data")).await;
+    let elapsed = started.elapsed();
+
+    assert!(response.ends_with(&"x".repeat(1024)));
+    assert!(
+        elapsed >= Duration::from_millis(350),
+        "限速 128 KB/s 下传 64 KB 过快：{elapsed:?}"
+    );
+    assert!(limit.transferred() >= 64 * 1024);
+}

@@ -1,9 +1,39 @@
 //! 应用的设置，与任务一起存在任务存储里。
 
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use hs_m3u8_core::Proxy;
+
+use crate::category::CategoryRules;
+use crate::checksum::ChecksumMode;
+
+/// 重名文件的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DuplicatePolicy {
+    /// 自动在主名后编号（` 2`、` 3`……），默认
+    #[default]
+    AutoNumber,
+    /// 停在「等你处理」询问用户（另存为、覆盖或改名）
+    Ask,
+}
+
+impl DuplicatePolicy {
+    pub fn code(self) -> &'static str {
+        match self {
+            DuplicatePolicy::AutoNumber => "auto-number",
+            DuplicatePolicy::Ask => "ask",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<DuplicatePolicy> {
+        match code {
+            "auto-number" => Some(DuplicatePolicy::AutoNumber),
+            "ask" => Some(DuplicatePolicy::Ask),
+            _ => None,
+        }
+    }
+}
 
 /// 应用的设置。
 #[derive(Clone, PartialEq, Eq)]
@@ -35,13 +65,41 @@ pub struct Settings {
     pub control_enabled: bool,
     /// 控制协议监听的端口
     pub control_port: NonZeroU16,
+    /// 同时下载任务数上限（1 到 10，默认 3）；超出上限的任务进入排队
+    pub max_concurrent: u8,
+    /// 全局下载限速，字节每秒；None 为不限（直播录制不受此限速约束，但计入总速度）
+    pub download_limit: Option<NonZeroU64>,
+    /// 是否按文件/任务类型自动归入对应子目录
+    pub categorize: bool,
+    /// 各类型的扩展名与目录规则
+    pub categories: CategoryRules,
+    /// 目标文件重名时的处理方式
+    pub on_duplicate: DuplicatePolicy,
+    /// 单输出文件完成后的哈希校验策略
+    pub checksum: ChecksumMode,
 }
 
 impl Settings {
     /// [`Settings::web_pages`] 能取的值。
     pub const WEB_PAGES: std::ops::RangeInclusive<u8> = 1..=3;
+    /// [`Settings::max_concurrent`] 能取的值。
+    pub const MAX_CONCURRENT: std::ops::RangeInclusive<u8> = 1..=10;
     /// 没设过时的 [`Settings::control_port`]：在各平台自动分配的端口范围之外，不与临时连接相撞。
     pub const CONTROL_PORT: NonZeroU16 = NonZeroU16::new(27680).unwrap();
+
+    /// 按「按类型分目录」规则计算任务的实际保存目录；未开启或 `auto_categorize` 为 false 时返回 `base`。
+    pub fn resolve_folder(
+        &self,
+        base: &std::path::Path,
+        auto_categorize: bool,
+        category: crate::Category,
+    ) -> PathBuf {
+        if !self.categorize || !auto_categorize {
+            return base.to_path_buf();
+        }
+        let lang = self.language.unwrap_or_else(crate::Language::system);
+        self.categories.folder_for(category, base, lang)
+    }
 }
 
 impl Default for Settings {
@@ -60,6 +118,12 @@ impl Default for Settings {
             web_pages: 2,
             control_enabled: false,
             control_port: Settings::CONTROL_PORT,
+            max_concurrent: 3,
+            download_limit: None,
+            categorize: false,
+            categories: CategoryRules::default(),
+            on_duplicate: DuplicatePolicy::AutoNumber,
+            checksum: ChecksumMode::Sha256,
         }
     }
 }

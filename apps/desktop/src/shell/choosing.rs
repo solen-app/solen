@@ -28,7 +28,7 @@ impl Shell {
             .get(&id)
             .filter(|picks| picks.since == row.since)
             .cloned()
-            .unwrap_or_else(|| stage::default_picks(row, offer));
+            .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
         change(&mut picks, offer);
         self.picks.insert(id, picks);
         cx.notify();
@@ -92,7 +92,7 @@ impl Shell {
                 .get(&id)
                 .filter(|picks| picks.since == row.since)
                 .cloned()
-                .unwrap_or_else(|| stage::default_picks(row, offer));
+                .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
             if picks.cloud {
                 None
             } else {
@@ -136,6 +136,35 @@ impl Shell {
             self.editing_headers = None;
         }
         cx.notify();
+    }
+
+    /// 提交重名询问中的自定义文件名。
+    pub(super) fn submit_duplicate_rename(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let name = self
+            .duplicate_input
+            .as_ref()
+            .filter(|(tid, _, _)| *tid == id)
+            .map(|(_, _, input)| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            self.tell(
+                tr!(
+                    "请输入新文件名",
+                    "請輸入新檔案名稱",
+                    "Enter a new file name"
+                )
+                .to_owned(),
+                cx,
+            );
+            return;
+        }
+        self.tasks.update(cx, |tasks, cx| {
+            let _chosen = tasks.choose(
+                id,
+                Answer::Duplicate(solen_app::DuplicateChoice::Rename(name)),
+                cx,
+            );
+        });
     }
 
     /// 去掉已不适用的选择：任务没了、不在等用户、或可选项换了（[`Picks::since`]）。

@@ -10,9 +10,11 @@ mod keys;
 #[cfg(target_os = "macos")]
 pub use keys::OpenSettings;
 mod list;
+mod multi;
 mod notices;
 mod operations;
 mod paste;
+mod popovers;
 mod quit;
 mod skeleton;
 mod standby;
@@ -27,19 +29,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window, div,
     px,
 };
 use hs_m3u8_core::Url;
-use solen_app::{Settings, Status, TaskId, curl};
+use solen_app::{ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId, curl};
 use solen_instance::Handoff;
 
 use self::keys::PasteLink;
 pub use self::list::{By, waiting};
 use self::list::{ListEvent, TaskList};
 use self::paste::{PasteBar, PasteEvent};
+use self::popovers::SpeedPopoverState;
 use self::quit::Question;
 use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
@@ -101,6 +105,17 @@ struct OpenOverlay {
     _subscription: Subscription,
 }
 
+/// 主窗口打开着的轻量弹出层（互斥，Esc 或点外面关闭）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Popover {
+    GlobalSpeed,
+    TaskSpeed(TaskId),
+    MultiSpeed,
+    Concurrency,
+    KindFilter,
+    MultiMore,
+}
+
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
 pub struct Shell {
     tasks: Entity<Tasks>,
@@ -111,6 +126,21 @@ pub struct Shell {
     /// 分组的任务列表，持有选中的任务
     list: Entity<TaskList>,
     paste: Entity<PasteBar>,
+    /// 列表工具行的搜索框
+    search_input: Entity<InputState>,
+    /// 打开着的轻量弹出层
+    popover: Option<Popover>,
+    /// 限速弹出层的编辑状态（与 `popover` 联动）
+    speed_popover: Option<SpeedPopoverState>,
+    /// 多选移除二次确认
+    confirm_multi_remove: bool,
+    /// 完成页核对校验值的输入框与已记录信号的比对记录
+    checksum_input: Option<(TaskId, Entity<InputState>)>,
+    checksum_input_sub: Option<Subscription>,
+    checksum_logged: HashMap<TaskId, String>,
+    /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
+    duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
+    duplicate_input_sub: Option<Subscription>,
     /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
@@ -173,12 +203,32 @@ impl Shell {
             },
         );
         let list = cx.new(|cx| TaskList::new(tasks.clone(), cx));
+        let search_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || tr!("搜索任务", "搜尋任務", "Search tasks"))
+        });
+        let searched = cx.subscribe_in(
+            &search_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    this.list.update(cx, |list, cx| list.set_search(query, cx));
+                    cx.notify();
+                }
+            },
+        );
         let picked = cx.subscribe_in(
             &list,
             window,
-            |this: &mut Self, _, event: &ListEvent, window, cx| {
-                let ListEvent::Selected { id, by } = *event;
-                this.selected_changed(id, by, window, cx);
+            |this: &mut Self, _, event: &ListEvent, window, cx| match *event {
+                ListEvent::Selected { id, by } => this.selected_changed(id, by, window, cx),
+                ListEvent::SelectionChanged => {
+                    this.confirm_multi_remove = false;
+                    cx.notify();
+                }
+                ListEvent::OpenConcurrency => {
+                    this.toggle_popover(Popover::Concurrency, cx);
+                }
             },
         );
         let activated = cx.observe_window_activation(window, |this, window, cx| {
@@ -241,6 +291,15 @@ impl Shell {
             updates,
             list,
             paste,
+            search_input,
+            popover: None,
+            speed_popover: None,
+            confirm_multi_remove: false,
+            checksum_input: None,
+            checksum_input_sub: None,
+            checksum_logged: HashMap::new(),
+            duplicate_input: None,
+            duplicate_input_sub: None,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
             overlay: None,
@@ -262,6 +321,7 @@ impl Shell {
             folded: None,
             _subscriptions: vec![
                 typed,
+                searched,
                 picked,
                 activated,
                 changed,
@@ -395,6 +455,7 @@ impl Shell {
                 (installable, cookie_settings)
             })
             .unwrap_or((false, false));
+        let settings_ref = self.configured.as_ref().ok();
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
@@ -402,13 +463,157 @@ impl Shell {
             pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
             plugin_installable,
             plugin_cookie_settings,
-            seeding: self
-                .configured
-                .as_ref()
-                .ok()
-                .map(|settings| settings.seeding),
+            seeding: settings_ref.map(|settings| settings.seeding),
+            max_concurrent: tasks.settings().max_concurrent,
+            queue_rank: (row.task.status == Status::Queued)
+                .then(|| tasks.queue_rank(row.task.id).unwrap_or(1)),
+            checksum_enabled: tasks.settings().checksum != ChecksumMode::Off,
+            settings: Some(tasks.settings()),
         };
         Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
+    }
+
+    /// 清空搜索框并恢复完整列表。
+    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.list
+            .update(cx, |list, cx| list.set_search(String::new(), cx));
+        cx.notify();
+    }
+
+    /// 同步完成页核对输入框与重名询问改名输入框。
+    fn sync_stage_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected(cx);
+        let Some(id) = selected else {
+            self.checksum_input = None;
+            self.checksum_input_sub = None;
+            self.duplicate_input = None;
+            self.duplicate_input_sub = None;
+            return;
+        };
+        let (done_with_checksum, expected_prefill, dup_offer) = {
+            let tasks = self.tasks.read(cx);
+            match tasks.row(id) {
+                Some(row) => {
+                    let dup = match stage::offer(row) {
+                        Some(Offer::Duplicate(offer)) => Some((row.since, offer.suggested.clone())),
+                        _ => None,
+                    };
+                    (
+                        row.task.status == Status::Done && !row.task.checksums.is_empty(),
+                        row.task.expected_checksum.clone(),
+                        dup,
+                    )
+                }
+                None => (false, None, None),
+            }
+        };
+        if done_with_checksum {
+            if self
+                .checksum_input
+                .as_ref()
+                .is_none_or(|(tid, _)| *tid != id)
+            {
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(tr!(
+                        "粘贴期望值核对",
+                        "貼上期望值核對",
+                        "Paste hash to verify"
+                    ));
+                    if let Some(prefill) = expected_prefill {
+                        state.set_value(prefill, window, cx);
+                    }
+                    state
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.record_checksum_verdict(id, input.read(cx).value().as_ref(), cx);
+                            cx.notify();
+                        }
+                    },
+                );
+                self.checksum_input = Some((id, input));
+                self.checksum_input_sub = Some(sub);
+            }
+        } else {
+            self.checksum_input = None;
+            self.checksum_input_sub = None;
+        }
+        if let Some((since, suggested)) = dup_offer {
+            if self
+                .duplicate_input
+                .as_ref()
+                .is_none_or(|(tid, s, _)| *tid != id || *s != since)
+            {
+                let input = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(tr!(
+                        "输入新文件名",
+                        "輸入新檔案名稱",
+                        "Enter new file name"
+                    ));
+                    state.set_value(suggested, window, cx);
+                    state
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.submit_duplicate_rename(id, cx);
+                        }
+                    },
+                );
+                self.duplicate_input = Some((id, since, input));
+                self.duplicate_input_sub = Some(sub);
+            }
+        } else {
+            self.duplicate_input = None;
+            self.duplicate_input_sub = None;
+        }
+    }
+
+    fn record_checksum_verdict(&mut self, id: TaskId, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .checksum_logged
+            .get(&id)
+            .is_some_and(|val| val == trimmed)
+        {
+            return;
+        }
+        let outcome = {
+            let tasks = self.tasks.read(cx);
+            let Some(row) = tasks.row(id) else {
+                return;
+            };
+            if row.task.checksums.is_empty() {
+                return;
+            }
+            solen_app::compare_checksum(&row.task.checksums, trimmed)
+        };
+        let signal = match outcome {
+            ChecksumMatch::Matched(algo) => Some((
+                crate::signals::Level::Info,
+                crate::signals::Message::ChecksumMatched(algo),
+            )),
+            ChecksumMatch::Mismatched(algo) => Some((
+                crate::signals::Level::Warn,
+                crate::signals::Message::ChecksumMismatch(algo),
+            )),
+            ChecksumMatch::Empty | ChecksumMatch::Pending(_) | ChecksumMatch::Invalid => None,
+        };
+        if let Some((level, message)) = signal {
+            self.checksum_logged.insert(id, trimmed.to_owned());
+            self.tasks
+                .update(cx, |tasks, cx| tasks.push_signal(id, level, message, cx));
+        }
     }
 
     /// 选中的一行。
@@ -567,6 +772,9 @@ impl Shell {
         if self.settings_open() || self.question.is_some() {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -615,6 +823,9 @@ impl Shell {
         if self.question.is_some() {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
         if let Some(OpenOverlay {
             kind: Overlay::Plugins(view),
             ..
@@ -708,6 +919,7 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_stage_inputs(window, cx);
         let now = Instant::now();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -718,11 +930,16 @@ impl Render for Shell {
             column_width(width)
         };
         let standby = self.standby(cx);
-        // 单栏时列表与舞台一次显示一个
-        let staged = !standby && self.overlay.is_none() && (!single || self.viewing);
-        let web = if staged { self.web_page(cx) } else { None };
+        let multi = !standby && self.overlay.is_none() && self.list.read(cx).is_multi();
+        // 单栏多选时不进舞台（底部悬浮操作栏）；双栏多选时展示多选舞台
+        let staged = !standby && self.overlay.is_none() && (!single || (self.viewing && !multi));
+        let web = if staged && !multi {
+            self.web_page(cx)
+        } else {
+            None
+        };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
-        let scene = if staged && web.is_none() {
+        let scene = if staged && !multi && web.is_none() {
             self.scene(now, cx)
         } else {
             None
@@ -732,15 +949,18 @@ impl Render for Shell {
         } else {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
-        let stage = self
-            .selected_row(self.tasks.read(cx), cx)
-            .and_then(|row| match (web, scene) {
-                (Some((_, heading)), _) => {
-                    Some(self.render_web_page(row, heading, placed, layout, cx))
-                }
-                (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
-                (None, None) => None,
-            });
+        let stage = if multi && !single {
+            Some(self.render_multi_stage(layout, now, cx))
+        } else {
+            self.selected_row(self.tasks.read(cx), cx)
+                .and_then(|row| match (web, scene) {
+                    (Some((_, heading)), _) => {
+                        Some(self.render_web_page(row, heading, placed, layout, cx))
+                    }
+                    (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                    (None, None) => None,
+                })
+        };
         let body = if let Some(open) = &self.overlay {
             let content = match &open.kind {
                 Overlay::Settings(view) => view.clone().into_any_element(),
@@ -757,12 +977,14 @@ impl Render for Shell {
         } else if single && staged {
             div().into_any_element()
         } else {
-            self.render_column(column, cx).into_any_element()
+            self.render_column(column, single, cx).into_any_element()
         };
         let corner = self
             .overlay
             .is_some()
             .then(|| stage::corner_disc(width, height, cx));
+        let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
+        let popover = self.render_popover(column, layout, now, cx);
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
         widgets::typeset(div())
@@ -770,6 +992,8 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
             .on_action(cx.listener(Self::open_settings_key))
+            .on_action(cx.listener(Self::focus_search_key))
+            .on_action(cx.listener(Self::select_all_key))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
@@ -787,6 +1011,8 @@ impl Render for Shell {
             .child(self.render_header(tasks, now, single, cx))
             .child(body)
             .children(stage)
+            .children(single_multi_bar)
+            .children(popover)
             .child(self.render_notices(tasks, column, cx))
             .children(self.render_question(width, height, cx))
     }

@@ -77,6 +77,10 @@ pub struct Activity {
     pub progress: Option<f32>,
     /// 有在录的直播
     pub recording: bool,
+    /// 在录的直播数量
+    pub live_count: usize,
+    /// 在录的直播合计码率（字节每秒）
+    pub live_rate: f64,
 }
 
 /// 一条要用户看到、关掉才消失的提示（操作没成、没删干净的东西）。
@@ -91,9 +95,9 @@ pub struct Tasks {
     rows: Vec<Row>,
     /// 下一个进入新状态的行的 [`Row::since`]
     next_since: u64,
-    /// 内置网页同时最多开几个（设置里的）
-    web_pages: u8,
-    /// 新建任务默认保存到的目录
+    /// 缓存的设置（随 `Event::SettingsChanged` 更新）
+    settings: Settings,
+    /// 新建任务默认保存到的目录（未设时取系统默认目录）
     folder: PathBuf,
     /// 应用数据根目录（任务库、插件、更新与内置网页数据均在其下）
     data_dir: PathBuf,
@@ -120,14 +124,14 @@ pub struct Tasks {
 impl EventEmitter<TasksEvent> for Tasks {}
 
 impl Tasks {
-    /// `web_pages` 为设置里内置网页同时最多开几个；`handoffs` 为后打开的实例转交来的（见 solen-instance），收不了
-    /// 转交时为原因（提示一次，之后打开的实例各自报错）。
+    /// `settings` 为初始设置；`handoffs` 为后打开的实例转交来的（见 solen-instance），收不了转交时为原因（提示一次，
+    /// 之后打开的实例各自报错）。
     pub fn new(
         service: Service,
         mut events: Events,
         folder: PathBuf,
         data_dir: PathBuf,
-        web_pages: u8,
+        settings: Settings,
         handoffs: Result<Handoffs, String>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -206,7 +210,7 @@ impl Tasks {
             service,
             next_since: rows.len() as u64,
             rows,
-            web_pages,
+            settings,
             folder,
             data_dir,
             notices: Vec::new(),
@@ -347,8 +351,13 @@ impl Tasks {
                     row.web_progress = Some(*progress);
                 }
             }
+            Event::ChecksumProgress { id, done, total } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.checksum_progress = (total > 0).then_some((done, total));
+                }
+            }
             Event::Added { task } => self.added(*task),
-            Event::Changed { task } => self.changed(*task),
+            Event::Changed { task } => self.changed(*task, cx),
             Event::Stage { id, stage } => {
                 if let Some(row) = self.row_mut(id) {
                     row.set_preparation(stage.map(|stage| *stage));
@@ -436,6 +445,32 @@ impl Tasks {
                     "Could not save segment count for “{title}”. Download continues. {error}"
                 ));
             }
+            Event::ChecksumFailed { id, reason } => {
+                let title = self.title(id);
+                if let Some(row) = self.row_mut(id) {
+                    row.checksum_progress = None;
+                    row.signal(
+                        Level::Warn,
+                        Message::Raw(tr_format!(
+                            "完成后校验失败：{reason}",
+                            "完成後驗證失敗：{reason}",
+                            "Checksum failed: {reason}"
+                        )),
+                    );
+                }
+                self.add_notice(tr_format!(
+                    "「{title}」完成后校验失败：{reason}",
+                    "「{title}」完成後驗證失敗：{reason}",
+                    "Checksum failed for “{title}”: {reason}"
+                ));
+            }
+            Event::SpeedLimitUnavailable { reason } => {
+                self.add_notice(tr_format!(
+                    "读取下载限速设置失败，保留当前限速：{reason}",
+                    "讀取下載限速設定失敗，保留目前限速：{reason}",
+                    "Could not read speed limit settings; keeping current limit: {reason}"
+                ));
+            }
             Event::Orphaned { paths, reason } => {
                 let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 self.add_notice(tr_format!(
@@ -468,17 +503,17 @@ impl Tasks {
         cx.notify();
     }
 
-    /// 设置改了：换上保存目录与内置网页数，其余交给用到它们的。
+    /// 设置改了：换上保存目录与设置快照，其余交给用到它们的。
     fn configured(&mut self, cx: &mut Context<Self>) {
         match self.service.settings() {
             Ok(settings) => {
-                self.web_pages = settings.web_pages;
                 if let Some(folder) = &settings.folder
                     && *folder != self.folder
                 {
                     self.folder = folder.clone();
                     self.watch_free_space(cx);
                 }
+                self.settings = settings.clone();
                 cx.emit(TasksEvent::Configured(Box::new(settings)));
             }
             Err(error) => self.add_notice(tr_format!(
@@ -495,7 +530,10 @@ impl Tasks {
             return;
         }
         let id = task.id;
-        let started = matches!(task.status, Status::Running | Status::Preparing);
+        let started = matches!(
+            task.status,
+            Status::Running | Status::Preparing | Status::Queued
+        );
         let row = Row::new(task, Instant::now(), self.next_since);
         self.next_since += 1;
         self.rows.push(row);
@@ -507,9 +545,10 @@ impl Tasks {
     /// 任务在存储里的内容变了：换上新的。状态变了（等用户的换了要做的事也算）时记下进入的先后，在退出时又走起来的随即
     /// 暂停；不再准备、也不在等用户时准备的步骤作废；开始运行时进度与速度重新算起（见 [`Row::start_run`]）；定下了的任务换了
     /// 输出的文件名时写信号。
-    fn changed(&mut self, task: solen_app::Task) {
+    fn changed(&mut self, task: solen_app::Task, cx: &mut Context<Self>) {
         let since = self.next_since;
-        let Some(row) = self.row_mut(task.id) else {
+        let id = task.id;
+        let Some(row) = self.row_mut(id) else {
             return;
         };
         let state = |status: &Status| {
@@ -523,29 +562,68 @@ impl Tasks {
         let settled = row.task.spec.pending().is_none();
         let preparing = row.task.status == Status::Preparing;
         let running = row.task.status == Status::Running;
+        let was_queued = row.task.status == Status::Queued;
+        let had_renamed_from = row.task.renamed_from.is_some();
+        let had_checksums = !row.task.checksums.is_empty();
         let name = row.file_name.clone();
         if task.status == Status::Running && !running {
             row.start_run(task.write_only, Instant::now());
+        }
+        if !task.checksums.is_empty() {
+            row.checksum_progress = None;
         }
         row.set_task(task);
         if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) {
             row.preparation = None;
         }
-        if preparing && row.task.status == Status::Running {
+        if !had_renamed_from && row.task.renamed_from.is_some() {
+            row.signal(
+                Level::Info,
+                Message::DuplicateRenamed(row.file_name.clone()),
+            );
+        }
+        if !had_checksums
+            && !row.task.checksums.is_empty()
+            && let Some(expected) = row.task.expected_checksum.as_deref()
+        {
+            match solen_app::compare_checksum(&row.task.checksums, expected) {
+                solen_app::ChecksumMatch::Matched(algo) => {
+                    row.signal(Level::Info, Message::ChecksumMatched(algo));
+                }
+                solen_app::ChecksumMatch::Mismatched(algo) => {
+                    row.signal(Level::Warn, Message::ChecksumMismatch(algo));
+                }
+                _ => {}
+            }
+        }
+        if (preparing || was_queued) && row.task.status == Status::Running {
             row.signal(Level::Info, Message::Download(row.file_name.clone()));
-        } else if settled && row.file_name != name {
+        } else if settled && row.file_name != name && row.task.renamed_from.is_none() {
             row.signal(Level::Info, Message::Renamed(row.file_name.clone()));
         }
-        if state(&row.task.status) == was {
+        let now_state = state(&row.task.status);
+        let now_queued = row.task.status == Status::Queued;
+        let started = matches!(
+            row.task.status,
+            Status::Running | Status::Preparing | Status::Queued
+        );
+        if !was_queued && now_queued {
+            let rank = self.queue_rank(id).unwrap_or(1);
+            if let Some(row) = self.row_mut(id) {
+                row.signal(Level::Info, Message::Queued(rank));
+            }
+        }
+        if now_state == was {
             return;
         }
-        row.since = since;
-        let id = row.task.id;
-        let started = matches!(row.task.status, Status::Running | Status::Preparing);
+        if let Some(row) = self.row_mut(id) {
+            row.since = since;
+        }
         self.next_since += 1;
         if started && self.quitting() {
             self.service.pause(id);
         }
+        self.quit_if_idle(cx);
     }
 
     /// 放弃做完了：移除这一行；没做成的留着。没删干净与没做成的提示出来，在退出时就不退出了。
@@ -616,6 +694,12 @@ impl Tasks {
             if !row.discarding {
                 let (level, text) = ended_signal(&status, &row.task.spec, result.as_ref());
                 row.signal(level, text);
+                if status == Status::Done && row.task.renamed_from.is_some() {
+                    row.signal(
+                        Level::Info,
+                        Message::DuplicateRenamed(row.file_name.clone()),
+                    );
+                }
             }
             row.task.status = status;
             if result.is_some() {
@@ -703,6 +787,22 @@ impl Tasks {
             .iter()
             .filter_map(|row| row.progress_share())
             .collect();
+        let mut live_count = 0usize;
+        let mut live_rate = 0.0f64;
+        for row in &running {
+            if row.recording() {
+                live_count += 1;
+                let rate = row.rate.bytes_per_second(now);
+                if rate > 0.0 {
+                    live_rate += rate;
+                } else if let Some(amount) = Amount::of(row) {
+                    let secs = amount.duration.as_secs_f64();
+                    if secs > 0.0 {
+                        live_rate += amount.bytes as f64 / secs;
+                    }
+                }
+            }
+        }
         Activity {
             running: running.len() + preparing,
             speed: running
@@ -711,8 +811,30 @@ impl Tasks {
                 .sum(),
             progress: (!shares.is_empty())
                 .then(|| shares.iter().sum::<f32>() / shares.len() as f32),
-            recording: running.iter().any(|row| row.recording()),
+            recording: live_count > 0,
+            live_count,
+            live_rate,
         }
+    }
+
+    /// 排队任务 `id` 在队列中的位次（从 1 起）；不在排队时为 None。
+    pub fn queue_rank(&self, id: TaskId) -> Option<u32> {
+        let mut queued: Vec<(i64, TaskId)> = self
+            .rows
+            .iter()
+            .filter(|row| row.task.status == Status::Queued)
+            .map(|row| (row.task.queue_pos, row.task.id))
+            .collect();
+        queued.sort_by_key(|(pos, tid)| (*pos, tid.0));
+        queued
+            .iter()
+            .position(|(_, tid)| *tid == id)
+            .map(|index| (index + 1) as u32)
+    }
+
+    /// 缓存的设置快照。
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// 收得了后打开的实例转交来的：再次打开应用会回到窗口。
@@ -754,7 +876,7 @@ impl Tasks {
 
     /// 内置网页同时最多开几个（设置里的）。
     pub fn web_pages(&self) -> u8 {
-        self.web_pages
+        self.settings.web_pages
     }
 
     /// 换内置网页同时最多开几个（[`solen_app::Settings::WEB_PAGES`]）：存进了才换。存不进时为原因。
@@ -762,9 +884,99 @@ impl Tasks {
         self.service
             .set_web_pages(pages)
             .map_err(|error| crate::i18n::error(&error))?;
-        self.web_pages = pages;
+        self.settings.web_pages = pages;
         cx.notify();
         Ok(())
+    }
+
+    /// 换同时下载上限（[`solen_app::Settings::MAX_CONCURRENT`]）：存进了才换。
+    pub fn set_max_concurrent(&mut self, limit: u8, cx: &mut Context<Self>) -> Result<(), String> {
+        self.service
+            .set_max_concurrent(limit)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.max_concurrent = limit;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 换全局下载限速（字节/秒，None 为不限）：存进了才换。
+    pub fn set_download_limit(
+        &mut self,
+        limit: Option<std::num::NonZeroU64>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_download_limit(limit)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.download_limit = limit;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 开关按类型分目录。
+    pub fn set_categorize(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        self.service
+            .set_categorize(enabled)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.categorize = enabled;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 保存按类型分目录规则。
+    pub fn set_categories(
+        &mut self,
+        rules: solen_app::CategoryRules,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_categories(rules.clone())
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.categories = rules;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 换重名处理方式。
+    pub fn set_on_duplicate(
+        &mut self,
+        policy: solen_app::DuplicatePolicy,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_on_duplicate(policy)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.on_duplicate = policy;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 换完成后校验模式。
+    pub fn set_checksum(
+        &mut self,
+        mode: solen_app::ChecksumMode,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_checksum(mode)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.checksum = mode;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 为指定任务记一条信号。
+    pub fn push_signal(
+        &mut self,
+        id: TaskId,
+        level: Level,
+        message: Message,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.row_mut(id) {
+            row.signal(level, message);
+            cx.notify();
+        }
     }
 
     /// 换新建任务默认保存到的目录：存进设置，存进了才换、按新目录读可用空间。存不进时为原因。
@@ -854,9 +1066,9 @@ fn ended_signal(
         Status::Paused => (Level::Info, Message::Paused),
         Status::Failed(failure) => (Level::Error, Message::Raw(failure.message.clone())),
         Status::Waiting(_) => (Level::Info, Message::Waiting),
-        Status::Preparing | Status::Running | Status::DiscardUnfinished => {
+        Status::Preparing | Status::Queued | Status::Running | Status::DiscardUnfinished => {
             unreachable!(
-                "任务服务只在任务停下后发结束事件，停下的状态不会是准备中、运行中或放弃没做完"
+                "任务服务只在任务停下后发结束事件，停下的状态不会是准备中、排队中、运行中或放弃没做完"
             )
         }
     }

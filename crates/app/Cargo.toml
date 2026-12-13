@@ -12,7 +12,10 @@ publish = false
 base64.workspace = true
 solen-cloud = { path = "../cloud" }
 solen-plugin = { path = "../plugin" }
+solen-relay = { path = "../relay" }
 solen-torrent = { path = "../torrent" }
+md-5 = "0.11.0"
+sha2 = "0.11.1"
 hs-m3u8-core.workspace = true
 sys-locale.workspace = true
 icu_locale_core.workspace = true

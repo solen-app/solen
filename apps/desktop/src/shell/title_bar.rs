@@ -38,7 +38,48 @@ impl Shell {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let activity = tasks.activity(now);
-        let activity = format::activity(activity.running, activity.speed);
+        let limit = tasks.settings().download_limit;
+        let speed_button = (activity.running > 0 || limit.is_some()).then(|| {
+            let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
+            let main = if activity.running > 0 {
+                tr_format!(
+                    "{} 个进行中 · ↓ {}/s",
+                    "{} 個進行中 · ↓ {}/s",
+                    "{} active · ↓ {}/s",
+                    activity.running,
+                    format::bytes(activity.speed as u64)
+                )
+            } else {
+                tr!("全局限速", "全域限速", "Speed limit").to_owned()
+            };
+            let cap = limit.map(|bps| {
+                tr_format!(
+                    "· 限 {}",
+                    "· 限 {}",
+                    "· Limit {}",
+                    format::speed_limit(bps.get())
+                )
+            });
+            div()
+                .id("global-speed-btn")
+                .occlude()
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .when(open, |el| el.bg(theme::hover()).text_color(theme::ink()))
+                .when(!open, |el| {
+                    el.hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_global_speed_popover(window, cx);
+                }))
+                .child(main)
+                .children(cap.map(|text| div().text_color(theme::ink_3()).child(text)))
+        });
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
@@ -107,10 +148,11 @@ impl Shell {
                     .child(
                         div()
                             .flex()
-                            .gap(px(18.))
+                            .items_center()
+                            .gap(px(14.))
                             .text_size(px(13.))
                             .text_color(theme::ink_2())
-                            .children(activity)
+                            .children(speed_button)
                             .children(space.map(|(text, warn)| {
                                 div()
                                     .when(warn, |s| s.text_color(theme::warn()))

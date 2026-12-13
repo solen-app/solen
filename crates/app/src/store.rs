@@ -10,24 +10,26 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use hs_m3u8_core::{Proxy, Url};
 
+use crate::category::CategoryRules;
+use crate::checksum::{ChecksumMode, Checksums};
 use crate::plugins::PluginSource;
 use crate::preference::StoredPreference;
 use crate::torrent::{Resume, SessionState};
 use crate::web::Container;
 use crate::{
-    Ask, CloudFile, CloudProvider, CloudSpec, Error, Expected, Failure, FailureKind, FileSpec,
-    Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding, Settings, Status, Task, TaskId,
-    TaskSpec, Theme, TorrentSpec, WebSpec, naming,
+    Ask, CloudFile, CloudProvider, CloudSpec, DuplicatePolicy, Error, Expected, Failure,
+    FailureKind, FileSpec, Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding, Settings,
+    Status, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec, naming,
 };
 use solen_cloud::pikpak::Account;
 use solen_plugin::{FormatKey, Permission, Track};
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 /// 一次迁移：在给定的事务里把表结构升一个版本。
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 14] = [
+const MIGRATIONS: [Migration; 15] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -42,7 +44,160 @@ const MIGRATIONS: [Migration; 14] = [
     rebuild_with_web,
     rebuild_with_pending,
     localize_tasks_and_settings,
+    rebuild_with_queue_and_files,
 ];
+
+/// 队列序号相邻两项之间的默认步长，便于插空重排。
+const QUEUE_STEP: i64 = 1024;
+
+/// 第 15 版：队列、限速、按类型分目录、重名策略、完成后校验与来源页。
+/// 重建 `task` 表以扩展 `status`（新增 `queued`）和 `ask`（新增 `duplicate`）的 CHECK 约束，
+/// 并追加队列顺位、单任务限速、覆盖标记、重名原名、来源页、哈希与分目录标记列；
+/// 同时为 `settings` 表追加同时下载上限、全局下载限速、分目录配置、重名策略与校验模式。
+fn rebuild_with_queue_and_files(tx: &Transaction<'_>) -> Result<(), Error> {
+    let counter = task_counter(tx)?;
+    tx.execute_batch(
+        "CREATE TABLE task_v15 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL CHECK (kind IN ('pending', 'hls', 'file', 'torrent', 'cloud', 'web')),
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            headers TEXT NOT NULL,
+            source_page TEXT,
+            preference TEXT,
+            output_kind TEXT CHECK (output_kind IN ('mp4', 'hls', 'both')),
+            mp4_path TEXT,
+            hls_path TEXT,
+            live INTEGER CHECK (live IN (0, 1)),
+            file_path TEXT,
+            file_length INTEGER CHECK (file_length >= 0),
+            file_accepts_ranges INTEGER CHECK (file_accepts_ranges IN (0, 1)),
+            file_etag TEXT,
+            file_last_modified TEXT,
+            file_content_type TEXT,
+            chunk_size INTEGER CHECK (chunk_size > 0),
+            torrent_info_hash TEXT UNIQUE CHECK (length(torrent_info_hash) = 40
+                                                 AND torrent_info_hash NOT GLOB '*[^0-9a-f]*'),
+            torrent_root TEXT,
+            torrent_resume BLOB,
+            torrent_trusted INTEGER CHECK (torrent_trusted IN (0, 1)),
+            torrent_seeding INTEGER CHECK (torrent_seeding IN (0, 1)),
+            cloud_provider TEXT CHECK (cloud_provider IN ('pikpak')),
+            cloud_user TEXT CHECK (cloud_user != ''),
+            cloud_job TEXT CHECK (cloud_job != ''),
+            cloud_before TEXT CHECK (cloud_before IS NULL OR cloud_job IS NULL),
+            cloud_folder TEXT,
+            cloud_root TEXT,
+            web_extractor TEXT CHECK (web_extractor != ''),
+            web_video_id TEXT CHECK (web_video_id != ''),
+            web_video TEXT CHECK (web_video != ''),
+            web_audio TEXT CHECK (web_audio != ''),
+            web_container TEXT CHECK (web_container IN ('mp4', 'matroska', 'original')),
+            web_path TEXT,
+            web_plugin TEXT CHECK (web_plugin != ''),
+            folder TEXT,
+            auto_categorize INTEGER NOT NULL DEFAULT 1 CHECK (auto_categorize IN (0, 1)),
+            ask TEXT CHECK (ask IN ('quality', 'files', 'stream', 'confirm', 'page-challenge', 'page-login',
+                                    'page-play', 'components', 'duplicate')),
+            pending_torrent BLOB,
+            work_dir TEXT,
+            status TEXT NOT NULL CHECK (status IN ('preparing', 'waiting', 'running', 'queued', 'paused', 'failed',
+                                                   'done', 'discard-unfinished')),
+            error TEXT,
+            failure TEXT CHECK (
+                (status = 'failed') = (failure IS NOT NULL)
+                AND (failure IS NULL
+                     OR failure IN ('network', 'certificate', 'disk', 'output-taken', 'source-changed', 'not-expected',
+                                    'malformed', 'stalled', 'nothing-to-write', 'mp4-unsupported', 'unsupported',
+                                    'unrecoverable', 'cloud-login', 'cloud-quota', 'cloud-failed', 'cloud-api',
+                                    'integrity', 'web-login', 'web-geo', 'web-extract', 'web-gone',
+                                    'web-changed', 'web-denied', 'web-blocked', 'web-cookies',
+                                    'web-cookies-denied', 'plugin', 'other')
+                     OR failure GLOB 'status:[0-9][0-9][0-9]')
+            ),
+            cookie_reason TEXT CHECK (cookie_reason IS NULL OR (failure IS 'web-cookies' AND json_valid(cookie_reason))),
+            created_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            active_ms INTEGER NOT NULL DEFAULT 0 CHECK (active_ms >= 0),
+            total INTEGER CHECK (total >= 0),
+            duration_ms INTEGER CHECK (duration_ms >= 0),
+            bytes INTEGER CHECK (bytes >= 0),
+            width INTEGER CHECK (width > 0),
+            height INTEGER CHECK (height > 0),
+            write_only INTEGER NOT NULL DEFAULT 0 CHECK (write_only IN (0, 1)),
+            queue_pos INTEGER NOT NULL DEFAULT 0,
+            speed_limit INTEGER CHECK (speed_limit > 0),
+            overwrite INTEGER NOT NULL DEFAULT 0 CHECK (overwrite IN (0, 1)),
+            renamed_from TEXT CHECK (renamed_from != ''),
+            sha256 TEXT CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+            md5 TEXT CHECK (length(md5) = 32 AND md5 NOT GLOB '*[^0-9a-f]*'),
+            expected_checksum TEXT CHECK (expected_checksum != ''),
+            CHECK (status NOT IN ('preparing', 'waiting') OR kind = 'pending'),
+            CHECK (status NOT IN ('running', 'queued', 'done') OR kind != 'pending'),
+            CHECK ((status = 'waiting') = (ask IS NOT NULL)),
+            CHECK ((kind = 'pending') = (folder IS NOT NULL)),
+            CHECK (kind != 'pending' OR work_dir IS NULL),
+            CHECK (pending_torrent IS NULL OR (kind = 'pending' AND torrent_info_hash IS NOT NULL)),
+            CHECK (kind != 'hls' OR (preference IS NOT NULL AND output_kind IS NOT NULL AND live IS NOT NULL)),
+            CHECK (kind = 'hls' OR (preference IS NULL AND output_kind IS NULL AND live IS NULL AND mp4_path IS NULL
+                                    AND hls_path IS NULL AND total IS NULL AND write_only = 0)),
+            CHECK ((kind = 'file') = (file_path IS NOT NULL AND file_accepts_ranges IS NOT NULL)),
+            CHECK (kind = 'file' OR (file_path IS NULL AND file_accepts_ranges IS NULL AND file_length IS NULL
+                                     AND file_etag IS NULL AND file_last_modified IS NULL AND file_content_type IS NULL
+                                     AND chunk_size IS NULL)),
+            CHECK ((kind = 'torrent') = (torrent_root IS NOT NULL AND torrent_resume IS NOT NULL
+                                         AND torrent_trusted IS NOT NULL AND torrent_seeding IS NOT NULL)),
+            CHECK (kind = 'torrent' OR (torrent_root IS NULL AND torrent_resume IS NULL AND torrent_trusted IS NULL
+                                        AND torrent_seeding IS NULL)),
+            CHECK (kind != 'torrent' OR torrent_info_hash IS NOT NULL),
+            CHECK (kind IN ('torrent', 'pending') OR torrent_info_hash IS NULL),
+            CHECK (torrent_seeding IS NOT 1 OR status = 'done'),
+            CHECK (kind != 'torrent' OR (work_dir IS NULL AND headers = '[]')),
+            CHECK ((kind = 'cloud') = (cloud_provider IS NOT NULL AND cloud_user IS NOT NULL
+                                       AND cloud_folder IS NOT NULL)),
+            CHECK (kind = 'cloud' OR (cloud_provider IS NULL AND cloud_user IS NULL AND cloud_job IS NULL
+                                      AND cloud_before IS NULL AND cloud_folder IS NULL AND cloud_root IS NULL)),
+            CHECK (kind != 'cloud' OR (headers = '[]' AND (cloud_root IS NULL) = (work_dir IS NULL)
+                                       AND (cloud_root IS NULL OR cloud_job IS NOT NULL))),
+            CHECK ((kind = 'web') = (web_extractor IS NOT NULL AND web_video_id IS NOT NULL
+                                     AND web_container IS NOT NULL AND web_path IS NOT NULL
+                                     AND web_plugin IS NOT NULL)),
+            CHECK (kind = 'web' OR (web_extractor IS NULL AND web_video_id IS NULL AND web_video IS NULL
+                                    AND web_audio IS NULL AND web_container IS NULL AND web_path IS NULL
+                                    AND web_plugin IS NULL)),
+            CHECK (kind != 'web' OR ((web_video IS NOT NULL OR web_audio IS NOT NULL) AND work_dir IS NOT NULL))
+        ) STRICT;
+        INSERT INTO task_v15 (id, kind, title, url, headers, preference, output_kind, mp4_path, hls_path, live,
+                              file_path, file_length, file_accepts_ranges, file_etag, file_last_modified,
+                              file_content_type, chunk_size, torrent_info_hash, torrent_root, torrent_resume,
+                              torrent_trusted, torrent_seeding, cloud_provider, cloud_user, cloud_job, cloud_before,
+                              cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
+                              web_container, web_path, web_plugin, folder, ask, pending_torrent, work_dir, status,
+                              error, failure, cookie_reason, created_at, finished_at, active_ms, total, duration_ms,
+                              bytes, width, height, write_only, queue_pos)
+            SELECT id, kind, title, url, headers, preference, output_kind, mp4_path, hls_path, live,
+                   file_path, file_length, file_accepts_ranges, file_etag, file_last_modified,
+                   file_content_type, chunk_size, torrent_info_hash, torrent_root, torrent_resume,
+                   torrent_trusted, torrent_seeding, cloud_provider, cloud_user, cloud_job, cloud_before,
+                   cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
+                   web_container, web_path, web_plugin, folder, ask, pending_torrent, work_dir, status,
+                   error, failure, cookie_reason, created_at, finished_at, active_ms, total, duration_ms,
+                   bytes, width, height, write_only, id * 1024
+            FROM task;
+        DROP TABLE task;
+        ALTER TABLE task_v15 RENAME TO task;
+        ALTER TABLE settings ADD COLUMN max_concurrent INTEGER NOT NULL DEFAULT 3 CHECK (max_concurrent BETWEEN 1 AND 10);
+        ALTER TABLE settings ADD COLUMN download_limit INTEGER CHECK (download_limit > 0);
+        ALTER TABLE settings ADD COLUMN categorize INTEGER NOT NULL DEFAULT 0 CHECK (categorize IN (0, 1));
+        ALTER TABLE settings ADD COLUMN categories TEXT NOT NULL DEFAULT '{}'
+            CHECK (json_valid(categories) AND json_type(categories) = 'object');
+        ALTER TABLE settings ADD COLUMN on_duplicate TEXT NOT NULL DEFAULT 'auto-number'
+            CHECK (on_duplicate IN ('auto-number', 'ask'));
+        ALTER TABLE settings ADD COLUMN checksum TEXT NOT NULL DEFAULT 'sha256'
+            CHECK (checksum IN ('sha256', 'sha256-md5', 'off'));",
+    )?;
+    keep_task_counter(tx, counter)
+}
 
 /// 第 14 版。NULL 跟随系统，不把当前机器的语言写入用户偏好。
 fn localize_tasks_and_settings(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1117,7 +1272,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        file_accepts_ranges, torrent_info_hash, torrent_root, torrent_seeding, cloud_provider, \
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
-                       web_plugin, cookie_reason";
+                       web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
+                       renamed_from, sha256, md5, expected_checksum";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1421,7 +1577,7 @@ pub(crate) fn remove_plugin_repo(tx: &Transaction<'_>, repository: &str) -> Resu
 }
 
 /// 任务在表里各种类特有的列与任务目录的值（种类为 [`Columns::kind`]，只属于别的种类的列为 None：表上的 CHECK 按
-/// 种类核对），由 [`settle`] 写进表。
+/// 种类核对），由 [`settle_with`] 写进表。
 struct Columns<'a> {
     kind: &'static str,
     preference: Option<String>,
@@ -1612,6 +1768,10 @@ pub struct NewPending<'a> {
     pub headers: &'a [(String, String)],
     /// 保存目录，绝对路径
     pub folder: &'a Path,
+    /// 是否按设置「按类型分目录」自动归入子目录
+    pub auto_categorize: bool,
+    /// 可选来源网页地址
+    pub source_page: Option<&'a Url>,
     /// 来源是磁力链接或种子文件时：种子的编号（信息哈希的十六进制，小写），与已到手的续传数据（种子文件转成的；
     /// 磁力链接还没取到时为 None）
     pub torrent: Option<(&'a str, Option<&'a [u8]>)>,
@@ -1636,33 +1796,62 @@ pub fn insert_pending(
     {
         return Err(Error::TorrentTaken(existing));
     }
+    let next_pos: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(queue_pos), 0) + ?1 FROM task",
+        [QUEUE_STEP],
+        |row| row.get(0),
+    )?;
     tx.execute(
-        "INSERT INTO task (kind, title, url, headers, folder, torrent_info_hash, pending_torrent, status, created_at)
-         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, 'preparing', ?7)",
+        "INSERT INTO task (kind, title, url, headers, source_page, folder, auto_categorize, torrent_info_hash,
+                           pending_torrent, status, created_at, queue_pos)
+         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'preparing', ?9, ?10)",
         params![
             pending.title,
             pending.url.as_str(),
             to_json(&pending.headers),
+            pending.source_page.map(Url::as_str),
             utf8(pending.folder)?,
+            pending.auto_categorize,
             info_hash,
             resume.flatten(),
             created_at,
+            next_pos,
         ],
     )?;
     Ok(TaskId(tx.last_insert_rowid()))
 }
 
-/// 把还没定下的任务 `id` 定下为 `spec`（种类、标题、地址、请求头与各种类特有的内容都照它），任务目录为 `work_dir`、
-/// BT 任务的续传数据为 `resume`（别的任务没有，为 None；BT 任务没有任务目录），状态改为运行中；保存目录、在等什么与没
-/// 定下时存的种子续传数据清掉。输出或任务目录与别的任务的输出或任务目录相同（按 [`naming::path_key`] 比较）时报
-/// [`Error::PathTaken`]：共用任务目录时，放弃其中一个会删掉另一个已下的内容；共用输出时，后写出的那个要到写出时才失败。BT 任务的种子已在别的任务里时报 [`Error::TorrentTaken`]，没有这个还没
-/// 定下的任务时报 [`Error::NotFound`]。
+/// 定下任务时的附加选项。
+#[derive(Default)]
+pub struct SettleOptions<'a> {
+    /// 定下后进入排队（`Status::Queued`）而非直接运行
+    pub queued: bool,
+    /// 用户在重名询问中选择了覆盖已有磁盘输出（仅允许覆盖已完成旧任务或磁盘已有文件，不允许冲突未完成任务）
+    pub overwrite: bool,
+    /// 自动编号避开重名时的原始名称
+    pub renamed_from: Option<&'a str>,
+}
+
+/// 把还没定下的任务 `id` 定下为 `spec`（默认直接运行，不覆盖）。
+#[cfg(test)]
 pub fn settle(
     tx: &Transaction<'_>,
     id: TaskId,
     spec: &TaskSpec,
     work_dir: Option<&Path>,
     resume: Option<&[u8]>,
+) -> Result<(), Error> {
+    settle_with(tx, id, spec, work_dir, resume, SettleOptions::default())
+}
+
+/// 把还没定下的任务 `id` 定下为 `spec`，支持排队、覆盖与记录重名原名。
+pub fn settle_with(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    spec: &TaskSpec,
+    work_dir: Option<&Path>,
+    resume: Option<&[u8]>,
+    options: SettleOptions<'_>,
 ) -> Result<(), Error> {
     let columns = Columns::of(spec, work_dir)?;
     if let Some(info_hash) = columns.info_hash
@@ -1671,18 +1860,34 @@ pub fn settle(
     {
         return Err(Error::TorrentTaken(existing));
     }
-    columns.free(&taken_except(tx, Some(id))?)?;
+    let taken = if options.overwrite {
+        taken_active_except(tx, Some(id))?
+    } else {
+        taken_except(tx, Some(id))?
+    };
+    columns.free(&taken)?;
+    let status = if options.queued { "queued" } else { "running" };
+    // 保留 insert_pending 已分配的排队位置，保证按添加顺序排队及准备中暂停再继续回到原位；
+    // 仅当原位置为空或 <= 0 时才分配新的队尾位置
+    let fallback_pos: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(queue_pos), 0) + ?1 FROM task WHERE id != ?2",
+        params![QUEUE_STEP, id.0],
+        |row| row.get(0),
+    )?;
     let settled = tx.execute(
-        "UPDATE task SET kind = ?2, title = ?3, url = ?4, headers = ?5, preference = ?6, output_kind = ?7,
-                         mp4_path = ?8, hls_path = ?9, live = ?10, file_path = ?11, file_length = ?12,
-                         file_etag = ?13, file_last_modified = ?14, file_content_type = ?15, chunk_size = ?16,
-                         work_dir = ?17, file_accepts_ranges = ?18, torrent_info_hash = ?19, torrent_root = ?20,
-                         torrent_resume = ?21, torrent_trusted = ?22, torrent_seeding = ?23, cloud_provider = ?24,
-                         cloud_job = ?25, cloud_folder = ?26, cloud_root = ?27, cloud_user = ?28,
-                         cloud_before = ?29, web_extractor = ?30, web_video_id = ?31, web_video = ?32,
-                         web_audio = ?33, web_container = ?34, web_path = ?35, web_plugin = ?36,
-                         status = 'running', error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
-                         pending_torrent = NULL
+        "UPDATE task SET kind = ?2, title = ?3, url = ?4, headers = ?5, source_page = COALESCE(?6, source_page),
+                         preference = ?7, output_kind = ?8,
+                         mp4_path = ?9, hls_path = ?10, live = ?11, file_path = ?12, file_length = ?13,
+                         file_etag = ?14, file_last_modified = ?15, file_content_type = ?16, chunk_size = ?17,
+                         work_dir = ?18, file_accepts_ranges = ?19, torrent_info_hash = ?20, torrent_root = ?21,
+                         torrent_resume = ?22, torrent_trusted = ?23, torrent_seeding = ?24, cloud_provider = ?25,
+                         cloud_job = ?26, cloud_folder = ?27, cloud_root = ?28, cloud_user = ?29,
+                         cloud_before = ?30, web_extractor = ?31, web_video_id = ?32, web_video = ?33,
+                         web_audio = ?34, web_container = ?35, web_path = ?36, web_plugin = ?37,
+                         status = ?38, error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
+                         pending_torrent = NULL,
+                         queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
+                         overwrite = ?40, renamed_from = ?41
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -1690,6 +1895,7 @@ pub fn settle(
             spec.title,
             spec.url.as_str(),
             to_json(&spec.headers),
+            spec.source_page.as_ref().map(Url::as_str),
             columns.preference,
             columns.output_kind,
             columns.mp4,
@@ -1721,6 +1927,10 @@ pub fn settle(
             columns.web_container,
             columns.web_path,
             columns.web_plugin,
+            status,
+            fallback_pos,
+            options.overwrite,
+            options.renamed_from,
         ],
     )?;
     if settled == 0 {
@@ -1803,7 +2013,8 @@ pub fn set_redirected_magnet(
         return Err(Error::TorrentTaken(existing));
     }
     if tx.execute(
-        "UPDATE task SET url = ?2, headers = '[]', torrent_info_hash = ?3, pending_torrent = NULL
+        "UPDATE task SET source_page = COALESCE(source_page, CASE WHEN url LIKE 'http://%' OR url LIKE 'https://%' THEN url END),
+                         url = ?2, headers = '[]', torrent_info_hash = ?3, pending_torrent = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![id.0, url.as_str(), info_hash],
     )? == 0
@@ -1823,7 +2034,8 @@ pub fn set_redirected_url(
 ) -> Result<(), Error> {
     let encoded = serde_json::to_string(headers).expect("字符串对列表总能写成 JSON");
     if tx.execute(
-        "UPDATE task SET url = ?2, headers = ?3, torrent_info_hash = NULL, pending_torrent = NULL
+        "UPDATE task SET source_page = COALESCE(source_page, CASE WHEN url LIKE 'http://%' OR url LIKE 'https://%' THEN url END),
+                         url = ?2, headers = ?3, torrent_info_hash = NULL, pending_torrent = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![id.0, url.as_str(), encoded],
     )? == 0
@@ -1892,6 +2104,43 @@ fn taken_except(tx: &Transaction<'_>, except: Option<TaskId>) -> Result<HashSet<
     let mut statement = tx.prepare(
         "SELECT mp4_path, hls_path, file_path, torrent_root, cloud_root, web_path, work_dir FROM task
          WHERE ?1 IS NULL OR id != ?1",
+    )?;
+    let rows = statement.query_map([except.map(|id| id.0)], |row| {
+        Ok([
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ])
+    })?;
+    let mut taken = HashSet::new();
+    for row in rows {
+        taken.extend(
+            row?.into_iter()
+                .flatten()
+                .map(|path| naming::path_key(&path)),
+        );
+    }
+    Ok(taken)
+}
+
+/// 未完成任务（含所有任务目录）占用的路径的比较键：重名询问中选择覆盖时，只允许覆盖磁盘文件或已完成旧任务留下的文件，
+/// 不允许覆盖其他未完成任务的输出或任务目录。
+pub fn taken_active_paths(tx: &Transaction<'_>) -> Result<HashSet<String>, Error> {
+    taken_active_except(tx, None)
+}
+
+fn taken_active_except(
+    tx: &Transaction<'_>,
+    except: Option<TaskId>,
+) -> Result<HashSet<String>, Error> {
+    let mut statement = tx.prepare(
+        "SELECT mp4_path, hls_path, file_path, torrent_root, cloud_root, web_path, work_dir
+         FROM task
+         WHERE (status != 'done' OR torrent_seeding = 1) AND (?1 IS NULL OR id != ?1)",
     )?;
     let rows = statement.query_map([except.map(|id| id.0)], |row| {
         Ok([
@@ -2026,6 +2275,7 @@ pub fn set_status(tx: &Transaction<'_>, id: TaskId, status: &Status) -> Result<(
         Status::Preparing => ("preparing", None, None, None),
         Status::Waiting(ask) => ("waiting", None, None, Some(ask.code())),
         Status::Running => ("running", None, None, None),
+        Status::Queued => ("queued", None, None, None),
         Status::Paused => ("paused", None, None, None),
         Status::Failed(failure) => (
             "failed",
@@ -2061,9 +2311,150 @@ pub fn pause_interrupted(tx: &Transaction<'_>) -> Result<usize, Error> {
         [],
     )?;
     Ok(tx.execute(
-        "UPDATE task SET status = 'paused' WHERE status IN ('running', 'preparing')",
+        "UPDATE task SET status = 'paused' WHERE status IN ('running', 'preparing', 'queued')",
         [],
     )?)
+}
+
+/// 当前处于排队中的任务编号，按启动顺序（`queue_pos ASC, id ASC`）。
+pub fn queued_ids(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
+    let mut statement =
+        tx.prepare("SELECT id FROM task WHERE status = 'queued' ORDER BY queue_pos ASC, id ASC")?;
+    let ids = statement
+        .query_map([], |row| row.get(0).map(TaskId))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// 将 `ids` 移到队列最前（保持 `ids` 之间的相对顺序），仅重排未完成且非放弃未完成任务，避免改动历史已完成记录。
+/// 传入不存在或已完成/放弃未完成的任务编号时明确报错；返回实际被更新过的任务列表。
+pub fn move_to_front(tx: &Transaction<'_>, ids: &[TaskId]) -> Result<Vec<Task>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = active_queue_order(tx)?;
+    let active_set: HashSet<TaskId> = all.iter().copied().collect();
+    let mut ordered = Vec::with_capacity(all.len());
+    let mut seen = HashSet::new();
+    for &id in ids {
+        if !active_set.contains(&id) {
+            return if get(tx, id)?.is_some() {
+                Err(Error::InvalidInput(
+                    "已完成或放弃未完成的任务不能调整排队顺序".to_owned(),
+                ))
+            } else {
+                Err(Error::NotFound(id))
+            };
+        }
+        if seen.insert(id) {
+            ordered.push(id);
+        }
+    }
+    for id in all {
+        if !seen.contains(&id) {
+            ordered.push(id);
+        }
+    }
+    apply_queue_order(tx, &ordered)
+}
+
+/// 将任务 `id` 移动到任务 `before` 之前（`None` 表示排到末尾），保持其余未完成任务的相对顺序。
+pub fn move_in_queue(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    before: Option<TaskId>,
+) -> Result<Vec<Task>, Error> {
+    let mut ordered = active_queue_order(tx)?;
+    let Some(from) = ordered.iter().position(|&item| item == id) else {
+        return if get(tx, id)?.is_some() {
+            Err(Error::InvalidInput(
+                "已完成或放弃未完成的任务不能调整排队顺序".to_owned(),
+            ))
+        } else {
+            Err(Error::NotFound(id))
+        };
+    };
+    if before == Some(id) {
+        return Ok(Vec::new());
+    }
+    ordered.remove(from);
+    match before {
+        Some(target) => {
+            let Some(pos) = ordered.iter().position(|&item| item == target) else {
+                return if get(tx, target)?.is_some() {
+                    Err(Error::InvalidInput("目标任务不在可排队范围内".to_owned()))
+                } else {
+                    Err(Error::NotFound(target))
+                };
+            };
+            ordered.insert(pos, id);
+        }
+        None => ordered.push(id),
+    }
+    apply_queue_order(tx, &ordered)
+}
+
+fn active_queue_order(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
+    let mut statement = tx.prepare(
+        "SELECT id FROM task
+         WHERE status NOT IN ('done', 'discard-unfinished')
+         ORDER BY queue_pos ASC, id ASC",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get(0).map(TaskId))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+fn apply_queue_order(tx: &Transaction<'_>, ordered: &[TaskId]) -> Result<Vec<Task>, Error> {
+    let mut changed = Vec::new();
+    for (index, &id) in ordered.iter().enumerate() {
+        let pos = (index as i64 + 1) * QUEUE_STEP;
+        let updated = tx.execute(
+            "UPDATE task SET queue_pos = ?2 WHERE id = ?1 AND queue_pos != ?2",
+            params![id.0, pos],
+        )?;
+        if updated > 0
+            && let Some(task) = get(tx, id)?
+        {
+            changed.push(task);
+        }
+    }
+    Ok(changed)
+}
+
+/// 记下单任务下载限速（字节每秒；None 为不限）。超过 `i64::MAX` 时拒绝写入。
+pub fn set_task_speed_limit(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    limit: Option<NonZeroU64>,
+) -> Result<(), Error> {
+    let value = match limit {
+        Some(v) => Some(i64::try_from(v.get()).map_err(|_| {
+            Error::InvalidInput(format!("限速值超出允许范围（最大 {} 字节/秒）", i64::MAX))
+        })?),
+        None => None,
+    };
+    if tx.execute(
+        "UPDATE task SET speed_limit = ?2 WHERE id = ?1",
+        params![id.0, value],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 记下完成后算出的单文件哈希值。
+pub fn set_checksums(tx: &Transaction<'_>, id: TaskId, checksums: &Checksums) -> Result<(), Error> {
+    if tx.execute(
+        "UPDATE task SET sha256 = ?2, md5 = ?3 WHERE id = ?1",
+        params![id.0, checksums.sha256.as_deref(), checksums.md5.as_deref()],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
 }
 
 /// 停下等用户、等的是 `ask` 的任务，按新建先后。
@@ -2441,6 +2832,15 @@ struct Row {
     active_ms: i64,
     web_plugin: Option<String>,
     cookie_reason: Option<String>,
+    source_page: Option<String>,
+    auto_categorize: bool,
+    queue_pos: i64,
+    speed_limit: Option<i64>,
+    overwrite: bool,
+    renamed_from: Option<String>,
+    sha256: Option<String>,
+    md5: Option<String>,
+    expected_checksum: Option<String>,
 }
 
 impl Row {
@@ -2495,6 +2895,15 @@ impl Row {
             active_ms: row.get(46)?,
             web_plugin: row.get(47)?,
             cookie_reason: row.get(48)?,
+            source_page: row.get(49)?,
+            auto_categorize: row.get(50)?,
+            queue_pos: row.get(51)?,
+            speed_limit: row.get(52)?,
+            overwrite: row.get(53)?,
+            renamed_from: row.get(54)?,
+            sha256: row.get(55)?,
+            md5: row.get(56)?,
+            expected_checksum: row.get(57)?,
         })
     }
 
@@ -2578,7 +2987,10 @@ impl Row {
             _ => return Err(corrupt("网页视频的各列")),
         };
         let pending = match (self.kind.as_str(), self.folder.map(PathBuf::from)) {
-            ("pending", Some(folder)) if folder.is_absolute() => Some(PendingSpec { folder }),
+            ("pending", Some(folder)) if folder.is_absolute() => Some(PendingSpec {
+                folder,
+                auto_categorize: self.auto_categorize,
+            }),
             ("pending", _) => return Err(corrupt("保存目录")),
             (_, None) => None,
             (_, Some(_)) => return Err(corrupt("保存目录")),
@@ -2687,6 +3099,7 @@ impl Row {
                 Status::Waiting(Ask::parse(&ask).ok_or_else(|| corrupt("在等什么"))?)
             }
             ("running", None, None, None) if settled => Status::Running,
+            ("queued", None, None, None) if settled => Status::Queued,
             ("paused", None, None, None) => Status::Paused,
             ("failed", Some(message), Some(code), None) => Status::Failed(Failure {
                 kind: match FailureKind::parse(&code).ok_or_else(|| corrupt("失败的种类"))? {
@@ -2708,12 +3121,26 @@ impl Row {
         let active = u64::try_from(self.active_ms)
             .map(Duration::from_millis)
             .map_err(|_| corrupt("运行时长"))?;
+        let source_page = self
+            .source_page
+            .map(|text| Url::parse(&text).map_err(|_| corrupt("来源网页地址")))
+            .transpose()?;
+        let speed_limit = self
+            .speed_limit
+            .map(|v| {
+                u64::try_from(v)
+                    .ok()
+                    .and_then(NonZeroU64::new)
+                    .ok_or_else(|| corrupt("单任务限速"))
+            })
+            .transpose()?;
         Ok(Task {
             id,
             spec: TaskSpec {
                 title: self.title,
                 url,
                 headers,
+                source_page,
                 kind,
             },
             status,
@@ -2725,6 +3152,15 @@ impl Row {
             seeding: self.torrent_seeding.unwrap_or(false),
             finished_at: self.finished_at,
             active,
+            queue_pos: self.queue_pos,
+            speed_limit,
+            overwrite: self.overwrite,
+            renamed_from: self.renamed_from,
+            checksums: Checksums {
+                sha256: self.sha256,
+                md5: self.md5,
+            },
+            expected_checksum: self.expected_checksum,
         })
     }
 }
@@ -2843,6 +3279,12 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         bool,
         Option<u16>,
         Option<String>,
+        u8,
+        Option<i64>,
+        bool,
+        String,
+        String,
+        String,
     );
     let (
         folder,
@@ -2860,10 +3302,17 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         control_enabled,
         control_port,
         language,
+        max_concurrent,
+        download_limit,
+        categorize,
+        categories,
+        on_duplicate,
+        checksum,
     ): Columns = tx.query_row(
             "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                     torrent_proxy, web_preference, confirm_before_start, web_pages, control_enabled,
-                    control_port, language
+                    control_port, language, max_concurrent, download_limit, categorize, categories,
+                    on_duplicate, checksum
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -2883,6 +3332,12 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                     row.get(12)?,
                     row.get(13)?,
                     row.get(14)?,
+                    row.get(15)?,
+                    row.get(16)?,
+                    row.get(17)?,
+                    row.get(18)?,
+                    row.get(19)?,
+                    row.get(20)?,
                 ))
             },
         )?;
@@ -2948,7 +3403,82 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         web_pages,
         control_enabled,
         control_port,
+        max_concurrent,
+        download_limit: download_limit
+            .map(|v| {
+                u64::try_from(v)
+                    .ok()
+                    .and_then(NonZeroU64::new)
+                    .ok_or_else(|| Error::Corrupt("设置里的全局下载限速".to_owned()))
+            })
+            .transpose()?,
+        categorize,
+        categories: CategoryRules::from_json(&categories)?,
+        on_duplicate: DuplicatePolicy::parse(&on_duplicate)
+            .ok_or_else(|| Error::Corrupt("设置里的重名策略".to_owned()))?,
+        checksum: ChecksumMode::parse(&checksum)
+            .ok_or_else(|| Error::Corrupt("设置里的完成后校验".to_owned()))?,
     })
+}
+
+/// 记下同时下载任务数上限（1 到 10，表上有 CHECK）。
+pub fn set_max_concurrent(tx: &Transaction<'_>, count: u8) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET max_concurrent = ?1 WHERE id = 1",
+        params![count],
+    )?;
+    Ok(())
+}
+
+/// 记下全局下载限速（字节每秒；None 为不限）。超过 `i64::MAX` 时拒绝写入。
+pub fn set_download_limit(tx: &Transaction<'_>, limit: Option<NonZeroU64>) -> Result<(), Error> {
+    let value = match limit {
+        Some(v) => Some(i64::try_from(v.get()).map_err(|_| {
+            Error::InvalidInput(format!("限速值超出允许范围（最大 {} 字节/秒）", i64::MAX))
+        })?),
+        None => None,
+    };
+    tx.execute(
+        "UPDATE settings SET download_limit = ?1 WHERE id = 1",
+        params![value],
+    )?;
+    Ok(())
+}
+
+/// 记下是否启用按类型分目录。
+pub fn set_categorize(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET categorize = ?1 WHERE id = 1",
+        params![enabled],
+    )?;
+    Ok(())
+}
+
+/// 记下按类型分目录规则。
+pub fn set_categories(tx: &Transaction<'_>, rules: &CategoryRules) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET categories = ?1 WHERE id = 1",
+        [rules.to_json()],
+    )?;
+    Ok(())
+}
+
+/// 记下重名文件处理策略。
+pub fn set_on_duplicate(tx: &Transaction<'_>, policy: DuplicatePolicy) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET on_duplicate = ?1 WHERE id = 1",
+        [policy.code()],
+    )?;
+    Ok(())
+}
+
+/// 记下完成后校验模式。
+pub fn set_checksum(tx: &Transaction<'_>, mode: ChecksumMode) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET checksum = ?1 WHERE id = 1",
+        [mode.code()],
+    )?;
+    Ok(())
 }
 
 /// 记下打开应用时开不开控制协议。
@@ -3297,6 +3827,8 @@ mod tests {
             url: &spec.url,
             headers: &spec.headers,
             folder: &m(""),
+            auto_categorize: false,
+            source_page: spec.source_page.as_ref(),
             torrent: None,
         };
         let id = insert_pending(tx, &pending, created_at)?;
@@ -3314,6 +3846,7 @@ mod tests {
                 .parse()
                 .unwrap(),
             headers: vec![("Referer".into(), "https://example.com/".into())],
+            source_page: None,
             kind: Kind::Hls(HlsSpec {
                 preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                 output,
@@ -3327,6 +3860,7 @@ mod tests {
             title: "数据.zip".into(),
             url: "https://files.example.com/d/1".parse().unwrap(),
             headers: Vec::new(),
+            source_page: None,
             kind: Kind::File(FileSpec {
                 path,
                 expected: Expected {
@@ -3649,6 +4183,7 @@ mod tests {
             title: "专辑".into(),
             url: format!("magnet:?xt=urn:btih:{info_hash}").parse().unwrap(),
             headers: Vec::new(),
+            source_page: None,
             kind: Kind::Torrent(TorrentSpec {
                 info_hash: info_hash.into(),
                 root,
@@ -3759,6 +4294,7 @@ mod tests {
             title: "Show".into(),
             url: "magnet:?xt=urn:btih:x".parse().unwrap(),
             headers: Vec::new(),
+            source_page: None,
             kind: Kind::Cloud(CloudSpec {
                 provider: CloudProvider::PikPak,
                 user: "user-1".into(),
@@ -4017,6 +4553,7 @@ mod tests {
             title: "节目.mp4".into(),
             url: "https://www.youtube.com/watch?v=x".parse().unwrap(),
             headers: vec![("Cookie".into(), "SID=a".into())],
+            source_page: None,
             kind: Kind::Web(WebSpec {
                 extractor: "Youtube".into(),
                 video_id: "x".into(),
@@ -4846,6 +5383,8 @@ mod tests {
             url: &URL,
             headers: &HEADERS,
             folder,
+            auto_categorize: true,
+            source_page: None,
             torrent,
         }
     }
@@ -4868,7 +5407,11 @@ mod tests {
                 title: "watch".into(),
                 url: "https://a.example/watch?v=1".parse().unwrap(),
                 headers: Vec::new(),
-                kind: Kind::Pending(PendingSpec { folder: m("") }),
+                source_page: None,
+                kind: Kind::Pending(PendingSpec {
+                    folder: m(""),
+                    auto_categorize: true,
+                }),
             }
         );
         assert_eq!(

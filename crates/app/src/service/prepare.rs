@@ -82,6 +82,30 @@ pub enum Stage {
     Asking(Offer),
 }
 
+/// 重名文件询问时的可选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateOffer {
+    /// 目标保存目录
+    pub folder: PathBuf,
+    /// 发生重名的原文件名/主名
+    pub name: String,
+    /// 自动编号后的建议文件名/主名
+    pub suggested: String,
+    /// 是否允许覆盖（当且仅当没有其他未完成任务占用此路径或任务目录时为 true）
+    pub can_overwrite: bool,
+}
+
+/// 用户对重名询问的决定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplicateChoice {
+    /// 自动编号另存为（如 `a 2.mp4`）
+    AutoNumber,
+    /// 覆盖目标位置已有文件
+    Overwrite,
+    /// 改名为指定的新名称（文件名或主名）
+    Rename(String),
+}
+
 /// 停下等用户时给出的可选项；在等什么（[`Ask`]）由它得出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
@@ -107,6 +131,8 @@ pub enum Offer {
     /// 用户自己打开了网页（[`Answer::OpenPage`]）：网页由宿主显示着，找到的流随时列在里面；任务不自己往下走，等用户说
     /// 找好了（[`Answer::Found`]）
     Browsing(Vec<StreamOption>),
+    /// 目标目录已有同名文件（设置「重名时 = 询问」），等用户选另存、覆盖或改名
+    Duplicate(DuplicateOffer),
 }
 
 /// 网页里找到的一条流。
@@ -141,6 +167,7 @@ impl Offer {
             Offer::Streams(_) => Ask::Stream,
             Offer::Page(ask) => Ask::Page(*ask),
             Offer::Browsing(_) => Ask::Page(PageAsk::Play),
+            Offer::Duplicate(_) => Ask::Duplicate,
         }
     }
 }
@@ -180,6 +207,8 @@ pub enum Answer {
     SkipLogin,
     /// 换掉任务的请求头并从头准备；对哪种可选项都可以，来源是磁力链接或种子文件的任务没有请求头
     Headers(Vec<(String, String)>),
+    /// 重名询问的决定（[`Offer::Duplicate`]）
+    Duplicate(DuplicateChoice),
 }
 
 /// 一轮准备从哪里走起。
@@ -211,6 +240,8 @@ pub(super) struct Asked {
     streams: Vec<Option<Origin>>,
     /// 登录用的网页开着（[`PageAsk::Login`]）时：用户的回答经它交给开着网页的那一轮
     pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
+    /// [`Offer::Duplicate`] 时保留已准备好的草稿，用户决定后直接按该草稿定下
+    pending_draft: Option<Box<Draft>>,
 }
 
 /// 用户对登录用的网页的回答。
@@ -246,6 +277,7 @@ impl Asked {
             origin: None,
             streams: Vec::new(),
             login: None,
+            pending_draft: None,
         }
     }
 
@@ -295,6 +327,7 @@ impl Asked {
             origin: None,
             streams,
             login: None,
+            pending_draft: None,
         }
     }
 }
@@ -509,6 +542,31 @@ fn absolute(folder: &Path) -> Result<(), Error> {
     }
 }
 
+/// 从来源网页（如网页找流、插件重定向）保留可打开的来源页地址。
+fn source_page_of(task: &Task, origin: Option<&Origin>) -> Option<Url> {
+    if let Some(page) = &task.spec.source_page {
+        return Some(page.clone());
+    }
+    if let Some(origin) = origin
+        && origin.url != task.spec.url
+        && matches!(task.spec.url.scheme(), "http" | "https")
+    {
+        return Some(task.spec.url.clone());
+    }
+    None
+}
+
+/// 按设置「按类型分目录」决定自动定下时的实际目录。
+fn categorized(
+    task: &Task,
+    fallback: PathBuf,
+    settings: &Settings,
+    cat: crate::Category,
+) -> PathBuf {
+    let auto = task.spec.pending().is_some_and(|p| p.auto_categorize);
+    settings.resolve_folder(&fallback, auto, cat)
+}
+
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
 /// 没有时照任务自己的。
 fn hls_draft(
@@ -526,6 +584,10 @@ fn hls_draft(
             |origin| origin.headers.clone(),
         ),
         folder,
+        source_page: source_page_of(task, origin),
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
         kind: DraftKind::Hls {
             title: origin.and_then(|origin| origin.title.clone()),
             preference,
@@ -554,6 +616,7 @@ pub(super) fn hls_next(
         Offer::Confirm(Recognized::Hls(probe))
     } else {
         let preference = default_preference(&probe);
+        let folder = categorized(task, folder, settings, crate::Category::Video);
         return Next::Settle(Box::new(hls_draft(
             task,
             &probe,
@@ -599,6 +662,10 @@ fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Ori
             |origin| origin.headers.clone(),
         ),
         folder,
+        source_page: source_page_of(task, origin),
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
         kind: DraftKind::File {
             name: Some(resolved_file_name(info, origin)),
             expected: Expected::from(info),
@@ -618,6 +685,7 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
         .and_then(|page| hs_m3u8_core::Url::parse(page).ok())
         .filter(|page| matches!(page.scheme(), "http" | "https"))
         .unwrap_or_else(|| task.spec.url.clone());
+    let source_page = task.spec.source_page.clone().or_else(|| Some(url.clone()));
     Draft {
         url,
         headers: task
@@ -628,6 +696,10 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
             .cloned()
             .collect(),
         folder,
+        source_page,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
         kind: DraftKind::Web(Box::new(WebDraft {
             plugin: resolved.plugin.clone(),
             title: resolved.media.title.clone(),
@@ -647,6 +719,10 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
         url: task.spec.url.clone(),
         headers: Vec::new(),
         folder,
+        source_page: task.spec.source_page.clone(),
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
         kind: DraftKind::Torrent { resume, wanted },
     }
 }
@@ -657,6 +733,15 @@ impl Shared {
         self: &Arc<Self>,
         intake: Intake,
         created_at: i64,
+    ) -> Result<Task, Error> {
+        self.add_with_categorize(intake, created_at, true).await
+    }
+
+    pub(super) async fn add_with_categorize(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        auto_categorize: bool,
     ) -> Result<Task, Error> {
         let Intake {
             url,
@@ -735,6 +820,8 @@ impl Shared {
                 url: &url,
                 headers: &headers,
                 folder: &folder,
+                auto_categorize,
+                source_page: None,
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
@@ -754,7 +841,7 @@ impl Shared {
     pub(super) fn begin_flow(
         self: &Arc<Self>,
         tx: Transaction<'_>,
-        applied: Vec<(TaskId, Ending)>,
+        applied: super::AppliedUnsaved,
         mut task: Task,
         entry: Entry,
         added: bool,
@@ -880,10 +967,21 @@ impl Shared {
         }
         // 没登录时任务照旧
         self.pikpak_session_in(&tx)?;
+        let settings = store::settings(&tx)?;
+        let folder = categorized(
+            &task,
+            pending.folder.clone(),
+            &settings,
+            crate::Category::Torrent,
+        );
         let draft = Draft {
             url: task.spec.url.clone(),
             headers: Vec::new(),
-            folder: pending.folder.clone(),
+            folder,
+            source_page: task.spec.source_page.clone(),
+            overwrite: false,
+            auto_number: false,
+            custom_name: None,
             kind: DraftKind::Cloud { provider },
         };
         self.begin_flow(tx, applied, task, Entry::Settle(Box::new(draft)), false)
@@ -978,8 +1076,10 @@ impl Shared {
                     .await
                     .unwrap_or(Err(Stop::Cancelled));
                 match settled {
-                    // 登记已换成下载的：这一轮的登记释放时不动它
-                    Ok(()) => return,
+                    // 登记已换成下载的或任务已定下进入排队：这一轮结束
+                    Ok(None) => return,
+                    // 重名询问：停在 Waiting(Ask::Duplicate)
+                    Ok(Some(asked)) => Ok(asked),
                     Err(stop) => Err(stop),
                 }
             }
@@ -1415,6 +1515,8 @@ impl Shared {
                 ..Asked::plain(Offer::Confirm(Recognized::File(Box::new(info))))
             })
         } else {
+            let cat = settings.categories.classify_file(&name);
+            let folder = categorized(task, folder, settings, cat);
             Next::Settle(Box::new(file_draft(task, &info, folder, origin.as_ref())))
         })
     }
@@ -1526,6 +1628,13 @@ impl Shared {
         self.rename(flow, &task, &resolved.media.title)?;
         Ok(
             if resolved.choices.len() == 1 && !settings.confirm_before_start {
+                let option = &resolved.choices[0];
+                let cat = if option.video.is_none() && option.audio.is_some() {
+                    crate::Category::Audio
+                } else {
+                    crate::Category::Video
+                };
+                let folder = categorized(&task, folder, settings, cat);
                 Next::Settle(Box::new(web_draft(&task, &resolved, 0, folder)))
             } else {
                 Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
@@ -1742,36 +1851,43 @@ impl Shared {
             )))))
         } else {
             let all = info.files.iter().map(|file| file.index).collect();
+            let folder = categorized(task, folder, settings, crate::Category::Torrent);
             Next::Settle(Box::new(torrent_draft(task, resume, all, folder)))
         })
     }
 
-    /// 都定了：照 `draft` 取名、定任务目录，把任务定下并开始（见 [`Shared::settle_and_start`]）。这一轮已被取消时为
-    /// [`Stop::Cancelled`]。
-    async fn settle(self: &Arc<Self>, flow: &Flow, draft: Draft) -> Result<(), Stop> {
+    /// 都定了：照 `draft` 取名、定任务目录，把任务定下并开始（或进入排队）；命中重名询问时返回 `Ok(Some(Asked))`。
+    async fn settle(self: &Arc<Self>, flow: &Flow, draft: Draft) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
+        let original = draft.clone();
         let settled = self
-            .establish(draft, |spec, work_dir, resume| {
-                self.settle_and_start(flow, spec, work_dir, resume)
+            .establish(draft, |spec, work_dir, resume, overwrite, renamed_from| {
+                self.settle_and_start(flow, spec, work_dir, resume, overwrite, renamed_from)
             })
             .await;
         match settled {
-            Ok(_) => Ok(()),
+            Ok(super::EstablishOutcome::Settled) => Ok(None),
+            Ok(super::EstablishOutcome::Duplicate(offer)) => Ok(Some(Asked {
+                offer: Offer::Duplicate(offer),
+                origin: None,
+                streams: Vec::new(),
+                login: None,
+                pending_draft: Some(Box::new(original)),
+            })),
             Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
             Err(error) => Err(Stop::of(&error)),
         }
     }
 
-    /// 把这一轮的任务定下为 `spec`（任务目录 `work_dir`、BT 的续传数据 `resume`）并开始：在 `store` 锁内核对这一轮
-    /// 没被取消、没被顶掉、服务没关闭（都报 [`Error::Closed`]，调用方按取消处理），在一个事务里定下并开始下载，提交后
-    /// 把运行登记换成下载的，发 [`Event::Changed`]。提交不了时任务照旧没定下：已开始的下载取消、它建出的任务目录
-    /// 删掉（见 [`Shared::abandon`]）。调用方须在运行时里。
+    /// 把这一轮的任务定下为 `spec`（任务目录 `work_dir`、BT 的续传数据 `resume`）并开始或进入排队。
     fn settle_and_start(
         self: &Arc<Self>,
         flow: &Flow,
         spec: &TaskSpec,
         work_dir: Option<PathBuf>,
         resume: Option<Vec<u8>>,
+        overwrite: bool,
+        renamed_from: Option<&str>,
     ) -> Result<Task, Error> {
         let id = flow.id;
         let mut store = lock(&self.store);
@@ -1783,8 +1899,49 @@ impl Shared {
         }
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;
-        store::settle(&tx, id, spec, work_dir.as_deref(), resume.as_deref())?;
+        let settings = store::settings(&tx)?;
+        let needs_slot = super::spec_occupies_slot(spec, Run::Resume);
+        let queued = needs_slot && self.active_slots() >= usize::from(settings.max_concurrent);
+        store::settle_with(
+            &tx,
+            id,
+            spec,
+            work_dir.as_deref(),
+            resume.as_deref(),
+            store::SettleOptions {
+                queued,
+                overwrite,
+                renamed_from,
+            },
+        )?;
         let task = store::get(&tx, id)?.expect("同一事务里刚定下的行读得到");
+        if queued {
+            self.commit(tx, applied)?;
+            // 仍在 store 锁内摘除本轮 Prepare 登记并清空准备阶段，避免与并发的 drain_queue / pause / start_now 竞态
+            let retired = {
+                let mut running = lock(&self.running);
+                if running
+                    .get(&id)
+                    .is_some_and(|r| r.serial == flow.guard.serial)
+                {
+                    running.remove(&id)
+                } else {
+                    None
+                }
+            };
+            drop(retired);
+            self.events.send(Event::Stage { id, stage: None });
+            self.events.send(Event::Changed {
+                task: Box::new(task.clone()),
+            });
+            // 提交瞬间若被用户取消（暂停），在同一锁内立刻落为 Paused，防止暂停丢失
+            if flow.cancel.is_cancelled() {
+                let ending = Ending::of(Status::Paused);
+                let saved = self.save_in(&mut store, id, &ending);
+                self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+            }
+            return Ok(task);
+        }
         let job = self.launch(&tx, &task, false)?;
         if let Err(error) = self.commit(tx, applied) {
             drop(store);
@@ -1795,7 +1952,7 @@ impl Shared {
         self.events.send(Event::Changed {
             task: Box::new(task.clone()),
         });
-        self.track(&task, job, Run::Resume);
+        self.track(&task, job, Run::Resume, needs_slot);
         // 暂停不经 `store` 锁：换登记之前到的取消的是准备的这一轮，下载照样停下
         if flow.cancel.is_cancelled()
             && let Some(running) = lock(&self.running).get(&id)
@@ -1948,6 +2105,38 @@ fn entry_for(
         (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
             absolute(&folder)?;
             file_draft(task, info, folder, origin)
+        }
+        (Offer::Duplicate(offer), Answer::Duplicate(choice)) => {
+            let mut draft = asked
+                .pending_draft
+                .as_deref()
+                .cloned()
+                .ok_or_else(|| Error::InvalidInput(format!("{id}缺少待定下的重名草稿")))?;
+            match choice {
+                DuplicateChoice::AutoNumber => {
+                    draft.auto_number = true;
+                    draft.overwrite = false;
+                }
+                DuplicateChoice::Overwrite => {
+                    if !offer.can_overwrite {
+                        return Err(Error::InvalidInput(
+                            "目标路径已被其他未完成任务占用，无法覆盖".to_owned(),
+                        ));
+                    }
+                    draft.overwrite = true;
+                    draft.auto_number = false;
+                }
+                DuplicateChoice::Rename(name) => {
+                    let cleaned = naming::clean_file_name(&name);
+                    if cleaned.is_empty() {
+                        return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                    }
+                    draft.custom_name = Some(cleaned);
+                    draft.overwrite = false;
+                    draft.auto_number = false;
+                }
+            }
+            draft
         }
         _ => {
             return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
