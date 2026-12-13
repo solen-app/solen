@@ -29,7 +29,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 15] = [
+const MIGRATIONS: [Migration; 16] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,

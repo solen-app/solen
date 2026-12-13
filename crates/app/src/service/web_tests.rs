@@ -1140,6 +1140,7 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
         title: "两路.m4a".to_owned(),
         url: base.join("page").unwrap(),
         headers: Vec::new(),
+        source_page: None,
         kind: crate::Kind::Web(crate::WebSpec {
             plugin: TEST_PLUGIN.to_owned(),
             extractor: "HTML5MediaEmbed".to_owned(),
@@ -1160,6 +1161,8 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
                 headers: &spec.headers,
                 folder: &folder,
                 torrent: None,
+                source_page: None,
+                auto_categorize: false,
             };
             let id = store::insert_pending(tx, &pending, 1)?;
             store::settle(tx, id, &spec, Some(&work_dir), None)?;
