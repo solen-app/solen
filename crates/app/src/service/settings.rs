@@ -203,7 +203,7 @@ impl Handle {
         self.configure(vec![Setting::WebPreference(preference)])
     }
 
-    /// 记下画质短边上限（像素，None 为不限）：所有候选都超限时该条停下等待改选，其余条目继续。
+    /// 记下画质短边上限（像素，None 为不限）：所有标明分辨率的候选均高于上限时自动回退选最低档。
     pub fn set_max_height(&self, max_height: Option<NonZeroU32>) -> Result<(), Error> {
         self.configure(vec![Setting::MaxHeight(max_height)])
     }

@@ -56,7 +56,7 @@ pub struct Settings {
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
     /// 网页视频与直链流媒体的画质取向（见 [`crate::web::choices`] 与 [`hs_m3u8_core::hls::VariantOrder`]）
     pub web_preference: crate::web::Preference,
-    /// 画质短边上限，像素（如 1080；竖屏视频按短边比）；None 为不限。所有候选都超过上限时该条停下等待改选
+    /// 画质短边上限，像素（如 1080；竖屏视频按短边比）；None 为不限。所有候选均高于上限时自动回退选最低档
     pub max_height: Option<NonZeroU32>,
     /// 没有要选的任务（单个文件、只有一档的 HLS、直播、单文件种子）开始前先停下确认（[`crate::Ask::Confirm`]）；为否
     /// 时它们粘贴后直接开始，存到建任务时给的保存目录
