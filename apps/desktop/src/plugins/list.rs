@@ -8,6 +8,7 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
+use solen_app::plugin::ChannelSelectionError;
 use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState};
 
 use super::text::{self, Category};
@@ -465,7 +466,10 @@ impl PluginsView {
             .as_ref()
             .and_then(|res| res.as_ref().ok())
             .copied();
-        let incompatible = channel_selection.as_ref().is_some_and(|res| res.is_err());
+        let incompatible = matches!(
+            channel_selection,
+            Some(Err(ChannelSelectionError::Incompatible { .. }))
+        );
         let version = row_version(&item, &self.host_compat);
         let description = item
             .installed
@@ -537,7 +541,7 @@ impl PluginsView {
                     tr!("已装自其他来源", "已裝自其他來源", "From another source"),
                     false,
                 ))
-            } else if incompatible {
+            } else if item.installed.is_none() && incompatible {
                 Some((tr!("不兼容", "不相容", "Incompatible"), true))
             } else {
                 None
