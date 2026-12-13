@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use hs_m3u8_core::Url;
 use solen_app::PluginSource;
-use solen_app::plugin::{HostPattern, Listing, Op, Permission};
+use solen_app::plugin::{ClaimRule, HostPattern, Listing, Op, Permission};
 
 /// 插件类型筛选（照清单的 `ops`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,10 +185,15 @@ pub fn updated_label(seconds: i64) -> String {
 
 /// 从仓库索引条目提取支持的主机模式列表（排除 DRM 拒绝规则，去重保序）以及是否含 `any_host`。
 pub fn listing_hosts(listing: &Listing) -> (Vec<HostPattern>, bool) {
+    claims_hosts(&listing.claims)
+}
+
+/// 从认领规则提取支持的主机模式列表（排除 DRM 拒绝规则，去重保序）以及是否含 `any_host`。
+pub fn claims_hosts(claims: &[ClaimRule]) -> (Vec<HostPattern>, bool) {
     let mut hosts = Vec::new();
     let mut seen = BTreeSet::new();
     let mut any_host = false;
-    for rule in &listing.claims {
+    for rule in claims {
         if rule.refuse.is_some() {
             continue;
         }

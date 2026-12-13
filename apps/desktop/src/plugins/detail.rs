@@ -10,7 +10,9 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, IntoElement, ParentElement as _, SharedString,
     Styled as _, div, px,
 };
-use solen_app::plugin::{HostPattern, Isolation, Listing, SettingKind};
+use solen_app::plugin::{
+    ChannelSelectionError, HostPattern, IncompatReason, Isolation, Listing, Release, SettingKind,
+};
 use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState, SettingValue, SiteChoice};
 
 use super::list::repo_install_from;
@@ -24,6 +26,16 @@ use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Stat, Toward};
 
 /// 「支持的网站」默认最多展示多少条非重合主机（超出可一键展开）。
 const HOSTS_COLLAPSED: usize = 24;
+
+/// 详情页操作栏渲染上下文。
+struct DetailActions<'a> {
+    id: &'a str,
+    installed: Option<&'a PluginInfo>,
+    installed_elsewhere: bool,
+    listing_repo: Option<&'a str>,
+    listing: Option<&'a Listing>,
+    incompatible: bool,
+}
 
 impl PluginsView {
     /// 右栏详情。
@@ -148,13 +160,57 @@ impl PluginsView {
                 );
         }
 
+        let current_channel = installed.and_then(|info| match &info.source {
+            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
+            _ => None,
+        });
+        let channel_selection = listing.map(|l| {
+            let channel = current_channel.unwrap_or(&l.default_channel);
+            l.select_release(channel, &self.host_compat)
+        });
+        let active_release = channel_selection
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .copied();
+        let channel_incompat = channel_selection.as_ref().and_then(|res| match res {
+            Err(ChannelSelectionError::Incompatible {
+                latest_version,
+                reason,
+            }) => Some((latest_version.as_str(), reason)),
+            _ => None,
+        });
+        let latest_channel_release = listing.and_then(|l| {
+            let channel = current_channel.unwrap_or(&l.default_channel);
+            l.releases(channel).and_then(|list| list.first())
+        });
+        let newer_incompat: Option<(&str, IncompatReason)> =
+            match (active_release, latest_channel_release) {
+                (Some(chosen), Some(latest)) if latest.version != chosen.version => latest
+                    .check_compat(&self.host_compat)
+                    .err()
+                    .map(|reason| (latest.version.as_str(), reason)),
+                _ => None,
+            };
+
         let name = installed
             .map(|info| crate::i18n::plugin(&info.name, &info.name_i18n))
-            .or_else(|| listing.map(|l| crate::i18n::plugin(&l.name, &l.name_i18n)))
+            .or_else(|| {
+                listing.map(|l| {
+                    let (n, i18n) = active_release
+                        .map_or((l.name.as_str(), &l.name_i18n), |r| r.display_name(l));
+                    crate::i18n::plugin(n, i18n)
+                })
+            })
             .unwrap_or(selected_id);
         let author = installed
             .and_then(|info| info.author.as_deref())
-            .or_else(|| listing.and_then(|l| l.author.as_deref()));
+            .or_else(|| {
+                listing.and_then(|l| {
+                    active_release
+                        .and_then(|r| r.display_author(l))
+                        .or(l.author.as_deref())
+                })
+            });
         let description = installed
             .and_then(|info| {
                 info.description_i18n
@@ -163,30 +219,29 @@ impl PluginsView {
             })
             .or_else(|| {
                 listing.and_then(|l| {
-                    l.description_i18n
-                        .get(crate::i18n::current().tag())
-                        .or(l.description.as_deref())
+                    let (desc, i18n) = active_release
+                        .map_or((l.description.as_deref(), &l.description_i18n), |r| {
+                            r.display_description(l)
+                        });
+                    i18n.get(crate::i18n::current().tag()).or(desc)
                 })
             });
         let follow = installed
             .and_then(|info| info.follow.as_deref())
-            .or_else(|| listing.and_then(|l| l.follow.as_deref()));
-
-        let current_channel = installed.and_then(|info| match &info.source {
-            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
-            _ => None,
-        });
-        let active_release = listing.and_then(|l| {
-            let channel = current_channel.unwrap_or(&l.default_channel);
-            l.release(channel).or_else(|| l.release(&l.default_channel))
-        });
+            .or_else(|| {
+                active_release
+                    .and_then(|r| r.follow.as_deref())
+                    .or_else(|| listing.and_then(|l| l.follow.as_deref()))
+            });
 
         let version = installed
             .and_then(|info| info.version.as_deref())
-            .or_else(|| active_release.map(|r| r.version.as_str()));
+            .or_else(|| active_release.map(|r| r.version.as_str()))
+            .or_else(|| latest_channel_release.map(|r| r.version.as_str()));
         let commit = installed
             .and_then(|info| info.commit.as_deref())
-            .or_else(|| active_release.map(|r| r.commit.as_str()));
+            .or_else(|| active_release.map(|r| r.commit.as_str()))
+            .or_else(|| latest_channel_release.map(|r| r.commit.as_str()));
         let source_text = installed
             .and_then(|info| info.source.as_ref().map(text::source_label))
             .or_else(|| {
@@ -212,17 +267,21 @@ impl PluginsView {
         let ops = installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
+            .or_else(|| active_release.map(|r| r.ops.as_slice()))
             .or_else(|| listing.map(|l| l.ops.as_slice()))
             .unwrap_or(&[]);
         let permissions = installed
             .filter(|info| !info.permissions.is_empty() || info.version.is_some())
             .map(|info| info.permissions.as_slice())
+            .or_else(|| active_release.map(|r| r.permissions.as_slice()))
             .or_else(|| listing.map(|l| l.permissions.as_slice()))
             .unwrap_or(&[]);
         let isolation = installed
             .and_then(|info| info.isolation)
             .unwrap_or_else(|| Isolation::of(permissions));
-        let updated_at = active_release.map_or(0, |r| r.updated_at);
+        let updated_at = active_release
+            .or(latest_channel_release)
+            .map_or(0, |r| r.updated_at);
 
         let stats_cells = vec![
             Stat::text(tr!("类型", "類型", "Type"), text::ops_summary(ops)),
@@ -310,7 +369,14 @@ impl PluginsView {
                     .into_any_element(),
             );
         }
-        if let Some(banner) = self.render_status_banner(selected_id, installed, follow, cx) {
+        if let Some(banner) = self.render_status_banner(
+            selected_id,
+            installed,
+            follow,
+            channel_incompat,
+            newer_incompat.as_ref(),
+            cx,
+        ) {
             sections.push(banner.into_any_element());
         }
         if let Some(error) = &self.detail_error {
@@ -320,11 +386,14 @@ impl PluginsView {
         // 操作栏
         sections.push(
             self.render_actions_bar(
-                selected_id,
-                installed,
-                installed_elsewhere.is_some(),
-                listing_repo,
-                listing,
+                DetailActions {
+                    id: selected_id,
+                    installed,
+                    installed_elsewhere: installed_elsewhere.is_some(),
+                    listing_repo,
+                    listing,
+                    incompatible: channel_incompat.is_some(),
+                },
                 cx,
             )
             .into_any_element(),
@@ -378,7 +447,7 @@ impl PluginsView {
 
         // 支持的网站（含重合主机直接切换）
         sections.push(
-            self.render_hosts_section(selected_id, installed, listing, cx)
+            self.render_hosts_section(selected_id, installed, listing, active_release, cx)
                 .into_any_element(),
         );
 
@@ -423,12 +492,14 @@ impl PluginsView {
             )
     }
 
-    /// 详情顶部的安装进度、失败/损坏提示与跟随上游声明。
+    /// 详情顶部的安装进度、失败/损坏提示、兼容要求提示与跟随上游声明。
     fn render_status_banner(
         &self,
         id: &str,
         installed: Option<&PluginInfo>,
         follow: Option<&str>,
+        channel_incompat: Option<(&str, &IncompatReason)>,
+        newer_incompat: Option<&(&str, IncompatReason)>,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let mut lines: Vec<AnyElement> = Vec::new();
@@ -523,6 +594,36 @@ impl PluginsView {
                 PluginState::Ready => {}
             }
         }
+        if let Some((latest_ver, reason)) = channel_incompat {
+            let detail = crate::i18n::incompat_reason(reason);
+            let msg = if installed.is_some() {
+                tr_format!(
+                    "当前渠道暂无兼容此版本 Solen 的安装包（最新 v{latest_ver}：{detail}），已保留当前版本。",
+                    "目前渠道暫無相容此版本 Solen 的安裝套件（最新 v{latest_ver}：{detail}），已保留目前版本。",
+                    "No compatible package is available on this channel (latest v{latest_ver}: {detail}). The installed version is kept."
+                )
+            } else {
+                tr_format!(
+                    "当前版本 Solen 无法安装此插件（v{latest_ver}：{detail}）。",
+                    "目前版本 Solen 無法安裝此外掛（v{latest_ver}：{detail}）。",
+                    "Cannot install on this version of Solen (v{latest_ver}: {detail})."
+                )
+            };
+            lines.push(widgets::note(msg, true).into_any_element());
+        } else if let Some((latest_ver, reason)) = newer_incompat {
+            let detail = crate::i18n::incompat_reason(reason);
+            lines.push(
+                widgets::note(
+                    tr_format!(
+                        "该渠道已有更新版本 v{latest_ver}（{detail}），当前仅安装或更新到兼容版本。",
+                        "該渠道已有更新版本 v{latest_ver}（{detail}），目前僅安裝或更新到相容版本。",
+                        "A newer release v{latest_ver} exists on this channel ({detail}). Only compatible releases are selected."
+                    ),
+                    false,
+                )
+                .into_any_element(),
+            );
+        }
         if let Some(pkg) = follow {
             lines.push(
                 widgets::note(
@@ -540,15 +641,15 @@ impl PluginsView {
     }
 
     /// 详情操作按钮一行。
-    fn render_actions_bar(
-        &self,
-        id: &str,
-        installed: Option<&PluginInfo>,
-        installed_elsewhere: bool,
-        listing_repo: Option<&str>,
-        listing: Option<&Listing>,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn render_actions_bar(&self, ctx: DetailActions<'_>, cx: &Context<Self>) -> Div {
+        let DetailActions {
+            id,
+            installed,
+            installed_elsewhere,
+            listing_repo,
+            listing,
+            incompatible,
+        } = ctx;
         let mut buttons: Vec<AnyElement> = Vec::new();
         let inspecting = self.inspecting.as_ref().is_some_and(|(tag, _)| tag == id);
         let pid = id.to_owned();
@@ -563,6 +664,8 @@ impl PluginsView {
                 };
                 let label = if inspecting {
                     tr!("正在检查…", "正在檢查…", "Checking…")
+                } else if incompatible {
+                    tr!("当前版本不兼容", "目前版本不相容", "Incompatible")
                 } else if installed_elsewhere {
                     tr!("从此仓库安装", "從此儲存庫安裝", "Install from here")
                 } else {
@@ -570,7 +673,7 @@ impl PluginsView {
                 };
                 buttons.push(
                     Button::new("detail-install", label, Kind::Primary)
-                        .disabled(inspecting)
+                        .disabled(inspecting || incompatible)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_install(install_id.clone(), from.clone(), window, cx);
                         }))
@@ -583,12 +686,15 @@ impl PluginsView {
 
                 if !has_version || matches!(info.state, PluginState::Broken(_)) {
                     let action_id = pid.clone();
-                    let label = if matches!(info.state, PluginState::Broken(_)) {
+                    let from = repo_install_from(id, info, listing_repo, listing);
+                    let repair_incompat = incompatible && matches!(from, InstallFrom::Repo { .. });
+                    let label = if repair_incompat {
+                        tr!("当前版本不兼容", "目前版本不相容", "Incompatible")
+                    } else if matches!(info.state, PluginState::Broken(_)) {
                         tr!("重新安装", "重新安裝", "Reinstall")
                     } else {
                         tr!("安装", "安裝", "Install")
                     };
-                    let from = repo_install_from(id, info, listing_repo, listing);
                     buttons.push(
                         Button::new(
                             "detail-repair",
@@ -599,7 +705,7 @@ impl PluginsView {
                             },
                             Kind::Warn,
                         )
-                        .disabled(busy)
+                        .disabled(busy || repair_incompat)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_install(action_id.clone(), from.clone(), window, cx);
                         }))
@@ -1238,12 +1344,15 @@ impl PluginsView {
         id: &str,
         installed: Option<&PluginInfo>,
         listing: Option<&Listing>,
+        active_release: Option<&Release>,
         cx: &Context<Self>,
     ) -> Div {
         let (hosts, any_host): (Vec<HostPattern>, bool) = if let Some(info) = installed
             && (!info.hosts.is_empty() || info.any_host)
         {
             (info.hosts.clone(), info.any_host)
+        } else if let Some(release) = active_release {
+            text::claims_hosts(&release.claims)
         } else if let Some(listing) = listing {
             text::listing_hosts(listing)
         } else {

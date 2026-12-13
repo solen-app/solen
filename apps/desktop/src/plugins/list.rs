@@ -8,7 +8,8 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use solen_app::{InstallFrom, PluginInfo, PluginState};
+use solen_app::plugin::ChannelSelectionError;
+use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState};
 
 use super::text::{self, Category};
 use super::{IndexState, PluginItem, PluginsEvent, PluginsView, SIDE, ViewTab};
@@ -453,7 +454,23 @@ impl PluginsView {
             Some(repo) => format!("{id}@{repo}"),
             None => id.clone(),
         };
-        let version = row_version(&item);
+        let current_channel = item.installed.and_then(|info| match &info.source {
+            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
+            _ => None,
+        });
+        let channel_selection = item.listing.map(|l| {
+            let channel = current_channel.unwrap_or(&l.default_channel);
+            l.select_release(channel, &self.host_compat)
+        });
+        let selected_release = channel_selection
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .copied();
+        let incompatible = matches!(
+            channel_selection,
+            Some(Err(ChannelSelectionError::Incompatible { .. }))
+        );
+        let version = row_version(&item, &self.host_compat);
         let description = item
             .installed
             .and_then(|info| {
@@ -463,26 +480,37 @@ impl PluginsView {
             })
             .or_else(|| {
                 item.listing.and_then(|listing| {
-                    listing
-                        .description_i18n
-                        .get(crate::i18n::current().tag())
-                        .or(listing.description.as_deref())
+                    let (desc, i18n) = selected_release.map_or(
+                        (listing.description.as_deref(), &listing.description_i18n),
+                        |r| r.display_description(listing),
+                    );
+                    i18n.get(crate::i18n::current().tag()).or(desc)
                 })
             });
         let ops = item
             .installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
+            .or_else(|| selected_release.map(|r| r.ops.as_slice()))
             .or_else(|| item.listing.map(|listing| listing.ops.as_slice()))
             .unwrap_or(&[]);
         let author = item
             .installed
             .and_then(|info| info.author.as_deref())
-            .or_else(|| item.listing.and_then(|listing| listing.author.as_deref()));
+            .or_else(|| {
+                item.listing.and_then(|listing| {
+                    selected_release
+                        .and_then(|r| r.display_author(listing))
+                        .or(listing.author.as_deref())
+                })
+            });
         let (hosts_count, any_host) = if let Some(info) = item.installed
             && (!info.hosts.is_empty() || info.any_host)
         {
             (info.hosts.len(), info.any_host)
+        } else if let Some(release) = selected_release {
+            let (hosts, any_host) = text::claims_hosts(&release.claims);
+            (hosts.len(), any_host)
         } else if let Some(listing) = item.listing {
             let (hosts, any_host) = text::listing_hosts(listing);
             (hosts.len(), any_host)
@@ -508,12 +536,18 @@ impl PluginsView {
         }
 
         let status_badge = item.installed.and_then(status_tag).or_else(|| {
-            item.installed_elsewhere.then_some((
-                tr!("已装自其他来源", "已裝自其他來源", "From another source"),
-                false,
-            ))
+            if item.installed_elsewhere {
+                Some((
+                    tr!("已装自其他来源", "已裝自其他來源", "From another source"),
+                    false,
+                ))
+            } else if item.installed.is_none() && incompatible {
+                Some((tr!("不兼容", "不相容", "Incompatible"), true))
+            } else {
+                None
+            }
         });
-        let action = self.render_row_action(&item, &row_key, cx);
+        let action = self.render_row_action(&item, &row_key, incompatible, cx);
 
         let click_id = id;
         let click_repo = item.repository.map(str::to_owned);
@@ -613,6 +647,7 @@ impl PluginsView {
         &self,
         item: &PluginItem<'_>,
         row_key: &str,
+        incompatible: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = item.id.to_owned();
@@ -663,17 +698,22 @@ impl PluginsView {
                 }
                 PluginState::Broken(_) | PluginState::Failed(_) | PluginState::Pending => {
                     let action_id = id.clone();
-                    let label = match &info.state {
-                        PluginState::Broken(_) => tr!("重装", "重裝", "Reinstall"),
-                        _ => tr!("安装", "安裝", "Install"),
-                    };
                     let from = repo_install_from(&id, info, item.repository, item.listing);
+                    let repair_incompat = incompatible && matches!(from, InstallFrom::Repo { .. });
+                    let label = if repair_incompat {
+                        tr!("不兼容", "不相容", "Incompatible")
+                    } else if matches!(info.state, PluginState::Broken(_)) {
+                        tr!("重装", "重裝", "Reinstall")
+                    } else {
+                        tr!("安装", "安裝", "Install")
+                    };
                     return Button::new(
                         SharedString::from(format!("row-repair-{row_key}")),
                         label,
                         Kind::Warn,
                     )
                     .size(Size::Small)
+                    .disabled(repair_incompat)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.begin_install(action_id.clone(), from.clone(), window, cx);
@@ -709,6 +749,14 @@ impl PluginsView {
                 }
             }
         }
+        if incompatible {
+            return div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(theme::ink_3())
+                .child(tr!("不兼容", "不相容", "Incompatible"))
+                .into_any_element();
+        }
         let install_id = id.clone();
         let from = InstallFrom::Repo {
             repository: item.repository.map(str::to_owned),
@@ -734,13 +782,19 @@ impl PluginsView {
     }
 }
 
-fn row_version(item: &PluginItem<'_>) -> Option<String> {
+fn row_version(item: &PluginItem<'_>, host: &solen_app::plugin::HostCompat) -> Option<String> {
     if let Some(ver) = item.installed.and_then(|info| info.version.as_ref()) {
         return Some(ver.clone());
     }
     item.listing.and_then(|listing| {
         listing
-            .release(&listing.default_channel)
+            .default_release(host)
+            .ok()
+            .or_else(|| {
+                listing
+                    .releases(&listing.default_channel)
+                    .and_then(|list| list.first())
+            })
             .map(|release| release.version.clone())
     })
 }

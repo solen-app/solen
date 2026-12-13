@@ -184,6 +184,7 @@ fn plugin_config(plugins_root: PathBuf, index_url: Url) -> PluginConfig {
         },
         legacy: None,
         update_every: None,
+        host_compat: solen_plugin::HostCompat::current(),
     }
 }
 

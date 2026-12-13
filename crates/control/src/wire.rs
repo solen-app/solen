@@ -7,8 +7,8 @@ use hs_m3u8_core::{
 };
 use serde_json::{Value, json};
 use solen_app::plugin::{
-    HostOverlap, Index, InstallProgress, InstallStage, Isolation, Listing, OptionItem, Release,
-    SettingKind,
+    HostCompat, HostOverlap, Index, InstallProgress, InstallStage, Isolation, Listing, OptionItem,
+    Release, SettingKind,
 };
 use solen_app::web::{AudioCodec, Choice, Preference, VideoCodec};
 use solen_app::{
@@ -829,12 +829,13 @@ pub fn inspection(info: &Inspection) -> Value {
     })
 }
 
-fn release(rel: &Release) -> Value {
+fn release(rel: &Release, host: &HostCompat) -> Value {
     let wheels: serde_json::Map<String, Value> = rel
         .wheels
         .iter()
         .map(|(target, w)| (target.clone(), json!({ "count": w.count, "size": w.size })))
         .collect();
+    let compat = rel.check_compat(host);
     json!({
         "version": rel.version,
         "packageVersion": rel.package_version,
@@ -845,15 +846,32 @@ fn release(rel: &Release) -> Value {
         "sha256": rel.sha256,
         "wheels": wheels,
         "updatedAt": rel.updated_at,
+        "protocol": rel.protocol,
+        "minSolenVersion": rel.min_solen_version,
+        "uiVersion": rel.ui_version,
+        "ops": rel.raw_ops,
+        "runtimes": rel.raw_runtimes,
+        "permissions": rel.raw_permissions,
+        "follow": rel.follow,
+        "hasSettings": rel.has_settings,
+        "readmeUrl": rel.readme_url,
+        "compatible": compat.is_ok(),
+        "incompatibleReason": compat.err(),
     })
 }
 
-fn listing(item: &Listing) -> Value {
-    let channels: serde_json::Map<String, Value> = item
-        .channels
-        .iter()
-        .map(|(ch, rel)| (ch.clone(), release(rel)))
-        .collect();
+fn listing(item: &Listing, host: &HostCompat) -> Value {
+    // 保持控制协议 v1 向后兼容：`channels.<渠道>` 仍为当前宿主选中的兼容版单个对象（无兼容版时省略）；
+    // 新增 `channelReleases.<渠道>` 返回该渠道按新到旧排列的全部候选版本及兼容标记。
+    let mut channels = serde_json::Map::new();
+    let mut channel_releases = serde_json::Map::new();
+    for (ch, list) in &item.channels {
+        if let Ok(selected) = item.select_release(ch, host) {
+            channels.insert(ch.clone(), release(selected, host));
+        }
+        let items: Vec<Value> = list.iter().map(|rel| release(rel, host)).collect();
+        channel_releases.insert(ch.clone(), Value::Array(items));
+    }
     let history: Vec<Value> = item
         .history
         .iter()
@@ -882,16 +900,17 @@ fn listing(item: &Listing) -> Value {
         "defaultChannel": item.default_channel,
         "readmeUrl": item.readme_url,
         "channels": channels,
+        "channelReleases": channel_releases,
         "history": history,
     })
 }
 
-pub fn plugin_index(index: &Index) -> Value {
+pub fn plugin_index(index: &Index, host: &HostCompat) -> Value {
     json!({
         "version": index.version,
         "repository": index.repository,
         "generatedAt": index.generated_at,
-        "plugins": index.plugins.iter().map(listing).collect::<Vec<_>>(),
+        "plugins": index.plugins.iter().map(|item| listing(item, host)).collect::<Vec<_>>(),
     })
 }
 
@@ -903,9 +922,9 @@ pub fn plugin_repo(repo: &PluginRepo) -> Value {
     })
 }
 
-pub fn repo_index(entry: &RepoIndex) -> Value {
+pub fn repo_index(entry: &RepoIndex, host: &HostCompat) -> Value {
     let (index, error) = match &entry.result {
-        Ok(idx) => (Some(plugin_index(idx)), None),
+        Ok(idx) => (Some(plugin_index(idx, host)), None),
         Err(reason) => (None, Some(reason.as_str())),
     };
     json!({

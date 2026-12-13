@@ -1018,7 +1018,12 @@ fn index_and_lock_validation_contracts() {
     });
     let parsed = Index::parse(good_index.to_string().as_bytes()).unwrap();
     assert_eq!(
-        parsed.get("demo").unwrap().release("stable").unwrap().size,
+        parsed
+            .get("demo")
+            .unwrap()
+            .select_release("stable", &solen_plugin::HostCompat::current())
+            .unwrap()
+            .size,
         512
     );
 
