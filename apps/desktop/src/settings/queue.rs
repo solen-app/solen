@@ -69,15 +69,18 @@ impl SpeedUnit {
             return None;
         }
         let converted = value * (from.factor() / to.factor());
-        if !converted.is_finite() || converted <= 0.0 {
+        if !converted.is_finite() || converted < 1e-6 {
             return None;
         }
         let formatted = if (converted - converted.round()).abs() < 1e-6 {
             format!("{:.0}", converted.round())
         } else {
-            let s = format!("{converted:.3}");
+            let s = format!("{converted:.6}");
             s.trim_end_matches('0').trim_end_matches('.').to_owned()
         };
+        if formatted.is_empty() || formatted == "0" {
+            return None;
+        }
         Some(formatted)
     }
 }
@@ -392,6 +395,14 @@ mod tests {
         assert_eq!(
             SpeedUnit::convert("500", SpeedUnit::Kbps, SpeedUnit::Mbps).as_deref(),
             Some("0.5")
+        );
+        assert_eq!(
+            SpeedUnit::convert("0.4", SpeedUnit::Kbps, SpeedUnit::Mbps).as_deref(),
+            Some("0.0004")
+        );
+        assert_eq!(
+            SpeedUnit::convert("0.0001", SpeedUnit::Kbps, SpeedUnit::Mbps),
+            None
         );
         assert_eq!(
             SpeedUnit::convert("", SpeedUnit::Mbps, SpeedUnit::Kbps),

@@ -3664,6 +3664,7 @@ impl Shared {
     /// 云离线任务的 [`Shared::track`]。
     fn track_cloud(self: &Arc<Self>, task: &Task, run: cloud::CloudRun, occupies_slot: bool) {
         let id = task.id;
+        let cancel = run.cancel.clone();
         let guard = self.register(
             id,
             Control::Cloud {
@@ -3675,6 +3676,35 @@ impl Shared {
         let shared = self.clone();
         self.tracker.spawn(async move {
             let (outcome, leftovers) = run.work.await;
+            if matches!(outcome, cloud::Outcome::Queued) {
+                // 网盘离线完成后转入排队：只落库 Queued 并发 Changed，绝不发 Event::Ended；
+                // 若此时用户已暂停或服务关闭，按 Paused 正常走 conclude 结束
+                let paused = {
+                    let mut store = lock(&shared.store);
+                    if cancel.is_cancelled() || shared.closed.load(Ordering::Relaxed) {
+                        Some(guard)
+                    } else {
+                        let mut ending = Ending::of(Status::Queued);
+                        guard.stamp(&mut ending);
+                        let saved = shared.save_in(&mut store, id, &ending);
+                        let task = saved.ok().or_else(|| shared.task_in(&mut store, id).ok());
+                        if let Some(task) = task {
+                            shared.events.send(Event::Changed {
+                                task: Box::new(task),
+                            });
+                        }
+                        drop(guard);
+                        None
+                    }
+                };
+                if let Some(guard) = paused {
+                    shared.conclude(id, Ending::of(Status::Paused), leftovers, guard);
+                } else {
+                    shared.speed.notify();
+                    shared.drain_queue();
+                }
+                return;
+            }
             let (status, result) = cloud::ending(outcome);
             let ending = Ending {
                 result,

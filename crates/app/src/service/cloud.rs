@@ -249,11 +249,16 @@ impl Shared {
             }
             (None, None) => {
                 let listed = self.list_cloud(id, &spec, ctx).await?;
-                // 网盘离线完成并定下根后，进入本地取回阶段才申请「同时下载数」名额；名额已满则转入排队
-                if !self.acquire_cloud_fetch_slot(id).map_err(Stop::store)? {
-                    return Err(Stop::Queued);
+                if ctx.cancel.is_cancelled() {
+                    return Err(Stop::Paused);
                 }
-                listed
+                // 网盘离线完成并定下根后，进入本地取回阶段才申请「同时下载数」名额；名额已满则转入排队
+                match self.acquire_cloud_fetch_slot(id) {
+                    Ok(true) => listed,
+                    Ok(false) => return Err(Stop::Queued),
+                    Err(Error::Closed) => return Err(Stop::Paused),
+                    Err(error) => return Err(Stop::store(error)),
+                }
             }
             _ => unreachable!("存储的约束保证根与任务目录一起定下"),
         };
@@ -1161,7 +1166,9 @@ pub(super) fn ending(outcome: Outcome) -> (Status, Option<crate::Finished>) {
                 resolution: None,
             }),
         ),
-        Outcome::Queued => (Status::Queued, None),
+        Outcome::Queued => {
+            unreachable!("Outcome::Queued 在 track_cloud 单独入队处理，不走结束事件")
+        }
         Outcome::Paused => (Status::Paused, None),
         Outcome::Failed(failure) => (Status::Failed(failure), None),
     }

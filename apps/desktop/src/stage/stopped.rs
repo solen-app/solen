@@ -228,7 +228,10 @@ impl Kept {
 /// 读数里停着的速度与剩余。暂停的非直播任务可在速度格预设单任务限速。
 fn idle_cells(row: &Row) -> Vec<Stat> {
     let mut speed = Stat::new(tr!("速度", "速度", "Speed"), "—");
-    if row.task.status == Status::Paused && !row.recording() && row.task.spec.pending().is_none() {
+    if row.task.status == Status::Paused
+        && !row.task.spec.is_live()
+        && row.task.spec.pending().is_none()
+    {
         speed = speed.speed_limit(row.task.speed_limit);
     }
     vec![speed, stats::left_time(None)]
