@@ -14,16 +14,19 @@ use crate::tasks::Row;
 const OUTER_RING: f32 = 1.27;
 const INNER_RING: f32 = 0.6;
 
-/// HLS 的选清晰度：`probe` 有主播放列表（两档以上才停下来选）。
+/// HLS / DASH 的选清晰度：`probe` 有主播放列表（两档以上）。
 pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) -> Scene {
-    let master = probe
-        .master
-        .as_ref()
-        .expect("两档以上才停下选清晰度，两档以上即有主播放列表");
+    let master = probe.master.as_ref().expect("停下选清晰度时必有主播放列表");
     let duration = format::probe_duration(probe);
-    // 高的在前；不知道码率的排在后面
+    // 高分辨率在前，同分辨率按码率降序
     let mut order: Vec<usize> = (0..master.variants.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(master.variants[index].bandwidth.unwrap_or(0)));
+    order.sort_by_key(|&index| {
+        let variant = &master.variants[index];
+        let pixels = variant
+            .resolution
+            .map_or(0, |r| u64::from(r.width) * u64::from(r.height));
+        std::cmp::Reverse((pixels, variant.bandwidth.unwrap_or(0)))
+    });
     let step = (OUTER_RING - INNER_RING) / (order.len().max(2) - 1) as f32;
     let rings: Vec<(usize, f32)> = order
         .iter()
@@ -36,11 +39,15 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         .map_or(1., |(_, ratio)| *ratio);
     let size = |index: usize| {
         let variant = &master.variants[index];
-        let mut parts: Vec<String> = variant.bandwidth.map(format::bitrate).into_iter().collect();
-        if !probe.live
-            && let Some(bandwidth) = variant.bandwidth
-        {
-            parts.push(format::size_bound(bandwidth, duration));
+        let mut parts: Vec<String> = format::variant_codec(variant)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        if let Some(bandwidth) = variant.bandwidth {
+            parts.push(format::bitrate(bandwidth));
+            if !probe.live {
+                parts.push(format::size_bound(bandwidth, duration));
+            }
         }
         parts.join(" · ")
     };
@@ -56,7 +63,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
         })
         .collect();
     let selected = &master.variants[picks.tier];
-    // 选中的变体引用的音频组里另有媒体播放列表的音轨
+    // 选中的变体引用的音频组里另有媒体播放列表的音轨（收起同轨低码率 alternate）
     let audio: Vec<Chip> = master
         .audio
         .iter()
@@ -66,11 +73,14 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
                 && Some(&audio.group) == selected.audio_group.as_ref()
         })
         .map(|audio| {
-            let name = audio
+            let mut name = audio
                 .name
                 .clone()
                 .or_else(|| audio.language.clone())
                 .unwrap_or_else(|| tr_format!("音轨 {}", "音軌 {}", "Track {}", audio.index + 1));
+            if let Some(bw) = audio.bandwidth {
+                name = format!("{name} · {}", format::bitrate(bw));
+            }
             Chip {
                 label: if audio.default {
                     tr_format!("{name} · 默认", "{name} · 預設", "{name} · Default")
@@ -91,7 +101,7 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             body: GroupBody::Chips(audio),
         });
     }
-    groups.push(outputs(picks.output));
+    groups.push(outputs(picks.output, picks.audio_only));
     groups.push(choose::folder(picks, around));
     let tier = format::variant(selected);
     let verb = if probe.live {
@@ -99,17 +109,36 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
     } else {
         tr!("开始下载", "開始下載", "Start download")
     };
-    let last = if picks.output == OutputKind::Hls {
+    let last = if picks.audio_only {
+        tr!("写出 M4A", "輸出 M4A", "Save M4A")
+    } else if picks.output == OutputKind::Hls {
         tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS")
     } else {
         tr!("写出 MP4", "輸出 MP4", "Save MP4")
+    };
+    let chosen_label = if picks.audio_only {
+        tr!("仅音频", "僅音訊", "Audio only").to_owned()
+    } else {
+        tier.clone()
+    };
+    let disc_line = if picks.audio_only {
+        tr!("M4A · 原音轨", "M4A · 原音軌", "M4A · Original audio").to_owned()
+    } else {
+        let mut brief: Vec<String> = format::variant_codec(selected)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        if let Some(bandwidth) = selected.bandwidth {
+            brief.push(format::bitrate(bandwidth));
+        }
+        brief.join(" · ")
     };
     let mut scene = choose::waiting(
         Readout {
             state: tr!("选择清晰度", "選擇解析度", "Select quality").into(),
             tone: tone(),
-            big: Big::Phrase(tier.clone()),
-            line: size(picks.tier),
+            big: Big::Phrase(chosen_label.clone()),
+            line: disc_line,
         },
         steps::waiting(row, Ask::Quality, &[tr!("下载", "下載", "Download"), last]),
         Some(Choosing {
@@ -121,10 +150,10 @@ pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) 
             .chain([
                 DISCARD,
                 Act::Start {
-                    label: format!("{verb} · {tier}"),
+                    label: format!("{verb} · {chosen_label}"),
                     detail: selected
                         .bandwidth
-                        .filter(|_| !probe.live)
+                        .filter(|_| !probe.live && !picks.audio_only)
                         .map(|bandwidth| format::size_bound(bandwidth, duration)),
                     ready: true,
                 },
@@ -203,33 +232,37 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
     )
 }
 
-/// 「输出」一组：MP4、本地 HLS、两者。
-pub(super) fn outputs(selected: OutputKind) -> Group {
+/// 「输出」一组：MP4、本地 HLS、两者、仅音频 (M4A)。
+pub(super) fn outputs(selected: OutputKind, audio_only: bool) -> Group {
+    let mut chips: Vec<Chip> = [OutputKind::Mp4, OutputKind::Hls, OutputKind::Both]
+        .into_iter()
+        .map(|kind| Chip {
+            label: format::output(kind).to_owned(),
+            selected: !audio_only && kind == selected,
+            pick: Pick::Output(kind),
+        })
+        .collect();
+    chips.push(Chip {
+        label: tr!("仅音频 (M4A)", "僅音訊 (M4A)", "Audio only (M4A)").to_owned(),
+        selected: audio_only,
+        pick: Pick::AudioOnly,
+    });
     Group {
         caption: tr!("输出", "輸出", "Output"),
-        body: GroupBody::Chips(
-            [OutputKind::Mp4, OutputKind::Hls, OutputKind::Both]
-                .into_iter()
-                .map(|kind| Chip {
-                    label: format::output(kind).to_owned(),
-                    selected: kind == selected,
-                    pick: Pick::Output(kind),
-                })
-                .collect(),
-        ),
+        body: GroupBody::Chips(chips),
     }
 }
 
-/// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道高度的为「原画」。
+/// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道分辨率的为「原画」。
 pub fn web_tier(option: &Choice) -> String {
-    let resolution = match (option.video.is_some(), option.height) {
+    let resolution = match (option.video.is_some(), option.short_side()) {
         (false, _) => tr!("音频", "音訊", "Audio").to_owned(),
-        (true, Some(height)) => {
+        (true, Some(side)) => {
             let fps = option
                 .fps
                 .filter(|fps| *fps > 30.5)
                 .map_or_else(String::new, |fps| format!("{}", fps.round()));
-            format!("{height}p{fps}")
+            format!("{side}p{fps}")
         }
         (true, None) => tr!("原画", "原畫", "Original").to_owned(),
     };
@@ -267,10 +300,14 @@ fn codecs(option: &Choice) -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join(" + ");
-    let container = match option.container {
-        Container::Mp4 => "MP4".to_owned(),
-        Container::Matroska => "MKV".to_owned(),
-        Container::Original => option.ext.to_uppercase(),
+    let container = if option.video.is_none() {
+        option.ext.to_uppercase()
+    } else {
+        match option.container {
+            Container::Mp4 => "MP4".to_owned(),
+            Container::Matroska => "MKV".to_owned(),
+            Container::Original => option.ext.to_uppercase(),
+        }
     };
     format!("{streams} · {container}")
 }

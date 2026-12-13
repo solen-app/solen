@@ -344,6 +344,7 @@ impl Shared {
         let mut source = Source::new(task.spec.url.clone());
         source.http.headers = headers;
         source.http.proxy = settings.proxy.clone();
+        source.preference = crate::preference::probe_preference(settings);
         // 没读出 Cookie 时这次取与之前的一样：失败的说明里写上
         let failed = |mut failure: Failure| {
             if let Some(reason) = &unread {
@@ -686,10 +687,11 @@ impl Watch<'_> {
         let cookies = self.session.page.cookies(&stream.url);
         let engine = self.shared.engine.clone();
         let proxy = self.settings.proxy.clone();
+        let preference = crate::preference::probe_preference(self.settings);
         let own = self.task.spec.headers.clone();
         self.probing = Some(Box::pin(async move {
             let cookies = within_cookie_timeout(cookies).await;
-            check(&engine, proxy, &stream, cookies, &own).await
+            check(&engine, proxy, preference, &stream, cookies, &own).await
         }));
     }
 

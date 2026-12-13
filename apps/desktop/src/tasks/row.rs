@@ -554,6 +554,13 @@ pub fn folder(spec: &TaskSpec) -> PathBuf {
 
 pub(crate) fn hls_summary(output: &OutputSpec, result: &Finished) -> String {
     let label = match output {
+        OutputSpec::Mp4(path)
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) =>
+        {
+            "M4A"
+        }
         OutputSpec::Mp4(_) => "MP4",
         OutputSpec::Hls(_) => tr!("本地 HLS", "本地 HLS", "Local HLS"),
         OutputSpec::Both { .. } => tr!("MP4 与本地 HLS", "MP4 與本地 HLS", "MP4 and local HLS"),
@@ -605,6 +612,7 @@ pub mod sample {
                     preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                     output: OutputSpec::Mp4("/m/talk.mp4".into()),
                     live,
+                    audio_only: false,
                 }),
             },
             status,

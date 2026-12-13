@@ -967,6 +967,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Mp4,
+                audio_only: false,
                 folder: PathBuf::from("out"),
             },
         ] {
@@ -990,6 +991,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
     let stale = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        audio_only: false,
         folder: folder.clone(),
     };
     assert!(matches!(
@@ -1019,6 +1021,7 @@ fn a_master_playlist_waits_for_a_quality_and_asks_again_after_reopening() {
             ..Preference::default()
         },
         output: OutputKind::Hls,
+        audio_only: false,
         folder: folder.clone(),
     };
     assert!(matches!(
@@ -1178,6 +1181,7 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
             Answer::Hls {
                 preference: Preference::default(),
                 output: OutputKind::Both,
+                audio_only: false,
                 folder: elsewhere.clone(),
             },
         )
@@ -1212,4 +1216,476 @@ fn a_page_without_a_resolver_fails_visibly() {
     assert!(service.task(id).unwrap().spec.pending().is_some());
     // 没定下的任务没有只写出已录的
     assert!(matches!(service.write_recorded(id), Err(Error::NotHls(_))));
+}
+
+/// 测试用本地 DASH 服务器：服务 `fmp4_a` 分片与点播、超限、直播、受门控阻塞的 MPD。
+struct DashServer {
+    base: Url,
+    gate: Arc<Gate>,
+}
+
+#[derive(Clone)]
+struct DashFiles {
+    bodies: Arc<HashMap<String, Vec<u8>>>,
+    live: Arc<Vec<String>>,
+    live_step: Arc<AtomicUsize>,
+    gate: Arc<Gate>,
+    /// 非零时仅在请求 `gated/audio/seg1.m4s` 前等 `gate`
+    audio_hits: Arc<AtomicUsize>,
+}
+
+fn dash_mpd(
+    attributes: &str,
+    variants: &[(&str, u32, u32, u64)],
+    first: [usize; 2],
+    count: [usize; 2],
+    prefix: &str,
+) -> String {
+    let reps: String = variants
+        .iter()
+        .map(|(id, w, h, bw)| {
+            format!(
+                "<Representation id=\"{id}\" width=\"{w}\" height=\"{h}\" bandwidth=\"{bw}\" codecs=\"avc1.64001f\">\
+                 <SegmentTemplate initialization=\"{prefix}video/init.mp4\" media=\"{prefix}video/seg$Number$.m4s\" startNumber=\"{0}\">\
+                 <SegmentTimeline><S t=\"{0}\" d=\"1\" r=\"{1}\"/></SegmentTimeline></SegmentTemplate></Representation>",
+                first[0],
+                count[0] - 1
+            )
+        })
+        .collect();
+    let audio = format!(
+        "<AdaptationSet mimeType=\"audio/mp4\" lang=\"en\"><Role value=\"main\"/>\
+         <Representation id=\"a128\" bandwidth=\"128000\" codecs=\"mp4a.40.2\">\
+         <SegmentTemplate initialization=\"{prefix}audio/init.mp4\" media=\"{prefix}audio/seg$Number$.m4s\" startNumber=\"{0}\">\
+         <SegmentTimeline><S t=\"{0}\" d=\"1\" r=\"{1}\"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet>",
+        first[1],
+        count[1] - 1
+    );
+    format!(
+        "<?xml version=\"1.0\"?><MPD {attributes}><Period id=\"p\" start=\"PT0S\">\
+         <AdaptationSet mimeType=\"video/mp4\"><Role value=\"main\"/>{reps}</AdaptationSet>{audio}</Period></MPD>"
+    )
+}
+
+async fn serve_dash(State(files): State<DashFiles>, uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path == "gated/audio/seg1.m4s" {
+        files.audio_hits.fetch_add(1, Ordering::SeqCst);
+        files.gate.pass().await;
+    }
+    if path == "live.mpd" {
+        let index = files.live_step.fetch_add(1, Ordering::SeqCst);
+        let body = &files.live[index.min(files.live.len() - 1)];
+        return (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            body.clone(),
+        )
+            .into_response();
+    }
+    let key = path.strip_prefix("gated/").unwrap_or(path);
+    match files.bodies.get(key) {
+        Some(body) if key.ends_with(".mpd") => (
+            [(header::CONTENT_TYPE, "application/dash+xml")],
+            body.clone(),
+        )
+            .into_response(),
+        Some(body) => body.clone().into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+impl DashServer {
+    async fn start(gate_open: bool) -> (DashServer, Arc<AtomicUsize>) {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/fmp4_a");
+        let mut bodies = HashMap::new();
+        for (kind, names) in [
+            ("video", &["init.mp4", "seg0.m4s", "seg1.m4s"][..]),
+            (
+                "audio",
+                &["init.mp4", "seg0.m4s", "seg1.m4s", "seg2.m4s"][..],
+            ),
+        ] {
+            for name in names {
+                let rel = format!("{kind}/{name}");
+                bodies.insert(rel.clone(), std::fs::read(fixtures.join(&rel)).unwrap());
+            }
+        }
+        let vod = dash_mpd(
+            "type=\"static\"",
+            &[
+                ("v1080", 1920, 1080, 4_000_000),
+                ("v720", 1280, 720, 1_800_000),
+            ],
+            [0, 0],
+            [2, 3],
+            "",
+        );
+        let uhd = dash_mpd(
+            "type=\"static\"",
+            &[
+                ("v2160", 3840, 2160, 8_000_000),
+                ("v1080", 1920, 1080, 4_000_000),
+            ],
+            [0, 0],
+            [2, 3],
+            "",
+        );
+        let gated = dash_mpd(
+            "type=\"static\"",
+            &[("v720", 1280, 720, 1_800_000)],
+            [0, 0],
+            [2, 3],
+            "gated/",
+        );
+        bodies.insert("vod.mpd".to_owned(), vod.into_bytes());
+        bodies.insert("uhd.mpd".to_owned(), uhd.into_bytes());
+        bodies.insert("gated.mpd".to_owned(), gated.into_bytes());
+
+        let live_attrs = "type=\"dynamic\" availabilityStartTime=\"2020-01-01T00:00:00Z\" maxSegmentDuration=\"PT0.1S\"";
+        let live_seq = vec![
+            dash_mpd(
+                live_attrs,
+                &[("v720", 1280, 720, 1_800_000)],
+                [0, 0],
+                [1, 1],
+                "",
+            ),
+            dash_mpd(
+                live_attrs,
+                &[("v720", 1280, 720, 1_800_000)],
+                [0, 0],
+                [2, 2],
+                "",
+            ),
+            dash_mpd(
+                "type=\"static\"",
+                &[("v720", 1280, 720, 1_800_000)],
+                [1, 1],
+                [1, 2],
+                "",
+            ),
+        ];
+        let gate = Arc::new(Gate::default());
+        if gate_open {
+            gate.open();
+        }
+        let audio_hits = Arc::new(AtomicUsize::new(0));
+        let files = DashFiles {
+            bodies: Arc::new(bodies),
+            live: Arc::new(live_seq),
+            live_step: Arc::default(),
+            gate: gate.clone(),
+            audio_hits: audio_hits.clone(),
+        };
+        let app = axum::Router::new().fallback(serve_dash).with_state(files);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (DashServer { base, gate }, audio_hits)
+    }
+}
+
+/// MP4/M4A 字节里是否含指定 4 字节盒/handler 标记（例如 `b"vide"`、`b"soun"`）。
+fn contains_tag(bytes: &[u8], tag: &[u8; 4]) -> bool {
+    bytes.windows(4).any(|w| w == tag)
+}
+
+/// 直链 DASH 点播与直播：点播停在选画质、选档写出 MP4；直播自动开录并在转静态后正常完成。
+#[test]
+fn dash_vod_and_live_download_and_finish() {
+    let dir = test_dir("dash-vod-live");
+    let folder = dir.join("out");
+    let rt = runtime();
+    let (server, _) = rt.block_on(DashServer::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+
+    // 点播：两档视频，停下等选画质
+    let vod = paste(
+        &rt,
+        &service,
+        server.base.join("vod.mpd").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    let Offer::Quality(probe) = rt.block_on(asked(&mut events, vod)) else {
+        panic!("两档 DASH 点播应停在选画质");
+    };
+    assert!(!probe.live);
+    let variants = &probe.master.as_ref().unwrap().variants;
+    assert_eq!(variants.len(), 2);
+    rt.block_on(stopped_waiting(&mut events, vod));
+    service
+        .choose(
+            vod,
+            Answer::Hls {
+                preference: Preference {
+                    variant: variants[1].choice(),
+                    ..Preference::default()
+                },
+                output: OutputKind::Mp4,
+                audio_only: false,
+                folder: folder.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(rt.block_on(ended(&mut events, vod, |_| {})), Status::Done);
+    let vod_file = folder.join("vod.mp4");
+    let vod_bytes = std::fs::read(&vod_file).unwrap();
+    assert!(contains_tag(&vod_bytes, b"vide") && contains_tag(&vod_bytes, b"soun"));
+
+    // 直播：单档滑动窗口，直接开录并在转静态后结束
+    let live = paste(
+        &rt,
+        &service,
+        server.base.join("live.mpd").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    let live_task = rt.block_on(settled(&mut events, live));
+    assert!(live_task.spec.hls().unwrap().live);
+    assert_eq!(rt.block_on(ended(&mut events, live, |_| {})), Status::Done);
+    let live_file = folder.join("live.mp4");
+    let live_bytes = std::fs::read(&live_file).unwrap();
+    assert!(contains_tag(&live_bytes, b"vide") && contains_tag(&live_bytes, b"soun"));
+}
+
+/// 画质上限：存在合规档时自动选上限内最高档，所有候选均高于上限时自动回退选最接近上限的最低档并锁定具体身份；
+/// 开启开始前确认时停下选画质，可选「仅音频」输出 `.m4a`，且拒绝搭配本地 HLS。
+#[test]
+fn quality_limit_auto_picks_within_limit_and_falls_back_to_lowest_when_exceeded() {
+    let dir = test_dir("dash-limit");
+    let folder = dir.join("out");
+    let rt = runtime();
+    let (server, _) = rt.block_on(DashServer::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+
+    service
+        .set_max_height(std::num::NonZeroU32::new(720))
+        .unwrap();
+    let both = format!(
+        "{}\n{}",
+        server.base.join("vod.mpd").unwrap(),
+        server.base.join("uhd.mpd").unwrap()
+    );
+    let pasted = rt.block_on(service.paste(&both, &folder, 1)).unwrap();
+    let ok_id = pasted[0].as_ref().unwrap().id;
+    let exceeded_id = pasted[1].as_ref().unwrap().id;
+
+    let mut ok_done = false;
+    let mut exceeded_done = false;
+    rt.block_on(async {
+        while !(ok_done && exceeded_done) {
+            match events.recv().await.unwrap() {
+                Event::Ended { id, status, .. } if id == ok_id => {
+                    assert_eq!(status, Status::Done);
+                    ok_done = true;
+                }
+                Event::Ended { id, status, .. } if id == exceeded_id => {
+                    assert_eq!(status, Status::Done);
+                    exceeded_done = true;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // 符合上限的已落盘具体 VariantKey（720p），而不是 Best
+    let ok_task = service.task(ok_id).unwrap();
+    let ok_pref = Preference::from(&ok_task.spec.hls().unwrap().preference);
+    assert!(
+        matches!(
+            ok_pref.variant,
+            hs_m3u8_core::hls::VariantChoice::Matching(hs_m3u8_core::hls::VariantKey::Stable {
+                ref id,
+                ..
+            }) if id == "v720"
+        ) || matches!(
+            ok_pref.variant,
+            hs_m3u8_core::hls::VariantChoice::Matching(hs_m3u8_core::hls::VariantKey::Attributes {
+                resolution: Some(r),
+                ..
+            }) if r.height == 720
+        ),
+        "{ok_pref:?}"
+    );
+    assert!(folder.join("vod.mp4").is_file());
+
+    // 全部超限的自动回退选最接近上限的最低档（1080p，而非 2160p）并落盘具体 VariantKey
+    let exceeded_task = service.task(exceeded_id).unwrap();
+    let exceeded_pref = Preference::from(&exceeded_task.spec.hls().unwrap().preference);
+    assert!(
+        matches!(
+            exceeded_pref.variant,
+            hs_m3u8_core::hls::VariantChoice::Matching(hs_m3u8_core::hls::VariantKey::Stable {
+                ref id,
+                ..
+            }) if id == "v1080"
+        ) || matches!(
+            exceeded_pref.variant,
+            hs_m3u8_core::hls::VariantChoice::Matching(hs_m3u8_core::hls::VariantKey::Attributes {
+                resolution: Some(r),
+                ..
+            }) if r.height == 1080
+        ),
+        "{exceeded_pref:?}"
+    );
+    assert!(folder.join("uhd.mp4").is_file());
+
+    // 开启开始前确认后停在选画质，预选为最低档 v1080；验证仅音频校验与 `.m4a` 输出
+    service.set_confirm_before_start(true).unwrap();
+    let audio_id = paste(
+        &rt,
+        &service,
+        server.base.join("uhd.mpd").unwrap().as_str(),
+        &folder,
+    )
+    .id;
+    let Offer::Quality(probe) = rt.block_on(asked(&mut events, audio_id)) else {
+        panic!("开启确认时应停在 Offer::Quality");
+    };
+    assert_eq!(
+        probe.master.as_ref().unwrap().selected.variant.resolution,
+        Some(hs_m3u8_core::hls::Resolution {
+            width: 1920,
+            height: 1080
+        })
+    );
+    rt.block_on(stopped_waiting(&mut events, audio_id));
+
+    // 仅音频禁止搭配 Hls / Both 输出
+    for bad in [OutputKind::Hls, OutputKind::Both] {
+        assert!(matches!(
+            service.choose(
+                audio_id,
+                Answer::Hls {
+                    preference: Preference::default(),
+                    output: bad,
+                    audio_only: true,
+                    folder: folder.clone(),
+                },
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    // 选择「仅音频」后完成并写出仅含音轨的 `.m4a`
+    service
+        .choose(
+            audio_id,
+            Answer::Hls {
+                preference: Preference::default(),
+                output: OutputKind::Mp4,
+                audio_only: true,
+                folder: folder.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rt.block_on(ended(&mut events, audio_id, |_| {})),
+        Status::Done
+    );
+    let done = service.task(audio_id).unwrap();
+    let hls = done.spec.hls().unwrap();
+    assert!(hls.audio_only);
+    let OutputSpec::Mp4(m4a_path) = &hls.output else {
+        panic!("仅音频任务输出应为 MP4/M4A：{hls:?}");
+    };
+    assert_eq!(m4a_path.extension().and_then(|e| e.to_str()), Some("m4a"));
+    let m4a_bytes = std::fs::read(m4a_path).unwrap();
+    assert!(contains_tag(&m4a_bytes, b"soun") && !contains_tag(&m4a_bytes, b"vide"));
+}
+
+/// 仅音频任务中途暂停、重开服务后照常续传并写出 `.m4a`，拒绝 `switch_to_hls`；普通任务照常续传。
+#[test]
+fn audio_only_task_resumes_across_restart_and_rejects_switch_to_hls() {
+    let dir = test_dir("dash-audio-resume");
+    let folder = dir.join("out");
+    let store = dir.join("tasks.sqlite");
+    let rt = runtime();
+    let (dash_server, audio_hits) = rt.block_on(DashServer::start(false));
+    let hls_server = rt.block_on(Server::start(false));
+
+    let (audio_id, normal_id) = {
+        let (service, mut events) = service(&store);
+        service.set_confirm_before_start(true).unwrap();
+
+        let audio_id = paste(
+            &rt,
+            &service,
+            dash_server.base.join("gated.mpd").unwrap().as_str(),
+            &folder,
+        )
+        .id;
+        rt.block_on(asked(&mut events, audio_id));
+        rt.block_on(stopped_waiting(&mut events, audio_id));
+        service
+            .choose(
+                audio_id,
+                Answer::Hls {
+                    preference: Preference::default(),
+                    output: OutputKind::Mp4,
+                    audio_only: true,
+                    folder: folder.clone(),
+                },
+            )
+            .unwrap();
+        // 等到音频分片 1 请求到达门控（说明 seg0 已下且正在下 seg1）
+        rt.block_on(async {
+            while audio_hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        service.pause(audio_id);
+        assert_eq!(
+            rt.block_on(ended(&mut events, audio_id, |_| {})),
+            Status::Paused
+        );
+
+        // 普通 HLS 任务也在 seg1 处暂停
+        service.set_confirm_before_start(false).unwrap();
+        let normal_id = start(
+            &rt,
+            &service,
+            &hls_server.base.join("index.m3u8").unwrap(),
+            &folder,
+        )
+        .id;
+        service.pause(normal_id);
+        assert_eq!(
+            rt.block_on(ended(&mut events, normal_id, |_| {})),
+            Status::Paused
+        );
+        (audio_id, normal_id)
+    };
+
+    // 重启服务，核对持久化与续传
+    dash_server.gate.open();
+    hls_server.gate.open();
+    let (service, mut events) = service(&store);
+    let restored_audio = service.task(audio_id).unwrap();
+    assert!(restored_audio.spec.hls().unwrap().audio_only);
+    assert_eq!(
+        restored_audio.spec.hls().unwrap().output,
+        OutputSpec::Mp4(folder.join("gated.m4a"))
+    );
+    assert!(matches!(
+        service.switch_to_hls(audio_id),
+        Err(Error::InvalidInput(_))
+    ));
+
+    service.resume(audio_id).unwrap();
+    assert_eq!(
+        rt.block_on(ended(&mut events, audio_id, |_| {})),
+        Status::Done
+    );
+    let m4a_bytes = std::fs::read(folder.join("gated.m4a")).unwrap();
+    assert!(contains_tag(&m4a_bytes, b"soun") && !contains_tag(&m4a_bytes, b"vide"));
+
+    service.resume(normal_id).unwrap();
+    assert_eq!(
+        rt.block_on(ended(&mut events, normal_id, |_| {})),
+        Status::Done
+    );
+    assert!(folder.join("index.mp4").is_file());
 }

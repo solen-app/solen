@@ -112,6 +112,9 @@ pub fn stages(row: &Row) -> Vec<&'static str> {
             },
             match hls.output {
                 OutputSpec::Hls(_) => tr!("写出本地 HLS", "輸出本地 HLS", "Save local HLS"),
+                OutputSpec::Mp4(_) | OutputSpec::Both { .. } if hls.audio_only => {
+                    tr!("写出 M4A", "輸出 M4A", "Save M4A")
+                }
                 OutputSpec::Mp4(_) | OutputSpec::Both { .. } => {
                     tr!("写出 MP4", "輸出 MP4", "Save MP4")
                 }

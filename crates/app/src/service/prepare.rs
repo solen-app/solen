@@ -109,7 +109,7 @@ pub enum DuplicateChoice {
 /// 停下等用户时给出的可选项；在等什么（[`Ask`]）由它得出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
-    /// HLS 有两档以上：各档变体、音轨、时长、是否直播
+    /// HLS / DASH 有两档以上：各档变体、音轨、时长、是否直播
     Quality(Box<Probe>),
     /// 网页视频解析出的各档画质
     WebQuality(Box<Resolved>),
@@ -175,11 +175,12 @@ impl Offer {
 /// 用户对可选项的选择（[`crate::Handle::choose`]）。保存目录都须是绝对路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// HLS（[`Offer::Quality`] 与认出 HLS 的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类与保存目录
+    /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
+    /// 下标）、输出种类、是否只要音频与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
+        audio_only: bool,
         folder: PathBuf,
     },
     /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标与保存目录
@@ -470,7 +471,8 @@ pub(super) fn pending_title(url: &Url) -> String {
     }
 }
 
-/// 没让用户选轨时 HLS 的选轨：来源默认选中的变体与音频（按身份）；来源本身是媒体播放列表时为最高画质、默认音频。
+/// 没让用户选轨时 HLS / DASH 的选轨：锁定探测时按设置偏好与上限选出的变体及其默认独立音轨（按身份）；
+/// 来源本身是媒体播放列表时为最高画质、默认音频。
 fn default_preference(probe: &Probe) -> Preference {
     let Some(master) = &probe.master else {
         return Preference::default();
@@ -574,6 +576,7 @@ fn hls_draft(
     probe: &Probe,
     preference: Preference,
     output: OutputKind,
+    audio_only: bool,
     folder: PathBuf,
     origin: Option<&Origin>,
 ) -> Draft {
@@ -593,12 +596,15 @@ fn hls_draft(
             preference,
             output,
             live: probe.live,
+            audio_only,
         },
     }
 }
 
-/// 认出 HLS（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：有两档以上时停下选画质，设置了开始前确认时停下
-/// 确认，否则照来源默认的选轨定下，存成 MP4。
+/// 认出 HLS / DASH（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：
+/// - 设了画质上限且主播放列表有标明分辨率的变体、未开开始前确认时，直接沿用核心按上限与取向选定的变体
+///   （合规最高档，全部超限时自动回退为短边最小的最低档）并锁定具体身份开始；
+/// - 未设上限或开启开始前确认时，两档以上停在 [`Offer::Quality`]，单档按开始前确认决定停下或直接开始。
 pub(super) fn hls_next(
     task: &Task,
     probe: Box<Probe>,
@@ -606,6 +612,23 @@ pub(super) fn hls_next(
     folder: PathBuf,
     settings: &Settings,
 ) -> Next {
+    let has_sized_variant = probe
+        .master
+        .as_ref()
+        .is_some_and(|master| master.variants.iter().any(|v| v.resolution.is_some()));
+    if settings.max_height.is_some() && has_sized_variant && !settings.confirm_before_start {
+        let preference = default_preference(&probe);
+        let folder = categorized(task, folder, settings, crate::Category::Video);
+        return Next::Settle(Box::new(hls_draft(
+            task,
+            &probe,
+            preference,
+            OutputKind::Mp4,
+            false,
+            folder,
+            origin.as_ref(),
+        )));
+    }
     let several = probe
         .master
         .as_ref()
@@ -622,6 +645,7 @@ pub(super) fn hls_next(
             &probe,
             preference,
             OutputKind::Mp4,
+            false,
             folder,
             origin.as_ref(),
         )));
@@ -1360,6 +1384,7 @@ impl Shared {
             failure
         };
         let mut source = Source::new(task.spec.url.clone());
+        source.preference = crate::preference::probe_preference(&settings);
         source.http.headers.clone_from(&task.spec.headers);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
@@ -1626,20 +1651,38 @@ impl Shared {
                 .await;
         }
         self.rename(flow, &task, &resolved.media.title)?;
-        Ok(
-            if resolved.choices.len() == 1 && !settings.confirm_before_start {
-                let option = &resolved.choices[0];
-                let cat = if option.video.is_none() && option.audio.is_some() {
-                    crate::Category::Audio
-                } else {
-                    crate::Category::Video
-                };
-                let folder = categorized(&task, folder, settings, cat);
-                Next::Settle(Box::new(web_draft(&task, &resolved, 0, folder)))
+        // 仅有 1 档混流视频及由其合成的无损音频提取项时，未开开始前确认也视为单档直接开始
+        let single_video_only = resolved.choices.len() == 1
+            || (resolved.choices.len() == 2
+                && resolved.choices[0].video.is_some()
+                && resolved.choices[1].video.is_none()
+                && resolved.choices[1]
+                    .audio
+                    .as_ref()
+                    .is_some_and(|key| key.video.maybe()));
+        let has_sized_video = resolved
+            .choices
+            .iter()
+            .any(|c| c.video.is_some() && c.short_side().is_some());
+        let auto_pick = !settings.confirm_before_start
+            && (single_video_only || (settings.max_height.is_some() && has_sized_video));
+        Ok(if auto_pick {
+            let option = &resolved.choices[resolved.preferred];
+            let cat = if option.video.is_none() && option.audio.is_some() {
+                crate::Category::Audio
             } else {
-                Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
-            },
-        )
+                crate::Category::Video
+            };
+            let folder = categorized(&task, folder, settings, cat);
+            Next::Settle(Box::new(web_draft(
+                &task,
+                &resolved,
+                resolved.preferred,
+                folder,
+            )))
+        } else {
+            Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
+        })
     }
 
     /// 处理插件 `resolve` 返回的 `redirect`（仅放行 `http`、`https`、`magnet`，其余按插件故障报错）：
@@ -1716,6 +1759,7 @@ impl Shared {
         });
         self.step(flow, Step::Identifying);
         let mut source = Source::new(target.clone());
+        source.preference = crate::preference::probe_preference(settings);
         source.http.headers.clone_from(&merged);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
@@ -1768,6 +1812,7 @@ impl Shared {
         );
         self.step(flow, Step::Probing);
         let mut source = Source::new(url.clone());
+        source.preference = crate::preference::probe_preference(settings);
         source.http.headers.clone_from(&headers);
         source.http.proxy = settings.proxy.clone();
         let probe = self
@@ -2030,6 +2075,7 @@ fn entry_for(
             Answer::Hls {
                 preference,
                 output,
+                audio_only,
                 folder,
             },
         ) => {
@@ -2037,7 +2083,15 @@ fn entry_for(
             if !offered(probe, &preference) {
                 return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
             }
-            hls_draft(task, probe, preference, output, folder, origin)
+            if audio_only {
+                if output != OutputKind::Mp4 {
+                    return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
+                }
+                if preference.audio == Renditions::None {
+                    return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
+                }
+            }
+            hls_draft(task, probe, preference, output, audio_only, folder, origin)
         }
         (Offer::Streams(options), Answer::Stream(index)) => {
             let picked = options

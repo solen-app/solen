@@ -21,6 +21,7 @@ const PLAYLIST_LIMIT: u64 = 4 * 1024 * 1024;
 pub(crate) async fn check(
     engine: &Engine,
     proxy: Proxy,
+    preference: hs_m3u8_core::hls::Preference,
     stream: &Stream,
     cookies: Result<Vec<Cookie>, String>,
     own: &[(String, String)],
@@ -39,6 +40,7 @@ pub(crate) async fn check(
     };
     let headers = overridden(made.headers, own);
     let mut source = Source::new(stream.url.clone());
+    source.preference = preference;
     source.http.headers.clone_from(&headers);
     source.http.proxy = proxy;
     let probing = async {
@@ -131,11 +133,15 @@ async fn listed(engine: &Engine, source: &Source) -> Result<Vec<Url>, String> {
     Ok(playlists(&text, &fetched.url))
 }
 
-/// 主播放列表 `text`（核心探测时已按 HLS 认过）列着的各播放列表的地址，相对的按它自己的地址 `base` 解析：不以 `#` 起头的
-/// 行是各档，`EXT-X-MEDIA` 的 `URI` 是独立的音频与字幕。
+/// 主播放列表 `text`（仅对 HLS 主播放列表解析；DASH MPD 为单文件清单，不含子播放列表地址）列着的各播放列表的
+/// 地址，相对的按它自己的地址 `base` 解析：不以 `#` 起头的行是各档，`EXT-X-MEDIA` 的 `URI` 是独立的音频与字幕。
 ///
 /// 简化：不替换变量（`EXT-X-DEFINE`），用了变量的认不出是它的一档，多列一条流。核心的探测结果给出地址后改用它的。
 fn playlists(text: &str, base: &Url) -> Vec<Url> {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    if !trimmed.starts_with("#EXTM3U") {
+        return Vec::new();
+    }
     text.lines()
         .map(str::trim)
         .filter_map(|line| {

@@ -56,9 +56,9 @@ use crate::task::{Draft, DraftKind};
 use crate::torrent::{self, Bt, Outcome, Resume, SeedEnd, Seeder};
 use crate::update::{self, Release, Restart, UpdateFeed, Version};
 use crate::{
-    CloudSpec, Error, Failure, FileSpec, Finished, HlsSpec, Kind, MetadataProgress, OutputSpec,
-    SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo, TorrentNetwork,
-    TorrentProgress, TorrentSpec, WebSpec, naming,
+    CloudSpec, Error, Failure, FileSpec, Finished, HlsSpec, Kind, MetadataProgress, OutputKind,
+    OutputSpec, SavedTorrent, Seeding, Settings, Status, Task, TaskId, TaskSpec, TorrentInfo,
+    TorrentNetwork, TorrentProgress, TorrentSpec, WebSpec, naming,
 };
 use solen_cloud::pikpak::{self, Session};
 
@@ -1328,6 +1328,11 @@ impl Handle {
             let Kind::Hls(spec) = &mut task.spec.kind else {
                 return Err(Error::NotHls(id));
             };
+            if spec.audio_only {
+                return Err(Error::InvalidInput(
+                    "仅音频任务不能切换为本地 HLS".to_owned(),
+                ));
+            }
             let hls = match &spec.output {
                 OutputSpec::Hls(_) => return Ok(task),
                 OutputSpec::Mp4(mp4) => mp4.with_extension(""),
@@ -1357,7 +1362,8 @@ impl Handle {
                 crate::web::Container::Mp4 => {}
             }
             spec.container = crate::web::Container::Matroska;
-            spec.path = spec.path.with_extension("mkv");
+            let ext = if spec.video.is_none() { "mka" } else { "mkv" };
+            spec.path = spec.path.with_extension(ext);
             task.spec.title = store::set_web_output(tx, id, spec.container, &spec.path)?;
             clear_mp4_failure(tx, task)
         })
@@ -2541,10 +2547,22 @@ impl Shared {
                 && on_duplicate == crate::DuplicatePolicy::Ask;
             let (folder, base) = (folder.clone(), base.clone());
             let (title, work_dir, resume, kind, renamed_from) = match &draft.kind {
-                DraftKind::Hls { output, live, .. } => {
-                    let output_kind = *output;
-                    let orig_names =
-                        vec![format!("{base}.mp4"), base.clone(), format!("{base}.hsdl")];
+                DraftKind::Hls {
+                    output,
+                    live,
+                    audio_only,
+                    ..
+                } => {
+                    let (output_kind, audio_only) = (*output, *audio_only);
+                    if audio_only && output_kind != OutputKind::Mp4 {
+                        return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
+                    }
+                    let ext = if audio_only { "m4a" } else { "mp4" };
+                    let orig_names = vec![
+                        format!("{base}.{ext}"),
+                        base.clone(),
+                        format!("{base}.hsdl"),
+                    ];
                     if draft.overwrite {
                         let folder_c = folder.clone();
                         let names_c = orig_names.clone();
@@ -2563,7 +2581,7 @@ impl Shared {
                         if let Some(path) = conflict {
                             return Err(Error::PathTaken(path));
                         }
-                        let mp4 = folder.join(format!("{base}.mp4"));
+                        let mp4 = folder.join(format!("{base}.{ext}"));
                         let hls = folder.join(&base);
                         let output_spec = match output_kind {
                             crate::OutputKind::Mp4 => OutputSpec::Mp4(mp4),
@@ -2576,12 +2594,13 @@ impl Shared {
                             preference,
                             output: output_spec,
                             live: *live,
+                            audio_only,
                         });
                         (base.clone(), Some(work_dir), None, kind, None)
                     } else {
                         let orig_display = match output_kind {
                             crate::OutputKind::Mp4 | crate::OutputKind::Both => {
-                                format!("{base}.mp4")
+                                format!("{base}.{ext}")
                             }
                             crate::OutputKind::Hls => base.clone(),
                         };
@@ -2598,15 +2617,20 @@ impl Shared {
                                         &folder_c.join(n).to_string_lossy(),
                                     ))
                                 });
-                                let res =
-                                    naming::output_for(&folder_c, &base_c, output_kind, &taken_c)?;
+                                let res = naming::output_for(
+                                    &folder_c,
+                                    &base_c,
+                                    output_kind,
+                                    audio_only,
+                                    &taken_c,
+                                )?;
                                 Ok((occ, res, can_ow))
                             })
                             .await?;
                         if ask_duplicate && occupied {
                             let suggested = match output_kind {
                                 crate::OutputKind::Mp4 | crate::OutputKind::Both => {
-                                    format!("{title}.mp4")
+                                    format!("{title}.{ext}")
                                 }
                                 crate::OutputKind::Hls => title,
                             };
@@ -2624,6 +2648,7 @@ impl Shared {
                             preference,
                             output: output_spec,
                             live: *live,
+                            audio_only,
                         });
                         (title, Some(work_dir), None, kind, renamed)
                     }
@@ -4021,7 +4046,7 @@ fn written(output: &Output) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 完成时要记下的结果：合并文件里视频流的时长与宽高，没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
+/// 完成时要记下的结果：合并文件里视频流的时长与宽高，纯音频时取音频流时长，都没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
 fn finished_result(output: &Output, declared: Duration) -> Finished {
     let video = output.merged.as_ref().and_then(|file| {
         file.report
@@ -4032,9 +4057,19 @@ fn finished_result(output: &Output, declared: Duration) -> Finished {
                 Shape::Audio { .. } | Shape::Subtitle { .. } => None,
             })
     });
+    let audio_duration = output.merged.as_ref().and_then(|file| {
+        file.report
+            .streams
+            .iter()
+            .find_map(|stream| match stream.shape {
+                Shape::Audio { .. } => Some(stream.duration),
+                Shape::Video { .. } | Shape::Subtitle { .. } => None,
+            })
+    });
     Finished {
         duration: video
             .map(|(duration, _)| duration)
+            .or(audio_duration)
             .or((declared > Duration::ZERO).then_some(declared)),
         bytes: output.bytes,
         resolution: video
@@ -4079,6 +4114,7 @@ fn request(task: &Task, proxy: Proxy) -> Result<JobRequest, Error> {
     source.http.headers.clone_from(&task.spec.headers);
     source.http.proxy = proxy;
     let mut request = JobRequest::new(source, output_options(task)?);
+    request.audio_only = hls.audio_only;
     if !hls.live {
         request.live = None;
         request.speed_limit = task.speed_limit;

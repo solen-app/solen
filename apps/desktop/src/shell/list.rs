@@ -1289,7 +1289,7 @@ fn pasted_ago(seconds: i64) -> String {
 fn kind(row: &Row) -> String {
     match &row.task.spec.kind {
         Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
-        Kind::Hls(_) => "HLS",
+        Kind::Hls(_) => format::stream_kind(&row.task.spec.url).label(),
         Kind::File(_) => tr!("文件", "檔案", "File"),
         Kind::Torrent(_) => "BT",
         Kind::Cloud(_) => tr!("云离线", "雲離線", "Cloud download"),

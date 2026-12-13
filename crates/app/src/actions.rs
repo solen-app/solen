@@ -200,11 +200,14 @@ enum Instead {
 fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, headers: bool) -> Plan {
     let live = situation.recording;
     let instead = match &task.spec.kind {
-        Kind::Hls(_) => Instead::Hls,
+        Kind::Hls(hls) if !hls.audio_only => Instead::Hls,
         Kind::Web(web) if web.container == Container::Mp4 => Instead::Matroska,
-        Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => {
-            Instead::Nothing
-        }
+        Kind::Pending(_)
+        | Kind::Hls(_)
+        | Kind::File(_)
+        | Kind::Torrent(_)
+        | Kind::Cloud(_)
+        | Kind::Web(_) => Instead::Nothing,
     };
     let mut plan = stopped_plan(failure, live, task.write_only, headers, instead);
     let login = failure == Some(FailureKind::WebLogin)
@@ -458,6 +461,7 @@ mod tests {
             preference: StoredPreference::try_from(&Preference::default()).unwrap(),
             output: OutputSpec::Mp4("/m/talk.mp4".into()),
             live: true,
+            audio_only: false,
         });
         task(kind, "https://a.example/talk.m3u8", status)
     }

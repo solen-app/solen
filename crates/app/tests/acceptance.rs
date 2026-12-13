@@ -449,6 +449,7 @@ fn an_hls_stream_downloads_and_plays() {
             ..TrackPreference::default()
         },
         output: OutputKind::Mp4,
+        audio_only: false,
         folder: rig.out(),
     };
     rig.service.choose(id, answer).unwrap();

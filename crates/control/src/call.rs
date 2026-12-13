@@ -128,11 +128,15 @@ pub struct Choose {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Answer {
     Hls {
-        /// 可选项里变体的 `index`；不写时为画质最高的
+        /// 可选项里变体的 `index`；不写时为按偏好选中的那一档
         variant: Option<usize>,
         /// 可选项里音轨的 `index`；不写时为默认的
         audio: Option<usize>,
+        #[serde(default)]
         output: Output,
+        /// 只要音频（原音轨无损提取为 `.m4a`）；不能与 `hls` / `both` 同用
+        #[serde(default, rename = "audioOnly")]
+        audio_only: bool,
         folder: Option<PathBuf>,
     },
     Web {
@@ -169,9 +173,10 @@ pub enum DuplicateMode {
     Rename,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Output {
+    #[default]
     Mp4,
     Hls,
     Both,
@@ -266,6 +271,9 @@ pub struct Patch {
     pub torrent_proxy: Option<Option<String>>,
     pub check_updates: Option<bool>,
     pub web_preference: Option<Preference>,
+    /// 画质短边上限，像素；null 为不限
+    #[serde(default, deserialize_with = "present")]
+    pub max_height: Option<Option<NonZeroU32>>,
     pub confirm_before_start: Option<bool>,
     pub web_pages: Option<u8>,
     pub max_concurrent: Option<u8>,

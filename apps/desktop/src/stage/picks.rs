@@ -18,6 +18,8 @@ pub struct Picks {
     /// HLS：选中的音频在 `MasterInfo::audio` 里的下标；None 为来源的默认
     pub audio: Option<usize>,
     pub output: OutputKind,
+    /// HLS / DASH：仅提取原音轨（`.m4a`）；为真时 `output` 恒为 [`OutputKind::Mp4`]
+    pub audio_only: bool,
     /// 种子：与 `TorrentInfo::files` 一一对应，要下
     pub wanted: Vec<bool>,
     /// 种子：交给 PikPak 云离线（整个种子），而不是本机 BT
@@ -32,6 +34,7 @@ pub enum Pick {
     Tier(usize),
     Audio(usize),
     Output(OutputKind),
+    AudioOnly,
     /// 勾上或去掉种子里第几个文件（在 `TorrentInfo::files` 里的位置）
     File(usize),
     /// 全选（true）或全不选
@@ -49,6 +52,7 @@ impl Picks {
                 .master
                 .as_ref()
                 .map_or(0, |master| master.selected.variant.index),
+            Offer::WebQuality(resolved) => resolved.preferred,
             Offer::Streams(streams) => streams
                 .iter()
                 .position(|stream| {
@@ -59,8 +63,7 @@ impl Picks {
                 })
                 .or_else(|| streams.iter().position(|stream| stream.probed.is_ok()))
                 .unwrap_or(0),
-            Offer::WebQuality(_)
-            | Offer::Files { .. }
+            Offer::Files { .. }
             | Offer::Confirm(_)
             | Offer::Components(_)
             | Offer::Duplicate(_)
@@ -78,6 +81,7 @@ impl Picks {
             tier,
             audio: None,
             output: OutputKind::Mp4,
+            audio_only: false,
             wanted,
             cloud: false,
             folder,
@@ -107,7 +111,14 @@ impl Picks {
                     self.audio = Some(audio);
                 }
             }
-            Pick::Output(output) => self.output = output,
+            Pick::Output(output) => {
+                self.output = output;
+                self.audio_only = false;
+            }
+            Pick::AudioOnly => {
+                self.output = OutputKind::Mp4;
+                self.audio_only = true;
+            }
             Pick::File(at) => {
                 if let Some(wanted) = self.wanted.get_mut(at) {
                     *wanted = !*wanted;
@@ -135,6 +146,7 @@ impl Picks {
             Offer::Quality(probe) => Answer::Hls {
                 preference: self.preference(probe)?,
                 output: self.output,
+                audio_only: self.audio_only,
                 folder,
             },
             Offer::WebQuality(_) => Answer::Web {
@@ -162,6 +174,7 @@ impl Picks {
             Offer::Confirm(Recognized::Hls(probe)) => Answer::Hls {
                 preference: self.preference(probe)?,
                 output: self.output,
+                audio_only: self.audio_only,
                 folder,
             },
             Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Stream(self.tier),
@@ -247,5 +260,37 @@ mod tests {
         // 越界的点击不改选择
         picks.apply(Pick::File(3), &offer);
         assert_eq!(picks.wanted, [false, false, false]);
+    }
+
+    /// 选仅音频时输出切到 MP4 并标记 `audio_only`，改选其他输出时清除 `audio_only`。
+    #[test]
+    fn audio_only_pick_sets_mp4_and_resets_when_output_changes() {
+        let probe = hs_m3u8_core::Probe {
+            live: false,
+            master: None,
+            tracks: Vec::new(),
+        };
+        let offer = Offer::Confirm(solen_app::Recognized::Hls(Box::new(probe)));
+        let folder = PathBuf::from("/tmp/save");
+        let mut picks = Picks::new(&offer, 1, folder.clone());
+        picks.apply(Pick::Output(solen_app::OutputKind::Hls), &offer);
+        assert_eq!(picks.output, solen_app::OutputKind::Hls);
+        assert!(!picks.audio_only);
+
+        picks.apply(Pick::AudioOnly, &offer);
+        assert_eq!(picks.output, solen_app::OutputKind::Mp4);
+        assert!(picks.audio_only);
+        assert!(matches!(
+            picks.answer(&offer),
+            Ok(Answer::Hls {
+                output: solen_app::OutputKind::Mp4,
+                audio_only: true,
+                ..
+            })
+        ));
+
+        picks.apply(Pick::Output(solen_app::OutputKind::Both), &offer);
+        assert_eq!(picks.output, solen_app::OutputKind::Both);
+        assert!(!picks.audio_only);
     }
 }

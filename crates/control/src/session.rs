@@ -575,11 +575,20 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             variant,
             audio,
             output,
+            audio_only,
             folder,
         } => Answer::Hls {
             preference: tracks(handle, id, variant, audio)?,
             output: output.into(),
-            folder: place(folder, Some(solen_app::Category::Video))?,
+            audio_only,
+            folder: place(
+                folder,
+                Some(if audio_only {
+                    solen_app::Category::Audio
+                } else {
+                    solen_app::Category::Video
+                }),
+            )?,
         },
         call::Answer::Web { choice, folder } => {
             let cat = match handle.stage(id)? {
@@ -645,13 +654,11 @@ fn tracks(
     variant: Option<usize>,
     audio: Option<usize>,
 ) -> Result<Tracks, Fault> {
-    if variant.is_none() && audio.is_none() {
-        return Ok(Tracks::default());
-    }
     let probe: Box<Probe> = match handle.stage(id)? {
         Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
             probe
         }
+        _ if variant.is_none() && audio.is_none() => return Ok(Tracks::default()),
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
     solen_app::track_preference(&probe, variant, audio).map_err(Fault::invalid_params)
@@ -672,6 +679,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         torrent_proxy,
         check_updates,
         web_preference,
+        max_height,
         confirm_before_start,
         web_pages,
         max_concurrent,
@@ -759,6 +767,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         torrent_proxy.map(Setting::TorrentProxy),
         check_updates.map(Setting::CheckUpdates),
         preference.map(Setting::WebPreference),
+        max_height.map(Setting::MaxHeight),
         confirm_before_start.map(Setting::ConfirmBeforeStart),
         web_pages.map(Setting::WebPages),
         max_concurrent.map(Setting::MaxConcurrent),

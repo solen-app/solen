@@ -229,6 +229,7 @@ impl Shell {
         let mut reach = radius;
         let mut content: Vec<AnyElement> = Vec::new();
         let mut placed: Vec<AnyElement> = Vec::new();
+        let mut deferred_notes = notes;
         if let Some(Choosing { options, groups }) = choosing {
             match options {
                 Options::None => {}
@@ -271,6 +272,20 @@ impl Shell {
                 Options::Streams(items) => {
                     content.push(self.options_list(id, items, cx).into_any_element());
                 }
+            }
+            if !deferred_notes.is_empty() {
+                content.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(
+                            deferred_notes
+                                .drain(..)
+                                .map(|note| widgets::note(note.text, note.warn)),
+                        )
+                        .into_any_element(),
+                );
             }
             if !groups.is_empty() {
                 content.push(self.groups_row(id, groups, cx).into_any_element());
@@ -321,14 +336,14 @@ impl Shell {
                     .into_any_element(),
             );
         }
-        if !notes.is_empty() {
+        if !deferred_notes.is_empty() {
             content.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .children(
-                        notes
+                        deferred_notes
                             .into_iter()
                             .map(|note| widgets::note(note.text, note.warn)),
                     )
@@ -1210,7 +1225,7 @@ fn title(row: &Row, layout: Layout) -> Div {
     let spec = &row.task.spec;
     let kind = match &spec.kind {
         solen_app::Kind::Pending(_) => None,
-        solen_app::Kind::Hls(_) => Some("HLS"),
+        solen_app::Kind::Hls(_) => Some(format::stream_kind(&spec.url).label()),
         solen_app::Kind::File(_) => Some(tr!("文件", "檔案", "File")),
         solen_app::Kind::Torrent(_) => Some("BT"),
         solen_app::Kind::Cloud(_) => Some(tr!(

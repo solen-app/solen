@@ -544,6 +544,7 @@ fn several_streams_stop_for_a_choice() {
     let answer = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        audio_only: false,
         folder: rig.folder.clone(),
     };
     rig.service.choose(id, answer).unwrap();
