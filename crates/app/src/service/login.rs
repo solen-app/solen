@@ -94,14 +94,19 @@ impl Shared {
                 None => self.host_away(flow, order, since, false)?,
             }
         };
+        let mut pages_changed = self.pages.subscribe();
         let (answers, mut answered) = mpsc::unbounded_channel();
         let asked = Asked::login(answers);
         if settled {
-            self.offer_login(flow, asked)?;
+            self.offer_login(flow, order, asked)?;
         } else {
-            self.ask_in_page(flow, asked)?;
+            self.ask_in_page(flow, order, asked)?;
         }
         loop {
+            pages_changed.borrow_and_update();
+            if self.pages.should_yield(order) {
+                return Err(Stop::Lapsed);
+            }
             tokio::select! {
                 event = session.events.recv() => match event {
                     Some(PageEvent::Unbuilt(reason)) => {
@@ -136,12 +141,13 @@ impl Shared {
                     // 发送端在记着的可选项里：可选项只随这一轮结束、被顶掉或被取消去掉
                     None => return Err(Stop::Cancelled),
                 },
+                Ok(()) = pages_changed.changed() => {}
             }
         }
         if settled {
-            self.login_answered(flow, then)?;
+            self.login_answered(flow, order, then)?;
         } else {
-            self.answered_in_page(flow, then)?;
+            self.answered_in_page(flow, order, then)?;
         }
         let cookies = within_cookie_timeout(session.page.cookies(url)).await;
         drop(session);
@@ -154,20 +160,22 @@ impl Shared {
     }
 
     /// 定下的任务的登录用的网页开着了：记下可选项 `asked`，发 [`Event::Stage`]；任务的状态不动。
-    fn offer_login(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
+    fn offer_login(&self, flow: &Flow, order: u64, asked: Asked) -> Result<(), Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
         if let Some(running) = lock(&self.running).get_mut(&flow.id) {
             running.step = None;
         }
         self.offer_in(flow, asked);
+        self.pages.set_waiting(order, true);
         Ok(())
     }
 
     /// 定下的任务的用户说登录好了：去掉可选项，步骤记为 `step`，发 [`Event::Stage`]。
-    fn login_answered(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
+    fn login_answered(&self, flow: &Flow, order: u64, step: Step) -> Result<(), Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
+        self.pages.set_waiting(order, false);
         lock(&self.offers).remove(&flow.id);
         self.step_in(flow, step);
         Ok(())

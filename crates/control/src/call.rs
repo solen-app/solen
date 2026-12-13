@@ -47,6 +47,16 @@ pub enum Call {
     SetPluginSite(SetPluginSite),
     BrowserStatus,
     BrowserRegister(BrowserRegister),
+    Batches,
+    GetBatch(Id),
+    BatchPaste(BatchPaste),
+    BatchImportPaths(BatchImportPaths),
+    RenameBatch(RenameBatch),
+    SetBatchPreferences(SetBatchPreferences),
+    SetBatchChecked(SetBatchChecked),
+    SetBatchItemOverride(SetBatchItemOverride),
+    StartBatch(Id),
+    BatchAct(BatchAct),
     Info,
     Quit(Quit),
 }
@@ -87,6 +97,16 @@ impl Call {
             "plugins.setSite" => Call::SetPluginSite(read(params)?),
             "browser.status" => read::<Nothing>(params).map(|_| Call::BrowserStatus)?,
             "browser.register" => Call::BrowserRegister(read(params)?),
+            "batches.list" => read::<Nothing>(params).map(|_| Call::Batches)?,
+            "batches.get" => Call::GetBatch(read(params)?),
+            "batches.paste" => Call::BatchPaste(read(params)?),
+            "batches.importPaths" => Call::BatchImportPaths(read(params)?),
+            "batches.rename" => Call::RenameBatch(read(params)?),
+            "batches.setPreferences" => Call::SetBatchPreferences(read(params)?),
+            "batches.setChecked" => Call::SetBatchChecked(read(params)?),
+            "batches.setItemOverride" => Call::SetBatchItemOverride(read(params)?),
+            "batches.start" => Call::StartBatch(read(params)?),
+            "batches.act" => Call::BatchAct(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             method => return Err(Fault::unknown_method(method)),
@@ -546,4 +566,119 @@ mod tests {
 pub struct SetPluginSite {
     pub host: String,
     pub plugin: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchPaste {
+    pub text: String,
+    pub title: Option<String>,
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchImportPaths {
+    pub paths: Vec<PathBuf>,
+    pub title: Option<String>,
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenameBatch {
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetBatchPreferences {
+    pub id: i64,
+    #[serde(default, deserialize_with = "present")]
+    pub max_height: Option<Option<NonZeroU32>>,
+    pub web_preference: Option<Preference>,
+    pub audio_only: Option<bool>,
+    pub folder: Option<PathBuf>,
+    pub auto_categorize: Option<bool>,
+    pub naming_template: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetBatchChecked {
+    pub id: i64,
+    pub item_ids: Vec<i64>,
+    pub checked: bool,
+}
+
+/// 单条画质上限覆盖值：`"inherit"` 恢复跟随批次，`null` 覆盖为不限，正整数覆盖为指定短边上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemMaxHeightPatch {
+    Inherit,
+    Unlimited,
+    Cap(NonZeroU32),
+}
+
+impl<'de> Deserialize<'de> for ItemMaxHeightPatch {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Option::<Value>::deserialize(deserializer)?;
+        match v {
+            None | Some(Value::Null) => Ok(ItemMaxHeightPatch::Unlimited),
+            Some(Value::String(s)) if s == "inherit" => Ok(ItemMaxHeightPatch::Inherit),
+            Some(Value::Number(n)) => {
+                let raw = n.as_u64().ok_or_else(|| {
+                    serde::de::Error::custom(
+                        "maxHeight must be a positive integer, null, or \"inherit\"",
+                    )
+                })?;
+                let u = u32::try_from(raw)
+                    .ok()
+                    .and_then(NonZeroU32::new)
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(
+                            "maxHeight must be a positive integer, null, or \"inherit\"",
+                        )
+                    })?;
+                Ok(ItemMaxHeightPatch::Cap(u))
+            }
+            _ => Err(serde::de::Error::custom(
+                "maxHeight must be a positive integer, null, or \"inherit\"",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetBatchItemOverride {
+    pub id: i64,
+    pub item_id: i64,
+    #[serde(default, deserialize_with = "present")]
+    pub max_height: Option<ItemMaxHeightPatch>,
+    #[serde(default, deserialize_with = "present")]
+    pub audio_only: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    pub custom_name: Option<Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BatchAct {
+    pub id: i64,
+    pub action: BatchAction,
+    pub failure_kind: Option<String>,
+    pub curl: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BatchAction {
+    Pause,
+    Resume,
+    MoveToFront,
+    RetryFailed,
+    ApplyCurl,
+    DiscardFailedGroup,
+    Discard,
 }

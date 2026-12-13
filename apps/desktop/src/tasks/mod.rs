@@ -18,7 +18,7 @@ use solen_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, Tas
 use solen_instance::{Handoff, Handoffs, Received};
 
 pub use self::breaks::hour_share;
-pub use self::operations::{Pasted, Refusal, resume_label};
+pub use self::operations::{Pasted, Refusal, Submitted, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
 pub(crate) use self::row::hls_summary;
@@ -69,6 +69,8 @@ pub enum TasksEvent {
     BrowserChanged,
     /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
     BrowserUi(crate::native_messaging::BrowserUiAction),
+    /// 新建了预览态批次
+    BatchCreated(solen_app::BatchId),
 }
 
 /// 任务此刻合起来的样子。
@@ -97,6 +99,8 @@ pub struct Tasks {
     service: Rc<Service>,
     /// 按新建先后
     rows: Vec<Row>,
+    /// 全部批次（含预览中与已开始）
+    batches: Vec<solen_app::Batch>,
     /// 下一个进入新状态的行的 [`Row::since`]
     next_since: u64,
     /// 缓存的设置（随 `Event::SettingsChanged` 更新）
@@ -158,6 +162,17 @@ impl Tasks {
                 Vec::new()
             }
         };
+        let batches: Vec<solen_app::Batch> = match service.batches() {
+            Ok(batches) => batches,
+            Err(error) => {
+                problems.push(tr_format!(
+                    "无法读取批次列表：{error}",
+                    "無法讀取批次清單：{error}",
+                    "Could not load batches. {error}"
+                ));
+                Vec::new()
+            }
+        };
         // 应用真要退出了（问过之后，或不经询问的退出，如别的平台注销）：停下所有任务、补写状态（最多等 2 秒）
         let quitting = cx.on_app_quit(|this: &mut Self, _| {
             // 没有窗口能显示了；补写不进的下次打开时按暂停处理（见 Service::close）
@@ -194,29 +209,35 @@ impl Tasks {
             }
         });
         // 速度按时间窗算，没有新进度时也要随时间降下来；准备中的写着准备了多久：有任务在运行或准备中时每秒通知一次
-        let ticker = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this
-                        .rows
-                        .iter()
-                        .any(|r| matches!(r.task.status, Status::Running | Status::Preparing))
-                    {
-                        cx.notify();
+        let ticker =
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let alive =
+                        this.update(cx, |this, cx| {
+                            if this.rows.iter().any(|r| {
+                                matches!(r.task.status, Status::Running | Status::Preparing)
+                            }) || this.batches.iter().any(|b| {
+                                b.phase == solen_app::BatchPhase::Previewing
+                                    && b.items.iter().any(|i| {
+                                        matches!(i.probe_state, solen_app::BatchProbeState::Probing)
+                                    })
+                            }) {
+                                cx.notify();
+                            }
+                        });
+                    if alive.is_err() {
+                        break;
                     }
-                });
-                if alive.is_err() {
-                    break;
                 }
-            }
-        });
+            });
         let plugin_updates = count_plugin_updates(&service);
         let browser_statuses = service.browser_statuses();
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
             rows,
+            batches,
             settings,
             folder,
             data_dir,
@@ -518,6 +539,26 @@ impl Tasks {
                     "{name} 交來的下載沒能建立任務：{reason}",
                     "Could not create a task from {name}. {reason}"
                 ));
+            }
+            Event::BatchAdded { batch } => {
+                let id = batch.id;
+                let previewing = batch.phase == solen_app::BatchPhase::Previewing;
+                if !self.batches.iter().any(|b| b.id == id) {
+                    self.batches.push(*batch);
+                    if previewing {
+                        cx.emit(TasksEvent::BatchCreated(id));
+                    }
+                }
+            }
+            Event::BatchChanged { batch } => {
+                if let Some(existing) = self.batches.iter_mut().find(|b| b.id == batch.id) {
+                    *existing = *batch;
+                } else {
+                    self.batches.push(*batch);
+                }
+            }
+            Event::BatchRemoved { id } => {
+                self.batches.retain(|b| b.id != id);
             }
         }
         cx.notify();
@@ -869,6 +910,14 @@ impl Tasks {
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    pub fn batches(&self) -> &[solen_app::Batch] {
+        &self.batches
+    }
+
+    pub fn batch(&self, id: solen_app::BatchId) -> Option<&solen_app::Batch> {
+        self.batches.iter().find(|b| b.id == id)
     }
 
     pub fn row(&self, id: TaskId) -> Option<&Row> {

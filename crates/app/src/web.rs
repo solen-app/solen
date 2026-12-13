@@ -198,7 +198,8 @@ pub fn pick_preferred(choices: &[Choice], max_height: Option<NonZeroU32>) -> usi
 }
 
 /// 画质的取向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Preference {
     /// 同一清晰度先选 H.264 + AAC、SDR：合出的 MP4 在各平台自带的播放器里都能放
     Compatible,

@@ -454,6 +454,7 @@ mod tests {
             renamed_from: None,
             checksums: crate::Checksums::default(),
             expected_checksum: None,
+            batch_id: None,
         }
     }
 

@@ -24,6 +24,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
+mod batches;
 mod cloud;
 pub(crate) mod hooks;
 mod in_page;
@@ -39,6 +40,7 @@ mod web_task;
 #[cfg(all(test, unix))]
 mod web_tests;
 
+pub use batches::SubmitOutcome;
 pub use cloud::{CloudPhase, CloudProgress};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
@@ -200,6 +202,12 @@ pub enum Event {
         browser: crate::BrowserKind,
         reason: String,
     },
+    /// 新建了批量预览批次
+    BatchAdded { batch: Box<crate::Batch> },
+    /// 批次的探测结果、勾选、偏好或阶段变了
+    BatchChanged { batch: Box<crate::Batch> },
+    /// 批次已被放弃或所有关联子任务已全部移除
+    BatchRemoved { id: crate::BatchId },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -564,6 +572,12 @@ struct Shared {
     browser_connections: Mutex<HashMap<crate::BrowserKind, crate::BrowserConnection>>,
     /// 已探测的本机浏览器及其 Native Messaging 注册状态缓存
     browser_registrations: Mutex<Option<Vec<(crate::BrowserKind, crate::BrowserRegistration)>>>,
+    /// 预览态批次后台限并发探测的取消令牌
+    batch_probers: Mutex<HashMap<crate::BatchId, CancellationToken>>,
+    /// 预览态批次后台探测的并发信号量
+    batch_probe_permits: Arc<tokio::sync::Semaphore>,
+    /// 准备阶段（HTTP `identify` 与插件 `resolve`）的并发许可信号量，防止大批量任务同时派生过多子进程
+    prepare_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// 一个在做种的任务的控制。
@@ -694,6 +708,11 @@ impl Service {
             ephemeral_filenames: Mutex::new(HashMap::new()),
             browser_connections: Mutex::new(HashMap::new()),
             browser_registrations: Mutex::new(None),
+            batch_probers: Mutex::new(HashMap::new()),
+            batch_probe_permits: Arc::new(tokio::sync::Semaphore::new(
+                batches::BATCH_PROBE_CONCURRENCY,
+            )),
+            prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
         });
         let service = Service {
             handle: Handle { shared },
@@ -751,6 +770,7 @@ impl Service {
             }
         }
         service.shared.restore_offers();
+        service.shared.restore_batch_probers();
         Ok((service, receiver))
     }
 
@@ -777,6 +797,7 @@ impl Service {
                 cancel.cancel();
             }
         }
+        self.shared.cancel_all_batch_probers();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
@@ -1833,18 +1854,21 @@ async fn run_discard(
     // 还没定下的任务磁盘上没有东西（取种子信息加进会话的种子已随那一轮准备停下而移除）
     let pending = {
         let mut store = lock(&shared.store);
-        let pending = shared.write_in(&mut store, |tx| {
+        let (pending, emptied) = shared.write_in(&mut store, |tx| {
             let task = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
             if task.spec.pending().is_none() {
-                return Ok(false);
+                return Ok((false, None));
             }
-            store::delete(tx, id)?;
-            Ok(true)
+            let emptied = store::delete_with_batch_cleanup(tx, id)?;
+            Ok((true, emptied))
         })?;
         if pending {
             lock(&shared.offers).remove(&id);
             shared.clear_ephemeral(id);
             shared.events.send(Event::Removed { id });
+            if let Some(batch_id) = emptied {
+                shared.events.send(Event::BatchRemoved { id: batch_id });
+            }
         }
         pending
     };
@@ -2024,12 +2048,15 @@ impl Shared {
         Ok(task)
     }
 
-    /// 删掉任务 `id` 的记录，在 `store` 锁内发 [`Event::Removed`]。
+    /// 删掉任务 `id` 的记录，在 `store` 锁内发 [`Event::Removed`]（若所属批次随之变空则同步发 [`Event::BatchRemoved`]）。
     fn remove(&self, id: TaskId) -> Result<(), Error> {
         let mut store = lock(&self.store);
-        self.write_in(&mut store, |tx| store::delete(tx, id))?;
+        let emptied = self.write_in(&mut store, |tx| store::delete_with_batch_cleanup(tx, id))?;
         self.clear_ephemeral(id);
         self.events.send(Event::Removed { id });
+        if let Some(batch_id) = emptied {
+            self.events.send(Event::BatchRemoved { id: batch_id });
+        }
         Ok(())
     }
 
@@ -2749,7 +2776,7 @@ impl Shared {
     /// [`Error::Running`]。删了记录在 `store` 锁内发 [`Event::Removed`]。
     fn forget(&self, id: TaskId) -> Result<(), Error> {
         let mut store = lock(&self.store);
-        let part = self.write_in(&mut store, |tx| {
+        let (part, emptied) = self.write_in(&mut store, |tx| {
             if lock(&self.running).contains_key(&id) {
                 return Err(Error::Running(id));
             }
@@ -2772,14 +2799,17 @@ impl Shared {
                 Some(spec) => Some((torrent_folder(spec), store::torrent_resume(tx, id)?.data)),
                 None => None,
             };
-            store::delete(tx, id)?;
-            Ok(part)
+            let emptied = store::delete_with_batch_cleanup(tx, id)?;
+            Ok((part, emptied))
         })?;
         if let Some(cancel) = lock(&self.checksums).remove(&id) {
             cancel.cancel();
         }
         self.clear_ephemeral(id);
         self.events.send(Event::Removed { id });
+        if let Some(batch_id) = emptied {
+            self.events.send(Event::BatchRemoved { id: batch_id });
+        }
         drop(store);
         if let Some((folder, resume)) = part {
             self.forget_part_file(folder, resume);
@@ -2844,6 +2874,7 @@ impl Shared {
     async fn establish(
         self: &Arc<Self>,
         draft: Draft,
+        batch_rule: Option<&crate::BatchTaskRule>,
         commit: impl Fn(
             &TaskSpec,
             Option<PathBuf>,
@@ -2911,8 +2942,10 @@ impl Shared {
         };
         let base = if let Some(custom) = &draft.custom_name {
             match &draft.kind {
-                DraftKind::Hls { .. } => {
-                    let stem = strip_ascii_suffix_ignore_case(custom, ".mp4");
+                DraftKind::Hls { audio_only, .. } => {
+                    let ext = if *audio_only { ".m4a" } else { ".mp4" };
+                    let stem = strip_ascii_suffix_ignore_case(custom, ext);
+                    let stem = strip_ascii_suffix_ignore_case(stem, ".mp4");
                     let cleaned = naming::clean_title(stem);
                     if cleaned.is_empty() {
                         return Err(Error::InvalidInput("文件名不能为空".to_owned()));
@@ -2966,6 +2999,14 @@ impl Shared {
                     )
                 }
             }
+        };
+        let base = if draft.custom_name.is_none()
+            && let Some(rule) = batch_rule
+            && (rule.custom_name.is_some() || !rule.naming_template.trim().is_empty())
+        {
+            format_batch_base(&base, &draft, info.as_ref(), rule)
+        } else {
+            base
         };
         let preference = match &draft.kind {
             DraftKind::Hls { preference, .. } => Some(StoredPreference::try_from(preference)?),
@@ -4636,6 +4677,80 @@ enum Run {
     WriteRecorded,
     /// 先安装或重装解析它的插件，再续传（定下的网页视频任务）
     InstallPlugin,
+}
+
+/// 对批次子任务的默认基础名 `base` 应用单条自定义名或批次命名模板（保留文件/网页视频/单文件种子的原有扩展名）。
+fn format_batch_base(
+    base: &str,
+    draft: &Draft,
+    info: Option<&TorrentInfo>,
+    rule: &crate::BatchTaskRule,
+) -> String {
+    let source_url = draft.source_page.as_ref().unwrap_or(&draft.url);
+    match &draft.kind {
+        DraftKind::Hls { .. } => rule.format_title(base, source_url),
+        DraftKind::Web(web) => {
+            let suffix = format!(".{}", web.ext);
+            let stem = strip_ascii_suffix_ignore_case(base, &suffix);
+            let formatted = rule.format_title(stem, source_url);
+            let formatted_stem = strip_ascii_suffix_ignore_case(&formatted, &suffix);
+            format!("{formatted_stem}.{}", web.ext)
+        }
+        DraftKind::File { .. } => format_filename_with_rule(base, source_url, rule),
+        DraftKind::Torrent { .. } => {
+            if info.is_some_and(TorrentInfo::single_file) {
+                format_filename_with_rule(base, source_url, rule)
+            } else {
+                rule.format_title(base, source_url)
+            }
+        }
+        DraftKind::Cloud { .. } => rule.format_title(base, source_url),
+    }
+}
+
+pub(super) fn format_filename_with_rule(
+    name: &str,
+    url: &Url,
+    rule: &crate::BatchTaskRule,
+) -> String {
+    let mut split: Option<(&str, &str)> = None;
+    for compound in ["tar.zst", "tar.gz", "tar.xz", "tar.bz2"] {
+        let dot = format!(".{compound}");
+        if name.len() > dot.len()
+            && name.is_char_boundary(name.len() - dot.len())
+            && name[name.len() - dot.len()..].eq_ignore_ascii_case(&dot)
+        {
+            split = Some((
+                &name[..name.len() - dot.len()],
+                &name[name.len() - compound.len()..],
+            ));
+            break;
+        }
+    }
+    if split.is_none()
+        && let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        split = Some((stem, ext));
+    }
+    match split {
+        Some((stem, ext)) => {
+            let formatted = rule.format_title(stem, url);
+            let suffix = format!(".{ext}");
+            if formatted.len() > suffix.len()
+                && formatted.is_char_boundary(formatted.len() - suffix.len())
+                && formatted[formatted.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+            {
+                formatted
+            } else {
+                format!("{formatted}.{ext}")
+            }
+        }
+        None => rule.format_title(name, url),
+    }
 }
 
 /// 忽略 ASCII 大小写地去掉字符串末尾的纯 ASCII 后缀，对含中文等多字节 UTF-8 字符安全。

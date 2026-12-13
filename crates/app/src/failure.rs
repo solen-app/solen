@@ -519,7 +519,7 @@ impl FailureKind {
     }
 
     /// [`FailureKind::code`] 的反过来；认不出时为 None。
-    pub(crate) fn parse(code: &str) -> Option<FailureKind> {
+    pub fn parse(code: &str) -> Option<FailureKind> {
         Some(match code {
             "network" => FailureKind::Network,
             "certificate" => FailureKind::Certificate,

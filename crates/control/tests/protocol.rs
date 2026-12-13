@@ -1072,3 +1072,172 @@ fn stream_offer_exposes_direct_video_and_accepts_selection() {
         assert_eq!(std::fs::metadata(&output).unwrap().len(), video_len as u64);
     });
 }
+
+#[test]
+fn batches_preview_preferences_and_retry_work_over_ws() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let router = axum::Router::new()
+            .route(
+                "/one.bin",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_LENGTH, "8"),
+                        ],
+                        b"12345678".to_vec(),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/two.bin",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    if headers.get("x-key").and_then(|v| v.to_str().ok()) != Some("ok") {
+                        return axum::http::StatusCode::FORBIDDEN.into_response();
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_LENGTH, "8"),
+                        ],
+                        b"abcdefgh".to_vec(),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut client = rig.client().await;
+
+        // 1 条有效链接走 single 分支
+        let single = client
+            .call(
+                "batches.paste",
+                json!({ "text": format!("http://{addr}/one.bin") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single["kind"], "single");
+        let first_id = single["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == first_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 2 条及以上有效链接进入批量预览（其中 /one.bin 已在列表中，/two.bin 返回 403 需要处理，再加一条带 query 的新链接）
+        let text = format!(
+            "http://{addr}/one.bin\nhttp://{addr}/one.bin?v=2\nhttp://{addr}/two.bin\n无效行"
+        );
+        let created = client
+            .call(
+                "batches.paste",
+                json!({ "text": text, "title": "协议批次测试" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["kind"], "batch");
+        let batch_id = created["batch"]["id"].as_i64().unwrap();
+        assert_eq!(created["batch"]["phase"], "previewing");
+
+        // 等待后台探测收敛
+        loop {
+            let got = client
+                .call("batches.get", json!({ "id": batch_id }))
+                .await
+                .unwrap();
+            let items = got["batch"]["items"].as_array().unwrap();
+            let all_probed = items
+                .iter()
+                .all(|item| item["probeState"]["state"].as_str().unwrap() != "probing");
+            if all_probed {
+                break;
+            }
+            client
+                .until(|method, params| {
+                    method == "batch.changed" && params["batch"]["id"] == batch_id
+                })
+                .await;
+        }
+
+        let updated = client
+            .call(
+                "batches.setPreferences",
+                json!({
+                    "id": batch_id,
+                    "namingTemplate": "{序号} {标题}",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["batch"]["preferences"]["namingTemplate"],
+            "{序号} {标题}"
+        );
+
+        let started = client
+            .call("batches.start", json!({ "id": batch_id }))
+            .await
+            .unwrap();
+        assert_eq!(started["batch"]["phase"], "active");
+
+        // 等待新文件完成、two.bin 因 403 失败
+        loop {
+            let listed = client.call("tasks.list", json!({})).await.unwrap();
+            let batch_tasks: Vec<&Value> = listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["batchId"] == batch_id)
+                .collect();
+            let done = batch_tasks
+                .iter()
+                .filter(|t| t["status"]["kind"] == "done")
+                .count();
+            let failed = batch_tasks
+                .iter()
+                .filter(|t| t["status"]["kind"] == "failed")
+                .count();
+            if done == 1 && failed == 1 {
+                break;
+            }
+            let _ = client.receive().await.unwrap();
+        }
+
+        // 批量粘贴同源 cURL 修复 403 项
+        let fixed = client
+            .call(
+                "batches.act",
+                json!({
+                    "id": batch_id,
+                    "action": "apply-curl",
+                    "curl": format!("curl 'http://{addr}/two.bin' -H 'X-Key: ok'")
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixed["count"], 1);
+
+        loop {
+            let listed = client.call("tasks.list", json!({})).await.unwrap();
+            let all_done = listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["batchId"] == batch_id)
+                .all(|t| t["status"]["kind"] == "done");
+            if all_done {
+                break;
+            }
+            let _ = client.receive().await.unwrap();
+        }
+    });
+}

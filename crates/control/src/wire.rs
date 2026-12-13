@@ -98,6 +98,7 @@ pub fn task(task: &Task) -> Value {
             "md5": task.checksums.md5,
         },
         "expectedChecksum": task.expected_checksum,
+        "batchId": task.batch_id.map(|b| b.0),
         "result": task.result.as_ref().map(|result| json!({
             "duration": result.duration.map(millis),
             "bytes": result.bytes,
@@ -669,7 +670,70 @@ pub fn event(event: &Event) -> Notice {
             None,
             format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
         ),
+        Event::BatchAdded { batch } => {
+            plain(None, "batch.added", json!({ "batch": self::batch(batch) }))
+        }
+        Event::BatchChanged { batch } => plain(
+            None,
+            "batch.changed",
+            json!({ "batch": self::batch(batch) }),
+        ),
+        Event::BatchRemoved { id } => plain(None, "batch.removed", json!({ "id": id.0 })),
     }
+}
+
+pub fn batch(batch: &solen_app::Batch) -> Value {
+    let phase = match batch.phase {
+        solen_app::BatchPhase::Previewing => "previewing",
+        solen_app::BatchPhase::Active => "active",
+    };
+    let web_pref = match batch.preferences.web_preference {
+        Preference::Compatible => "compatible",
+        Preference::Quality => "quality",
+    };
+    json!({
+        "id": batch.id.0,
+        "title": batch.title,
+        "source": batch.source,
+        "phase": phase,
+        "originalCount": batch.original_count,
+        "mergedDuplicateCount": batch.merged_duplicate_count(),
+        "showsVideoPreferences": batch.shows_video_preferences(),
+        "previewFirstFileName": solen_app::preview_first_file_name(batch),
+        "createdAt": batch.created_at,
+        "startedAt": batch.started_at,
+        "preferences": {
+            "maxHeight": batch.preferences.max_height,
+            "webPreference": web_pref,
+            "audioOnly": batch.preferences.audio_only,
+            "folder": batch.preferences.folder,
+            "autoCategorize": batch.preferences.auto_categorize,
+            "namingTemplate": batch.preferences.naming_template,
+        },
+        "items": batch.items.iter().map(batch_item).collect::<Vec<_>>(),
+    })
+}
+
+fn batch_item(item: &solen_app::BatchItem) -> Value {
+    json!({
+        "id": item.id.0,
+        "ordinal": item.ordinal,
+        "title": item.display_title(),
+        "rawText": item.raw_text,
+        "mergedLines": item.merged_lines,
+        "mergedBasis": item.merged_basis,
+        "url": item.url.as_ref().map(|u| u.as_str()),
+        "headers": item.headers,
+        "checked": item.checked,
+        "canCheck": item.can_check(),
+        "mediaKind": item.media_kind,
+        "probeState": item.probe_state,
+        "meta": item.meta,
+        "duplicate": item.duplicate,
+        "overrides": item.overrides,
+        "hasOverrides": !item.overrides.is_empty(),
+        "taskId": item.task_id.map(|t| t.0),
+    })
 }
 
 fn job_stage(stage: JobStage) -> &'static str {

@@ -182,6 +182,14 @@ pub fn error(err: &solen_app::Error) -> String {
                 id.0
             );
         }
+        E::BatchNotFound(id) => {
+            return tr_format!(
+                "找不到批次 {}",
+                "找不到批次 {}",
+                "Batch {} was not found",
+                id.0
+            );
+        }
         E::Running(id) => {
             return tr_format!(
                 "任务 {} 正在运行",

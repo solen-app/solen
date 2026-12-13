@@ -9,7 +9,6 @@ use gpui_kit::{
     ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
     div, px,
 };
-use hs_m3u8_core::Url;
 use solen_app::curl;
 
 use crate::tasks::{Refusal, Tasks};
@@ -32,6 +31,8 @@ const PASTE_KEY: &str = if cfg!(target_os = "macos") {
 pub enum PasteEvent {
     /// 要建任务的文字：粘贴的原样（含换行），或框里的；框里是放进来的 curl 命令的地址时为整条命令
     Submit(String),
+    /// 选定或拖入的一个或多个本机文件（`.torrent` 或 `.txt` 链接列表）
+    SubmitPaths(Vec<std::path::PathBuf>),
     /// 框里空着时按了回车（有剪贴板提示时用它）
     UseClipboard,
 }
@@ -190,20 +191,20 @@ impl PasteBar {
         }
     }
 
-    /// 选一个种子文件，发出它的 `file:` 地址（不是种子文件的由建任务时说明原因）。
+    /// 选一个或多个种子文件（或 `.txt` 链接文本），多个有效项自动进入批量预览。
     fn open_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: Some(tr!("打开", "開啟", "Open").into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
             // 选择期间视图被释放时不再需要结果
             let _gone = this.update(cx, |this, cx| {
-                let path = match result {
-                    Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.swap_remove(0),
+                let paths = match result {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
                     Ok(Ok(_)) => return,
                     Ok(Err(error)) => {
                         return this.refuse(
@@ -227,18 +228,7 @@ impl PasteBar {
                         );
                     }
                 };
-                match Url::from_file_path(&path) {
-                    Ok(url) => cx.emit(PasteEvent::Submit(url.to_string())),
-                    Err(()) => this.refuse(
-                        tr_format!(
-                            "不是绝对路径：{}",
-                            "不是絕對路徑：{}",
-                            "Expected an absolute path. {}",
-                            path.display()
-                        ),
-                        cx,
-                    ),
-                }
+                cx.emit(PasteEvent::SubmitPaths(paths));
             });
         })
         .detach();

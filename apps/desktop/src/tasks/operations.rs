@@ -6,7 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::Context;
 use hs_m3u8_core::Saved;
-use solen_app::{Error, Kind, Status, TaskId};
+use solen_app::{
+    BatchId, BatchItemId, BatchItemOverride, BatchPreferences, BatchSource, Error, FailureKind,
+    Kind, Rejected, Status, SubmitOutcome, Task, TaskId,
+};
 use tokio::sync::oneshot;
 
 use super::Tasks;
@@ -19,6 +22,12 @@ pub struct Pasted {
     pub created: Vec<TaskId>,
     /// 没建成的各行，按粘贴的先后
     pub refused: Vec<Refusal>,
+}
+
+/// 智能提交（多行文字或文件列表）的结果：1 条及以下走单任务流程，2 条及以上有效项建出预览批次。
+pub enum Submitted {
+    Single(Pasted),
+    Batch(BatchId),
 }
 
 /// 粘贴里没建成任务的一行。
@@ -69,15 +78,33 @@ pub fn resume_label(failed: bool, write_only: bool) -> &'static str {
     }
 }
 
+/// 将服务返回的逐行建任务结果转为界面层 [`Pasted`]。
+fn collect_pasted(lines: Vec<Result<Task, Rejected>>) -> Pasted {
+    let mut created = Vec::new();
+    let mut refused = Vec::new();
+    for line in lines {
+        match line {
+            Ok(task) => created.push(task.id),
+            Err(rejected) => refused.push(Refusal {
+                existing: match *rejected.reason {
+                    Error::TorrentTaken(existing) => Some(existing),
+                    _ => None,
+                },
+                reason: refusal(*rejected.reason),
+                text: rejected.text,
+            }),
+        }
+    }
+    Pasted { created, refused }
+}
+
 impl Tasks {
-    /// 粘贴：把 `text` 拆成一条或多条（见 [`solen_app::intake::split`]），每条建一个任务、存到默认保存目录并开始
-    /// 准备；建出的任务经服务的事件加进列表。退出中不新建，系统时钟早于 1970 年时记不了创建时间，这两种立即为原因。
-    /// 结果送进返回的接收端，由发起的窗口显示。
-    pub fn paste(
+    /// 智能提交粘贴文本：2 条及以上有效链接进入批量预览，否则走单任务新建流程。
+    pub fn submit_text(
         &mut self,
         text: &str,
         cx: &mut Context<Self>,
-    ) -> Result<oneshot::Receiver<Pasted>, String> {
+    ) -> Result<oneshot::Receiver<Submitted>, String> {
         if self.quitting() {
             return Err(tr!(
                 "正在退出，无法新建任务",
@@ -87,32 +114,33 @@ impl Tasks {
             .to_owned());
         }
         let at = now_seconds()?;
-        let (reply, pasted) = oneshot::channel();
-        let handle = self.service.paste(text, &self.folder, at);
+        let stamp = crate::clock::now("%m-%d %H:%M");
+        let default_title = tr_format!("粘贴 · {stamp}", "貼上 · {stamp}", "Pasted · {stamp}");
+        let (reply, submitted) = oneshot::channel();
+        let handle = self.service.submit_text(
+            text,
+            Some(default_title),
+            BatchSource::Paste,
+            &self.folder,
+            at,
+        );
         let whole = text.trim().to_owned();
-        // 不随窗口：窗口关掉时照常建完，结果没人看
         cx.background_executor()
             .spawn(async move {
-                let result = match handle.await {
-                    Ok(lines) => {
-                        let mut created = Vec::new();
-                        let mut refused = Vec::new();
-                        for line in lines {
-                            match line {
-                                Ok(task) => created.push(task.id),
-                                Err(rejected) => refused.push(Refusal {
-                                    existing: match *rejected.reason {
-                                        Error::TorrentTaken(existing) => Some(existing),
-                                        _ => None,
-                                    },
-                                    reason: refusal(*rejected.reason),
-                                    text: rejected.text,
-                                }),
-                            }
-                        }
-                        Pasted { created, refused }
+                let outcome = match handle.await {
+                    Ok(Ok(SubmitOutcome::Batch(batch))) => Submitted::Batch(batch.id),
+                    Ok(Ok(SubmitOutcome::Single(lines))) => {
+                        Submitted::Single(collect_pasted(lines))
                     }
-                    Err(join) => Pasted {
+                    Ok(Err(error)) => Submitted::Single(Pasted {
+                        created: Vec::new(),
+                        refused: vec![Refusal {
+                            text: whole,
+                            reason: refusal(error),
+                            existing: None,
+                        }],
+                    }),
+                    Err(join) => Submitted::Single(Pasted {
                         created: Vec::new(),
                         refused: vec![Refusal {
                             text: whole,
@@ -123,12 +151,322 @@ impl Tasks {
                             ),
                             existing: None,
                         }],
-                    },
+                    }),
                 };
-                let _unread = reply.send(result);
+                let _unread = reply.send(outcome);
             })
             .detach();
-        Ok(pasted)
+        Ok(submitted)
+    }
+
+    /// 智能提交选定或拖入的文件路径（支持 `.torrent` 与 `.txt`）：2 条及以上有效项进入批量预览。
+    pub fn submit_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Submitted>, String> {
+        if self.quitting() {
+            return Err(tr!(
+                "正在退出，无法新建任务",
+                "正在結束，無法新建任務",
+                "Cannot add tasks while quitting"
+            )
+            .to_owned());
+        }
+        let at = now_seconds()?;
+        let default_title = (paths.len() > 1).then(|| {
+            let stamp = crate::clock::now("%m-%d %H:%M");
+            tr_format!(
+                "种子批次 · {stamp}",
+                "種子批次 · {stamp}",
+                "Torrents · {stamp}"
+            )
+        });
+        let label = paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let (reply, submitted) = oneshot::channel();
+        let handle = self
+            .service
+            .submit_paths(paths, default_title, self.folder.clone(), at);
+        cx.background_executor()
+            .spawn(async move {
+                let outcome = match handle.await {
+                    Ok(Ok(SubmitOutcome::Batch(batch))) => Submitted::Batch(batch.id),
+                    Ok(Ok(SubmitOutcome::Single(lines))) => {
+                        Submitted::Single(collect_pasted(lines))
+                    }
+                    Ok(Err(error)) => Submitted::Single(Pasted {
+                        created: Vec::new(),
+                        refused: vec![Refusal {
+                            text: label,
+                            reason: refusal(error),
+                            existing: None,
+                        }],
+                    }),
+                    Err(join) => Submitted::Single(Pasted {
+                        created: Vec::new(),
+                        refused: vec![Refusal {
+                            text: label,
+                            reason: tr_format!(
+                                "导入文件时出错：{join}",
+                                "匯入檔案時出錯：{join}",
+                                "Could not import files. {join}"
+                            ),
+                            existing: None,
+                        }],
+                    }),
+                };
+                let _unread = reply.send(outcome);
+            })
+            .detach();
+        Ok(submitted)
+    }
+
+    pub fn rename_batch(&mut self, id: BatchId, title: &str, cx: &mut Context<Self>) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Err(error) = self.service.rename_batch(id, trimmed) {
+            self.add_notice(tr_format!(
+                "重命名批次失败：{}",
+                "重新命名批次失敗：{}",
+                "Could not rename batch. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn set_batch_preferences(
+        &mut self,
+        id: BatchId,
+        prefs: BatchPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.service.set_batch_preferences(id, prefs) {
+            self.add_notice(tr_format!(
+                "更新批量偏好失败：{}",
+                "更新批次偏好失敗：{}",
+                "Could not update batch preferences. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn set_batch_checked(
+        &mut self,
+        id: BatchId,
+        item_ids: &[BatchItemId],
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.service.set_batch_checked(id, item_ids, checked) {
+            self.add_notice(tr_format!(
+                "更新勾选状态失败：{}",
+                "更新勾選狀態失敗：{}",
+                "Could not update selection. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn set_batch_item_override(
+        &mut self,
+        id: BatchId,
+        item_id: BatchItemId,
+        overrides: BatchItemOverride,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.service.set_batch_item_override(id, item_id, overrides) {
+            self.add_notice(tr_format!(
+                "更新单条设置失败：{}",
+                "更新單條設定失敗：{}",
+                "Could not update item override. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn start_batch(&mut self, id: BatchId, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        let at = match now_seconds() {
+            Ok(at) => at,
+            Err(reason) => {
+                self.add_notice(reason);
+                cx.notify();
+                return;
+            }
+        };
+        let handle = self.service.start_batch(id, at);
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _gone = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => this.add_notice(tr_format!(
+                        "开始批量下载失败：{}",
+                        "開始批次下載失敗：{}",
+                        "Could not start batch. {}",
+                        crate::i18n::error(&error)
+                    )),
+                    Err(join) => this.add_notice(tr_format!(
+                        "开始批量下载时出错：{join}",
+                        "開始批次下載時出錯：{join}",
+                        "Error starting batch. {join}"
+                    )),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn pause_batch(&mut self, id: BatchId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.pause_batch(id) {
+            self.add_notice(tr_format!(
+                "暂停批次失败：{}",
+                "暫停批次失敗：{}",
+                "Could not pause batch. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn resume_batch(&mut self, id: BatchId, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        if let Err(error) = self.service.resume_batch(id) {
+            self.add_notice(tr_format!(
+                "继续批次失败：{}",
+                "繼續批次失敗：{}",
+                "Could not resume batch. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn move_batch_to_front(&mut self, id: BatchId, cx: &mut Context<Self>) {
+        if let Err(error) = self.service.move_batch_to_front(id) {
+            self.add_notice(tr_format!(
+                "调整批次排队顺序失败：{}",
+                "調整批次排隊順序失敗：{}",
+                "Could not reorder batch. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn retry_batch_failed(
+        &mut self,
+        id: BatchId,
+        only_kind: Option<FailureKind>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting() {
+            return;
+        }
+        if let Err(error) = self.service.retry_batch_failed(id, only_kind) {
+            self.add_notice(tr_format!(
+                "重试失败项时出错：{}",
+                "重試失敗項時出錯：{}",
+                "Could not retry failed items. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn apply_curl_to_batch_failed(
+        &mut self,
+        id: BatchId,
+        curl_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting() {
+            return;
+        }
+        if let Err(error) = self.service.apply_curl_to_batch_failed(id, curl_text) {
+            self.add_notice(tr_format!(
+                "粘贴 cURL 并重试失败：{}",
+                "貼上 cURL 並重試失敗：{}",
+                "Could not apply cURL and retry. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn discard_batch_failed_group(
+        &mut self,
+        id: BatchId,
+        kind: FailureKind,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.service.discard_batch_failed_group(id, kind);
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _gone = this.update(cx, |this, cx| {
+                if let Ok(Err(error)) = result {
+                    this.add_notice(tr_format!(
+                        "放弃失败项时出错：{}",
+                        "放棄失敗項時出錯：{}",
+                        "Could not discard failed items. {}",
+                        crate::i18n::error(&error)
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn discard_batch(&mut self, id: BatchId, cx: &mut Context<Self>) {
+        let handle = self.service.discard_batch(id);
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _gone = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(leftovers)) if !leftovers.is_empty() => {
+                        let list = leftovers
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        this.add_notice(tr_format!(
+                            "批次已放弃，以下临时内容未能删除：{list}",
+                            "批次已放棄，以下暫存內容未能刪除：{list}",
+                            "Batch discarded, but temporary files remained: {list}"
+                        ));
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => this.add_notice(tr_format!(
+                        "放弃批次失败：{}",
+                        "放棄批次失敗：{}",
+                        "Could not discard batch. {}",
+                        crate::i18n::error(&error)
+                    )),
+                    Err(join) => this.add_notice(tr_format!(
+                        "放弃批次时出错：{join}",
+                        "放棄批次時出錯：{join}",
+                        "Error discarding batch. {join}"
+                    )),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn pause(&self, id: TaskId) {

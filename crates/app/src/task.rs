@@ -20,7 +20,10 @@ pub enum OutputKind {
 }
 
 /// 任务存储里的编号，新建时由 SQLite 分配。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct TaskId(pub i64);
 
 impl std::fmt::Display for TaskId {
@@ -504,6 +507,8 @@ pub struct Task {
     pub checksums: Checksums,
     /// 来源或元数据给出的期望哈希值（如有，完成页自动比对）
     pub expected_checksum: Option<String>,
+    /// 所属的批次编号；单独新建的任务为 None
+    pub batch_id: Option<crate::BatchId>,
 }
 
 /// 完成时写出的结果，供之后显示。

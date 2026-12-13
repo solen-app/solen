@@ -606,13 +606,32 @@ fn hls_draft(
 /// - 设了画质上限且主播放列表有标明分辨率的变体、未开开始前确认时，直接沿用核心按上限与取向选定的变体
 ///   （合规最高档，全部超限时自动回退为短边最小的最低档）并锁定具体身份开始；
 /// - 未设上限或开启开始前确认时，两档以上停在 [`Offer::Quality`]，单档按开始前确认决定停下或直接开始。
-pub(super) fn hls_next(
+fn hls_next_with_rule(
     task: &Task,
     probe: Box<Probe>,
     origin: Option<Origin>,
     folder: PathBuf,
     settings: &Settings,
+    batch_rule: Option<&crate::BatchTaskRule>,
 ) -> Next {
+    if let Some(rule) = batch_rule {
+        let preference = default_preference(&probe);
+        let cat = if rule.audio_only {
+            crate::Category::Audio
+        } else {
+            crate::Category::Video
+        };
+        let folder = categorized(task, folder, settings, cat);
+        return Next::Settle(Box::new(hls_draft(
+            task,
+            &probe,
+            preference,
+            OutputKind::Mp4,
+            rule.audio_only,
+            folder,
+            origin.as_ref(),
+        )));
+    }
     let has_sized_variant = probe
         .master
         .as_ref()
@@ -1189,7 +1208,7 @@ impl Shared {
     }
 
     /// 跑一轮准备到结束：定下并开始（登记换成下载的），或把停下的状态写进存储（见 [`Shared::finish_flow`]）。
-    async fn run_flow(self: Arc<Self>, flow: Flow, entry: Entry) {
+    pub(super) async fn run_flow(self: Arc<Self>, flow: Flow, entry: Entry) {
         let walked = flow
             .cancel
             .run_until_cancelled(self.walk(&flow, entry))
@@ -1317,14 +1336,47 @@ impl Shared {
         });
     }
 
-    /// 准备中知道了更好的名字：换掉标题（整理成文件主名，什么都不剩或与 `task` 里的相同时不动），发
+    /// 准备中知道了更好的名字：换掉标题（整理成文件主名，什么都不剩或与 `task` 里的相同时不动；属于批次的任务同步套用批次命名模板），发
     /// [`Event::Changed`]。
     pub(super) fn rename(&self, flow: &Flow, task: &Task, title: &str) -> Result<(), Stop> {
-        let title = naming::clean_title(title);
-        if title.is_empty() || title == task.spec.title {
+        let cleaned = naming::clean_title(title);
+        if cleaned.is_empty() {
             return Ok(());
         }
-        self.retitle(flow, &title)
+        let formatted = if task.batch_id.is_some()
+            && let Ok(Some(rule)) = self.batch_rule(flow.id)
+        {
+            super::format_filename_with_rule(&cleaned, &task.spec.url, &rule)
+        } else {
+            cleaned
+        };
+        if formatted.is_empty() || formatted == task.spec.title {
+            return Ok(());
+        }
+        self.retitle(flow, &formatted)
+    }
+
+    /// 读取批次子任务在 `prepare` 阶段的生效规则；非批次任务返回 `Ok(None)`。
+    pub(super) fn batch_rule(&self, id: TaskId) -> Result<Option<crate::BatchTaskRule>, Error> {
+        let mut store = lock(&self.store);
+        let tx = store.transaction()?;
+        crate::batch_store::task_rule(&tx, id)
+    }
+
+    pub(super) fn hls_next(
+        &self,
+        task: &Task,
+        probe: Box<Probe>,
+        origin: Option<Origin>,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Next {
+        let rule = if task.batch_id.is_some() {
+            self.batch_rule(task.id).ok().flatten()
+        } else {
+            None
+        };
+        hls_next_with_rule(task, probe, origin, folder, settings, rule.as_ref())
     }
 
     /// 把这一轮的任务的标题换成 `title`（已整理成文件主名），发 [`Event::Changed`]；这一轮已被取消或顶掉时不改，为
@@ -1491,8 +1543,20 @@ impl Shared {
         source.preference = crate::preference::probe_preference(&settings);
         source.http.headers = self.effective_headers(task.id, &task.spec.headers);
         source.http.proxy = settings.proxy.clone();
-        match self.engine.identify(&source).await {
-            Ok(Resource::Playlist(probe)) => Ok(hls_next(&task, probe, None, folder, &settings)),
+        let identified = {
+            let Some(Ok(_permit)) = flow
+                .cancel
+                .run_until_cancelled(self.prepare_permits.acquire())
+                .await
+            else {
+                return Err(Stop::Cancelled);
+            };
+            self.engine.identify(&source).await
+        };
+        match identified {
+            Ok(Resource::Playlist(probe)) => {
+                Ok(self.hls_next(&task, probe, None, folder, &settings))
+            }
             Ok(Resource::File(info)) => {
                 self.file_or_torrent(flow, &task, info, None, folder, &settings)
                     .await
@@ -1594,7 +1658,7 @@ impl Shared {
         self.torrent(flow, task, folder, settings).await
     }
 
-    /// 这一轮的任务（还没定下）、它的保存目录与此刻的设置。
+    /// 这一轮的任务（还没定下）、它的保存目录与此刻的设置（属于批次的子任务自动叠加批次偏好并免去开始前重复确认）。
     fn unsettled(&self, flow: &Flow) -> Result<(Task, PathBuf, Settings), Stop> {
         let task = self.get(flow.id).map_err(|error| Stop::of(&error))?;
         let folder = task
@@ -1603,11 +1667,18 @@ impl Shared {
             .expect("准备的只会是还没定下的任务")
             .folder
             .clone();
-        let settings = self.settings().map_err(|error| Stop::of(&error))?;
+        let mut settings = self.settings().map_err(|error| Stop::of(&error))?;
+        if task.batch_id.is_some()
+            && let Some(rule) = self.batch_rule(flow.id).map_err(|error| Stop::of(&error))?
+        {
+            settings.max_height = rule.max_height;
+            settings.web_preference = rule.web_preference;
+            settings.confirm_before_start = false;
+        }
         Ok((task, folder, settings))
     }
 
-    /// 采用网页里找到的一条流：HLS 走 [`hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
+    /// 采用网页里找到的一条流：HLS 走 [`Shared::hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
     pub(super) fn adopt_stream(
         &self,
         flow: &Flow,
@@ -1618,7 +1689,9 @@ impl Shared {
         settings: &Settings,
     ) -> Result<Next, Stop> {
         match media {
-            StreamMedia::Hls(probe) => Ok(hls_next(task, probe, Some(origin), folder, settings)),
+            StreamMedia::Hls(probe) => {
+                Ok(self.hls_next(task, probe, Some(origin), folder, settings))
+            }
             StreamMedia::File(info) => {
                 self.file_next(flow, task, *info, Some(origin), folder, settings)
             }
@@ -1694,15 +1767,26 @@ impl Shared {
             );
             let effective = self.effective_headers(task.id, &task.spec.headers);
             let resolving = self
-                .resolving(
+                .resolving_with(
                     &plugin,
                     runner,
                     task.spec.url.clone(),
                     &effective,
                     flow.cancel.clone(),
+                    (settings.web_preference, settings.max_height),
                 )
                 .map_err(|error| Stop::of(&error))?;
-            match resolving.await {
+            let outcome = {
+                let Some(Ok(_permit)) = flow
+                    .cancel
+                    .run_until_cancelled(self.prepare_permits.acquire())
+                    .await
+                else {
+                    return Err(Stop::Cancelled);
+                };
+                resolving.await
+            };
+            match outcome {
                 Ok(output) => break output,
                 Err(PluginError::Cancelled) => return Err(Stop::Cancelled),
                 Err(PluginError::Unsupported(_)) => {
@@ -1764,6 +1848,32 @@ impl Shared {
                 .await;
         }
         self.rename(flow, &task, &resolved.media.title)?;
+        let batch_rule = if task.batch_id.is_some() {
+            self.batch_rule(task.id).map_err(|e| Stop::of(&e))?
+        } else {
+            None
+        };
+        if let Some(rule) = &batch_rule {
+            let chosen = if rule.audio_only {
+                resolved
+                    .choices
+                    .iter()
+                    .position(|c| c.video.is_none() && c.audio.is_some())
+                    .unwrap_or(resolved.preferred)
+            } else {
+                resolved.preferred
+            };
+            let option = &resolved.choices[chosen];
+            let cat = if option.video.is_none() && option.audio.is_some() {
+                crate::Category::Audio
+            } else {
+                crate::Category::Video
+            };
+            let folder = categorized(&task, folder, settings, cat);
+            return Ok(Next::Settle(Box::new(web_draft(
+                &task, &resolved, chosen, folder,
+            ))));
+        }
         // 仅有 1 档混流视频及由其合成的无损音频提取项时，未开开始前确认也视为单档直接开始
         let single_video_only = resolved.choices.len() == 1
             || (resolved.choices.len() == 2
@@ -1881,7 +1991,9 @@ impl Shared {
         source.http.headers = request_merged;
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
-            Ok(Resource::Playlist(probe)) => Ok(hls_next(&updated, probe, None, folder, settings)),
+            Ok(Resource::Playlist(probe)) => {
+                Ok(self.hls_next(&updated, probe, None, folder, settings))
+            }
             Ok(Resource::File(info)) => {
                 self.file_or_torrent(flow, &updated, info, None, folder, settings)
                     .await
@@ -1945,13 +2057,7 @@ impl Shared {
             headers,
             title: (!title.is_empty()).then_some(title),
         };
-        Ok(hls_next(
-            task,
-            Box::new(probe),
-            Some(origin),
-            folder,
-            settings,
-        ))
+        Ok(self.hls_next(task, Box::new(probe), Some(origin), folder, settings))
     }
 
     /// 种子：续传数据已存着（种子文件转成的、从任务的地址取回的，或上次取到的）时用它，没有时磁力链接去取、取到即存下；有两个以上文件时
@@ -1998,7 +2104,12 @@ impl Shared {
             .expect("读种子信息不会 panic，运行时关闭时本任务也一起丢弃")
             .map_err(|error| Stop::failed(FailureKind::Malformed, error.to_string()))?;
         self.rename(flow, task, &info.name)?;
-        if info.files.len() >= 2 {
+        let in_batch = task.batch_id.is_some()
+            && self
+                .batch_rule(task.id)
+                .map_err(|e| Stop::of(&e))?
+                .is_some();
+        if !in_batch && info.files.len() >= 2 {
             let pikpak = self
                 .write(store::pikpak_account)
                 .map_err(|error| Stop::of(&error))?
@@ -2023,10 +2134,19 @@ impl Shared {
     async fn settle(self: &Arc<Self>, flow: &Flow, draft: Draft) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
         let original = draft.clone();
+        let batch_rule = if self.get(flow.id).is_ok_and(|t| t.batch_id.is_some()) {
+            self.batch_rule(flow.id).map_err(|e| Stop::of(&e))?
+        } else {
+            None
+        };
         let settled = self
-            .establish(draft, |spec, work_dir, resume, overwrite, renamed_from| {
-                self.settle_and_start(flow, spec, work_dir, resume, overwrite, renamed_from)
-            })
+            .establish(
+                draft,
+                batch_rule.as_ref(),
+                |spec, work_dir, resume, overwrite, renamed_from| {
+                    self.settle_and_start(flow, spec, work_dir, resume, overwrite, renamed_from)
+                },
+            )
             .await;
         match settled {
             Ok(super::EstablishOutcome::Settled) => Ok(None),

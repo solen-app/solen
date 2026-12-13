@@ -16,8 +16,8 @@ use hs_m3u8_core::{Probe, Proxy, Url};
 use serde_json::{Value, json};
 use solen_app::web::Preference;
 use solen_app::{
-    Accept, Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting,
-    Stage, TaskId, Theme,
+    Accept, Answer, BatchId, BatchItemId, BatchSource, CloudProvider, Error, Events, FailureKind,
+    Handle, Offer, Recognized, Seeding, Setting, Stage, SubmitOutcome, TaskId, Theme,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
@@ -493,6 +493,58 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             };
             Done::Now(wire::browser_statuses(&statuses))
         }
+        Call::Batches => {
+            let (batches, before) = handle.batches_snapshot(events)?;
+            let batches: Vec<Value> = batches.iter().map(wire::batch).collect();
+            Done::Snapshot(json!({ "batches": batches }), before)
+        }
+        Call::GetBatch(call::Id { id }) => {
+            let (batches, before) = handle.batches_snapshot(events)?;
+            let batch = batches
+                .iter()
+                .find(|b| b.id == BatchId(id))
+                .ok_or(Error::BatchNotFound(BatchId(id)))?;
+            Done::Snapshot(json!({ "batch": wire::batch(batch) }), before)
+        }
+        Call::BatchPaste(call::BatchPaste {
+            text,
+            title,
+            folder,
+        }) => batch_paste(context, &text, title, folder)?,
+        Call::BatchImportPaths(call::BatchImportPaths {
+            paths,
+            title,
+            folder,
+        }) => batch_import_paths(context, paths, title, folder)?,
+        Call::RenameBatch(call::RenameBatch { id, title }) => {
+            let batch = handle.rename_batch(BatchId(id), &title)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::SetBatchPreferences(patch) => {
+            let batch = set_batch_preferences(handle, patch)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::SetBatchChecked(call::SetBatchChecked {
+            id,
+            item_ids,
+            checked,
+        }) => {
+            let ids: Vec<BatchItemId> = item_ids.into_iter().map(BatchItemId).collect();
+            let batch = handle.set_batch_checked(BatchId(id), &ids, checked)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::SetBatchItemOverride(patch) => {
+            let batch = set_batch_item_override(handle, patch)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::StartBatch(call::Id { id }) => {
+            let at = unix_seconds()?;
+            later(
+                handle.start_batch(BatchId(id), at),
+                |batch| json!({ "batch": wire::batch(&batch) }),
+            )
+        }
+        Call::BatchAct(act) => batch_act(handle, act)?,
         Call::Info => Done::Now(json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
@@ -526,40 +578,203 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
     })
 }
 
-fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
-    let auto_categorize = folder.is_none();
-    let folder = match folder {
+fn unix_seconds() -> Result<i64, Fault> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .ok_or_else(|| Fault::internal("系统时间不对"))
+}
+
+fn default_or_folder(context: &Context, folder: Option<PathBuf>) -> Result<PathBuf, Fault> {
+    Ok(match folder {
         Some(folder) => folder,
         None => context
             .handle
             .settings()?
             .folder
             .unwrap_or_else(|| context.folder.clone()),
-    };
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_secs()).ok())
-        .ok_or_else(|| Fault::internal("系统时间不对"))?;
+    })
+}
+
+fn format_pasted_lines(lines: Vec<Result<solen_app::Task, solen_app::Rejected>>) -> Vec<Value> {
+    lines
+        .into_iter()
+        .map(|line| match line {
+            Ok(task) => json!({ "id": task.id.0 }),
+            Err(rejected) => json!({
+                "text": rejected.text,
+                "error": rpc::error(&Fault::from(*rejected.reason)),
+            }),
+        })
+        .collect()
+}
+
+fn format_submit_outcome(outcome: SubmitOutcome) -> Value {
+    match outcome {
+        SubmitOutcome::Single(lines) => json!({
+            "kind": "single",
+            "lines": format_pasted_lines(lines),
+        }),
+        SubmitOutcome::Batch(batch) => json!({
+            "kind": "batch",
+            "batch": wire::batch(&batch),
+        }),
+    }
+}
+
+fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
     let pasting = context
         .handle
         .paste_with_categorize(text, &folder, at, auto_categorize);
     Ok(later(
         async move { pasting.await.map(Ok::<_, Error>) },
-        |lines| {
-            let lines: Vec<Value> = lines
-                .into_iter()
-                .map(|line| match line {
-                    Ok(task) => json!({ "id": task.id.0 }),
-                    Err(rejected) => json!({
-                        "text": rejected.text,
-                        "error": rpc::error(&Fault::from(*rejected.reason)),
-                    }),
-                })
-                .collect();
-            json!({ "lines": lines })
-        },
+        |lines| json!({ "lines": format_pasted_lines(lines) }),
     ))
+}
+
+fn batch_paste(
+    context: &Context,
+    text: &str,
+    title: Option<String>,
+    folder: Option<PathBuf>,
+) -> Result<Done, Fault> {
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
+    let job = context
+        .handle
+        .submit_text(text, title, BatchSource::Paste, &folder, at);
+    Ok(later(job, format_submit_outcome))
+}
+
+fn batch_import_paths(
+    context: &Context,
+    paths: Vec<PathBuf>,
+    title: Option<String>,
+    folder: Option<PathBuf>,
+) -> Result<Done, Fault> {
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
+    let job = context.handle.submit_paths(paths, title, folder, at);
+    Ok(later(job, format_submit_outcome))
+}
+
+fn set_batch_preferences(
+    handle: &Handle,
+    patch: call::SetBatchPreferences,
+) -> Result<solen_app::Batch, Fault> {
+    let batch_id = BatchId(patch.id);
+    let current = handle.batch(batch_id)?;
+    let mut prefs = current.preferences;
+    if let Some(max_height) = patch.max_height {
+        prefs.max_height = max_height;
+    }
+    if let Some(pref) = patch.web_preference {
+        prefs.web_preference = match pref {
+            call::Preference::Compatible => Preference::Compatible,
+            call::Preference::Quality => Preference::Quality,
+        };
+    }
+    if let Some(audio_only) = patch.audio_only {
+        prefs.audio_only = audio_only;
+    }
+    if let Some(folder) = patch.folder {
+        prefs.folder = folder;
+    }
+    if let Some(auto_categorize) = patch.auto_categorize {
+        prefs.auto_categorize = auto_categorize;
+    }
+    if let Some(naming_template) = patch.naming_template {
+        prefs.naming_template = naming_template;
+    }
+    Ok(handle.set_batch_preferences(batch_id, prefs)?)
+}
+
+fn set_batch_item_override(
+    handle: &Handle,
+    patch: call::SetBatchItemOverride,
+) -> Result<solen_app::Batch, Fault> {
+    let batch_id = BatchId(patch.id);
+    let item_id = BatchItemId(patch.item_id);
+    let current = handle.batch(batch_id)?;
+    let item = current
+        .items
+        .iter()
+        .find(|i| i.id == item_id)
+        .ok_or_else(|| {
+            Fault::invalid_params(format!("批次 {} 中没有条目 {}", patch.id, patch.item_id))
+        })?;
+    let mut ov = item.overrides.clone();
+    if let Some(mh) = patch.max_height {
+        ov.max_height = match mh {
+            call::ItemMaxHeightPatch::Inherit => None,
+            call::ItemMaxHeightPatch::Unlimited => Some(None),
+            call::ItemMaxHeightPatch::Cap(h) => Some(Some(h)),
+        };
+    }
+    if let Some(audio_only) = patch.audio_only {
+        ov.audio_only = audio_only;
+    }
+    if let Some(custom_name) = patch.custom_name {
+        ov.custom_name = custom_name;
+    }
+    Ok(handle.set_batch_item_override(batch_id, item_id, ov)?)
+}
+
+fn parse_failure_kind(code: &str) -> Result<FailureKind, Fault> {
+    FailureKind::parse(code)
+        .ok_or_else(|| Fault::invalid_params(format!("unknown failureKind: {code}")))
+}
+
+fn batch_act(handle: &Handle, act: call::BatchAct) -> Result<Done, Fault> {
+    let id = BatchId(act.id);
+    Ok(match act.action {
+        call::BatchAction::Pause => {
+            let count = handle.pause_batch(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::Resume => {
+            let count = handle.resume_batch(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::MoveToFront => {
+            let count = handle.move_batch_to_front(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::RetryFailed => {
+            let only = match act.failure_kind.as_deref() {
+                Some(code) => Some(parse_failure_kind(code)?),
+                None => None,
+            };
+            let count = handle.retry_batch_failed(id, only)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::ApplyCurl => {
+            let curl_text = act
+                .curl
+                .as_deref()
+                .ok_or_else(|| Fault::invalid_params("apply-curl requires curl parameter"))?;
+            let count = handle.apply_curl_to_batch_failed(id, curl_text)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::DiscardFailedGroup => {
+            let code = act.failure_kind.as_deref().ok_or_else(|| {
+                Fault::invalid_params("discard-failed-group requires failureKind parameter")
+            })?;
+            let kind = parse_failure_kind(code)?;
+            later(
+                handle.discard_batch_failed_group(id, kind),
+                |count| json!({ "count": count }),
+            )
+        }
+        call::BatchAction::Discard => later(handle.discard_batch(id), |leftovers| {
+            let leftovers: Vec<String> = leftovers.iter().map(ToString::to_string).collect();
+            json!({ "leftovers": leftovers })
+        }),
+    })
 }
 
 fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault> {

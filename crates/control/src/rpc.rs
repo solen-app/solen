@@ -110,6 +110,7 @@ impl From<Error> for Fault {
             Error::Permissions { .. } => (32, "permissions", None),
             Error::Install(_) => (33, "install", None),
             Error::SitePlugin(_) => (34, "site-plugin", None),
+            Error::BatchNotFound(_) => (10, "not-found", None),
         };
         use solen_app::intake::{InputError, MAX_LINES};
         let mut parameters = match &error {
@@ -192,6 +193,7 @@ impl From<Error> for Fault {
             Error::WorkDirLeft { leftovers, .. } | Error::RecordNotDeleted { leftovers, .. } => {
                 json!({"count":leftovers.len()})
             }
+            Error::BatchNotFound(id) => json!({"batch": id.0}),
             _ => json!({}),
         };
         if let Some(id) = task {

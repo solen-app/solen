@@ -17,7 +17,8 @@ use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};
 impl Shell {
     /// 列表一栏，宽 `width`。
     pub(super) fn render_column(&self, width: f32, single: bool, cx: &Context<Self>) -> Div {
-        let has_tasks = !self.tasks.read(cx).rows().is_empty();
+        let tasks = self.tasks.read(cx);
+        let has_tasks = !tasks.rows().is_empty() || !tasks.batches().is_empty();
         div()
             .flex_1()
             .min_h_0()

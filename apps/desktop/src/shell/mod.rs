@@ -4,6 +4,7 @@
 //! 询问与各块的画法在子模块里。
 
 mod acts;
+mod batch;
 mod choosing;
 mod column;
 mod keys;
@@ -31,17 +32,17 @@ use std::time::Instant;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window, div,
-    px,
+    AppContext as _, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle,
+    Window, div, px,
 };
 use hs_m3u8_core::Url;
-use solen_app::{ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId, curl};
+use solen_app::{BatchId, ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId, curl};
 use solen_instance::Handoff;
 
 use self::keys::PasteLink;
 pub use self::list::{By, waiting};
-use self::list::{ListEvent, TaskList};
+use self::list::{ListEvent, SelectedItem, TaskList};
 use self::paste::{PasteBar, PasteEvent};
 use self::popovers::SpeedPopoverState;
 use self::quit::Question;
@@ -52,7 +53,7 @@ use crate::pages::{Host, Pages};
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
-use crate::tasks::{Pasted, Row, Tasks, TasksEvent};
+use crate::tasks::{Pasted, Row, Submitted, Tasks, TasksEvent};
 use crate::theme;
 use crate::updates::Updates;
 use crate::widgets;
@@ -180,6 +181,10 @@ pub struct Shell {
     picks: HashMap<TaskId, stage::Picks>,
     /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
     folded: Option<(TaskId, u64, u64)>,
+    /// 当前选中批次的舞台局部交互状态（筛选、排序、行内编辑与虚拟列表滚动句柄）
+    batch_stage: Option<batch::BatchStageState>,
+    /// 从批次舞台或「等你处理」浮出行进入子任务舞台时记住的父批次编号（供左上 `‹ 批次名` 返回）
+    return_to_batch: Option<BatchId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -203,6 +208,7 @@ impl Shell {
             window,
             |this: &mut Self, _, event: &PasteEvent, window, cx| match event {
                 PasteEvent::Submit(text) => this.submit(text.clone(), window, cx),
+                PasteEvent::SubmitPaths(paths) => this.submit_paths(paths.clone(), window, cx),
                 PasteEvent::UseClipboard => this.use_clipboard(window, cx),
             },
         );
@@ -225,7 +231,11 @@ impl Shell {
             &list,
             window,
             |this: &mut Self, _, event: &ListEvent, window, cx| match *event {
-                ListEvent::Selected { id, by } => this.selected_changed(id, by, window, cx),
+                ListEvent::Selected {
+                    item,
+                    from_batch,
+                    by,
+                } => this.selected_changed(item, from_batch, by, window, cx),
                 ListEvent::SelectionChanged => {
                     this.confirm_multi_remove = false;
                     cx.notify();
@@ -246,12 +256,24 @@ impl Shell {
             this.sync_standby(cx);
             cx.notify();
         });
-        let reconfigured = cx.subscribe(&tasks, |this: &mut Self, _, event: &TasksEvent, cx| {
-            if let TasksEvent::Configured(settings) = event {
-                this.configured = Ok((**settings).clone());
-                cx.notify();
-            }
-        });
+        let reconfigured =
+            cx.subscribe(
+                &tasks,
+                |this: &mut Self, _, event: &TasksEvent, cx| match event {
+                    TasksEvent::Configured(settings) => {
+                        this.configured = Ok((**settings).clone());
+                        cx.notify();
+                    }
+                    TasksEvent::BatchCreated(id) => {
+                        if this.question.is_none() {
+                            this.select_batch(*id, By::Paste, cx);
+                        }
+                    }
+                    TasksEvent::HandedOver(_)
+                    | TasksEvent::PluginsChanged
+                    | TasksEvent::PluginReposChanged => {}
+                },
+            );
         let focus = cx.focus_handle();
         // 焦点所在的元素没了（关掉了设置、编辑框）：回到主窗口，粘贴键照样建任务
         let focus_lost = cx.on_focus_lost(window, |this: &mut Self, window, cx| {
@@ -326,6 +348,8 @@ impl Shell {
             _reannounce_tick: None,
             picks: HashMap::new(),
             folded: None,
+            batch_stage: None,
+            return_to_batch: None,
             _subscriptions: vec![
                 typed,
                 searched,
@@ -355,11 +379,14 @@ impl Shell {
         cx.notify();
     }
 
-    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：建任务，结果交回粘贴栏；建出的
-    /// 第一个选中并滚到看得见，同一个种子已在任务里的换到那个任务。
+    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：2 条及以上有效项进入批量预览，
+    /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let pasted = match self.tasks.update(cx, |tasks, cx| tasks.paste(&text, cx)) {
-            Ok(pasted) => pasted,
+        let submitted = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
+        {
+            Ok(submitted) => submitted,
             Err(reason) => {
                 self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
                 return;
@@ -373,17 +400,79 @@ impl Shell {
             self.clipboard = None;
         }
         cx.spawn_in(window, async move |this, cx| {
-            // 发送端在后台建完时一定发出，只在应用退出时随之释放
-            let Ok(pasted) = pasted.await else {
+            let Ok(outcome) = submitted.await else {
                 return;
             };
-            // 等待期间窗口关了：建成的已在列表里，没建成的不再显示
-            let _closed = this.update_in(cx, |this, window, cx| {
-                this.pasted(&text, pasted, window, cx);
+            let _closed = this.update_in(cx, |this, window, cx| match outcome {
+                Submitted::Single(pasted) => this.pasted(&text, pasted, window, cx),
+                Submitted::Batch(batch_id) => {
+                    this.paste
+                        .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+                    this.viewing = true;
+                    this.select_batch(batch_id, By::Paste, cx);
+                }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// 提交选定或拖入的一个或多个文件路径（`.torrent` 或 `.txt`）。
+    pub(super) fn submit_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let label = paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let submitted = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.submit_paths(paths, cx))
+        {
+            Ok(submitted) => submitted,
+            Err(reason) => {
+                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = submitted.await else {
+                return;
+            };
+            let _closed = this.update_in(cx, |this, window, cx| match outcome {
+                Submitted::Single(pasted) => this.pasted(&label, pasted, window, cx),
+                Submitted::Batch(batch_id) => {
+                    this.paste
+                        .update(cx, |paste, cx| paste.finish(&label, &[], window, cx));
+                    this.viewing = true;
+                    this.select_batch(batch_id, By::Paste, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 接收从系统文件管理器拖入窗口的外部文件。
+    fn drop_external_paths(
+        &mut self,
+        external: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        let paths = external.paths().to_vec();
+        if !paths.is_empty() {
+            self.submit_paths(paths, window, cx);
+        }
     }
 
     fn pasted(&mut self, text: &str, pasted: Pasted, window: &mut Window, cx: &mut Context<Self>) {
@@ -403,6 +492,12 @@ impl Shell {
     /// 选中任务 `id`。
     pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| list.select(id, by, cx));
+    }
+
+    /// 选中批次 `id`。
+    pub fn select_batch(&mut self, id: BatchId, by: By, cx: &mut Context<Self>) {
+        self.list
+            .update(cx, |list, cx| list.select_batch(id, by, cx));
     }
 
     /// 粘贴栏空着时按了回车：有剪贴板提示就用它。
@@ -633,7 +728,8 @@ impl Shell {
     /// 列表。
     fn selected_changed(
         &mut self,
-        id: Option<TaskId>,
+        item: Option<SelectedItem>,
+        from_batch: Option<BatchId>,
         by: By,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -643,13 +739,22 @@ impl Shell {
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
+        self.return_to_batch = match item {
+            Some(SelectedItem::Task(_)) => from_batch,
+            _ => None,
+        };
         match by {
             By::Click => self.viewing = true,
+            By::Paste if matches!(item, Some(SelectedItem::Batch(_))) => self.viewing = true,
             By::List => self.viewing = false,
             By::Paste | By::Key => {}
         }
         if matches!(by, By::Click | By::Paste) {
             self.close_overlay(window, cx);
+            let id = match item {
+                Some(SelectedItem::Task(tid)) => Some(tid),
+                _ => None,
+            };
             let stale = id
                 .and_then(|id| self.tasks.read(cx).row(id))
                 .is_some_and(|row| {
@@ -696,9 +801,10 @@ impl Shell {
         }
     }
 
-    /// 待机（没有任务、覆层没开着）时粘贴栏在圆盘下面，高一档。
+    /// 待机（既没有单任务也没有任何批次，且覆层没开着）时粘贴栏在圆盘下面，高一档。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
-        self.tasks.read(cx).rows().is_empty() && self.overlay.is_none()
+        let tasks = self.tasks.read(cx);
+        tasks.rows().is_empty() && tasks.batches().is_empty() && self.overlay.is_none()
     }
 
     fn sync_standby(&mut self, cx: &mut Context<Self>) {
@@ -937,6 +1043,7 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_stage_inputs(window, cx);
+        self.sync_batch_stage(window, cx);
         let now = Instant::now();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -950,13 +1057,18 @@ impl Render for Shell {
         let multi = !standby && self.overlay.is_none() && self.list.read(cx).is_multi();
         // 单栏多选时不进舞台（底部悬浮操作栏）；双栏多选时展示多选舞台
         let staged = !standby && self.overlay.is_none() && (!single || (self.viewing && !multi));
-        let web = if staged && !multi {
+        let selected_batch_id = if staged && !multi {
+            self.list.read(cx).selected_batch()
+        } else {
+            None
+        };
+        let web = if staged && !multi && selected_batch_id.is_none() {
             self.web_page(cx)
         } else {
             None
         };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
-        let scene = if staged && !multi && web.is_none() {
+        let scene = if staged && !multi && selected_batch_id.is_none() && web.is_none() {
             self.scene(now, cx)
         } else {
             None
@@ -968,6 +1080,9 @@ impl Render for Shell {
         };
         let stage = if multi && !single {
             Some(self.render_multi_stage(layout, now, cx))
+        } else if let Some(bid) = selected_batch_id {
+            let batch_clone = self.tasks.read(cx).batch(bid).cloned();
+            batch_clone.map(|batch| self.render_batch_stage(&batch, layout, now, cx))
         } else {
             self.selected_row(self.tasks.read(cx), cx)
                 .and_then(|row| match (web, scene) {
@@ -1016,6 +1131,7 @@ impl Render for Shell {
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))
             .on_action(cx.listener(Self::toggle_pause))
+            .on_drop(cx.listener(Self::drop_external_paths))
             .relative()
             .size_full()
             .flex()

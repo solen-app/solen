@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 18] = [
+const MIGRATIONS: [Migration; 19] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -49,6 +49,7 @@ const MIGRATIONS: [Migration; 18] = [
     add_audio_only_and_max_height,
     add_dht_bootstrap_nodes,
     add_browser_extension_support,
+    crate::batch_store::migrate_v18,
 ];
 
 /// 第 18 版：设置新增浏览器扩展接管规则（JSON 对象或 NULL 表示默认规则），任务新增来源浏览器标记。
@@ -750,7 +751,7 @@ fn add_torrent_proxy(tx: &Transaction<'_>) -> Result<(), Error> {
 ///   `cloud-quota`、`cloud-failed`、`cloud-api`、`integrity`。其余约束不变。
 /// - 云离线任务的文件（`cloud_file`，见 [`crate::CloudFile`]）：按任务与序号（列出时的次序，从 0 起），路径不重复；
 ///   下完（`done`）的一定已取回到输出位置（`fetched`）。不用外键：迁移在事务里跑，关不了外键检查，之后重建任务表时
-///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete`] 一起删。
+///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete_with_batch_cleanup`] 一起删。
 /// - 网盘账号（`cloud_account`，见 [`solen_cloud::pikpak::Account`]）：每个网盘至多一个。
 fn rebuild_with_cloud(tx: &Transaction<'_>) -> Result<(), Error> {
     let counter = task_counter(tx)?;
@@ -1306,7 +1307,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
-                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser";
+                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1825,6 +1826,16 @@ pub fn insert_pending(
     pending: &NewPending<'_>,
     created_at: i64,
 ) -> Result<TaskId, Error> {
+    insert_pending_with_batch(tx, pending, None, created_at)
+}
+
+/// 新建归属于可选批次 `batch_id` 的待确定任务，状态为准备中，并按调用顺序分配递增 `queue_pos`。
+pub fn insert_pending_with_batch(
+    tx: &Transaction<'_>,
+    pending: &NewPending<'_>,
+    batch_id: Option<crate::BatchId>,
+    created_at: i64,
+) -> Result<TaskId, Error> {
     if !pending.folder.is_absolute() {
         return Err(Error::InvalidInput(format!(
             "保存目录不是绝对路径：{}",
@@ -1844,8 +1855,8 @@ pub fn insert_pending(
     )?;
     tx.execute(
         "INSERT INTO task (kind, title, url, headers, source_page, source_browser, folder, auto_categorize, torrent_info_hash,
-                           pending_torrent, status, created_at, queue_pos)
-         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'preparing', ?10, ?11)",
+                           pending_torrent, status, created_at, queue_pos, batch_id)
+         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'preparing', ?10, ?11, ?12)",
         params![
             pending.title,
             pending.url.as_str(),
@@ -1858,6 +1869,7 @@ pub fn insert_pending(
             resume.flatten(),
             created_at,
             next_pos,
+            batch_id.map(|b| b.0),
         ],
     )?;
     Ok(TaskId(tx.last_insert_rowid()))
@@ -2591,13 +2603,24 @@ pub fn set_torrent_port_if_unset(tx: &Transaction<'_>, port: u16) -> Result<(), 
     Ok(())
 }
 
-/// 删除任务（云离线任务连同它的文件）；没有时报 [`Error::NotFound`]。
+/// 删除任务（云离线任务连同它的文件），同时解除批次关联；没有时报 [`Error::NotFound`]。
+#[cfg(test)]
 pub fn delete(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
+    let _ = delete_with_batch_cleanup(tx, id)?;
+    Ok(())
+}
+
+/// 删除任务并同步清理批次条目关联；若所属已开始批次变为空壳，一并删除该空批次并返回其编号。
+pub(crate) fn delete_with_batch_cleanup(
+    tx: &Transaction<'_>,
+    id: TaskId,
+) -> Result<Option<crate::BatchId>, Error> {
+    let emptied = crate::batch_store::unlink_task_before_delete(tx, id)?;
     tx.execute("DELETE FROM cloud_file WHERE task_id = ?1", [id.0])?;
     if tx.execute("DELETE FROM task WHERE id = ?1", [id.0])? == 0 {
         return Err(Error::NotFound(id));
     }
-    Ok(())
+    Ok(emptied)
 }
 
 /// 定下云离线任务的内容的根 `root`、任务目录 `work_dir`（都是以文件名结尾的绝对路径）与要下的文件 `files`（次序即
@@ -2917,6 +2940,7 @@ struct Row {
     expected_checksum: Option<String>,
     audio_only: bool,
     source_browser: Option<String>,
+    batch_id: Option<i64>,
 }
 
 impl Row {
@@ -2982,6 +3006,7 @@ impl Row {
             expected_checksum: row.get(57)?,
             audio_only: row.get(58)?,
             source_browser: row.get(59)?,
+            batch_id: row.get(60)?,
         })
     }
 
@@ -3252,6 +3277,7 @@ impl Row {
                 md5: self.md5,
             },
             expected_checksum: self.expected_checksum,
+            batch_id: self.batch_id.map(crate::BatchId),
         })
     }
 }

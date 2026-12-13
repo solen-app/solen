@@ -631,6 +631,7 @@ pub mod sample {
             renamed_from: None,
             checksums: solen_app::Checksums::default(),
             expected_checksum: None,
+            batch_id: None,
         };
         Row::new(task, Instant::now(), 0)
     }

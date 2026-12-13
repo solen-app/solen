@@ -87,6 +87,8 @@ pub enum Error {
     Corrupt(String),
     #[error("没有{0}")]
     NotFound(TaskId),
+    #[error("没有{0}")]
+    BatchNotFound(crate::BatchId),
     /// 任务正在运行，这个操作要等它停下
     #[error("{0}正在运行")]
     Running(TaskId),

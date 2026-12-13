@@ -54,13 +54,14 @@ pub(super) fn outdated(error: &PluginError) -> bool {
 impl Shared {
     /// 经插件 `plugin` 的进程管理器 `runner` 解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可
     /// 注册域名），返回媒体格式选项、重定向目标或播放列表条目。Cookie 的请求头不合要求时报 [`Error::InvalidInput`]。
-    pub(super) fn resolving(
+    pub(super) fn resolving_with(
         self: &Arc<Self>,
         plugin: &str,
         runner: Arc<Runner>,
         url: Url,
         headers: &[(String, String)],
         cancel: CancellationToken,
+        (preference, max_height): (Preference, Option<NonZeroU32>),
     ) -> Result<impl Future<Output = Result<PluginResolved, PluginError>> + Send + use<>, Error>
     {
         let cookies: Vec<(String, String)> = headers
@@ -72,9 +73,7 @@ impl Shared {
             hs_m3u8_core::check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
         super::web_task::check_headers(&cookies)?;
-        let settings = self.settings()?;
-        let (proxy, preference, max_height) =
-            (settings.proxy, settings.web_preference, settings.max_height);
+        let proxy = self.settings()?.proxy;
         let request = ResolveRequest {
             cookies: super::web_task::cookies(&url, &cookies),
             url,
