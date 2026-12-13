@@ -288,29 +288,30 @@ mod tests {
         assert_eq!(rules.classify_file("README"), Category::Other);
         assert_eq!(rules.classify_file("unknown.xyz"), Category::Other);
 
-        let base = Path::new("/tmp/downloads");
+        let base = std::env::temp_dir().join("downloads");
         assert_eq!(
-            rules.folder_for(Category::Video, base, Language::Hans),
-            PathBuf::from("/tmp/downloads/视频")
+            rules.folder_for(Category::Video, &base, Language::Hans),
+            base.join("视频")
         );
         assert_eq!(
-            rules.folder_for(Category::Other, base, Language::Hans),
-            PathBuf::from("/tmp/downloads")
+            rules.folder_for(Category::Other, &base, Language::Hans),
+            base
         );
         assert_eq!(
-            rules.folder_for(Category::Video, base, Language::English),
-            PathBuf::from("/tmp/downloads/Videos")
+            rules.folder_for(Category::Video, &base, Language::English),
+            base.join("Videos")
         );
     }
 
     #[test]
     fn json_round_trips_and_validates() {
         let mut rules = CategoryRules::default();
+        let custom_dir = std::env::temp_dir().join("solen-media").join("Videos");
         rules.set(
             Category::Video,
             CategoryRule {
                 extensions: parse_extensions(".mp4, mkv  webm"),
-                folder: Some(PathBuf::from("/Volumes/Media/Videos")),
+                folder: Some(custom_dir),
             },
         );
         let json = rules.to_json();
