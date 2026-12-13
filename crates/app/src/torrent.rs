@@ -45,6 +45,8 @@ const ZERO_PEER_BACKOFF: [Duration; 3] = [
     Duration::from_secs(180),
     Duration::from_secs(360),
 ];
+/// 手动「刷新节点」（含控制协议 `tasks.act(reannounce)`）触发 DHT / LSD 强制通告的冷却时长。
+const MANUAL_REANNOUNCE_COOLDOWN: Duration = Duration::from_secs(15);
 /// 首次自动随机挑 BT 监听端口的优选区间（位于 1024–65535 内且避开常见系统服务端口与高位临时端口）。
 const RANDOM_PORT_MIN: u16 = 10_000;
 const RANDOM_PORT_MAX: u16 = 60_000;
@@ -136,29 +138,54 @@ pub(crate) fn outgoing_utp_for(has_proxy: bool, check: &ProxyCheck) -> bool {
     }
 }
 
-/// 检测 `port`（IPv4 TCP 与 UDP）在本机是否未被占用；已占用时返回 [`Error::TorrentPortInUse`]。
-pub(crate) fn check_port_available(port: u16) -> Result<(), Error> {
-    let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
-    if let Err(error) = tcp {
-        if error.kind() == std::io::ErrorKind::AddrInUse {
-            return Err(Error::TorrentPortInUse(port));
-        }
-        return Err(Error::Io {
-            action: crate::IoAction::Open,
-            path: format!("0.0.0.0:{port}").into(),
-            cause: error,
-        });
+/// 判断本机端口绑定错误是否属于端口被占用或保留（Windows 下 `WSAEACCES` 对应 `PermissionDenied`）。
+fn is_port_in_use(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        return true;
     }
-    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
-    if let Err(error) = udp {
-        if error.kind() == std::io::ErrorKind::AddrInUse {
-            return Err(Error::TorrentPortInUse(port));
+    #[cfg(windows)]
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    false
+}
+
+/// 判断 IPv6 绑定失败是否仅因主机未启用 IPv6 协议栈或无可用 IPv6 接口。
+fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+    )
+}
+
+/// 检测 `port`（IPv4 与 IPv6 的 TCP / UDP）在本机是否未被占用；已占用时返回 [`Error::TorrentPortInUse`]。
+pub(crate) fn check_port_available(port: u16) -> Result<(), Error> {
+    let bind_error = |addr: String, error: std::io::Error| {
+        if is_port_in_use(&error) {
+            Error::TorrentPortInUse(port)
+        } else {
+            Error::Io {
+                action: crate::IoAction::Open,
+                path: addr.into(),
+                cause: error,
+            }
         }
-        return Err(Error::Io {
-            action: crate::IoAction::Open,
-            path: format!("0.0.0.0:{port}").into(),
-            cause: error,
-        });
+    };
+    let tcp_v4 = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        .map_err(|error| bind_error(format!("0.0.0.0:{port}"), error))?;
+    let udp_v4 = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        .map_err(|error| bind_error(format!("0.0.0.0:{port}"), error))?;
+    // 释放 IPv4 探测套接字后再测 IPv6，避免双栈默认下与本进程自身探测套接字冲突
+    drop((tcp_v4, udp_v4));
+    if let Err(error) = std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port))
+        && !is_ipv6_unavailable(&error)
+    {
+        return Err(bind_error(format!("[::]:{port}"), error));
+    }
+    if let Err(error) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port))
+        && !is_ipv6_unavailable(&error)
+    {
+        return Err(bind_error(format!("[::]:{port}"), error));
     }
     Ok(())
 }
@@ -438,6 +465,8 @@ pub(crate) struct Engine {
     public: watch::Receiver<PublicTrackers>,
     /// BT 代理探到的情况（[`Bt::set_proxy_check`] 改）
     proxy_check: watch::Receiver<ProxyCheck>,
+    /// 各种子最近一次手动触发 DHT / LSD 通告的时刻（供桌面端与控制协议共享 15 秒冷却）
+    reannounced: Mutex<HashMap<TorrentId, std::time::Instant>>,
 }
 
 impl Engine {
@@ -458,21 +487,43 @@ impl Engine {
         (!error.is_empty()).then_some(error)
     }
 
-    /// 导出当前会话的 DHT 路由表状态字节与已统计的 DHT 节点数，供定期持久化。
-    pub(crate) fn dht_state(&self) -> Result<(Vec<u8>, i64), Error> {
+    /// 请求并等待一次会话统计刷新；仅在 DHT 路由表节点数大于 0 时导出状态字节，避免离线或无 UDP 代理时以空表覆盖旧缓存。
+    pub(crate) async fn snapshot_dht_if_populated(&self) -> Result<Option<Vec<u8>>, Error> {
+        let arrived = self.stats.notified();
+        tokio::pin!(arrived);
+        arrived.as_mut().enable();
+        self.session.request_stats();
+        if tokio::time::timeout(STEP_TIMEOUT, arrived).await.is_err() {
+            return Ok(None);
+        }
+        if self.stop.load(Ordering::Relaxed) || self.session.network().dht_nodes <= 0 {
+            return Ok(None);
+        }
         let bytes = self
             .session
             .session_state()
             .map_err(|error| Error::Torrent(format!("BT 会话的 DHT 状态写不出：{error}")))?;
-        Ok((bytes, self.session.network().dht_nodes))
+        Ok((!bytes.is_empty()).then_some(bytes))
     }
 
-    /// 触发指定种子的重新通告（遵守 tracker `min_interval`）。
+    /// 判断手动重刷是否已过 15 秒冷却（过冷却返回 `true` 并记下本次时刻；冷却期内返回 `false` 以抑制 DHT / LSD 强制通告）。
+    fn take_manual_dht_lsd_slot(&self, id: &TorrentId, now: std::time::Instant) -> bool {
+        let mut records = lock(&self.reannounced);
+        records.retain(|_, at| now.saturating_duration_since(*at) < MANUAL_REANNOUNCE_COOLDOWN);
+        if records.contains_key(id) {
+            return false;
+        }
+        records.insert(id.clone(), now);
+        true
+    }
+
+    /// 触发指定种子的重新通告（遵守 tracker `min_interval`，15 秒冷却期内抑制手动 DHT / LSD 广播）。
     pub(crate) fn reannounce(&self, info_hash: &str) -> Result<(), Error> {
         let id = TorrentId::parse(info_hash)
             .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        let dht_lsd = self.take_manual_dht_lsd_slot(&id, std::time::Instant::now());
         self.session
-            .force_reannounce(&id)
+            .force_reannounce(&id, dht_lsd)
             .map_err(|error| Error::Torrent(format!("刷新节点失败（种子 {id}）：{error}")))
     }
 
@@ -480,7 +531,7 @@ impl Engine {
     pub(crate) fn reannounce_all(&self) {
         let ids: Vec<TorrentId> = lock(&self.routes).keys().cloned().collect();
         for id in ids {
-            let _absent = self.session.force_reannounce(&id);
+            let _absent = self.session.force_reannounce(&id, true);
         }
     }
 
@@ -837,8 +888,10 @@ struct Running {
 pub(crate) struct SessionState {
     /// 监听的端口；还没监听成功、或经代理（不接受连入，libtorrent 报 0）时为 None
     pub port: Option<u16>,
-    /// DHT 的状态（路由表里的节点）
+    /// DHT 的状态（路由表里的节点与本机 node ID）
     pub dht: Vec<u8>,
+    /// 导出时 DHT 路由表是否包含有效节点（为 false 时仅在库中尚无旧 DHT 缓存时写入，绝不覆盖库中非空旧值）
+    pub dht_populated: bool,
 }
 
 impl Bt {
@@ -996,6 +1049,7 @@ impl Bt {
             stop: AtomicBool::new(false),
             public: self.public.subscribe(),
             proxy_check: self.proxy_check.subscribe(),
+            reannounced: Mutex::new(HashMap::new()),
         });
         let pumped = engine.clone();
         let pump = std::thread::Builder::new()
@@ -1024,6 +1078,18 @@ impl Bt {
         let Some(running) = taken else {
             return Ok(None);
         };
+        // 若尚未采集过 DHT 节点统计，短暂请求一次以便判断退出时是否值得保存 DHT 路由表
+        if matches!(self.network, TorrentNetwork::Internet)
+            && running.engine.session.network().dht_nodes < 0
+        {
+            running.engine.session.request_stats();
+            for _ in 0..20 {
+                if running.engine.session.network().dht_nodes >= 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
         running.engine.stop.store(true, Ordering::Relaxed);
         if let Err(panic) = running.pump.join() {
             std::panic::resume_unwind(panic);
@@ -1031,13 +1097,18 @@ impl Bt {
         // 取事件的线程停了，统计不会再来：在等的诊断随即结束
         running.engine.stats.notify_waiters();
         let session = &running.engine.session;
+        let dht_populated = session.network().dht_nodes > 0;
         let dht = session
             .session_state()
             .map_err(|error| Error::Torrent(format!("BT 会话的 DHT 状态写不出：{error}")))?;
         // 优先保留用户配置/已固定的端口；未配置时记录实际监听端口
         let port = (*lock(&self.listen_port))
             .or_else(|| Some(session.listen_port()).filter(|&port| port != 0));
-        Ok(Some(SessionState { port, dht }))
+        Ok(Some(SessionState {
+            port,
+            dht,
+            dht_populated,
+        }))
     }
 
     /// 预检修改 BT 监听端口到 `port` 是否与本机其他程序冲突（启用代理时不监听端口跳过检测，直连且非当前已监听端口时校验 TCP 与 UDP 绑定）。
@@ -1374,7 +1445,7 @@ pub(crate) async fn fetch_metadata(
         }
         let peers = u32::try_from(status.peers).expect("libtorrent 的计数不为负");
         if zero_peer.update(true, peers, tokio::time::Instant::now()) {
-            let _ = owner.session().force_reannounce(&id);
+            let _ = owner.session().force_reannounce(&id, true);
         }
         progress.send_replace(MetadataProgress {
             peers,
@@ -1593,10 +1664,7 @@ pub(crate) async fn run(
         let _removed = owner.remove(Removal::Keep).await;
         return failed(owner.libtorrent("设置下载限速")(error));
     }
-    let part_path = TorrentInfo::of(&resume.data)
-        .ok()
-        .filter(|info| !info.part_file.is_empty())
-        .map(|info| save_path.join(info.part_file));
+    let part_path = part_file_to_hide(&resume.data, &save_path);
     let mut part_hidden = false;
     if let Some(part) = &part_path {
         hide_if_exists(part, &mut part_hidden);
@@ -1702,11 +1770,9 @@ pub(crate) async fn start_seeding(
         .session()
         .add_resume(&resume.data, &id, utf8(save_path)?, options)
         .map_err(owner.libtorrent("加入"))?;
-    if let Ok(info) = TorrentInfo::of(&resume.data)
-        && !info.part_file.is_empty()
-    {
+    if let Some(part) = part_file_to_hide(&resume.data, save_path) {
         let mut hidden = false;
-        hide_if_exists(&save_path.join(info.part_file), &mut hidden);
+        hide_if_exists(&part, &mut hidden);
     }
     Ok(Seeder { owner })
 }
@@ -1803,13 +1869,29 @@ pub(crate) async fn seed(
     Seeded { end, resume }
 }
 
-/// 若 `part_path` 已在磁盘上创建且尚未设置隐藏属性，在 Windows 上为其加上隐藏属性（非 Windows 为无操作）。
+/// 仅在 Windows 且种子存在未选文件（libtorrent 才会生成 `.<info_hash>.parts`）时返回需加隐藏属性的 `.parts` 路径；
+/// 非 Windows 或全选/单文件种子返回 `None`，避免每 500ms 对不存在路径执行同步 `stat`。
+fn part_file_to_hide(resume: &[u8], save_path: &Path) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let _ = (resume, save_path);
+        None
+    }
+    #[cfg(windows)]
+    {
+        TorrentInfo::of(resume)
+            .ok()
+            .filter(|info| !info.part_file.is_empty() && info.files.iter().any(|file| !file.wanted))
+            .map(|info| save_path.join(info.part_file))
+    }
+}
+
+/// 在 Windows 上尝试为 `part_path` 设置隐藏属性（一次 `GetFileAttributesW` 兼做存在性检查，不额外同步 `stat`）。
 fn hide_if_exists(part_path: &Path, hidden: &mut bool) {
     if *hidden {
         return;
     }
     if let Some(path) = part_path.to_str()
-        && part_path.exists()
         && solen_torrent::hide_file(path)
     {
         *hidden = true;
@@ -1887,7 +1969,7 @@ async fn drive(
                     }
                     let downloading = progress.phase == TorrentPhase::Downloading;
                     if zero_peer.update(downloading, progress.peers, tokio::time::Instant::now()) {
-                        let _ = owner.session().force_reannounce(&owner.id);
+                        let _ = owner.session().force_reannounce(&owner.id, true);
                     }
                     progress.scarce = scarce.update(
                         downloading,
@@ -2411,5 +2493,33 @@ mod tests {
             check_port_available(port),
             Err(Error::TorrentPort(_))
         ));
+    }
+
+    #[test]
+    fn manual_reannounce_cooldown_suppresses_dht_lsd_within_15s() {
+        let bt = Bt::new(
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            None,
+            None,
+            None,
+            Vec::new(),
+            std::env::temp_dir().join("solen-reannounce-cooldown"),
+            None,
+        );
+        let (engine, _) = bt
+            .engine(SessionState {
+                port: None,
+                dht: Vec::new(),
+                dht_populated: false,
+            })
+            .unwrap();
+        let id = TorrentId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(engine.take_manual_dht_lsd_slot(&id, t0));
+        assert!(!engine.take_manual_dht_lsd_slot(&id, t0 + Duration::from_secs(14)));
+        assert!(engine.take_manual_dht_lsd_slot(&id, t0 + Duration::from_secs(15)));
+        bt.close().unwrap();
     }
 }

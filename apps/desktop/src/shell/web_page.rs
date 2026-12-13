@@ -282,6 +282,11 @@ impl Shell {
                 url,
                 tr!("新建任务", "新建任務", "New task"),
             ),
+            Blocked::Magnet(url) => (
+                tr!("已拦截磁力链接", "已攔截磁力連結", "Magnet link blocked"),
+                url,
+                tr!("新建磁力任务", "新建磁力任務", "New magnet task"),
+            ),
         };
         let blocked = blocked.clone();
         bar()
@@ -300,7 +305,7 @@ impl Shell {
                         this.pages.update(cx, |pages, cx| {
                             pages.act(id, |tab, cx| tab.take_blocked(cx), cx)
                         });
-                        if let Blocked::Download(url) = &blocked {
+                        if let Blocked::Download(url) | Blocked::Magnet(url) = &blocked {
                             this.submit(url.to_string(), window, cx);
                         }
                     })),

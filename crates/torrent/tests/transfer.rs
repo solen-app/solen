@@ -866,7 +866,8 @@ fn runtime_listen_port_private_guard_and_reannounce() {
         .map(|t| t.url)
         .collect();
     assert_eq!(urls, vec![tracker.url.clone()]);
-    session.force_reannounce(&meta.id).unwrap();
+    session.force_reannounce(&meta.id, true).unwrap();
+    session.force_reannounce(&meta.id, false).unwrap();
     assert!(solen_torrent::hide_file(path_str(&file)));
 
     // 裸磁力链接允许追加公共 tracker，之后 force_reannounce 照常可用（不会因已补公共 tracker 而误跳过 DHT/LSD）
@@ -882,5 +883,36 @@ fn runtime_listen_port_private_guard_and_reannounce() {
             .unwrap(),
         1
     );
-    session.force_reannounce(&bare_id).unwrap();
+    session.force_reannounce(&bare_id, true).unwrap();
+
+    // 显式指定被占用端口时绝不静默漂移或回退到系统随机端口，必须报出 ListenFailed
+    let occupied_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied_tcp.local_addr().unwrap().port();
+    let occupied_udp = std::net::UdpSocket::bind(("127.0.0.1", occupied_port)).unwrap();
+    let failed_session = Session::new(&SessionConfig {
+        listen_interfaces: format!("127.0.0.1:{occupied_port}"),
+        dht: false,
+        dht_bootstrap_nodes: String::new(),
+        upnp: false,
+        natpmp: false,
+        lsd: false,
+        user_agent: "solen-test/0".into(),
+        peer_fingerprint: "-SL0000-".into(),
+        upload_limit: 0,
+        download_limit: 0,
+        proxy: solen_torrent::SocksProxy::default(),
+        outgoing_utp: true,
+        state: Vec::new(),
+    })
+    .unwrap();
+    wait_until(&failed_session, Duration::from_secs(10), |s| {
+        !s.network().listen_error.is_empty()
+    });
+    assert_eq!(
+        failed_session.listen_port(),
+        0,
+        "显式端口被占用时不应静默顺延或回退到其他端口"
+    );
+    drop(occupied_udp);
+    drop(occupied_tcp);
 }

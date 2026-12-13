@@ -48,7 +48,7 @@ use self::quit::Question;
 use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
-use crate::pages::{Host, Pages, PagesEvent};
+use crate::pages::{Host, Pages};
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
@@ -196,13 +196,6 @@ impl Shell {
         let updated = cx.observe(&updates, |_, _, cx| cx.notify());
         let pages = cx.new(|cx| Pages::new(pages, &tasks, window, cx));
         let paged = cx.observe(&pages, |_, _, cx| cx.notify());
-        let page_magnets = cx.subscribe_in(
-            &pages,
-            window,
-            |this: &mut Self, _, event: &PagesEvent, window, cx| match event {
-                PagesEvent::Magnet(url) => this.submit(url.to_string(), window, cx),
-            },
-        );
         let paste = cx.new(|cx| PasteBar::new(tasks.clone(), window, cx));
         paste.update(cx, |paste, cx| paste.focus(window, cx));
         let typed = cx.subscribe_in(
@@ -344,7 +337,6 @@ impl Shell {
                 released,
                 updated,
                 paged,
-                page_magnets,
             ],
         };
         shell.refresh_clipboard(cx);

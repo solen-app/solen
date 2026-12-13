@@ -63,7 +63,7 @@ pub use service::{
     Snapshot, Stage, Step, StreamOption, UpdateDownload, WebProgress,
 };
 pub use settings::{
-    DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
     parse_dht_bootstrap_text,
 };
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。

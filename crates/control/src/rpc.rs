@@ -75,6 +75,7 @@ impl From<Error> for Fault {
             | Error::WebPages(_)
             | Error::MaxConcurrent(_)
             | Error::TorrentPort(_)
+            | Error::DhtBootstrap(_)
             | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
             Error::Corrupt(_) => (3, "corrupt", None),

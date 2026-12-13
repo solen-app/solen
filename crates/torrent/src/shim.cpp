@@ -114,6 +114,9 @@ lt::settings_pack settings_of(SessionConfig const& config) {
 	pack.set_bool(lt::settings_pack::prefer_rc4, true);
 	// 关会话时向 tracker 报告停止最多等这么久（秒）：释放会话要等它，默认 5 秒，退出应用时界面一直等着
 	pack.set_int(lt::settings_pack::stop_tracker_timeout, 2);
+	// 显式指定端口时不静默顺延或回退到系统临时端口（传入 0 首次自动分配端口时不受影响）
+	pack.set_int(lt::settings_pack::max_retry_port_bind, 0);
+	pack.set_bool(lt::settings_pack::listen_system_port_fallback, false);
 	// 节点连接与断流重连调优：容忍更多偶发失败并加快重连与超时切换
 	pack.set_int(lt::settings_pack::max_failcount, 8);
 	pack.set_int(lt::settings_pack::min_reconnect_time, 20);
@@ -397,7 +400,13 @@ NetworkStatus Session::network() const {
 	std::lock_guard<std::mutex> lock(m_network_mutex);
 	NetworkStatus out;
 	out.listen_port = m_session.listen_port();
-	out.listen_error = text_of(m_network.listen_error);
+	std::string combined;
+	for (auto const& entry : m_network.listen_errors) {
+		if (entry.second.empty()) continue;
+		if (!combined.empty()) combined += "；";
+		combined += entry.second;
+	}
+	out.listen_error = text_of(combined);
 	out.upnp_port = m_network.upnp_port;
 	out.upnp_error = text_of(m_network.upnp_error);
 	out.natpmp_port = m_network.natpmp_port;
@@ -453,10 +462,10 @@ std::uint32_t Session::add_trackers(rust::Str id, rust::Slice<rust::String const
 	std::string const key = string_of(id);
 	auto found = m_handles.find(key);
 	if (found == m_handles.end()) throw std::invalid_argument("没有这个种子：" + key);
-	std::vector<lt::announce_entry> const present = found->second.trackers();
 	// 已解析的私有种子（priv=1）在底层硬拒绝追加任何公共 tracker；尚未取得元数据的磁力链接由业务层按是否自带 tracker 决定
 	std::shared_ptr<lt::torrent_info const> const info = found->second.torrent_file();
 	if (info && info->priv()) return 0;
+	std::vector<lt::announce_entry> const present = found->second.trackers();
 	// 补在已有的之后，各占一层（层号最大 255，超出的同在 255 层）
 	int tier = 0;
 	for (lt::announce_entry const& entry : present) tier = std::max(tier, int(entry.tier) + 1);
@@ -546,7 +555,7 @@ void Session::set_listen_interfaces(rust::Str interfaces) const {
 	pack.set_str(lt::settings_pack::listen_interfaces, string_of(interfaces));
 	m_session.apply_settings(std::move(pack));
 	std::lock_guard<std::mutex> net(m_network_mutex);
-	m_network.listen_error.clear();
+	m_network.listen_errors.clear();
 }
 
 void Session::set_dht_bootstrap_nodes(rust::Str nodes) const {
@@ -561,11 +570,12 @@ void Session::set_outgoing_utp(bool enabled) const {
 	m_session.apply_settings(std::move(pack));
 }
 
-void Session::force_reannounce(rust::Str id) const {
+void Session::force_reannounce(rust::Str id, bool announce_dht_lsd) const {
 	std::string const key = string_of(id);
 	lt::torrent_handle h = handle(id);
 	// 不带 ignore_min_interval，严格遵守 tracker 的 min_interval
 	h.force_reannounce(0, -1, lt::reannounce_flags_t{});
+	if (!announce_dht_lsd) return;
 	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
 	// 私有种子及自带 tracker 且尚未取得元数据的磁力链接不触达 DHT / LSD；
 	// 仅补入了公共 tracker 的裸磁力链接仍需继续通过 DHT / LSD 寻找节点
@@ -662,10 +672,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
-			// 仅当非回环接口监听成功且会话已取得监听端口时清除旧监听错误，避免回环接口成功掩盖外网端口占用失败
-			if (!t->address.is_loopback() && m_session.listen_port() != 0) {
+			// 仅按 (协议族, socket_type) 清除对应通道的监听错误，避免回环成功或另一协议族/传输协议成功抹除真实端口冲突
+			if (!t->address.is_loopback()) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_error.clear();
+				m_network.listen_errors.erase({t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
 			}
 			out.push_back(alert_of(AlertKind::ListenSucceeded, *a, std::string()));
 		} else if (lt::alert_cast<lt::socks5_alert>(a)) {
@@ -673,10 +683,14 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			// 握手被拒（版本不对、要认证、认证方式不支持）后不再重试
 			std::lock_guard<std::mutex> net(m_network_mutex);
 			m_network.proxy_error = a->message();
-		} else if (lt::alert_cast<lt::listen_failed_alert>(a)) {
-			{
+		} else if (auto* t = lt::alert_cast<lt::listen_failed_alert>(a)) {
+			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按协议族与传输类型独立记录
+			bool const no_ipv6_stack = t->address.is_v6()
+				&& (t->error == boost::system::errc::address_family_not_supported
+					|| t->error == boost::system::errc::address_not_available);
+			if (!no_ipv6_stack) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_error = a->message();
+				m_network.listen_errors[{t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
 			}
 			out.push_back(alert_of(AlertKind::ListenFailed, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::portmap_alert>(a)) {
@@ -737,13 +751,25 @@ bool hide_file(rust::Str path) {
 	if (needed <= 0) return false;
 	std::wstring wide(static_cast<std::size_t>(needed), L'\0');
 	if (MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wide.data(), needed) <= 0) return false;
-	// 超过 MAX_PATH 时规范化并补充长路径扩展前缀（\\?\ 或 \\?\UNC\）
+	// 超过 MAX_PATH 时先经 GetFullPathNameW 规范化（消除 /、.、.. 与重复分隔符），再补充长路径扩展前缀（\\?\ 或 \\?\UNC\）
 	if (wide.size() >= MAX_PATH && wide.rfind(L"\\\\?\\", 0) != 0) {
-		std::replace(wide.begin(), wide.end(), L'/', L'\\');
-		if (wide.rfind(L"\\\\", 0) == 0) {
-			wide = L"\\\\?\\UNC\\" + wide.substr(2);
+		DWORD const full_len = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+		if (full_len > 0) {
+			std::wstring normalized(static_cast<std::size_t>(full_len), L'\0');
+			DWORD const written = GetFullPathNameW(wide.c_str(), full_len, normalized.data(), nullptr);
+			if (written > 0 && written < full_len) {
+				normalized.resize(written);
+				wide = std::move(normalized);
+			}
 		} else {
-			wide = L"\\\\?\\" + wide;
+			std::replace(wide.begin(), wide.end(), L'/', L'\\');
+		}
+		if (wide.rfind(L"\\\\?\\", 0) != 0) {
+			if (wide.rfind(L"\\\\", 0) == 0) {
+				wide = L"\\\\?\\UNC\\" + wide.substr(2);
+			} else {
+				wide = L"\\\\?\\" + wide;
+			}
 		}
 	}
 	DWORD const attrs = GetFileAttributesW(wide.c_str());

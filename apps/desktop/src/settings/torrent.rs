@@ -191,7 +191,7 @@ impl SettingsView {
         let parsed = match solen_app::parse_dht_bootstrap_text(&raw) {
             Ok(nodes) => nodes,
             Err(why) => {
-                self.dht_nodes_error = Some(why);
+                self.dht_nodes_error = Some(crate::i18n::dht_bootstrap_error(&why));
                 cx.notify();
                 return;
             }
@@ -246,17 +246,17 @@ impl SettingsView {
                 "目前使用 BT 代理，不監聽外部連入連接埠；切回直接連線後使用此處連接埠",
                 "Listening is disabled while a BT proxy is active. This port is used on direct connections."
             ))
-        } else if let Some(port) = live_port {
-            widgets::caption(tr_format!(
-                "当前正在监听端口 {port}",
-                "目前正在監聽連接埠 {port}",
-                "Currently listening on port {port}"
-            ))
         } else if let Some(err) = live_error {
             widgets::error_text(tr_format!(
                 "监听失败：{err}",
                 "監聽失敗：{err}",
                 "Listen failed · {err}"
+            ))
+        } else if let Some(port) = live_port {
+            widgets::caption(tr_format!(
+                "当前正在监听端口 {port}",
+                "目前正在監聽連接埠 {port}",
+                "Currently listening on port {port}"
             ))
         } else if let Some(port) = self.torrent_port {
             widgets::caption(tr_format!(

@@ -1312,7 +1312,7 @@ fn public_tracker_cache_bt_settings_and_reannounce_work_end_to_end() {
         // 自定义 DHT 引导节点校验与持久化
         assert!(matches!(
             service.set_dht_bootstrap_nodes(vec!["bad-node".to_owned()]),
-            Err(Error::InvalidInput(_))
+            Err(Error::DhtBootstrap(_))
         ));
         service
             .set_dht_bootstrap_nodes(vec![

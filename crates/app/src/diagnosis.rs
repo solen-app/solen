@@ -152,6 +152,15 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
                 CheckLevel::Bad,
                 diagnostic!("BT 代理 {address} 可用，但 DHT 引导节点的地址需要重新解析，请重启 Solen", "BT 代理 {address} 可用，但 DHT 引導節點的位址需要重新解析，請重新啟動 Solen", "BT proxy {address} works. Restart Solen to resolve the DHT bootstrap nodes again."),
             ),
+            ProxyCheck::Silent(why) if why == crate::netcheck::PROXY_SILENT => check(
+                CheckItem::Listen,
+                CheckLevel::Bad,
+                diagnostic!(
+                    "BT 代理 {address} 未转发 UDP（DHT 引导节点无响应），当前仅走 HTTP / TCP（已关闭出站 uTP）",
+                    "BT 代理 {address} 未轉送 UDP（DHT 引導節點無回應），目前僅走 HTTP / TCP（已關閉連出 uTP）",
+                    "BT proxy {address} did not forward UDP (no reply from DHT bootstrap nodes). Using HTTP / TCP only (outgoing uTP disabled)."
+                ),
+            ),
             ProxyCheck::Silent(why) => check(
                 CheckItem::Listen,
                 CheckLevel::Bad,
@@ -775,5 +784,21 @@ mod tests {
                 .get(crate::Language::English)
                 .contains("HTTP / TCP")
         );
+
+        // PROXY_SILENT 在三语下均输出纯净对应语言，不重复拼接或夹带简体中文
+        let mut facts = healthy();
+        facts.proxy = Some(ProxyFact {
+            address: "socks5://127.0.0.1:1080".into(),
+            check: ProxyCheck::Silent(crate::netcheck::PROXY_SILENT.to_owned()),
+            error: String::new(),
+        });
+        let silent_listen = checks(&facts)
+            .into_iter()
+            .find(|c| c.item == CheckItem::Listen)
+            .unwrap();
+        let hans = silent_listen.text.get(crate::Language::Hans);
+        assert_eq!(hans.matches("HTTP / TCP").count(), 1, "{hans}");
+        let en = silent_listen.text.get(crate::Language::English);
+        assert!(en.contains("HTTP / TCP") && en.is_ascii(), "{en}");
     }
 }

@@ -192,9 +192,24 @@ pub enum Theme {
     BloodMoon,
 }
 
+/// 自定义 DHT 引导节点格式错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DhtBootstrapError {
+    #[error("DHT 引导节点格式应为「主机:端口」：{0}")]
+    Format(String),
+    #[error("DHT 引导节点 IPv6 地址无效：{0}")]
+    Ipv6(String),
+    #[error("DHT 引导节点主机无效：{0}")]
+    Host(String),
+    #[error("DHT 引导节点端口应在 1 到 65535 之间：{0}")]
+    Port(String),
+}
+
 /// 解析与校验自定义 DHT 引导节点列表：每项须为 `主机:端口`（IPv6 为 `[地址]:端口`），端口在 `1..=65535`，
-/// 自动去首尾空白与去重；任一项格式无效或主机含非法字符时返回错误说明。
-pub fn normalize_dht_bootstrap_nodes<S: AsRef<str>>(nodes: &[S]) -> Result<Vec<String>, String> {
+/// 自动去首尾空白与去重；任一项格式无效或主机含非法字符时返回 [`DhtBootstrapError`]。
+pub fn normalize_dht_bootstrap_nodes<S: AsRef<str>>(
+    nodes: &[S],
+) -> Result<Vec<String>, DhtBootstrapError> {
     let mut out = Vec::new();
     for raw in nodes {
         let entry = raw.as_ref().trim();
@@ -215,7 +230,7 @@ pub fn normalize_dht_bootstrap_nodes<S: AsRef<str>>(nodes: &[S]) -> Result<Vec<S
 }
 
 /// 从多行或逗号分隔文本解析自定义 DHT 引导节点列表。
-pub fn parse_dht_bootstrap_text(text: &str) -> Result<Vec<String>, String> {
+pub fn parse_dht_bootstrap_text(text: &str) -> Result<Vec<String>, DhtBootstrapError> {
     let raw: Vec<&str> = text
         .split(['\n', '\r', ',', '，', ';', '；'])
         .map(str::trim)
@@ -225,27 +240,27 @@ pub fn parse_dht_bootstrap_text(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// 解析单个 DHT 引导节点（`主机:端口` 或 `[IPv6]:端口`），返回 `(host, port)`。
-pub fn parse_dht_bootstrap_node(entry: &str) -> Result<(String, u16), String> {
+pub fn parse_dht_bootstrap_node(entry: &str) -> Result<(String, u16), DhtBootstrapError> {
     let entry = entry.trim();
     let (host, port_str) = if let Some(rest) = entry.strip_prefix('[') {
         let (host, tail) = rest
             .split_once("]:")
-            .ok_or_else(|| format!("DHT 引导节点格式应为「主机:端口」：{entry}"))?;
+            .ok_or_else(|| DhtBootstrapError::Format(entry.to_owned()))?;
         if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(format!("DHT 引导节点 IPv6 地址无效：{entry}"));
+            return Err(DhtBootstrapError::Ipv6(entry.to_owned()));
         }
         (host, tail)
     } else {
         let (host, port) = entry
             .rsplit_once(':')
-            .ok_or_else(|| format!("DHT 引导节点格式应为「主机:端口」：{entry}"))?;
+            .ok_or_else(|| DhtBootstrapError::Format(entry.to_owned()))?;
         if host.is_empty()
             || host.contains(':')
             || !host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         {
-            return Err(format!("DHT 引导节点主机无效：{entry}"));
+            return Err(DhtBootstrapError::Host(entry.to_owned()));
         }
         (host, port)
     };
@@ -253,7 +268,7 @@ pub fn parse_dht_bootstrap_node(entry: &str) -> Result<(String, u16), String> {
         .parse()
         .ok()
         .filter(|&p| p > 0)
-        .ok_or_else(|| format!("DHT 引导节点端口应在 1 到 65535 之间：{entry}"))?;
+        .ok_or_else(|| DhtBootstrapError::Port(entry.to_owned()))?;
     Ok((host.to_ascii_lowercase(), port))
 }
 

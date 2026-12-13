@@ -74,6 +74,8 @@ pub enum Error {
     #[error("BT 监听端口 {0} 已被其他程序占用，请更换端口")]
     TorrentPortInUse(u16),
     #[error(transparent)]
+    DhtBootstrap(#[from] crate::settings::DhtBootstrapError),
+    #[error(transparent)]
     Repository(#[from] RepositoryError),
     #[error("参数不合要求：{0}")]
     Intake(#[from] crate::intake::InputError),

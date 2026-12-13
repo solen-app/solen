@@ -54,9 +54,8 @@ impl Setting {
                 Err(Error::TorrentPort(*port))
             }
             Setting::DhtBootstrapNodes(nodes) => {
-                crate::settings::normalize_dht_bootstrap_nodes(nodes)
-                    .map(drop)
-                    .map_err(Error::InvalidInput)
+                crate::settings::normalize_dht_bootstrap_nodes(nodes)?;
+                Ok(())
             }
             Setting::WebPages(pages) if !Settings::WEB_PAGES.contains(pages) => {
                 Err(Error::WebPages(*pages))
@@ -81,8 +80,7 @@ impl Setting {
             Setting::TorrentProxy(proxy) => store::set_torrent_proxy(tx, proxy.as_ref()),
             Setting::TorrentPort(port) => store::set_torrent_port(tx, *port),
             Setting::DhtBootstrapNodes(nodes) => {
-                let normalized = crate::settings::normalize_dht_bootstrap_nodes(nodes)
-                    .map_err(Error::InvalidInput)?;
+                let normalized = crate::settings::normalize_dht_bootstrap_nodes(nodes)?;
                 store::set_dht_bootstrap_nodes(tx, &normalized)
             }
             Setting::WebPreference(preference) => store::set_web_preference(tx, *preference),
@@ -120,8 +118,7 @@ impl Shared {
                     *slot = Some(crate::torrent::pick_random_port());
                 }
                 Setting::DhtBootstrapNodes(nodes) => {
-                    *nodes = crate::settings::normalize_dht_bootstrap_nodes(nodes)
-                        .map_err(Error::InvalidInput)?;
+                    *nodes = crate::settings::normalize_dht_bootstrap_nodes(nodes)?;
                 }
                 _ => {}
             }

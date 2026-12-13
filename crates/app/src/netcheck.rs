@@ -527,6 +527,16 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
                     proxy.address
                 ),
             ),
+            (Some(PROXY_SILENT), _, _) => check(
+                NetItem::Proxy,
+                CheckLevel::Bad,
+                diagnostic!(
+                    "BT 代理 {} 未能转发 UDP（DHT 引导节点无响应），当前仅走 HTTP / TCP（已自动关闭出站 uTP），请更换节点或在代理中开启 UDP",
+                    "BT 代理 {} 未能轉送 UDP（DHT 引導節點無回應），目前僅走 HTTP / TCP（已自動關閉連出 uTP），請更換節點或在代理伺服器中啟用 UDP",
+                    "BT proxy {} did not forward UDP (no reply from DHT bootstrap nodes). Using HTTP / TCP only (outgoing uTP disabled). Switch nodes or enable UDP on the proxy.",
+                    proxy.address
+                ),
+            ),
             (Some(why), _, _) => check(
                 NetItem::Proxy,
                 CheckLevel::Bad,
@@ -1596,5 +1606,51 @@ mod tests {
             probe_proxy(&unreachable, &[("127.0.0.1".to_owned(), answering.port())]).await,
             (ProxyCheck::Unreachable(why), _) if why.contains("无法连接代理")
         ));
+    }
+
+    #[test]
+    fn proxy_silent_report_is_trilingual_without_contradiction() {
+        let measured = Measured {
+            dht: Dht {
+                bootstrap: Ratio {
+                    asked: 4,
+                    replied: 0,
+                },
+                ..Dht::default()
+            },
+            trackers: Ok(Ratio {
+                asked: 2,
+                replied: 0,
+            }),
+            ipv6: None,
+            proxy: Some(Proxied {
+                address: "socks5://127.0.0.1:7897".into(),
+                check: ProxyCheck::Silent(PROXY_SILENT.to_owned()),
+                dht: Some(Dht {
+                    bootstrap: Ratio {
+                        asked: 4,
+                        replied: 0,
+                    },
+                    ..Dht::default()
+                }),
+            }),
+            session: None,
+        };
+        let reported = report(&measured);
+        let proxy_check = reported
+            .checks
+            .iter()
+            .find(|c| c.item == NetItem::Proxy)
+            .unwrap();
+        let hans = proxy_check.text.get(crate::Language::Hans);
+        assert!(
+            hans.contains("HTTP / TCP") && !hans.contains("不可用"),
+            "{hans}"
+        );
+        let en = proxy_check.text.get(crate::Language::English);
+        assert!(
+            en.contains("HTTP / TCP") && !en.contains("unavailable") && en.is_ascii(),
+            "{en}"
+        );
     }
 }

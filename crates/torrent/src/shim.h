@@ -53,7 +53,7 @@ public:
 	void set_listen_interfaces(rust::Str interfaces) const;
 	void set_dht_bootstrap_nodes(rust::Str nodes) const;
 	void set_outgoing_utp(bool enabled) const;
-	void force_reannounce(rust::Str id) const;
+	void force_reannounce(rust::Str id, bool announce_dht_lsd) const;
 	void set_proxy(SocksProxy const& proxy) const;
 	void reconnect_proxy(SocksProxy const& proxy) const;
 	NetworkStatus network() const;
@@ -120,7 +120,8 @@ private:
 
 	// 取事件时记下的网络状况（见 network()）
 	struct Network {
-		std::string listen_error;
+		// 按 (是否 IPv6, socket_type) 记录各监听通道的最近失败原因，避免双栈或 TCP/uTP 之间互相抹除
+		std::map<std::pair<bool, std::uint8_t>, std::string> listen_errors;
 		std::uint16_t upnp_port = 0;
 		std::string upnp_error;
 		std::uint16_t natpmp_port = 0;

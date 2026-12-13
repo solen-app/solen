@@ -2529,18 +2529,32 @@ pub fn torrent_session(tx: &Transaction<'_>) -> Result<SessionState, Error> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let dht = dht.unwrap_or_default();
+    let dht_populated = !dht.is_empty();
     Ok(SessionState {
         port: port.filter(|port| Settings::TORRENT_PORT.contains(port)),
-        dht: dht.unwrap_or_default(),
+        dht,
+        dht_populated,
     })
 }
 
-/// 记下关闭时的 BT 会话状态；没有端口（[`SessionState::port`] 为 None）时存着的端口照旧。
+/// 记下关闭时的 BT 会话状态；没有端口（[`SessionState::port`] 为 None）时存着的端口照旧；
+/// 若本次 DHT 路由表无有效节点（`dht_populated == false`），仅在存储里尚无旧 DHT 数据时写入，绝不覆盖已有的非空 DHT 缓存。
 pub fn set_torrent_session(tx: &Transaction<'_>, state: &SessionState) -> Result<(), Error> {
-    tx.execute(
-        "UPDATE settings SET torrent_port = COALESCE(?1, torrent_port), torrent_dht = ?2 WHERE id = 1",
-        params![state.port, state.dht],
-    )?;
+    let dht = (!state.dht.is_empty()).then_some(state.dht.as_slice());
+    if state.dht_populated {
+        tx.execute(
+            "UPDATE settings SET torrent_port = COALESCE(?1, torrent_port), torrent_dht = COALESCE(?2, torrent_dht) WHERE id = 1",
+            params![state.port, dht],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE settings SET torrent_port = COALESCE(?1, torrent_port), \
+             torrent_dht = CASE WHEN torrent_dht IS NULL OR length(torrent_dht) = 0 THEN ?2 ELSE torrent_dht END \
+             WHERE id = 1",
+            params![state.port, dht],
+        )?;
+    }
     Ok(())
 }
 
@@ -5088,6 +5102,7 @@ mod tests {
             &SessionState {
                 port: Some(51413),
                 dht: b"dht".to_vec(),
+                dht_populated: true,
             },
         )
         .unwrap();
@@ -5099,11 +5114,27 @@ mod tests {
             &SessionState {
                 port: None,
                 dht: b"later".to_vec(),
+                dht_populated: true,
             },
         )
         .unwrap();
         let kept = torrent_session(&tx).unwrap();
         assert_eq!((kept.port, kept.dht), (Some(51413), b"later".to_vec()));
+        // 0 节点关闭时即使 bencode 字典非空（dht_populated == false），也不覆盖已有的非空 DHT 缓存
+        set_torrent_session(
+            &tx,
+            &SessionState {
+                port: None,
+                dht: b"empty-routing-table".to_vec(),
+                dht_populated: false,
+            },
+        )
+        .unwrap();
+        let preserved = torrent_session(&tx).unwrap();
+        assert_eq!(
+            (preserved.port, preserved.dht),
+            (Some(51413), b"later".to_vec())
+        );
         // BT 代理：存进去读得回；存储里认不出的报为损坏，不带出原文（可能有密码）
         let socks = Url::parse("socks5://me:secret@127.0.0.1:1080").unwrap();
         set_torrent_proxy(&tx, Some(&socks)).unwrap();

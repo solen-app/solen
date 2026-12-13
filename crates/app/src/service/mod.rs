@@ -1711,11 +1711,8 @@ async fn persist_dht_loop(shared: Weak<Shared>) {
         let Some(engine) = shared.bt.existing() else {
             return;
         };
-        // 先请求刷新统计以便准确判断 DHT 节点数，再导出状态落库（不持 store 锁调 FFI）
-        engine.request_stats();
-        if let Ok((bytes, _nodes)) = engine.dht_state()
-            && !bytes.is_empty()
-        {
+        // 等待统计刷新且仅在 DHT 路由表节点数大于 0 时落库，避免离线/无 UDP 代理时以空表覆盖已有缓存
+        if let Ok(Some(bytes)) = engine.snapshot_dht_if_populated().await {
             let _saved = shared.write(|tx| store::set_torrent_dht(tx, &bytes));
         }
     }
@@ -2207,6 +2204,7 @@ impl Shared {
         };
         let udp_trackers = async {
             use crate::language::diagnostic;
+            let mut fetch_timed_out = false;
             // 遇 Idle 时主动先拉取公共 tracker 列表（带下载代理 + BT 代理回退）再测 UDP tracker；若已在 Fetching 则短暂等待
             let state = match self.bt.public() {
                 PublicTrackers::Idle => {
@@ -2236,9 +2234,10 @@ impl Shared {
                                 {
                                     Ok(Ok(outcome)) => self.apply_public_outcome(outcome).await,
                                     Ok(Err(why)) => PublicTrackers::Failed(why),
-                                    Err(_) => PublicTrackers::Failed(
-                                        "拉取公共 tracker 列表超时".to_owned(),
-                                    ),
+                                    Err(_) => {
+                                        fetch_timed_out = true;
+                                        PublicTrackers::Idle
+                                    }
                                 }
                             }
                             Err(error) => {
@@ -2258,30 +2257,38 @@ impl Shared {
                 }
                 other => other,
             };
-            match state {
-                PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list)
-                    .await
-                    .map_err(|why| diagnostic!("{why}", "{why}", "{why}")),
-                PublicTrackers::Off => Err(diagnostic!(
-                    "未启用公共 tracker",
-                    "未啟用公共 tracker",
-                    "Public trackers are disabled"
-                )),
-                PublicTrackers::Idle => Err(diagnostic!(
-                    "尚未获取公共 tracker 列表",
-                    "尚未取得公共 tracker 清單",
-                    "The public tracker list has not been fetched yet"
-                )),
-                PublicTrackers::Fetching => Err(diagnostic!(
-                    "正在获取公共 tracker 列表",
-                    "正在取得公共 tracker 清單",
-                    "Fetching the public tracker list"
-                )),
-                PublicTrackers::Failed(why) => Err(diagnostic!(
-                    "公共 tracker 列表获取失败（{why}）",
-                    "無法取得公共 tracker 清單（{why}）",
-                    "Could not fetch the public tracker list ({why})"
-                )),
+            if fetch_timed_out {
+                Err(diagnostic!(
+                    "拉取公共 tracker 列表超时",
+                    "取得公共 tracker 清單逾時",
+                    "Timed out fetching the public tracker list"
+                ))
+            } else {
+                match state {
+                    PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list)
+                        .await
+                        .map_err(|why| diagnostic!("{why}", "{why}", "{why}")),
+                    PublicTrackers::Off => Err(diagnostic!(
+                        "未启用公共 tracker",
+                        "未啟用公共 tracker",
+                        "Public trackers are disabled"
+                    )),
+                    PublicTrackers::Idle => Err(diagnostic!(
+                        "尚未获取公共 tracker 列表",
+                        "尚未取得公共 tracker 清單",
+                        "The public tracker list has not been fetched yet"
+                    )),
+                    PublicTrackers::Fetching => Err(diagnostic!(
+                        "正在获取公共 tracker 列表",
+                        "正在取得公共 tracker 清單",
+                        "Fetching the public tracker list"
+                    )),
+                    PublicTrackers::Failed(why) => Err(diagnostic!(
+                        "公共 tracker 列表获取失败（{why}）",
+                        "無法取得公共 tracker 清單（{why}）",
+                        "Could not fetch the public tracker list ({why})"
+                    )),
+                }
             }
         };
         let proxy_url = self.bt.proxy_url();

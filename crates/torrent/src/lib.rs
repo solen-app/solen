@@ -299,7 +299,7 @@ mod ffi {
         fn set_listen_interfaces(self: &Session, interfaces: &str);
         fn set_dht_bootstrap_nodes(self: &Session, nodes: &str);
         fn set_outgoing_utp(self: &Session, enabled: bool);
-        fn force_reannounce(self: &Session, id: &str) -> Result<()>;
+        fn force_reannounce(self: &Session, id: &str, announce_dht_lsd: bool) -> Result<()>;
         fn set_proxy(self: &Session, proxy: &SocksProxy);
         fn reconnect_proxy(self: &Session, proxy: &SocksProxy);
         fn network(self: &Session) -> NetworkStatus;
@@ -527,10 +527,12 @@ impl Session {
         self.inner().set_outgoing_utp(enabled);
     }
 
-    /// 向 tracker 重新通告（严格遵守 tracker 的 `min_interval`，不传 `ignore_min_interval`）；对确认非私有种子或无
-    /// tracker 的磁力链接同步触发 DHT 与本地发现通告。没有这个种子时报错。
-    pub fn force_reannounce(&self, id: &TorrentId) -> Result<(), Error> {
-        Ok(self.inner().force_reannounce(id.as_str())?)
+    /// 向 tracker 重新通告（严格遵守 tracker 的 `min_interval`，不传 `ignore_min_interval`）；当 `announce_dht_lsd` 为真
+    /// 且种子确认非私有（或无自带 tracker 的磁力链接）时同步触发 DHT 与本地发现通告。没有这个种子时报错。
+    pub fn force_reannounce(&self, id: &TorrentId, announce_dht_lsd: bool) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .force_reannounce(id.as_str(), announce_dht_lsd)?)
     }
 
     /// 改经的代理（见 [`SocksProxy`]；`host` 为空时改回直连）：libtorrent 随即重开监听，之后的连接照它，已连着的不断；
