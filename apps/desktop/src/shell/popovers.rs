@@ -264,11 +264,17 @@ impl Shell {
                 .w(px(340.))
                 .into_any_element()
             }
-            Popover::MultiSpeed => self
-                .render_speed_card(
+            Popover::MultiSpeed => {
+                let current = self.speed_popover.as_ref().and_then(|state| {
+                    state
+                        .limited
+                        .then(|| SpeedUnit::parse(&state.input.read(cx).value(), state.unit))
+                        .flatten()
+                });
+                self.render_speed_card(
                     tr!("批量限速", "批次限速", "Set speed limit"),
                     false,
-                    None,
+                    current,
                     now,
                     cx,
                 )
@@ -276,7 +282,8 @@ impl Shell {
                 .bottom(px(96.))
                 .right(px(layout.margin()))
                 .w(px(340.))
-                .into_any_element(),
+                .into_any_element()
+            }
             Popover::Concurrency => self
                 .render_concurrency_card(cx)
                 .absolute()
@@ -343,7 +350,7 @@ impl Shell {
                     tr!(
                         "直播已占满限速，其他任务接近停止",
                         "直播已佔滿限速，其他任務接近停止",
-                        "Live streams use the full cap; other tasks nearly paused"
+                        "Live streams use the full limit; other tasks nearly paused"
                     )
                     .to_owned()
                 } else {
@@ -591,7 +598,7 @@ impl Shell {
                     })),
                 )
             })
-            .when(summary.failed > 0, |card| {
+            .when(summary.failed_retryable > 0, |card| {
                 card.child(
                     Button::new(
                         "multi-more-retry",
@@ -599,7 +606,7 @@ impl Shell {
                             "重试失败项 · {}",
                             "重試失敗項 · {}",
                             "Retry failed · {}",
-                            summary.failed
+                            summary.failed_retryable
                         ),
                         Kind::Text,
                     )
@@ -612,15 +619,11 @@ impl Shell {
             })
             .when(summary.limitable > 0, |card| {
                 card.child(
-                    Button::new(
-                        "multi-more-limit",
-                        tr!("限速", "限速", "Speed limit"),
-                        Kind::Text,
-                    )
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_multi_speed_popover(window, cx);
-                    })),
+                    Button::new("multi-more-limit", tr!("限速", "限速", "Limit"), Kind::Text)
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_multi_speed_popover(window, cx);
+                        })),
                 )
             })
     }

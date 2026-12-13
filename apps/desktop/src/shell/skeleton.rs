@@ -839,7 +839,7 @@ impl Shell {
                         .w(px(64.))
                         .flex_none()
                         .text_color(theme::ink_3())
-                        .child("SHA-256"),
+                        .child(tr!("校验", "驗證", "Checksum")),
                 )
                 .child(div().text_color(theme::ink_2()).child(tr_format!(
                     "校验中 {pct}%",
@@ -860,12 +860,7 @@ impl Shell {
             .as_ref()
             .map(|input| input.read(cx).value().trim().to_owned())
             .unwrap_or_default();
-        let effective = if !typed.is_empty() {
-            typed.as_str()
-        } else {
-            row.task.expected_checksum.as_deref().unwrap_or("")
-        };
-        let verdict_el = match solen_app::compare_checksum(checksums, effective) {
+        let verdict_el = match solen_app::compare_checksum(checksums, typed.as_str()) {
             ChecksumMatch::Empty => None,
             ChecksumMatch::Matched(_) => Some(
                 div()

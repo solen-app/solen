@@ -71,6 +71,10 @@ impl SpeedLimit {
             return;
         }
         self.transferred.fetch_add(bytes as u64, Ordering::Relaxed);
+        // 在读取 rate 与计算等待前先注册并 enable Notify，避免与 SpeedLimit::set 的 notify_waiters 产生丢失唤醒竞态
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 {
             return;
@@ -88,10 +92,33 @@ impl SpeedLimit {
         if wait.is_zero() {
             return;
         }
-        let notified = self.changed.notified();
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = notified => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relaxing_speed_limit_wakes_blocked_admit_promptly() {
+        let limit = SpeedLimit::new(NonZeroU64::new(100));
+        // 第一次申请消耗 1000B，使下一次 admit 预计需要等待 10s
+        limit.admit(1000).await;
+        let waiting = Arc::clone(&limit);
+        let handle = tokio::spawn(async move {
+            waiting.admit(100).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let started = Instant::now();
+        limit.set(None);
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("取消限速后应立即唤醒等待者")
+            .expect("任务不应 panic");
+        assert!(started.elapsed() < Duration::from_millis(300));
     }
 }

@@ -28,6 +28,8 @@ pub(super) struct SpeedManager {
     plugin_global: Arc<SpeedLimit>,
     /// 活跃中的插件 `download` 个数。
     plugin_active: AtomicUsize,
+    /// 活跃中的走自有引擎（`Route::Own`）的网页视频下载个数。
+    core_web_active: AtomicUsize,
     /// 非直播核心任务累计收到的字节数（供 1 秒采样算实际吞吐）。
     core_bytes: AtomicU64,
     /// 各 BT 下载任务最新下载速度（字节每秒）。
@@ -43,6 +45,7 @@ impl SpeedManager {
         Self {
             plugin_global: SpeedLimit::new(None),
             plugin_active: AtomicUsize::new(0),
+            core_web_active: AtomicUsize::new(0),
             core_bytes: AtomicU64::new(0),
             bt_rates: Mutex::new(HashMap::new()),
             live_rates: Mutex::new(HashMap::new()),
@@ -96,8 +99,24 @@ impl SpeedManager {
         lock(&self.live_rates).values().copied().sum()
     }
 
+    pub(super) fn is_live_active(&self, id: TaskId) -> bool {
+        lock(&self.live_rates).contains_key(&id)
+    }
+
     pub(super) fn plugin_global(&self) -> Arc<SpeedLimit> {
         self.plugin_global.clone()
+    }
+
+    pub(super) fn enter_core_web(self: &Arc<Self>) -> CoreWebGuard {
+        self.core_web_active.fetch_add(1, Ordering::Relaxed);
+        self.notify();
+        CoreWebGuard {
+            manager: self.clone(),
+        }
+    }
+
+    pub(super) fn core_web_active(&self) -> bool {
+        self.core_web_active.load(Ordering::Relaxed) > 0
     }
 
     pub(super) fn plugin_transferred(&self) -> u64 {
@@ -168,6 +187,18 @@ impl PluginRelay {
 impl Drop for PluginRelay {
     fn drop(&mut self) {
         self.manager.plugin_active.fetch_sub(1, Ordering::Relaxed);
+        self.manager.notify();
+    }
+}
+
+/// 网页视频经由自有核心引擎（`Route::Own`）下载的活跃计数守卫。
+pub(super) struct CoreWebGuard {
+    manager: Arc<SpeedManager>,
+}
+
+impl Drop for CoreWebGuard {
+    fn drop(&mut self) {
+        self.manager.core_web_active.fetch_sub(1, Ordering::Relaxed);
         self.manager.notify();
     }
 }

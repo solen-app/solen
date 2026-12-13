@@ -225,8 +225,18 @@ pub struct Reorder {
 #[serde(deny_unknown_fields)]
 pub struct SetSpeedLimit {
     pub id: i64,
-    /// 字节每秒；null 为不限
+    /// 字节每秒；null 为不限（必填字段，不能省略）
+    #[serde(deserialize_with = "deserialize_required_nullable_u64")]
     pub limit: Option<NonZeroU64>,
+}
+
+fn deserialize_required_nullable_u64<'de, D>(
+    deserializer: D,
+) -> Result<Option<NonZeroU64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<NonZeroU64>::deserialize(deserializer)
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,6 +478,27 @@ pub struct SetPluginSetting {
     pub id: String,
     pub key: String,
     pub value: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_speed_limit_requires_explicit_limit_field() {
+        let missing = serde_json::from_str::<SetSpeedLimit>(r#"{"id": 1}"#);
+        assert!(missing.is_err());
+
+        let cleared: SetSpeedLimit =
+            serde_json::from_str(r#"{"id": 1, "limit": null}"#).expect("null 表示解除限速");
+        assert_eq!(cleared.id, 1);
+        assert_eq!(cleared.limit, None);
+
+        let capped: SetSpeedLimit =
+            serde_json::from_str(r#"{"id": 2, "limit": 5000000}"#).expect("正数限速");
+        assert_eq!(capped.id, 2);
+        assert_eq!(capped.limit, NonZeroU64::new(5_000_000));
+    }
 }
 
 #[derive(Debug, Deserialize)]

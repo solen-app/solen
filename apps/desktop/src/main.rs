@@ -143,8 +143,8 @@ fn arguments(given: impl Iterator<Item = OsString>) -> Result<Arguments, String>
     Ok(arguments)
 }
 
-// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏插件图标（只嵌用到的，不引入整套全量目录）。
-gpui_kit::assets::icon_assets!(ExtraIcons, [Blocks]);
+// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏插件与列表筛选图标（只嵌用到的，不引入整套全量目录）。
+gpui_kit::assets::icon_assets!(ExtraIcons, [Blocks, ListFilter]);
 
 /// 应用的资源源：优先查额外嵌入的图标，再回退到组件库默认图标集。
 struct AppAssets;

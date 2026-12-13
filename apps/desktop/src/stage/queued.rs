@@ -14,8 +14,8 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let max = around.max_concurrent;
     let progress = queued_share(row);
     let size_stat = estimated_size(row)
-        .map(|bytes| stats::bytes(tr!("约多大", "約多大", "Size"), bytes))
-        .unwrap_or_else(|| Stat::new(tr!("约多大", "約多大", "Size"), "—"));
+        .map(|bytes| stats::bytes(tr!("预计大小", "預計大小", "Size"), bytes))
+        .unwrap_or_else(|| Stat::new(tr!("预计大小", "預計大小", "Size"), "—"));
     let speed_stat = Stat::new(tr!("速度", "速度", "Speed"), "—").speed_limit(row.task.speed_limit);
     let source_stat = Stat::text(
         tr!("来源", "來源", "Source"),

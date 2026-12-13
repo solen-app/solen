@@ -257,6 +257,16 @@ fn queue_concurrency_reorder_start_now_and_auto_drain() {
     assert_eq!(service.task(t1.id).unwrap().status, Status::Done);
     assert_eq!(service.task(t3.id).unwrap().status, Status::Done);
 
+    // 校验 reorder 对不存在与已完成任务明确报错
+    assert!(matches!(
+        service.move_in_queue(solen_app::TaskId(999_999), None),
+        Err(solen_app::Error::NotFound(_))
+    ));
+    assert!(matches!(
+        service.move_in_queue(t1.id, None),
+        Err(solen_app::Error::InvalidInput(_))
+    ));
+
     drop(service);
     let _ = std::fs::remove_dir_all(&dir);
 }

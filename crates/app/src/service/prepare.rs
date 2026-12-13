@@ -1917,9 +1917,29 @@ impl Shared {
         let task = store::get(&tx, id)?.expect("同一事务里刚定下的行读得到");
         if queued {
             self.commit(tx, applied)?;
+            // 仍在 store 锁内摘除本轮 Prepare 登记并清空准备阶段，避免与并发的 drain_queue / pause / start_now 竞态
+            let retired = {
+                let mut running = lock(&self.running);
+                if running
+                    .get(&id)
+                    .is_some_and(|r| r.serial == flow.guard.serial)
+                {
+                    running.remove(&id)
+                } else {
+                    None
+                }
+            };
+            drop(retired);
+            self.events.send(Event::Stage { id, stage: None });
             self.events.send(Event::Changed {
                 task: Box::new(task.clone()),
             });
+            // 提交瞬间若被用户取消（暂停），在同一锁内立刻落为 Paused，防止暂停丢失
+            if flow.cancel.is_cancelled() {
+                let ending = Ending::of(Status::Paused);
+                let saved = self.save_in(&mut store, id, &ending);
+                self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+            }
             return Ok(task);
         }
         let job = self.launch(&tx, &task, false)?;

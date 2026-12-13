@@ -56,7 +56,8 @@ impl Shell {
     pub(super) fn key_context(&self) -> &'static str {
         if self.question.is_some() {
             LEAVING
-        } else if self.overlay.is_some() || self.editing_headers.is_some() {
+        } else if self.overlay.is_some() || self.popover.is_some() || self.editing_headers.is_some()
+        {
             SHELL
         } else {
             SHELL_AND_TASKS
@@ -84,32 +85,44 @@ impl Shell {
         {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.viewing = false;
         self.search_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
-    pub(super) fn select_all_key(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        if self.question.is_some() || self.overlay.is_some() {
+    pub(super) fn select_all_key(
+        &mut self,
+        _: &SelectAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some()
+            || self.overlay.is_some()
+            || self.popover.is_some()
+            || (super::single_column(window) && self.viewing)
+        {
             return;
         }
         self.list.update(cx, |list, cx| list.select_all_visible(cx));
         cx.notify();
     }
 
-    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多）→ 清搜索 → 取消多选 → 盖着的面板 → 单栏回列表。
+    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多）→ 盖着的面板 → 清搜索 → 取消多选 → 编辑请求头 → 单栏回列表。
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
         } else if self.popover.take().is_some() || self.more.take().is_some() {
             self.speed_popover = None;
+        } else if self.overlay.is_some() {
+            self.dismiss_overlay(window, cx);
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);
         } else if self.list.read(cx).is_multi() {
             self.confirm_multi_remove = false;
             self.list.update(cx, |list, cx| list.clear_multi(cx));
-        } else if self.overlay.is_some() {
-            self.dismiss_overlay(window, cx);
         } else if self.editing_headers.take().is_none() {
             self.viewing = false;
         }
@@ -163,6 +176,9 @@ impl Shell {
         if self.question.is_some() {
             return self.answer_default(window, cx);
         }
+        if self.list.read(cx).is_multi() {
+            return;
+        }
         if super::single_column(window) && !self.viewing {
             self.viewing = self.selected(cx).is_some();
             return cx.notify();
@@ -171,7 +187,7 @@ impl Shell {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
                 Act::Start { ready, .. } => *ready,
-                Act::ShowPage => true,
+                Act::ShowPage | Act::DuplicateAutoNumber(_) => true,
                 _ => false,
             })
         });
@@ -187,6 +203,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.list.read(cx).is_multi() {
+            return;
+        }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {
             scene
                 .acts

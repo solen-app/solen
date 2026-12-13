@@ -54,12 +54,17 @@ impl Tasks {
         self.stays
     }
 
-    /// 有任务在准备、运行、继续、放弃或从列表移除：退出要等它们。新建与粘贴在途的不算：建成的随即暂停（见
+    /// 有任务在准备、排队、运行、继续、放弃或从列表移除：退出要等它们。新建与粘贴在途的不算：建成的随即暂停（见
     /// [`Tasks::apply`]），赶不上的由服务关闭时停下。
     pub fn busy(&self) -> usize {
         self.rows
             .iter()
-            .filter(|r| matches!(r.task.status, Status::Running | Status::Preparing) || !r.idle())
+            .filter(|r| {
+                matches!(
+                    r.task.status,
+                    Status::Running | Status::Preparing | Status::Queued
+                ) || !r.idle()
+            })
             .count()
     }
 

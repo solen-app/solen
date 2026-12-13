@@ -96,7 +96,7 @@ fn render_stats(
             let limit_el = stat.speed_limit.map(|limit| {
                 let (text, active) = match limit {
                     Some(bps) => (
-                        tr_format!("限 {}", "限 {}", "Cap {}", format::speed_limit(bps.get())),
+                        tr_format!("限 {}", "限 {}", "Limit {}", format::speed_limit(bps.get())),
                         true,
                     ),
                     None => (

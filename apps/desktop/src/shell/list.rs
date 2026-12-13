@@ -148,11 +148,12 @@ impl Render for DragGhost {
     }
 }
 
-/// 列表的一行：组标题（组与里面的任务数）或一个任务。
+/// 列表的一行：组标题（组与里面的任务数）、一个任务，或排队组末尾的拖放区。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Entry {
     Group(Group, usize),
     Task(TaskId, Group),
+    QueueTail,
 }
 
 /// 选中怎么换的。
@@ -265,7 +266,7 @@ impl TaskList {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Task(id, _) => Some(*id),
-                Entry::Group(..) => None,
+                Entry::Group(..) | Entry::QueueTail => None,
             })
             .collect();
         if all.len() >= 2 {
@@ -338,9 +339,12 @@ impl TaskList {
             mods.control
         };
         if toggle {
+            if self.multi.is_empty() && self.selected == Some(id) {
+                return;
+            }
+            let prev_selected = self.selected;
             if self.multi.is_empty()
                 && let Some(prev) = self.selected
-                && prev != id
             {
                 self.multi.push(prev);
             }
@@ -357,6 +361,12 @@ impl TaskList {
                 self.anchor = Some(id);
             }
             cx.emit(ListEvent::SelectionChanged);
+            if !self.is_multi() && self.selected != prev_selected {
+                cx.emit(ListEvent::Selected {
+                    id: self.selected,
+                    by: By::List,
+                });
+            }
             cx.notify();
         } else if mods.shift {
             let visible: Vec<TaskId> = self
@@ -364,7 +374,7 @@ impl TaskList {
                 .iter()
                 .filter_map(|e| match e {
                     Entry::Task(tid, _) => Some(*tid),
-                    Entry::Group(..) => None,
+                    Entry::Group(..) | Entry::QueueTail => None,
                 })
                 .collect();
             let anchor = self.anchor.or(self.selected).unwrap_or(id);
@@ -394,7 +404,7 @@ impl TaskList {
         };
         let task = |entry: &Entry| match entry {
             Entry::Task(id, _) => Some(*id),
-            Entry::Group(..) => None,
+            Entry::Group(..) | Entry::QueueTail => None,
         };
         let next = if down {
             self.entries[at + 1..].iter().find_map(task)
@@ -415,7 +425,7 @@ impl TaskList {
     fn first_task(&self) -> Option<TaskId> {
         self.entries.iter().find_map(|entry| match entry {
             Entry::Task(id, _) => Some(*id),
-            Entry::Group(..) => None,
+            Entry::Group(..) | Entry::QueueTail => None,
         })
     }
 
@@ -551,7 +561,23 @@ impl TaskList {
                 self.render_row(row, group, look, shown, cx)
                     .into_any_element()
             }
+            Entry::QueueTail => self.render_queue_tail(cx).into_any_element(),
         }
+    }
+
+    fn render_queue_tail(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("queue-tail-drop")
+            .h(px(14.))
+            .w_full()
+            .rounded(px(4.))
+            .drag_over::<DraggedQueued>(|style, _, _, _| {
+                style.border_t_2().border_color(theme::accent())
+            })
+            .on_drop(cx.listener(|this, dragged: &DraggedQueued, _, cx| {
+                this.tasks
+                    .update(cx, |tasks, cx| tasks.move_in_queue(dragged.0, None, cx));
+            }))
     }
 
     fn render_row(
@@ -807,6 +833,9 @@ fn arrange_refs(rows: &[&Row]) -> Vec<Entry> {
         }
         entries.push(Entry::Group(group, rows.len()));
         entries.extend(rows.iter().map(|row| Entry::Task(row.task.id, group)));
+        if group == Group::Queued && rows.len() >= 2 {
+            entries.push(Entry::QueueTail);
+        }
     }
     entries
 }

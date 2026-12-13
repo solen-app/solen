@@ -78,7 +78,7 @@ impl Shell {
                             tr_format!(
                                 "{visible_count} 个结果",
                                 "{visible_count} 個結果",
-                                "{visible_count}"
+                                "{visible_count} results"
                             ),
                         ))
                         .child(
@@ -133,7 +133,9 @@ impl Shell {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_popover(Popover::KindFilter, cx);
             }))
-            .when(single && !filter_active, |el| el.child("▾"))
+            .when(single && !filter_active, |el| {
+                el.child(Icon::new(gpui_kit::assets::IconName::ListFilter).size(px(14.)))
+            })
             .when(!single || filter_active, |el| {
                 el.child(format!("{} ▾", kind_filter.label()))
             });

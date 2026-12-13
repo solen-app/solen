@@ -137,9 +137,10 @@ pub struct Shell {
     /// 完成页核对校验值的输入框与已记录信号的比对记录
     checksum_input: Option<(TaskId, Entity<InputState>)>,
     checksum_input_sub: Option<Subscription>,
-    checksum_logged: Option<(TaskId, String)>,
+    checksum_logged: HashMap<TaskId, String>,
     /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
     duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
+    duplicate_input_sub: Option<Subscription>,
     /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
@@ -296,8 +297,9 @@ impl Shell {
             confirm_multi_remove: false,
             checksum_input: None,
             checksum_input_sub: None,
-            checksum_logged: None,
+            checksum_logged: HashMap::new(),
             duplicate_input: None,
+            duplicate_input_sub: None,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
             overlay: None,
@@ -487,6 +489,7 @@ impl Shell {
             self.checksum_input = None;
             self.checksum_input_sub = None;
             self.duplicate_input = None;
+            self.duplicate_input_sub = None;
             return;
         };
         let (done_with_checksum, expected_prefill, dup_offer) = {
@@ -555,10 +558,21 @@ impl Shell {
                     state.set_value(suggested, window, cx);
                     state
                 });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.submit_duplicate_rename(id, cx);
+                        }
+                    },
+                );
                 self.duplicate_input = Some((id, since, input));
+                self.duplicate_input_sub = Some(sub);
             }
         } else {
             self.duplicate_input = None;
+            self.duplicate_input_sub = None;
         }
     }
 
@@ -569,8 +583,8 @@ impl Shell {
         }
         if self
             .checksum_logged
-            .as_ref()
-            .is_some_and(|(tid, val)| *tid == id && val == trimmed)
+            .get(&id)
+            .is_some_and(|val| val == trimmed)
         {
             return;
         }
@@ -596,7 +610,7 @@ impl Shell {
             ChecksumMatch::Empty | ChecksumMatch::Pending(_) | ChecksumMatch::Invalid => None,
         };
         if let Some((level, message)) = signal {
-            self.checksum_logged = Some((id, trimmed.to_owned()));
+            self.checksum_logged.insert(id, trimmed.to_owned());
             self.tasks
                 .update(cx, |tasks, cx| tasks.push_signal(id, level, message, cx));
         }
@@ -758,6 +772,9 @@ impl Shell {
         if self.settings_open() || self.question.is_some() {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
@@ -806,6 +823,9 @@ impl Shell {
         if self.question.is_some() {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
         if let Some(OpenOverlay {
             kind: Overlay::Plugins(view),
             ..

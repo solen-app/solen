@@ -8,7 +8,7 @@ use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Stateful, Styled as _,
     div, point, px,
 };
-use solen_app::{Kind, Status, TaskId};
+use solen_app::{Action, Kind, Situation, Status, TaskId, plan};
 use solen_scene::Mode;
 
 use super::skeleton::Layout;
@@ -24,14 +24,17 @@ use crate::{format, theme};
 /// 多选集合的汇总统计。
 pub(super) struct MultiSummary {
     pub ids: Vec<TaskId>,
-    pub running: usize,
+    pub downloading: usize,
+    pub recording: usize,
+    pub preparing: usize,
     pub queued: usize,
     pub paused: usize,
     pub failed: usize,
     pub done: usize,
     pub waiting: usize,
     pub pausable: usize,
-    pub resumable: usize,
+    pub paused_resumable: usize,
+    pub failed_retryable: usize,
     pub limitable: usize,
     pub total_size: u64,
     pub downloaded: u64,
@@ -40,20 +43,36 @@ pub(super) struct MultiSummary {
     pub overall_mode: Mode,
 }
 
+fn row_plan(row: &Row) -> solen_app::Plan {
+    plan(
+        &row.task,
+        Situation {
+            recording: row.recording(),
+            offered: row.preparation.is_some(),
+            logging_in: row.logging_in(),
+            pages: true,
+            plugin_installable: false,
+        },
+    )
+}
+
 impl Shell {
     pub(super) fn multi_summary(&self, now: Instant, cx: &Context<Self>) -> MultiSummary {
         let ids = self.list.read(cx).multi_selected();
         let tasks = self.tasks.read(cx);
         let mut s = MultiSummary {
             ids: ids.clone(),
-            running: 0,
+            downloading: 0,
+            recording: 0,
+            preparing: 0,
             queued: 0,
             paused: 0,
             failed: 0,
             done: 0,
             waiting: 0,
             pausable: 0,
-            resumable: 0,
+            paused_resumable: 0,
+            failed_retryable: 0,
             limitable: 0,
             total_size: 0,
             downloaded: 0,
@@ -66,26 +85,39 @@ impl Shell {
             let Some(row) = tasks.row(*id) else {
                 continue;
             };
+            let actions = row_plan(row).actions;
+            if actions.contains(&Action::Pause) {
+                s.pausable += 1;
+            }
             match row.task.status {
-                Status::Running | Status::Preparing => {
-                    s.running += 1;
-                    s.pausable += 1;
+                Status::Running => {
+                    if row.recording() {
+                        s.recording += 1;
+                    } else {
+                        s.downloading += 1;
+                    }
                     s.speed += row.rate.bytes_per_second(now);
                     if let Some(sh) = row.progress_share() {
                         shares.push(sh);
                     }
                 }
+                Status::Preparing => {
+                    s.preparing += 1;
+                }
                 Status::Queued => {
                     s.queued += 1;
-                    s.pausable += 1;
                 }
                 Status::Paused => {
                     s.paused += 1;
-                    s.resumable += 1;
+                    if actions.contains(&Action::Resume) {
+                        s.paused_resumable += 1;
+                    }
                 }
                 Status::Failed(_) => {
                     s.failed += 1;
-                    s.resumable += 1;
+                    if actions.contains(&Action::Resume) {
+                        s.failed_retryable += 1;
+                    }
                 }
                 Status::Waiting(_) | Status::DiscardUnfinished => {
                     s.waiting += 1;
@@ -123,7 +155,8 @@ impl Shell {
         } else {
             0.0
         };
-        s.overall_mode = if s.running > 0 {
+        let active = s.downloading + s.recording + s.preparing;
+        s.overall_mode = if active > 0 {
             Mode::Downloading {
                 progress: avg,
                 speed: s.speed,
@@ -202,14 +235,14 @@ impl Shell {
             })
             .collect();
 
-        // 左侧不适用提示
+        // 左侧不适用提示（与右侧实际显示的按钮保持一致）
         let mut hints = Vec::new();
-        if summary.resumable > 0 && summary.resumable < count {
+        if summary.paused_resumable > 0 && summary.paused_resumable < count {
             hints.push(tr_format!(
                 "「继续」对 {} 项不适用",
                 "「繼續」對 {} 項不適用",
                 "Resume skipped for {} items",
-                count - summary.resumable
+                count - summary.paused_resumable
             ));
         } else if summary.pausable > 0 && summary.pausable < count {
             hints.push(tr_format!(
@@ -217,6 +250,13 @@ impl Shell {
                 "「暫停」對 {} 項不適用",
                 "Pause skipped for {} items",
                 count - summary.pausable
+            ));
+        } else if summary.failed_retryable > 0 && summary.failed_retryable < count {
+            hints.push(tr_format!(
+                "「重试失败项」对 {} 项不适用",
+                "「重試失敗項」對 {} 項不適用",
+                "Retry skipped for {} items",
+                count - summary.failed_retryable
             ));
         }
 
@@ -378,7 +418,7 @@ impl Shell {
                                             ),
                                         )
                                     })
-                                    .when(summary.resumable > 0 && summary.failed == 0, |bar| {
+                                    .when(summary.paused_resumable > 0, |bar| {
                                         bar.child(
                                             Button::new(
                                                 "multi-resume",
@@ -406,7 +446,7 @@ impl Shell {
                                             ),
                                         )
                                     })
-                                    .when(summary.failed > 0, |bar| {
+                                    .when(summary.failed_retryable > 0, |bar| {
                                         bar.child(
                                             Button::new(
                                                 "multi-retry",
@@ -414,7 +454,7 @@ impl Shell {
                                                     "重试失败项 · {}",
                                                     "重試失敗項 · {}",
                                                     "Retry failed · {}",
-                                                    summary.failed
+                                                    summary.failed_retryable
                                                 ),
                                                 ButtonKind::Primary,
                                             )
@@ -435,7 +475,7 @@ impl Shell {
     pub(super) fn render_single_multi_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
         let summary = self.multi_summary(Instant::now(), cx);
         let count = summary.ids.len();
-        let has_more = summary.queued > 0 || summary.failed > 0 || summary.limitable > 0;
+        let has_more = summary.queued > 0 || summary.failed_retryable > 0 || summary.limitable > 0;
         div()
             .id("single-multi-bar")
             .occlude()
@@ -475,7 +515,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.multi_pause(cx))),
                 )
             })
-            .when(summary.resumable > 0, |bar| {
+            .when(summary.paused_resumable > 0, |bar| {
                 bar.child(
                     Button::new(
                         "s-multi-resume",
@@ -548,10 +588,10 @@ impl Shell {
         let ids = self.list.read(cx).multi_selected();
         self.tasks.update(cx, |tasks, cx| {
             for id in ids {
-                if tasks
-                    .row(id)
-                    .is_some_and(|r| matches!(r.task.status, Status::Paused | Status::Failed(_)))
-                {
+                if tasks.row(id).is_some_and(|row| {
+                    row.task.status == Status::Paused
+                        && row_plan(row).actions.contains(&Action::Resume)
+                }) {
                     let _ = tasks.resume(id, cx);
                 }
             }
@@ -563,10 +603,10 @@ impl Shell {
         let ids = self.list.read(cx).multi_selected();
         self.tasks.update(cx, |tasks, cx| {
             for id in ids {
-                if tasks
-                    .row(id)
-                    .is_some_and(|r| matches!(r.task.status, Status::Failed(_)))
-                {
+                if tasks.row(id).is_some_and(|row| {
+                    matches!(row.task.status, Status::Failed(_))
+                        && row_plan(row).actions.contains(&Action::Resume)
+                }) {
                     let _ = tasks.resume(id, cx);
                 }
             }
@@ -603,7 +643,7 @@ impl Shell {
                 let Some(row) = tasks.row(id) else {
                     continue;
                 };
-                if row.task.status == Status::Done || row.task.work_dir.is_none() {
+                if row_plan(row).actions.contains(&Action::Forget) {
                     tasks.forget(id, cx);
                 } else {
                     tasks.discard(id);
@@ -617,8 +657,29 @@ impl Shell {
 
 fn multi_subtitle(s: &MultiSummary) -> String {
     let mut parts = Vec::new();
-    if s.running > 0 {
-        parts.push(tr_format!("{} 下载中", "{} 下載中", "{} active", s.running));
+    if s.downloading > 0 {
+        parts.push(tr_format!(
+            "{} 下载中",
+            "{} 下載中",
+            "{} downloading",
+            s.downloading
+        ));
+    }
+    if s.recording > 0 {
+        parts.push(tr_format!(
+            "{} 录制中",
+            "{} 錄製中",
+            "{} recording",
+            s.recording
+        ));
+    }
+    if s.preparing > 0 {
+        parts.push(tr_format!(
+            "{} 准备中",
+            "{} 準備中",
+            "{} preparing",
+            s.preparing
+        ));
     }
     if s.queued > 0 {
         parts.push(tr_format!("{} 排队", "{} 排隊", "{} queued", s.queued));
@@ -647,18 +708,28 @@ fn multi_table_row(row: &Row, queue_rank: Option<u32>, now: Instant) -> Div {
     let (dot_color, status_text, warn) = match &row.task.status {
         Status::Running => {
             let rate = row.rate.bytes_per_second(now);
+            let recording = row.recording();
             (
-                if row.recording() {
+                if recording {
                     theme::live()
                 } else {
                     theme::accent()
                 },
-                tr_format!(
-                    "下载中 · {}/s",
-                    "下載中 · {}/s",
-                    "Active · {}/s",
-                    format::bytes(rate as u64)
-                ),
+                if recording {
+                    tr_format!(
+                        "录制中 · {}/s",
+                        "錄製中 · {}/s",
+                        "Recording · {}/s",
+                        format::bytes(rate as u64)
+                    )
+                } else {
+                    tr_format!(
+                        "下载中 · {}/s",
+                        "下載中 · {}/s",
+                        "Active · {}/s",
+                        format::bytes(rate as u64)
+                    )
+                },
                 false,
             )
         }

@@ -546,18 +546,28 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
     Ok(Done::Now(json!({})))
 }
 
-/// 协议里的选择对应的服务的：变体与音轨由可选项里的下标换成身份，没给保存目录的用建任务时给的。
+/// 协议里的选择对应的服务的：变体与音轨由可选项里的下标换成身份，没给保存目录的按建任务时目录与分目录设置解析。
 fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, Fault> {
-    let place = |folder: Option<PathBuf>| -> Result<PathBuf, Fault> {
+    let place = |folder: Option<PathBuf>,
+                 category: Option<solen_app::Category>|
+     -> Result<PathBuf, Fault> {
         Ok(match folder {
             Some(folder) => folder,
-            None => handle
-                .task(id)?
-                .spec
-                .pending()
-                .ok_or_else(|| Fault::invalid_params(format!("{id}没有在等选择")))?
-                .folder
-                .clone(),
+            None => {
+                let task = handle.task(id)?;
+                let pending = task
+                    .spec
+                    .pending()
+                    .ok_or_else(|| Fault::invalid_params(format!("{id}没有在等选择")))?;
+                if pending.auto_categorize
+                    && let Some(cat) = category
+                {
+                    let settings = handle.settings()?;
+                    settings.resolve_folder(&pending.folder, true, cat)
+                } else {
+                    pending.folder.clone()
+                }
+            }
         })
     };
     Ok(match answer {
@@ -569,19 +579,46 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         } => Answer::Hls {
             preference: tracks(handle, id, variant, audio)?,
             output: output.into(),
-            folder: place(folder)?,
+            folder: place(folder, Some(solen_app::Category::Video))?,
         },
-        call::Answer::Web { choice, folder } => Answer::Web {
-            choice,
-            folder: place(folder)?,
-        },
+        call::Answer::Web { choice, folder } => {
+            let cat = match handle.stage(id)? {
+                Some(Stage::Asking(Offer::WebQuality(resolved))) => Some(
+                    if resolved
+                        .choices
+                        .get(choice)
+                        .is_some_and(|c| c.video.is_none())
+                    {
+                        solen_app::Category::Audio
+                    } else {
+                        solen_app::Category::Video
+                    },
+                ),
+                _ => Some(solen_app::Category::Video),
+            };
+            Answer::Web {
+                choice,
+                folder: place(folder, cat)?,
+            }
+        }
         call::Answer::Files { wanted, folder } => Answer::Files {
             wanted,
-            folder: place(folder)?,
+            folder: place(folder, Some(solen_app::Category::Torrent))?,
         },
-        call::Answer::File { folder } => Answer::File {
-            folder: place(folder)?,
-        },
+        call::Answer::File { folder } => {
+            let name = match handle.stage(id)? {
+                Some(Stage::Asking(Offer::Confirm(Recognized::File(file)))) => file.file_name,
+                _ => None,
+            };
+            let name = match name {
+                Some(name) => name,
+                None => handle.task(id)?.spec.title,
+            };
+            let cat = Some(handle.settings()?.categories.classify_file(&name));
+            Answer::File {
+                folder: place(folder, cat)?,
+            }
+        }
         call::Answer::Stream { index } => Answer::Stream(index),
         call::Answer::OpenPage {} => Answer::OpenPage,
         call::Answer::Found {} => Answer::Found,

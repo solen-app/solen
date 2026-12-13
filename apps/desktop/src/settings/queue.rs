@@ -149,22 +149,19 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.queue.limited = limited;
         if !limited {
             self.save_download_limit(None, cx);
+        } else if let Some(bps) =
+            SpeedUnit::parse(&self.queue.limit_input.read(cx).value(), self.queue.unit)
+        {
+            self.save_download_limit(Some(bps), cx);
         } else {
-            if let Some(bps) =
-                SpeedUnit::parse(&self.queue.limit_input.read(cx).value(), self.queue.unit)
-            {
-                self.save_download_limit(Some(bps), cx);
-            } else {
-                let default_bps = NonZeroU64::new(8_000_000).expect("非零常数");
-                self.queue.unit = SpeedUnit::Mbps;
-                self.queue
-                    .limit_input
-                    .update(cx, |input, cx| input.set_value("8".to_owned(), window, cx));
-                self.save_download_limit(Some(default_bps), cx);
-            }
+            let default_bps = NonZeroU64::new(8_000_000).expect("非零常数");
+            self.queue.unit = SpeedUnit::Mbps;
+            self.queue
+                .limit_input
+                .update(cx, |input, cx| input.set_value("8".to_owned(), window, cx));
+            self.save_download_limit(Some(default_bps), cx);
         }
     }
 
@@ -177,7 +174,6 @@ impl SettingsView {
     }
 
     fn pick_common_download_limit(&mut self, mb: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.queue.limited = true;
         self.queue.unit = SpeedUnit::Mbps;
         self.queue
             .limit_input
@@ -199,6 +195,7 @@ impl SettingsView {
         {
             Ok(()) => {
                 self.queue.download_limit = limit;
+                self.queue.limited = limit.is_some();
                 self.queue.limit_error = None;
             }
             Err(error) => self.queue.limit_error = Some(error),

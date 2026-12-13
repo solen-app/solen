@@ -2137,7 +2137,7 @@ fn taken_active_except(
     let mut statement = tx.prepare(
         "SELECT mp4_path, hls_path, file_path, torrent_root, cloud_root, web_path, work_dir
          FROM task
-         WHERE status != 'done' AND (?1 IS NULL OR id != ?1)",
+         WHERE (status != 'done' OR torrent_seeding = 1) AND (?1 IS NULL OR id != ?1)",
     )?;
     let rows = statement.query_map([except.map(|id| id.0)], |row| {
         Ok([
@@ -2323,18 +2323,21 @@ pub fn queued_ids(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
     Ok(ids)
 }
 
-/// 将 `ids` 移到队列最前（保持 `ids` 之间的相对顺序），统一规范化全部任务的 `queue_pos` 避免冲突或溢出。
+/// 将 `ids` 移到队列最前（保持 `ids` 之间的相对顺序），仅重排未完成且非放弃未完成任务，避免改动历史已完成记录。
 /// 返回实际被更新过的任务列表。
 pub fn move_to_front(tx: &Transaction<'_>, ids: &[TaskId]) -> Result<Vec<Task>, Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let all = all_queue_order(tx)?;
+    let all = active_queue_order(tx)?;
     let moving: HashSet<TaskId> = ids.iter().copied().collect();
     let mut ordered: Vec<TaskId> = ids.iter().copied().filter(|id| all.contains(id)).collect();
     // 去重保持先后
     let mut seen = HashSet::new();
     ordered.retain(|id| seen.insert(*id));
+    if ordered.is_empty() {
+        return Ok(Vec::new());
+    }
     for id in all {
         if !moving.contains(&id) {
             ordered.push(id);
@@ -2343,24 +2346,34 @@ pub fn move_to_front(tx: &Transaction<'_>, ids: &[TaskId]) -> Result<Vec<Task>, 
     apply_queue_order(tx, &ordered)
 }
 
-/// 将任务 `id` 移动到任务 `before` 之前（`None` 表示排到末尾），保持其余任务的相对顺序。
+/// 将任务 `id` 移动到任务 `before` 之前（`None` 表示排到末尾），保持其余未完成任务的相对顺序。
 pub fn move_in_queue(
     tx: &Transaction<'_>,
     id: TaskId,
     before: Option<TaskId>,
 ) -> Result<Vec<Task>, Error> {
+    let mut ordered = active_queue_order(tx)?;
+    let Some(from) = ordered.iter().position(|&item| item == id) else {
+        return if get(tx, id)?.is_some() {
+            Err(Error::InvalidInput(
+                "已完成或放弃未完成的任务不能调整排队顺序".to_owned(),
+            ))
+        } else {
+            Err(Error::NotFound(id))
+        };
+    };
     if before == Some(id) {
         return Ok(Vec::new());
     }
-    let mut ordered = all_queue_order(tx)?;
-    let Some(from) = ordered.iter().position(|&item| item == id) else {
-        return Err(Error::NotFound(id));
-    };
     ordered.remove(from);
     match before {
         Some(target) => {
             let Some(pos) = ordered.iter().position(|&item| item == target) else {
-                return Err(Error::NotFound(target));
+                return if get(tx, target)?.is_some() {
+                    Err(Error::InvalidInput("目标任务不在可排队范围内".to_owned()))
+                } else {
+                    Err(Error::NotFound(target))
+                };
             };
             ordered.insert(pos, id);
         }
@@ -2369,8 +2382,12 @@ pub fn move_in_queue(
     apply_queue_order(tx, &ordered)
 }
 
-fn all_queue_order(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
-    let mut statement = tx.prepare("SELECT id FROM task ORDER BY queue_pos ASC, id ASC")?;
+fn active_queue_order(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
+    let mut statement = tx.prepare(
+        "SELECT id FROM task
+         WHERE status NOT IN ('done', 'discard_unfinished')
+         ORDER BY queue_pos ASC, id ASC",
+    )?;
     let ids = statement
         .query_map([], |row| row.get(0).map(TaskId))?
         .collect::<Result<Vec<_>, _>>()?;

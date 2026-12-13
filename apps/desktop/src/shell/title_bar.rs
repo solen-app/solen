@@ -56,7 +56,7 @@ impl Shell {
                 tr_format!(
                     "· 限 {}",
                     "· 限 {}",
-                    "· Cap {}",
+                    "· Limit {}",
                     format::speed_limit(bps.get())
                 )
             });

@@ -387,7 +387,7 @@ impl Control {
     fn is_core_download(&self) -> bool {
         matches!(
             self,
-            Control::Hls(_) | Control::File(_) | Control::Cloud { .. } | Control::Web { .. }
+            Control::Hls(_) | Control::File(_) | Control::Cloud { .. }
         )
     }
 }
@@ -1449,11 +1449,12 @@ impl Handle {
     /// 改为暂停并保留原队列顺位。准备中的任务停掉在做的那一步，之后继续时从头准备；停在网页上等用户的任务同样。没在运行
     /// 且没在排队时什么也不做。
     pub fn pause(&self, id: TaskId) {
+        // 先拿 store 锁再查 running，与 resume_in / close 锁序一致，消除排队任务刚出队启动时的 TOCTOU 暂停丢失
+        let mut store = lock(&self.shared.store);
         if let Some(running) = lock(&self.shared.running).get(&id) {
             running.control.cancel();
             return;
         }
-        let mut store = lock(&self.shared.store);
         if lock(&self.shared.discarding).contains(&id) {
             return;
         }
@@ -2426,19 +2427,40 @@ impl Shared {
         let base = if let Some(custom) = &draft.custom_name {
             match &draft.kind {
                 DraftKind::Hls { .. } => {
-                    let stem = custom.strip_suffix(".mp4").unwrap_or(custom);
+                    let stem = if custom.len() >= 4
+                        && custom[custom.len() - 4..].eq_ignore_ascii_case(".mp4")
+                    {
+                        &custom[..custom.len() - 4]
+                    } else {
+                        custom.as_str()
+                    };
                     let cleaned = naming::clean_title(stem);
                     if cleaned.is_empty() {
                         return Err(Error::InvalidInput("文件名不能为空".to_owned()));
                     }
                     cleaned
                 }
-                DraftKind::File { .. } | DraftKind::Web(_) => {
+                DraftKind::File { .. } => {
                     let cleaned = naming::clean_file_name(custom);
                     if cleaned.is_empty() {
                         return Err(Error::InvalidInput("文件名不能为空".to_owned()));
                     }
                     cleaned
+                }
+                DraftKind::Web(web) => {
+                    let suffix = format!(".{}", web.ext);
+                    let stem = if custom.len() > suffix.len()
+                        && custom[custom.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+                    {
+                        &custom[..custom.len() - suffix.len()]
+                    } else {
+                        custom.as_str()
+                    };
+                    let cleaned = naming::clean_title(stem);
+                    if cleaned.is_empty() {
+                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
+                    }
+                    format!("{cleaned}.{}", web.ext)
                 }
                 DraftKind::Torrent { .. } => {
                     let single = info.as_ref().is_some_and(TorrentInfo::single_file);
@@ -2675,43 +2697,33 @@ impl Shared {
                     };
                     let orig_names = vec![cleaned.clone()];
                     let (root_name, root, renamed) = if draft.overwrite {
-                        let key = naming::path_key(&folder.join(&cleaned).to_string_lossy());
-                        if taken_active.contains(&key) {
-                            return Err(Error::PathTaken(folder.join(&cleaned)));
-                        }
-                        let root = folder.join(&cleaned);
-                        (cleaned, root, None)
+                        return Err(Error::InvalidInput(
+                            "BT 任务不支持覆盖已有文件或目录，请另存或改名".to_owned(),
+                        ));
                     } else {
                         let folder_c = folder.clone();
                         let base_c = base.clone();
                         let names_c = orig_names.clone();
                         let taken_c = taken.clone();
-                        let active_c = taken_active.clone();
                         let fallback_c = fallback.clone();
-                        let (occupied, (root_name, root), can_overwrite) =
-                            named(&draft.folder, move || {
-                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
-                                let can_ow = names_c.iter().all(|n| {
-                                    !active_c.contains(&naming::path_key(
-                                        &folder_c.join(n).to_string_lossy(),
-                                    ))
-                                });
-                                let res = naming::torrent_root_for(
-                                    &folder_c,
-                                    &base_c,
-                                    single,
-                                    &fallback_c,
-                                    &taken_c,
-                                )?;
-                                Ok((occ, res, can_ow))
-                            })
-                            .await?;
+                        let (occupied, (root_name, root)) = named(&draft.folder, move || {
+                            let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
+                            let res = naming::torrent_root_for(
+                                &folder_c,
+                                &base_c,
+                                single,
+                                &fallback_c,
+                                &taken_c,
+                            )?;
+                            Ok((occ, res))
+                        })
+                        .await?;
                         if ask_duplicate && occupied {
                             return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
                                 folder,
                                 name: cleaned,
                                 suggested: root_name,
-                                can_overwrite,
+                                can_overwrite: false,
                             }));
                         }
                         let renamed = (root_name != cleaned).then_some(cleaned);
@@ -2963,6 +2975,7 @@ impl Shared {
     /// 检查并发名额并按队列顺序唤醒排队中的任务。
     fn drain_queue(self: &Arc<Self>) {
         let _entered = self.runtime.enter();
+        let mut tried = HashSet::new();
         loop {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
@@ -2976,32 +2989,43 @@ impl Shared {
                 return;
             }
             let next_id = match store.transaction().and_then(|tx| store::queued_ids(&tx)) {
-                Ok(ids) => ids.into_iter().next(),
+                Ok(ids) => ids.into_iter().find(|id| !tried.contains(id)),
                 Err(_) => return,
             };
             let Some(id) = next_id else {
                 return;
             };
+            tried.insert(id);
             if let Err(error) = self.resume_in(&mut store, id, Run::Resume, false) {
-                // 启动失败的任务标记为失败，避免卡死整条队列
-                let failure = match &error {
-                    Error::Core(core) => Failure::of(core),
-                    Error::NotLoggedIn => Failure {
-                        kind: crate::FailureKind::CloudLogin,
-                        message: error.to_string(),
-                    },
-                    Error::NoWorkDir(_) => Failure {
-                        kind: crate::FailureKind::Unrecoverable,
-                        message: error.to_string(),
-                    },
-                    _ => Failure {
-                        kind: crate::FailureKind::Other,
-                        message: error.to_string(),
-                    },
-                };
-                let ending = Ending::of(Status::Failed(failure));
-                let saved = self.save_in(&mut store, id, &ending);
-                self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+                match error {
+                    Error::Closed | Error::Store(_) => return,
+                    Error::Running(_) | Error::Discarding(_) => continue,
+                    other => {
+                        // 启动失败的任务标记为失败，避免卡死整条队列；写库失败时立即中止本轮避免死循环
+                        let failure = match &other {
+                            Error::Core(core) => Failure::of(core),
+                            Error::NotLoggedIn => Failure {
+                                kind: crate::FailureKind::CloudLogin,
+                                message: other.to_string(),
+                            },
+                            Error::NoWorkDir(_) => Failure {
+                                kind: crate::FailureKind::Unrecoverable,
+                                message: other.to_string(),
+                            },
+                            _ => Failure {
+                                kind: crate::FailureKind::Other,
+                                message: other.to_string(),
+                            },
+                        };
+                        let ending = Ending::of(Status::Failed(failure));
+                        let saved = self.save_in(&mut store, id, &ending);
+                        let write_failed = saved.is_err();
+                        self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+                        if write_failed {
+                            return;
+                        }
+                    }
+                }
             }
         }
     }
@@ -3219,23 +3243,36 @@ impl Shared {
     }
 
     /// 若设置了完成后校验且任务输出为单个文件（跳过 BT），在后台异步计算哈希、汇报进度并持久化。
+    /// 在 `store` 锁内二次核对关闭状态与任务存在性并登记取消令牌，避免与 `forget` / `Service::close` 竞态。
     fn maybe_start_checksum(self: &Arc<Self>, task: &Task) {
-        if self.closed.load(Ordering::Relaxed) {
-            return;
-        }
-        let mode = match self.settings() {
-            Ok(settings) => settings.checksum,
-            Err(_) => return,
-        };
-        if mode == crate::ChecksumMode::Off {
-            return;
-        }
         let Some(path) = single_checksum_path(&task.spec) else {
             return;
         };
         let id = task.id;
-        let cancel = CancellationToken::new();
-        lock(&self.checksums).insert(id, cancel.clone());
+        let (mode, cancel) = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(tx) = store.transaction() else {
+                return;
+            };
+            let Ok(settings) = store::settings(&tx) else {
+                return;
+            };
+            if settings.checksum == crate::ChecksumMode::Off {
+                return;
+            }
+            let Ok(Some(current)) = store::get(&tx, id) else {
+                return;
+            };
+            if current.status != Status::Done {
+                return;
+            }
+            let cancel = CancellationToken::new();
+            lock(&self.checksums).insert(id, cancel.clone());
+            (settings.checksum, cancel)
+        };
         let shared = self.clone();
         self.tracker.spawn(async move {
             let events = shared.events.clone();
@@ -3246,7 +3283,9 @@ impl Shared {
                     return Ok(None);
                 }
                 crate::checksum::compute(&path_c, mode, &cancel_c, |done, total| {
-                    events.send(Event::ChecksumProgress { id, done, total });
+                    if total > 0 {
+                        events.send(Event::ChecksumProgress { id, done, total });
+                    }
                 })
                 .map(Some)
             })
@@ -3254,12 +3293,28 @@ impl Shared {
             .expect("文件校验阻塞任务不会 panic");
             lock(&shared.checksums).remove(&id);
             if cancel.is_cancelled() {
+                shared.events.send(Event::ChecksumProgress {
+                    id,
+                    done: 0,
+                    total: 0,
+                });
                 return;
             }
             let Ok(Some(checksums)) = computed else {
+                // 文件已移走或读取出错时清除前端校验中进度，避免界面永久卡在「校验中 X%」
+                shared.events.send(Event::ChecksumProgress {
+                    id,
+                    done: 0,
+                    total: 0,
+                });
                 return;
             };
             if checksums.is_empty() {
+                shared.events.send(Event::ChecksumProgress {
+                    id,
+                    done: 0,
+                    total: 0,
+                });
                 return;
             }
             let mut store = lock(&shared.store);
@@ -3267,10 +3322,15 @@ impl Shared {
                 store::set_checksums(tx, id, &checksums)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             });
-            if let Ok(task) = saved {
-                shared.events.send(Event::Changed {
+            match saved {
+                Ok(task) => shared.events.send(Event::Changed {
                     task: Box::new(task),
-                });
+                }),
+                Err(_) => shared.events.send(Event::ChecksumProgress {
+                    id,
+                    done: 0,
+                    total: 0,
+                }),
             }
         });
     }
@@ -3627,9 +3687,11 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                 strong.speed.plugin_global().set(None);
             }
             Some(limit) => {
-                let core_active = lock(&strong.running)
-                    .values()
-                    .any(|r| r.occupies_slot && r.control.is_core_download());
+                // 不依赖 occupies_slot（start_now 绕过上限同样受全局限速），也不将走插件的 Web 误算为核心通道
+                let core_active = strong.speed.core_web_active()
+                    || lock(&strong.running).iter().any(|(id, r)| {
+                        r.control.is_core_download() && !strong.speed.is_live_active(*id)
+                    });
                 let bt_active = strong.speed.bt_active()
                     || lock(&strong.running)
                         .values()
@@ -3645,7 +3707,10 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                     [core_active, bt_active, plugin_active],
                     [core_rate, bt_rate, plugin_rate],
                 );
-                strong.engine.set_speed_limit(Some(caps[0]));
+                // hs-m3u8-core 引擎内部也会把直播流量计入 engine 桶；把 live_bps 补回 engine 上限避免双重扣减
+                let engine_cap =
+                    NonZeroU64::new(caps[0].get().saturating_add(live_bps)).unwrap_or(caps[0]);
+                strong.engine.set_speed_limit(Some(engine_cap));
                 strong.bt.set_download_limit(Some(caps[1]));
                 strong.speed.plugin_global().set(Some(caps[2]));
             }

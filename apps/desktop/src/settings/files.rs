@@ -85,6 +85,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((prev, _, _)) = &self.files.editing_ext {
+            let prev = *prev;
+            self.commit_edit_extensions(prev, cx);
+        }
         let initial = self.files.categories.get(category).extensions.join(" ");
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder(tr!(
@@ -167,6 +171,17 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    fn reset_category_folder(&mut self, category: Category, cx: &mut Context<Self>) {
+        let mut rules = self.files.categories.clone();
+        let mut rule = rules.get(category).clone();
+        if rule.folder.is_none() {
+            return;
+        }
+        rule.folder = None;
+        rules.set(category, rule);
+        self.save_categories(rules, cx);
     }
 
     fn set_on_duplicate(&mut self, policy: DuplicatePolicy, cx: &mut Context<Self>) {
@@ -308,17 +323,39 @@ impl SettingsView {
                                 .child(dir_text),
                         )
                         .child(
-                            Button::new(
-                                ("cat-dir", idx),
-                                tr!("更改", "更改", "Change"),
-                                Kind::Text,
-                            )
-                            .size(Size::Small)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.pick_category_folder(category, cx);
-                                },
-                            )),
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(4.))
+                                .when(rule.folder.is_some(), |actions| {
+                                    actions.child(
+                                        Button::new(
+                                            ("cat-dir-reset", idx),
+                                            tr!("默认", "預設", "Default"),
+                                            Kind::Text,
+                                        )
+                                        .size(Size::Small)
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.reset_category_folder(category, cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    Button::new(
+                                        ("cat-dir", idx),
+                                        tr!("更改", "更改", "Change"),
+                                        Kind::Text,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.pick_category_folder(category, cx);
+                                        },
+                                    )),
+                                ),
                         )
                 });
             div()

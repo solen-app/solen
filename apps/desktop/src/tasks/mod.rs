@@ -353,11 +353,11 @@ impl Tasks {
             }
             Event::ChecksumProgress { id, done, total } => {
                 if let Some(row) = self.row_mut(id) {
-                    row.checksum_progress = Some((done, total));
+                    row.checksum_progress = (total > 0).then_some((done, total));
                 }
             }
             Event::Added { task } => self.added(*task),
-            Event::Changed { task } => self.changed(*task),
+            Event::Changed { task } => self.changed(*task, cx),
             Event::Stage { id, stage } => {
                 if let Some(row) = self.row_mut(id) {
                     row.set_preparation(stage.map(|stage| *stage));
@@ -519,7 +519,7 @@ impl Tasks {
     /// 任务在存储里的内容变了：换上新的。状态变了（等用户的换了要做的事也算）时记下进入的先后，在退出时又走起来的随即
     /// 暂停；不再准备、也不在等用户时准备的步骤作废；开始运行时进度与速度重新算起（见 [`Row::start_run`]）；定下了的任务换了
     /// 输出的文件名时写信号。
-    fn changed(&mut self, task: solen_app::Task) {
+    fn changed(&mut self, task: solen_app::Task, cx: &mut Context<Self>) {
         let since = self.next_since;
         let id = task.id;
         let Some(row) = self.row_mut(id) else {
@@ -538,6 +538,7 @@ impl Tasks {
         let running = row.task.status == Status::Running;
         let was_queued = row.task.status == Status::Queued;
         let had_renamed_from = row.task.renamed_from.is_some();
+        let had_checksums = !row.task.checksums.is_empty();
         let name = row.file_name.clone();
         if task.status == Status::Running && !running {
             row.start_run(task.write_only, Instant::now());
@@ -555,7 +556,21 @@ impl Tasks {
                 Message::DuplicateRenamed(row.file_name.clone()),
             );
         }
-        if preparing && row.task.status == Status::Running {
+        if !had_checksums
+            && !row.task.checksums.is_empty()
+            && let Some(expected) = row.task.expected_checksum.as_deref()
+        {
+            match solen_app::compare_checksum(&row.task.checksums, expected) {
+                solen_app::ChecksumMatch::Matched(algo) => {
+                    row.signal(Level::Info, Message::ChecksumMatched(algo));
+                }
+                solen_app::ChecksumMatch::Mismatched(algo) => {
+                    row.signal(Level::Warn, Message::ChecksumMismatch(algo));
+                }
+                _ => {}
+            }
+        }
+        if (preparing || was_queued) && row.task.status == Status::Running {
             row.signal(Level::Info, Message::Download(row.file_name.clone()));
         } else if settled && row.file_name != name && row.task.renamed_from.is_none() {
             row.signal(Level::Info, Message::Renamed(row.file_name.clone()));
@@ -582,6 +597,7 @@ impl Tasks {
         if started && self.quitting() {
             self.service.pause(id);
         }
+        self.quit_if_idle(cx);
     }
 
     /// 放弃做完了：移除这一行；没做成的留着。没删干净与没做成的提示出来，在退出时就不退出了。
@@ -652,6 +668,12 @@ impl Tasks {
             if !row.discarding {
                 let (level, text) = ended_signal(&status, &row.task.spec, result.as_ref());
                 row.signal(level, text);
+                if status == Status::Done && row.task.renamed_from.is_some() {
+                    row.signal(
+                        Level::Info,
+                        Message::DuplicateRenamed(row.file_name.clone()),
+                    );
+                }
             }
             row.task.status = status;
             if result.is_some() {

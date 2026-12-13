@@ -556,6 +556,10 @@ impl Shared {
                 format!("格式 {} {reason}", format.id),
             )),
             Route::Plugin => {
+                self.plugins
+                    .ensure_runtimes()
+                    .await
+                    .map_err(|error| Stop::plugin(&error))?;
                 // 插件报的已下字节含 `.part` 里原有的：以第一次报的为起点
                 let read = Mutex::new(None::<(u64, u64)>);
                 let request = ctx.request.for_download(media);
@@ -581,10 +585,6 @@ impl Shared {
                         }
                     }
                 });
-                self.plugins
-                    .ensure_runtimes()
-                    .await
-                    .map_err(|error| Stop::plugin(&error))?;
                 let downloaded = ctx
                     .runner
                     .download(
@@ -614,6 +614,7 @@ impl Shared {
                 Ok(read.map_or(0, |(start, now)| now.saturating_sub(start)))
             }
             Route::Own => {
+                let _core_web = self.speed.enter_core_web();
                 let url = Url::parse(&format.url).map_err(|error| {
                     Stop::failed(
                         FailureKind::WebExtract,
@@ -1144,10 +1145,14 @@ async fn place(work_dir: &Path, source: &Path, output: &Path, overwrite: bool) -
     if overwrite {
         if let Err(error) = tokio::fs::rename(source, output).await {
             if exists(output).await? {
-                remove(output).await?;
-                tokio::fs::rename(source, output)
-                    .await
-                    .map_err(|error| Stop::disk(output, &error))?;
+                if let Err(err) = remove(output).await {
+                    let _ = remove(&marker).await;
+                    return Err(err);
+                }
+                if let Err(err) = tokio::fs::rename(source, output).await {
+                    let _ = remove(&marker).await;
+                    return Err(Stop::disk(output, &err));
+                }
             } else {
                 remove(&marker).await?;
                 return Err(Stop::disk(output, &error));
