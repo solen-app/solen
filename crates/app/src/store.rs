@@ -1867,8 +1867,9 @@ pub fn settle_with(
     };
     columns.free(&taken)?;
     let status = if options.queued { "queued" } else { "running" };
-    // 定下进入队列时排到当前末尾
-    let queue_pos: i64 = tx.query_row(
+    // 保留 insert_pending 已分配的排队位置，保证按添加顺序排队及准备中暂停再继续回到原位；
+    // 仅当原位置为空或 <= 0 时才分配新的队尾位置
+    let fallback_pos: i64 = tx.query_row(
         "SELECT COALESCE(MAX(queue_pos), 0) + ?1 FROM task WHERE id != ?2",
         params![QUEUE_STEP, id.0],
         |row| row.get(0),
@@ -1884,7 +1885,9 @@ pub fn settle_with(
                          cloud_before = ?30, web_extractor = ?31, web_video_id = ?32, web_video = ?33,
                          web_audio = ?34, web_container = ?35, web_path = ?36, web_plugin = ?37,
                          status = ?38, error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
-                         pending_torrent = NULL, queue_pos = ?39, overwrite = ?40, renamed_from = ?41
+                         pending_torrent = NULL,
+                         queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
+                         overwrite = ?40, renamed_from = ?41
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -1925,7 +1928,7 @@ pub fn settle_with(
             columns.web_path,
             columns.web_plugin,
             status,
-            queue_pos,
+            fallback_pos,
             options.overwrite,
             options.renamed_from,
         ],
@@ -2324,22 +2327,31 @@ pub fn queued_ids(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
 }
 
 /// 将 `ids` 移到队列最前（保持 `ids` 之间的相对顺序），仅重排未完成且非放弃未完成任务，避免改动历史已完成记录。
-/// 返回实际被更新过的任务列表。
+/// 传入不存在或已完成/放弃未完成的任务编号时明确报错；返回实际被更新过的任务列表。
 pub fn move_to_front(tx: &Transaction<'_>, ids: &[TaskId]) -> Result<Vec<Task>, Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let all = active_queue_order(tx)?;
-    let moving: HashSet<TaskId> = ids.iter().copied().collect();
-    let mut ordered: Vec<TaskId> = ids.iter().copied().filter(|id| all.contains(id)).collect();
-    // 去重保持先后
+    let active_set: HashSet<TaskId> = all.iter().copied().collect();
+    let mut ordered = Vec::with_capacity(all.len());
     let mut seen = HashSet::new();
-    ordered.retain(|id| seen.insert(*id));
-    if ordered.is_empty() {
-        return Ok(Vec::new());
+    for &id in ids {
+        if !active_set.contains(&id) {
+            return if get(tx, id)?.is_some() {
+                Err(Error::InvalidInput(
+                    "已完成或放弃未完成的任务不能调整排队顺序".to_owned(),
+                ))
+            } else {
+                Err(Error::NotFound(id))
+            };
+        }
+        if seen.insert(id) {
+            ordered.push(id);
+        }
     }
     for id in all {
-        if !moving.contains(&id) {
+        if !seen.contains(&id) {
             ordered.push(id);
         }
     }
@@ -2385,7 +2397,7 @@ pub fn move_in_queue(
 fn active_queue_order(tx: &Transaction<'_>) -> Result<Vec<TaskId>, Error> {
     let mut statement = tx.prepare(
         "SELECT id FROM task
-         WHERE status NOT IN ('done', 'discard_unfinished')
+         WHERE status NOT IN ('done', 'discard-unfinished')
          ORDER BY queue_pos ASC, id ASC",
     )?;
     let ids = statement
@@ -2411,13 +2423,18 @@ fn apply_queue_order(tx: &Transaction<'_>, ordered: &[TaskId]) -> Result<Vec<Tas
     Ok(changed)
 }
 
-/// 记下单任务下载限速（字节每秒；None 为不限）。
+/// 记下单任务下载限速（字节每秒；None 为不限）。超过 `i64::MAX` 时拒绝写入。
 pub fn set_task_speed_limit(
     tx: &Transaction<'_>,
     id: TaskId,
     limit: Option<NonZeroU64>,
 ) -> Result<(), Error> {
-    let value = limit.map(|v| i64::try_from(v.get()).unwrap_or(i64::MAX));
+    let value = match limit {
+        Some(v) => Some(i64::try_from(v.get()).map_err(|_| {
+            Error::InvalidInput(format!("限速值超出允许范围（最大 {} 字节/秒）", i64::MAX))
+        })?),
+        None => None,
+    };
     if tx.execute(
         "UPDATE task SET speed_limit = ?2 WHERE id = ?1",
         params![id.0, value],
@@ -3413,9 +3430,14 @@ pub fn set_max_concurrent(tx: &Transaction<'_>, count: u8) -> Result<(), Error> 
     Ok(())
 }
 
-/// 记下全局下载限速（字节每秒；None 为不限）。
+/// 记下全局下载限速（字节每秒；None 为不限）。超过 `i64::MAX` 时拒绝写入。
 pub fn set_download_limit(tx: &Transaction<'_>, limit: Option<NonZeroU64>) -> Result<(), Error> {
-    let value = limit.map(|v| i64::try_from(v.get()).unwrap_or(i64::MAX));
+    let value = match limit {
+        Some(v) => Some(i64::try_from(v.get()).map_err(|_| {
+            Error::InvalidInput(format!("限速值超出允许范围（最大 {} 字节/秒）", i64::MAX))
+        })?),
+        None => None,
+    };
     tx.execute(
         "UPDATE settings SET download_limit = ?1 WHERE id = 1",
         params![value],

@@ -78,6 +78,8 @@ pub(super) struct CloudRun {
 pub(super) enum Outcome {
     /// 全部文件下完并校验过：字节数
     Finished(u64),
+    /// 网盘离线完成并列完文件后，本地取回阶段因下载名额已满进入排队
+    Queued,
     Paused,
     Failed(Failure),
 }
@@ -206,6 +208,7 @@ impl Shared {
             };
             let outcome = match shared.run_cloud(&task, ctx).await {
                 Ok(bytes) => Outcome::Finished(bytes),
+                Err(Stop::Queued) => Outcome::Queued,
                 Err(Stop::Paused) => Outcome::Paused,
                 Err(Stop::Failed(failure)) => Outcome::Failed(failure),
             };
@@ -244,7 +247,14 @@ impl Shared {
                     .map_err(Stop::store)?;
                 (root.clone(), work_dir.clone(), files)
             }
-            (None, None) => self.list_cloud(id, &spec, ctx).await?,
+            (None, None) => {
+                let listed = self.list_cloud(id, &spec, ctx).await?;
+                // 网盘离线完成并定下根后，进入本地取回阶段才申请「同时下载数」名额；名额已满则转入排队
+                if !self.acquire_cloud_fetch_slot(id).map_err(Stop::store)? {
+                    return Err(Stop::Queued);
+                }
+                listed
+            }
             _ => unreachable!("存储的约束保证根与任务目录一起定下"),
         };
         let count = files.len();
@@ -960,6 +970,7 @@ struct Position {
 
 /// 云离线任务没跑完的原因。
 enum Stop {
+    Queued,
     Paused,
     Failed(Failure),
 }
@@ -1150,6 +1161,7 @@ pub(super) fn ending(outcome: Outcome) -> (Status, Option<crate::Finished>) {
                 resolution: None,
             }),
         ),
+        Outcome::Queued => (Status::Queued, None),
         Outcome::Paused => (Status::Paused, None),
         Outcome::Failed(failure) => (Status::Failed(failure), None),
     }

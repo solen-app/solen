@@ -58,6 +58,28 @@ impl SpeedUnit {
         }
         NonZeroU64::new(bps as u64)
     }
+
+    /// 切换单位时按实际速率等值换算输入框中的数值（如 8 MB/s -> 8000 KB/s，500 KB/s -> 0.5 MB/s）。
+    pub fn convert(text: &str, from: SpeedUnit, to: SpeedUnit) -> Option<String> {
+        if from == to {
+            return None;
+        }
+        let value: f64 = text.trim().parse().ok()?;
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        let converted = value * (from.factor() / to.factor());
+        if !converted.is_finite() || converted <= 0.0 {
+            return None;
+        }
+        let formatted = if (converted - converted.round()).abs() < 1e-6 {
+            format!("{:.0}", converted.round())
+        } else {
+            let s = format!("{converted:.3}");
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        Some(formatted)
+    }
 }
 
 /// 常用全局/单任务限速值（MB/s）。
@@ -165,8 +187,23 @@ impl SettingsView {
         }
     }
 
-    fn set_download_limit_unit(&mut self, unit: SpeedUnit, cx: &mut Context<Self>) {
+    fn set_download_limit_unit(
+        &mut self,
+        unit: SpeedUnit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = self.queue.unit;
+        if old == unit {
+            return;
+        }
+        let text = self.queue.limit_input.read(cx).value().to_string();
         self.queue.unit = unit;
+        if let Some(converted) = SpeedUnit::convert(&text, old, unit) {
+            self.queue
+                .limit_input
+                .update(cx, |input, cx| input.set_value(converted, window, cx));
+        }
         if self.queue.limited {
             self.apply_typed_download_limit(cx);
         }
@@ -277,8 +314,8 @@ impl SettingsView {
                             "KB/s",
                             self.queue.unit == SpeedUnit::Kbps,
                             Toward::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.set_download_limit_unit(SpeedUnit::Kbps, cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.set_download_limit_unit(SpeedUnit::Kbps, window, cx);
                             }),
                         ))
                         .child(widgets::chip(
@@ -286,8 +323,8 @@ impl SettingsView {
                             "MB/s",
                             self.queue.unit == SpeedUnit::Mbps,
                             Toward::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.set_download_limit_unit(SpeedUnit::Mbps, cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.set_download_limit_unit(SpeedUnit::Mbps, window, cx);
                             }),
                         )),
                 )
@@ -331,5 +368,34 @@ impl SettingsView {
                 .children(editor)
                 .children(self.queue.limit_error.clone().map(widgets::error_text)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpeedUnit;
+
+    #[test]
+    fn converting_speed_unit_preserves_byte_rate() {
+        assert_eq!(
+            SpeedUnit::convert("8", SpeedUnit::Mbps, SpeedUnit::Kbps).as_deref(),
+            Some("8000")
+        );
+        assert_eq!(
+            SpeedUnit::convert("1.5", SpeedUnit::Mbps, SpeedUnit::Kbps).as_deref(),
+            Some("1500")
+        );
+        assert_eq!(
+            SpeedUnit::convert("8000", SpeedUnit::Kbps, SpeedUnit::Mbps).as_deref(),
+            Some("8")
+        );
+        assert_eq!(
+            SpeedUnit::convert("500", SpeedUnit::Kbps, SpeedUnit::Mbps).as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(
+            SpeedUnit::convert("", SpeedUnit::Mbps, SpeedUnit::Kbps),
+            None
+        );
     }
 }

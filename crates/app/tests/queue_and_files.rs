@@ -257,13 +257,35 @@ fn queue_concurrency_reorder_start_now_and_auto_drain() {
     assert_eq!(service.task(t1.id).unwrap().status, Status::Done);
     assert_eq!(service.task(t3.id).unwrap().status, Status::Done);
 
-    // 校验 reorder 对不存在与已完成任务明确报错
+    // 校验 reorder / move_to_front 对不存在与已完成任务明确报错
     assert!(matches!(
         service.move_in_queue(solen_app::TaskId(999_999), None),
         Err(solen_app::Error::NotFound(_))
     ));
     assert!(matches!(
         service.move_in_queue(t1.id, None),
+        Err(solen_app::Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        service.move_to_front(&[solen_app::TaskId(999_999)]),
+        Err(solen_app::Error::NotFound(_))
+    ));
+    assert!(matches!(
+        service.move_to_front(&[t1.id]),
+        Err(solen_app::Error::InvalidInput(_))
+    ));
+    // 校验 start_now 拒绝非排队状态任务，且超 i64::MAX 限速被写入侧拒绝
+    assert!(matches!(
+        service.start_now(t1.id),
+        Err(solen_app::Error::AlreadyDone(_))
+    ));
+    let over_i64 = NonZeroU64::new((i64::MAX as u64) + 1);
+    assert!(matches!(
+        service.set_download_limit(over_i64),
+        Err(solen_app::Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        service.set_task_speed_limit(t1.id, over_i64),
         Err(solen_app::Error::InvalidInput(_))
     ));
 

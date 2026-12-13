@@ -484,6 +484,13 @@ pub fn event(event: &Event) -> Notice {
             id,
             json!({ "kind": "checksum", "done": done, "total": total }),
         ),
+        Event::ChecksumFailed { id, reason } => {
+            note(Some(*id), format!("完成后校验失败：{reason}"))
+        }
+        Event::SpeedLimitUnavailable { reason } => note(
+            None,
+            format!("读取下载限速设置失败，保留当前限速：{reason}"),
+        ),
         // 做种开始与停下随 task.changed 报出
         Event::SeedingStarted { .. } => Notice::Nothing,
         // 结果随 tasks.act 的答复与 task.removed、task.changed 报出

@@ -367,7 +367,13 @@ fn create(service: &Service, draft: Draft) -> TaskId {
     let id = store::insert_pending(&tx, &pending, 1).unwrap();
     let task = store::get(&tx, id).unwrap().unwrap();
     shared
-        .begin_flow(tx, Vec::new(), task, Entry::Settle(Box::new(draft)), true)
+        .begin_flow(
+            tx,
+            super::AppliedUnsaved::default(),
+            task,
+            Entry::Settle(Box::new(draft)),
+            true,
+        )
         .unwrap();
     id
 }

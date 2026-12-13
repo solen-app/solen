@@ -37,7 +37,7 @@ pub fn download_speed(row: &Row, now: Instant) -> Stat {
         row.rate.bytes_per_second(now),
         Some(row.rate.history(now).to_vec()),
     );
-    if row.recording() {
+    if row.task.spec.is_live() {
         stat
     } else {
         stat.speed_limit(row.task.speed_limit)

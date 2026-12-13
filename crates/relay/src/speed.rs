@@ -39,12 +39,26 @@ impl SpeedLimit {
     }
 
     /// 调整速率上限（字节每秒）；`None` 表示取消限速。
+    ///
+    /// 取消限速时立即放行全部等待者；上调限速时按 `old_rate / new_rate` 等比折算未消化欠账而不清零，
+    /// 避免多通道动态调速时免除欠账造成超限。
     pub fn set(&self, rate: Option<NonZeroU64>) {
         let new_rate = rate.map_or(0, NonZeroU64::get);
         let old_rate = self.rate.swap(new_rate, Ordering::Relaxed);
-        if new_rate == 0 || (old_rate != 0 && new_rate > old_rate) {
+        if new_rate == 0 {
             let mut next = self.next.lock().expect("SpeedLimit 锁不会中毒");
             *next = Instant::now();
+            drop(next);
+            self.changed.notify_waiters();
+        } else if old_rate != 0 && new_rate > old_rate {
+            let mut next = self.next.lock().expect("SpeedLimit 锁不会中毒");
+            let now = Instant::now();
+            if *next > now {
+                let debt = (*next).saturating_duration_since(now);
+                let scaled_nanos = (debt.as_nanos() * u128::from(old_rate)) / u128::from(new_rate);
+                let scaled = Duration::from_nanos(scaled_nanos.min(u128::from(u64::MAX)) as u64);
+                *next = now + scaled;
+            }
             drop(next);
             self.changed.notify_waiters();
         }
@@ -72,29 +86,56 @@ impl SpeedLimit {
         }
         self.transferred.fetch_add(bytes as u64, Ordering::Relaxed);
         // 在读取 rate 与计算等待前先注册并 enable Notify，避免与 SpeedLimit::set 的 notify_waiters 产生丢失唤醒竞态
-        let notified = self.changed.notified();
-        tokio::pin!(notified);
+        let mut notified = Box::pin(self.changed.notified());
         notified.as_mut().enable();
-        let rate = self.rate.load(Ordering::Relaxed);
-        if rate == 0 {
+        let mut prev_rate = self.rate.load(Ordering::Relaxed);
+        if prev_rate == 0 {
             return;
         }
-        let need_nanos = (u128::from(bytes as u64) * 1_000_000_000) / u128::from(rate);
+        let need_nanos = (u128::from(bytes as u64) * 1_000_000_000) / u128::from(prev_rate);
         let need = Duration::from_nanos(need_nanos.min(u128::from(u64::MAX)) as u64).min(MAX_WAIT);
-        let wait = {
+        let mut deadline = {
             let mut next = self.next.lock().expect("SpeedLimit 锁不会中毒");
             let now = Instant::now();
             let start = (*next).max(now);
             let wait = start.saturating_duration_since(now).min(MAX_WAIT);
             *next = (start + need).min(now + MAX_WAIT);
-            wait
+            if wait.is_zero() {
+                return;
+            }
+            now + wait
         };
-        if wait.is_zero() {
-            return;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            () = notified => {}
+        loop {
+            let now = Instant::now();
+            let Some(wait) = deadline.checked_duration_since(now) else {
+                return;
+            };
+            if wait.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => return,
+                () = notified.as_mut() => {
+                    // 下次检查前先重新注册 Notify，防止连续调速丢失唤醒
+                    notified = Box::pin(self.changed.notified());
+                    notified.as_mut().enable();
+                    let cur_rate = self.rate.load(Ordering::Relaxed);
+                    if cur_rate == 0 {
+                        return;
+                    }
+                    let woke = Instant::now();
+                    if cur_rate > prev_rate {
+                        let left = deadline.saturating_duration_since(woke);
+                        let scaled_nanos =
+                            (left.as_nanos() * u128::from(prev_rate)) / u128::from(cur_rate);
+                        let scaled = Duration::from_nanos(
+                            scaled_nanos.min(u128::from(u64::MAX)) as u64,
+                        );
+                        deadline = woke + scaled;
+                        prev_rate = cur_rate;
+                    }
+                }
+            }
         }
     }
 }
@@ -120,5 +161,29 @@ mod tests {
             .expect("取消限速后应立即唤醒等待者")
             .expect("任务不应 panic");
         assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn raising_speed_limit_scales_debt_instead_of_clearing_it() {
+        let limit = SpeedLimit::new(NonZeroU64::new(1000));
+        // 1000B/s 下申请 400B -> 下一请求需等 400ms
+        limit.admit(400).await;
+        let waiting = Arc::clone(&limit);
+        let started = Instant::now();
+        let handle = tokio::spawn(async move {
+            waiting.admit(100).await;
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // 上调到 2000B/s：剩余约 360ms 折算为约 180ms，不应瞬间放行也不应等满 400ms
+        limit.set(NonZeroU64::new(2000));
+        tokio::time::timeout(Duration::from_millis(350), handle)
+            .await
+            .expect("提速后应在折算时间内放行")
+            .expect("任务不应 panic");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(140),
+            "提速不应清零欠账瞬间放行，实际耗时 {elapsed:?}"
+        );
     }
 }

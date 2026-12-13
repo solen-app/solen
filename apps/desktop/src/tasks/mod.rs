@@ -445,6 +445,32 @@ impl Tasks {
                     "Could not save segment count for “{title}”. Download continues. {error}"
                 ));
             }
+            Event::ChecksumFailed { id, reason } => {
+                let title = self.title(id);
+                if let Some(row) = self.row_mut(id) {
+                    row.checksum_progress = None;
+                    row.signal(
+                        Level::Warn,
+                        Message::Raw(tr_format!(
+                            "完成后校验失败：{reason}",
+                            "完成後驗證失敗：{reason}",
+                            "Checksum failed: {reason}"
+                        )),
+                    );
+                }
+                self.add_notice(tr_format!(
+                    "「{title}」完成后校验失败：{reason}",
+                    "「{title}」完成後驗證失敗：{reason}",
+                    "Checksum failed for “{title}”: {reason}"
+                ));
+            }
+            Event::SpeedLimitUnavailable { reason } => {
+                self.add_notice(tr_format!(
+                    "读取下载限速设置失败，保留当前限速：{reason}",
+                    "讀取下載限速設定失敗，保留目前限速：{reason}",
+                    "Could not read speed limit settings; keeping current limit: {reason}"
+                ));
+            }
             Event::Orphaned { paths, reason } => {
                 let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 self.add_notice(tr_format!(

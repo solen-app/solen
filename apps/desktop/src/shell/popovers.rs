@@ -148,7 +148,7 @@ impl Shell {
                 self.tasks.update(cx, |tasks, cx| {
                     for id in ids {
                         if tasks.row(id).is_some_and(|row| {
-                            !row.recording()
+                            !row.task.spec.is_live()
                                 && !matches!(row.task.status, Status::Done)
                                 && row.task.spec.pending().is_none()
                         }) {
@@ -189,12 +189,28 @@ impl Shell {
         }
     }
 
-    fn set_speed_popover_unit(&mut self, unit: SpeedUnit, cx: &mut Context<Self>) {
+    fn set_speed_popover_unit(
+        &mut self,
+        unit: SpeedUnit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(state) = self.speed_popover.as_mut() else {
             return;
         };
+        let old = state.unit;
+        if old == unit {
+            return;
+        }
+        let text = state.input.read(cx).value().to_string();
         state.unit = unit;
-        if state.limited {
+        let limited = state.limited;
+        if let Some(converted) = SpeedUnit::convert(&text, old, unit) {
+            state
+                .input
+                .update(cx, |input, cx| input.set_value(converted, window, cx));
+        }
+        if limited {
             self.apply_speed_popover_input(cx);
         }
         cx.notify();
@@ -316,6 +332,7 @@ impl Shell {
                 .child(
                     div()
                         .id("popover-backdrop")
+                        .occlude()
                         .absolute()
                         .size_full()
                         .on_click(cx.listener(|this, _, _, cx| this.close_popover(cx))),
@@ -346,15 +363,15 @@ impl Shell {
             if activity.live_count > 0 {
                 let saturated =
                     current.is_some_and(|limit| activity.live_rate >= limit.get() as f64);
+                let mbps = format::bitrate((activity.live_rate * 8.0) as u64);
                 let text = if saturated {
-                    tr!(
-                        "直播已占满限速，其他任务接近停止",
-                        "直播已佔滿限速，其他任務接近停止",
-                        "Live streams use the full limit; other tasks nearly paused"
+                    tr_format!(
+                        "直播录制不受总限速（{} 个，约 {mbps}，已占满限速）",
+                        "直播錄製不受總限速（{} 個，約 {mbps}，已佔滿限速）",
+                        "Live recording excluded ({}, ≈ {mbps}, at limit)",
+                        activity.live_count
                     )
-                    .to_owned()
                 } else {
-                    let mbps = format::bitrate((activity.live_rate * 8.0) as u64);
                     tr_format!(
                         "直播录制不受总限速（{} 个，约 {mbps}）",
                         "直播錄製不受總限速（{} 個，約 {mbps}）",
@@ -426,8 +443,8 @@ impl Shell {
                             "KB/s",
                             state.unit == SpeedUnit::Kbps,
                             Toward::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.set_speed_popover_unit(SpeedUnit::Kbps, cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.set_speed_popover_unit(SpeedUnit::Kbps, window, cx);
                             }),
                         ))
                         .child(widgets::chip(
@@ -435,8 +452,8 @@ impl Shell {
                             "MB/s",
                             state.unit == SpeedUnit::Mbps,
                             Toward::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.set_speed_popover_unit(SpeedUnit::Mbps, cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.set_speed_popover_unit(SpeedUnit::Mbps, window, cx);
                             }),
                         )),
                 )

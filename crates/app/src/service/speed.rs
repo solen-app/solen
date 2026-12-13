@@ -21,6 +21,9 @@ use crate::TaskId;
 
 /// 直播码率占满总限速时，仍给非直播通道保留的最小限速（1 KiB/s，避免写成 0 = 不限）。
 const MIN_FLOOR_BPS: u64 = 1024;
+/// 活跃但近乎无吞吐（如 0 节点 BT、建连中）的通道保底探测速率（64 KiB/s），
+/// 避免空闲通道白白占用 1/(4n) 的高额保底预算拖慢其他下载。
+const IDLE_PROBE_BPS: u64 = 64 * 1024;
 
 /// 跨引擎速度统计与插件限速中转状态。
 pub(super) struct SpeedManager {
@@ -34,7 +37,9 @@ pub(super) struct SpeedManager {
     core_bytes: AtomicU64,
     /// 各 BT 下载任务最新下载速度（字节每秒）。
     bt_rates: Mutex<HashMap<TaskId, u64>>,
-    /// 各正在录制的直播任务最新码率估算（字节每秒）。
+    /// 各正在录制（Recording 阶段）的直播任务在本采样周期内累计收到的字节数。
+    live_bytes: Mutex<HashMap<TaskId, u64>>,
+    /// 各正在录制直播任务最近一次采样的码率估算（字节每秒）。
     live_rates: Mutex<HashMap<TaskId, u64>>,
     /// 设置变更或通道起停时立即唤醒分配循环。
     wake: Notify,
@@ -48,6 +53,7 @@ impl SpeedManager {
             core_web_active: AtomicUsize::new(0),
             core_bytes: AtomicU64::new(0),
             bt_rates: Mutex::new(HashMap::new()),
+            live_bytes: Mutex::new(HashMap::new()),
             live_rates: Mutex::new(HashMap::new()),
             wake: Notify::new(),
         }
@@ -87,20 +93,41 @@ impl SpeedManager {
         !lock(&self.bt_rates).is_empty()
     }
 
-    pub(super) fn set_live_rate(&self, id: TaskId, bps: u64) {
-        lock(&self.live_rates).insert(id, bps);
+    /// 记下正在录制（`Recording` 阶段）的直播任务 `id` 新收到的字节增量。
+    pub(super) fn record_live_bytes(&self, id: TaskId, delta: u64) {
+        let mut live = lock(&self.live_bytes);
+        let entry = live.entry(id).or_insert(0);
+        *entry = entry.saturating_add(delta);
     }
 
+    /// 直播任务离开录制阶段或结束时立即清零其码率估算。
     pub(super) fn clear_live_rate(&self, id: TaskId) {
+        lock(&self.live_bytes).remove(&id);
         lock(&self.live_rates).remove(&id);
     }
 
-    pub(super) fn live_total_rate(&self) -> u64 {
-        lock(&self.live_rates).values().copied().sum()
+    /// 分配器每周期主动采样各直播录制任务的字节增量，无增量时自动清零，返回总直播码率（字节每秒）。
+    pub(super) fn sample_live_rates(&self, elapsed: f64) -> u64 {
+        let elapsed = elapsed.max(0.1);
+        let samples: Vec<(TaskId, u64)> = {
+            let mut live = lock(&self.live_bytes);
+            live.iter_mut()
+                .map(|(&id, bytes)| (id, std::mem::take(bytes)))
+                .collect()
+        };
+        let mut rates = lock(&self.live_rates);
+        rates.clear();
+        let mut total = 0u64;
+        for (id, bytes) in samples {
+            let bps = (bytes as f64 / elapsed) as u64;
+            rates.insert(id, bps);
+            total = total.saturating_add(bps);
+        }
+        total
     }
 
     pub(super) fn is_live_active(&self, id: TaskId) -> bool {
-        lock(&self.live_rates).contains_key(&id)
+        lock(&self.live_bytes).contains_key(&id)
     }
 
     pub(super) fn plugin_global(&self) -> Arc<SpeedLimit> {
@@ -206,6 +233,7 @@ impl Drop for CoreWebGuard {
 /// 将全局下载限速 `global` 扣除在录直播码率 `live_bps` 后，分配给三个通道 `[core, bt, plugin]`。
 ///
 /// 返回的每项都是大于 0 的字节每秒上限（仅对活跃通道有意义，非活跃通道仍给一个保守上限防突发）。
+/// 活跃但近乎无吞吐的通道只拿最低探测保底 [`IDLE_PROBE_BPS`]，把剩余带宽优先让给实际在跑流量的通道。
 pub(super) fn allocate_budgets(
     global: u64,
     live_bps: u64,
@@ -219,24 +247,43 @@ pub(super) fn allocate_budgets(
         let cap = nz(budget);
         return [cap, cap, cap];
     }
-    // 每个活跃通道先保底 floor，剩余部分按实际吞吐比例加权（吃不满的自然把余量让给需要的通道）
-    let floor = (budget / (active_count as u64 * 4)).max(MIN_FLOOR_BPS);
-    let distributable = budget.saturating_sub(floor * active_count as u64);
-    let total_actual: u64 = (0..3)
-        .filter(|&i| active[i])
-        .map(|i| actual[i].max(MIN_FLOOR_BPS))
-        .sum();
-    let mut out = [nz(MIN_FLOOR_BPS); 3];
+    let idle_threshold = IDLE_PROBE_BPS / 2;
+    let probe = IDLE_PROBE_BPS
+        .min(budget / active_count as u64)
+        .max(MIN_FLOOR_BPS);
+    let busy: [bool; 3] = std::array::from_fn(|i| active[i] && actual[i] >= idle_threshold);
+    let busy_count = busy.into_iter().filter(|&b| b).count();
+    let mut out = [nz(probe); 3];
+    if busy_count == 0 {
+        // 全部活跃通道都刚启动/尚无吞吐：均分总预算便于全速起跑
+        let share = budget / active_count as u64;
+        for i in 0..3 {
+            out[i] = nz(if active[i] { share } else { probe });
+        }
+        return out;
+    }
+    let idle_active_count = active_count - busy_count;
+    let reserved_for_idle = probe.saturating_mul(idle_active_count as u64);
+    let busy_budget = budget.saturating_sub(reserved_for_idle).max(MIN_FLOOR_BPS);
+    if busy_count == 1 {
+        for i in 0..3 {
+            out[i] = nz(if busy[i] { busy_budget } else { probe });
+        }
+        return out;
+    }
+    // 多个有实际流量的通道：保底 1/(4*busy_count)，其余按实际吞吐比例加权
+    let floor = (busy_budget / (busy_count as u64 * 4)).max(MIN_FLOOR_BPS);
+    let distributable = busy_budget.saturating_sub(floor * busy_count as u64);
+    let total_actual: u64 = (0..3).filter(|&i| busy[i]).map(|i| actual[i]).sum();
     for i in 0..3 {
-        if !active[i] {
-            out[i] = nz(floor);
+        if !busy[i] {
+            out[i] = nz(probe);
             continue;
         }
         let share = if total_actual == 0 {
-            distributable / active_count as u64
+            distributable / busy_count as u64
         } else {
-            let weight = actual[i].max(MIN_FLOOR_BPS);
-            (u128::from(distributable) * u128::from(weight) / u128::from(total_actual)) as u64
+            (u128::from(distributable) * u128::from(actual[i]) / u128::from(total_actual)) as u64
         };
         out[i] = nz(floor + share);
     }
@@ -280,5 +327,25 @@ mod tests {
         assert!(caps[1].get() >= 1_250_000);
         let sum = caps[0].get() + caps[1].get();
         assert!((sum as i64 - 10_000_000).abs() <= 2);
+    }
+
+    #[test]
+    fn idle_channel_does_not_starve_busy_channel() {
+        // 10 MB/s 总限速，一个活跃直链 + 一个 0 节点 BT：BT 只拿 64 KiB/s 探测保底，直链拿余下 > 9.9 MB/s
+        let caps = allocate_budgets(10_000_000, 0, [true, true, false], [5_000_000, 0, 0]);
+        assert_eq!(caps[1].get(), IDLE_PROBE_BPS);
+        assert_eq!(caps[0].get(), 10_000_000 - IDLE_PROBE_BPS);
+    }
+
+    #[test]
+    fn live_sampler_clears_stalled_streams() {
+        let mgr = SpeedManager::new();
+        let id = TaskId(1);
+        mgr.record_live_bytes(id, 2_000_000);
+        assert_eq!(mgr.sample_live_rates(1.0), 2_000_000);
+        // 下一周期无增量自动清零
+        assert_eq!(mgr.sample_live_rates(1.0), 0);
+        mgr.clear_live_rate(id);
+        assert!(!mgr.is_live_active(id));
     }
 }

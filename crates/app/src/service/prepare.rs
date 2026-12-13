@@ -841,7 +841,7 @@ impl Shared {
     pub(super) fn begin_flow(
         self: &Arc<Self>,
         tx: Transaction<'_>,
-        applied: Vec<(TaskId, Ending)>,
+        applied: super::AppliedUnsaved,
         mut task: Task,
         entry: Entry,
         added: bool,

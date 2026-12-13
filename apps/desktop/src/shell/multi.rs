@@ -126,7 +126,7 @@ impl Shell {
                     s.done += 1;
                 }
             }
-            if !row.recording()
+            if !row.task.spec.is_live()
                 && !matches!(row.task.status, Status::Done)
                 && row.task.spec.pending().is_none()
             {
@@ -235,7 +235,7 @@ impl Shell {
             })
             .collect();
 
-        // 左侧不适用提示（与右侧实际显示的按钮保持一致）
+        // 左侧不适用提示（列出所有与右侧显示按钮对应的跳过项）
         let mut hints = Vec::new();
         if summary.paused_resumable > 0 && summary.paused_resumable < count {
             hints.push(tr_format!(
@@ -244,14 +244,16 @@ impl Shell {
                 "Resume skipped for {} items",
                 count - summary.paused_resumable
             ));
-        } else if summary.pausable > 0 && summary.pausable < count {
+        }
+        if summary.pausable > 0 && summary.pausable < count {
             hints.push(tr_format!(
                 "「暂停」对 {} 项不适用",
                 "「暫停」對 {} 項不適用",
                 "Pause skipped for {} items",
                 count - summary.pausable
             ));
-        } else if summary.failed_retryable > 0 && summary.failed_retryable < count {
+        }
+        if summary.failed_retryable > 0 && summary.failed_retryable < count {
             hints.push(tr_format!(
                 "「重试失败项」对 {} 项不适用",
                 "「重試失敗項」對 {} 項不適用",
@@ -259,6 +261,7 @@ impl Shell {
                 count - summary.failed_retryable
             ));
         }
+        let hint_text = (!hints.is_empty()).then(|| hints.join(" · "));
 
         let remove_btn = if self.confirm_multi_remove {
             Button::new(
@@ -379,9 +382,10 @@ impl Shell {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.))
                                     .text_color(theme::ink_3())
-                                    .children(hints.into_iter().take(1)),
+                                    .children(hint_text),
                             )
                             .child(
                                 div()

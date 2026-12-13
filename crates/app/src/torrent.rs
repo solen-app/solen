@@ -1261,9 +1261,13 @@ pub(crate) async fn run(
         return failed(error);
     }
     let initial_limit = download_limit_of(*controls.speed_limit.borrow_and_update());
-    let _ = owner
+    if let Err(error) = owner
         .session()
-        .set_torrent_download_limit(&id, initial_limit);
+        .set_torrent_download_limit(&id, initial_limit)
+    {
+        let _removed = owner.remove(Removal::Keep).await;
+        return failed(owner.libtorrent("设置下载限速")(error));
+    }
     let outcome = drive(
         &mut owner,
         &mut controls.speed_limit,
@@ -1472,7 +1476,12 @@ async fn drive(
             () = cancel.cancelled() => return Outcome::Paused,
             Ok(()) = speed_limit.changed() => {
                 let limit = download_limit_of(*speed_limit.borrow_and_update());
-                let _ = owner.session().set_torrent_download_limit(&owner.id, limit);
+                if let Err(error) = owner.session().set_torrent_download_limit(&owner.id, limit) {
+                    return Outcome::Failed(Failure {
+                        kind: FailureKind::Other,
+                        message: owner.libtorrent("设置下载限速")(error).to_string(),
+                    });
+                }
             }
             routed = owner.next() => match routed {
                 Routed::Alert(alert) => match alert.kind {

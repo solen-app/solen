@@ -184,6 +184,10 @@ pub enum Event {
     PluginReposChanged,
     /// 单输出文件完成后校验的实时进度（`done` / `total` 字节），计算完毕后会发 [`Event::Changed`] 携带哈希值
     ChecksumProgress { id: TaskId, done: u64, total: u64 },
+    /// 单输出文件完成后校验读取文件、读设置或写库失败，明确向调用方报告原因（写库失败时结果另入待补写）
+    ChecksumFailed { id: TaskId, reason: String },
+    /// 全局限速分配器读取设置失败时发出（保留上一次有效限速，不解除限速，每秒继续重试）
+    SpeedLimitUnavailable { reason: String },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -493,6 +497,8 @@ struct Shared {
     discarding: Mutex<HashSet<TaskId>>,
     /// 停下了、但状态没能写进存储的任务：下一次写存储时补写
     unsaved: Mutex<HashMap<TaskId, Ending>>,
+    /// 完成后算出但没能写进存储的校验值：下一次写存储时补写，读取时叠加返回
+    unsaved_checksums: Mutex<HashMap<TaskId, crate::Checksums>>,
     /// 服务在运行时里起的、会改状态的任务（运行中任务的收尾、放弃、存储写不进时不要了的任务的收尾）；关闭时等它们
     tracker: TaskTracker,
     events: Outbox,
@@ -631,6 +637,7 @@ impl Service {
             running: Mutex::new(HashMap::new()),
             discarding: Mutex::new(HashSet::new()),
             unsaved: Mutex::new(HashMap::new()),
+            unsaved_checksums: Mutex::new(HashMap::new()),
             tracker: TaskTracker::new(),
             events,
             serials: AtomicU64::new(0),
@@ -1216,7 +1223,8 @@ impl Handle {
         self.shared.resume(id, Run::Resume, false)
     }
 
-    /// 绕过「同时下载数」并发上限立即开始排队中（或暂停/失败）的任务：这一个不计入并发名额，其余任务照常排队。
+    /// 绕过「同时下载数」并发上限立即开始排队中的任务：仅接受排队中（`Status::Queued`）的任务；
+    /// 若此刻名额未满则按正常占名额启动，仅在名额已满时绕过上限。
     pub fn start_now(&self, id: TaskId) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
         self.shared.resume(id, Run::Resume, true)
@@ -1307,7 +1315,7 @@ impl Handle {
     /// （[`crate::FailureKind::NothingToWrite`]）停下。返回开始后的任务，停下后照常发 [`Event::Ended`]。
     pub fn write_recorded(&self, id: TaskId) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.resume(id, Run::WriteRecorded, true)
+        self.shared.resume(id, Run::WriteRecorded, false)
     }
 
     /// 把停着的任务的输出改为只要本地 HLS，任务目录不变，已下的分片照样用：用于内容放不进 MP4
@@ -1813,6 +1821,9 @@ impl Shared {
         if let Some(ending) = lock(&self.unsaved).get(&id) {
             ending.overlay(&mut task);
         }
+        if let Some(checksums) = lock(&self.unsaved_checksums).get(&id) {
+            task.checksums = checksums.clone();
+        }
         Ok(task)
     }
 
@@ -1821,9 +1832,13 @@ impl Shared {
         let tx = store.transaction()?;
         let mut tasks = store::list(&tx)?;
         let unsaved = lock(&self.unsaved);
+        let unsaved_checksums = lock(&self.unsaved_checksums);
         for task in &mut tasks {
             if let Some(ending) = unsaved.get(&task.id) {
                 ending.overlay(task);
+            }
+            if let Some(checksums) = unsaved_checksums.get(&task.id) {
+                task.checksums = checksums.clone();
             }
         }
         Ok(tasks)
@@ -1879,13 +1894,20 @@ impl Shared {
     }
 
     /// 提交补写了 `applied`（[`Shared::apply_unsaved`] 的返回）的事务 `tx`；提交了的补写从待补写里去掉，其间同一任务
-    /// 又记了新的结束状态时留着新的。调用方持着 `store` 锁直到返回，提交与清理之间没有别的写入。
-    fn commit(&self, tx: Transaction<'_>, applied: Vec<(TaskId, Ending)>) -> Result<(), Error> {
+    /// 又记了新的结束状态或校验值时留着新的。调用方持着 `store` 锁直到返回，提交与清理之间没有别的写入。
+    fn commit(&self, tx: Transaction<'_>, applied: AppliedUnsaved) -> Result<(), Error> {
         tx.commit()?;
         let mut unsaved = lock(&self.unsaved);
-        for (id, ending) in applied {
+        for (id, ending) in applied.endings {
             if unsaved.get(&id) == Some(&ending) {
                 unsaved.remove(&id);
+            }
+        }
+        drop(unsaved);
+        let mut unsaved_checksums = lock(&self.unsaved_checksums);
+        for (id, checksums) in applied.checksums {
+            if unsaved_checksums.get(&id) == Some(&checksums) {
+                unsaved_checksums.remove(&id);
             }
         }
         Ok(())
@@ -2340,19 +2362,29 @@ impl Shared {
         });
     }
 
-    /// 把待补写的结束状态写进事务 `tx`，返回写了的；任务已不在存储里的不写（它被放弃或移除了）。
-    fn apply_unsaved(&self, tx: &Transaction<'_>) -> Result<Vec<(TaskId, Ending)>, Error> {
-        let unsaved: Vec<(TaskId, Ending)> = lock(&self.unsaved)
+    /// 把待补写的结束状态与校验值写进事务 `tx`，返回写了的；任务已不在存储里的不写（它被放弃或移除了）。
+    fn apply_unsaved(&self, tx: &Transaction<'_>) -> Result<AppliedUnsaved, Error> {
+        let endings: Vec<(TaskId, Ending)> = lock(&self.unsaved)
             .iter()
             .map(|(id, ending)| (*id, ending.clone()))
             .collect();
-        for (id, ending) in &unsaved {
+        for (id, ending) in &endings {
             match save_ending(tx, *id, ending) {
                 Ok(()) | Err(Error::NotFound(_)) => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok(unsaved)
+        let checksums: Vec<(TaskId, crate::Checksums)> = lock(&self.unsaved_checksums)
+            .iter()
+            .map(|(id, cs)| (*id, cs.clone()))
+            .collect();
+        for (id, cs) in &checksums {
+            match store::set_checksums(tx, *id, cs) {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(AppliedUnsaved { endings, checksums })
     }
 
     /// 按 `draft` 定下任务的规格，交给 `commit` 记进存储并开始（或进入排队）。
@@ -2960,6 +2992,33 @@ impl Shared {
             .count()
     }
 
+    /// 云离线任务结束网盘轮询、进入本地取回前申请一个「同时下载数」并发名额。
+    /// 返回 `Ok(true)` 表示已就地获得名额可继续取回；`Ok(false)` 表示名额已满应转入排队。
+    pub(super) fn acquire_cloud_fetch_slot(&self, id: TaskId) -> Result<bool, Error> {
+        let mut store = lock(&self.store);
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let max = usize::from(store::settings(&tx)?.max_concurrent);
+        drop(tx);
+        let mut running = lock(&self.running);
+        let Some(entry) = running.get(&id) else {
+            return Ok(false);
+        };
+        if entry.occupies_slot {
+            return Ok(true);
+        }
+        let active = running.values().filter(|r| r.occupies_slot).count();
+        if active >= max {
+            return Ok(false);
+        }
+        if let Some(entry) = running.get_mut(&id) {
+            entry.occupies_slot = true;
+        }
+        Ok(true)
+    }
+
     /// 检查并发名额并按队列顺序唤醒排队中的任务。
     fn drain_queue(self: &Arc<Self>) {
         let _entered = self.runtime.enter();
@@ -3039,6 +3098,11 @@ impl Shared {
         let applied = self.apply_unsaved(&tx)?;
         let mut task = self.stopped(&tx, id)?;
         if task.spec.pending().is_some() {
+            if bypass_queue {
+                return Err(Error::InvalidInput(
+                    "只有排队中的任务可以立即开始".to_owned(),
+                ));
+            }
             return match run {
                 Run::Resume => self.begin_flow(tx, applied, task, prepare::Entry::Fresh, false),
                 Run::WriteRecorded => Err(Error::NotHls(id)),
@@ -3047,9 +3111,15 @@ impl Shared {
                 }
             };
         }
+        if bypass_queue && task.status != Status::Queued {
+            return Err(Error::InvalidInput(
+                "只有排队中的任务可以立即开始".to_owned(),
+            ));
+        }
         let needs_slot = spec_occupies_slot(&task.spec, run);
         let max_concurrent = usize::from(store::settings(&tx)?.max_concurrent);
-        if !bypass_queue && needs_slot && self.active_slots() >= max_concurrent {
+        let active = self.active_slots();
+        if !bypass_queue && needs_slot && active >= max_concurrent {
             if task.status != Status::Queued {
                 task.status = Status::Queued;
                 store::set_status(&tx, id, &task.status)?;
@@ -3092,7 +3162,8 @@ impl Shared {
                 task: Box::new(task.clone()),
             });
         }
-        let occupies_slot = needs_slot && !bypass_queue;
+        // 名额未满时即使用户点了立即开始也正常占名额，避免把同时下载数变成上限 + 1
+        let occupies_slot = needs_slot && (!bypass_queue || active < max_concurrent);
         self.track(&task, job, run, occupies_slot);
         committed.map(|()| task)
     }
@@ -3230,8 +3301,9 @@ impl Shared {
         }
     }
 
-    /// 若设置了完成后校验且任务输出为单个文件（跳过 BT），在后台异步计算哈希、汇报进度并持久化。
-    /// 在 `store` 锁内二次核对关闭状态与任务存在性并登记取消令牌，避免与 `forget` / `Service::close` 竞态。
+    /// 若设置了完成后校验且任务输出为单个文件（含单文件 BT 种子，多文件目录自动跳过），在后台异步计算哈希、汇报进度并持久化。
+    /// 在 `store` 锁内二次核对关闭状态与任务存在性并登记取消令牌，避免与 `forget` / `Service::close` 竞态；
+    /// 读文件或写库失败均明确发出 [`Event::ChecksumFailed`]，写库失败时将结果记入待补写并在读取时叠加返回。
     fn maybe_start_checksum(self: &Arc<Self>, task: &Task) {
         let Some(path) = single_checksum_path(&task.spec) else {
             return;
@@ -3242,17 +3314,39 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok(tx) = store.transaction() else {
-                return;
+            let tx = match store.transaction() {
+                Ok(tx) => tx,
+                Err(error) => {
+                    self.events.send(Event::ChecksumFailed {
+                        id,
+                        reason: error.to_string(),
+                    });
+                    return;
+                }
             };
-            let Ok(settings) = store::settings(&tx) else {
-                return;
+            let settings = match store::settings(&tx) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    self.events.send(Event::ChecksumFailed {
+                        id,
+                        reason: error.to_string(),
+                    });
+                    return;
+                }
             };
             if settings.checksum == crate::ChecksumMode::Off {
                 return;
             }
-            let Ok(Some(current)) = store::get(&tx, id) else {
-                return;
+            let current = match store::get(&tx, id) {
+                Ok(Some(current)) => current,
+                Ok(None) => return,
+                Err(error) => {
+                    self.events.send(Event::ChecksumFailed {
+                        id,
+                        reason: error.to_string(),
+                    });
+                    return;
+                }
             };
             if current.status != Status::Done {
                 return;
@@ -3267,8 +3361,11 @@ impl Shared {
             let cancel_c = cancel.clone();
             let path_c = path.clone();
             let computed = tokio::task::spawn_blocking(move || {
-                if !path_c.is_file() {
-                    return Ok(None);
+                match std::fs::metadata(&path_c) {
+                    Ok(meta) if meta.is_dir() => return Ok(None),
+                    Ok(meta) if !meta.is_file() => return Ok(None),
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
                 }
                 crate::checksum::compute(&path_c, mode, &cancel_c, |done, total| {
                     if total > 0 {
@@ -3288,23 +3385,29 @@ impl Shared {
                 });
                 return;
             }
-            let Ok(Some(checksums)) = computed else {
-                // 文件已移走或读取出错时清除前端校验中进度，避免界面永久卡在「校验中 X%」
-                shared.events.send(Event::ChecksumProgress {
-                    id,
-                    done: 0,
-                    total: 0,
-                });
-                return;
+            let checksums = match computed {
+                Ok(Some(checksums)) if !checksums.is_empty() => checksums,
+                Ok(_) => {
+                    shared.events.send(Event::ChecksumProgress {
+                        id,
+                        done: 0,
+                        total: 0,
+                    });
+                    return;
+                }
+                Err(err) => {
+                    shared.events.send(Event::ChecksumProgress {
+                        id,
+                        done: 0,
+                        total: 0,
+                    });
+                    shared.events.send(Event::ChecksumFailed {
+                        id,
+                        reason: err.to_string(),
+                    });
+                    return;
+                }
             };
-            if checksums.is_empty() {
-                shared.events.send(Event::ChecksumProgress {
-                    id,
-                    done: 0,
-                    total: 0,
-                });
-                return;
-            }
             let mut store = lock(&shared.store);
             let saved = shared.write_in(&mut store, |tx| {
                 store::set_checksums(tx, id, &checksums)?;
@@ -3314,11 +3417,33 @@ impl Shared {
                 Ok(task) => shared.events.send(Event::Changed {
                     task: Box::new(task),
                 }),
-                Err(_) => shared.events.send(Event::ChecksumProgress {
+                Err(Error::NotFound(_)) => shared.events.send(Event::ChecksumProgress {
                     id,
                     done: 0,
                     total: 0,
                 }),
+                Err(error) => {
+                    assert!(
+                        !error.violates_constraint(),
+                        "{id}的校验值与存储表结构不一致：{error}"
+                    );
+                    lock(&shared.unsaved_checksums).insert(id, checksums);
+                    if let Ok(task) = shared.task_in(&mut store, id) {
+                        shared.events.send(Event::Changed {
+                            task: Box::new(task),
+                        });
+                    } else {
+                        shared.events.send(Event::ChecksumProgress {
+                            id,
+                            done: 0,
+                            total: 0,
+                        });
+                    }
+                    shared.events.send(Event::ChecksumFailed {
+                        id,
+                        reason: format!("校验结果保存失败（{error}），稍后会自动重试"),
+                    });
+                }
             }
         });
     }
@@ -3622,7 +3747,7 @@ enum EstablishOutcome {
 }
 
 /// 判断已定下规格 `spec` 在以 `run` 方式启动时是否占用「同时下载数」并发名额。
-/// 直播录制与只写出已录的不占名额（晚开始会缺内容）。
+/// 直播录制、只写出已录的、以及云离线尚未进入本地取回（`root == None`）的等网盘阶段不占名额。
 fn spec_occupies_slot(spec: &TaskSpec, run: Run) -> bool {
     if run == Run::WriteRecorded {
         return false;
@@ -3630,11 +3755,12 @@ fn spec_occupies_slot(spec: &TaskSpec, run: Run) -> bool {
     match &spec.kind {
         Kind::Pending(_) => false,
         Kind::Hls(hls) => !hls.live,
-        Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => true,
+        Kind::Cloud(cloud) => cloud.root.is_some(),
+        Kind::File(_) | Kind::Torrent(_) | Kind::Web(_) => true,
     }
 }
 
-/// 返回适合做完成后单文件校验的路径；BT 与多文件目录返回 `None`。
+/// 返回适合做完成后单文件校验的路径（含单文件 BT 种子；多文件种子/云离线目录会在读取元数据时自动跳过）。
 fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
     match &spec.kind {
         Kind::File(file) => Some(file.path.clone()),
@@ -3644,7 +3770,8 @@ fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
         },
         Kind::Web(web) => Some(web.path.clone()),
         Kind::Cloud(cloud) => cloud.root.clone(),
-        Kind::Torrent(_) | Kind::Pending(_) => None,
+        Kind::Torrent(torrent) => Some(torrent.root.clone()),
+        Kind::Pending(_) => None,
     }
 }
 
@@ -3652,6 +3779,7 @@ fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
 async fn run_speed_allocator(shared: Weak<Shared>) {
     let mut prev_plugin_bytes = 0u64;
     let mut last_tick = Instant::now();
+    let mut last_error: Option<String> = None;
     loop {
         let Some(strong) = shared.upgrade() else {
             return;
@@ -3659,54 +3787,65 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
         let elapsed = last_tick.elapsed().as_secs_f64().max(0.1);
         last_tick = Instant::now();
 
-        let global = strong
-            .settings()
-            .ok()
-            .and_then(|settings| settings.download_limit);
         let core_bytes = strong.speed.take_core_bytes();
         let plugin_now = strong.speed.plugin_transferred();
         let plugin_bytes = plugin_now.saturating_sub(prev_plugin_bytes);
         prev_plugin_bytes = plugin_now;
+        let live_bps = strong.speed.sample_live_rates(elapsed);
 
-        match global {
-            None => {
-                strong.engine.set_speed_limit(None);
-                strong.bt.set_download_limit(None);
-                strong.speed.plugin_global().set(None);
+        let keep_polling = match strong.settings() {
+            Err(error) => {
+                // 读取设置失败时绝不解除现有限速，保留各通道当前限速并每秒重试，同时上抛错误
+                let reason = error.to_string();
+                if last_error.as_deref() != Some(reason.as_str()) {
+                    last_error = Some(reason.clone());
+                    strong.events.send(Event::SpeedLimitUnavailable { reason });
+                }
+                true
             }
-            Some(limit) => {
-                // 不依赖 occupies_slot（start_now 绕过上限同样受全局限速），也不将走插件的 Web 误算为核心通道
-                let core_active = strong.speed.core_web_active()
-                    || lock(&strong.running).iter().any(|(id, r)| {
-                        r.control.is_core_download() && !strong.speed.is_live_active(*id)
-                    });
-                let bt_active = strong.speed.bt_active()
-                    || lock(&strong.running)
-                        .values()
-                        .any(|r| matches!(r.control, Control::Torrent { .. }));
-                let plugin_active = strong.speed.plugin_active();
-                let core_rate = (core_bytes as f64 / elapsed) as u64;
-                let bt_rate = strong.speed.bt_total_rate();
-                let plugin_rate = (plugin_bytes as f64 / elapsed) as u64;
-                let live_bps = strong.speed.live_total_rate();
-                let caps = speed::allocate_budgets(
-                    limit.get(),
-                    live_bps,
-                    [core_active, bt_active, plugin_active],
-                    [core_rate, bt_rate, plugin_rate],
-                );
-                // hs-m3u8-core 引擎内部也会把直播流量计入 engine 桶；把 live_bps 补回 engine 上限避免双重扣减
-                let engine_cap =
-                    NonZeroU64::new(caps[0].get().saturating_add(live_bps)).unwrap_or(caps[0]);
-                strong.engine.set_speed_limit(Some(engine_cap));
-                strong.bt.set_download_limit(Some(caps[1]));
-                strong.speed.plugin_global().set(Some(caps[2]));
+            Ok(settings) => {
+                last_error = None;
+                match settings.download_limit {
+                    None => {
+                        strong.engine.set_speed_limit(None);
+                        strong.bt.set_download_limit(None);
+                        strong.speed.plugin_global().set(None);
+                        false
+                    }
+                    Some(limit) => {
+                        // 不依赖 occupies_slot（start_now 绕过上限同样受全局限速），也不将走插件的 Web 误算为核心通道
+                        let core_active = strong.speed.core_web_active()
+                            || lock(&strong.running).iter().any(|(id, r)| {
+                                r.control.is_core_download() && !strong.speed.is_live_active(*id)
+                            });
+                        let bt_active = strong.speed.bt_active()
+                            || lock(&strong.running)
+                                .values()
+                                .any(|r| matches!(r.control, Control::Torrent { .. }));
+                        let plugin_active = strong.speed.plugin_active();
+                        let core_rate = (core_bytes as f64 / elapsed) as u64;
+                        let bt_rate = strong.speed.bt_total_rate();
+                        let plugin_rate = (plugin_bytes as f64 / elapsed) as u64;
+                        let caps = speed::allocate_budgets(
+                            limit.get(),
+                            live_bps,
+                            [core_active, bt_active, plugin_active],
+                            [core_rate, bt_rate, plugin_rate],
+                        );
+                        // hs-m3u8-core 引擎内部也会把直播流量计入 engine 桶；把 live_bps 补回 engine 上限避免双重扣减
+                        let engine_cap = NonZeroU64::new(caps[0].get().saturating_add(live_bps))
+                            .unwrap_or(caps[0]);
+                        strong.engine.set_speed_limit(Some(engine_cap));
+                        strong.bt.set_download_limit(Some(caps[1]));
+                        strong.speed.plugin_global().set(Some(caps[2]));
+                        true
+                    }
+                }
             }
-        }
+        };
         let speed_mgr = strong.speed.clone();
-        let has_limit = global.is_some();
         drop(strong);
-        if has_limit {
+        if keep_polling {
             tokio::select! {
                 () = speed_mgr.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -3767,20 +3906,20 @@ async fn forward_hls(
         recorded: false,
     };
     let mut last_received = 0u64;
-    let mut live_sample = (Instant::now(), 0u64);
+    let mut in_recording = false;
     throttled(control.progress(), done, |snapshot: Progress| {
         let delta = snapshot.received.saturating_sub(last_received);
         last_received = snapshot.received;
         if snapshot.stage == JobStage::Recording {
             seen.recorded = true;
-            let elapsed = live_sample.0.elapsed();
-            if elapsed >= Duration::from_secs(1) {
-                let bytes = snapshot.received.saturating_sub(live_sample.1);
-                let bps = (bytes as f64 / elapsed.as_secs_f64()) as u64;
-                shared.speed.set_live_rate(id, bps);
-                live_sample = (Instant::now(), snapshot.received);
-            }
+            in_recording = true;
+            shared.speed.record_live_bytes(id, delta);
         } else {
+            if in_recording {
+                in_recording = false;
+                shared.speed.clear_live_rate(id);
+                shared.speed.notify();
+            }
             shared.speed.record_core_bytes(delta);
         }
         // 点播的总片数在下载开始时就定了；直播与准备阶段不记
@@ -3952,6 +4091,13 @@ fn may_have_taken_effect(error: &hs_m3u8_core::Error) -> bool {
             ..
         }
     )
+}
+
+/// `apply_unsaved` 写进事务、待提交后从内存待补写表清理的条目。
+#[derive(Default)]
+pub(super) struct AppliedUnsaved {
+    endings: Vec<(TaskId, Ending)>,
+    checksums: Vec<(TaskId, crate::Checksums)>,
 }
 
 /// 停着的任务再运行一次的方式。
