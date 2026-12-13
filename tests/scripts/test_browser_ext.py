@@ -58,7 +58,13 @@ def test_js_rules_and_media_drm_logic() -> None:
     media_url = (ext_src / "shared" / "media.js").as_uri()
     script = f"""
 import assert from "node:assert/strict";
-import {{ shouldAutoTakeover, isSiteExcluded, extractExtension }} from "{rules_url}";
+import {{
+  shouldAutoTakeover,
+  isSiteExcluded,
+  extractExtension,
+  isPrivateCookieStore,
+  resolveEffectiveDownloadMethod,
+}} from "{rules_url}";
 import {{
   classifyMediaResource,
   inspectHlsManifest,
@@ -121,6 +127,32 @@ assert.equal(
   }}).reason,
   "unknown-method",
 );
+
+// POST -> 303 -> GET 重定向链只要初始 URL 或任一环节是非 GET，必须整体判为非 GET 放行
+assert.equal(
+  resolveEffectiveDownloadMethod({{
+    itemMethod: "",
+    initialUrlMethod: "POST",
+    finalUrlMethod: "GET",
+  }}),
+  "POST",
+);
+assert.equal(
+  resolveEffectiveDownloadMethod({{
+    itemMethod: "",
+    initialUrlMethod: "",
+    finalUrlMethod: "",
+  }}),
+  "",
+);
+
+// 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
+assert.equal(isPrivateCookieStore("firefox-private"), true);
+assert.equal(isPrivateCookieStore("1"), true);
+assert.equal(isPrivateCookieStore("0"), false);
+assert.equal(isPrivateCookieStore("firefox-default"), false);
+assert.equal(isPrivateCookieStore("firefox-container-1"), false);
+assert.equal(isPrivateCookieStore(""), false);
 
 // 主程序未运行时严禁接管
 assert.equal(

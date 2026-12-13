@@ -24,7 +24,11 @@ import {
   resolveSupportStatus,
 } from "./shared/media.js";
 import { NativeBridgeClient, api } from "./shared/native.js";
-import { shouldAutoTakeover } from "./shared/rules.js";
+import {
+  isPrivateCookieStore,
+  resolveEffectiveDownloadMethod,
+  shouldAutoTakeover,
+} from "./shared/rules.js";
 
 const bridge = new NativeBridgeClient();
 
@@ -38,8 +42,11 @@ const hostState = {
   lastError: null,
 };
 
-/** @type {Map<string, { method: string, at: number }>} 短期记录请求方法，识别 POST 下载并放行 */
+/** @type {Map<string, { method: string, at: number }>} 短期记录 URL 对应请求方法，识别 POST 下载并放行 */
 const recentRequestMethods = new Map();
+
+/** @type {Map<string, { method: string, at: number }>} 按 requestId 固定记录重定向链初始方法，防止 302/303 重定向后被 GET 覆盖 */
+const requestMethodById = new Map();
 
 /** @type {Map<number, number>} 按 tabId 记录 Option/Alt 按下放行截止时间戳 */
 const altBypassByTab = new Map();
@@ -53,6 +60,9 @@ const handledDownloads = new Set();
 
 /** @type {Set<number>} 正在异步评估/交接中的浏览器下载 ID，防重入 */
 const inFlightDownloads = new Set();
+
+/** @type {Map<number, string>} Firefox 异步评估窗口期收到的新文件名，评估结束后补评一次 */
+const pendingFilenames = new Map();
 
 function promisify(fn, ...args) {
   if (typeof globalThis.browser !== "undefined") {
@@ -112,6 +122,11 @@ function pruneMethodCache(now) {
   for (const [key, entry] of recentRequestMethods) {
     if (now - entry.at > METHOD_CACHE_TTL_MS) {
       recentRequestMethods.delete(key);
+    }
+  }
+  for (const [reqId, entry] of requestMethodById) {
+    if (now - entry.at > METHOD_CACHE_TTL_MS) {
+      requestMethodById.delete(reqId);
     }
   }
 }
@@ -175,18 +190,15 @@ function deriveNameFromUrl(rawUrl) {
   }
 }
 
-function isDefaultCookieStore(storeId) {
-  return !storeId || storeId === "0" || storeId === "firefox-default";
-}
-
 /**
  * 解析标签页对应的 Cookie Store ID：
  * - Chromium 往往不提供 `tab.cookieStoreId`，需要经 `cookies.getAllCookieStores()` 按 `tabId` 查找；
- * - 无痕/私密窗口（`incognito === true`）严禁回退普通默认 store（`"0"` / `"firefox-default"`），
- *   找不到独立无痕 store 时返回 `null`，避免把普通窗口登录态混入无痕下载。
+ * - 无痕/私密窗口（`incognito === true`）严禁回退普通默认 store（`"0"` / `"firefox-default"`）
+ *   或 Firefox Multi-Account Containers（`"firefox-container-*"`），仅允许匹配独立私密 store；
+ *   找不到私密 store 时返回 `null`，避免把普通窗口登录态混入无痕下载。
  */
 async function resolveCookieStoreId(tabId, incognito, explicitStoreId) {
-  if (explicitStoreId && (!incognito || !isDefaultCookieStore(explicitStoreId))) {
+  if (explicitStoreId && (!incognito || isPrivateCookieStore(explicitStoreId))) {
     return explicitStoreId;
   }
   if (!api.cookies?.getAllCookieStores) {
@@ -202,16 +214,14 @@ async function resolveCookieStoreId(tabId, incognito, explicitStoreId) {
         (store) => Array.isArray(store.tabIds) && store.tabIds.includes(tabId),
       );
       if (matched?.id) {
-        if (incognito && isDefaultCookieStore(matched.id)) {
+        if (incognito && !isPrivateCookieStore(matched.id)) {
           return null;
         }
         return matched.id;
       }
     }
     if (incognito) {
-      const privateStore = stores.find(
-        (store) => typeof store.id === "string" && !isDefaultCookieStore(store.id),
-      );
+      const privateStore = stores.find((store) => isPrivateCookieStore(store.id));
       return privateStore ? privateStore.id : null;
     }
     return undefined;
@@ -233,8 +243,8 @@ async function collectHeaders(downloadUrl, pageUrl, cookieStoreId, incognito = f
   if (typeof navigator !== "undefined" && navigator.userAgent) {
     headers.push(["User-Agent", navigator.userAgent]);
   }
-  // 无痕窗口但未能定位到独立无痕 Cookie Store 时，严禁读取普通默认 Store
-  if (api.cookies && (!incognito || (cookieStoreId && !isDefaultCookieStore(cookieStoreId)))) {
+  // 无痕窗口但未能定位到独立无痕 Cookie Store 时，严禁读取普通/容器 Store
+  if (api.cookies && (!incognito || isPrivateCookieStore(cookieStoreId))) {
     try {
       const query = { url: downloadUrl };
       if (cookieStoreId) {
@@ -332,6 +342,7 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     return;
   }
 
+  let deferredMissingFilename = false;
   inFlightDownloads.add(item.id);
   try {
     // 检查实时规则与宿主连接状态（若距上次同步超过 5 秒先刷新一次）
@@ -341,17 +352,20 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
 
     const now = Date.now();
     pruneMethodCache(now);
-    const cachedMethod =
-      recentRequestMethods.get(downloadUrl)?.method ||
-      (item.url ? recentRequestMethods.get(item.url)?.method : undefined);
-    // 严禁在方法未知时静默回退为 "GET"（避免 SW 冷启动丢失记录后误接管 POST 下载）
-    const method = item.method || cachedMethod || "";
+    // 同时检查初始 URL、最终 URL 与浏览器 item.method：只要任一环节记录非 GET（如 POST -> 303 -> GET），
+    // 一律按非 GET 放行；全部未知时返回空串，由 shouldAutoTakeover 放行。
+    const method = resolveEffectiveDownloadMethod({
+      itemMethod: item.method,
+      initialUrlMethod: item.url ? recentRequestMethods.get(item.url)?.method : "",
+      finalUrlMethod: recentRequestMethods.get(downloadUrl)?.method || "",
+    });
 
     const itemIncognito = Boolean(item.incognito);
     const activeTab = await getActiveTabSafe(itemIncognito);
     const tabAltUntil = activeTab ? altBypassByTab.get(activeTab.id) || 0 : 0;
     const altBypass = now < Math.max(tabAltUntil, globalAltBypassUntil);
-    const resolvedFilename = options.filename || item.filename || "";
+    const resolvedFilename =
+      options.filename || pendingFilenames.get(item.id) || item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
@@ -368,13 +382,16 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
       // Firefox 等无 onDeterminingFilename 环境下，若仅因 filename 尚未就绪被扩展名过滤，
       // 不提前锁死 handledDownloads，留待 onChanged 拿到 filename 后再评估一次。
       if (options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
+        deferredMissingFilename = true;
         return;
       }
       markDownloadHandled(item.id);
+      pendingFilenames.delete(item.id);
       return;
     }
 
     markDownloadHandled(item.id);
+    pendingFilenames.delete(item.id);
     const incognito = Boolean(itemIncognito || activeTab?.incognito);
     const cookieStoreId = await resolveCookieStoreId(
       activeTab?.id ?? -1,
@@ -409,6 +426,15 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     // 通信失败或超时：严禁取消浏览器下载，由浏览器继续完成
   } finally {
     inFlightDownloads.delete(item.id);
+  }
+
+  // 若在 Firefox 异步评估窗口期收到了 onChanged(filename)，立刻取出补评一次，避免错过接管
+  if (deferredMissingFilename && !handledDownloads.has(item.id) && pendingFilenames.has(item.id)) {
+    const arrivedFilename = pendingFilenames.get(item.id);
+    pendingFilenames.delete(item.id);
+    if (arrivedFilename) {
+      await evaluateAndTakeoverDownload(item, { filename: arrivedFilename });
+    }
   }
 }
 
@@ -507,7 +533,13 @@ if (api.downloads?.onDeterminingFilename) {
       if (!delta || typeof delta.id !== "number" || !delta.filename?.current) {
         return;
       }
-      if (handledDownloads.has(delta.id) || inFlightDownloads.has(delta.id)) {
+      if (handledDownloads.has(delta.id)) {
+        return;
+      }
+      // 若 onCreated 评估正在异步进行中，先缓存新文件名，待其释放 inFlightDownloads 后立刻补评
+      if (inFlightDownloads.has(delta.id)) {
+        pendingFilenames.set(delta.id, delta.filename.current);
+        setTimeout(() => pendingFilenames.delete(delta.id), 60_000);
         return;
       }
       void (async () => {
@@ -558,11 +590,19 @@ if (api.webRequest) {
     (details) => {
       if (!details || !details.url) return;
       const now = Date.now();
-      recentRequestMethods.set(details.url, {
-        method: (details.method || "").toUpperCase(),
-        at: now,
-      });
-      if (recentRequestMethods.size > 512) {
+      const rawMethod = (details.method || "").toUpperCase();
+      const reqId = details.requestId != null ? String(details.requestId) : "";
+      const chainMethod = reqId ? requestMethodById.get(reqId)?.method : "";
+      // 同一 requestId 经过 302/303 重定向后，绝不把源请求的非 GET（如 POST）覆盖成 GET
+      const effectiveMethod =
+        chainMethod && chainMethod !== "GET" ? chainMethod : rawMethod || chainMethod;
+      if (reqId && effectiveMethod) {
+        requestMethodById.set(reqId, { method: effectiveMethod, at: now });
+      }
+      if (effectiveMethod) {
+        recentRequestMethods.set(details.url, { method: effectiveMethod, at: now });
+      }
+      if (recentRequestMethods.size > 512 || requestMethodById.size > 512) {
         pruneMethodCache(now);
       }
     },
@@ -574,14 +614,21 @@ if (api.webRequest) {
       (details) => {
         if (!details || !details.redirectUrl) return;
         const now = Date.now();
-        // 重定向链继承源请求的 HTTP 方法（如 POST 302/303 -> GET 下载时仍视为非幂等来源）
+        const reqId = details.requestId != null ? String(details.requestId) : "";
+        const chainMethod = reqId ? requestMethodById.get(reqId)?.method : "";
         const prior = details.url ? recentRequestMethods.get(details.url)?.method : "";
-        const method =
-          prior && prior !== "GET"
-            ? prior
-            : (details.method || prior || "").toUpperCase();
-        if (method) {
-          recentRequestMethods.set(details.redirectUrl, { method, at: now });
+        const rawMethod = (details.method || "").toUpperCase();
+        const effectiveMethod =
+          (chainMethod && chainMethod !== "GET" && chainMethod) ||
+          (prior && prior !== "GET" && prior) ||
+          rawMethod ||
+          chainMethod ||
+          prior;
+        if (effectiveMethod) {
+          if (reqId) {
+            requestMethodById.set(reqId, { method: effectiveMethod, at: now });
+          }
+          recentRequestMethods.set(details.redirectUrl, { method: effectiveMethod, at: now });
         }
       },
       { urls: ["http://*/*", "https://*/*"] },

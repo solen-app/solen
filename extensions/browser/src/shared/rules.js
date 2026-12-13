@@ -90,6 +90,44 @@ function extractExtFromName(name) {
 }
 
 /**
+ * 判断 Cookie Store ID 是否属于无痕/私密浏览上下文。
+ * - Firefox 固定为 `"firefox-private"`（严禁把 `"firefox-default"` 或 Multi-Account Containers 的 `"firefox-container-*"` 当作私密 Store）；
+ * - Chromium 默认普通 Store 为 `"0"`，无痕窗口使用独立的非 `"0"` Store。
+ * @param {string | null | undefined} storeId
+ * @returns {boolean}
+ */
+export function isPrivateCookieStore(storeId) {
+  if (typeof storeId !== "string" || !storeId) {
+    return false;
+  }
+  if (storeId === "firefox-private") {
+    return true;
+  }
+  if (storeId === "0" || storeId === "firefox-default" || storeId.startsWith("firefox-container-")) {
+    return false;
+  }
+  return !storeId.startsWith("firefox-");
+}
+
+/**
+ * 结合浏览器下载项方法、初始 URL 方法与最终 URL 方法解析用于接管判定的有效 HTTP 方法。
+ * 只要任一环节记录了非 GET（例如 POST -> 303 -> GET 重定向链），一律返回该非 GET 方法以放行给浏览器；
+ * 全部未知时返回空串，由 `shouldAutoTakeover` 判定为 `unknown-method` 放行。
+ * @param {{ itemMethod?: string, initialUrlMethod?: string, finalUrlMethod?: string }} methods
+ * @returns {string}
+ */
+export function resolveEffectiveDownloadMethod({ itemMethod, initialUrlMethod, finalUrlMethod }) {
+  const candidates = [itemMethod, initialUrlMethod, finalUrlMethod]
+    .map((m) => String(m || "").trim().toUpperCase())
+    .filter(Boolean);
+  if (candidates.length === 0) {
+    return "";
+  }
+  const nonGet = candidates.find((m) => m !== "GET");
+  return nonGet || "GET";
+}
+
+/**
  * 综合判定是否应自动接管一次浏览器下载。
  *
  * 严格遵循零丢单与安全红线：
