@@ -1100,9 +1100,10 @@ pub(super) fn batch_group(batch: &Batch, members: &[&Row]) -> Group {
         .iter()
         .any(|r| r.discarding || matches!(r.task.status, Status::Running | Status::Preparing));
     let has_queued = members.iter().any(|r| r.task.status == Status::Queued);
+    let has_paused = members.iter().any(|r| r.task.status == Status::Paused);
     let has_need = members.iter().any(|r| r.needs_user());
-    // 其余条目都停下/完成、只剩需要处理的失败或询问项时，批次行整体移入「等你处理」（稿 B3）
-    if !has_running && !has_queued && has_need {
+    // 其余条目都完成、只剩需要处理的失败或询问项（无运行、排队或已暂停项）时，批次行整体移入「等你处理」（稿 B3）
+    if !has_running && !has_queued && !has_paused && has_need {
         return Group::Waiting;
     }
     if has_running {
@@ -1618,20 +1619,36 @@ fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
                 color: theme::ink_2(),
             },
         },
-        Group::Paused => BatchLook {
-            mark: Mark::Batch(progress, theme::alpha(theme::ink(), 0.5)),
-            detail: tr_format!(
+        Group::Paused => {
+            let need = waiting_cnt + failed_cnt;
+            let base = tr_format!(
                 "{done} / {total} 完成 · 已暂停",
                 "{done} / {total} 完成 · 已暫停",
                 "{done} / {total} done · Paused"
-            ),
-            warn_tail: None,
-            right: Right::Text {
-                main: tr!("已暂停", "已暫停", "Paused").to_owned(),
-                sub: None,
-                color: theme::ink_2(),
-            },
-        },
+            );
+            let (detail, warn_tail) = if need > 0 {
+                (
+                    format!("{base} · "),
+                    Some(tr_format!(
+                        "{need} 个等你",
+                        "{need} 個等你",
+                        "{need} waiting"
+                    )),
+                )
+            } else {
+                (base, None)
+            };
+            BatchLook {
+                mark: Mark::Batch(progress, theme::alpha(theme::ink(), 0.5)),
+                detail,
+                warn_tail,
+                right: Right::Text {
+                    main: tr!("已暂停", "已暫停", "Paused").to_owned(),
+                    sub: None,
+                    color: theme::ink_2(),
+                },
+            }
+        }
     }
 }
 /// 任务 `row` 在列表里的样子；`now` 为算速度的时刻，`unix` 为此刻的 Unix 秒，`pages` 为开着的内置网页数与上限。
@@ -2403,6 +2420,30 @@ mod tests {
                 },
                 Entry::Group(Group::Active, 1),
                 Entry::Batch(BatchId(20), Group::Active),
+            ]
+        );
+
+        // 整批暂停且含失败项时：批次行必须留在「已暂停」，失败子项浮出到「等你处理」
+        let mut r_paused = row(5, Status::Paused, 3);
+        r_paused.task.batch_id = Some(BatchId(20));
+        let mut r_fail_while_paused = row(6, failed(), 9);
+        r_fail_while_paused.task.batch_id = Some(BatchId(20));
+        assert_eq!(
+            arrange_all(
+                &[r_paused, r_fail_while_paused],
+                std::slice::from_ref(&active_batch),
+                KindFilter::All,
+                "",
+            ),
+            vec![
+                Entry::Group(Group::Waiting, 1),
+                Entry::Task {
+                    id: TaskId(6),
+                    group: Group::Waiting,
+                    from_batch: Some(BatchId(20)),
+                },
+                Entry::Group(Group::Paused, 1),
+                Entry::Batch(BatchId(20), Group::Paused),
             ]
         );
 

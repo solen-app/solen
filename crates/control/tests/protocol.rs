@@ -1147,9 +1147,10 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
         assert_eq!(created["kind"], "batch");
         let batch_id = created["batch"]["id"].as_i64().unwrap();
         assert_eq!(created["batch"]["phase"], "previewing");
+        assert_eq!(created["batch"]["source"]["kind"], "paste");
 
         // 等待后台探测收敛
-        loop {
+        let probed_batch = loop {
             let got = client
                 .call("batches.get", json!({ "id": batch_id }))
                 .await
@@ -1159,14 +1160,95 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
                 .iter()
                 .all(|item| item["probeState"]["state"].as_str().unwrap() != "probing");
             if all_probed {
-                break;
+                break got["batch"].clone();
             }
             client
                 .until(|method, params| {
                     method == "batch.changed" && params["batch"]["id"] == batch_id
                 })
                 .await;
-        }
+        };
+
+        // 校验 wire 字段名均为 camelCase、枚举取值均为 kebab-case
+        let probed_items = probed_batch["items"].as_array().unwrap();
+        let existing_item = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/one.bin"))
+            .unwrap();
+        assert_eq!(existing_item["mediaKind"], "file");
+        assert_eq!(existing_item["probeState"]["state"], "ready");
+        assert_eq!(existing_item["duplicate"]["kind"], "existing-task");
+        assert_eq!(existing_item["duplicate"]["torrentLocked"], false);
+        assert!(existing_item["duplicate"]["taskId"].as_i64().is_some());
+        assert_eq!(existing_item["meta"]["exactSize"], true);
+        assert_eq!(existing_item["overrides"]["maxHeight"], "inherit");
+
+        let auth_item = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/two.bin"))
+            .unwrap();
+        assert_eq!(auth_item["probeState"]["state"], "needs-attention");
+        assert_eq!(
+            auth_item["probeState"]["attention"]["kind"],
+            "auth-or-challenge"
+        );
+        assert_eq!(auth_item["probeState"]["attention"]["status"], 403);
+
+        let bad_item = probed_items
+            .iter()
+            .find(|i| i["rawText"] == "无效行")
+            .unwrap();
+        assert_eq!(bad_item["probeState"]["state"], "unusable");
+        assert_eq!(bad_item["probeState"]["reason"]["kind"], "invalid-link");
+
+        // 校验单条覆盖的三态 maxHeight 与 camelCase customName 往返
+        let fresh_item_id = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/one.bin?v=2"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let overridden = client
+            .call(
+                "batches.setItemOverride",
+                json!({
+                    "id": batch_id,
+                    "itemId": fresh_item_id,
+                    "maxHeight": null,
+                    "customName": "自定义名",
+                }),
+            )
+            .await
+            .unwrap();
+        let ov_item = overridden["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == fresh_item_id)
+            .unwrap();
+        assert!(ov_item["overrides"]["maxHeight"].is_null());
+        assert_eq!(ov_item["overrides"]["customName"], "自定义名");
+
+        let reset_ov = client
+            .call(
+                "batches.setItemOverride",
+                json!({
+                    "id": batch_id,
+                    "itemId": fresh_item_id,
+                    "maxHeight": "inherit",
+                    "customName": null,
+                }),
+            )
+            .await
+            .unwrap();
+        let reset_item = reset_ov["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == fresh_item_id)
+            .unwrap();
+        assert_eq!(reset_item["overrides"]["maxHeight"], "inherit");
+        assert!(reset_item["overrides"]["customName"].is_null());
 
         let updated = client
             .call(

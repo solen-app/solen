@@ -667,30 +667,29 @@ fn set_batch_preferences(
     patch: call::SetBatchPreferences,
 ) -> Result<solen_app::Batch, Fault> {
     let batch_id = BatchId(patch.id);
-    let current = handle.batch(batch_id)?;
-    let mut prefs = current.preferences;
-    if let Some(max_height) = patch.max_height {
-        prefs.max_height = max_height;
-    }
-    if let Some(pref) = patch.web_preference {
-        prefs.web_preference = match pref {
-            call::Preference::Compatible => Preference::Compatible,
-            call::Preference::Quality => Preference::Quality,
-        };
-    }
-    if let Some(audio_only) = patch.audio_only {
-        prefs.audio_only = audio_only;
-    }
-    if let Some(folder) = patch.folder {
-        prefs.folder = folder;
-    }
-    if let Some(auto_categorize) = patch.auto_categorize {
-        prefs.auto_categorize = auto_categorize;
-    }
-    if let Some(naming_template) = patch.naming_template {
-        prefs.naming_template = naming_template;
-    }
-    Ok(handle.set_batch_preferences(batch_id, prefs)?)
+    Ok(handle.update_batch_preferences(batch_id, |prefs| {
+        if let Some(max_height) = patch.max_height {
+            prefs.max_height = max_height;
+        }
+        if let Some(pref) = patch.web_preference {
+            prefs.web_preference = match pref {
+                call::Preference::Compatible => Preference::Compatible,
+                call::Preference::Quality => Preference::Quality,
+            };
+        }
+        if let Some(audio_only) = patch.audio_only {
+            prefs.audio_only = audio_only;
+        }
+        if let Some(folder) = patch.folder {
+            prefs.folder = folder;
+        }
+        if let Some(auto_categorize) = patch.auto_categorize {
+            prefs.auto_categorize = auto_categorize;
+        }
+        if let Some(naming_template) = patch.naming_template {
+            prefs.naming_template = naming_template;
+        }
+    })?)
 }
 
 fn set_batch_item_override(
@@ -699,29 +698,21 @@ fn set_batch_item_override(
 ) -> Result<solen_app::Batch, Fault> {
     let batch_id = BatchId(patch.id);
     let item_id = BatchItemId(patch.item_id);
-    let current = handle.batch(batch_id)?;
-    let item = current
-        .items
-        .iter()
-        .find(|i| i.id == item_id)
-        .ok_or_else(|| {
-            Fault::invalid_params(format!("批次 {} 中没有条目 {}", patch.id, patch.item_id))
-        })?;
-    let mut ov = item.overrides.clone();
-    if let Some(mh) = patch.max_height {
-        ov.max_height = match mh {
-            call::ItemMaxHeightPatch::Inherit => None,
-            call::ItemMaxHeightPatch::Unlimited => Some(None),
-            call::ItemMaxHeightPatch::Cap(h) => Some(Some(h)),
-        };
-    }
-    if let Some(audio_only) = patch.audio_only {
-        ov.audio_only = audio_only;
-    }
-    if let Some(custom_name) = patch.custom_name {
-        ov.custom_name = custom_name;
-    }
-    Ok(handle.set_batch_item_override(batch_id, item_id, ov)?)
+    Ok(handle.update_batch_item_override(batch_id, item_id, |ov| {
+        if let Some(mh) = patch.max_height {
+            ov.max_height = match mh {
+                call::ItemMaxHeightPatch::Inherit => None,
+                call::ItemMaxHeightPatch::Unlimited => Some(None),
+                call::ItemMaxHeightPatch::Cap(h) => Some(Some(h)),
+            };
+        }
+        if let Some(audio_only) = patch.audio_only {
+            ov.audio_only = audio_only;
+        }
+        if let Some(custom_name) = patch.custom_name {
+            ov.custom_name = custom_name;
+        }
+    })?)
 }
 
 fn parse_failure_kind(code: &str) -> Result<FailureKind, Fault> {

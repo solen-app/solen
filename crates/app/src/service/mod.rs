@@ -1851,6 +1851,20 @@ async fn run_discard(
         // 运行登记释放时先置为 true 再丢弃发送端，等到值或发送端已丢弃都说明任务已停下
         let _stopped = stopped.wait_for(|done| *done).await;
     }
+    // 若运行中任务在收到取消信号前恰好已完成（Status::Done），绝不能删除磁盘上的用户成品文件，转为停止做种并仅移除记录
+    let completed_seeding = {
+        let mut store = lock(&shared.store);
+        let tx = store.transaction()?;
+        let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+        (task.status == Status::Done).then_some(task.seeding)
+    };
+    if let Some(seeding) = completed_seeding {
+        if seeding && let Ok(Some(mut ended)) = shared.stop_seeding(id) {
+            let _ = ended.wait_for(|done| *done).await;
+        }
+        shared.forget_inner(id, true)?;
+        return Ok(Vec::new());
+    }
     // 还没定下的任务磁盘上没有东西（取种子信息加进会话的种子已随那一轮准备停下而移除）
     let pending = {
         let mut store = lock(&shared.store);
@@ -2775,12 +2789,16 @@ impl Shared {
     /// 见 [`Handle::forget`]：不在做种的任务。在做种的报 [`Error::Seeding`]，在运行的（含刚停下、还在收尾的）报
     /// [`Error::Running`]。删了记录在 `store` 锁内发 [`Event::Removed`]。
     fn forget(&self, id: TaskId) -> Result<(), Error> {
+        self.forget_inner(id, false)
+    }
+
+    fn forget_inner(&self, id: TaskId, allow_discarding: bool) -> Result<(), Error> {
         let mut store = lock(&self.store);
         let (part, emptied) = self.write_in(&mut store, |tx| {
             if lock(&self.running).contains_key(&id) {
                 return Err(Error::Running(id));
             }
-            if lock(&self.discarding).contains(&id) {
+            if !allow_discarding && lock(&self.discarding).contains(&id) {
                 return Err(Error::Discarding(id));
             }
             if lock(&self.seeders).contains_key(&id) {

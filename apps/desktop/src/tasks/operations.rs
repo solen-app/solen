@@ -229,13 +229,20 @@ impl Tasks {
         if trimmed.is_empty() {
             return;
         }
-        if let Err(error) = self.service.rename_batch(id, trimmed) {
-            self.add_notice(tr_format!(
-                "重命名批次失败：{}",
-                "重新命名批次失敗：{}",
-                "Could not rename batch. {}",
-                crate::i18n::error(&error)
-            ));
+        match self.service.rename_batch(id, trimmed) {
+            Ok(updated) => {
+                if let Some(slot) = self.batches.iter_mut().find(|b| b.id == updated.id) {
+                    *slot = updated;
+                }
+            }
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "重命名批次失败：{}",
+                    "重新命名批次失敗：{}",
+                    "Could not rename batch. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
         }
         cx.notify();
     }
@@ -246,13 +253,20 @@ impl Tasks {
         prefs: BatchPreferences,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.service.set_batch_preferences(id, prefs) {
-            self.add_notice(tr_format!(
-                "更新批量偏好失败：{}",
-                "更新批次偏好失敗：{}",
-                "Could not update batch preferences. {}",
-                crate::i18n::error(&error)
-            ));
+        match self.service.set_batch_preferences(id, prefs) {
+            Ok(updated) => {
+                if let Some(slot) = self.batches.iter_mut().find(|b| b.id == updated.id) {
+                    *slot = updated;
+                }
+            }
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "更新批量偏好失败：{}",
+                    "更新批次偏好失敗：{}",
+                    "Could not update batch preferences. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
         }
         cx.notify();
     }
@@ -264,13 +278,20 @@ impl Tasks {
         checked: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.service.set_batch_checked(id, item_ids, checked) {
-            self.add_notice(tr_format!(
-                "更新勾选状态失败：{}",
-                "更新勾選狀態失敗：{}",
-                "Could not update selection. {}",
-                crate::i18n::error(&error)
-            ));
+        match self.service.set_batch_checked(id, item_ids, checked) {
+            Ok(updated) => {
+                if let Some(slot) = self.batches.iter_mut().find(|b| b.id == updated.id) {
+                    *slot = updated;
+                }
+            }
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "更新勾选状态失败：{}",
+                    "更新勾選狀態失敗：{}",
+                    "Could not update selection. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
         }
         cx.notify();
     }
@@ -282,13 +303,20 @@ impl Tasks {
         overrides: BatchItemOverride,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.service.set_batch_item_override(id, item_id, overrides) {
-            self.add_notice(tr_format!(
-                "更新单条设置失败：{}",
-                "更新單條設定失敗：{}",
-                "Could not update item override. {}",
-                crate::i18n::error(&error)
-            ));
+        match self.service.set_batch_item_override(id, item_id, overrides) {
+            Ok(updated) => {
+                if let Some(slot) = self.batches.iter_mut().find(|b| b.id == updated.id) {
+                    *slot = updated;
+                }
+            }
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "更新单条设置失败：{}",
+                    "更新單條設定失敗：{}",
+                    "Could not update item override. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
         }
         cx.notify();
     }

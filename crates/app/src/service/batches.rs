@@ -129,7 +129,17 @@ impl Handle {
         id: BatchId,
         preferences: BatchPreferences,
     ) -> Result<Batch, Error> {
-        self.shared.set_batch_preferences(id, preferences)
+        self.shared
+            .update_batch_preferences(id, move |dst| *dst = preferences)
+    }
+
+    /// 在单次存储锁内原子读取并增量修改预览态批次的统一下载偏好。
+    pub fn update_batch_preferences(
+        &self,
+        id: BatchId,
+        modify: impl FnOnce(&mut BatchPreferences),
+    ) -> Result<Batch, Error> {
+        self.shared.update_batch_preferences(id, modify)
     }
 
     /// 批量或单条修改预览条目的勾选状态（不可勾选的「无法下载」与底层锁定的 BT 种子自动跳过）。
@@ -149,7 +159,18 @@ impl Handle {
         item_id: BatchItemId,
         overrides: BatchItemOverride,
     ) -> Result<Batch, Error> {
-        self.shared.set_batch_item_override(id, item_id, overrides)
+        self.shared
+            .update_batch_item_override(id, item_id, move |dst| *dst = overrides)
+    }
+
+    /// 在单次存储锁内原子读取并增量修改单条预览项目的覆盖项。
+    pub fn update_batch_item_override(
+        &self,
+        id: BatchId,
+        item_id: BatchItemId,
+        modify: impl FnOnce(&mut BatchItemOverride),
+    ) -> Result<Batch, Error> {
+        self.shared.update_batch_item_override(id, item_id, modify)
     }
 
     /// 开始下载批次中所有已勾选的可下载条目：不必等后台探测全部结束，按预览顺序连续排入队列并自动套用批次规则。
@@ -333,10 +354,7 @@ impl Shared {
             return Ok(SubmitOutcome::Single(out));
         }
 
-        let auto_categorize = {
-            let settings = self.settings()?;
-            settings.categorize
-        };
+        let auto_categorize = self.settings()?.categorize && self.is_default_folder(&folder);
         let entries: Vec<BatchEntryInput> = parsed
             .into_iter()
             .map(|res| match res {
@@ -367,9 +385,6 @@ impl Shared {
         let Ok(settings) = self.settings() else {
             return true;
         };
-        if !settings.categorize {
-            return true;
-        }
         match &settings.folder {
             None => true,
             Some(default_dir) => match (
@@ -625,7 +640,9 @@ impl Shared {
                         return;
                     }
                     if let Some((kind, state, meta)) = outcome {
-                        shared_c.apply_batch_item_probe(batch_id, item_id, kind, state, meta);
+                        shared_c.apply_batch_item_probe(
+                            batch_id, item_id, kind, state, meta, &cancel_c,
+                        );
                     }
                 });
             }
@@ -990,7 +1007,11 @@ impl Shared {
                         resolution,
                         live: probe.live,
                         content_id: None,
-                        selected_video_key: variant.map(|v| format!("{:?}", v.key)),
+                        selected_video_key: Some(
+                            crate::preference::StoredPreference::variant_track_key_of(
+                                variant.map(|v| &v.key),
+                            ),
+                        ),
                         has_video: true,
                     },
                 )
@@ -1105,9 +1126,10 @@ impl Shared {
         kind: BatchMediaKind,
         state: BatchProbeState,
         meta: BatchProbeMeta,
+        cancel: &CancellationToken,
     ) {
         let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
+        if self.closed.load(Ordering::Relaxed) || cancel.is_cancelled() {
             return;
         }
         let Ok(tasks) = self.tasks_in(&mut store) else {
@@ -1164,33 +1186,67 @@ impl Shared {
         Ok(batch)
     }
 
-    fn set_batch_preferences(
-        &self,
+    fn update_batch_preferences(
+        self: &Arc<Self>,
         id: BatchId,
-        mut preferences: BatchPreferences,
+        modify: impl FnOnce(&mut BatchPreferences),
     ) -> Result<Batch, Error> {
-        if !preferences.folder.is_absolute() {
-            return Err(Error::RelativeFolder(preferences.folder));
+        let (batch, needs_reprobe) = {
+            let mut store = lock(&self.store);
+            let tasks = self.tasks_in(&mut store)?;
+            let discarding = lock(&self.discarding).clone();
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+            let old_prefs = batch.preferences.clone();
+            let mut preferences = old_prefs.clone();
+            modify(&mut preferences);
+            if !preferences.folder.is_absolute() {
+                return Err(Error::RelativeFolder(preferences.folder));
+            }
+            preferences.folder =
+                std::path::absolute(&preferences.folder).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Normalize,
+                    path: preferences.folder.clone(),
+                    cause,
+                })?;
+
+            let cap_changed = old_prefs.max_height != preferences.max_height;
+            let pref_changed = old_prefs.web_preference != preferences.web_preference;
+            let audio_changed = old_prefs.audio_only != preferences.audio_only;
+            let mut reprobe = false;
+            if batch.phase == BatchPhase::Previewing
+                && (cap_changed || pref_changed || audio_changed)
+            {
+                self.cancel_batch_prober(id);
+                for item in &mut batch.items {
+                    let is_video_item =
+                        item.meta.has_video || item.media_kind.uses_video_preferences();
+                    if !is_video_item || !matches!(item.probe_state, BatchProbeState::Ready) {
+                        continue;
+                    }
+                    let affected = pref_changed
+                        || (cap_changed && item.overrides.max_height.is_none())
+                        || (audio_changed && item.overrides.audio_only.is_none());
+                    if affected && item.url.is_some() {
+                        invalidate_item_video_probe(item);
+                        reprobe = true;
+                    }
+                }
+            }
+            batch.preferences = preferences.clone();
+            batch_store::set_batch_preferences(&tx, id, &preferences)?;
+            let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
+            batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            self.commit(tx, applied)?;
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch.clone()),
+            });
+            (batch, reprobe)
+        };
+        if needs_reprobe {
+            self.spawn_batch_prober(id);
         }
-        preferences.folder =
-            std::path::absolute(&preferences.folder).map_err(|cause| Error::Io {
-                action: crate::IoAction::Normalize,
-                path: preferences.folder.clone(),
-                cause,
-            })?;
-        let mut store = lock(&self.store);
-        let tasks = self.tasks_in(&mut store)?;
-        let discarding = lock(&self.discarding).clone();
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        batch_store::set_batch_preferences(&tx, id, &preferences)?;
-        let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-        let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
-        batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
-        self.commit(tx, applied)?;
-        self.events.send(Event::BatchChanged {
-            batch: Box::new(batch.clone()),
-        });
         Ok(batch)
     }
 
@@ -1224,47 +1280,66 @@ impl Shared {
         Ok(batch)
     }
 
-    fn set_batch_item_override(
-        &self,
+    fn update_batch_item_override(
+        self: &Arc<Self>,
         id: BatchId,
         item_id: BatchItemId,
-        mut overrides: BatchItemOverride,
+        modify: impl FnOnce(&mut BatchItemOverride),
     ) -> Result<Batch, Error> {
-        if overrides
-            .custom_name
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty())
-        {
-            overrides.custom_name = None;
-        }
-        let mut store = lock(&self.store);
-        let tasks = self.tasks_in(&mut store)?;
-        let discarding = lock(&self.discarding).clone();
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-        if batch.phase != BatchPhase::Previewing {
-            return Err(Error::InvalidInput(format!(
-                "{id}已开始下载，不能修改预览单条设置"
-            )));
-        }
-        let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
-            return Err(Error::InvalidInput(format!("{id}中没有条目 {}", item_id.0)));
+        let (batch, needs_reprobe) = {
+            let mut store = lock(&self.store);
+            let tasks = self.tasks_in(&mut store)?;
+            let discarding = lock(&self.discarding).clone();
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+            if batch.phase != BatchPhase::Previewing {
+                return Err(Error::InvalidInput(format!(
+                    "{id}已开始下载，不能修改预览单条设置"
+                )));
+            }
+            let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
+                return Err(Error::InvalidInput(format!("{id}中没有条目 {}", item_id.0)));
+            };
+            let old_ov = item.overrides.clone();
+            let mut overrides = old_ov.clone();
+            modify(&mut overrides);
+            if overrides
+                .custom_name
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                overrides.custom_name = None;
+            }
+            let track_changed = old_ov.max_height != overrides.max_height
+                || old_ov.audio_only != overrides.audio_only;
+            item.overrides = overrides;
+            let mut reprobe = false;
+            if track_changed
+                && (item.meta.has_video || item.media_kind.uses_video_preferences())
+                && matches!(item.probe_state, BatchProbeState::Ready)
+                && item.url.is_some()
+            {
+                self.cancel_batch_prober(id);
+                invalidate_item_video_probe(item);
+                reprobe = true;
+            }
+            let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
+            batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            self.commit(tx, applied)?;
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch.clone()),
+            });
+            (batch, reprobe)
         };
-        item.overrides = overrides;
-        let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
-        batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
-        self.commit(tx, applied)?;
-        self.events.send(Event::BatchChanged {
-            batch: Box::new(batch.clone()),
-        });
+        if needs_reprobe {
+            self.spawn_batch_prober(id);
+        }
         Ok(batch)
     }
 
     async fn start_batch(self: &Arc<Self>, id: BatchId, started_at: i64) -> Result<Batch, Error> {
-        self.cancel_batch_prober(id);
-
-        // 先在锁外预读本机 `.torrent` 文件的种子字节，避免持 `store` 锁读磁盘
+        // 先在锁外预读本机 `.torrent` 文件的种子字节，避免持 `store` 锁读磁盘（且不提前取消后台探测，防止失败时预览僵死）
         let file_urls: Vec<(BatchItemId, Url)> = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
@@ -1283,12 +1358,18 @@ impl Shared {
                 .collect()
         };
 
-        let mut preloaded_torrents: HashMap<BatchItemId, (String, Vec<u8>)> = HashMap::new();
+        struct PreloadedTorrent {
+            hash: String,
+            name: String,
+            size: u64,
+            resume: Vec<u8>,
+        }
+        let mut preloaded_torrents: HashMap<BatchItemId, PreloadedTorrent> = HashMap::new();
         for (item_id, url) in file_urls {
             let path = url
                 .to_file_path()
                 .map_err(|()| Error::InvalidInput(format!("种子文件的地址不是本机路径：{url}")))?;
-            let (hash, resume) = tokio::task::spawn_blocking(move || {
+            let loaded = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&path).map_err(|cause| Error::Io {
                     action: crate::IoAction::Read,
                     path,
@@ -1296,39 +1377,126 @@ impl Shared {
                 })?;
                 let resume = torrent::torrent_from_file(&bytes)?;
                 let info = TorrentInfo::of(&resume)?;
-                Ok::<_, Error>((info.info_hash, resume))
+                let size = info.wanted();
+                Ok::<_, Error>(PreloadedTorrent {
+                    hash: info.info_hash,
+                    name: info.name,
+                    size,
+                    resume,
+                })
             })
             .await
             .expect("读种子文件不会 panic")?;
-            preloaded_torrents.insert(item_id, (hash, resume));
+            preloaded_torrents.insert(item_id, loaded);
         }
 
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
+        let tasks = self.tasks_in(&mut store)?;
+        let discarding = lock(&self.discarding).clone();
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;
-        let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+        let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
         if batch.phase != BatchPhase::Previewing {
             return Err(Error::InvalidInput(format!("{id}已开始下载")));
         }
 
-        let selected: Vec<&BatchItem> = batch
-            .items
-            .iter()
-            .filter(|item| item.checked && item.can_check() && item.url.is_some())
-            .collect();
-        if selected.is_empty() {
+        // 将未探测完的 `.torrent` 信息回填并做一次最终去重合并，避免提前点击开始时同批重复种子或列表已占种子抛错阻断整批
+        if !preloaded_torrents.is_empty() {
+            for item in &mut batch.items {
+                if let Some(t) = preloaded_torrents.get(&item.id)
+                    && item.meta.content_id.is_none()
+                {
+                    item.media_kind = BatchMediaKind::Torrent;
+                    item.probe_state = BatchProbeState::Ready;
+                    if item.meta.title.is_none() {
+                        item.meta.title = Some(t.name.clone());
+                    }
+                    item.meta.size = Some(t.size);
+                    item.meta.exact_size = true;
+                    item.meta.content_id = Some(RawContentId::Torrent {
+                        info_hash: t.hash.clone(),
+                    });
+                }
+            }
+            let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
+            batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+        }
+
+        // 核对尚未定下的 `file:` 种子任务（`store::task_with_torrent`）是否已在列表中占用 BT 哈希，并过滤批内重复哈希
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+        let mut first_taken: Option<TaskId> = None;
+        let mut locked_dirty = false;
+        let mut selected_ids: Vec<BatchItemId> = Vec::new();
+        for item in &mut batch.items {
+            if !item.checked || !item.can_check() || item.url.is_none() {
+                continue;
+            }
+            let url = item.url.as_ref().expect("已检查 is_some");
+            let maybe_hash = if url.scheme() == "magnet" {
+                Some(
+                    solen_torrent::magnet_id(url.as_str())
+                        .map_err(|e| Error::InvalidInput(format!("磁力链接无效：{e}")))?
+                        .as_str()
+                        .to_owned(),
+                )
+            } else if url.scheme() == "file" {
+                Some(
+                    preloaded_torrents
+                        .get(&item.id)
+                        .ok_or_else(|| Error::InvalidInput("未能读取种子文件".to_owned()))?
+                        .hash
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            if let Some(hash) = maybe_hash {
+                if let Some(existing_tid) = store::task_with_torrent(&tx, &hash)? {
+                    first_taken.get_or_insert(existing_tid);
+                    item.duplicate = BatchDuplicate::ExistingTask {
+                        task_id: existing_tid,
+                        torrent_locked: true,
+                    };
+                    item.checked = false;
+                    locked_dirty = true;
+                    continue;
+                }
+                if !seen_hashes.insert(hash) {
+                    item.checked = false;
+                    locked_dirty = true;
+                    continue;
+                }
+            }
+            selected_ids.push(item.id);
+        }
+        if locked_dirty {
+            batch_store::save_reconciled_preview(&tx, &batch, &[])?;
+        }
+        if selected_ids.is_empty() {
+            if let Some(taken_tid) = first_taken {
+                self.commit(tx, applied)?;
+                self.events.send(Event::BatchChanged {
+                    batch: Box::new(batch),
+                });
+                return Err(Error::TorrentTaken(taken_tid));
+            }
             return Err(Error::InvalidInput("请至少勾选一项可下载的内容".to_owned()));
         }
 
-        let seq_total = selected.len();
+        let seq_total = selected_ids.len();
         let mut started_links: Vec<(BatchItemId, TaskId, usize, usize)> =
             Vec::with_capacity(seq_total);
         let mut created_tasks: Vec<Task> = Vec::with_capacity(seq_total);
 
-        for (idx, item) in selected.into_iter().enumerate() {
+        for (idx, sel_id) in selected_ids.into_iter().enumerate() {
+            let item = batch
+                .items
+                .iter()
+                .find(|i| i.id == sel_id)
+                .expect("刚选出的条目一定在批次里");
             let seq_idx = idx + 1;
             let url = item.url.as_ref().expect("上方已过滤 url.is_some()");
             let torrent_pair: Option<(String, Option<&[u8]>)> = if url.scheme() == "magnet" {
@@ -1336,10 +1504,10 @@ impl Shared {
                     .map_err(|e| Error::InvalidInput(format!("磁力链接无效：{e}")))?;
                 Some((hash.as_str().to_owned(), None))
             } else if url.scheme() == "file" {
-                let (hash, resume) = preloaded_torrents
+                let loaded = preloaded_torrents
                     .get(&item.id)
                     .ok_or_else(|| Error::InvalidInput("未能读取种子文件".to_owned()))?;
-                Some((hash.clone(), Some(resume.as_slice())))
+                Some((loaded.hash.clone(), Some(loaded.resume.as_slice())))
             } else {
                 None
             };
@@ -1386,6 +1554,7 @@ impl Shared {
         batch_store::activate_batch(&tx, id, started_at, &started_links)?;
         let updated_batch = batch_store::get_batch(&tx, id)?.expect("刚激活的批次一定存在");
         self.commit(tx, applied)?;
+        self.cancel_batch_prober(id);
 
         for task in created_tasks {
             self.launch_prepared_task_in_lock(task);
@@ -1595,80 +1764,138 @@ impl Shared {
         id: BatchId,
         kind: FailureKind,
     ) -> Result<usize, Error> {
-        let targets: Vec<(TaskId, bool)> = {
+        let target_ids: Vec<TaskId> = {
             let mut store = lock(&self.store);
             self.batch_member_tasks(&mut store, id)?
                 .into_iter()
                 .filter(|t| matches!(&t.status, Status::Failed(f) if f.kind == kind))
-                .map(|t| {
-                    let forget_only = self.plan(&t).actions.contains(&Action::Forget);
-                    (t.id, forget_only)
-                })
+                .map(|t| t.id)
                 .collect()
         };
         let handle = Handle {
             shared: self.clone(),
         };
         let mut removed = 0;
-        for (tid, forget_only) in targets {
-            if forget_only {
-                if self.forget(tid).is_ok() {
-                    removed += 1;
+        for tid in target_ids {
+            let task = match self.get(tid) {
+                Ok(t) => t,
+                Err(Error::NotFound(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            if !matches!(&task.status, Status::Failed(f) if f.kind == kind) {
+                continue;
+            }
+            if self.plan(&task).actions.contains(&Action::Forget) {
+                match self.forget(tid) {
+                    Ok(()) => removed += 1,
+                    Err(Error::NotFound(_)) => {}
+                    Err(err) => return Err(err),
                 }
-            } else if matches!(handle.discard(tid).await, Ok(Ok(_))) {
-                removed += 1;
+            } else {
+                match handle.discard(tid).await.expect("放弃任务协程不会 panic") {
+                    Ok(_) => removed += 1,
+                    Err(Error::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
         Ok(removed)
     }
 
     async fn discard_batch(self: &Arc<Self>, id: BatchId) -> Result<Vec<Leftover>, Error> {
-        self.cancel_batch_prober(id);
-        let (phase, member_tasks) = {
+        let preview_deleted = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
             let applied = self.apply_unsaved(&tx)?;
             let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-            let phase = batch.phase;
-            if phase == BatchPhase::Previewing {
+            if batch.phase == BatchPhase::Previewing {
+                self.cancel_batch_prober(id);
                 batch_store::delete_batch(&tx, id)?;
                 self.commit(tx, applied)?;
                 self.events.send(Event::BatchRemoved { id });
-                return Ok(Vec::new());
+                true
+            } else {
+                false
             }
-            drop(tx);
-            let tasks: Vec<(TaskId, bool, bool)> = self
-                .tasks_in(&mut store)?
-                .into_iter()
-                .filter(|t| t.batch_id == Some(id))
-                .map(|t| {
-                    let is_done =
-                        t.status == Status::Done || self.plan(&t).actions.contains(&Action::Forget);
-                    (t.id, is_done, t.seeding)
-                })
-                .collect();
-            let tx = store.transaction()?;
-            let applied = self.apply_unsaved(&tx)?;
-            batch_store::delete_batch(&tx, id)?;
-            self.commit(tx, applied)?;
-            self.events.send(Event::BatchRemoved { id });
-            (phase, tasks)
         };
-        let _ = phase;
+        if preview_deleted {
+            return Ok(Vec::new());
+        }
+
+        // 先暂停本批排队与运行中的子任务（先停排队再停运行，阻断 drain_queue 在放弃中途拉起同批后续排队项）
+        self.pause_batch(id)?;
+
+        let member_ids: Vec<TaskId> = {
+            let mut store = lock(&self.store);
+            self.batch_member_tasks(&mut store, id)?
+                .into_iter()
+                .map(|t| t.id)
+                .collect()
+        };
         let handle = Handle {
             shared: self.clone(),
         };
         let mut leftovers = Vec::new();
-        for (tid, forget_only, seeding) in member_tasks {
+        for tid in member_ids {
+            // 逐个在清理时刻重新读取最新状态，绝不按旧快照对刚转入 Status::Done 的任务执行物理删除
+            let task = match self.get(tid) {
+                Ok(t) => t,
+                Err(Error::NotFound(_)) => continue,
+                Err(err) => return Err(err),
+            };
+            let forget_only =
+                task.status == Status::Done || self.plan(&task).actions.contains(&Action::Forget);
             if forget_only {
-                if seeding && let Ok(Some(mut ended)) = self.stop_seeding(tid) {
+                if task.seeding
+                    && let Ok(Some(mut ended)) = self.stop_seeding(tid)
+                {
                     let _ = ended.wait_for(|done| *done).await;
                 }
-                let _ = self.forget(tid);
-            } else if let Ok(Ok(left)) = handle.discard(tid).await {
-                leftovers.extend(left);
+                match self.forget(tid) {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match handle.discard(tid).await.expect("放弃任务协程不会 panic") {
+                    Ok(left) => leftovers.extend(left),
+                    Err(Error::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
             }
         }
+
+        // 若该 Active 批次原本已无残留子任务（如子任务此前已被清空），兜底清理空批次并发出 BatchRemoved
+        let mut store = lock(&self.store);
+        let emptied = self.write_in(&mut store, |tx| {
+            let Some(_batch) = batch_store::get_batch(tx, id)? else {
+                return Ok(false);
+            };
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM task WHERE batch_id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )?;
+            if remaining == 0 {
+                batch_store::delete_batch(tx, id)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })?;
+        if emptied {
+            self.events.send(Event::BatchRemoved { id });
+        }
         Ok(leftovers)
+    }
+}
+
+/// 当视频选轨相关的批次偏好或单条覆盖变更时，清空已过期的选轨元数据并重新置为 `Probing`。
+fn invalidate_item_video_probe(item: &mut BatchItem) {
+    item.probe_state = BatchProbeState::Probing;
+    item.meta.selected_video_key = None;
+    item.meta.resolution = None;
+    item.meta.extension = None;
+    if !item.meta.exact_size {
+        item.meta.size = None;
     }
 }

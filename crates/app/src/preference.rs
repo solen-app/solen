@@ -108,6 +108,47 @@ impl TryFrom<&Preference> for StoredPreference {
     }
 }
 
+impl StoredPreference {
+    /// 用于批量去重轨道比对的稳定变体标识键：单层播放列表或最高画质为 `"best"`，多变体主播放列表为 `StoredVariant` 的稳定 JSON。
+    pub(crate) fn variant_track_key(&self) -> String {
+        match &self.variant {
+            StoredVariant::Best => "best".to_owned(),
+            other => serde_json::to_string(other).expect("StoredVariant 序列化不会失败"),
+        }
+    }
+
+    /// 由核心探测选中的变体身份 [`VariantKey`] 生成与 [`Self::variant_track_key`] 完全一致的标识键；无主播放列表传 `None`。
+    pub(crate) fn variant_track_key_of(key: Option<&VariantKey>) -> String {
+        match key {
+            None => "best".to_owned(),
+            Some(VariantKey::Stable {
+                id,
+                audio_group,
+                occurrence,
+            }) => serde_json::to_string(&StoredVariant::Stable {
+                id: id.clone(),
+                audio_group: audio_group.clone(),
+                occurrence: *occurrence,
+            })
+            .expect("StoredVariant 序列化不会失败"),
+            Some(VariantKey::Attributes {
+                bandwidth,
+                resolution,
+                codecs,
+                audio_group,
+                occurrence,
+            }) => serde_json::to_string(&StoredVariant::Attributes {
+                bandwidth: *bandwidth,
+                resolution: resolution.map(|r| [r.width, r.height]),
+                codecs: codecs.clone(),
+                audio_group: audio_group.clone(),
+                occurrence: *occurrence,
+            })
+            .expect("StoredVariant 序列化不会失败"),
+        }
+    }
+}
+
 impl StoredRendition {
     fn is_none(&self) -> bool {
         matches!(self, Self::None)

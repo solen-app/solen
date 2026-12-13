@@ -281,13 +281,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(st) = &mut self.batch_stage else {
-            return false;
-        };
-        if st.override_editor.take().is_some() {
+        let has_override_editor = self
+            .batch_stage
+            .as_ref()
+            .is_some_and(|st| st.override_editor.is_some());
+        if has_override_editor {
+            self.commit_override_custom_name(cx);
+            if let Some(st) = &mut self.batch_stage {
+                st.override_editor = None;
+            }
             cx.notify();
             return true;
         }
+        let Some(st) = &mut self.batch_stage else {
+            return false;
+        };
         if st.dropdown.take().is_some() {
             cx.notify();
             return true;
@@ -473,6 +481,51 @@ impl Shell {
         });
     }
 
+    fn commit_naming_template_if_dirty(&mut self, batch_id: BatchId, cx: &mut Context<Self>) {
+        let val = self
+            .batch_stage
+            .as_ref()
+            .filter(|st| st.batch_id == batch_id)
+            .map(|st| st.naming_input.read(cx).value().to_string());
+        if let Some(val) = val {
+            self.commit_batch_naming_template(batch_id, val, cx);
+        }
+    }
+
+    fn commit_override_custom_name(&mut self, cx: &mut Context<Self>) {
+        let pending = self.batch_stage.as_ref().and_then(|st| {
+            st.override_editor.as_ref().map(|(item_id, inp, _)| {
+                (
+                    st.batch_id,
+                    *item_id,
+                    inp.read(cx).value().trim().to_owned(),
+                )
+            })
+        });
+        if let Some((batch_id, item_id, text)) = pending {
+            let desired = (!text.is_empty()).then_some(text);
+            let next_ov = self
+                .tasks
+                .read(cx)
+                .batch(batch_id)
+                .and_then(|b| b.items.iter().find(|i| i.id == item_id))
+                .and_then(|it| {
+                    if it.overrides.custom_name == desired {
+                        None
+                    } else {
+                        let mut next = it.overrides.clone();
+                        next.custom_name = desired;
+                        Some(next)
+                    }
+                });
+            if let Some(next_ov) = next_ov {
+                self.tasks.update(cx, |tasks, cx| {
+                    tasks.set_batch_item_override(batch_id, item_id, next_ov, cx);
+                });
+            }
+        }
+    }
+
     fn begin_edit_batch_title(
         &mut self,
         batch_id: BatchId,
@@ -530,10 +583,12 @@ impl Shell {
                 if let Ok(Ok(Some(mut paths))) = result
                     && !paths.is_empty()
                 {
+                    this.commit_naming_template_if_dirty(batch_id, cx);
                     let folder = paths.swap_remove(0);
                     let next_prefs = this.tasks.read(cx).batch(batch_id).map(|b| {
                         let mut p = b.preferences.clone();
                         p.folder = folder;
+                        p.auto_categorize = false;
                         p
                     });
                     if let Some(prefs) = next_prefs {
@@ -554,6 +609,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_override_custom_name(cx);
         let current_custom = self
             .tasks
             .read(cx)
@@ -1368,6 +1424,7 @@ impl Shell {
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(theme::accent()))
                                 .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
                                     let _ = shell_jump.update(cx, |this, cx| {
                                         this.list.update(cx, |list, cx| {
                                             list.drill_into_task(tid, batch_id, cx);
@@ -1429,6 +1486,7 @@ impl Shell {
                                     .flex_none()
                                     .when(can_check, |c| {
                                         c.cursor_pointer().on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
                                             let _ = shell_check.update(cx, |this, cx| {
                                                 if let Some(s) = &mut this.batch_stage {
                                                     s.focused_index = vis_i;
@@ -1520,6 +1578,7 @@ impl Shell {
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
                                         .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
                                             let _ = shell_more.update(cx, |this, cx| {
                                                 this.open_item_override_editor(
                                                     batch_id, item_id, window, cx,
@@ -1717,6 +1776,7 @@ impl Shell {
                                             selected,
                                             Toward::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                this.commit_naming_template_if_dirty(batch_id, cx);
                                                 let next =
                                                     this.tasks.read(cx).batch(batch_id).map(|b| {
                                                         let mut p = b.preferences.clone();
@@ -1750,6 +1810,7 @@ impl Shell {
                                             prefs.web_preference == WebPreference::Quality,
                                             Toward::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                this.commit_naming_template_if_dirty(batch_id, cx);
                                                 let next =
                                                     this.tasks.read(cx).batch(batch_id).map(|b| {
                                                         let mut p = b.preferences.clone();
@@ -1770,6 +1831,7 @@ impl Shell {
                                             prefs.web_preference == WebPreference::Compatible,
                                             Toward::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                this.commit_naming_template_if_dirty(batch_id, cx);
                                                 let next =
                                                     this.tasks.read(cx).batch(batch_id).map(|b| {
                                                         let mut p = b.preferences.clone();
@@ -1803,6 +1865,7 @@ impl Shell {
                                             prefs.audio_only,
                                             Toward::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                this.commit_naming_template_if_dirty(batch_id, cx);
                                                 let next =
                                                     this.tasks.read(cx).batch(batch_id).map(|b| {
                                                         let mut p = b.preferences.clone();
@@ -1823,6 +1886,7 @@ impl Shell {
                                             !prefs.audio_only,
                                             Toward::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                this.commit_naming_template_if_dirty(batch_id, cx);
                                                 let next =
                                                     this.tasks.read(cx).batch(batch_id).map(|b| {
                                                         let mut p = b.preferences.clone();
@@ -2101,6 +2165,7 @@ impl Shell {
             .left_0()
             .size_full()
             .on_click(cx.listener(|this, _, _, cx| {
+                this.commit_override_custom_name(cx);
                 if let Some(s) = &mut this.batch_stage {
                     s.override_editor = None;
                     cx.notify();
@@ -2192,6 +2257,7 @@ impl Shell {
                                                     selected,
                                                     Toward::Left,
                                                     cx.listener(move |this, _, _, cx| {
+                                                        this.commit_override_custom_name(cx);
                                                         let next = this
                                                             .tasks
                                                             .read(cx)
@@ -2240,6 +2306,7 @@ impl Shell {
                                                     selected,
                                                     Toward::Left,
                                                     cx.listener(move |this, _, _, cx| {
+                                                        this.commit_override_custom_name(cx);
                                                         let next = this
                                                             .tasks
                                                             .read(cx)
@@ -2330,31 +2397,7 @@ impl Shell {
                             .size(Size::Small)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    let text = this
-                                        .batch_stage
-                                        .as_ref()
-                                        .and_then(|s| s.override_editor.as_ref())
-                                        .map(|(_, inp, _)| inp.read(cx).value().trim().to_owned());
-                                    if let Some(text) = text {
-                                        let next_ov = this
-                                            .tasks
-                                            .read(cx)
-                                            .batch(batch_id)
-                                            .and_then(|b| b.items.iter().find(|i| i.id == item_id))
-                                            .map(|it| {
-                                                let mut next = it.overrides.clone();
-                                                next.custom_name =
-                                                    (!text.is_empty()).then_some(text);
-                                                next
-                                            });
-                                        if let Some(next_ov) = next_ov {
-                                            this.tasks.update(cx, |tasks, cx| {
-                                                tasks.set_batch_item_override(
-                                                    batch_id, item_id, next_ov, cx,
-                                                );
-                                            });
-                                        }
-                                    }
+                                    this.commit_override_custom_name(cx);
                                     if let Some(s) = &mut this.batch_stage {
                                         s.override_editor = None;
                                         cx.notify();
@@ -2513,7 +2556,7 @@ impl Shell {
 
         // 4 格读数（窄窗 2 列，宽窗 4 列；停下/部分失败态切为稿 B3 读数）
         let stat_cols = if single { 2 } else { 4 };
-        let stats_el = if running_cnt == 0 && queued_cnt == 0 && failed_cnt > 0 {
+        let stats_el = if running_cnt == 0 && queued_cnt == 0 && paused_cnt == 0 && failed_cnt > 0 {
             let (dl_v, dl_u) = split_bytes_pair(done_bytes);
             let elapsed = batch
                 .started_at

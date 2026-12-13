@@ -885,3 +885,219 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_start() {
+    let dir = scratch("reprobe-and-torrents");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let segment = fixture_ts_segment();
+
+    let base = rt.block_on(async move {
+        let seg_arc = Arc::new(segment);
+        let app = axum::Router::new()
+            .route(
+                "/hls/{name}/master.m3u8",
+                axum::routing::get(
+                    |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                        let body = format!(
+                            "#EXTM3U\n\
+                             #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n/hls/{name}/720.m3u8\n\
+                             #EXT-X-STREAM-INF:BANDWIDTH=3800000,RESOLUTION=1920x1080\n/hls/{name}/1080.m3u8\n"
+                        );
+                        (
+                            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/hls/{name}/{tier}",
+                axum::routing::get(
+                    |axum::extract::Path((_name, tier)): axum::extract::Path<(String, String)>| async move {
+                        if !tier.ends_with(".m3u8") {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n/seg0.ts\n#EXT-X-ENDLIST\n";
+                        (
+                            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/seg0.ts",
+                axum::routing::get({
+                    let seg = seg_arc.clone();
+                    move || {
+                        let bytes = (*seg).clone();
+                        async move { ([(header::CONTENT_TYPE, "video/mp2t")], bytes) }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    {
+        let (service, _events) = open_service(&dir);
+        // 先以 720p 上限完成单任务 ep1
+        service
+            .configure(vec![
+                Setting::Folder(downloads.clone()),
+                Setting::MaxHeight(NonZeroU32::new(720)),
+            ])
+            .unwrap();
+        let ep1_url = format!("{base}/hls/ep1/master.m3u8");
+        let single_res = rt
+            .block_on(service.paste(&ep1_url, &downloads, 10))
+            .unwrap();
+        let existing_id = single_res[0].as_ref().unwrap().id;
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if service.task(existing_id).unwrap().status == Status::Done {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        // 切回 1080p 全局默认，导入 ep1 + ep2 进入批量预览
+        service
+            .configure(vec![Setting::MaxHeight(NonZeroU32::new(1080))])
+            .unwrap();
+        let batch_text = format!("{base}/hls/ep1/master.m3u8\n{base}/hls/ep2/master.m3u8");
+        let outcome = rt
+            .block_on(service.submit_text(
+                &batch_text,
+                Some("HLS 档位重探测".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                20,
+            ))
+            .unwrap()
+            .unwrap();
+        let batch_id = match outcome {
+            SubmitOutcome::Batch(b) => b.id,
+            other => panic!("两条链接应进入批量预览: {other:?}"),
+        };
+
+        let wait_probed = |svc: &Service, bid: BatchId| {
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let b = svc.batch(bid).unwrap();
+                    if b.items
+                        .iter()
+                        .all(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+                    {
+                        return b;
+                    }
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+
+        // 1080p 批次下，已有 720p 任务不得误标为列表已有，且探测分辨率为 1920x1080
+        let b_1080 = wait_probed(&service, batch_id);
+        assert_eq!(b_1080.items[0].meta.resolution, Some((1920, 1080)));
+        assert_eq!(b_1080.items[0].duplicate, BatchDuplicate::None);
+        assert!(b_1080.items[0].checked);
+        let ep1_item_id = b_1080.items[0].id;
+
+        // 修改批次画质上限为 720p：应自动重探测为 1280x720，并命中列表已有的 720p 任务
+        service
+            .update_batch_preferences(batch_id, |p| {
+                p.max_height = NonZeroU32::new(720);
+            })
+            .unwrap();
+        let b_720 = wait_probed(&service, batch_id);
+        assert_eq!(b_720.items[0].meta.resolution, Some((1280, 720)));
+        assert_eq!(
+            b_720.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: existing_id,
+                torrent_locked: false,
+            }
+        );
+        assert!(!b_720.items[0].checked);
+
+        // 单条覆盖回 1080p：重新探测回 1920x1080 并恢复默认勾选
+        service
+            .update_batch_item_override(batch_id, ep1_item_id, |ov| {
+                ov.max_height = Some(NonZeroU32::new(1080));
+            })
+            .unwrap();
+        let b_override = wait_probed(&service, batch_id);
+        assert_eq!(b_override.items[0].meta.resolution, Some((1920, 1080)));
+        assert_eq!(b_override.items[0].duplicate, BatchDuplicate::None);
+        assert!(b_override.items[0].checked);
+
+        // 生成同一内容的两个不同文件名 `.torrent`，不等后台探测直接 start_batch，应自动去重合并为 1 个任务且不报错
+        let payload_dir = dir.join("seed-src");
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        std::fs::write(payload_dir.join("sample.bin"), vec![42_u8; 32 * 1024]).unwrap();
+        let torrent_bytes = solen_torrent::create_torrent(
+            payload_dir.to_str().unwrap(),
+            &solen_torrent::CreateOptions {
+                piece_size: 16 * 1024,
+                v1_only: true,
+                private_torrent: false,
+                tracker: String::new(),
+            },
+        )
+        .unwrap();
+        let tor_a = dir.join("copy_a.torrent");
+        let tor_b = dir.join("copy_b.torrent");
+        std::fs::write(&tor_a, &torrent_bytes).unwrap();
+        std::fs::write(&tor_b, &torrent_bytes).unwrap();
+
+        let tor_outcome = rt
+            .block_on(service.submit_paths(
+                vec![tor_a, tor_b],
+                Some("重复种子直启".to_owned()),
+                downloads.clone(),
+                30,
+            ))
+            .unwrap()
+            .unwrap();
+        let tor_batch_id = match tor_outcome {
+            SubmitOutcome::Batch(b) => b.id,
+            other => panic!("两个种子文件应进入批量预览: {other:?}"),
+        };
+        let started_tor = rt
+            .block_on(service.start_batch(tor_batch_id, 31))
+            .unwrap()
+            .unwrap();
+        assert_eq!(started_tor.phase, BatchPhase::Active);
+        assert_eq!(
+            started_tor.items.len(),
+            1,
+            "不等探测直接开始时两个同 info_hash 种子应自动合并为 1 条"
+        );
+        assert!(started_tor.items[0].task_id.is_some());
+
+        let _ = rt
+            .block_on(service.discard_batch(tor_batch_id))
+            .unwrap()
+            .unwrap();
+        let _ = rt
+            .block_on(service.discard_batch(batch_id))
+            .unwrap()
+            .unwrap();
+        service.close().unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -694,7 +694,7 @@ pub fn batch(batch: &solen_app::Batch) -> Value {
     json!({
         "id": batch.id.0,
         "title": batch.title,
-        "source": batch.source,
+        "source": batch_source(&batch.source),
         "phase": phase,
         "originalCount": batch.original_count,
         "mergedDuplicateCount": batch.merged_duplicate_count(),
@@ -714,6 +714,199 @@ pub fn batch(batch: &solen_app::Batch) -> Value {
     })
 }
 
+fn batch_source(source: &solen_app::BatchSource) -> Value {
+    match source {
+        solen_app::BatchSource::Paste => json!({ "kind": "paste" }),
+        solen_app::BatchSource::TextFile { name } => json!({
+            "kind": "text-file",
+            "name": name,
+        }),
+        solen_app::BatchSource::Torrents => json!({ "kind": "torrents" }),
+        solen_app::BatchSource::Plugin {
+            plugin_id,
+            source_name,
+            account_id,
+        } => json!({
+            "kind": "plugin",
+            "pluginId": plugin_id,
+            "sourceName": source_name,
+            "accountId": account_id,
+        }),
+        solen_app::BatchSource::Extension {
+            page_title,
+            page_url,
+        } => json!({
+            "kind": "extension",
+            "pageTitle": page_title,
+            "pageUrl": page_url,
+        }),
+    }
+}
+
+fn batch_media_kind(kind: solen_app::BatchMediaKind) -> &'static str {
+    match kind {
+        solen_app::BatchMediaKind::Unknown => "unknown",
+        solen_app::BatchMediaKind::File => "file",
+        solen_app::BatchMediaKind::Hls => "hls",
+        solen_app::BatchMediaKind::Dash => "dash",
+        solen_app::BatchMediaKind::WebVideo => "web-video",
+        solen_app::BatchMediaKind::WebPage => "web-page",
+        solen_app::BatchMediaKind::Torrent => "torrent",
+        solen_app::BatchMediaKind::Cloud => "cloud",
+    }
+}
+
+fn batch_merged_basis(basis: solen_app::MergedBasis) -> &'static str {
+    match basis {
+        solen_app::MergedBasis::InfoHash => "info-hash",
+        solen_app::MergedBasis::MediaId => "media-id",
+        solen_app::MergedBasis::StrongEtag => "strong-etag",
+        solen_app::MergedBasis::Request => "request",
+    }
+}
+
+fn batch_probe_state(state: &solen_app::BatchProbeState) -> Value {
+    match state {
+        solen_app::BatchProbeState::Probing => json!({ "state": "probing" }),
+        solen_app::BatchProbeState::Ready => json!({ "state": "ready" }),
+        solen_app::BatchProbeState::NeedsAttention { attention } => {
+            let att = match attention {
+                solen_app::BatchAttention::LoginRequired {
+                    plugin_id,
+                    plugin_name,
+                } => json!({
+                    "kind": "login-required",
+                    "pluginId": plugin_id,
+                    "pluginName": plugin_name,
+                }),
+                solen_app::BatchAttention::PluginMissing {
+                    plugin_id,
+                    plugin_name,
+                } => json!({
+                    "kind": "plugin-missing",
+                    "pluginId": plugin_id,
+                    "pluginName": plugin_name,
+                }),
+                solen_app::BatchAttention::AuthOrChallenge { status, detail } => json!({
+                    "kind": "auth-or-challenge",
+                    "status": status,
+                    "detail": detail,
+                }),
+                solen_app::BatchAttention::Transient { detail } => json!({
+                    "kind": "transient",
+                    "detail": detail,
+                }),
+            };
+            json!({
+                "state": "needs-attention",
+                "attention": att,
+            })
+        }
+        solen_app::BatchProbeState::Unusable { reason } => {
+            let r = match reason {
+                solen_app::BatchUnusable::Drm => json!({ "kind": "drm" }),
+                solen_app::BatchUnusable::InvalidLink { detail } => json!({
+                    "kind": "invalid-link",
+                    "detail": detail,
+                }),
+                solen_app::BatchUnusable::DeadLink { status, detail } => json!({
+                    "kind": "dead-link",
+                    "status": status,
+                    "detail": detail,
+                }),
+                solen_app::BatchUnusable::Unsupported { detail } => json!({
+                    "kind": "unsupported",
+                    "detail": detail,
+                }),
+            };
+            json!({
+                "state": "unusable",
+                "reason": r,
+            })
+        }
+    }
+}
+
+fn batch_content_id(cid: &solen_app::RawContentId) -> Value {
+    match cid {
+        solen_app::RawContentId::Torrent { info_hash } => json!({
+            "kind": "torrent",
+            "infoHash": info_hash,
+        }),
+        solen_app::RawContentId::Media {
+            extractor,
+            video_id,
+        } => json!({
+            "kind": "media",
+            "extractor": extractor,
+            "videoId": video_id,
+        }),
+        solen_app::RawContentId::StrongEtag { origin, etag } => json!({
+            "kind": "strong-etag",
+            "origin": origin,
+            "etag": etag,
+        }),
+    }
+}
+
+fn batch_meta(meta: &solen_app::BatchProbeMeta) -> Value {
+    json!({
+        "title": meta.title,
+        "extension": meta.extension,
+        "size": meta.size,
+        "exactSize": meta.exact_size,
+        "duration": meta.duration_secs.map(|s| s.saturating_mul(1000)),
+        "resolution": meta.resolution,
+        "live": meta.live,
+        "contentId": meta.content_id.as_ref().map(batch_content_id),
+        "selectedVideoKey": meta.selected_video_key,
+        "hasVideo": meta.has_video,
+    })
+}
+
+fn batch_duplicate(dup: &solen_app::BatchDuplicate) -> Value {
+    match dup {
+        solen_app::BatchDuplicate::None => json!({ "kind": "none" }),
+        solen_app::BatchDuplicate::ExistingTask {
+            task_id,
+            torrent_locked,
+        } => json!({
+            "kind": "existing-task",
+            "taskId": task_id.0,
+            "torrentLocked": torrent_locked,
+        }),
+        solen_app::BatchDuplicate::Suspected { basis } => {
+            let b = match basis {
+                solen_app::SuspectedBasis::SameNameAndSizeInBatch { ordinal } => json!({
+                    "kind": "same-name-and-size-in-batch",
+                    "ordinal": ordinal,
+                }),
+                solen_app::SuspectedBasis::SameNameAndSizeInList { task_id } => json!({
+                    "kind": "same-name-and-size-in-list",
+                    "taskId": task_id.0,
+                }),
+            };
+            json!({
+                "kind": "suspected",
+                "basis": b,
+            })
+        }
+    }
+}
+
+fn batch_overrides(ov: &solen_app::BatchItemOverride) -> Value {
+    let max_height = match ov.max_height {
+        None => json!("inherit"),
+        Some(None) => Value::Null,
+        Some(Some(h)) => json!(h.get()),
+    };
+    json!({
+        "maxHeight": max_height,
+        "audioOnly": ov.audio_only,
+        "customName": ov.custom_name,
+    })
+}
+
 fn batch_item(item: &solen_app::BatchItem) -> Value {
     json!({
         "id": item.id.0,
@@ -721,16 +914,16 @@ fn batch_item(item: &solen_app::BatchItem) -> Value {
         "title": item.display_title(),
         "rawText": item.raw_text,
         "mergedLines": item.merged_lines,
-        "mergedBasis": item.merged_basis,
+        "mergedBasis": item.merged_basis.map(batch_merged_basis),
         "url": item.url.as_ref().map(|u| u.as_str()),
         "headers": item.headers,
         "checked": item.checked,
         "canCheck": item.can_check(),
-        "mediaKind": item.media_kind,
-        "probeState": item.probe_state,
-        "meta": item.meta,
-        "duplicate": item.duplicate,
-        "overrides": item.overrides,
+        "mediaKind": batch_media_kind(item.media_kind),
+        "probeState": batch_probe_state(&item.probe_state),
+        "meta": batch_meta(&item.meta),
+        "duplicate": batch_duplicate(&item.duplicate),
+        "overrides": batch_overrides(&item.overrides),
         "hasOverrides": !item.overrides.is_empty(),
         "taskId": item.task_id.map(|t| t.0),
     })

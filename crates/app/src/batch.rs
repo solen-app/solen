@@ -387,18 +387,19 @@ impl BatchItem {
         }
         if self.overrides.effective_audio_only(prefs) {
             EffectiveTrack::AudioOnly
+        } else if let Some(key) = &self.meta.selected_video_key {
+            // 已探测出具体选轨标识时，仅按具体轨道键精确比较，避免因来源上限配置写法不同导致误判或漏判
+            EffectiveTrack::Video {
+                selected_key: Some(key.clone()),
+                max_height: None,
+            }
         } else {
             let cap = self
                 .overrides
                 .effective_max_height(prefs)
                 .map(NonZeroU32::get);
             EffectiveTrack::Video {
-                // 单条覆盖改了画质上限且与批次探测时的上限不同时，以目标上限区分轨道，待重新探测或定稿确认
-                selected_key: if self.overrides.max_height.is_none() {
-                    self.meta.selected_video_key.clone()
-                } else {
-                    None
-                },
+                selected_key: None,
                 max_height: cap,
             }
         }
@@ -668,15 +669,10 @@ pub fn magnet_info_hash(url: &Url) -> Option<String> {
             continue;
         }
         let Some(raw) = value
-            .strip_prefix("urn:btih:")
-            .or_else(|| value.strip_prefix("URN:BTIH:"))
-            .or_else(|| {
-                if value.len() > 9 && value[..9].eq_ignore_ascii_case("urn:btih:") {
-                    Some(&value[9..])
-                } else {
-                    None
-                }
-            })
+            .as_bytes()
+            .get(..9)
+            .filter(|prefix| prefix.eq_ignore_ascii_case(b"urn:btih:"))
+            .map(|_| &value[9..])
         else {
             continue;
         };
@@ -722,6 +718,34 @@ fn decode_base32_btih(input: &str) -> Option<String> {
     Some(hex)
 }
 
+/// 将后序同哈希磁力链接中的 Tracker（`tr`）与缺失的显示名（`dn`）合并进代表项 URL，不重复追加已有 `tr`。
+fn merge_magnet_query_params(dst: &mut Url, src: &Url) {
+    let mut pairs: Vec<(String, String)> = dst
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut has_dn = pairs.iter().any(|(k, _)| k.eq_ignore_ascii_case("dn"));
+    let mut changed = false;
+    for (k, v) in src.query_pairs() {
+        if k.eq_ignore_ascii_case("tr") && !v.trim().is_empty() {
+            let exists = pairs
+                .iter()
+                .any(|(ek, ev)| ek.eq_ignore_ascii_case("tr") && ev == v.as_ref());
+            if !exists {
+                pairs.push(("tr".to_owned(), v.into_owned()));
+                changed = true;
+            }
+        } else if k.eq_ignore_ascii_case("dn") && !has_dn && !v.trim().is_empty() {
+            pairs.push(("dn".to_owned(), v.into_owned()));
+            has_dn = true;
+            changed = true;
+        }
+    }
+    if changed {
+        dst.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+}
+
 /// 提取 URL 的完整源标识（`scheme://host[:port]`，小写），供跨源疑似重复与同源判定统一使用。
 fn url_origin_key(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
@@ -745,7 +769,11 @@ pub fn strong_origin_etag(url: &Url, etag: Option<&str>) -> Option<RawContentId>
     url.host_str()?;
     let origin = url_origin_key(url);
     let raw = etag?.trim();
-    if raw.len() >= 2 && raw[..2].eq_ignore_ascii_case("w/") {
+    if raw
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"w/"))
+    {
         return None;
     }
     let unquoted = raw
@@ -993,34 +1021,43 @@ impl ExistingTaskIndex {
             }
 
             // 5. 请求 URL（含 `source_page`）与请求头身份
+            let task_track = match &task.spec.kind {
+                Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => EffectiveTrack::Whole,
+                Kind::Hls(_) | Kind::Web(_) | Kind::Pending(_) if is_audio_only => {
+                    EffectiveTrack::AudioOnly
+                }
+                Kind::Hls(hls) => EffectiveTrack::Video {
+                    selected_key: Some(hls.preference.variant_track_key()),
+                    max_height: None,
+                },
+                Kind::Web(web) => EffectiveTrack::Video {
+                    selected_key: web.video.as_ref().map(|k| k.id.clone()),
+                    max_height: None,
+                },
+                Kind::Pending(_) => EffectiveTrack::Video {
+                    selected_key: None,
+                    max_height: None,
+                },
+            };
+            // 无具体视频选轨键的 URL+请求头兜底仅用于普通文件、尚未定稿的 Pending 任务或只要音频模式，
+            // 避免把已定稿的 480p 视频任务误判为 1080p 批次条目的重复项
+            let allow_mode_fallback =
+                is_audio_only || matches!(task.spec.kind, Kind::Pending(_) | Kind::File(_));
             for candidate_url in [Some(&task.spec.url), task.spec.source_page.as_ref()]
                 .into_iter()
                 .flatten()
             {
-                let req_whole = request_identity(
-                    candidate_url,
-                    &task.spec.headers,
-                    if matches!(
-                        task.spec.kind,
-                        Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_)
-                    ) {
-                        EffectiveTrack::Whole
-                    } else if is_audio_only {
-                        EffectiveTrack::AudioOnly
-                    } else {
-                        EffectiveTrack::Video {
-                            selected_key: None,
-                            max_height: None,
-                        }
-                    },
-                );
-                idx.by_url_and_mode
-                    .entry((
-                        req_whole.url_key.clone(),
-                        req_whole.headers.clone(),
-                        is_audio_only,
-                    ))
-                    .or_insert(task.id);
+                let req_whole =
+                    request_identity(candidate_url, &task.spec.headers, task_track.clone());
+                if allow_mode_fallback {
+                    idx.by_url_and_mode
+                        .entry((
+                            req_whole.url_key.clone(),
+                            req_whole.headers.clone(),
+                            is_audio_only,
+                        ))
+                        .or_insert(task.id);
+                }
                 idx.by_request.entry(req_whole).or_insert(task.id);
             }
         }
@@ -1095,6 +1132,26 @@ pub fn reconcile_preview_batch(
 
         if let Some((rep_idx, basis)) = matched_rep {
             let rep = &mut kept[rep_idx];
+            if item.checked && !rep.checked && !(rep.user_toggled && !item.user_toggled) {
+                rep.checked = true;
+                if item.user_toggled {
+                    rep.user_toggled = true;
+                }
+            }
+            if let (Some(dst_url), Some(src_url)) = (rep.url.as_mut(), item.url.as_ref())
+                && dst_url.scheme() == "magnet"
+                && src_url.scheme() == "magnet"
+            {
+                merge_magnet_query_params(dst_url, src_url);
+            }
+            let rep_title_is_bare_hash = rep
+                .meta
+                .title
+                .as_deref()
+                .is_some_and(|t| t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+            if (rep.meta.title.is_none() || rep_title_is_bare_hash) && item.meta.title.is_some() {
+                rep.meta.title = item.meta.title.take();
+            }
             for line in item.merged_lines {
                 rep.merged_lines.push(line);
             }
@@ -1139,6 +1196,7 @@ pub fn reconcile_preview_batch(
             .map(|url| request_identity(url, &item.headers, track.clone()));
 
         // 1. 检查是否已在列表中
+        let effective_cap = item.overrides.effective_max_height(&batch.preferences);
         let mut found_existing: Option<(TaskId, bool)> = None;
         if let Some(cid) = &c_id {
             if let Some(&hit) = existing.by_content.get(cid) {
@@ -1147,7 +1205,8 @@ pub fn reconcile_preview_batch(
                 extractor,
                 video_id,
             } = &cid.raw
-                && item.overrides.max_height.is_none()
+                && (is_audio_only
+                    || (item.meta.selected_video_key.is_none() && effective_cap.is_none()))
                 && let Some(&tid) = existing.by_media_mode.get(&(
                     extractor.clone(),
                     video_id.clone(),
@@ -1169,7 +1228,8 @@ pub fn reconcile_preview_batch(
         {
             if let Some(&tid) = existing.by_request.get(rid) {
                 found_existing = Some((tid, false));
-            } else if item.overrides.max_height.is_none()
+            } else if (is_audio_only
+                || (item.meta.selected_video_key.is_none() && effective_cap.is_none()))
                 && let Some(&tid) = existing.by_url_and_mode.get(&(
                     rid.url_key.clone(),
                     rid.headers.clone(),
@@ -1458,10 +1518,11 @@ mod tests {
             batch_id: None,
         };
 
-        // 1. 同一 (extractor, video_id) 不同短链，默认视频轨 -> 命中列表已有，默认取消勾选
+        // 1. 同一 (extractor, video_id) 不同短链，同一 1080p 视频格式 "137" -> 命中列表已有，默认取消勾选
         let mut web_item = make_item(1, 0, "https://short.example.test/v/abc");
         web_item.media_kind = BatchMediaKind::WebVideo;
         web_item.meta.title = Some("Keynote-2026-1080p".to_owned());
+        web_item.meta.selected_video_key = Some("137".to_owned());
         web_item.meta.content_id = Some(RawContentId::Media {
             extractor: "example".to_owned(),
             video_id: "abc".to_owned(),
@@ -1546,5 +1607,152 @@ mod tests {
             "07-第一集"
         );
         assert_eq!(apply_naming_template("", 1, 100, "原名", "v.test"), "原名");
+    }
+
+    #[test]
+    fn non_ascii_magnet_and_etag_never_panic_and_delayed_merge_keeps_trackers_and_checked() {
+        // 多字节 UTF-8 落在字节切片边界时不得 panic
+        let bad_xt = Url::parse("magnet:?xt=a测测测").unwrap();
+        assert_eq!(magnet_info_hash(&bad_xt), None);
+        let bad_btih = Url::parse("magnet:?xt=urn:btih:测测测测测测测测测测").unwrap();
+        assert_eq!(magnet_info_hash(&bad_btih), None);
+
+        let http_url = Url::parse("https://cdn.example.test/pkg.tar").unwrap();
+        assert_eq!(
+            strong_origin_etag(&http_url, Some("中文")),
+            Some(RawContentId::StrongEtag {
+                origin: "https://cdn.example.test".to_owned(),
+                etag: "中文".to_owned(),
+            })
+        );
+        assert_eq!(strong_origin_etag(&http_url, Some("W/\"中文\"")), None);
+
+        // 延迟合并：首项被取消勾选且无 tr/dn，后项勾选且携带 tr 与 dn，探测出相同 info_hash 后应保留勾选与 tracker/标题
+        let hash = "d".repeat(40);
+        let mut first = make_item(1, 0, &format!("magnet:?xt=urn:btih:{hash}"));
+        first.checked = false;
+        first.meta.title = Some(hash.clone());
+        first.meta.content_id = Some(RawContentId::Torrent {
+            info_hash: hash.clone(),
+        });
+
+        let mut second = make_item(
+            2,
+            1,
+            &format!(
+                "magnet:?xt=urn:btih:{hash}&dn=Ubuntu-ISO&tr=https%3A%2F%2Ftr.example.test%2Fannounce"
+            ),
+        );
+        second.checked = true;
+        second.user_toggled = true;
+        second.meta.title = Some("Ubuntu-ISO".to_owned());
+        second.meta.content_id = Some(RawContentId::Torrent { info_hash: hash });
+
+        let mut batch = Batch {
+            id: BatchId(2),
+            title: "磁力延迟合并".to_owned(),
+            source: BatchSource::Paste,
+            phase: BatchPhase::Previewing,
+            preferences: sample_prefs(),
+            original_count: 2,
+            created_at: 1,
+            started_at: None,
+            items: vec![first, second],
+        };
+        let removed = reconcile_preview_batch(&mut batch, &[], &HashSet::new());
+        assert_eq!(removed, vec![BatchItemId(2)]);
+        assert_eq!(batch.items.len(), 1);
+        assert!(batch.items[0].checked, "被合并项为勾选时代表项须保持勾选");
+        assert_eq!(batch.items[0].meta.title.as_deref(), Some("Ubuntu-ISO"));
+        let merged_url = batch.items[0].url.as_ref().unwrap().as_str();
+        assert!(
+            merged_url.contains("tr=https%3A%2F%2Ftr.example.test%2Fannounce"),
+            "合并后应保留后序磁力链接的 tracker: {merged_url}"
+        );
+    }
+
+    #[test]
+    fn existing_hls_task_only_matches_same_selected_variant() {
+        let hls_url = Url::parse("https://vod.example.test/show/master.m3u8").unwrap();
+        let pref_720: crate::preference::StoredPreference =
+            serde_json::from_value(serde_json::json!({
+                "variant": {
+                    "stable": {
+                        "id": "720p",
+                        "audio_group": null,
+                        "occurrence": 0
+                    }
+                },
+                "audio": "default"
+            }))
+            .unwrap();
+        let existing_hls = Task {
+            id: TaskId(21),
+            spec: TaskSpec {
+                title: "Show".to_owned(),
+                url: hls_url.clone(),
+                headers: Vec::new(),
+                source_page: None,
+                kind: Kind::Hls(crate::HlsSpec {
+                    preference: pref_720.clone(),
+                    output: crate::OutputSpec::Mp4(PathBuf::from("/dl/Show.mp4")),
+                    live: false,
+                    audio_only: false,
+                }),
+            },
+            status: Status::Done,
+            work_dir: None,
+            created_at: 1,
+            finished_at: Some(2),
+            active: Duration::from_secs(1),
+            result: None,
+            total: None,
+            write_only: false,
+            seeding: false,
+            queue_pos: 1,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: crate::Checksums::default(),
+            expected_checksum: None,
+            batch_id: None,
+        };
+
+        let mut item = make_item(1, 0, hls_url.as_str());
+        item.media_kind = BatchMediaKind::Hls;
+        item.meta.has_video = true;
+        item.meta.selected_video_key = Some("uri:https://vod.example.test/show/1080.m3u8".into());
+
+        let mut batch = Batch {
+            id: BatchId(3),
+            title: "HLS 选轨去重".to_owned(),
+            source: BatchSource::Paste,
+            phase: BatchPhase::Previewing,
+            preferences: sample_prefs(),
+            original_count: 1,
+            created_at: 1,
+            started_at: None,
+            items: vec![item],
+        };
+        let tasks = [existing_hls];
+        reconcile_preview_batch(&mut batch, &tasks, &HashSet::new());
+        assert_eq!(
+            batch.items[0].duplicate,
+            BatchDuplicate::None,
+            "已有 720p 任务不得把 1080p 预览条目误判为列表已有"
+        );
+        assert!(batch.items[0].checked);
+
+        // 切换选轨到同 720p 变体时，精确命中列表已有
+        batch.items[0].meta.selected_video_key = Some(pref_720.variant_track_key());
+        reconcile_preview_batch(&mut batch, &tasks, &HashSet::new());
+        assert_eq!(
+            batch.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: TaskId(21),
+                torrent_locked: false,
+            }
+        );
+        assert!(!batch.items[0].checked);
     }
 }
