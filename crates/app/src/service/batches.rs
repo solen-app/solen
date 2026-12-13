@@ -463,10 +463,7 @@ impl Shared {
                     let title = parsed
                         .prefilled_title
                         .filter(|t| !t.trim().is_empty())
-                        .or_else(|| {
-                            (parsed.url.scheme() == "magnet")
-                                .then(|| fallback_url_title(&parsed.url))
-                        });
+                        .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
                     items.push(BatchItem {
                         id: BatchItemId(0),
                         batch_id: BatchId(0),
@@ -715,7 +712,7 @@ impl Shared {
                     BatchMediaKind::Torrent,
                     BatchProbeState::Ready,
                     BatchProbeMeta {
-                        title: Some(fallback_url_title(url)),
+                        title: crate::batch::magnet_explicit_dn(url),
                         content_id: Some(RawContentId::Torrent { info_hash }),
                         ..BatchProbeMeta::default()
                     },
@@ -1214,10 +1211,9 @@ impl Shared {
             let cap_changed = old_prefs.max_height != preferences.max_height;
             let pref_changed = old_prefs.web_preference != preferences.web_preference;
             let audio_changed = old_prefs.audio_only != preferences.audio_only;
-            let mut reprobe = false;
-            if batch.phase == BatchPhase::Previewing
-                && (cap_changed || pref_changed || audio_changed)
-            {
+            let video_prefs_changed = batch.phase == BatchPhase::Previewing
+                && (cap_changed || pref_changed || audio_changed);
+            if video_prefs_changed {
                 self.cancel_batch_prober(id);
                 for item in &mut batch.items {
                     let is_video_item =
@@ -1230,7 +1226,6 @@ impl Shared {
                         || (audio_changed && item.overrides.audio_only.is_none());
                     if affected && item.url.is_some() {
                         invalidate_item_video_probe(item);
-                        reprobe = true;
                     }
                 }
             }
@@ -1238,6 +1233,11 @@ impl Shared {
             batch_store::set_batch_preferences(&tx, id, &preferences)?;
             let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
             batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            let reprobe = video_prefs_changed
+                && batch
+                    .items
+                    .iter()
+                    .any(|i| matches!(i.probe_state, BatchProbeState::Probing) && i.url.is_some());
             self.commit(tx, applied)?;
             self.events.send(Event::BatchChanged {
                 batch: Box::new(batch.clone()),
@@ -1314,18 +1314,32 @@ impl Shared {
             let track_changed = old_ov.max_height != overrides.max_height
                 || old_ov.audio_only != overrides.audio_only;
             item.overrides = overrides;
-            let mut reprobe = false;
-            if track_changed
-                && (item.meta.has_video || item.media_kind.uses_video_preferences())
-                && matches!(item.probe_state, BatchProbeState::Ready)
-                && item.url.is_some()
-            {
+            let mut cancel_and_restart = false;
+            if track_changed && item.url.is_some() {
+                if (item.meta.has_video || item.media_kind.uses_video_preferences())
+                    && matches!(item.probe_state, BatchProbeState::Ready)
+                {
+                    invalidate_item_video_probe(item);
+                    cancel_and_restart = true;
+                } else if matches!(item.probe_state, BatchProbeState::Probing)
+                    && !matches!(
+                        item.media_kind,
+                        BatchMediaKind::File | BatchMediaKind::Torrent | BatchMediaKind::Cloud
+                    )
+                {
+                    cancel_and_restart = true;
+                }
+            }
+            if cancel_and_restart {
                 self.cancel_batch_prober(id);
-                invalidate_item_video_probe(item);
-                reprobe = true;
             }
             let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
             batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            let reprobe = cancel_and_restart
+                && batch
+                    .items
+                    .iter()
+                    .any(|i| matches!(i.probe_state, BatchProbeState::Probing) && i.url.is_some());
             self.commit(tx, applied)?;
             self.events.send(Event::BatchChanged {
                 batch: Box::new(batch.clone()),
@@ -1777,7 +1791,7 @@ impl Shared {
         };
         let mut removed = 0;
         for tid in target_ids {
-            let task = match self.get(tid) {
+            let task = match self.task(tid) {
                 Ok(t) => t,
                 Err(Error::NotFound(_)) => continue,
                 Err(err) => return Err(err),
@@ -1786,7 +1800,7 @@ impl Shared {
                 continue;
             }
             if self.plan(&task).actions.contains(&Action::Forget) {
-                match self.forget(tid) {
+                match handle.forget(tid).await.expect("移除任务协程不会 panic") {
                     Ok(()) => removed += 1,
                     Err(Error::NotFound(_)) => {}
                     Err(err) => return Err(err),
@@ -1837,8 +1851,8 @@ impl Shared {
         };
         let mut leftovers = Vec::new();
         for tid in member_ids {
-            // 逐个在清理时刻重新读取最新状态，绝不按旧快照对刚转入 Status::Done 的任务执行物理删除
-            let task = match self.get(tid) {
+            // 逐个在清理时刻重新读取叠加 unsaved 后的最新状态，绝不按旧快照对刚转入 Status::Done 的任务执行物理删除
+            let task = match self.task(tid) {
                 Ok(t) => t,
                 Err(Error::NotFound(_)) => continue,
                 Err(err) => return Err(err),
@@ -1846,12 +1860,7 @@ impl Shared {
             let forget_only =
                 task.status == Status::Done || self.plan(&task).actions.contains(&Action::Forget);
             if forget_only {
-                if task.seeding
-                    && let Ok(Some(mut ended)) = self.stop_seeding(tid)
-                {
-                    let _ = ended.wait_for(|done| *done).await;
-                }
-                match self.forget(tid) {
+                match handle.forget(tid).await.expect("移除任务协程不会 panic") {
                     Ok(()) | Err(Error::NotFound(_)) => {}
                     Err(err) => return Err(err),
                 }

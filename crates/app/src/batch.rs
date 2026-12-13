@@ -841,16 +841,27 @@ pub fn content_identity(raw: &RawContentId, track: &EffectiveTrack) -> ContentId
     }
 }
 
+/// 提取磁力链接中显式携带的 `dn` 清理后标题；未携带有效 `dn` 时返回 `None`。
+pub fn magnet_explicit_dn(url: &Url) -> Option<String> {
+    if url.scheme() != "magnet" {
+        return None;
+    }
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("dn") {
+            let cleaned = clean_title(&v);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
 /// 从 URL 推导尚未探测完时的临时展示标题。
 pub fn fallback_url_title(url: &Url) -> String {
     if url.scheme() == "magnet" {
-        for (k, v) in url.query_pairs() {
-            if k == "dn" {
-                let cleaned = clean_title(&v);
-                if !cleaned.is_empty() {
-                    return cleaned;
-                }
-            }
+        if let Some(dn) = magnet_explicit_dn(url) {
+            return dn;
         }
         if let Some(hash) = magnet_info_hash(url) {
             return hash[..12.min(hash.len())].to_owned();
@@ -1144,11 +1155,9 @@ pub fn reconcile_preview_batch(
             {
                 merge_magnet_query_params(dst_url, src_url);
             }
-            let rep_title_is_bare_hash = rep
-                .meta
-                .title
-                .as_deref()
-                .is_some_and(|t| t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+            let rep_title_is_bare_hash = rep.meta.title.as_deref().is_some_and(|t| {
+                (t.len() == 12 || t.len() == 40) && t.bytes().all(|b| b.is_ascii_hexdigit())
+            });
             if (rep.meta.title.is_none() || rep_title_is_bare_hash) && item.meta.title.is_some() {
                 rep.meta.title = item.meta.title.take();
             }
@@ -1627,11 +1636,11 @@ mod tests {
         );
         assert_eq!(strong_origin_etag(&http_url, Some("W/\"中文\"")), None);
 
-        // 延迟合并：首项被取消勾选且无 tr/dn，后项勾选且携带 tr 与 dn，探测出相同 info_hash 后应保留勾选与 tracker/标题
+        // 延迟合并：首项被取消勾选且标题为 12 位哈希前缀、无 tr/dn，后项勾选且携带 tr 与 dn，合并后应保留勾选与 tracker/真实标题
         let hash = "d".repeat(40);
         let mut first = make_item(1, 0, &format!("magnet:?xt=urn:btih:{hash}"));
         first.checked = false;
-        first.meta.title = Some(hash.clone());
+        first.meta.title = Some(hash[..12].to_owned());
         first.meta.content_id = Some(RawContentId::Torrent {
             info_hash: hash.clone(),
         });

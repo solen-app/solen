@@ -900,6 +900,9 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
                 "/hls/{name}/master.m3u8",
                 axum::routing::get(
                     |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                        if name.starts_with("slow") {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
                         let body = format!(
                             "#EXTM3U\n\
                              #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n/hls/{name}/720.m3u8\n\
@@ -1044,6 +1047,75 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
         assert_eq!(b_override.items[0].duplicate, BatchDuplicate::None);
         assert!(b_override.items[0].checked);
 
+        // 回归：条目仍处于 Probing 期间连续修改批次画质上限与单条覆盖，prober 不得僵死，且必须按最新偏好与覆盖产出分辨率
+        let slow_text = format!("{base}/hls/slow1/master.m3u8\n{base}/hls/slow2/master.m3u8");
+        let slow_outcome = rt
+            .block_on(service.submit_text(
+                &slow_text,
+                Some("探测中改偏好".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                25,
+            ))
+            .unwrap()
+            .unwrap();
+        let slow_batch = match slow_outcome {
+            SubmitOutcome::Batch(b) => b,
+            other => panic!("两条慢速链接应进入批量预览: {other:?}"),
+        };
+        assert!(
+            slow_batch
+                .items
+                .iter()
+                .all(|i| matches!(i.probe_state, BatchProbeState::Probing)),
+            "刚提交时慢速条目尚处 Probing"
+        );
+        let slow2_item_id = slow_batch.items[1].id;
+        // 在 Probing 尚未完成时立刻把整批上限改为 720p，并把第 2 条单条覆盖为 1080p
+        service
+            .update_batch_preferences(slow_batch.id, |p| {
+                p.max_height = NonZeroU32::new(720);
+            })
+            .unwrap();
+        service
+            .update_batch_item_override(slow_batch.id, slow2_item_id, |ov| {
+                ov.max_height = Some(NonZeroU32::new(1080));
+            })
+            .unwrap();
+        let slow_probed = wait_probed(&service, slow_batch.id);
+        assert_eq!(
+            slow_probed.items[0].meta.resolution,
+            Some((1280, 720)),
+            "Probing 期间改整批 720p 后首条应按 720p 完成探测"
+        );
+        assert_eq!(
+            slow_probed.items[1].meta.resolution,
+            Some((1920, 1080)),
+            "Probing 期间改单条覆盖 1080p 后第 2 条应按 1080p 完成探测"
+        );
+
+        // 回归：真实粘贴首行无 dn 裸磁力 + 次行同哈希带 dn 磁力，合并后标题须升级为显式 dn 名而非 12 位哈希前缀
+        let bare_hash = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12";
+        let magnet_pair = format!(
+            "magnet:?xt=urn:btih:{bare_hash}\nmagnet:?xt=urn:btih:{bare_hash}&dn=Ubuntu-24.04-Desktop"
+        );
+        let mag_outcome = rt
+            .block_on(service.submit_text(
+                &magnet_pair,
+                Some("裸磁力合并".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                28,
+            ))
+            .unwrap()
+            .unwrap();
+        let mag_batch = match mag_outcome {
+            SubmitOutcome::Batch(b) => b,
+            other => panic!("两条磁力链接应进入批量预览: {other:?}"),
+        };
+        assert_eq!(mag_batch.items.len(), 1);
+        assert_eq!(mag_batch.items[0].display_title(), "Ubuntu-24.04-Desktop");
+
         // 生成同一内容的两个不同文件名 `.torrent`，不等后台探测直接 start_batch，应自动去重合并为 1 个任务且不报错
         let payload_dir = dir.join("seed-src");
         std::fs::create_dir_all(&payload_dir).unwrap();
@@ -1090,6 +1162,14 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
 
         let _ = rt
             .block_on(service.discard_batch(tor_batch_id))
+            .unwrap()
+            .unwrap();
+        let _ = rt
+            .block_on(service.discard_batch(slow_batch.id))
+            .unwrap()
+            .unwrap();
+        let _ = rt
+            .block_on(service.discard_batch(mag_batch.id))
             .unwrap()
             .unwrap();
         let _ = rt

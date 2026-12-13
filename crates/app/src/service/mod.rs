@@ -1851,15 +1851,14 @@ async fn run_discard(
         // 运行登记释放时先置为 true 再丢弃发送端，等到值或发送端已丢弃都说明任务已停下
         let _stopped = stopped.wait_for(|done| *done).await;
     }
-    // 若运行中任务在收到取消信号前恰好已完成（Status::Done），绝不能删除磁盘上的用户成品文件，转为停止做种并仅移除记录
-    let completed_seeding = {
+    // 若运行中任务在收到取消信号前恰好已完成（Status::Done，含 unsaved 叠加态），绝不能删除磁盘上的用户成品文件，转为停止做种并仅移除记录
+    let is_done = {
         let mut store = lock(&shared.store);
-        let tx = store.transaction()?;
-        let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
-        (task.status == Status::Done).then_some(task.seeding)
+        let task = shared.task_in(&mut store, id)?;
+        task.status == Status::Done
     };
-    if let Some(seeding) = completed_seeding {
-        if seeding && let Ok(Some(mut ended)) = shared.stop_seeding(id) {
+    if is_done {
+        if let Some(mut ended) = shared.stop_seeding(id)? {
             let _ = ended.wait_for(|done| *done).await;
         }
         shared.forget_inner(id, true)?;
@@ -2682,7 +2681,19 @@ impl Shared {
         let by_user = Arc::new(AtomicBool::new(false));
         let (ended_tx, ended) = watch::channel(false);
         {
-            let _store = lock(&self.store);
+            let mut store = lock(&self.store);
+            // 若在 conclude 与 track_seeding 之间的锁外窗口内该任务已被放弃或从存储中移除，不再登记幽灵做种，直接丢弃 Seeder
+            let active_done_seeding = !lock(&self.discarding).contains(&id)
+                && self
+                    .task_in(&mut store, id)
+                    .is_ok_and(|t| t.status == Status::Done && t.seeding);
+            if !active_done_seeding {
+                drop(store);
+                self.tracker.spawn(async move {
+                    let _dropped = started.await;
+                });
+                return;
+            }
             lock(&self.seeders).insert(
                 id,
                 SeedControl {
@@ -2695,8 +2706,8 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 cancel.cancel();
             }
+            self.events.send(Event::SeedingStarted { id });
         }
-        self.events.send(Event::SeedingStarted { id });
         let shared = self.clone();
         let policy = self.seeding.subscribe();
         self.tracker.spawn(async move {
