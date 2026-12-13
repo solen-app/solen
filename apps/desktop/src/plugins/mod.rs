@@ -636,12 +636,21 @@ impl PluginsView {
             }
             None => (None, false),
         };
+        let name = installed.map_or_else(
+            || {
+                let (n, i18n) = listing
+                    .default_release(&self.host_compat)
+                    .ok()
+                    .map_or((listing.name.as_str(), &listing.name_i18n), |rel| {
+                        rel.display_name(listing)
+                    });
+                crate::i18n::plugin(n, i18n)
+            },
+            |i| crate::i18n::plugin(&i.name, &i.name_i18n),
+        );
         PluginItem {
             id: &listing.id,
-            name: installed.map_or(
-                crate::i18n::plugin(&listing.name, &listing.name_i18n),
-                |i| crate::i18n::plugin(&i.name, &i.name_i18n),
-            ),
+            name,
             repository: Some(repo),
             installed,
             installed_elsewhere,

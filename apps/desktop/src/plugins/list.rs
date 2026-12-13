@@ -8,7 +8,7 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use solen_app::{InstallFrom, PluginInfo, PluginState};
+use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState};
 
 use super::text::{self, Category};
 use super::{IndexState, PluginItem, PluginsEvent, PluginsView, SIDE, ViewTab};
@@ -453,13 +453,19 @@ impl PluginsView {
             Some(repo) => format!("{id}@{repo}"),
             None => id.clone(),
         };
-        let selected_release = item
-            .listing
-            .and_then(|l| l.default_release(&self.host_compat).ok());
-        let incompatible = item.installed.is_none()
-            && item
-                .listing
-                .is_some_and(|l| l.default_release(&self.host_compat).is_err());
+        let current_channel = item.installed.and_then(|info| match &info.source {
+            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
+            _ => None,
+        });
+        let channel_selection = item.listing.map(|l| {
+            let channel = current_channel.unwrap_or(&l.default_channel);
+            l.select_release(channel, &self.host_compat)
+        });
+        let selected_release = channel_selection
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .copied();
+        let incompatible = channel_selection.as_ref().is_some_and(|res| res.is_err());
         let version = row_version(&item, &self.host_compat);
         let description = item
             .installed
@@ -688,17 +694,22 @@ impl PluginsView {
                 }
                 PluginState::Broken(_) | PluginState::Failed(_) | PluginState::Pending => {
                     let action_id = id.clone();
-                    let label = match &info.state {
-                        PluginState::Broken(_) => tr!("重装", "重裝", "Reinstall"),
-                        _ => tr!("安装", "安裝", "Install"),
-                    };
                     let from = repo_install_from(&id, info, item.repository, item.listing);
+                    let repair_incompat = incompatible && matches!(from, InstallFrom::Repo { .. });
+                    let label = if repair_incompat {
+                        tr!("不兼容", "不相容", "Incompatible")
+                    } else if matches!(info.state, PluginState::Broken(_)) {
+                        tr!("重装", "重裝", "Reinstall")
+                    } else {
+                        tr!("安装", "安裝", "Install")
+                    };
                     return Button::new(
                         SharedString::from(format!("row-repair-{row_key}")),
                         label,
                         Kind::Warn,
                     )
                     .size(Size::Small)
+                    .disabled(repair_incompat)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.begin_install(action_id.clone(), from.clone(), window, cx);

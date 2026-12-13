@@ -804,8 +804,11 @@ pub(crate) fn inspect_raw_manifest(
         .as_u64()
         .and_then(|value| u32::try_from(value).ok())
     else {
-        return Err(ManifestError::new("plugin.json 的 protocol 须为非负整数").into());
+        return Err(ManifestError::new("plugin.json 的 protocol 须为正整数").into());
     };
+    if protocol == 0 {
+        return Err(ManifestError::new("plugin.json 的 protocol 须为正整数").into());
+    }
 
     let has_min_key = obj.contains_key("min_solen_version");
     let min_solen_version = match obj.get("min_solen_version") {
@@ -1269,6 +1272,15 @@ mod tests {
         }"#;
         assert!(matches!(
             Manifest::parse_json_for_host(proto2_no_min, &host_070),
+            Err(LoadError::Manifest(_))
+        ));
+
+        let proto_zero = r#"{
+            "protocol": 0, "id": "p0", "name": "协议0", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(matches!(
+            Manifest::parse_json_for_host(proto_zero, &host_070),
             Err(LoadError::Manifest(_))
         ));
 

@@ -16,8 +16,8 @@ use hs_m3u8_core::{
 use solen_plugin::{
     BoxFuture, Bundle, ChannelSelectionError, ClaimDecision, ClaimIndex, ClaimRule, Fetch,
     FetchError, FetchRequest, Home, HostCompat, HostOverlap, HostPattern, Index, InstallError,
-    InstallProgress, InstallStage, Isolation, LoadedPlugin, OptionItem, Package, Permission,
-    PluginClaims, Release, Runner, SettingKind, UpdateCandidate,
+    InstallProgress, InstallStage, Isolation, LoadError, LoadedPlugin, OptionItem, Package,
+    Permission, PluginClaims, Release, Runner, SettingKind, UpdateCandidate,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -210,6 +210,8 @@ struct Entry {
     name_i18n: solen_plugin::Translations,
     /// 装着时读出的定义（版本目录里的）；读不出时为 None（状态为坏了）
     plugin: Option<LoadedPlugin>,
+    /// 已装版本因不兼容当前宿主而无法加载（例如从更高版本 Solen 退回）：绝不触发更低基线的自动降级更新
+    incompatible: bool,
     /// 装好、启用、读得出时的进程管理器；换了版本、设置或停用时换掉（旧进程随最后一个用它的任务结束）
     runner: Option<Arc<Runner>>,
     state: PluginState,
@@ -393,12 +395,15 @@ impl Plugins {
         let home = Home::with_compat(config.root, config.bundle, config.host_compat);
         let mut entries = BTreeMap::new();
         for row in rows {
-            let (plugin, state) = match (&row.installed, row.state) {
+            let (plugin, state, incompatible) = match (&row.installed, row.state) {
                 (Some(slot), RowState::Installed) => match home.load_for_host(&row.id, &slot.dir) {
-                    Ok(plugin) => (Some(plugin), PluginState::Ready),
-                    Err(error) => (None, PluginState::Broken(error.to_string())),
+                    Ok(plugin) => (Some(plugin), PluginState::Ready, false),
+                    Err(error) => {
+                        let incompat = matches!(error, LoadError::Incompatible(_));
+                        (None, PluginState::Broken(error.to_string()), incompat)
+                    }
                 },
-                _ => (None, PluginState::Pending),
+                _ => (None, PluginState::Pending, false),
             };
             let name = plugin
                 .as_ref()
@@ -419,6 +424,7 @@ impl Plugins {
                         .map(|p| p.manifest.name_i18n.clone())
                         .unwrap_or_default(),
                     plugin,
+                    incompatible,
                     runner,
                     state,
                     job: None,
@@ -1202,6 +1208,7 @@ impl Shared {
                     name: id.to_owned(),
                     name_i18n: Default::default(),
                     plugin: None,
+                    incompatible: false,
                     runner: None,
                     state: PluginState::Pending,
                     job: None,
@@ -1601,6 +1608,7 @@ impl Shared {
             entry.name = plugin.manifest.name.clone();
             entry.name_i18n = plugin.manifest.name_i18n.clone();
             entry.plugin = Some(plugin);
+            entry.incompatible = false;
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
             entry.state = PluginState::Ready;
@@ -1710,6 +1718,7 @@ impl Shared {
             entry.name = plugin.manifest.name.clone();
             entry.name_i18n = plugin.manifest.name_i18n.clone();
             entry.plugin = Some(plugin);
+            entry.incompatible = false;
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
             entry.state = PluginState::Ready;
@@ -2080,6 +2089,9 @@ impl Shared {
 /// 照来源仓库的已缓存索引算插件 `id` 渠道上的新版：只在当前渠道选更晚发布的兼容版本，不跨渠道、不自动降级。
 fn available(registry: &Registry, id: &str, host: &HostCompat) -> Option<Available> {
     let entry = registry.entries.get(id)?;
+    if entry.incompatible {
+        return None;
+    }
     let row = entry.row.as_ref()?;
     let installed = row.installed.as_ref()?;
     let PluginSource::Repo {
@@ -3329,18 +3341,19 @@ fn verify_release_matches_staged(
     if !skip_v1_non_default_claims && staged.plugin.rules != release.claims {
         return Err(InstallError::Package("包里的认领规则与索引不符".to_owned()).into());
     }
-    if let Some(target) = solen_plugin::TARGET
-        && let Some(expected) = release.wheels.get(target)
-    {
+    if let Some(target) = solen_plugin::TARGET {
+        let (expected_count, expected_size) = release
+            .wheels
+            .get(target)
+            .map_or((0u64, 0u64), |w| (w.count, w.size));
         let actual_wheels = staged.wheels()?;
         let actual_count = actual_wheels.len() as u64;
         let actual_size = actual_wheels
             .iter()
             .fold(0u64, |acc, wheel| acc.saturating_add(wheel.size));
-        if actual_count != expected.count || actual_size != expected.size {
+        if actual_count != expected_count || actual_size != expected_size {
             return Err(InstallError::Package(format!(
-                "包里的依赖库（{actual_count} 个 / {actual_size} 字节）与索引（{} 个 / {} 字节）不符",
-                expected.count, expected.size
+                "包里的依赖库（{actual_count} 个 / {actual_size} 字节）与索引（{expected_count} 个 / {expected_size} 字节）不符"
             ))
             .into());
         }

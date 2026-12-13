@@ -341,7 +341,7 @@ impl Listing {
                 UpdateCandidate::UpToDate
             };
         }
-        // 已安装版本不在渠道保留列表时，参考同渠道版本记录（亦按从新到旧排列）避免自动降级。
+        // 已安装版本不在渠道保留列表时，先参考同渠道版本记录（亦按从新到旧排列）判断先后。
         let channel_history: Vec<&History> = self
             .history
             .iter()
@@ -356,18 +356,38 @@ impl Listing {
                 .iter()
                 .position(|entry| entry.version == compat.version)
             {
-                if installed_hist_idx <= compat_hist_idx {
-                    return UpdateCandidate::UpToDate;
-                }
-            } else if installed_hist.published_at > 0
-                && compat.updated_at > 0
-                && installed_hist.published_at >= compat.updated_at
-            {
+                return if installed_hist_idx <= compat_hist_idx {
+                    UpdateCandidate::UpToDate
+                } else {
+                    UpdateCandidate::Available(compat)
+                };
+            }
+            if installed_hist.published_at > 0 && compat.updated_at > 0 {
+                return if installed_hist.published_at >= compat.updated_at {
+                    UpdateCandidate::UpToDate
+                } else {
+                    UpdateCandidate::Available(compat)
+                };
+            }
+        }
+        // 渠道已有更高宿主基线的新版（compat_idx > 0）且 history 无可靠顺序证据时：
+        // 只有能明确判定已装核心版本低于兼容版才提示更新，避免把被顶出的高基线已装版自动降级。
+        if compat_idx > 0 {
+            let can_upgrade = parse_core_version(installed_version)
+                .zip(parse_core_version(&compat.version))
+                .is_some_and(|(installed_core, compat_core)| installed_core < compat_core);
+            if !can_upgrade {
                 return UpdateCandidate::UpToDate;
             }
         }
         UpdateCandidate::Available(compat)
     }
+}
+
+/// 取版本字符串的核心三段数字前缀（忽略 `-prerelease` 与 `+build` 后缀），用于缺少发布顺序记录时的防降级比较。
+fn parse_core_version(version: &str) -> Option<SolenVersion> {
+    let core = version.split(['-', '+']).next()?;
+    SolenVersion::parse(core).ok()
 }
 
 fn release_asset_url(repository: &str, filename: &str) -> Option<Url> {
@@ -760,14 +780,21 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                 ) {
                     Ok(rules) => {
                         if all_ops_known && all_perms_known {
-                            validate_claim_rules(&rules, &permissions, &ops).map_err(|err| {
-                                at(ManifestError(format!(
-                                    "渠道 {channel} 版本 {}：{}",
-                                    rel.version, err.0
-                                )))
-                            })?;
+                            match validate_claim_rules(&rules, &permissions, &ops) {
+                                Ok(()) => (rules, None),
+                                Err(err) if base_compat.is_ok() => {
+                                    return Err(at(ManifestError(format!(
+                                        "渠道 {channel} 版本 {}：{}",
+                                        rel.version, err.0
+                                    ))));
+                                }
+                                Err(err) => {
+                                    (Vec::new(), Some(format!("认领规则不兼容：{}", err.0)))
+                                }
+                            }
+                        } else {
+                            (rules, None)
                         }
-                        (rules, None)
                     }
                     Err(error) => {
                         if base_compat.is_ok() {
@@ -1107,6 +1134,11 @@ mod tests {
             listing.select_update("stable", "2.0.0", &host),
             UpdateCandidate::UpToDate
         );
+        // 即使已装的高基线版本 2.0.0 已被同基线更新版本顶出 channels 且无 history，也绝不降级到 1.1.0
+        assert_eq!(
+            listing.select_update("stable", "2.0.1", &host),
+            UpdateCandidate::UpToDate
+        );
 
         // 0.7.1 宿主选择 2.0.0
         let host_071 = HostCompat {
@@ -1116,6 +1148,62 @@ mod tests {
         assert_eq!(
             listing.select_release("stable", &host_071).unwrap().version,
             "2.0.0"
+        );
+    }
+
+    #[test]
+    fn v2_tolerates_future_incompatible_claim_rules_without_breaking_compatible_release() {
+        let doc = serde_json::json!({
+            "version": 2,
+            "repository": "solen-app/plugins",
+            "generated_at": 100,
+            "plugins": [{
+                "id": "demo",
+                "name": "示例",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [
+                        {
+                            "version": "2.0.0",
+                            "commit": "c2",
+                            "url": "https://github.com/a/b/2.zip",
+                            "size": 10,
+                            "sha256": "b".repeat(64),
+                            "updated_at": 200,
+                            "protocol": 2,
+                            "min_solen_version": "0.8.0",
+                            "ops": ["download"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["example.com"] }]
+                        },
+                        {
+                            "version": "1.0.0",
+                            "commit": "c1",
+                            "url": "https://github.com/a/b/1.zip",
+                            "size": 10,
+                            "sha256": "a".repeat(64),
+                            "updated_at": 100,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.0",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["example.com"] }]
+                        }
+                    ]
+                }
+            }]
+        });
+        let host = host_070();
+        let parsed = Index::parse_for_host(doc.to_string().as_bytes(), &host).unwrap();
+        let listing = parsed.get("demo").unwrap();
+        let selected = listing.select_release("stable", &host).unwrap();
+        assert_eq!(selected.version, "1.0.0");
+        assert!(
+            listing.releases("stable").unwrap()[0]
+                .claims_unsupported
+                .is_some()
         );
     }
 

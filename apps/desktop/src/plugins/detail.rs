@@ -686,12 +686,15 @@ impl PluginsView {
 
                 if !has_version || matches!(info.state, PluginState::Broken(_)) {
                     let action_id = pid.clone();
-                    let label = if matches!(info.state, PluginState::Broken(_)) {
+                    let from = repo_install_from(id, info, listing_repo, listing);
+                    let repair_incompat = incompatible && matches!(from, InstallFrom::Repo { .. });
+                    let label = if repair_incompat {
+                        tr!("当前版本不兼容", "目前版本不相容", "Incompatible")
+                    } else if matches!(info.state, PluginState::Broken(_)) {
                         tr!("重新安装", "重新安裝", "Reinstall")
                     } else {
                         tr!("安装", "安裝", "Install")
                     };
-                    let from = repo_install_from(id, info, listing_repo, listing);
                     buttons.push(
                         Button::new(
                             "detail-repair",
@@ -702,7 +705,7 @@ impl PluginsView {
                             },
                             Kind::Warn,
                         )
-                        .disabled(busy)
+                        .disabled(busy || repair_incompat)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_install(action_id.clone(), from.clone(), window, cx);
                         }))

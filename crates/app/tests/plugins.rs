@@ -3917,7 +3917,15 @@ if __name__ == "__main__":
     drop(events_071);
     drop(service_071);
 
-    // --- 阶段 3：把已装 2.0.0 的数据目录交回 0.7.0 宿主，验证不自动降级到 1.1.0 ---
+    // --- 阶段 3：把已装 2.0.0 的数据目录交回 0.7.0 宿主，且索引中 2.0.0 已被 2.1.0 顶出、无 history，
+    //     验证绝不自动降级到 1.1.0 ---
+    {
+        let mut guard = state.lock().unwrap();
+        let mut evicted: serde_json::Value = serde_json::from_str(&guard.v2_body).unwrap();
+        evicted["plugins"][0]["channels"]["stable"][0]["version"] = serde_json::json!("2.1.0");
+        evicted["plugins"][0]["history"] = serde_json::json!([]);
+        guard.v2_body = evicted.to_string();
+    }
     let (service_back, _events_back) = open_service(host_070);
     let _ = rt
         .block_on(service_back.plugin_index(true))
@@ -3933,6 +3941,9 @@ if __name__ == "__main__":
         matches!(back_info.state, PluginState::Broken(_)),
         "启动加载不兼容的 2.0.0 应标为不可运行"
     );
-    assert_eq!(back_info.update, None, "绝不自动降级到更早发布的 1.1.0");
+    assert_eq!(
+        back_info.update, None,
+        "即使 2.0.0 已被顶出且无 history，也绝不自动降级到 1.1.0"
+    );
     service_back.close().unwrap();
 }
