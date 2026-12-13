@@ -10,6 +10,13 @@
 //! 协议：4 字节大端长度 + UTF-8 链接（长度 0 为只到前台），链接最长 64 KiB；主实例回 1 个字节：1 为界面接手了，0 为
 //! 正在退出、不接手；别的情况（界面 2 秒没接手、读不完）不回，关掉连接。连接、读写与等界面接手各限 2 秒。
 
+pub mod bridge;
+
+pub use bridge::{
+    BridgeError, BridgeListener, BridgeRequest, BridgeRequests, MAX_BRIDGE_MESSAGE, call_bridge,
+    listen_bridge,
+};
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

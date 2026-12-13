@@ -333,9 +333,10 @@ impl Shared {
         tokio::fs::create_dir_all(&work_dir)
             .await
             .map_err(|error| Stop::disk(&work_dir, &error))?;
+        let effective = self.effective_headers(task.id, &task.spec.headers);
         let request = ResolveRequest {
             url: task.spec.url.clone(),
-            cookies: cookies(&task.spec.url, &task.spec.headers),
+            cookies: cookies(&task.spec.url, &effective),
             expected_id: Some(spec.video_id.clone()),
         };
         // 系统代理按网页地址定下一个，解析与下载都走它：直链与出口绑定，而格式地址的主机可能在系统代理的例外里

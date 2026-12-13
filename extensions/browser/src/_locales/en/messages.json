@@ -1,0 +1,113 @@
+{
+  "extName": {
+    "message": "Solen Browser Extension",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "Take over browser downloads and detect page media streams for Solen.",
+    "description": "Extension description"
+  },
+  "contextDownloadLink": {
+    "message": "Download with Solen",
+    "description": "Context menu item to send a single link or media to Solen"
+  },
+  "statusConnected": {
+    "message": "Connected to Solen",
+    "description": "Native host connected and desktop app running"
+  },
+  "statusNotRunning": {
+    "message": "Solen is not running",
+    "description": "Native host registered but desktop app is not running"
+  },
+  "statusDisconnected": {
+    "message": "Not connected to Solen",
+    "description": "Native host missing, unregistered, or unreachable"
+  },
+  "statusConnectedDetail": {
+    "message": "Auto takeover: $STATE$",
+    "placeholders": {
+      "state": { "content": "$1" }
+    }
+  },
+  "statusNotRunningDetail": {
+    "message": "Downloads stay in the browser until Solen is running.",
+    "description": "Hint when Solen app is closed"
+  },
+  "statusDisconnectedDetail": {
+    "message": "Install Solen and verify registration in Settings → Browser extension.",
+    "description": "Hint when native host cannot be reached"
+  },
+  "takeoverOn": {
+    "message": "On",
+    "description": "Auto takeover enabled"
+  },
+  "takeoverOff": {
+    "message": "Off",
+    "description": "Auto takeover disabled"
+  },
+  "btnOpenApp": {
+    "message": "Open settings",
+    "description": "Open Solen browser extension settings"
+  },
+  "btnRefresh": {
+    "message": "Refresh",
+    "description": "Refresh connection and media list"
+  },
+  "sectionMedia": {
+    "message": "Media on this page",
+    "description": "Popup media section header"
+  },
+  "mediaSummary": {
+    "message": "$TOTAL$ detected · $DOWNLOADABLE$ downloadable",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "downloadable": { "content": "$2" }
+    }
+  },
+  "mediaEmpty": {
+    "message": "No video or audio streams detected yet. Start playback to inspect media on this page.",
+    "description": "Empty media list message"
+  },
+  "btnDownload": {
+    "message": "Download",
+    "description": "Send single media item to Solen"
+  },
+  "btnSent": {
+    "message": "Sent",
+    "description": "Item sent to Solen"
+  },
+  "badgeDownloadable": {
+    "message": "Downloadable",
+    "description": "Media item is supported for download"
+  },
+  "badgeDetectedOnly": {
+    "message": "Detected · Unsupported",
+    "description": "Media detected but not directly downloadable"
+  },
+  "badgeDrm": {
+    "message": "DRM · Restricted",
+    "description": "Media protected by DRM"
+  },
+  "drmHint": {
+    "message": "DRM protection detected. Downloading is disabled.",
+    "description": "Explanation for disabled DRM item"
+  },
+  "incognitoNotice": {
+    "message": "Private window: sign-in headers are used in memory only and never saved.",
+    "description": "Private window privacy reminder"
+  },
+  "sendFailed": {
+    "message": "Failed: $REASON$",
+    "placeholders": {
+      "reason": { "content": "$1" }
+    }
+  },
+  "shortcutHintMac": {
+    "message": "Hold Option while clicking a download to keep it in the browser",
+    "description": "Bypass modifier hint on macOS"
+  },
+  "shortcutHintOther": {
+    "message": "Hold Alt while clicking a download to keep it in the browser",
+    "description": "Bypass modifier hint on Windows/Linux"
+  }
+}

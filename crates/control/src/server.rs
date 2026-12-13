@@ -125,11 +125,16 @@ impl Server {
         let (stop, stopped) = watch::channel(false);
         let (count, connected) = watch::channel(0);
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
+        let data_dir = file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let context = Arc::new(Context {
             handle,
             host,
             token,
             folder,
+            data_dir,
             slots: slots.clone(),
             connected: count,
         });

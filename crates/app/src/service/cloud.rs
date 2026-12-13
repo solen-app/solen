@@ -1151,6 +1151,7 @@ pub(super) fn draft_spec(spec: CloudSpec, url: hs_m3u8_core::Url) -> TaskSpec {
         url,
         headers: Vec::new(),
         source_page: None,
+        source_browser: None,
         kind: crate::Kind::Cloud(spec),
     }
 }

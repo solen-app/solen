@@ -9,7 +9,10 @@ use rusqlite::Transaction;
 
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
-use crate::{CategoryRules, ChecksumMode, DuplicatePolicy, Error, Seeding, Settings, Theme, store};
+use crate::{
+    BrowserSettings, CategoryRules, ChecksumMode, DuplicatePolicy, Error, Seeding, Settings, Theme,
+    store,
+};
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
 #[derive(Clone)]
@@ -36,6 +39,7 @@ pub enum Setting {
     Categories(CategoryRules),
     OnDuplicate(DuplicatePolicy),
     Checksum(ChecksumMode),
+    Browser(BrowserSettings),
 }
 
 impl Setting {
@@ -64,6 +68,10 @@ impl Setting {
                 Err(Error::MaxConcurrent(*count))
             }
             Setting::Categories(rules) => rules.check(),
+            Setting::Browser(browser) => {
+                browser.normalized()?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -95,6 +103,7 @@ impl Setting {
             Setting::Categories(rules) => store::set_categories(tx, rules),
             Setting::OnDuplicate(policy) => store::set_on_duplicate(tx, *policy),
             Setting::Checksum(mode) => store::set_checksum(tx, *mode),
+            Setting::Browser(browser) => store::set_browser_settings(tx, browser),
         }
     }
 }
@@ -184,7 +193,8 @@ impl Shared {
                 | Setting::Categorize(_)
                 | Setting::Categories(_)
                 | Setting::OnDuplicate(_)
-                | Setting::Checksum(_) => {}
+                | Setting::Checksum(_)
+                | Setting::Browser(_) => {}
             }
         }
         if drain_queue {
@@ -328,5 +338,10 @@ impl Handle {
     /// 记下完成后校验模式。
     pub fn set_checksum(&self, mode: ChecksumMode) -> Result<(), Error> {
         self.configure(vec![Setting::Checksum(mode)])
+    }
+
+    /// 记下浏览器扩展接管规则。
+    pub fn set_browser_settings(&self, browser: BrowserSettings) -> Result<(), Error> {
+        self.configure(vec![Setting::Browser(browser)])
     }
 }

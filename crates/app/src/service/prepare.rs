@@ -588,6 +588,7 @@ fn hls_draft(
         ),
         folder,
         source_page: source_page_of(task, origin),
+        source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
         custom_name: None,
@@ -656,8 +657,8 @@ pub(super) fn hls_next(
     })
 }
 
-/// 文件任务的文件名：来自网页找流且有网页标题时以网页标题为主名并补齐视频扩展名；否则取服务器给的或最终地址里的。
-fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>) -> String {
+/// 文件任务的文件名：来自网页找流且有网页标题时以网页标题为主名并补齐视频扩展名；否则优先取服务器给的、浏览器建议名或最终地址里的。
+fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>, suggested: Option<&str>) -> String {
     if let Some(name) = origin
         .and_then(|o| o.title.as_deref())
         .map(naming::clean_title)
@@ -673,12 +674,23 @@ fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>) -> String {
     {
         return name;
     }
-    naming::file_name(&info.url, info.file_name.as_deref())
+    let preferred = info
+        .file_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| suggested.filter(|s| !s.trim().is_empty()));
+    naming::file_name(&info.url, preferred)
 }
 
 /// 把还没定下的任务 `task` 定下为文件任务的草稿：地址与请求头照 `origin`（网页里找到的流、插件重定向到的地址，
 /// 或带着网页引擎 Cookie 取到的地址），没有时照任务自己的；文件名见 [`resolved_file_name`]。
-fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Origin>) -> Draft {
+fn file_draft(
+    task: &Task,
+    info: &FileInfo,
+    folder: PathBuf,
+    origin: Option<&Origin>,
+    suggested: Option<&str>,
+) -> Draft {
     Draft {
         url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
         headers: origin.map_or_else(
@@ -687,11 +699,12 @@ fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Ori
         ),
         folder,
         source_page: source_page_of(task, origin),
+        source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
         custom_name: None,
         kind: DraftKind::File {
-            name: Some(resolved_file_name(info, origin)),
+            name: Some(resolved_file_name(info, origin, suggested)),
             expected: Expected::from(info),
             chunk_size: None,
         },
@@ -721,6 +734,7 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
             .collect(),
         folder,
         source_page,
+        source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
         custom_name: None,
@@ -744,11 +758,21 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
         headers: Vec::new(),
         folder,
         source_page: task.spec.source_page.clone(),
+        source_browser: task.spec.source_browser,
         overwrite: false,
         auto_number: false,
         custom_name: None,
         kind: DraftKind::Torrent { resume, wanted },
     }
+}
+
+/// 内部建任务时的来源与隐私元数据。
+struct AddMeta {
+    auto_categorize: bool,
+    source_page: Option<Url>,
+    source_browser: Option<crate::BrowserKind>,
+    suggested_filename: Option<String>,
+    incognito: bool,
 }
 
 impl Shared {
@@ -767,11 +791,69 @@ impl Shared {
         created_at: i64,
         auto_categorize: bool,
     ) -> Result<Task, Error> {
+        self.add_internal(
+            intake,
+            created_at,
+            AddMeta {
+                auto_categorize,
+                source_page: None,
+                source_browser: None,
+                suggested_filename: None,
+                incognito: false,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn add_from_browser(
+        self: &Arc<Self>,
+        submission: crate::BrowserSubmission,
+        created_at: i64,
+    ) -> Result<Task, Error> {
+        let source_page = submission
+            .source_page
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        let suggested_filename = submission
+            .filename
+            .map(|name| naming::clean_file_name(&name))
+            .filter(|name| !name.is_empty());
+        let intake = Intake {
+            url: submission.url,
+            headers: submission.headers,
+            folder: submission.folder,
+        };
+        self.add_internal(
+            intake,
+            created_at,
+            AddMeta {
+                auto_categorize: submission.auto_categorize,
+                source_page,
+                source_browser: Some(submission.browser),
+                suggested_filename,
+                incognito: submission.incognito,
+            },
+        )
+        .await
+    }
+
+    async fn add_internal(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        meta: AddMeta,
+    ) -> Result<Task, Error> {
         let Intake {
             url,
             headers,
             folder,
         } = intake;
+        let AddMeta {
+            auto_categorize,
+            source_page,
+            source_browser,
+            suggested_filename,
+            incognito,
+        } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
@@ -822,14 +904,22 @@ impl Shared {
         } else {
             None
         };
-        let title = match &torrent {
-            Some((info_hash, None)) => url
+        let title = match (&torrent, suggested_filename.as_deref()) {
+            (Some((info_hash, None)), _) => url
                 .query_pairs()
                 .find(|(key, _)| key == "dn")
                 .map(|(_, name)| naming::clean_title(&name))
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| info_hash.clone()),
+            (None, Some(name)) => name.to_owned(),
             _ => pending_title(&url),
+        };
+        // 私密窗口交接：将敏感请求头剥离到纯内存表，严禁写入 SQLite、事件或日志
+        let (stored_headers, ephemeral_secret) = if incognito {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
+            (safe, Some(secret))
+        } else {
+            (headers, None)
         };
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
@@ -842,10 +932,11 @@ impl Shared {
             &NewPending {
                 title: &title,
                 url: &url,
-                headers: &headers,
+                headers: &stored_headers,
                 folder: &folder,
                 auto_categorize,
-                source_page: None,
+                source_page: source_page.as_ref(),
+                source_browser,
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
@@ -853,7 +944,19 @@ impl Shared {
             created_at,
         )?;
         let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
-        self.begin_flow(tx, applied, task, Entry::Fresh, true)
+        if let Some(secret) = ephemeral_secret {
+            lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        if let Some(name) = suggested_filename {
+            lock(&self.ephemeral_filenames).insert(id, name);
+        }
+        match self.begin_flow(tx, applied, task, Entry::Fresh, true) {
+            Ok(task) => Ok(task),
+            Err(error) => {
+                self.clear_ephemeral(id);
+                Err(error)
+            }
+        }
     }
 
     /// 给还没定下的任务 `task` 开一轮准备，从 `entry` 走起：状态记为准备中（从头走的、来源是 http(s) 地址的，之前从
@@ -1003,6 +1106,7 @@ impl Shared {
             headers: Vec::new(),
             folder,
             source_page: task.spec.source_page.clone(),
+            source_browser: task.spec.source_browser,
             overwrite: false,
             auto_number: false,
             custom_name: None,
@@ -1385,7 +1489,7 @@ impl Shared {
         };
         let mut source = Source::new(task.spec.url.clone());
         source.preference = crate::preference::probe_preference(&settings);
-        source.http.headers.clone_from(&task.spec.headers);
+        source.http.headers = self.effective_headers(task.id, &task.spec.headers);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
             Ok(Resource::Playlist(probe)) => Ok(hls_next(&task, probe, None, folder, &settings)),
@@ -1455,9 +1559,10 @@ impl Shared {
                 .as_ref()
                 .map_or_else(|| task.spec.url.clone(), |o| o.url.clone()),
         );
-        source.http.headers = origin
-            .as_ref()
-            .map_or_else(|| task.spec.headers.clone(), |o| o.headers.clone());
+        source.http.headers = match origin.as_ref() {
+            Some(o) => self.effective_headers(task.id, &o.headers),
+            None => self.effective_headers(task.id, &task.spec.headers),
+        };
         source.http.proxy = settings.proxy.clone();
         let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
             Ok(fetched) => fetched,
@@ -1532,7 +1637,8 @@ impl Shared {
         settings: &Settings,
     ) -> Result<Next, Stop> {
         // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题
-        let name = resolved_file_name(&info, origin.as_ref());
+        let suggested = self.ephemeral_filename(task.id);
+        let name = resolved_file_name(&info, origin.as_ref(), suggested.as_deref());
         self.rename(flow, task, &name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
@@ -1542,7 +1648,13 @@ impl Shared {
         } else {
             let cat = settings.categories.classify_file(&name);
             let folder = categorized(task, folder, settings, cat);
-            Next::Settle(Box::new(file_draft(task, &info, folder, origin.as_ref())))
+            Next::Settle(Box::new(file_draft(
+                task,
+                &info,
+                folder,
+                origin.as_ref(),
+                suggested.as_deref(),
+            )))
         })
     }
 
@@ -1580,12 +1692,13 @@ impl Shared {
                     plugin: plugin.clone(),
                 },
             );
+            let effective = self.effective_headers(task.id, &task.spec.headers);
             let resolving = self
                 .resolving(
                     &plugin,
                     runner,
                     task.spec.url.clone(),
-                    &task.spec.headers,
+                    &effective,
                     flow.cancel.clone(),
                 )
                 .map_err(|error| Stop::of(&error))?;
@@ -1738,18 +1851,23 @@ impl Shared {
             return self.torrent(flow, &updated, folder, settings).await;
         }
 
-        let merged = merge_redirect_headers(
-            &task.spec.url,
-            &target,
-            &task.spec.headers,
-            &redirect.headers,
-        );
+        let effective_base = self.effective_headers(task.id, &task.spec.headers);
+        let merged =
+            merge_redirect_headers(&task.spec.url, &target, &effective_base, &redirect.headers);
         let id = flow.id;
+        let is_ephemeral = self.is_ephemeral(id);
+        let (stored_merged, request_merged) = if is_ephemeral {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&merged);
+            lock(&self.ephemeral_headers).insert(id, secret);
+            (safe, merged)
+        } else {
+            (merged.clone(), merged)
+        };
         let updated = {
             let mut store = lock(&self.store);
             self.live(flow)?;
             self.write_in(&mut store, |tx| {
-                store::set_redirected_url(tx, id, &target, &merged)?;
+                store::set_redirected_url(tx, id, &target, &stored_merged)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             })
             .map_err(|error| Stop::of(&error))?
@@ -1760,7 +1878,7 @@ impl Shared {
         self.step(flow, Step::Identifying);
         let mut source = Source::new(target.clone());
         source.preference = crate::preference::probe_preference(settings);
-        source.http.headers.clone_from(&merged);
+        source.http.headers = request_merged;
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
             Ok(Resource::Playlist(probe)) => Ok(hls_next(&updated, probe, None, folder, settings)),
@@ -2158,7 +2276,7 @@ fn entry_for(
         }
         (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
             absolute(&folder)?;
-            file_draft(task, info, folder, origin)
+            file_draft(task, info, folder, origin, None)
         }
         (Offer::Duplicate(offer), Answer::Duplicate(choice)) => {
             let mut draft = asked

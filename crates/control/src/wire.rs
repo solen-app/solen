@@ -79,6 +79,7 @@ pub fn task(task: &Task) -> Value {
         "url": task.spec.url.as_str(),
         "headers": task.spec.headers,
         "sourcePage": task.spec.openable_source_page().map(|url| url.as_str()),
+        "sourceBrowser": task.spec.source_browser.map(solen_app::BrowserKind::code),
         "status": status(&task.status),
         "outputs": task.spec.outputs(),
         "createdAt": task.created_at,
@@ -443,6 +444,44 @@ pub fn settings(settings: &Settings) -> Value {
             .collect::<serde_json::Map<String, Value>>(),
         "onDuplicate": settings.on_duplicate.code(),
         "checksum": settings.checksum.code(),
+        "browser": json!({
+            "autoTakeover": settings.browser.auto_takeover,
+            "minSizeBytes": settings.browser.min_size_bytes,
+            "extensions": settings.browser.extensions,
+            "excludedSites": settings.browser.excluded_sites,
+        }),
+    })
+}
+
+pub fn browser_statuses(statuses: &[solen_app::BrowserStatus]) -> Value {
+    json!({
+        "minExtensionVersion": solen_app::MIN_EXTENSION_VERSION,
+        "browsers": statuses.iter().map(|s| {
+            let registration = match &s.registration {
+                solen_app::BrowserRegistration::Registered => json!({ "state": "registered" }),
+                solen_app::BrowserRegistration::NotRegistered(issue) => {
+                    let (code, detail) = match issue {
+                        solen_app::RegistrationIssue::MissingManifest => ("missing-manifest", None),
+                        solen_app::RegistrationIssue::PathMismatch => ("path-mismatch", None),
+                        solen_app::RegistrationIssue::InvalidManifest => ("invalid-manifest", None),
+                        solen_app::RegistrationIssue::Io(msg) => ("io", Some(msg.as_str())),
+                    };
+                    json!({ "state": "not-registered", "reason": code, "detail": detail })
+                }
+            };
+            json!({
+                "browser": s.browser.code(),
+                "name": s.browser.display_name(),
+                "installed": s.installed,
+                "connected": s.is_connected(),
+                "versionOutdated": s.version_outdated,
+                "registration": registration,
+                "connection": s.connection.as_ref().map(|c| json!({
+                    "version": c.version,
+                    "lastSeen": c.last_seen,
+                })),
+            })
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -625,6 +664,11 @@ pub fn event(event: &Event) -> Notice {
         Event::SettingsChanged => plain(None, "settings.changed", json!({})),
         Event::Plugin { id } => plain(None, "plugin.changed", json!({ "id": id })),
         Event::PluginReposChanged => plain(None, "plugin.reposChanged", json!({})),
+        Event::BrowserChanged => plain(None, "browser.changed", json!({})),
+        Event::BrowserHandoffFailed { browser, reason } => note(
+            None,
+            format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
+        ),
     }
 }
 

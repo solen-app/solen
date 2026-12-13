@@ -607,6 +607,7 @@ pub mod sample {
                 title: "talk".into(),
                 url: "https://a.example/talk.m3u8".parse().unwrap(),
                 source_page: None,
+                source_browser: None,
                 headers: Vec::new(),
                 kind: Kind::Hls(HlsSpec {
                     preference: StoredPreference::try_from(&Preference::default()).unwrap(),

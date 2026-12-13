@@ -883,6 +883,13 @@ impl Shell {
         self.open_settings_at(Section::About, window, cx);
     }
 
+    /// 打开设置的「浏览器扩展」一组（待机页底部入口与扩展 `open_app` 动作共用）。
+    pub fn open_browser_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tasks
+            .update(cx, |tasks, cx| tasks.refresh_browser_statuses(cx));
+        self.open_settings_at(Section::Browser, window, cx);
+    }
+
     /// 打开设置（已开着时照旧）并换到 `section` 这一组。
     fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);

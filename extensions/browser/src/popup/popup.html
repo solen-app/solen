@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Solen</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/32.png" alt="Solen" class="logo" width="20" height="20" />
+        <span class="brand-name">Solen</span>
+      </div>
+      <div class="top-actions">
+        <button id="btn-refresh" class="btn btn-text" type="button"></button>
+        <button id="btn-settings" class="btn btn-secondary" type="button"></button>
+      </div>
+    </header>
+
+    <section id="status-card" class="panel status-card">
+      <div class="status-row">
+        <span id="status-dot" class="dot"></span>
+        <div class="status-text">
+          <div id="status-title" class="status-title"></div>
+          <div id="status-detail" class="status-detail"></div>
+        </div>
+      </div>
+      <div id="incognito-banner" class="incognito-banner hidden"></div>
+    </section>
+
+    <section class="media-section">
+      <div class="section-head">
+        <h2 id="media-heading"></h2>
+        <span id="media-summary" class="media-summary"></span>
+      </div>
+      <div id="media-list" class="media-list"></div>
+      <div id="media-empty" class="media-empty hidden"></div>
+      <div id="feedback" class="feedback hidden"></div>
+    </section>
+
+    <footer id="shortcut-hint" class="footer-hint"></footer>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

@@ -334,7 +334,8 @@ impl Shared {
             Ok(cookies) => (cookies, None),
             Err(reason) => (Vec::new(), Some(reason)),
         };
-        let headers = document_headers(&task.spec.headers, &cookies);
+        let base_headers = self.effective_headers(task.id, &task.spec.headers);
+        let headers = document_headers(&base_headers, &cookies);
         let origin = Origin {
             url: task.spec.url.clone(),
             headers: headers.clone(),
@@ -688,7 +689,9 @@ impl Watch<'_> {
         let engine = self.shared.engine.clone();
         let proxy = self.settings.proxy.clone();
         let preference = crate::preference::probe_preference(self.settings);
-        let own = self.task.spec.headers.clone();
+        let own = self
+            .shared
+            .effective_headers(self.task.id, &self.task.spec.headers);
         self.probing = Some(Box::pin(async move {
             let cookies = within_cookie_timeout(cookies).await;
             check(&engine, proxy, preference, &stream, cookies, &own).await

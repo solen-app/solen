@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use hs_m3u8_core::{Proxy, Url};
 
+use crate::browser::{BrowserKind, BrowserSettings};
 use crate::category::CategoryRules;
 use crate::checksum::{ChecksumMode, Checksums};
 use crate::plugins::PluginSource;
@@ -29,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 17] = [
+const MIGRATIONS: [Migration; 18] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -47,7 +48,19 @@ const MIGRATIONS: [Migration; 17] = [
     rebuild_with_queue_and_files,
     add_audio_only_and_max_height,
     add_dht_bootstrap_nodes,
+    add_browser_extension_support,
 ];
+
+/// 第 18 版：设置新增浏览器扩展接管规则（JSON 对象或 NULL 表示默认规则），任务新增来源浏览器标记。
+fn add_browser_extension_support(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN browser_settings TEXT
+            CHECK (browser_settings IS NULL OR (json_valid(browser_settings) AND json_type(browser_settings) = 'object'));
+         ALTER TABLE task ADD COLUMN source_browser TEXT
+            CHECK (source_browser IS NULL OR source_browser IN ('chrome', 'edge', 'firefox'));",
+    )?;
+    Ok(())
+}
 
 /// 第 16 版：新增画质短边上限（NULL 不限）与 HLS / DASH 任务只要音频标记（旧任务默认 0）。
 fn add_audio_only_and_max_height(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1293,7 +1306,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
-                       renamed_from, sha256, md5, expected_checksum, audio_only";
+                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1798,6 +1811,8 @@ pub struct NewPending<'a> {
     pub auto_categorize: bool,
     /// 可选来源网页地址
     pub source_page: Option<&'a Url>,
+    /// 可选来源浏览器（从浏览器扩展交接时记录）
+    pub source_browser: Option<BrowserKind>,
     /// 来源是磁力链接或种子文件时：种子的编号（信息哈希的十六进制，小写），与已到手的续传数据（种子文件转成的；
     /// 磁力链接还没取到时为 None）
     pub torrent: Option<(&'a str, Option<&'a [u8]>)>,
@@ -1828,14 +1843,15 @@ pub fn insert_pending(
         |row| row.get(0),
     )?;
     tx.execute(
-        "INSERT INTO task (kind, title, url, headers, source_page, folder, auto_categorize, torrent_info_hash,
+        "INSERT INTO task (kind, title, url, headers, source_page, source_browser, folder, auto_categorize, torrent_info_hash,
                            pending_torrent, status, created_at, queue_pos)
-         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'preparing', ?9, ?10)",
+         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'preparing', ?10, ?11)",
         params![
             pending.title,
             pending.url.as_str(),
             to_json(&pending.headers),
             pending.source_page.map(Url::as_str),
+            pending.source_browser.map(BrowserKind::code),
             utf8(pending.folder)?,
             pending.auto_categorize,
             info_hash,
@@ -1913,7 +1929,8 @@ pub fn settle_with(
                          status = ?38, error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
                          pending_torrent = NULL,
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
-                         overwrite = ?40, renamed_from = ?41, audio_only = ?42
+                         overwrite = ?40, renamed_from = ?41, audio_only = ?42,
+                         source_browser = COALESCE(?43, source_browser)
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -1958,6 +1975,7 @@ pub fn settle_with(
             options.overwrite,
             options.renamed_from,
             columns.audio_only,
+            spec.source_browser.map(BrowserKind::code),
         ],
     )?;
     if settled == 0 {
@@ -2898,6 +2916,7 @@ struct Row {
     md5: Option<String>,
     expected_checksum: Option<String>,
     audio_only: bool,
+    source_browser: Option<String>,
 }
 
 impl Row {
@@ -2962,6 +2981,7 @@ impl Row {
             md5: row.get(56)?,
             expected_checksum: row.get(57)?,
             audio_only: row.get(58)?,
+            source_browser: row.get(59)?,
         })
     }
 
@@ -3199,6 +3219,11 @@ impl Row {
                     .ok_or_else(|| corrupt("单任务限速"))
             })
             .transpose()?;
+        let source_browser = self
+            .source_browser
+            .as_deref()
+            .map(|code| BrowserKind::parse(code).ok_or_else(|| corrupt("来源浏览器")))
+            .transpose()?;
         Ok(Task {
             id,
             spec: TaskSpec {
@@ -3206,6 +3231,7 @@ impl Row {
                 url,
                 headers,
                 source_page,
+                source_browser,
                 kind,
             },
             status,
@@ -3353,12 +3379,13 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         on_duplicate: String,
         checksum: String,
         max_height: Option<u32>,
+        browser_settings: Option<String>,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
-                categorize, categories, on_duplicate, checksum, max_height
+                categorize, categories, on_duplicate, checksum, max_height, browser_settings
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -3387,6 +3414,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 on_duplicate: row.get(21)?,
                 checksum: row.get(22)?,
                 max_height: row.get(23)?,
+                browser_settings: row.get(24)?,
             })
         },
     )?;
@@ -3415,6 +3443,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         on_duplicate,
         checksum,
         max_height,
+        browser_settings,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -3507,6 +3536,13 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
             .ok_or_else(|| Error::Corrupt("设置里的重名策略".to_owned()))?,
         checksum: ChecksumMode::parse(&checksum)
             .ok_or_else(|| Error::Corrupt("设置里的完成后校验".to_owned()))?,
+        browser: match browser_settings {
+            None => BrowserSettings::default(),
+            Some(text) => serde_json::from_str::<BrowserSettings>(&text)
+                .map_err(|_| Error::Corrupt("设置里的浏览器扩展规则".to_owned()))?
+                .normalized()
+                .map_err(|_| Error::Corrupt("设置里的浏览器扩展规则".to_owned()))?,
+        },
     })
 }
 
@@ -3677,6 +3713,17 @@ pub fn set_dht_bootstrap_nodes(tx: &Transaction<'_>, nodes: &[String]) -> Result
     tx.execute(
         "UPDATE settings SET dht_bootstrap_nodes = ?1 WHERE id = 1",
         params![value],
+    )?;
+    Ok(())
+}
+
+/// 记下浏览器扩展的接管规则。
+pub fn set_browser_settings(tx: &Transaction<'_>, browser: &BrowserSettings) -> Result<(), Error> {
+    let normalized = browser.normalized()?;
+    let encoded = serde_json::to_string(&normalized).expect("浏览器设置序列化不会失败");
+    tx.execute(
+        "UPDATE settings SET browser_settings = ?1 WHERE id = 1",
+        params![encoded],
     )?;
     Ok(())
 }
@@ -3950,6 +3997,7 @@ mod tests {
             folder: &m(""),
             auto_categorize: false,
             source_page: spec.source_page.as_ref(),
+            source_browser: spec.source_browser,
             torrent: None,
         };
         let id = insert_pending(tx, &pending, created_at)?;
@@ -3968,6 +4016,7 @@ mod tests {
                 .unwrap(),
             headers: vec![("Referer".into(), "https://example.com/".into())],
             source_page: None,
+            source_browser: None,
             kind: Kind::Hls(HlsSpec {
                 preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                 output,
@@ -3983,6 +4032,7 @@ mod tests {
             url: "https://files.example.com/d/1".parse().unwrap(),
             headers: Vec::new(),
             source_page: None,
+            source_browser: None,
             kind: Kind::File(FileSpec {
                 path,
                 expected: Expected {
@@ -4306,6 +4356,7 @@ mod tests {
             url: format!("magnet:?xt=urn:btih:{info_hash}").parse().unwrap(),
             headers: Vec::new(),
             source_page: None,
+            source_browser: None,
             kind: Kind::Torrent(TorrentSpec {
                 info_hash: info_hash.into(),
                 root,
@@ -4417,6 +4468,7 @@ mod tests {
             url: "magnet:?xt=urn:btih:x".parse().unwrap(),
             headers: Vec::new(),
             source_page: None,
+            source_browser: None,
             kind: Kind::Cloud(CloudSpec {
                 provider: CloudProvider::PikPak,
                 user: "user-1".into(),
@@ -4676,6 +4728,7 @@ mod tests {
             url: "https://www.youtube.com/watch?v=x".parse().unwrap(),
             headers: vec![("Cookie".into(), "SID=a".into())],
             source_page: None,
+            source_browser: None,
             kind: Kind::Web(WebSpec {
                 extractor: "Youtube".into(),
                 video_id: "x".into(),
@@ -5524,6 +5577,7 @@ mod tests {
             folder,
             auto_categorize: true,
             source_page: None,
+            source_browser: None,
             torrent,
         }
     }
@@ -5547,6 +5601,7 @@ mod tests {
                 url: "https://a.example/watch?v=1".parse().unwrap(),
                 headers: Vec::new(),
                 source_page: None,
+                source_browser: None,
                 kind: Kind::Pending(PendingSpec {
                     folder: m(""),
                     auto_categorize: true,

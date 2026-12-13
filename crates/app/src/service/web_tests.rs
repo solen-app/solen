@@ -344,6 +344,7 @@ fn web_draft(
         headers: Vec::new(),
         folder,
         source_page: None,
+        source_browser: None,
         overwrite: false,
         auto_number: false,
         custom_name: None,
@@ -372,6 +373,7 @@ fn create(service: &Service, draft: Draft) -> TaskId {
         folder: &draft.folder,
         auto_categorize: false,
         source_page: None,
+        source_browser: None,
         torrent: None,
     };
     let id = store::insert_pending(&tx, &pending, 1).unwrap();
@@ -1141,6 +1143,7 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
         url: base.join("page").unwrap(),
         headers: Vec::new(),
         source_page: None,
+        source_browser: None,
         kind: crate::Kind::Web(crate::WebSpec {
             plugin: TEST_PLUGIN.to_owned(),
             extractor: "HTML5MediaEmbed".to_owned(),
@@ -1162,6 +1165,7 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
                 folder: &folder,
                 torrent: None,
                 source_page: None,
+                source_browser: None,
                 auto_categorize: false,
             };
             let id = store::insert_pending(tx, &pending, 1)?;

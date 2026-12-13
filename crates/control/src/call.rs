@@ -45,6 +45,8 @@ pub enum Call {
     PluginOptions(PluginSettingKey),
     SetPluginSetting(SetPluginSetting),
     SetPluginSite(SetPluginSite),
+    BrowserStatus,
+    BrowserRegister(BrowserRegister),
     Info,
     Quit(Quit),
 }
@@ -83,6 +85,8 @@ impl Call {
             "plugins.options" => Call::PluginOptions(read(params)?),
             "plugins.setSetting" => Call::SetPluginSetting(read(params)?),
             "plugins.setSite" => Call::SetPluginSite(read(params)?),
+            "browser.status" => read::<Nothing>(params).map(|_| Call::BrowserStatus)?,
+            "browser.register" => Call::BrowserRegister(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             method => return Err(Fault::unknown_method(method)),
@@ -294,6 +298,24 @@ pub struct Patch {
     pub categories: Option<BTreeMap<String, CategoryRulePatch>>,
     pub on_duplicate: Option<DuplicatePolicy>,
     pub checksum: Option<ChecksumMode>,
+    pub browser: Option<BrowserPatch>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrowserPatch {
+    pub auto_takeover: Option<bool>,
+    pub min_size_bytes: Option<u64>,
+    pub extensions: Option<Vec<String>>,
+    pub excluded_sites: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRegister {
+    /// 指定浏览器（`chrome` / `edge` / `firefox`）；省略或为 null 时为全部已安装浏览器重新注册
+    #[serde(default)]
+    pub browser: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

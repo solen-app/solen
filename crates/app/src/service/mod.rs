@@ -193,6 +193,13 @@ pub enum Event {
     ChecksumFailed { id: TaskId, reason: String },
     /// 全局限速分配器读取设置失败时发出（保留上一次有效限速，不解除限速，每秒继续重试）
     SpeedLimitUnavailable { reason: String },
+    /// 浏览器扩展的注册状态或最近一次连接状态发生变化（新的见 [`Handle::browser_statuses`]）
+    BrowserChanged,
+    /// 浏览器扩展交接的下载未能建任务：列表底部提示原因，浏览器保留其自身下载
+    BrowserHandoffFailed {
+        browser: crate::BrowserKind,
+        reason: String,
+    },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -549,6 +556,14 @@ struct Shared {
     speed_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 正在后台进行完成后校验的任务的取消令牌；移除任务或关闭服务时取消
     checksums: Mutex<HashMap<TaskId, CancellationToken>>,
+    /// 私密/无痕窗口交接任务的敏感请求头（仅存内存，严禁写入 SQLite、日志或事件）；键存在即标记该任务为私密来源
+    ephemeral_headers: Mutex<HashMap<TaskId, Vec<(String, String)>>>,
+    /// 浏览器交接附带的建议文件名（仅用于准备期兜底，不入库）
+    ephemeral_filenames: Mutex<HashMap<TaskId, String>>,
+    /// 运行期间各浏览器扩展最近一次活跃连接记录
+    browser_connections: Mutex<HashMap<crate::BrowserKind, crate::BrowserConnection>>,
+    /// 已探测的本机浏览器及其 Native Messaging 注册状态缓存
+    browser_registrations: Mutex<Option<Vec<(crate::BrowserKind, crate::BrowserRegistration)>>>,
 }
 
 /// 一个在做种的任务的控制。
@@ -675,6 +690,10 @@ impl Service {
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
             checksums: Mutex::new(HashMap::new()),
+            ephemeral_headers: Mutex::new(HashMap::new()),
+            ephemeral_filenames: Mutex::new(HashMap::new()),
+            browser_connections: Mutex::new(HashMap::new()),
+            browser_registrations: Mutex::new(None),
         });
         let service = Service {
             handle: Handle { shared },
@@ -782,6 +801,8 @@ impl Service {
             runtime.block_on(session.settle());
         }
         let flushed = self.flush();
+        lock(&self.shared.ephemeral_headers).clear();
+        lock(&self.shared.ephemeral_filenames).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
                 .shared
@@ -864,6 +885,86 @@ impl Handle {
         let shared = self.shared.clone();
         self.runtime()
             .spawn(async move { shared.add(intake, at).await })
+    }
+
+    /// 接收浏览器扩展交接的单条下载并开始准备：保留来源浏览器与来源网页，私密窗口（`incognito`）的敏感请求头
+    /// 仅保存在内存用于当次传输，严禁持久化写入任务库、日志或事件。
+    pub fn add_from_browser(
+        &self,
+        submission: crate::BrowserSubmission,
+        at: i64,
+    ) -> JoinHandle<Result<Task, Error>> {
+        let shared = self.shared.clone();
+        self.runtime()
+            .spawn(async move { shared.add_from_browser(submission, at).await })
+    }
+
+    /// 记录某浏览器扩展的一次活跃连接（版本号与 Unix 秒），并通知界面与控制协议刷新状态。
+    pub fn record_browser_connection(
+        &self,
+        browser: crate::BrowserKind,
+        version: String,
+        last_seen: i64,
+    ) {
+        {
+            let mut conns = lock(&self.shared.browser_connections);
+            conns.insert(browser, crate::BrowserConnection { version, last_seen });
+        }
+        self.shared.events.send(Event::BrowserChanged);
+    }
+
+    /// 通知界面某浏览器交接的下载未能建任务（不建损坏任务，浏览器保留其自身下载）。
+    pub fn notify_browser_handoff_failed(&self, browser: crate::BrowserKind, reason: String) {
+        self.shared
+            .events
+            .send(Event::BrowserHandoffFailed { browser, reason });
+    }
+
+    /// 返回当前已知的各已安装浏览器状态（Native Messaging 注册状态 + 扩展最近连接）。
+    pub fn browser_statuses(&self) -> Vec<crate::BrowserStatus> {
+        self.shared.collect_browser_statuses()
+    }
+
+    /// 重新检测本机已安装浏览器及其 Native Messaging 注册状态，并通知订阅方。
+    pub fn refresh_browser_statuses(
+        &self,
+        host_exe: &Path,
+        data_dir: &Path,
+    ) -> Vec<crate::BrowserStatus> {
+        let installed = crate::browser::detect_installed_browsers();
+        let regs: Vec<(crate::BrowserKind, crate::BrowserRegistration)> = installed
+            .into_iter()
+            .map(|browser| {
+                let reg = crate::browser::inspect_registration(browser, host_exe, data_dir);
+                (browser, reg)
+            })
+            .collect();
+        *lock(&self.shared.browser_registrations) = Some(regs);
+        self.shared.events.send(Event::BrowserChanged);
+        self.shared.collect_browser_statuses()
+    }
+
+    /// 为本机全部已安装浏览器自动注册 Native Messaging 清单并更新状态。
+    pub fn register_browser_hosts(
+        &self,
+        host_exe: &Path,
+        data_dir: &Path,
+    ) -> Vec<crate::BrowserStatus> {
+        let regs = crate::browser::register_all_installed(host_exe, data_dir);
+        *lock(&self.shared.browser_registrations) = Some(regs);
+        self.shared.events.send(Event::BrowserChanged);
+        self.shared.collect_browser_statuses()
+    }
+
+    /// 为指定浏览器重新注册 Native Messaging 清单并更新全部状态。
+    pub fn register_browser_host(
+        &self,
+        browser: crate::BrowserKind,
+        host_exe: &Path,
+        data_dir: &Path,
+    ) -> Result<Vec<crate::BrowserStatus>, Error> {
+        crate::browser::register_native_host(browser, host_exe, data_dir)?;
+        Ok(self.refresh_browser_statuses(host_exe, data_dir))
     }
 
     /// 还没定下的任务 `id` 此刻准备到哪一步，或停下等用户时的可选项。定下了的、暂停或失败的为 None（定下的任务
@@ -1496,7 +1597,9 @@ impl Handle {
                 task.spec.headers = headers;
                 Ok(task)
             })
-            .map(drop)
+            .map(|_| {
+                lock(&self.shared.ephemeral_headers).remove(&id);
+            })
     }
 
     /// 暂停：取消运行中的任务，保留任务目录；停下后状态为 [`Status::Paused`]。排队中的任务（[`Status::Queued`]）立即
@@ -1925,8 +2028,84 @@ impl Shared {
     fn remove(&self, id: TaskId) -> Result<(), Error> {
         let mut store = lock(&self.store);
         self.write_in(&mut store, |tx| store::delete(tx, id))?;
+        self.clear_ephemeral(id);
         self.events.send(Event::Removed { id });
         Ok(())
+    }
+
+    /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（同名时以内存敏感头为准）。
+    pub(super) fn effective_headers(
+        &self,
+        id: TaskId,
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let ephemeral = lock(&self.ephemeral_headers);
+        match ephemeral.get(&id) {
+            Some(secret) => crate::browser::merge_ephemeral_headers(base, secret),
+            None => base.to_vec(),
+        }
+    }
+
+    /// 该任务是否为私密窗口来源（需要严禁将敏感请求头写入持久化存储）。
+    pub(super) fn is_ephemeral(&self, id: TaskId) -> bool {
+        lock(&self.ephemeral_headers).contains_key(&id)
+    }
+
+    /// 读取浏览器交接附带的建议文件名（若有）。
+    pub(super) fn ephemeral_filename(&self, id: TaskId) -> Option<String> {
+        lock(&self.ephemeral_filenames).get(&id).cloned()
+    }
+
+    /// 清理该任务仅存内存的私密请求头与建议文件名。
+    pub(super) fn clear_ephemeral(&self, id: TaskId) {
+        lock(&self.ephemeral_headers).remove(&id);
+        lock(&self.ephemeral_filenames).remove(&id);
+    }
+
+    /// 汇总已安装浏览器的注册状态与扩展连接状态。
+    fn collect_browser_statuses(&self) -> Vec<crate::BrowserStatus> {
+        let regs = lock(&self.browser_registrations)
+            .clone()
+            .unwrap_or_default();
+        let conns = lock(&self.browser_connections).clone();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (browser, registration) in regs {
+            seen.insert(browser);
+            let connection = conns.get(&browser).cloned();
+            let version_outdated = connection.as_ref().is_some_and(|c| {
+                crate::browser::is_extension_version_outdated(
+                    &c.version,
+                    crate::MIN_EXTENSION_VERSION,
+                )
+            });
+            out.push(crate::BrowserStatus {
+                browser,
+                installed: true,
+                registration,
+                connection,
+                version_outdated,
+            });
+        }
+        // 若某个未在安装目录探测到的浏览器（例如绿色便携版或沙盒测试）实际连上了 Native Host，也如实列出
+        for browser in crate::BrowserKind::ALL {
+            if !seen.contains(&browser)
+                && let Some(connection) = conns.get(&browser).cloned()
+            {
+                let version_outdated = crate::browser::is_extension_version_outdated(
+                    &connection.version,
+                    crate::MIN_EXTENSION_VERSION,
+                );
+                out.push(crate::BrowserStatus {
+                    browser,
+                    installed: true,
+                    registration: crate::BrowserRegistration::Registered,
+                    connection: Some(connection),
+                    version_outdated,
+                });
+            }
+        }
+        out
     }
 
     /// 存储里的任务 `id`，停下了而状态还没补写进存储的按停下时的状态；没有时报 [`Error::NotFound`]。
@@ -2686,6 +2865,7 @@ impl Shared {
                 let mut spec =
                     self.cloud_spec(draft.url, folder, *provider, !draft.headers.is_empty())?;
                 spec.source_page = draft.source_page.clone();
+                spec.source_browser = draft.source_browser;
                 return commit(&spec, None, None, false, None).map(|_| EstablishOutcome::Settled);
             }
         };
@@ -3103,6 +3283,7 @@ impl Shared {
                 url: draft.url.clone(),
                 headers: draft.headers.clone(),
                 source_page: draft.source_page.clone(),
+                source_browser: draft.source_browser,
                 kind,
             };
             match commit(
@@ -3167,11 +3348,16 @@ impl Shared {
             Kind::Pending(_) => unreachable!("还没定下的任务不下载：继续时重新准备"),
             Kind::Hls(_) => {
                 let proxy = store::settings(tx)?.proxy;
-                Launched::Hls(self.engine.start(request(task, proxy)?)?)
+                let headers = self.effective_headers(task.id, &task.spec.headers);
+                Launched::Hls(self.engine.start(request(task, proxy, &headers)?)?)
             }
             Kind::File(file) => {
                 let proxy = store::settings(tx)?.proxy;
-                Launched::File(self.engine.start_file(file_request(task, file, proxy)?)?)
+                let headers = self.effective_headers(task.id, &task.spec.headers);
+                Launched::File(
+                    self.engine
+                        .start_file(file_request(task, file, proxy, &headers)?)?,
+                )
             }
             Kind::Torrent(spec) => {
                 Launched::Torrent(self.launch_torrent(tx, task.id, spec, task.speed_limit)?)
@@ -3751,6 +3937,9 @@ impl Shared {
                 id,
                 stage: Some(Box::new(Stage::Asking(offer))),
             });
+        }
+        if matches!(ending.status, Status::Done | Status::DiscardUnfinished) {
+            self.clear_ephemeral(id);
         }
         self.events.send(Event::Ended {
             id,
@@ -4334,11 +4523,11 @@ fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), 
 
 /// 照 HLS 任务建请求，经代理 `proxy`（设置里的）：任务目录照 [`Task::work_dir`] 指定，没有时报 [`Error::NoWorkDir`]；
 /// 不是直播时不开录制，来源是直播就报 [`hs_m3u8_core::Error::LiveNotEnabled`]。不是 HLS 任务时报 [`Error::NotHls`]。
-fn request(task: &Task, proxy: Proxy) -> Result<JobRequest, Error> {
+fn request(task: &Task, proxy: Proxy, headers: &[(String, String)]) -> Result<JobRequest, Error> {
     let hls = task.spec.hls().ok_or(Error::NotHls(task.id))?;
     let mut source = Source::new(task.spec.url.clone());
     source.preference = Preference::from(&hls.preference);
-    source.http.headers.clone_from(&task.spec.headers);
+    source.http.headers = headers.to_vec();
     source.http.proxy = proxy;
     let mut request = JobRequest::new(source, output_options(task)?);
     request.audio_only = hls.audio_only;
@@ -4351,9 +4540,14 @@ fn request(task: &Task, proxy: Proxy) -> Result<JobRequest, Error> {
 
 /// 照文件任务建请求，经代理 `proxy`（设置里的）：任务目录照 [`Task::work_dir`] 指定，没有时报 [`Error::NoWorkDir`]；
 /// 第一次下载按新建前认出的核对（见 [`hs_m3u8_core::Expected`]）。
-fn file_request(task: &Task, file: &FileSpec, proxy: Proxy) -> Result<FileRequest, Error> {
+fn file_request(
+    task: &Task,
+    file: &FileSpec,
+    proxy: Proxy,
+    headers: &[(String, String)],
+) -> Result<FileRequest, Error> {
     let mut source = Source::new(task.spec.url.clone());
-    source.http.headers.clone_from(&task.spec.headers);
+    source.http.headers = headers.to_vec();
     source.http.proxy = proxy;
     let mut output = FileOutputOptions::new(file.path.clone());
     output.work_dir = Some(task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?);

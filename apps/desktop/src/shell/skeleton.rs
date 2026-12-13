@@ -1358,7 +1358,7 @@ fn title(row: &Row, layout: Layout) -> Div {
         )),
         solen_app::Kind::Web(_) => Some(tr!("网页视频", "網頁影片", "Web video")),
     };
-    let source = format::source(&spec.url);
+    let source = format::task_source(spec);
     let (top, width, lines) = if layout.single {
         (SINGLE_TITLE_TOP, layout.right - layout.left, 1)
     } else {

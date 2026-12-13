@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use hs_m3u8_core::Proxy;
 
+use crate::browser::BrowserSettings;
 use crate::category::CategoryRules;
 use crate::checksum::ChecksumMode;
 
@@ -83,6 +84,8 @@ pub struct Settings {
     pub on_duplicate: DuplicatePolicy,
     /// 单输出文件完成后的哈希校验策略
     pub checksum: ChecksumMode,
+    /// 浏览器扩展的自动接管与过滤规则
+    pub browser: BrowserSettings,
 }
 
 impl Settings {
@@ -135,6 +138,7 @@ impl Default for Settings {
             categories: CategoryRules::default(),
             on_duplicate: DuplicatePolicy::AutoNumber,
             checksum: ChecksumMode::Sha256,
+            browser: BrowserSettings::default(),
         }
     }
 }

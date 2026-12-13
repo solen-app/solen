@@ -1,7 +1,10 @@
 //! 待机：没有任务时。没有列表一栏；圆盘在窗口正中（日冕从它边上放出），粘贴栏在它下面居中，再下面是剪贴板提示，
 //! 窗口底部一行写新任务存到哪、经哪里走、PikPak 登录了没有。有了第一个任务，圆盘滑到右边，列表出现。
 
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, Window, div, point, px};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+};
 use hs_m3u8_core::Proxy;
 use solen_scene::Mode;
 
@@ -80,6 +83,36 @@ impl Shell {
             .gap(px(14.))
             .child(self.paste.clone())
             .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)));
+        let browser_connected = tasks.any_browser_connected();
+        let browser_item = div()
+            .id("standby-browser-status")
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::ink()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_browser_settings(window, cx);
+            }))
+            .child(tr!("浏览器", "瀏覽器", "Browser"))
+            .child(if browser_connected {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().size(px(6.)).rounded_full().bg(theme::accent()))
+                    .child(div().text_color(theme::ink_2()).child(tr!(
+                        "已连接",
+                        "已連線",
+                        "Connected"
+                    )))
+            } else {
+                div().text_color(theme::ink_3()).child(tr!(
+                    "· 未连接",
+                    "· 未連線",
+                    "· Not connected"
+                ))
+            });
         let foot = div()
             .absolute()
             .left_0()
@@ -87,6 +120,7 @@ impl Shell {
             .bottom(px(FOOT_BOTTOM))
             .flex()
             .justify_center()
+            .items_center()
             .gap(px(22.))
             .text_size(px(12.))
             .text_color(theme::ink_3())
@@ -103,6 +137,7 @@ impl Shell {
                 }
             })
             .child(network)
+            .child(browser_item)
             .child(pikpak);
         div()
             .absolute()
