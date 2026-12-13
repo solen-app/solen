@@ -124,7 +124,10 @@ export function shouldAutoTakeover(candidate) {
   if (candidate.altBypass) {
     return { takeover: false, reason: "modifier-bypass" };
   }
-  const method = String(candidate.method || "GET").trim().toUpperCase();
+  const method = String(candidate.method || "").trim().toUpperCase();
+  if (!method) {
+    return { takeover: false, reason: "unknown-method" };
+  }
   if (method !== "GET") {
     return { takeover: false, reason: "non-get" };
   }

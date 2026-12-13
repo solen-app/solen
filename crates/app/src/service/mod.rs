@@ -1593,13 +1593,12 @@ impl Handle {
                 if task.spec.web().is_some() {
                     web_task::check_headers(&headers)?;
                 }
-                store::set_headers(tx, id, &headers)?;
-                task.spec.headers = headers;
+                task.spec.headers = self
+                    .shared
+                    .persist_headers_respecting_ephemeral(tx, id, headers)?;
                 Ok(task)
             })
-            .map(|_| {
-                lock(&self.shared.ephemeral_headers).remove(&id);
-            })
+            .map(|_| ())
     }
 
     /// 暂停：取消运行中的任务，保留任务目录；停下后状态为 [`Status::Paused`]。排队中的任务（[`Status::Queued`]）立即
@@ -1844,6 +1843,7 @@ async fn run_discard(
         })?;
         if pending {
             lock(&shared.offers).remove(&id);
+            shared.clear_ephemeral(id);
             shared.events.send(Event::Removed { id });
         }
         pending
@@ -2060,6 +2060,45 @@ impl Shared {
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
+    }
+
+    /// 持久化任务请求头时遵守私密窗口边界：若该任务是私密任务，仅把非敏感头写进 `tasks.sqlite`，
+    /// 敏感头（Cookie/Authorization 等）更新到纯内存 `ephemeral_headers`；返回实际落库的非敏感头。
+    pub(super) fn persist_headers_respecting_ephemeral(
+        &self,
+        tx: &Transaction<'_>,
+        id: TaskId,
+        headers: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>, Error> {
+        if self.is_ephemeral(id) {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
+            store::set_headers(tx, id, &safe)?;
+            lock(&self.ephemeral_headers).insert(id, secret);
+            Ok(safe)
+        } else {
+            store::set_headers(tx, id, &headers)?;
+            Ok(headers)
+        }
+    }
+
+    /// 定稿落库前按私密窗口边界脱敏 `TaskSpec`：若该任务是私密任务，从 `spec.headers` 剥离敏感头
+    /// 合并写回纯内存 `ephemeral_headers`，确保 `tasks.sqlite` 与 `Event::Changed` 零敏感头持久化。
+    pub(super) fn sanitize_spec_for_storage(&self, id: TaskId, spec: &TaskSpec) -> TaskSpec {
+        if !self.is_ephemeral(id) {
+            return spec.clone();
+        }
+        let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
+        if !secret.is_empty() {
+            let mut map = lock(&self.ephemeral_headers);
+            let merged = match map.get(&id) {
+                Some(existing) => crate::browser::merge_ephemeral_headers(existing, &secret),
+                None => secret,
+            };
+            map.insert(id, merged);
+        }
+        let mut sanitized = spec.clone();
+        sanitized.headers = safe;
+        sanitized
     }
 
     /// 汇总已安装浏览器的注册状态与扩展连接状态。
@@ -2739,6 +2778,7 @@ impl Shared {
         if let Some(cancel) = lock(&self.checksums).remove(&id) {
             cancel.cancel();
         }
+        self.clear_ephemeral(id);
         self.events.send(Event::Removed { id });
         drop(store);
         if let Some((folder, resume)) = part {

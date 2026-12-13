@@ -101,6 +101,27 @@ assert.equal(
   "non-get",
 );
 
+// 方法未知时（例如 SW 冷启动丢失记录）绝不静默默认 GET，必须放行给浏览器
+assert.equal(
+  shouldAutoTakeover({{
+    url: "https://cdn.example.test/export/report.zip",
+    fileSize: 5_000_000,
+    method: "",
+    appRunning: true,
+    rules: baseRules,
+  }}).reason,
+  "unknown-method",
+);
+assert.equal(
+  shouldAutoTakeover({{
+    url: "https://cdn.example.test/export/report.zip",
+    fileSize: 5_000_000,
+    appRunning: true,
+    rules: baseRules,
+  }}).reason,
+  "unknown-method",
+);
+
 // 主程序未运行时严禁接管
 assert.equal(
   shouldAutoTakeover({{

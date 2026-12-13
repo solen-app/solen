@@ -47,14 +47,15 @@ impl Shared {
             )
             .await?;
         // 网页已关掉：让出名额，之后的解析不占它
-        self.leave_page(flow, step)?;
-        let headers = merge_cookies(&task.spec.headers, &cookies);
         let id = flow.id;
+        self.leave_page(flow, step)?;
+        let effective = self.effective_headers(id, &task.spec.headers);
+        let headers = merge_cookies(&effective, &cookies);
         let mut store = lock(&self.store);
         self.live(flow)?;
         let task = self
             .write_in(&mut store, |tx| {
-                store::set_headers(tx, id, &headers)?;
+                self.persist_headers_respecting_ephemeral(tx, id, headers.clone())?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             })
             .map_err(|error| Stop::of(&error))?;
@@ -245,8 +246,12 @@ impl Shared {
         self.events.send(Event::Stage { id, stage: None });
         let failed = match ended {
             Ok(cookies) => {
-                let headers = merge_cookies(&task.spec.headers, &cookies);
-                let saved = self.write_in(&mut store, |tx| store::set_headers(tx, id, &headers));
+                let effective = self.effective_headers(id, &task.spec.headers);
+                let headers = merge_cookies(&effective, &cookies);
+                let saved = self.write_in(&mut store, |tx| {
+                    self.persist_headers_respecting_ephemeral(tx, id, headers.clone())
+                        .map(drop)
+                });
                 // 继续要任务不在运行表里：先撤掉这一轮的登记，同一把锁内接着继续
                 drop(flow);
                 match saved.and_then(|()| self.resume_in(&mut store, id, Run::Resume, false)) {

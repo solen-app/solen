@@ -1063,7 +1063,7 @@ impl Shared {
             let asked = asked.ok_or_else(|| {
                 Error::InvalidInput(format!("{id}的可选项已不在，要先继续、重新准备"))
             })?;
-            entry_for(&tx, &mut task, asked, answer)?
+            self.entry_for(&tx, &mut task, asked, answer)?
         };
         self.begin_flow(tx, applied, task, entry, false)
     }
@@ -2065,10 +2065,11 @@ impl Shared {
         let settings = store::settings(&tx)?;
         let needs_slot = super::spec_occupies_slot(spec, Run::Resume);
         let queued = needs_slot && self.active_slots() >= usize::from(settings.max_concurrent);
+        let sanitized = self.sanitize_spec_for_storage(id, spec);
         store::settle_with(
             &tx,
             id,
-            spec,
+            &sanitized,
             work_dir.as_deref(),
             resume.as_deref(),
             store::SettleOptions {
@@ -2124,6 +2125,165 @@ impl Shared {
         }
         Ok(task)
     }
+
+    /// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报
+    /// [`Error::InvalidInput`]。选择带来的请求头写进 `tx` 与 `task`（私密任务按内存边界脱敏）。
+    fn entry_for(
+        &self,
+        tx: &Transaction<'_>,
+        task: &mut Task,
+        asked: &Asked,
+        answer: Answer,
+    ) -> Result<Entry, Error> {
+        let id = task.id;
+        let origin = asked.origin.as_ref();
+        let draft = match (&asked.offer, answer) {
+            (_, Answer::Headers(headers)) => {
+                for (name, value) in &headers {
+                    check_option_header(name, value).map_err(Error::InvalidInput)?;
+                }
+                if intake::torrent_source(&task.spec.url) {
+                    return Err(Error::InvalidInput(format!("{id}没有请求头")));
+                }
+                task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
+                return Ok(Entry::Fresh);
+            }
+            (Offer::Components(offer), Answer::Install) => {
+                return Ok(Entry::Install(Box::new(offer.clone())));
+            }
+            (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
+            (
+                Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
+                Answer::Hls {
+                    preference,
+                    output,
+                    audio_only,
+                    folder,
+                },
+            ) => {
+                absolute(&folder)?;
+                if !offered(probe, &preference) {
+                    return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
+                }
+                if audio_only {
+                    if output != OutputKind::Mp4 {
+                        return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
+                    }
+                    if preference.audio == Renditions::None {
+                        return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
+                    }
+                }
+                hls_draft(task, probe, preference, output, audio_only, folder, origin)
+            }
+            (Offer::Streams(options), Answer::Stream(index)) => {
+                let picked = options
+                    .get(index)
+                    .zip(asked.streams.get(index))
+                    .ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "没有第 {index} 条流：只有 {} 条",
+                            options.len()
+                        ))
+                    })?;
+                let (
+                    StreamOption {
+                        probed: Ok(media), ..
+                    },
+                    Some(origin),
+                ) = picked
+                else {
+                    return Err(Error::InvalidInput(format!(
+                        "第 {index} 条流没探测成，不能用"
+                    )));
+                };
+                return Ok(Entry::Stream(Box::new(Adopted {
+                    media: media.clone(),
+                    origin: origin.clone(),
+                })));
+            }
+            (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
+            (Offer::Browsing(options), Answer::Found) => {
+                if options.iter().all(|option| option.probed.is_err()) {
+                    return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
+                }
+                return Ok(Entry::Found(Box::new(Asked {
+                    offer: Offer::Streams(options.clone()),
+                    ..asked.clone()
+                })));
+            }
+            (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
+                absolute(&folder)?;
+                if choice >= resolved.choices.len() {
+                    return Err(Error::InvalidInput(format!(
+                        "没有第 {choice} 个画质：只有 {} 个",
+                        resolved.choices.len()
+                    )));
+                }
+                web_draft(task, resolved, choice, folder)
+            }
+            (
+                Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)),
+                Answer::Files { wanted, folder },
+            ) => {
+                absolute(&folder)?;
+                if wanted.is_empty() {
+                    return Err(Error::InvalidInput("至少要选一个文件".to_owned()));
+                }
+                if let Some(index) = wanted
+                    .iter()
+                    .find(|index| !info.files.iter().any(|file| file.index == **index))
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "种子里没有序号为 {index} 的文件"
+                    )));
+                }
+                let resume = store::pending_torrent(tx, id)?
+                    .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
+                torrent_draft(task, resume, wanted, folder)
+            }
+            (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
+                absolute(&folder)?;
+                let suggested = self.ephemeral_filename(id);
+                file_draft(task, info, folder, origin, suggested.as_deref())
+            }
+            (Offer::Duplicate(offer), Answer::Duplicate(choice)) => {
+                let mut draft = asked
+                    .pending_draft
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| Error::InvalidInput(format!("{id}缺少待定下的重名草稿")))?;
+                match choice {
+                    DuplicateChoice::AutoNumber => {
+                        draft.auto_number = true;
+                        draft.overwrite = false;
+                    }
+                    DuplicateChoice::Overwrite => {
+                        if !offer.can_overwrite {
+                            return Err(Error::InvalidInput(
+                                "目标路径已被其他未完成任务占用，无法覆盖".to_owned(),
+                            ));
+                        }
+                        draft.overwrite = true;
+                        draft.auto_number = false;
+                    }
+                    DuplicateChoice::Rename(name) => {
+                        let cleaned = naming::clean_file_name(&name);
+                        if cleaned.is_empty() {
+                            return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                        }
+                        draft.custom_name = Some(cleaned);
+                        draft.overwrite = false;
+                        draft.auto_number = false;
+                    }
+                }
+                draft
+            }
+            _ => {
+                return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
+            }
+        };
+        Ok(Entry::Settle(Box::new(draft)))
+    }
 }
 
 /// 将插件重定向给出的请求头并入任务原有的请求头：原有的 `Authorization` 仅在同源时保留，原有的 `Cookie` 仅在同站时保留，
@@ -2160,159 +2320,4 @@ fn merge_redirect_headers(
         }
     }
     merged
-}
-
-/// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报
-/// [`Error::InvalidInput`]。选择带来的请求头写进 `tx` 与 `task`。
-fn entry_for(
-    tx: &Transaction<'_>,
-    task: &mut Task,
-    asked: &Asked,
-    answer: Answer,
-) -> Result<Entry, Error> {
-    let id = task.id;
-    let origin = asked.origin.as_ref();
-    let draft = match (&asked.offer, answer) {
-        (_, Answer::Headers(headers)) => {
-            for (name, value) in &headers {
-                check_option_header(name, value).map_err(Error::InvalidInput)?;
-            }
-            if intake::torrent_source(&task.spec.url) {
-                return Err(Error::InvalidInput(format!("{id}没有请求头")));
-            }
-            store::set_headers(tx, id, &headers)?;
-            task.spec.headers = headers;
-            return Ok(Entry::Fresh);
-        }
-        (Offer::Components(offer), Answer::Install) => {
-            return Ok(Entry::Install(Box::new(offer.clone())));
-        }
-        (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
-        (
-            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
-            Answer::Hls {
-                preference,
-                output,
-                audio_only,
-                folder,
-            },
-        ) => {
-            absolute(&folder)?;
-            if !offered(probe, &preference) {
-                return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
-            }
-            if audio_only {
-                if output != OutputKind::Mp4 {
-                    return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
-                }
-                if preference.audio == Renditions::None {
-                    return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
-                }
-            }
-            hls_draft(task, probe, preference, output, audio_only, folder, origin)
-        }
-        (Offer::Streams(options), Answer::Stream(index)) => {
-            let picked = options
-                .get(index)
-                .zip(asked.streams.get(index))
-                .ok_or_else(|| {
-                    Error::InvalidInput(format!("没有第 {index} 条流：只有 {} 条", options.len()))
-                })?;
-            let (
-                StreamOption {
-                    probed: Ok(media), ..
-                },
-                Some(origin),
-            ) = picked
-            else {
-                return Err(Error::InvalidInput(format!(
-                    "第 {index} 条流没探测成，不能用"
-                )));
-            };
-            return Ok(Entry::Stream(Box::new(Adopted {
-                media: media.clone(),
-                origin: origin.clone(),
-            })));
-        }
-        (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
-        (Offer::Browsing(options), Answer::Found) => {
-            if options.iter().all(|option| option.probed.is_err()) {
-                return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
-            }
-            return Ok(Entry::Found(Box::new(Asked {
-                offer: Offer::Streams(options.clone()),
-                ..asked.clone()
-            })));
-        }
-        (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
-            absolute(&folder)?;
-            if choice >= resolved.choices.len() {
-                return Err(Error::InvalidInput(format!(
-                    "没有第 {choice} 个画质：只有 {} 个",
-                    resolved.choices.len()
-                )));
-            }
-            web_draft(task, resolved, choice, folder)
-        }
-        (
-            Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)),
-            Answer::Files { wanted, folder },
-        ) => {
-            absolute(&folder)?;
-            if wanted.is_empty() {
-                return Err(Error::InvalidInput("至少要选一个文件".to_owned()));
-            }
-            if let Some(index) = wanted
-                .iter()
-                .find(|index| !info.files.iter().any(|file| file.index == **index))
-            {
-                return Err(Error::InvalidInput(format!(
-                    "种子里没有序号为 {index} 的文件"
-                )));
-            }
-            let resume = store::pending_torrent(tx, id)?
-                .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
-            torrent_draft(task, resume, wanted, folder)
-        }
-        (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
-            absolute(&folder)?;
-            file_draft(task, info, folder, origin, None)
-        }
-        (Offer::Duplicate(offer), Answer::Duplicate(choice)) => {
-            let mut draft = asked
-                .pending_draft
-                .as_deref()
-                .cloned()
-                .ok_or_else(|| Error::InvalidInput(format!("{id}缺少待定下的重名草稿")))?;
-            match choice {
-                DuplicateChoice::AutoNumber => {
-                    draft.auto_number = true;
-                    draft.overwrite = false;
-                }
-                DuplicateChoice::Overwrite => {
-                    if !offer.can_overwrite {
-                        return Err(Error::InvalidInput(
-                            "目标路径已被其他未完成任务占用，无法覆盖".to_owned(),
-                        ));
-                    }
-                    draft.overwrite = true;
-                    draft.auto_number = false;
-                }
-                DuplicateChoice::Rename(name) => {
-                    let cleaned = naming::clean_file_name(&name);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
-                    }
-                    draft.custom_name = Some(cleaned);
-                    draft.overwrite = false;
-                    draft.auto_number = false;
-                }
-            }
-            draft
-        }
-        _ => {
-            return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
-        }
-    };
-    Ok(Entry::Settle(Box::new(draft)))
 }

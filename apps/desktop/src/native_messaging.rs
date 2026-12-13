@@ -167,7 +167,6 @@ fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload:
         Err(BridgeError::Failed(reason)) => json!({
             "ok": false,
             "accepted": false,
-            "appRunning": false,
             "code": "bridge-error",
             "message": reason,
         }),
@@ -238,13 +237,17 @@ impl BrowserBridge {
                         while let Some(request) = requests.recv().await {
                             let tasks_handle = tasks_for_loop.clone();
                             let svc = Handle::clone(&service_for_loop);
-                            let folder = tasks_handle.read_with(cx, |t, _| t.folder().clone());
-                            let action = handle_bridge_request(&svc, &folder, request, cx).await;
-                            if let Some(ui_action) = action {
-                                tasks_handle.update(cx, |tasks, cx| {
-                                    tasks.request_browser_ui(ui_action, cx);
-                                });
-                            }
+                            cx.spawn(async move |cx| {
+                                let folder = tasks_handle.read_with(cx, |t, _| t.folder().clone());
+                                let action =
+                                    handle_bridge_request(&svc, &folder, request, cx).await;
+                                if let Some(ui_action) = action {
+                                    tasks_handle.update(cx, |tasks, cx| {
+                                        tasks.request_browser_ui(ui_action, cx);
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                     });
                     (Some(listener), serve)
@@ -430,7 +433,7 @@ async fn handle_download_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        let reason = "缺少下载地址".to_owned();
+        let reason = tr!("缺少下载地址", "缺少下載地址", "Missing download URL").to_owned();
         service.notify_browser_handoff_failed(browser, reason.clone());
         return json!({
             "ok": false,
@@ -443,7 +446,11 @@ async fn handle_download_request(
     let parsed_url = match hs_m3u8_core::Url::parse(raw_url) {
         Ok(url) => url,
         Err(error) => {
-            let reason = format!("下载地址无效：{error}");
+            let reason = tr_format!(
+                "下载地址无效：{error}",
+                "下載地址無效：{error}",
+                "Invalid download URL: {error}"
+            );
             service.notify_browser_handoff_failed(browser, reason.clone());
             return json!({
                 "ok": false,
@@ -513,7 +520,11 @@ async fn handle_download_request(
         }
     }
 
-    let headers = parse_headers_array(payload.get("headers"));
+    let headers = if matches!(parsed_url.scheme(), "http" | "https") {
+        parse_headers_array(payload.get("headers"))
+    } else {
+        Vec::new()
+    };
     let filename = payload
         .get("filename")
         .and_then(Value::as_str)
@@ -558,7 +569,12 @@ async fn handle_download_request(
             })
         }
         Err(_) => {
-            let reason = "建任务流程意外中断".to_owned();
+            let reason = tr!(
+                "建任务流程意外中断",
+                "建立任務流程意外中斷",
+                "Task creation was interrupted unexpectedly"
+            )
+            .to_owned();
             service.notify_browser_handoff_failed(browser, reason.clone());
             json!({
                 "ok": false,

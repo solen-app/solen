@@ -24,7 +24,9 @@ pub(super) struct BrowserExtensionSettings {
     pub extensions_input: Entity<InputState>,
     pub adding_site: bool,
     pub site_input: Entity<InputState>,
-    pub error: Option<String>,
+    pub min_size_error: Option<String>,
+    pub extensions_error: Option<String>,
+    pub site_error: Option<String>,
     pub action_error: Option<String>,
     _min_size_sub: Subscription,
     _ext_sub: Subscription,
@@ -45,7 +47,7 @@ impl BrowserExtensionSettings {
                     this.save_browser_min_size(cx);
                 }
                 InputEvent::Change => {
-                    this.browser.error = None;
+                    this.browser.min_size_error = None;
                     cx.notify();
                 }
                 InputEvent::Focus => {}
@@ -70,7 +72,7 @@ impl BrowserExtensionSettings {
                     this.save_browser_extensions(cx);
                 }
                 InputEvent::Change => {
-                    this.browser.error = None;
+                    this.browser.extensions_error = None;
                     cx.notify();
                 }
                 InputEvent::Focus => {}
@@ -85,7 +87,7 @@ impl BrowserExtensionSettings {
                     this.commit_add_excluded_site(window, cx);
                 }
                 InputEvent::Change => {
-                    this.browser.error = None;
+                    this.browser.site_error = None;
                     cx.notify();
                 }
                 InputEvent::Focus | InputEvent::Blur => {}
@@ -97,7 +99,9 @@ impl BrowserExtensionSettings {
             extensions_input,
             adding_site: false,
             site_input,
-            error: None,
+            min_size_error: None,
+            extensions_error: None,
+            site_error: None,
             action_error: None,
             _min_size_sub,
             _ext_sub,
@@ -121,30 +125,36 @@ impl BrowserExtensionSettings {
         let ext_text = self.rules.extensions.join(" ");
         self.extensions_input
             .update(cx, |input, cx| input.set_value(ext_text, window, cx));
-        self.error = None;
+        self.min_size_error = None;
+        self.extensions_error = None;
+        self.site_error = None;
     }
 }
 
 impl SettingsView {
-    fn save_browser_rules(&mut self, rules: BrowserSettings, cx: &mut Context<Self>) {
-        match self.tasks.update(cx, |tasks, cx| {
+    fn save_browser_rules(
+        &mut self,
+        rules: BrowserSettings,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let result = self.tasks.update(cx, |tasks, cx| {
             tasks.set_browser_settings(rules.clone(), cx)
-        }) {
-            Ok(()) => {
-                self.browser.rules = rules;
-                self.browser.error = None;
-            }
-            Err(error) => {
-                self.browser.error = Some(error);
-            }
+        });
+        if result.is_ok() {
+            self.browser.rules = rules;
         }
         cx.notify();
+        result
     }
 
     fn set_browser_auto_takeover(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut next = self.browser.rules.clone();
         next.auto_takeover = enabled;
-        self.save_browser_rules(next, cx);
+        match self.save_browser_rules(next, cx) {
+            Ok(()) => self.browser.action_error = None,
+            Err(error) => self.browser.action_error = Some(error),
+        }
+        cx.notify();
     }
 
     fn save_browser_min_size(&mut self, cx: &mut Context<Self>) {
@@ -174,16 +184,20 @@ impl SettingsView {
         match parsed {
             Ok(bytes) => {
                 if bytes == self.browser.rules.min_size_bytes {
-                    self.browser.error = None;
+                    self.browser.min_size_error = None;
                     cx.notify();
                     return;
                 }
                 let mut next = self.browser.rules.clone();
                 next.min_size_bytes = bytes;
-                self.save_browser_rules(next, cx);
+                match self.save_browser_rules(next, cx) {
+                    Ok(()) => self.browser.min_size_error = None,
+                    Err(error) => self.browser.min_size_error = Some(error),
+                }
+                cx.notify();
             }
             Err(reason) => {
-                self.browser.error = Some(reason);
+                self.browser.min_size_error = Some(reason);
                 cx.notify();
             }
         }
@@ -194,16 +208,20 @@ impl SettingsView {
         match solen_app::parse_browser_extensions(&raw) {
             Ok(exts) => {
                 if exts == self.browser.rules.extensions {
-                    self.browser.error = None;
+                    self.browser.extensions_error = None;
                     cx.notify();
                     return;
                 }
                 let mut next = self.browser.rules.clone();
                 next.extensions = exts;
-                self.save_browser_rules(next, cx);
+                match self.save_browser_rules(next, cx) {
+                    Ok(()) => self.browser.extensions_error = None,
+                    Err(error) => self.browser.extensions_error = Some(error),
+                }
+                cx.notify();
             }
             Err(error) => {
-                self.browser.error = Some(crate::i18n::error(&error));
+                self.browser.extensions_error = Some(crate::i18n::error(&error));
                 cx.notify();
             }
         }
@@ -217,12 +235,16 @@ impl SettingsView {
             .update(cx, |input, cx| input.set_value(text, window, cx));
         let mut next = self.browser.rules.clone();
         next.extensions = defaults;
-        self.save_browser_rules(next, cx);
+        match self.save_browser_rules(next, cx) {
+            Ok(()) => self.browser.extensions_error = None,
+            Err(error) => self.browser.extensions_error = Some(error),
+        }
+        cx.notify();
     }
 
     fn start_add_excluded_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.browser.adding_site = true;
-        self.browser.error = None;
+        self.browser.site_error = None;
         self.browser.site_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
             input.focus(window, cx);
@@ -234,6 +256,7 @@ impl SettingsView {
         let raw = self.browser.site_input.read(cx).value().trim().to_owned();
         if raw.is_empty() {
             self.browser.adding_site = false;
+            self.browser.site_error = None;
             cx.notify();
             return;
         }
@@ -247,10 +270,14 @@ impl SettingsView {
                 self.browser
                     .site_input
                     .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-                self.save_browser_rules(next, cx);
+                match self.save_browser_rules(next, cx) {
+                    Ok(()) => self.browser.site_error = None,
+                    Err(error) => self.browser.site_error = Some(error),
+                }
+                cx.notify();
             }
             Err(error) => {
-                self.browser.error = Some(crate::i18n::error(&error));
+                self.browser.site_error = Some(crate::i18n::error(&error));
                 cx.notify();
             }
         }
@@ -259,7 +286,11 @@ impl SettingsView {
     fn remove_excluded_site(&mut self, host: String, cx: &mut Context<Self>) {
         let mut next = self.browser.rules.clone();
         next.excluded_sites.retain(|item| item != &host);
-        self.save_browser_rules(next, cx);
+        match self.save_browser_rules(next, cx) {
+            Ok(()) => self.browser.site_error = None,
+            Err(error) => self.browser.site_error = Some(error),
+        }
+        cx.notify();
     }
 
     fn reregister_browser(&mut self, browser: BrowserKind, cx: &mut Context<Self>) {
@@ -519,7 +550,7 @@ impl SettingsView {
     }
 
     fn render_browser_min_size(&self, cx: &mut Context<Self>) -> Div {
-        let content = div()
+        let line = div()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -544,11 +575,17 @@ impl SettingsView {
                 .size(Size::Small)
                 .on_click(cx.listener(|this, _, _, cx| this.save_browser_min_size(cx))),
             );
+        let content = div().flex().flex_col().gap(px(6.)).child(line).children(
+            self.browser
+                .min_size_error
+                .as_ref()
+                .map(|err| widgets::error_text(err.clone())),
+        );
         row(tr!("最小大小", "最小大小", "Minimum size"), None, content)
     }
 
     fn render_browser_extensions_row(&self, cx: &mut Context<Self>) -> Div {
-        let content = div()
+        let line = div()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -558,6 +595,11 @@ impl SettingsView {
                     .min_w_0()
                     .px(px(6.))
                     .child(Input::new(&self.browser.extensions_input).appearance(false)),
+            )
+            .child(
+                Button::new("browser-ext-save", tr!("保存", "儲存", "Save"), Kind::Text)
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_browser_extensions(cx))),
             )
             .child(
                 Button::new(
@@ -570,6 +612,12 @@ impl SettingsView {
                     this.reset_browser_extensions(window, cx);
                 })),
             );
+        let content = div().flex().flex_col().gap(px(6.)).child(line).children(
+            self.browser
+                .extensions_error
+                .as_ref()
+                .map(|err| widgets::error_text(err.clone())),
+        );
         row(
             tr!(
                 "接管的文件类型",
@@ -642,7 +690,7 @@ impl SettingsView {
                     .size(Size::Small)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.browser.adding_site = false;
-                        this.browser.error = None;
+                        this.browser.site_error = None;
                         cx.notify();
                     })),
                 )
@@ -671,7 +719,7 @@ impl SettingsView {
             )
             .children(
                 self.browser
-                    .error
+                    .site_error
                     .as_ref()
                     .map(|err| widgets::error_text(err.clone())),
             );

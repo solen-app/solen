@@ -48,8 +48,11 @@ let globalAltBypassUntil = 0;
 /** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
 const tabMedia = new Map();
 
-/** @type {Set<number>} 已处理过的浏览器下载 ID，避免重复接管 */
+/** @type {Set<number>} 已完成最终判定的浏览器下载 ID，避免重复接管 */
 const handledDownloads = new Set();
+
+/** @type {Set<number>} 正在异步评估/交接中的浏览器下载 ID，防重入 */
+const inFlightDownloads = new Set();
 
 function promisify(fn, ...args) {
   if (typeof globalThis.browser !== "undefined") {
@@ -172,7 +175,56 @@ function deriveNameFromUrl(rawUrl) {
   }
 }
 
-async function collectHeaders(downloadUrl, pageUrl, cookieStoreId) {
+function isDefaultCookieStore(storeId) {
+  return !storeId || storeId === "0" || storeId === "firefox-default";
+}
+
+/**
+ * 解析标签页对应的 Cookie Store ID：
+ * - Chromium 往往不提供 `tab.cookieStoreId`，需要经 `cookies.getAllCookieStores()` 按 `tabId` 查找；
+ * - 无痕/私密窗口（`incognito === true`）严禁回退普通默认 store（`"0"` / `"firefox-default"`），
+ *   找不到独立无痕 store 时返回 `null`，避免把普通窗口登录态混入无痕下载。
+ */
+async function resolveCookieStoreId(tabId, incognito, explicitStoreId) {
+  if (explicitStoreId && (!incognito || !isDefaultCookieStore(explicitStoreId))) {
+    return explicitStoreId;
+  }
+  if (!api.cookies?.getAllCookieStores) {
+    return incognito ? null : undefined;
+  }
+  try {
+    const stores = await promisify(api.cookies.getAllCookieStores.bind(api.cookies));
+    if (!Array.isArray(stores)) {
+      return incognito ? null : undefined;
+    }
+    if (typeof tabId === "number" && tabId >= 0) {
+      const matched = stores.find(
+        (store) => Array.isArray(store.tabIds) && store.tabIds.includes(tabId),
+      );
+      if (matched?.id) {
+        if (incognito && isDefaultCookieStore(matched.id)) {
+          return null;
+        }
+        return matched.id;
+      }
+    }
+    if (incognito) {
+      const privateStore = stores.find(
+        (store) => typeof store.id === "string" && !isDefaultCookieStore(store.id),
+      );
+      return privateStore ? privateStore.id : null;
+    }
+    return undefined;
+  } catch {
+    return incognito ? null : undefined;
+  }
+}
+
+async function collectHeaders(downloadUrl, pageUrl, cookieStoreId, incognito = false) {
+  // 非 HTTP(S) 链接（如 magnet:）不附带 HTTP 请求头
+  if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+    return [];
+  }
   /** @type {[string, string][]} */
   const headers = [];
   if (pageUrl && /^https?:\/\//i.test(pageUrl)) {
@@ -181,7 +233,8 @@ async function collectHeaders(downloadUrl, pageUrl, cookieStoreId) {
   if (typeof navigator !== "undefined" && navigator.userAgent) {
     headers.push(["User-Agent", navigator.userAgent]);
   }
-  if (api.cookies && /^https?:\/\//i.test(downloadUrl)) {
+  // 无痕窗口但未能定位到独立无痕 Cookie Store 时，严禁读取普通默认 Store
+  if (api.cookies && (!incognito || (cookieStoreId && !isDefaultCookieStore(cookieStoreId)))) {
     try {
       const query = { url: downloadUrl };
       if (cookieStoreId) {
@@ -206,20 +259,24 @@ async function resolveTabContext(tabId, fallbackIncognito = false) {
     try {
       const tab = await promisify(api.tabs.get.bind(api.tabs), tabId);
       if (tab) {
+        const incognito = Boolean(tab.incognito || fallbackIncognito);
+        const cookieStoreId = await resolveCookieStoreId(tabId, incognito, tab.cookieStoreId);
         return {
           pageUrl: tab.url || "",
-          incognito: Boolean(tab.incognito),
-          cookieStoreId: tab.cookieStoreId || undefined,
+          incognito,
+          cookieStoreId,
         };
       }
     } catch {
       // 标签页可能已关闭
     }
   }
+  const incognito = Boolean(fallbackIncognito);
+  const cookieStoreId = await resolveCookieStoreId(-1, incognito, undefined);
   return {
     pageUrl: "",
-    incognito: Boolean(fallbackIncognito),
-    cookieStoreId: undefined,
+    incognito,
+    cookieStoreId,
   };
 }
 
@@ -236,7 +293,7 @@ async function submitSingleDownload({
   cookieStoreId,
   method = "GET",
 }) {
-  const headers = await collectHeaders(url, pageUrl, cookieStoreId);
+  const headers = await collectHeaders(url, pageUrl, cookieStoreId, Boolean(incognito));
   const reply = await bridge.request(
     "download",
     {
@@ -257,57 +314,80 @@ async function submitSingleDownload({
   return reply;
 }
 
-async function handleBrowserDownloadCreated(item) {
-  if (!item || typeof item.id !== "number" || handledDownloads.has(item.id)) {
+function markDownloadHandled(id) {
+  handledDownloads.add(id);
+  setTimeout(() => handledDownloads.delete(id), 60_000);
+}
+
+async function evaluateAndTakeoverDownload(item, options = {}) {
+  if (!item || typeof item.id !== "number") {
     return;
   }
-  handledDownloads.add(item.id);
-  setTimeout(() => handledDownloads.delete(item.id), 60_000);
-
+  if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) {
+    return;
+  }
   const downloadUrl = item.finalUrl || item.url;
   if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+    markDownloadHandled(item.id);
     return;
   }
 
-  // 检查实时规则与宿主连接状态（若距上次同步超过 5 秒先刷新一次）
-  if (!hostState.appRunning || Date.now() - hostState.lastCheckedAt > 5000) {
-    await syncHostAndRules();
-  }
-
-  const now = Date.now();
-  pruneMethodCache(now);
-  const cachedMethod = recentRequestMethods.get(downloadUrl)?.method;
-  const method = item.method || cachedMethod || "GET";
-
-  const activeTab = await getActiveTabSafe();
-  const tabAltUntil = activeTab ? altBypassByTab.get(activeTab.id) || 0 : 0;
-  const altBypass = now < Math.max(tabAltUntil, globalAltBypassUntil);
-
-  const verdict = shouldAutoTakeover({
-    url: downloadUrl,
-    referrer: item.referrer || activeTab?.url || "",
-    filename: item.filename || "",
-    fileSize: typeof item.fileSize === "number" ? item.fileSize : item.totalBytes,
-    method,
-    altBypass,
-    appRunning: hostState.appRunning,
-    rules: hostState.rules,
-  });
-
-  if (!verdict.takeover) {
-    return;
-  }
-
-  const incognito = Boolean(item.incognito || activeTab?.incognito);
-  const cookieStoreId = activeTab?.cookieStoreId;
-  const pageUrl = item.referrer || activeTab?.url || "";
-
+  inFlightDownloads.add(item.id);
   try {
+    // 检查实时规则与宿主连接状态（若距上次同步超过 5 秒先刷新一次）
+    if (!hostState.appRunning || Date.now() - hostState.lastCheckedAt > 5000) {
+      await syncHostAndRules();
+    }
+
+    const now = Date.now();
+    pruneMethodCache(now);
+    const cachedMethod =
+      recentRequestMethods.get(downloadUrl)?.method ||
+      (item.url ? recentRequestMethods.get(item.url)?.method : undefined);
+    // 严禁在方法未知时静默回退为 "GET"（避免 SW 冷启动丢失记录后误接管 POST 下载）
+    const method = item.method || cachedMethod || "";
+
+    const itemIncognito = Boolean(item.incognito);
+    const activeTab = await getActiveTabSafe(itemIncognito);
+    const tabAltUntil = activeTab ? altBypassByTab.get(activeTab.id) || 0 : 0;
+    const altBypass = now < Math.max(tabAltUntil, globalAltBypassUntil);
+    const resolvedFilename = options.filename || item.filename || "";
+
+    const verdict = shouldAutoTakeover({
+      url: downloadUrl,
+      referrer: item.referrer || activeTab?.url || "",
+      filename: resolvedFilename,
+      fileSize: typeof item.fileSize === "number" ? item.fileSize : item.totalBytes,
+      method,
+      altBypass,
+      appRunning: hostState.appRunning,
+      rules: hostState.rules,
+    });
+
+    if (!verdict.takeover) {
+      // Firefox 等无 onDeterminingFilename 环境下，若仅因 filename 尚未就绪被扩展名过滤，
+      // 不提前锁死 handledDownloads，留待 onChanged 拿到 filename 后再评估一次。
+      if (options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
+        return;
+      }
+      markDownloadHandled(item.id);
+      return;
+    }
+
+    markDownloadHandled(item.id);
+    const incognito = Boolean(itemIncognito || activeTab?.incognito);
+    const cookieStoreId = await resolveCookieStoreId(
+      activeTab?.id ?? -1,
+      incognito,
+      activeTab?.cookieStoreId,
+    );
+    const pageUrl = item.referrer || activeTab?.url || "";
+
     const reply = await submitSingleDownload({
       mode: "auto",
       url: downloadUrl,
       pageUrl,
-      filename: item.filename ? item.filename.split(/[\\/]/).pop() : "",
+      filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
       incognito,
       cookieStoreId,
       method,
@@ -327,16 +407,33 @@ async function handleBrowserDownloadCreated(item) {
     }
   } catch {
     // 通信失败或超时：严禁取消浏览器下载，由浏览器继续完成
+  } finally {
+    inFlightDownloads.delete(item.id);
   }
 }
 
-async function getActiveTabSafe() {
+async function getActiveTabSafe(preferIncognito = undefined) {
   try {
     const tabs = await promisify(api.tabs.query.bind(api.tabs), {
       active: true,
       lastFocusedWindow: true,
     });
-    return Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
+    if (Array.isArray(tabs) && tabs.length > 0) {
+      if (preferIncognito === undefined || Boolean(tabs[0].incognito) === preferIncognito) {
+        return tabs[0];
+      }
+    }
+    if (preferIncognito !== undefined) {
+      const allActive = await promisify(api.tabs.query.bind(api.tabs), { active: true });
+      if (Array.isArray(allActive)) {
+        const matched = allActive.find((t) => Boolean(t.incognito) === preferIncognito);
+        if (matched) {
+          return matched;
+        }
+      }
+      return null;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -387,10 +484,44 @@ if (api.alarms) {
   });
 }
 
-if (api.downloads?.onCreated) {
-  api.downloads.onCreated.addListener((item) => {
-    void handleBrowserDownloadCreated(item);
+if (api.downloads?.onDeterminingFilename) {
+  // Chromium（Chrome / Edge）：onCreated 时 item.filename 尚未由 Content-Disposition 填入，
+  // 改由 onDeterminingFilename 同步放行 suggest() 后再以完整文件名异步评估与交接。
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    try {
+      suggest();
+    } catch {
+      // 忽略浏览器已接管或重复调用
+    }
+    void evaluateAndTakeoverDownload(item, { filename: item?.filename || "" });
   });
+} else {
+  // Firefox：无 onDeterminingFilename，保留 onCreated + onChanged(filename 就绪)
+  if (api.downloads?.onCreated) {
+    api.downloads.onCreated.addListener((item) => {
+      void evaluateAndTakeoverDownload(item, { deferIfFilenameMissing: true });
+    });
+  }
+  if (api.downloads?.onChanged) {
+    api.downloads.onChanged.addListener((delta) => {
+      if (!delta || typeof delta.id !== "number" || !delta.filename?.current) {
+        return;
+      }
+      if (handledDownloads.has(delta.id) || inFlightDownloads.has(delta.id)) {
+        return;
+      }
+      void (async () => {
+        try {
+          const found = await promisify(api.downloads.search.bind(api.downloads), { id: delta.id });
+          if (Array.isArray(found) && found.length > 0) {
+            await evaluateAndTakeoverDownload(found[0], { filename: delta.filename.current });
+          }
+        } catch {
+          // 忽略已移除的下载条目
+        }
+      })();
+    });
+  }
 }
 
 if (api.contextMenus?.onClicked) {
@@ -428,7 +559,7 @@ if (api.webRequest) {
       if (!details || !details.url) return;
       const now = Date.now();
       recentRequestMethods.set(details.url, {
-        method: (details.method || "GET").toUpperCase(),
+        method: (details.method || "").toUpperCase(),
         at: now,
       });
       if (recentRequestMethods.size > 512) {
@@ -437,6 +568,25 @@ if (api.webRequest) {
     },
     { urls: ["http://*/*", "https://*/*"] },
   );
+
+  if (api.webRequest.onBeforeRedirect) {
+    api.webRequest.onBeforeRedirect.addListener(
+      (details) => {
+        if (!details || !details.redirectUrl) return;
+        const now = Date.now();
+        // 重定向链继承源请求的 HTTP 方法（如 POST 302/303 -> GET 下载时仍视为非幂等来源）
+        const prior = details.url ? recentRequestMethods.get(details.url)?.method : "";
+        const method =
+          prior && prior !== "GET"
+            ? prior
+            : (details.method || prior || "").toUpperCase();
+        if (method) {
+          recentRequestMethods.set(details.redirectUrl, { method, at: now });
+        }
+      },
+      { urls: ["http://*/*", "https://*/*"] },
+    );
+  }
 
   api.webRequest.onHeadersReceived.addListener(
     (details) => {

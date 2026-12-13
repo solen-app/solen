@@ -838,13 +838,10 @@ fn inspect_windows_registration(
         }
     };
     let path = PathBuf::from(&manifest_path);
-    // 校验清单文件位于期望数据目录并读取校验内容
+    // 核对注册表指向的清单路径与当前 data_dir 下的期望路径一致（防止便携模式与安装模式切换后静默沿用旧清单）
     let expected_manifest = windows_manifest_path(browser, data_dir);
     if !same_executable(&path, &expected_manifest) {
-        // 清单指向其他安装目录或旧位置：仍检查内容，但若文件缺失则报 MissingManifest
-        if !path.is_file() {
-            return BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest);
-        }
+        return BrowserRegistration::NotRegistered(RegistrationIssue::PathMismatch);
     }
     match fs::read_to_string(&path) {
         Ok(content) => validate_native_manifest_json(browser, &content, host_exe),

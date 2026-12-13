@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// 桥接单帧最大字节数（1 MiB，与浏览器 Native Messaging 规范上限一致）。
 pub const MAX_BRIDGE_MESSAGE: usize = 1024 * 1024;
+/// 本机 IPC 线缆帧上限：在业务负载 1 MiB 之上预留鉴权信封（256-bit token 与外层 JSON 键）开销。
+const MAX_BRIDGE_WIRE: usize = MAX_BRIDGE_MESSAGE + 512;
 /// 连接与单次读写超时。
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// 主实例处理单条扩展请求的上限（留足创建任务与规则读取时间，避免卡死浏览器端口）。
@@ -192,17 +194,17 @@ pub fn call_bridge(
         };
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|error| BridgeError::Failed(format!("序列化请求失败：{error}")))?;
-        if bytes.len() > MAX_BRIDGE_MESSAGE {
+        if bytes.len() > MAX_BRIDGE_WIRE {
             return Err(BridgeError::Failed("请求消息超过 1 MiB 上限".to_owned()));
         }
         let exchange = async {
             let mut stream = &stream;
-            let len = u32::try_from(bytes.len()).expect("长度不超过 1 MiB");
+            let len = u32::try_from(bytes.len()).expect("长度不超过线缆上限");
             stream.write_u32_le(len).await?;
             stream.write_all(&bytes).await?;
             stream.flush().await?;
             let resp_len = stream.read_u32_le().await? as usize;
-            if resp_len == 0 || resp_len > MAX_BRIDGE_MESSAGE {
+            if resp_len == 0 || resp_len > MAX_BRIDGE_WIRE {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("主程序响应长度非法：{resp_len}"),
@@ -265,7 +267,7 @@ async fn serve_bridge_connection(
     let read_req = async {
         let mut s = &stream;
         let len = s.read_u32_le().await? as usize;
-        if len == 0 || len > MAX_BRIDGE_MESSAGE {
+        if len == 0 || len > MAX_BRIDGE_WIRE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "请求长度超出范围",
@@ -304,12 +306,12 @@ async fn serve_bridge_connection(
         }),
     };
     let encoded = serde_json::to_vec(&response).map_err(|e| format!("编码响应失败：{e}"))?;
-    if encoded.len() > MAX_BRIDGE_MESSAGE {
+    if encoded.len() > MAX_BRIDGE_WIRE {
         return Err("响应超过上限".to_owned());
     }
     let write_resp = async {
         let mut s = &stream;
-        let len = u32::try_from(encoded.len()).expect("响应长度不超过 1 MiB");
+        let len = u32::try_from(encoded.len()).expect("响应长度不超过线缆上限");
         s.write_u32_le(len).await?;
         s.write_all(&encoded).await?;
         s.flush().await
