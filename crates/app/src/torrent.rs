@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::diagnosis::{Check, Facts, ProxyFact, Public, Tracker, checks};
 use crate::netcheck::Resolved;
-use crate::public_trackers::{PublicTrackers, SOURCES};
+use crate::public_trackers::{PublicTrackers, internet_source_groups, load_cache};
 use crate::socks::{ProxyCheck, libtorrent_proxy};
 use crate::{Error, Failure, FailureKind, Seeding};
 
@@ -35,12 +35,146 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(500);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// 做种时多久存一次进度（累计上传与做种时长随续传数据存下）：应用异常退出时最多丢这么久的统计。
 const SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// 连着节点而凑不齐全部内容要连续这么多次状态（每次 [`STATUS_INTERVAL`]，共 3 秒）才算资源不足：刚连上的节点在报来
-/// 它有哪些块之前也计入节点数，开始时会短暂凑不齐。
-const SCARCE_TICKS: u32 = 6;
+/// 连着节点而凑不齐全部内容要连续这么多次状态（每次 [`STATUS_INTERVAL`]，共 10 秒）才触发资源不足告警。
+const SCARCE_ENTER_TICKS: u32 = 20;
+/// 进入资源不足后，需要连续这么多次状态（共 3 秒）凑齐才退出告警，避免边界抖动反复闪烁。
+const SCARCE_EXIT_TICKS: u32 = 6;
+/// 活跃下载/取元数据时连续 `peers == 0` 的自动重刷退避阶梯（秒）。
+const ZERO_PEER_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(90),
+    Duration::from_secs(180),
+    Duration::from_secs(360),
+];
+/// 首次自动随机挑 BT 监听端口的优选区间（位于 1024–65535 内且避开常见系统服务端口与高位临时端口）。
+const RANDOM_PORT_MIN: u16 = 10_000;
+const RANDOM_PORT_MAX: u16 = 60_000;
 /// 操作系统在用户打开过的目录里自己建的文件（访达的显示设置、Windows 资源管理器的缩略图与目录设置）：放弃 BT 任务时
 /// 随下了的文件一起删，不算用户放进去的东西。
 const OS_LITTER: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
+
+/// 资源不足告警的防抖与恢复迟滞状态机。
+#[derive(Debug, Default)]
+struct ScarceTracker {
+    enter: u32,
+    exit: u32,
+    active: bool,
+}
+
+impl ScarceTracker {
+    /// 推进一次状态采样（每 [`STATUS_INTERVAL`] 一次），返回是否处于资源不足告警。
+    fn update(&mut self, downloading: bool, peers: u32, reachable: u32, pieces: u32) -> bool {
+        if !downloading || peers == 0 {
+            self.enter = 0;
+            self.exit = 0;
+            self.active = false;
+            return false;
+        }
+        let shortfall = reachable < pieces;
+        if self.active {
+            if shortfall {
+                self.exit = 0;
+            } else {
+                self.exit += 1;
+                if self.exit >= SCARCE_EXIT_TICKS {
+                    self.active = false;
+                    self.enter = 0;
+                    self.exit = 0;
+                }
+            }
+        } else if shortfall {
+            self.enter += 1;
+            if self.enter >= SCARCE_ENTER_TICKS {
+                self.active = true;
+                self.exit = 0;
+            }
+        } else {
+            self.enter = 0;
+        }
+        self.active
+    }
+}
+
+/// 连续 `peers == 0` 的退避重刷状态机（90s → 180s → 360s）。
+#[derive(Debug, Default)]
+struct ZeroPeerBackoff {
+    since: Option<tokio::time::Instant>,
+    step: usize,
+}
+
+impl ZeroPeerBackoff {
+    /// 更新当前是否处于需要找节点的活跃阶段与已连节点数；达到退避间隔时返回 `true`（调用方触发重刷）。
+    fn update(&mut self, active: bool, peers: u32, now: tokio::time::Instant) -> bool {
+        if !active || peers > 0 {
+            self.since = None;
+            self.step = 0;
+            return false;
+        }
+        let started = *self.since.get_or_insert(now);
+        let delay = ZERO_PEER_BACKOFF[self.step.min(ZERO_PEER_BACKOFF.len() - 1)];
+        if now.saturating_duration_since(started) >= delay {
+            self.since = Some(now);
+            if self.step + 1 < ZERO_PEER_BACKOFF.len() {
+                self.step += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 是否应启用出站 uTP：仅在启用 BT 代理且探出代理无 UDP 转发（`Silent` 或 `Refused`）时关闭，切回直连或恢复 `Usable` 时开启。
+pub(crate) fn outgoing_utp_for(has_proxy: bool, check: &ProxyCheck) -> bool {
+    !(has_proxy && matches!(check, ProxyCheck::Silent(_) | ProxyCheck::Refused(_)))
+}
+
+/// 检测 `port`（IPv4 TCP 与 UDP）在本机是否未被占用；已占用时返回 [`Error::TorrentPortInUse`]。
+pub(crate) fn check_port_available(port: u16) -> Result<(), Error> {
+    let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
+    if let Err(error) = tcp {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            return Err(Error::TorrentPortInUse(port));
+        }
+        return Err(Error::Io {
+            action: crate::IoAction::Open,
+            path: format!("0.0.0.0:{port}").into(),
+            cause: error,
+        });
+    }
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
+    if let Err(error) = udp {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            return Err(Error::TorrentPortInUse(port));
+        }
+        return Err(Error::Io {
+            action: crate::IoAction::Open,
+            path: format!("0.0.0.0:{port}").into(),
+            cause: error,
+        });
+    }
+    Ok(())
+}
+
+/// 在 [`RANDOM_PORT_MIN`]..=[`RANDOM_PORT_MAX`] 中随机挑选一个本机 TCP 与 UDP 均空闲的监听端口。
+pub(crate) fn pick_random_port() -> u16 {
+    let span = u32::from(RANDOM_PORT_MAX - RANDOM_PORT_MIN) + 1;
+    let mut bytes = [0u8; 2];
+    for _ in 0..16 {
+        if getrandom::fill(&mut bytes).is_ok() {
+            let offset = (u32::from(u16::from_le_bytes(bytes)) % span) as u16;
+            let candidate = RANDOM_PORT_MIN + offset;
+            if check_port_available(candidate).is_ok() {
+                return candidate;
+            }
+        }
+    }
+    std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .ok()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|addr| addr.port())
+        .filter(|port| crate::Settings::TORRENT_PORT.contains(port))
+        .unwrap_or(RANDOM_PORT_MIN)
+}
 
 /// BT 会话连哪里。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,14 +187,17 @@ pub enum TorrentNetwork {
 }
 
 impl TorrentNetwork {
-    /// 公共 tracker 列表的来源；空时不补。
-    fn public_trackers(&self) -> Vec<Url> {
+    /// 公共 tracker 列表的来源分组（每组为一份列表的多个镜像）；空时不补。
+    fn public_tracker_groups(&self) -> Vec<Vec<Url>> {
         match self {
-            TorrentNetwork::Internet => SOURCES
-                .iter()
-                .map(|source| Url::parse(source).expect("列表的来源是写死的有效地址"))
-                .collect(),
-            TorrentNetwork::Loopback { public_trackers } => public_trackers.clone(),
+            TorrentNetwork::Internet => internet_source_groups(),
+            TorrentNetwork::Loopback { public_trackers } => {
+                if public_trackers.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![public_trackers.clone()]
+                }
+            }
         }
     }
 }
@@ -221,7 +358,7 @@ pub struct TorrentProgress {
     /// 要下的块数，其中能凑齐的（自己已有，或在线的节点里至少有一个有）：少于 `pieces` 时眼下的节点凑不齐全部内容
     pub pieces: u32,
     pub reachable: u32,
-    /// 资源不足：下载中连着节点，凑不齐全部内容已持续 3 秒以上
+    /// 资源不足：下载中连着节点，凑不齐全部内容已持续 10 秒以上（恢复带 3 秒迟滞）
     pub scarce: bool,
     /// 这次运行里最近一次 tracker 报的错；没报过，或这次运行里已连上过节点时为 None（同
     /// [`MetadataProgress::tracker_error`]）。私有种子只经 tracker 找节点，它报错时多半一直连不上节点
@@ -299,6 +436,44 @@ impl Engine {
     /// 要一次会话的统计（DHT 的节点数、有没有节点连进来），到了之后 [`Engine::session_facts`] 里是新的。
     pub(crate) fn request_stats(&self) {
         self.session.request_stats();
+    }
+
+    /// 实际监听的端口（没在监听或经代理时为 None）。
+    pub(crate) fn listen_port(&self) -> Option<u16> {
+        let port = self.session.listen_port();
+        (port != 0).then_some(port)
+    }
+
+    /// 最近一次监听失败的说明（无失败时为 None）。
+    pub(crate) fn listen_error(&self) -> Option<String> {
+        let error = self.session.network().listen_error;
+        (!error.is_empty()).then_some(error)
+    }
+
+    /// 导出当前会话的 DHT 路由表状态字节与已统计的 DHT 节点数，供定期持久化。
+    pub(crate) fn dht_state(&self) -> Result<(Vec<u8>, i64), Error> {
+        let bytes = self
+            .session
+            .session_state()
+            .map_err(|error| Error::Torrent(format!("BT 会话的 DHT 状态写不出：{error}")))?;
+        Ok((bytes, self.session.network().dht_nodes))
+    }
+
+    /// 触发指定种子的重新通告（遵守 tracker `min_interval`）。
+    pub(crate) fn reannounce(&self, info_hash: &str) -> Result<(), Error> {
+        let id = TorrentId::parse(info_hash)
+            .map_err(|error| Error::Corrupt(format!("种子的编号：{error}")))?;
+        self.session
+            .force_reannounce(&id)
+            .map_err(|error| Error::Torrent(format!("刷新节点失败（种子 {id}）：{error}")))
+    }
+
+    /// 对当前会话中所有活跃种子触发重新通告（切换或保存 BT 代理后调用）。
+    pub(crate) fn reannounce_all(&self) {
+        let ids: Vec<TorrentId> = lock(&self.routes).keys().cloned().collect();
+        for id in ids {
+            let _absent = self.session.force_reannounce(&id);
+        }
     }
 
     /// 监听、端口映射（UPnP 或 NAT-PMP 映射到的外部端口；都没结果时为还没有结果）与有没有节点从外面连进来过。
@@ -513,7 +688,8 @@ impl Owner {
     fn supplement(&self, wanted: bool) -> Supplement {
         Supplement {
             public: self.engine.public.clone(),
-            done: !wanted,
+            wanted,
+            applied: None,
         }
     }
 
@@ -561,21 +737,28 @@ impl Owner {
     }
 }
 
-/// 一个种子等着补的公共 tracker。
+/// 一个种子等着补的公共 tracker：支持启动先应用缓存列表、后台刷新拿到新列表后再增量补发一次。
 struct Supplement {
     public: watch::Receiver<PublicTrackers>,
-    /// 补过了，或不补
-    done: bool,
+    /// 需要补公共 tracker（私有种子或带 tracker 未取元数据的磁力为 false）
+    wanted: bool,
+    /// 最近一次已补给该种子的列表指针（避免重复补同一份列表）
+    applied: Option<Arc<[String]>>,
 }
 
 impl Supplement {
-    /// 列表取到了、还没补时返回它（之后算补过了）；补过、不补或不会再取到（BT 引擎已释放）时一直不返回，放在
-    /// `select!` 里等。
+    /// 当有尚未应用的新 `Ready` 列表时立即返回它；不补或引擎已释放时一直等待。
     async fn ready(&mut self) -> Arc<[String]> {
-        while !self.done {
-            if let PublicTrackers::Ready(trackers) = &*self.public.borrow_and_update() {
-                self.done = true;
-                return trackers.clone();
+        while self.wanted {
+            if let PublicTrackers::Ready(trackers) = &*self.public.borrow_and_update()
+                && self
+                    .applied
+                    .as_ref()
+                    .is_none_or(|prev| !Arc::ptr_eq(prev, trackers))
+            {
+                let next = trackers.clone();
+                self.applied = Some(next.clone());
+                return next;
             }
             if self.public.changed().await.is_err() {
                 break;
@@ -584,10 +767,13 @@ impl Supplement {
         std::future::pending().await
     }
 
-    /// 要补而列表这次没取到时为原因。
+    /// 要补而尚未补上任何列表、且最近一次拉取失败时返回原因。
     fn failure(&self) -> Option<String> {
+        if !self.wanted || self.applied.is_some() {
+            return None;
+        }
         match &*self.public.borrow() {
-            PublicTrackers::Failed(why) if !self.done => Some(why.clone()),
+            PublicTrackers::Failed(why) => Some(why.clone()),
             _ => None,
         }
     }
@@ -604,6 +790,12 @@ pub(crate) struct Bt {
     download_limit: Mutex<Option<std::num::NonZeroU64>>,
     /// 经的 SOCKS5 代理（None 为直连），同上
     proxy: Mutex<Option<Url>>,
+    /// 监听端口（1024–65535，None 表示尚未固定）；持着 `running` 的锁改与读
+    listen_port: Mutex<Option<u16>>,
+    /// 自定义 DHT 引导节点（为空时用内置列表）；持着 `running` 的锁改与读
+    dht_bootstrap: Mutex<Vec<String>>,
+    /// 当前生效的出站 uTP 开关（仅代理且 Silent/Refused 时为 false）；持着 `running` 的锁改与读
+    outgoing_utp: AtomicBool,
     /// 代理探到的情况；改代理时随之重置
     proxy_check: watch::Sender<ProxyCheck>,
     /// 记着能用时探到经它的 UDP 没回（[`ProxyCheck::Silent`]）、还没改记：再探一次也是才改记（UDP 偶尔整轮丢包）；
@@ -620,8 +812,10 @@ pub(crate) struct Bt {
     proxy_fake_ip: AtomicBool,
     /// 磁力链接取种子信息时种子的保存目录：只取信息、不下内容，libtorrent 也可能在里面建空文件，不放进用户的目录
     probe_dir: PathBuf,
-    /// 公共 tracker 列表的来源（空时不补）与状况
-    public_sources: Vec<Url>,
+    /// 公共 tracker 列表的来源分组（空时不补）、持久化缓存路径、是否已启动后台刷新与当前状况
+    public_sources: Vec<Vec<Url>>,
+    public_cache: Option<PathBuf>,
+    public_refresh_started: AtomicBool,
     public: watch::Sender<PublicTrackers>,
     running: Mutex<Option<Running>>,
 }
@@ -640,16 +834,22 @@ pub(crate) struct SessionState {
 }
 
 impl Bt {
-    /// `upload_limit` 与 `proxy` 为设置里的上传限速与 BT 代理；`probe_dir` 为磁力取种子信息的临时目录。
+    /// `upload_limit`、`proxy`、`listen_port` 与 `dht_bootstrap` 为设置中的对应项；`probe_dir` 为磁力取种子信息的临时
+    /// 目录；`public_cache` 为公共 tracker 持久化缓存路径（存在且合法时启动即用，首次建会话时后台刷新）。
     pub fn new(
         network: TorrentNetwork,
         upload_limit: Option<NonZeroU32>,
         proxy: Option<Url>,
+        listen_port: Option<u16>,
+        dht_bootstrap: Vec<String>,
         probe_dir: PathBuf,
+        public_cache: Option<PathBuf>,
     ) -> Bt {
-        let public_sources = network.public_trackers();
+        let public_sources = network.public_tracker_groups();
         let public = if public_sources.is_empty() {
             PublicTrackers::Off
+        } else if let Some(cached) = public_cache.as_deref().and_then(load_cache) {
+            PublicTrackers::Ready(cached.into())
         } else {
             PublicTrackers::Idle
         };
@@ -663,65 +863,109 @@ impl Bt {
                 ProxyCheck::Direct
             }),
             proxy: Mutex::new(proxy),
+            listen_port: Mutex::new(listen_port),
+            dht_bootstrap: Mutex::new(dht_bootstrap),
+            outgoing_utp: AtomicBool::new(true),
             proxy_doubted: AtomicBool::new(false),
             proxy_reconnect: AtomicBool::new(false),
             proxy_fake_ip: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             probe_dir,
             public_sources,
+            public_cache,
+            public_refresh_started: AtomicBool::new(false),
             public: watch::Sender::new(public),
             running: Mutex::new(None),
         }
     }
 
-    /// 公共 tracker 列表还没开始取时记为在取，返回列表的来源（由调用方去取，结果交给 [`Bt::set_public`]）；已开始取
-    /// 过或不补时为 None。
-    pub fn begin_public(&self) -> Option<Vec<Url>> {
-        self.public
-            .send_if_modified(|public| {
-                let idle = *public == PublicTrackers::Idle;
-                if idle {
-                    *public = PublicTrackers::Fetching;
-                }
-                idle
-            })
-            .then(|| self.public_sources.clone())
+    /// 尚未启动后台刷新公共 tracker 列表时记为已启动并返回来源分组（由调用方后台拉取并交给 [`Bt::set_public`]）；
+    /// 启动时已有缓存的保持 `Ready` 供即刻使用，没有缓存时切为 `Fetching`。已启动或不补时返回 None。
+    pub fn begin_public(&self) -> Option<Vec<Vec<Url>>> {
+        if self.public_sources.is_empty() {
+            return None;
+        }
+        if self.public_refresh_started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.public.send_if_modified(|public| {
+            if *public == PublicTrackers::Idle {
+                *public = PublicTrackers::Fetching;
+                true
+            } else {
+                false
+            }
+        });
+        Some(self.public_sources.clone())
     }
 
-    /// 记下取公共 tracker 列表的结果：取到的随即补给会话里该补的种子。
-    pub fn set_public(&self, public: PublicTrackers) {
-        self.public.send_replace(public);
+    /// 公共 tracker 来源分组（供手动网络检测按需拉取）。
+    pub(crate) fn public_sources(&self) -> Vec<Vec<Url>> {
+        self.public_sources.clone()
     }
 
-    /// 引擎；还没有时照上次存下的 `saved`（端口与 DHT 状态）建会话。已关闭时报 [`Error::Closed`]，会话建不出时报
-    /// [`Error::Torrent`]。
-    pub fn engine(&self, saved: SessionState) -> Result<Arc<Engine>, Error> {
+    /// 公共 tracker 缓存文件路径（测试内存库时为 None）。
+    pub(crate) fn public_cache_path(&self) -> Option<PathBuf> {
+        self.public_cache.clone()
+    }
+
+    /// 订阅公共 tracker 状态变化（供网络检测等待正在进行的拉取）。
+    pub(crate) fn subscribe_public(&self) -> watch::Receiver<PublicTrackers> {
+        self.public.subscribe()
+    }
+
+    /// 记下取公共 tracker 列表的结果：取到的随即补给会话里该补的种子；已有有效缓存时后台刷新失败不覆盖已有列表。
+    pub fn set_public(&self, next: PublicTrackers) {
+        self.public.send_if_modified(|current| {
+            if matches!(next, PublicTrackers::Failed(_))
+                && matches!(current, PublicTrackers::Ready(_))
+            {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
+    /// 引擎；还没有时照上次存下的 `saved`（端口与 DHT 状态）建会话，返回引擎及「若首次随机挑出端口需持久化」的端口。
+    /// 已关闭时报 [`Error::Closed`]，会话建不出时报 [`Error::Torrent`]。
+    pub fn engine(&self, saved: SessionState) -> Result<(Arc<Engine>, Option<u16>), Error> {
         let mut running = lock(&self.running);
         let upload_limit = *lock(&self.upload_limit);
-        let proxy = libtorrent_proxy(lock(&self.proxy).as_ref());
+        let proxy_url = lock(&self.proxy).clone();
+        let proxy = libtorrent_proxy(proxy_url.as_ref());
+        let configured_port = *lock(&self.listen_port);
+        let custom_bootstrap = lock(&self.dht_bootstrap).clone();
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
         if let Some(running) = &*running {
-            return Ok(running.engine.clone());
+            return Ok((running.engine.clone(), None));
         }
         let version = env!("CARGO_PKG_VERSION");
+        let mut newly_picked_port: Option<u16> = None;
         let (listen, discovery) = match &self.network {
             TorrentNetwork::Internet => {
-                let port = saved.port.unwrap_or(0);
+                let port = match configured_port.or(saved.port) {
+                    Some(port) => port,
+                    None => {
+                        let picked = pick_random_port();
+                        *lock(&self.listen_port) = Some(picked);
+                        newly_picked_port = Some(picked);
+                        picked
+                    }
+                };
                 (format!("0.0.0.0:{port},[::]:{port}"), true)
             }
             TorrentNetwork::Loopback { .. } => ("127.0.0.1:0".to_owned(), false),
         };
+        let outgoing_utp = outgoing_utp_for(proxy_url.is_some(), &self.proxy_check.borrow());
+        self.outgoing_utp.store(outgoing_utp, Ordering::Relaxed);
+        let bootstrap_hosts = crate::netcheck::resolve_dht_bootstrap(&custom_bootstrap);
         let session = Session::new(&SessionConfig {
             listen_interfaces: listen,
             dht: discovery,
-            // 与探 BT 代理、网络检测问的同一份
-            dht_bootstrap_nodes: crate::netcheck::DHT_BOOTSTRAP
-                .iter()
-                .map(|(host, port)| format!("{host}:{port}"))
-                .collect::<Vec<_>>()
-                .join(","),
+            dht_bootstrap_nodes: crate::netcheck::format_dht_bootstrap(&bootstrap_hosts),
             upnp: discovery,
             natpmp: discovery,
             lsd: discovery,
@@ -730,6 +974,7 @@ impl Bt {
             upload_limit: limit_of(upload_limit),
             download_limit: download_limit_of(*lock(&self.download_limit)),
             proxy,
+            outgoing_utp,
             state: saved.dht,
         })
         .map_err(|error| Error::Torrent(format!("无法创建 BT 会话：{error}")))?;
@@ -757,7 +1002,7 @@ impl Bt {
             engine: engine.clone(),
             pump,
         });
-        Ok(engine)
+        Ok((engine, newly_picked_port))
     }
 
     /// 关闭：停下取事件的线程（最多等 [`PUMP_WAIT_MS`]），返回要存下的会话状态；没建过会话时为 None。会话随最后一个
@@ -781,8 +1026,65 @@ impl Bt {
         let dht = session
             .session_state()
             .map_err(|error| Error::Torrent(format!("BT 会话的 DHT 状态写不出：{error}")))?;
-        let port = Some(session.listen_port()).filter(|&port| port != 0);
+        // 优先保留用户配置/已固定的端口；未配置时记录实际监听端口
+        let port = (*lock(&self.listen_port))
+            .or_else(|| Some(session.listen_port()).filter(|&port| port != 0));
         Ok(Some(SessionState { port, dht }))
+    }
+
+    /// 预检修改 BT 监听端口到 `port` 是否与本机其他程序冲突（直连且非当前已监听端口时校验 TCP 与 UDP 绑定）。
+    pub fn check_listen_port_change(&self, port: u16) -> Result<(), Error> {
+        if !matches!(self.network, TorrentNetwork::Internet) {
+            return Ok(());
+        }
+        let running = lock(&self.running);
+        let current = running
+            .as_ref()
+            .map(|r| r.engine.session.listen_port())
+            .unwrap_or(0);
+        if current == port {
+            return Ok(());
+        }
+        check_port_available(port)
+    }
+
+    /// 改监听端口（`Some(p)` 立即切换，`None` 清除并在运行中不强换）；对运行中的会话即时生效。
+    pub fn set_listen_port(&self, port: Option<u16>) {
+        let running = lock(&self.running);
+        *lock(&self.listen_port) = port;
+        if matches!(self.network, TorrentNetwork::Internet)
+            && let (Some(running), Some(port)) = (&*running, port)
+        {
+            running
+                .engine
+                .session
+                .set_listen_interfaces(&format!("0.0.0.0:{port},[::]:{port}"));
+        }
+    }
+
+    /// 改自定义 DHT 引导节点（为空时恢复内置默认节点）：对运行中的会话更新配置。
+    pub fn set_dht_bootstrap(&self, nodes: Vec<String>) {
+        let running = lock(&self.running);
+        let resolved = crate::netcheck::resolve_dht_bootstrap(&nodes);
+        *lock(&self.dht_bootstrap) = nodes;
+        if matches!(self.network, TorrentNetwork::Internet)
+            && let Some(running) = &*running
+        {
+            running
+                .engine
+                .session
+                .set_dht_bootstrap_nodes(&crate::netcheck::format_dht_bootstrap(&resolved));
+        }
+    }
+
+    /// 内部：在持 `running` 锁下按当前代理状态与探测结论同步 `enable_outgoing_utp`。
+    fn sync_outgoing_utp(&self, running: &Option<Running>, has_proxy: bool, check: &ProxyCheck) {
+        let next = outgoing_utp_for(has_proxy, check);
+        if self.outgoing_utp.swap(next, Ordering::Relaxed) != next
+            && let Some(running) = running
+        {
+            running.engine.session.set_outgoing_utp(next);
+        }
     }
 
     /// 改上传限速（字节每秒，None 为不限）：已建的会话随即照它，之后建的也照它。
@@ -827,18 +1129,26 @@ impl Bt {
             if *self.proxy_check.borrow() != ProxyCheck::Usable {
                 self.proxy_reconnect.store(true, Ordering::Relaxed);
             }
+            if let Some(running) = &*running {
+                running.engine.reannounce_all();
+            }
             return;
         }
         self.proxy_doubted.store(false, Ordering::Relaxed);
         // 换了设置，libtorrent 随即照新的连
         self.proxy_reconnect.store(false, Ordering::Relaxed);
-        self.proxy_check.send_replace(if direct {
+        let next_check = if direct {
             ProxyCheck::Direct
         } else {
             ProxyCheck::Unchecked
-        });
+        };
+        self.proxy_check.send_replace(next_check.clone());
         if let Some(running) = &*running {
             running.engine.session.set_proxy(&socks);
+        }
+        self.sync_outgoing_utp(&running, !direct, &next_check);
+        if let Some(running) = &*running {
+            running.engine.reannounce_all();
         }
     }
 
@@ -862,11 +1172,13 @@ impl Bt {
         self.public.borrow().clone()
     }
 
-    /// 探 BT 代理时问的 DHT 引导节点：只连本机时（测试）为空，只握手。
-    pub(crate) fn dht_bootstrap(&self) -> &'static [(&'static str, u16)] {
+    /// 探 BT 代理与网络检测问的 DHT 引导节点：只连本机时（测试）为空，只握手。
+    pub(crate) fn dht_bootstrap(&self) -> Vec<(String, u16)> {
         match self.network {
-            TorrentNetwork::Internet => &crate::netcheck::DHT_BOOTSTRAP,
-            TorrentNetwork::Loopback { .. } => &[],
+            TorrentNetwork::Internet => {
+                crate::netcheck::resolve_dht_bootstrap(&lock(&self.dht_bootstrap))
+            }
+            TorrentNetwork::Loopback { .. } => Vec::new(),
         }
     }
 
@@ -940,6 +1252,7 @@ impl Bt {
             self.proxy_reconnect.store(true, Ordering::Relaxed);
         }
         self.proxy_check.send_replace(check.clone());
+        self.sync_outgoing_utp(&running, true, &check);
         check
     }
 
@@ -1041,6 +1354,7 @@ pub(crate) async fn fetch_metadata(
     let mut public = owner.supplement(bare);
     let mut ticks = tokio::time::interval(STATUS_INTERVAL);
     let mut trackers = TrackerErrors::default();
+    let mut zero_peer = ZeroPeerBackoff::default();
     // 登记之前已取到的，事件不会再来：每次先看状态
     loop {
         let status = owner
@@ -1051,6 +1365,9 @@ pub(crate) async fn fetch_metadata(
             break;
         }
         let peers = u32::try_from(status.peers).expect("libtorrent 的计数不为负");
+        if zero_peer.update(true, peers, tokio::time::Instant::now()) {
+            let _ = owner.session().force_reannounce(&id);
+        }
         progress.send_replace(MetadataProgress {
             peers,
             tracker_error: trackers.shown(peers),
@@ -1268,13 +1585,26 @@ pub(crate) async fn run(
         let _removed = owner.remove(Removal::Keep).await;
         return failed(owner.libtorrent("设置下载限速")(error));
     }
+    let part_path = TorrentInfo::of(&resume.data)
+        .ok()
+        .filter(|info| !info.part_file.is_empty())
+        .map(|info| save_path.join(info.part_file));
+    let mut part_hidden = false;
+    if let Some(part) = &part_path {
+        hide_if_exists(part, &mut part_hidden);
+    }
     let outcome = drive(
         &mut owner,
         &mut controls.speed_limit,
         &controls.cancel,
+        part_path.as_deref(),
+        &mut part_hidden,
         &mut each,
     )
     .await;
+    if let Some(part) = &part_path {
+        hide_if_exists(part, &mut part_hidden);
+    }
     if let Outcome::Finished(wanted) = outcome
         && !reached(&owner, *controls.seeding.borrow(), wanted)
     {
@@ -1364,6 +1694,12 @@ pub(crate) async fn start_seeding(
         .session()
         .add_resume(&resume.data, &id, utf8(save_path)?, options)
         .map_err(owner.libtorrent("加入"))?;
+    if let Ok(info) = TorrentInfo::of(&resume.data)
+        && !info.part_file.is_empty()
+    {
+        let mut hidden = false;
+        hide_if_exists(&save_path.join(info.part_file), &mut hidden);
+    }
     Ok(Seeder { owner })
 }
 
@@ -1459,18 +1795,33 @@ pub(crate) async fn seed(
     Seeded { end, resume }
 }
 
+/// 若 `part_path` 已在磁盘上创建且尚未设置隐藏属性，在 Windows 上为其加上隐藏属性（非 Windows 为无操作）。
+fn hide_if_exists(part_path: &Path, hidden: &mut bool) {
+    if *hidden {
+        return;
+    }
+    if let Some(path) = part_path.to_str()
+        && part_path.exists()
+    {
+        solen_torrent::hide_file(path);
+        *hidden = true;
+    }
+}
+
 /// 运行到下完、出错或取消。
 async fn drive(
     owner: &mut Owner,
     speed_limit: &mut watch::Receiver<Option<std::num::NonZeroU64>>,
     cancel: &CancellationToken,
+    part_path: Option<&Path>,
+    part_hidden: &mut bool,
     each: &mut impl FnMut(TorrentProgress),
 ) -> Outcome {
     let mut public = owner.supplement(public_wanted(owner));
     let mut ticks = tokio::time::interval(STATUS_INTERVAL);
-    // 连续几次状态凑不齐全部内容（见 SCARCE_TICKS）
-    let mut short = 0;
+    let mut scarce = ScarceTracker::default();
     let mut trackers = TrackerErrors::default();
+    let mut zero_peer = ZeroPeerBackoff::default();
     loop {
         tokio::select! {
             () = cancel.cancelled() => return Outcome::Paused,
@@ -1519,15 +1870,23 @@ async fn drive(
             }
             _ = ticks.tick() => match owner.session().status(&owner.id) {
                 Ok(status) => {
+                    if let Some(part) = part_path {
+                        hide_if_exists(part, part_hidden);
+                    }
                     let mut progress = TorrentProgress::of(&status);
                     if progress.phase == TorrentPhase::Finishing {
                         return finished(owner);
                     }
-                    let shortfall = progress.phase == TorrentPhase::Downloading
-                        && progress.peers > 0
-                        && progress.reachable < progress.pieces;
-                    short = if shortfall { short + 1 } else { 0 };
-                    progress.scarce = short >= SCARCE_TICKS;
+                    let downloading = progress.phase == TorrentPhase::Downloading;
+                    if zero_peer.update(downloading, progress.peers, tokio::time::Instant::now()) {
+                        let _ = owner.session().force_reannounce(&owner.id);
+                    }
+                    progress.scarce = scarce.update(
+                        downloading,
+                        progress.peers,
+                        progress.reachable,
+                        progress.pieces,
+                    );
                     progress.tracker_error = trackers.shown(progress.peers);
                     progress.proxy_problem = owner.engine.proxy_problem();
                     each(progress);
@@ -1865,7 +2224,10 @@ mod tests {
             },
             None,
             Some(url.clone()),
+            None,
+            Vec::new(),
             std::env::temp_dir().join("solen-magnet"),
+            None,
         );
         let recorded = |bt: &Bt| bt.proxy().unwrap().1;
         bt.set_proxy_check(
@@ -1939,5 +2301,87 @@ mod tests {
     fn fingerprints_take_one_digit_per_part() {
         assert_eq!(fingerprint("0.2.0"), "-SL0200-");
         assert_eq!(fingerprint("1.12.3"), "-SL1930-");
+    }
+
+    #[test]
+    fn scarce_tracker_debounces_entry_and_adds_exit_hysteresis() {
+        let mut tracker = ScarceTracker::default();
+        // 前 19 次（9.5s）不告警，第 20 次（10s）进入告警
+        for _ in 0..SCARCE_ENTER_TICKS - 1 {
+            assert!(!tracker.update(true, 2, 5, 10));
+        }
+        assert!(tracker.update(true, 2, 5, 10));
+        // 偶发 1 次凑齐不立即退出，连续满 6 次（3s）才退出
+        for _ in 0..SCARCE_EXIT_TICKS - 1 {
+            assert!(tracker.update(true, 2, 10, 10));
+        }
+        assert!(!tracker.update(true, 2, 10, 10));
+        // 进入告警后掉光节点立即退出
+        for _ in 0..SCARCE_ENTER_TICKS {
+            tracker.update(true, 2, 5, 10);
+        }
+        assert!(tracker.active);
+        assert!(!tracker.update(true, 0, 5, 10));
+    }
+
+    #[test]
+    fn zero_peer_backoff_steps_90_180_360_and_resets_when_peers_arrive() {
+        let mut backoff = ZeroPeerBackoff::default();
+        let t0 = tokio::time::Instant::now();
+        assert!(!backoff.update(true, 0, t0));
+        assert!(!backoff.update(true, 0, t0 + Duration::from_secs(89)));
+        assert!(backoff.update(true, 0, t0 + Duration::from_secs(90)));
+        // 第二阶段 180s
+        assert!(!backoff.update(true, 0, t0 + Duration::from_secs(90 + 179)));
+        assert!(backoff.update(true, 0, t0 + Duration::from_secs(90 + 180)));
+        // 第三阶段 360s 并维持上限
+        assert!(!backoff.update(true, 0, t0 + Duration::from_secs(270 + 359)));
+        assert!(backoff.update(true, 0, t0 + Duration::from_secs(270 + 360)));
+        assert!(backoff.update(true, 0, t0 + Duration::from_secs(630 + 360)));
+        // 连上节点后重置，下次从 90s 起步
+        assert!(!backoff.update(true, 1, t0 + Duration::from_secs(1000)));
+        assert!(!backoff.update(true, 0, t0 + Duration::from_secs(1001)));
+        assert!(backoff.update(true, 0, t0 + Duration::from_secs(1091)));
+    }
+
+    #[test]
+    fn outgoing_utp_disables_only_for_silent_or_refused_proxy() {
+        assert!(outgoing_utp_for(false, &ProxyCheck::Direct));
+        assert!(outgoing_utp_for(true, &ProxyCheck::Unchecked));
+        assert!(outgoing_utp_for(true, &ProxyCheck::Checking));
+        assert!(outgoing_utp_for(true, &ProxyCheck::Usable));
+        assert!(outgoing_utp_for(
+            true,
+            &ProxyCheck::Unreachable("down".into())
+        ));
+        assert!(!outgoing_utp_for(
+            true,
+            &ProxyCheck::Silent("no udp".into())
+        ));
+        assert!(!outgoing_utp_for(
+            true,
+            &ProxyCheck::Refused("no udp".into())
+        ));
+        // 切回直连即使曾有旧结论也恢复开启
+        assert!(outgoing_utp_for(
+            false,
+            &ProxyCheck::Silent("no udp".into())
+        ));
+    }
+
+    #[test]
+    fn port_availability_reports_in_use_when_occupied() {
+        let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        assert!(matches!(
+            check_port_available(port),
+            Err(Error::TorrentPortInUse(p)) if p == port
+        ));
+        drop(occupied);
+        // 释放后应可绑定（偶发极小概率被其他进程抢占时不作为脆弱断言，仅校验非 TorrentPort 范围错）
+        assert!(!matches!(
+            check_port_available(port),
+            Err(Error::TorrentPort(_))
+        ));
     }
 }

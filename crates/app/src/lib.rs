@@ -45,7 +45,7 @@ pub use failure::{Failure, FailureKind, maybe_a_page};
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
 pub use naming::{file_name, task_title, title_of};
-pub use netcheck::{NetCheck, NetItem, NetworkReport};
+pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes};
 pub use page::{
     MIN_AUTO_ADOPT_FILE_BYTES, Page, PageEvent, PageHost, PagePace, PageSession, StreamMedia,
     Verdict,
@@ -62,7 +62,10 @@ pub use service::{
     GitHub, Handle, Offer, PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting,
     Snapshot, Stage, Step, StreamOption, UpdateDownload, WebProgress,
 };
-pub use settings::{DuplicatePolicy, Seeding, Settings, Theme};
+pub use settings::{
+    DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
+    parse_dht_bootstrap_text,
+};
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;

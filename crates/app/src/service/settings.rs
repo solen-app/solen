@@ -22,6 +22,8 @@ pub enum Setting {
     UploadLimit(Option<NonZeroU32>),
     CheckUpdates(bool),
     TorrentProxy(Option<Url>),
+    TorrentPort(Option<u16>),
+    DhtBootstrapNodes(Vec<String>),
     WebPreference(Preference),
     MaxHeight(Option<NonZeroU32>),
     ConfirmBeforeStart(bool),
@@ -48,6 +50,14 @@ impl Setting {
             Setting::TorrentProxy(Some(url)) => {
                 crate::socks::check(url).map_err(Error::InvalidInput)
             }
+            Setting::TorrentPort(Some(port)) if !Settings::TORRENT_PORT.contains(port) => {
+                Err(Error::TorrentPort(*port))
+            }
+            Setting::DhtBootstrapNodes(nodes) => {
+                crate::settings::normalize_dht_bootstrap_nodes(nodes)
+                    .map(drop)
+                    .map_err(Error::InvalidInput)
+            }
             Setting::WebPages(pages) if !Settings::WEB_PAGES.contains(pages) => {
                 Err(Error::WebPages(*pages))
             }
@@ -69,6 +79,12 @@ impl Setting {
             Setting::UploadLimit(limit) => store::set_upload_limit(tx, *limit),
             Setting::CheckUpdates(check) => store::set_check_updates(tx, *check),
             Setting::TorrentProxy(proxy) => store::set_torrent_proxy(tx, proxy.as_ref()),
+            Setting::TorrentPort(port) => store::set_torrent_port(tx, *port),
+            Setting::DhtBootstrapNodes(nodes) => {
+                let normalized = crate::settings::normalize_dht_bootstrap_nodes(nodes)
+                    .map_err(Error::InvalidInput)?;
+                store::set_dht_bootstrap_nodes(tx, &normalized)
+            }
             Setting::WebPreference(preference) => store::set_web_preference(tx, *preference),
             Setting::MaxHeight(max_height) => store::set_max_height(tx, *max_height),
             Setting::ConfirmBeforeStart(confirm) => store::set_confirm_before_start(tx, *confirm),
@@ -86,8 +102,24 @@ impl Setting {
 }
 
 impl Shared {
-    fn configure(self: &Arc<Self>, changes: Vec<Setting>) -> Result<(), Error> {
+    fn configure(self: &Arc<Self>, mut changes: Vec<Setting>) -> Result<(), Error> {
         changes.iter().try_for_each(Setting::check)?;
+        // 修改监听端口前预检端口占用：占用时直接报错，不落库也不影响运行中会话；传入 None 且会话在跑时挑新随机端口一并落库
+        for change in &mut changes {
+            match change {
+                Setting::TorrentPort(Some(port)) => {
+                    self.bt.check_listen_port_change(*port)?;
+                }
+                Setting::TorrentPort(slot @ None) if self.bt.existing().is_some() => {
+                    *slot = Some(crate::torrent::pick_random_port());
+                }
+                Setting::DhtBootstrapNodes(nodes) => {
+                    *nodes = crate::settings::normalize_dht_bootstrap_nodes(nodes)
+                        .map_err(Error::InvalidInput)?;
+                }
+                _ => {}
+            }
+        }
         let mut drain_queue = false;
         let mut update_speed = false;
         {
@@ -114,9 +146,22 @@ impl Shared {
                 Setting::UploadLimit(limit) => self.bt.set_upload_limit(limit),
                 Setting::TorrentProxy(proxy) => {
                     self.bt.set_proxy(proxy);
+                    // 公共 tracker 拉取失败时也可回退经 BT 代理重试
+                    self.proxy_changed.notify_one();
                     // 重新开始看着（存的与之前相同时也随即再探）：BT 会话已建时随即开始；还没建时等建起时
                     drop(lock(&self.proxy_probe).take());
                     if self.bt.existing().is_some() {
+                        self.watch_torrent_proxy();
+                    }
+                }
+                Setting::TorrentPort(port) => {
+                    self.bt.set_listen_port(port);
+                }
+                Setting::DhtBootstrapNodes(nodes) => {
+                    self.bt.set_dht_bootstrap(nodes);
+                    // 自定义引导节点改变后，正在监控代理的探测任务换用新列表
+                    if self.bt.existing().is_some() && self.bt.proxy_url().is_some() {
+                        drop(lock(&self.proxy_probe).take());
                         self.watch_torrent_proxy();
                     }
                 }
@@ -196,6 +241,17 @@ impl Handle {
     /// 主机或端口时报 [`Error::InvalidInput`]。
     pub fn set_torrent_proxy(&self, proxy: Option<Url>) -> Result<(), Error> {
         self.configure(vec![Setting::TorrentProxy(proxy)])
+    }
+
+    /// 记下 BT 监听端口（1024–65535；None 表示随机挑选一个空闲端口），对运行中会话即时生效；端口被本机其他程序占用时
+    /// 报 [`Error::TorrentPortInUse`]。
+    pub fn set_torrent_port(&self, port: Option<u16>) -> Result<(), Error> {
+        self.configure(vec![Setting::TorrentPort(port)])
+    }
+
+    /// 记下自定义 DHT 引导节点（为空时恢复内置多组引导节点）。
+    pub fn set_dht_bootstrap_nodes(&self, nodes: Vec<String>) -> Result<(), Error> {
+        self.configure(vec![Setting::DhtBootstrapNodes(nodes)])
     }
 
     /// 记下画质取向：之后的直链流媒体探测与网页视频解析照它排序与选择。

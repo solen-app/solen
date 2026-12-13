@@ -39,6 +39,10 @@ pub enum Pick {
     File(usize),
     /// 全选（true）或全不选
     AllFiles(bool),
+    /// 仅选择视频文件
+    OnlyVideos,
+    /// 排除常见小杂项文件（广告/说明/封面小图/样本等，保留字幕）
+    ExcludeSmallJunk,
     Cloud(bool),
     Folder(PathBuf),
 }
@@ -125,6 +129,22 @@ impl Picks {
                 }
             }
             Pick::AllFiles(all) => self.wanted.fill(all),
+            Pick::OnlyVideos => {
+                if let Offer::Files { info, .. } = offer {
+                    let mask = only_videos_mask(&info.files);
+                    if mask.iter().any(|&wanted| wanted) {
+                        self.wanted = mask;
+                    }
+                }
+            }
+            Pick::ExcludeSmallJunk => {
+                if let Offer::Files { info, .. } = offer {
+                    let mask = exclude_small_junk_mask(&info.files);
+                    if mask.iter().any(|&wanted| wanted) {
+                        self.wanted = mask;
+                    }
+                }
+            }
             Pick::Cloud(cloud) => self.cloud = cloud,
             Pick::Folder(folder) => self.folder = folder,
             Pick::Tier(_) => {}
@@ -213,6 +233,104 @@ fn tiers(offer: &Offer) -> usize {
     }
 }
 
+/// 常见 BT 视频容器扩展名（小写、不含点）。
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "m4v", "flv", "avi", "ts", "m2ts", "wmv", "rmvb", "rm", "mpg",
+    "mpeg", "vob", "3gp", "ogv", "asf", "divx", "f4v",
+];
+
+/// 常见字幕扩展名：排除小杂项时予以保留。
+const SUBTITLE_EXTS: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi"];
+
+/// 常见始终归为杂项的说明/链接/校验/广告扩展名。
+const JUNK_EXTS: &[&str] = &[
+    "txt", "nfo", "url", "lnk", "htm", "html", "mht", "mhtml", "sfv", "md5", "sha1", "sha256",
+    "torrent", "exe", "bat", "cmd", "scr", "chm", "db", "ini", "ds_store",
+];
+
+/// 常见图片扩展名（小于 [`SMALL_IMAGE_LIMIT`] 时按广告/封面小杂项排除）。
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "ico"];
+
+const SMALL_IMAGE_LIMIT: u64 = 10 << 20;
+const SAMPLE_VIDEO_LIMIT: u64 = 100 << 20;
+const SMALL_MISC_LIMIT: u64 = 10 << 20;
+const LARGE_TORRENT_THRESHOLD: u64 = 50 << 20;
+
+fn file_name_and_ext(path: &str) -> (&str, Option<String>) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = name
+        .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    (name, ext)
+}
+
+/// 判定单个种子文件是否为视频文件。
+pub fn is_video_file(file: &solen_app::TorrentFile) -> bool {
+    file_name_and_ext(&file.path)
+        .1
+        .is_some_and(|ext| VIDEO_EXTS.contains(&ext.as_str()))
+}
+
+/// 判定路径或文件名是否包含独立的 `sample` 样本标记。
+fn is_sample_path(path: &str) -> bool {
+    path.split(['/', '\\', '.', '-', '_', ' ', '[', ']', '(', ')'])
+        .any(|token| token.eq_ignore_ascii_case("sample"))
+}
+
+/// 生成「仅视频」选择掩码。
+pub fn only_videos_mask(files: &[solen_app::TorrentFile]) -> Vec<bool> {
+    files.iter().map(is_video_file).collect()
+}
+
+/// 生成「排除小杂项」选择掩码：排除广告/说明/封面小图/系统文件/小 sample，以及含大文件种子中的非字幕小文件。
+pub fn exclude_small_junk_mask(files: &[solen_app::TorrentFile]) -> Vec<bool> {
+    let has_large = files.iter().any(|f| f.size >= LARGE_TORRENT_THRESHOLD);
+    files
+        .iter()
+        .map(|file| {
+            let (name, ext) = file_name_and_ext(&file.path);
+            let lower_name = name.to_ascii_lowercase();
+            if matches!(
+                lower_name.as_str(),
+                ".ds_store" | "thumbs.db" | "desktop.ini"
+            ) {
+                return false;
+            }
+            if let Some(ext) = ext.as_deref() {
+                if SUBTITLE_EXTS.contains(&ext) {
+                    return true;
+                }
+                if JUNK_EXTS.contains(&ext) {
+                    return false;
+                }
+                if IMAGE_EXTS.contains(&ext) && file.size < SMALL_IMAGE_LIMIT {
+                    return false;
+                }
+            }
+            if is_sample_path(&file.path) && file.size < SAMPLE_VIDEO_LIMIT {
+                return false;
+            }
+            if has_large && file.size < SMALL_MISC_LIMIT {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
+/// 是否存在视频文件（「仅视频」快捷按钮可用条件）。
+pub fn has_video_files(files: &[solen_app::TorrentFile]) -> bool {
+    files.iter().any(is_video_file)
+}
+
+/// 排除小杂项后是否既排除了至少一项、又保留了至少一项（「排除小杂项」快捷按钮可用条件）。
+pub fn has_excludable_junk(files: &[solen_app::TorrentFile]) -> bool {
+    let mask = exclude_small_junk_mask(files);
+    let kept = mask.iter().filter(|&&w| w).count();
+    kept > 0 && kept < files.len()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -292,5 +410,39 @@ mod tests {
         picks.apply(Pick::Output(solen_app::OutputKind::Both), &offer);
         assert_eq!(picks.output, solen_app::OutputKind::Both);
         assert!(!picks.audio_only);
+    }
+
+    #[test]
+    fn quick_filters_select_only_videos_or_exclude_small_junk() {
+        let file = |index, path: &str, size| TorrentFile {
+            index,
+            path: path.to_owned(),
+            size,
+            wanted: true,
+        };
+        let offer = Offer::Files {
+            info: Box::new(TorrentInfo {
+                info_hash: "0".repeat(40),
+                name: "movie".to_owned(),
+                private: false,
+                files: vec![
+                    file(0, "movie/feature.mkv", 2 << 30),
+                    file(1, "movie/feature.zh.srt", 120 << 10),
+                    file(2, "movie/Sample/movie.sample.mkv", 25 << 20),
+                    file(3, "movie/README.txt", 4 << 10),
+                    file(4, "movie/poster.jpg", 800 << 10),
+                    file(5, "movie/promo.url", 200),
+                ],
+                done: 0,
+                part_file: String::new(),
+            }),
+            pikpak: false,
+        };
+        let mut picks = Picks::new(&offer, 1, PathBuf::from("/tmp/save"));
+        picks.apply(Pick::OnlyVideos, &offer);
+        assert_eq!(picks.wanted, [true, false, true, false, false, false]);
+        picks.apply(Pick::ExcludeSmallJunk, &offer);
+        // 保留正片与字幕，排除 sample、README.txt、小封面图、promo.url
+        assert_eq!(picks.wanted, [true, true, false, false, false, false]);
     }
 }

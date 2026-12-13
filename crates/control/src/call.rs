@@ -23,6 +23,8 @@ pub enum Call {
     SetHeaders(SetHeaders),
     Reorder(Reorder),
     SetSpeedLimit(SetSpeedLimit),
+    Diagnose(Id),
+    CheckNetwork,
     Settings,
     SetSettings(Box<Patch>),
     Plugins,
@@ -59,6 +61,8 @@ impl Call {
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
             "tasks.reorder" => Call::Reorder(read(params)?),
             "tasks.setSpeedLimit" => Call::SetSpeedLimit(read(params)?),
+            "tasks.diagnose" => Call::Diagnose(read(params)?),
+            "bt.checkNetwork" => read::<Nothing>(params).map(|_| Call::CheckNetwork)?,
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
             "plugins.list" => read::<Nothing>(params).map(|_| Call::Plugins)?,
@@ -217,6 +221,7 @@ pub enum Action {
     OpenPage,
     StartNow,
     MoveToFront,
+    Reannounce,
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,6 +274,11 @@ pub struct Patch {
     /// SOCKS5 代理的地址；null 为直连
     #[serde(default, deserialize_with = "present")]
     pub torrent_proxy: Option<Option<String>>,
+    /// BT 监听端口（1024–65535）；null 表示重新随机挑选
+    #[serde(default, deserialize_with = "present")]
+    pub torrent_port: Option<Option<u16>>,
+    /// 自定义 DHT 引导节点列表（空数组恢复默认）
+    pub dht_bootstrap_nodes: Option<Vec<String>>,
     pub check_updates: Option<bool>,
     pub web_preference: Option<Preference>,
     /// 画质短边上限，像素；null 为不限

@@ -40,7 +40,7 @@ pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::files::FileLine;
 pub use self::page::{Heading, heading};
-pub use self::picks::{Pick, Picks};
+pub use self::picks::{Pick, Picks, has_excludable_junk, has_video_files};
 pub use self::record::record;
 use crate::tasks::Row;
 use crate::widgets::{Stat, Step};

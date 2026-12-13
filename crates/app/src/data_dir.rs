@@ -79,6 +79,11 @@ impl DataDir {
     pub fn webview(&self) -> PathBuf {
         self.root.join("webview")
     }
+
+    /// 公共 tracker 列表持久化缓存文件（`<root>/public_trackers.txt`）。
+    pub fn public_trackers(&self) -> PathBuf {
+        self.root.join("public_trackers.txt")
+    }
 }
 
 /// 非 Windows 平台：沿用系统应用数据目录下的 `solen`，首次启动迁移同级旧版 `hs-dlx` 数据。

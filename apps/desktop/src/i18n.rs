@@ -425,6 +425,23 @@ pub fn error(err: &solen_app::Error) -> String {
                 range.end()
             );
         }
+        E::TorrentPort(value) => {
+            let range = solen_app::Settings::TORRENT_PORT;
+            return tr_format!(
+                "BT 监听端口应在 {} 到 {} 之间，当前为 {value}",
+                "BT 監聽連接埠應在 {} 到 {} 之間，目前為 {value}",
+                "Enter a BT listening port between {} and {}. Received {value}.",
+                range.start(),
+                range.end()
+            );
+        }
+        E::TorrentPortInUse(port) => {
+            return tr_format!(
+                "端口 {port} 已被其他程序占用，请更换端口",
+                "連接埠 {port} 已被其他程式占用，請更換連接埠",
+                "Port {port} is already in use by another program. Choose another port."
+            );
+        }
         E::Repository(problem) => {
             use solen_app::RepositoryError::*;
             return match problem {

@@ -17,13 +17,53 @@ use crate::diagnosis::CheckLevel;
 use crate::language::{ReportText, diagnostic};
 use crate::socks::{ProxyCheck, UdpRelay};
 
-/// DHT 的引导节点：BT 会话照它引导 DHT（见 [`crate::torrent`] 建会话处），探 BT 代理与网络检测也问它们。
-pub(crate) const DHT_BOOTSTRAP: [(&str, u16); 4] = [
+/// 内置默认 DHT 引导节点（已按冷启动实测验证）：BT 会话默认照它引导 DHT，探 BT 代理与网络检测也问它们。
+pub(crate) const DHT_BOOTSTRAP: [(&str, u16); 5] = [
     ("dht.libtorrent.org", 25401),
+    ("router.bt.ouinet.work", 6881),
     ("router.bittorrent.com", 6881),
     ("router.utorrent.com", 6881),
     ("dht.transmissionbt.com", 6881),
 ];
+
+/// 内置默认 DHT 引导节点的字符串列表（`主机:端口`），供界面默认展示。
+pub fn default_dht_bootstrap_nodes() -> Vec<String> {
+    DHT_BOOTSTRAP
+        .iter()
+        .map(|(host, port)| format!("{host}:{port}"))
+        .collect()
+}
+
+/// 将用户自定义的 DHT 引导节点解析为 `(host, port)` 列表；为空时返回内置默认引导节点。
+pub(crate) fn resolve_dht_bootstrap(custom: &[String]) -> Vec<(String, u16)> {
+    let parsed: Vec<(String, u16)> = custom
+        .iter()
+        .filter_map(|entry| crate::settings::parse_dht_bootstrap_node(entry).ok())
+        .collect();
+    if parsed.is_empty() {
+        DHT_BOOTSTRAP
+            .iter()
+            .map(|&(host, port)| (host.to_owned(), port))
+            .collect()
+    } else {
+        parsed
+    }
+}
+
+/// 将 `(host, port)` 引导节点列表格式化为 libtorrent `dht_bootstrap_nodes` 逗号分隔字符串。
+pub(crate) fn format_dht_bootstrap(hosts: &[(String, u16)]) -> String {
+    hosts
+        .iter()
+        .map(|(host, port)| {
+            if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 /// 解析一个引导节点最多等多久。
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 每一轮发出后等回应多久；没回的再发一次、再等这么久（UDP 会丢包）。DHT 节点与 tracker 正常都在一两秒内回。
@@ -167,7 +207,8 @@ pub(crate) fn drops_udp(direct: &Dht, proxied: &Dht) -> bool {
 }
 
 /// 代理接了 UDP 转发却没转发出去时的说明。
-pub(crate) const DROPS_UDP: &str = "代理未能转发 UDP，请更换节点或在代理中开启 UDP";
+pub(crate) const DROPS_UDP: &str =
+    "代理未能转发 UDP，当前仅走 HTTP / TCP（已自动关闭出站 uTP），请更换节点或在代理中开启 UDP";
 
 /// 经代理问的 DHT 引导节点被 TUN 代理解析成假地址、一个都没回时的说明。libtorrent 解析引导节点同样用本机的 DNS，
 /// 拿到的也是这些假地址。
@@ -225,7 +266,7 @@ pub(crate) fn judge_proxy(through: &Result<Dht, ProxyCheck>) -> ProxyCheck {
 /// 没成时内层为 [`crate::socks::associate`] 的结论；开不了本机的 UDP 套接字时为外层的错。
 pub(crate) async fn through_proxy(
     url: &Url,
-    hosts: &[(&'static str, u16)],
+    hosts: &[(String, u16)],
 ) -> std::io::Result<Result<Dht, ProxyCheck>> {
     let relay = match crate::socks::associate(url).await {
         Ok(relay) => relay,
@@ -246,15 +287,12 @@ pub(crate) async fn through_proxy(
 
 /// 经代理问 DHT 引导节点一个都没回时的说明（只经代理问，分不清是代理还是网络的问题）。
 pub(crate) const PROXY_SILENT: &str =
-    "使用代理时 DHT 引导节点无响应，代理可能未转发 UDP，也可能网络不通";
+    "使用代理时 DHT 引导节点无响应，代理可能未转发 UDP，当前仅走 HTTP / TCP（已自动关闭出站 uTP）";
 
 /// 后台看着 BT 代理时探它（只经代理发包，不从本机直连发）：握手、申请转发 UDP，再经它向引导节点 `hosts` 各发一个
 /// find_node（不 ping 别的节点），照 [`judge_proxy`] 下结论，并给出引导节点解析得怎样。开不了本机的 UDP 套接字时也
 /// 算用不了，原因写明。
-pub(crate) async fn probe_proxy(
-    url: &Url,
-    hosts: &[(&'static str, u16)],
-) -> (ProxyCheck, Resolved) {
+pub(crate) async fn probe_proxy(url: &Url, hosts: &[(String, u16)]) -> (ProxyCheck, Resolved) {
     let relay = match crate::socks::associate(url).await {
         Ok(relay) => relay,
         Err(check) => return (check, Resolved::default()),
@@ -475,7 +513,12 @@ pub(crate) fn report(measured: &Measured) -> NetworkReport {
             (_, Some(through), _) if drops_udp(dht, through) => check(
                 NetItem::Proxy,
                 CheckLevel::Bad,
-                diagnostic!("BT 代理 {}：{DROPS_UDP}", "BT 代理 {} 未能轉送 UDP，請更換節點或在代理伺服器中啟用 UDP", "BT proxy {} did not forward UDP. Switch nodes or enable UDP on the proxy.", proxy.address),
+                diagnostic!(
+                    "BT 代理 {}：{DROPS_UDP}",
+                    "BT 代理 {} 未能轉送 UDP，目前僅走 HTTP / TCP（已自動關閉連出 uTP），請更換節點或在代理伺服器中啟用 UDP",
+                    "BT proxy {} did not forward UDP. Using HTTP / TCP only (outgoing uTP disabled). Switch nodes or enable UDP on the proxy.",
+                    proxy.address
+                ),
             ),
             (Some(RESTART_AFTER_FAKE_IP), _, _) => check(
                 NetItem::Proxy,
@@ -854,15 +897,19 @@ struct Exchanged {
 
 /// 并行解析各引导节点的地址（各最多等 [`RESOLVE_TIMEOUT`]）：`v6` 时取 IPv6 的（不含 IPv4 映射的），否则取 IPv4 的。
 /// 返回解析出的与解析不出的个数。
-pub(crate) async fn bootstrap(hosts: &[(&'static str, u16)], v6: bool) -> (Vec<SocketAddr>, usize) {
+pub(crate) async fn bootstrap(hosts: &[(String, u16)], v6: bool) -> (Vec<SocketAddr>, usize) {
     let mut lookups = tokio::task::JoinSet::new();
-    for &(host, port) in hosts {
+    for (host, port) in hosts {
+        let host = host.clone();
+        let port = *port;
         lookups.spawn(async move {
-            let found =
-                tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
-                    .await
-                    .ok()?
-                    .ok()?;
+            let found = tokio::time::timeout(
+                RESOLVE_TIMEOUT,
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .ok()?
+            .ok()?;
             found.into_iter().find(|address| match address {
                 SocketAddr::V4(_) => !v6,
                 SocketAddr::V6(v6_address) => v6 && v6_address.ip().to_ipv4_mapped().is_none(),
@@ -1519,7 +1566,7 @@ mod tests {
         let silent = fake_node(Vec::new(), true).await;
         let proxy = fake_socks(Ipv4Addr::LOCALHOST).await;
         assert_eq!(
-            probe_proxy(&proxy, &[("127.0.0.1", answering.port())]).await,
+            probe_proxy(&proxy, &[("127.0.0.1".to_owned(), answering.port())]).await,
             (
                 ProxyCheck::Usable,
                 Resolved {
@@ -1530,7 +1577,7 @@ mod tests {
         );
         let proxy = fake_socks(Ipv4Addr::LOCALHOST).await;
         assert_eq!(
-            probe_proxy(&proxy, &[("127.0.0.1", silent.port())]).await,
+            probe_proxy(&proxy, &[("127.0.0.1".to_owned(), silent.port())]).await,
             (
                 ProxyCheck::Silent(PROXY_SILENT.to_owned()),
                 Resolved {
@@ -1546,7 +1593,7 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(
-            probe_proxy(&unreachable, &[("127.0.0.1", answering.port())]).await,
+            probe_proxy(&unreachable, &[("127.0.0.1".to_owned(), answering.port())]).await,
             (ProxyCheck::Unreachable(why), _) if why.contains("无法连接代理")
         ));
     }

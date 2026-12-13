@@ -19,7 +19,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use gpui_kit::{Context, Entity, Subscription, Task, Window};
+use gpui_kit::{Context, Entity, EventEmitter, Subscription, Task, Window};
 use hs_m3u8_core::{Proxy, Url};
 use solen_app::page::Cookie;
 use solen_app::{Page, PageEvent, PageHost, PageSession, TaskId};
@@ -140,6 +140,12 @@ impl Drop for Remote {
     }
 }
 
+/// 内置网页向主窗口发出的通用事件。
+pub enum PagesEvent {
+    /// 拦截到用户在可见网页中触发的 `magnet:` 协议跳转，应转为新建磁力任务
+    Magnet(Url),
+}
+
 /// 主窗口里开着的网页；随主窗口释放。
 pub struct Pages {
     tabs: Vec<Tab>,
@@ -149,6 +155,8 @@ pub struct Pages {
     _relay: Subscription,
     _commands: Task<()>,
 }
+
+impl EventEmitter<PagesEvent> for Pages {}
 
 impl Pages {
     /// 接上 `host`：服务要开的网页从此开在 `window` 里，排着的随即放行。
@@ -236,7 +244,10 @@ impl Pages {
                 }
                 let alive = this.update(cx, |this, cx| {
                     if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id() == id) {
-                        tab.on_engine(batch, cx);
+                        let magnets = tab.on_engine(batch, cx);
+                        for url in magnets {
+                            cx.emit(PagesEvent::Magnet(url));
+                        }
                         cx.notify();
                     }
                 });

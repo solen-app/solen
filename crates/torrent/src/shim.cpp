@@ -6,6 +6,16 @@
 #include <filesystem>
 #include <stdexcept>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/create_torrent.hpp>
@@ -104,10 +114,14 @@ lt::settings_pack settings_of(SessionConfig const& config) {
 	pack.set_bool(lt::settings_pack::prefer_rc4, true);
 	// 关会话时向 tracker 报告停止最多等这么久（秒）：释放会话要等它，默认 5 秒，退出应用时界面一直等着
 	pack.set_int(lt::settings_pack::stop_tracker_timeout, 2);
-	// 每层 tracker 各通告一个（uTorrent 的做法）：种子自己的 tracker 能用时，补在后面各层的照样通告；默认按多 tracker
-	// 规范只用最前面能用的那层。同一层里有了能用的，其余的不再通告（torrent.cpp 的 announce_with_tracker），所以补的各占
-	// 一层
+	// 节点连接与断流重连调优：容忍更多偶发失败并加快重连与超时切换
+	pack.set_int(lt::settings_pack::max_failcount, 8);
+	pack.set_int(lt::settings_pack::min_reconnect_time, 20);
+	pack.set_int(lt::settings_pack::peer_connect_timeout, 10);
+	pack.set_bool(lt::settings_pack::enable_outgoing_utp, config.outgoing_utp);
+	// 每层及同层所有 tracker 均通告：补的公共 tracker 与多 tracker 种子同时生效，不因单个 tracker 成功而跳过其余
 	pack.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+	pack.set_bool(lt::settings_pack::announce_to_all_trackers, true);
 	// 只要出错、状态、存储与端口映射的事件：tracker 与节点的事件量大；诊断要的统计另由 post_session_stats 要（它的事件
 	// 不受这个设置管）
 	pack.set_int(lt::settings_pack::alert_mask,
@@ -229,6 +243,10 @@ rust::String Session::add_resume(rust::Slice<std::uint8_t const> resume, rust::S
 		params.flags |= lt::torrent_flags::paused;
 	} else {
 		params.flags &= ~lt::torrent_flags::paused;
+	}
+	// 私有种子严格禁用 DHT / PEX / LSD，防止从非官方渠道泄露或拉取节点
+	if (params.ti && params.ti->priv()) {
+		params.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_pex | lt::torrent_flags::disable_lsd;
 	}
 	return add(std::move(params), expected, save_path);
 }
@@ -435,6 +453,9 @@ std::uint32_t Session::add_trackers(rust::Str id, rust::Slice<rust::String const
 	std::string const key = string_of(id);
 	auto found = m_handles.find(key);
 	if (found == m_handles.end()) throw std::invalid_argument("没有这个种子：" + key);
+	// 私有种子绝不追加公共 tracker
+	std::shared_ptr<lt::torrent_info const> const info = found->second.torrent_file();
+	if (info && info->priv()) return 0;
 	std::vector<lt::announce_entry> const present = found->second.trackers();
 	// 补在已有的之后，各占一层（层号最大 255，超出的同在 255 层）
 	int tier = 0;
@@ -511,6 +532,38 @@ void Session::set_download_limit(std::int32_t bytes_per_second) const {
 void Session::set_torrent_download_limit(rust::Str id, std::int32_t bytes_per_second) const {
 	// libtorrent 单种子限速 <= 0（-1）表示不限
 	handle(id).set_download_limit(bytes_per_second <= 0 ? -1 : bytes_per_second);
+}
+
+void Session::set_listen_interfaces(rust::Str interfaces) const {
+	lt::settings_pack pack;
+	pack.set_str(lt::settings_pack::listen_interfaces, string_of(interfaces));
+	m_session.apply_settings(std::move(pack));
+	std::lock_guard<std::mutex> net(m_network_mutex);
+	m_network.listen_error.clear();
+}
+
+void Session::set_dht_bootstrap_nodes(rust::Str nodes) const {
+	lt::settings_pack pack;
+	pack.set_str(lt::settings_pack::dht_bootstrap_nodes, string_of(nodes));
+	m_session.apply_settings(std::move(pack));
+}
+
+void Session::set_outgoing_utp(bool enabled) const {
+	lt::settings_pack pack;
+	pack.set_bool(lt::settings_pack::enable_outgoing_utp, enabled);
+	m_session.apply_settings(std::move(pack));
+}
+
+void Session::force_reannounce(rust::Str id) const {
+	lt::torrent_handle h = handle(id);
+	// 不带 ignore_min_interval，严格遵守 tracker 的 min_interval
+	h.force_reannounce(0, -1, lt::reannounce_flags_t{});
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	// 私有种子及带 tracker 但尚未拿到元数据的磁力链接不触达 DHT / LSD
+	if ((info && !info->priv()) || (!info && trackers_of(h).empty())) {
+		h.force_dht_announce();
+		h.force_lsd_announce();
+	}
 }
 
 rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
@@ -592,6 +645,10 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
 		} else if (lt::alert_cast<lt::listen_succeeded_alert>(a)) {
+			{
+				std::lock_guard<std::mutex> net(m_network_mutex);
+				m_network.listen_error.clear();
+			}
 			out.push_back(alert_of(AlertKind::ListenSucceeded, *a, std::string()));
 		} else if (lt::alert_cast<lt::socks5_alert>(a)) {
 			// 经代理的 UDP（DHT、uTP、UDP 的 tracker）连代理或握手失败：连不上、读写出错时 libtorrent 按退避自己重试，
@@ -653,6 +710,22 @@ rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& opti
 	if (!options.tracker.empty()) torrent.add_tracker(string_of(options.tracker));
 	lt::set_piece_hashes(torrent, full.parent_path().string());
 	return bytes_out(torrent.generate_buf());
+}
+
+void hide_file(rust::Str path) {
+#ifdef _WIN32
+	if (path.empty()) return;
+	int const needed = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+	if (needed <= 0) return;
+	std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+	if (MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wide.data(), needed) <= 0) return;
+	DWORD const attrs = GetFileAttributesW(wide.c_str());
+	if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN) == 0) {
+		SetFileAttributesW(wide.c_str(), attrs | FILE_ATTRIBUTE_HIDDEN);
+	}
+#else
+	(void)path;
+#endif
 }
 
 rust::Vec<std::uint8_t> resume_from_torrent_file(rust::Slice<std::uint8_t const> torrent) {

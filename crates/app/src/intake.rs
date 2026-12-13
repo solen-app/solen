@@ -108,9 +108,59 @@ fn http_link(text: &str) -> Option<Url> {
         .filter(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-/// `text`（去掉首尾空白）是磁力链接或种子文件的地址（见 [`torrent_source`]）时为它。
+/// `text`（去掉首尾空白）是磁力链接、种子文件的地址（见 [`torrent_source`]），或纯 40 位十六进制 / 32 位 Base32
+/// InfoHash 时，返回对应地址（纯 InfoHash 自动补全为 `magnet:?xt=urn:btih:<40位小写十六进制>`）。
 fn torrent_link(text: &str) -> Option<Url> {
-    Url::parse(text.trim()).ok().filter(torrent_source)
+    let trimmed = text.trim();
+    if let Some(url) = Url::parse(trimmed).ok().filter(torrent_source) {
+        return Some(url);
+    }
+    info_hash_magnet(trimmed)
+}
+
+/// 纯 40 位十六进制或 32 位 RFC 4648 Base32（不含填充）InfoHash 补全为标准磁力链接。
+fn info_hash_magnet(text: &str) -> Option<Url> {
+    let hex = if text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        text.to_ascii_lowercase()
+    } else if text.len() == 32 {
+        let bytes = decode_base32_20(text)?;
+        let mut out = String::with_capacity(40);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    } else {
+        return None;
+    };
+    Url::parse(&format!("magnet:?xt=urn:btih:{hex}")).ok()
+}
+
+/// 将 32 字符 RFC 4648 Base32（大小写不敏感，仅含 `A-Z` 与 `2-7`）精确解码为 20 字节 SHA-1 InfoHash。
+fn decode_base32_20(text: &str) -> Option<[u8; 20]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    let mut bit_buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut index = 0usize;
+    for &b in bytes {
+        let val = match b.to_ascii_uppercase() {
+            b'A'..=b'Z' => b.to_ascii_uppercase() - b'A',
+            b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        bit_buf = (bit_buf << 5) | u32::from(val);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out[index] = ((bit_buf >> bits) & 0xff) as u8;
+            index += 1;
+        }
+    }
+    (index == 20 && bits == 0).then_some(out)
 }
 
 /// `url` 是磁力链接（`magnet:`，带 `xt` 参数）或种子文件的 `file:` 地址（路径以 `.torrent` 结尾，不分大小写）。
@@ -214,5 +264,41 @@ mod tests {
             split(&lines(MAX_LINES + 1), &folder()),
             Err(Error::Intake(InputError::TooMany(n))) if n == MAX_LINES + 1
         ));
+    }
+
+    /// 纯 40 位十六进制与 32 位 Base32 InfoHash 自动补全为 magnet: 链接；非法长度或非 Base32 字符拒绝。
+    #[test]
+    fn raw_info_hashes_expand_to_magnet_links() {
+        let upper_hex = HASH.to_ascii_uppercase();
+        // RFC 4648 Base32 编码 0123456789abcdef0123456789abcdef01234567
+        let base32 = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";
+        let lower_base32 = base32.to_ascii_lowercase();
+        let text = format!("{HASH}\n{upper_hex}\n{base32}\n{lower_base32}\n");
+        let expected = format!("magnet:?xt=urn:btih:{HASH}");
+        assert_eq!(
+            urls(&text),
+            [
+                Ok(expected.clone()),
+                Ok(expected.clone()),
+                Ok(expected.clone()),
+                Ok(expected),
+            ]
+        );
+        // 长度不对或含 Base32 非法字符（0/1/8/9）拒绝
+        let bad_b32 = "0189KZ4JVPG66AJDIVTITK6N54ASRRLH";
+        assert_eq!(
+            urls(&format!(
+                "{}\n{}0\n{}\n{bad_b32}",
+                &HASH[..39],
+                HASH,
+                &base32[..31]
+            )),
+            [
+                Err(HASH[..39].to_owned()),
+                Err(format!("{HASH}0")),
+                Err(base32[..31].to_owned()),
+                Err(bad_b32.to_owned()),
+            ]
+        );
     }
 }

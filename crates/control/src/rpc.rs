@@ -74,6 +74,7 @@ impl From<Error> for Fault {
             | Error::RelativeFolder(_)
             | Error::WebPages(_)
             | Error::MaxConcurrent(_)
+            | Error::TorrentPort(_)
             | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
             Error::Corrupt(_) => (3, "corrupt", None),
@@ -92,7 +93,7 @@ impl From<Error> for Fault {
             Error::DiscardUnfinished(id) => (16, "discard-unfinished", Some(*id)),
             Error::InUse(_) => (17, "in-use", None),
             Error::Core(_) => (18, "core", None),
-            Error::Torrent(_) => (19, "torrent", None),
+            Error::Torrent(_) | Error::TorrentPortInUse(_) => (19, "torrent", None),
             Error::Update(_) | Error::UpdateCheck(_) => (20, "update", None),
             Error::UpdateStranded(_) => (21, "update-stranded", None),
             Error::Seeding(id) => (22, "seeding", Some(*id)),
@@ -159,6 +160,12 @@ impl From<Error> for Fault {
             }
             Error::MaxConcurrent(value) => {
                 json!({"reason":"out-of-range","field":"maxConcurrent","value":value,"min":solen_app::Settings::MAX_CONCURRENT.start(),"max":solen_app::Settings::MAX_CONCURRENT.end()})
+            }
+            Error::TorrentPort(value) => {
+                json!({"reason":"out-of-range","field":"torrentPort","value":value,"min":solen_app::Settings::TORRENT_PORT.start(),"max":solen_app::Settings::TORRENT_PORT.end()})
+            }
+            Error::TorrentPortInUse(port) => {
+                json!({"reason":"port-in-use","port":port})
             }
             Error::Repository(problem) => {
                 use solen_app::RepositoryError::*;

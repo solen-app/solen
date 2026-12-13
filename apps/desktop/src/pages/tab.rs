@@ -113,10 +113,11 @@ impl Tab {
         .collect()
     }
 
-    /// 处理网页引擎一起报来的一批事。
-    pub(super) fn on_engine(&mut self, batch: Vec<Engine>, cx: &App) {
+    /// 处理网页引擎一起报来的一批事；返回期间在可见状态下拦截到的 `magnet:` 协议链接。
+    pub(super) fn on_engine(&mut self, batch: Vec<Engine>, cx: &App) -> Vec<Url> {
         let mut finished = false;
         let mut titled = false;
+        let mut magnets = Vec::new();
         for event in batch {
             match event {
                 Engine::Started(url) => {
@@ -168,6 +169,12 @@ impl Tab {
                     }
                     self.blocked = url.map(Blocked::Download);
                 }
+                Engine::Magnet(url) => {
+                    // 仅在网页可见（用户正在交互）时转为新建磁力任务，防止后台探测网页静默跳转建任务
+                    if self.on_screen {
+                        magnets.push(url);
+                    }
+                }
             }
         }
         // 单页应用换页时地址变了而不重新加载，常伴着改标题：顺带读一次地址。网页有故障时（进程退出时标题也变）没有地址
@@ -187,6 +194,7 @@ impl Tab {
             let decided = self.judge.finished();
             self.decided(decided);
         }
+        magnets
     }
 
     fn on_report(&mut self, report: Report, frame: Option<&str>) {

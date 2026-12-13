@@ -50,6 +50,10 @@ public:
 	void set_upload_limit(std::int32_t bytes_per_second) const;
 	void set_download_limit(std::int32_t bytes_per_second) const;
 	void set_torrent_download_limit(rust::Str id, std::int32_t bytes_per_second) const;
+	void set_listen_interfaces(rust::Str interfaces) const;
+	void set_dht_bootstrap_nodes(rust::Str nodes) const;
+	void set_outgoing_utp(bool enabled) const;
+	void force_reannounce(rust::Str id) const;
 	void set_proxy(SocksProxy const& proxy) const;
 	void reconnect_proxy(SocksProxy const& proxy) const;
 	NetworkStatus network() const;
@@ -142,5 +146,7 @@ rust::Vec<std::uint8_t> place(rust::Slice<std::uint8_t const> resume, rust::Str 
 
 // 照 `options` 为 `path`（文件或目录）建种子文件，返回 bencode 写出的种子文件。
 rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& options);
+// 在 Windows 上为 `path` 设置隐藏属性（FILE_ATTRIBUTE_HIDDEN）；文件不存在或非 Windows 平台时无操作。
+void hide_file(rust::Str path);
 
 } // namespace solen

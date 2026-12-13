@@ -152,13 +152,24 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
                 CheckLevel::Bad,
                 diagnostic!("BT 代理 {address} 可用，但 DHT 引导节点的地址需要重新解析，请重启 Solen", "BT 代理 {address} 可用，但 DHT 引導節點的位址需要重新解析，請重新啟動 Solen", "BT proxy {address} works. Restart Solen to resolve the DHT bootstrap nodes again."),
             ),
-            ProxyCheck::Unreachable(why) | ProxyCheck::Refused(why) | ProxyCheck::Silent(why) => {
-                check(
-                    CheckItem::Listen,
-                    CheckLevel::Bad,
-                    diagnostic!("BT 代理不可用：{why}", "BT 代理不可用：{why}", "BT proxy unavailable · {why}"),
-                )
-            }
+            ProxyCheck::Silent(why) => check(
+                CheckItem::Listen,
+                CheckLevel::Bad,
+                diagnostic!(
+                    "BT 代理 {address} 未转发 UDP（{why}），当前仅走 HTTP / TCP（已关闭出站 uTP）",
+                    "BT 代理 {address} 未轉送 UDP（{why}），目前僅走 HTTP / TCP（已關閉連出 uTP）",
+                    "BT proxy {address} is not forwarding UDP ({why}). Using HTTP / TCP only (outgoing uTP disabled)."
+                ),
+            ),
+            ProxyCheck::Unreachable(why) | ProxyCheck::Refused(why) => check(
+                CheckItem::Listen,
+                CheckLevel::Bad,
+                diagnostic!(
+                    "BT 代理不可用：{why}",
+                    "BT 代理不可用：{why}",
+                    "BT proxy unavailable · {why}"
+                ),
+            ),
             _ if !proxy.error.is_empty() => check(
                 CheckItem::Listen,
                 CheckLevel::Warn,
@@ -253,7 +264,10 @@ pub(crate) fn checks(facts: &Facts) -> Vec<Check> {
         None => check(
             CheckItem::PortMapping,
             CheckLevel::Warn,
-            diagnostic!("路由器未映射端口（{}）。请在路由器上开启 UPnP，或把端口 {} 手动映射到此电脑", "路由器未對應連接埠（{}）。請在路由器上開啟 UPnP，或把連接埠 {} 手動對應到此電腦", "Port mapping failed ({}). Enable UPnP on your router or forward port {} to this computer.",
+            diagnostic!(
+                "路由器未映射端口（{}）。请在路由器上开启 UPnP，或将端口 {} 的 TCP / UDP 手动映射到此电脑（若处于运营商级 NAT / CGNAT 则映射无效）",
+                "路由器未對應連接埠（{}）。請在路由器上開啟 UPnP，或將連接埠 {} 的 TCP / UDP 手動對應到此電腦（若處於電信業者級 NAT / CGNAT 則對應無效）",
+                "Port mapping failed ({}). Enable UPnP on your router or forward TCP / UDP port {} to this computer (mapping will not work behind carrier-grade NAT / CGNAT).",
                 errors.join(" · "),
                 facts.listen_port
             ),
@@ -299,7 +313,11 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
             check(
                 CheckItem::Dht,
                 CheckLevel::Warn,
-                diagnostic!("DHT 暂无节点，请稍候；长时间没有时，请查看第一项「BT 代理」", "DHT 暫無節點，請稍候；長時間沒有時，請查看第一項「BT 代理」", "No DHT nodes yet. If this persists, check the BT proxy above."),
+                diagnostic!(
+                    "DHT 暂无节点，请稍候；长时间没有时，请查看「BT 代理」诊断项",
+                    "DHT 暫無節點，請稍候；長時間沒有時，請查看「BT 代理」診斷項",
+                    "No DHT nodes yet. If this persists, check the BT proxy diagnostic."
+                ),
             )
         }
         (false, Some(0)) if facts.proxy.is_some() => check(
@@ -548,6 +566,8 @@ fn checks_after_connectivity(facts: &Facts, mut checks: Vec<Check>) -> Vec<Check
             diagnostic!("上传不限速", "上傳不限速", "Unlimited upload speed"),
         ),
     });
+    // 异常项置顶：Bad → Warn → Ok，同级保持 CheckItem 顺序
+    checks.sort_by_key(|c| std::cmp::Reverse(c.level));
     checks
 }
 
@@ -721,5 +741,39 @@ mod tests {
         let mut facts = healthy();
         facts.incoming = false;
         assert_eq!(level(&facts, CheckItem::Incoming), CheckLevel::Warn);
+
+        // 异常项按 Bad → Warn → Ok 稳定置顶；代理 Silent 写明仅走 HTTP / TCP
+        let mut facts = healthy();
+        facts.proxy = Some(ProxyFact {
+            address: "socks5://127.0.0.1:1080".into(),
+            check: ProxyCheck::Silent("无响应".into()),
+            error: String::new(),
+        });
+        facts.dht_nodes = Some(0);
+        let ordered = checks(&facts);
+        assert!(
+            ordered
+                .windows(2)
+                .all(|pair| pair[0].level >= pair[1].level),
+            "诊断结果应按 Bad → Warn → Ok 排序：{:?}",
+            ordered
+                .iter()
+                .map(|c| (c.item, c.level))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ordered[0].item, CheckItem::Listen);
+        assert_eq!(ordered[0].level, CheckLevel::Bad);
+        assert!(
+            ordered[0]
+                .text
+                .get(crate::Language::Hans)
+                .contains("HTTP / TCP")
+        );
+        assert!(
+            ordered[0]
+                .text
+                .get(crate::Language::English)
+                .contains("HTTP / TCP")
+        );
     }
 }
