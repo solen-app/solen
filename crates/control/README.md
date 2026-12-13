@@ -59,7 +59,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
-- `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。
+- `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；所有标明分辨率的视频候选均超限时，该条停在 `waiting`（`quality`）并给出 `exceededLimit`，其余条目继续。
 - `settings.get` / `settings.set` 同时包含队列与文件设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）。
 - 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）。
 - `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。
@@ -76,7 +76,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output: "mp4" \| "hls" \| "both", folder? }` |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder? }` |
 | `web-quality` | `{ kind: "web", choice, folder? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder? }` |
 | `confirm`（有 `file`） | `{ kind: "file", folder? }` |
@@ -89,7 +89,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 
-`variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`folder` 不写时为添加任务时的保存目录。
+`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`quality` 与 `web-quality` 在所有视频候选均超过 `maxHeight` 时带有 `exceededLimit`（上限像素，未超限时为 `null`）；`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。`folder` 不写时为添加任务时的保存目录。
 
 ## 通知
 

@@ -50,7 +50,7 @@ pub(crate) struct Draft {
 /// 定下的是哪种任务，及这种任务特有的选择。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DraftKind {
-    /// HLS 的点播或直播
+    /// HLS / DASH 的点播或直播
     Hls {
         /// 视频所在网页的标题，任务的标题与主名照它取（见 [`crate::task_title`]）；None 时由地址得出
         title: Option<String>,
@@ -59,6 +59,8 @@ pub(crate) enum DraftKind {
         output: OutputKind,
         /// 来源是直播时录制；点播时不起作用
         live: bool,
+        /// 只要音频（原音轨无损提取为 `.m4a`）；不能与本地 HLS 输出同用
+        audio_only: bool,
     },
     /// 单个文件
     File {
@@ -134,13 +136,15 @@ pub struct PendingSpec {
     pub auto_categorize: bool,
 }
 
-/// HLS 任务特有的内容。
+/// HLS / DASH 任务特有的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlsSpec {
     pub preference: StoredPreference,
     pub output: OutputSpec,
     /// 来源是直播时录制；点播时不起作用
     pub live: bool,
+    /// 只要音频（原音轨无损提取为 `.m4a`），续传时须给核心相同的值
+    pub audio_only: bool,
 }
 
 /// 文件任务特有的内容。

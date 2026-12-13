@@ -288,6 +288,7 @@ impl SettingsView {
             flow: flow::Flow {
                 confirm: settings.confirm_before_start,
                 preference: settings.web_preference,
+                max_height: settings.max_height,
                 error: None,
             },
             control,
@@ -323,6 +324,7 @@ impl SettingsView {
         self.queue.follow(settings, window, cx);
         self.flow.confirm = settings.confirm_before_start;
         self.flow.preference = settings.web_preference;
+        self.flow.max_height = settings.max_height;
         self.control.enabled = settings.control_enabled;
         cx.notify();
     }
@@ -346,6 +348,7 @@ impl Render for SettingsView {
                 self.render_checksum(cx),
                 self.render_confirm(cx),
                 self.render_preference(cx),
+                self.render_max_height(cx),
             ],
             Section::Queue => vec![
                 self.render_max_concurrent(cx),

@@ -57,6 +57,15 @@ pub fn source(url: &hs_m3u8_core::Url) -> String {
     }
 }
 
+/// 流媒体任务或播放列表地址的种类标识（`.mpd` 为 `DASH`，其余为 `HLS`）。
+pub fn stream_kind(url: &hs_m3u8_core::Url) -> &'static str {
+    let is_dash = url
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .is_some_and(|last| last.to_ascii_lowercase().ends_with(".mpd"));
+    if is_dash { "DASH" } else { "HLS" }
+}
+
 /// 字节数：1000 进制，保留一位小数（`812 B`、`1.9 GB`）；四舍五入后到 1000 的进到下一级。
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -113,13 +122,47 @@ pub fn size_bound(bits_per_second: u64, duration: Duration) -> String {
     tr_format!("至多约 {}", "至多約 {}", "Up to about {}", bytes(size))
 }
 
-/// 一档清晰度的简称：有分辨率时为高度（如 1080p），否则为码率，都没有时为它在主播放列表里的序号。
+/// 一档清晰度的实际画质简称：有分辨率时按短边写（如 `1080p`、`1080p60`、`2160p HLG`），否则为码率，都没有时为序
+/// 号。
 pub fn variant(v: &VariantInfo) -> String {
-    match (v.resolution, v.bandwidth) {
-        (Some(r), _) => format!("{}p", r.height),
+    let base = match (v.resolution, v.bandwidth) {
+        (Some(r), _) => {
+            let side = r.width.min(r.height);
+            let fps = v
+                .frame_rate
+                .filter(|&rate| rate > 30_500)
+                .map_or_else(String::new, |rate| format!("{}", (rate + 500) / 1000));
+            format!("{side}p{fps}")
+        }
         (None, Some(bw)) => bitrate(bw),
         (None, None) => tr_format!("第 {} 档", "第 {} 檔", "Quality {}", v.index + 1),
+    };
+    match v
+        .video_range
+        .as_deref()
+        .filter(|range| !range.eq_ignore_ascii_case("SDR"))
+    {
+        Some(range) => format!("{base} {range}"),
+        None => base,
     }
+}
+
+/// 变体 `CODECS` 中识别出的视频编码简称。
+pub fn variant_codec(v: &VariantInfo) -> Option<&'static str> {
+    v.codecs.iter().find_map(|codec| {
+        let family = codec.split('.').next().unwrap_or("");
+        if family.eq_ignore_ascii_case("avc1") || family.eq_ignore_ascii_case("avc3") {
+            Some("H.264")
+        } else if family.eq_ignore_ascii_case("hvc1") || family.eq_ignore_ascii_case("hev1") {
+            Some("HEVC")
+        } else if family.eq_ignore_ascii_case("vp09") || family.eq_ignore_ascii_case("vp9") {
+            Some("VP9")
+        } else if family.eq_ignore_ascii_case("av01") {
+            Some("AV1")
+        } else {
+            None
+        }
+    })
 }
 
 /// 路径：在 Unix 上把主目录 `home` 下的路径写成 `~/…`，Windows 上保留完整原生路径。
@@ -574,7 +617,11 @@ pub fn describe(probe: &Probe) -> Vec<String> {
                 "Quality options · {}",
                 master.variants.len()
             ));
-            let audio = master.audio.iter().filter(|audio| audio.separate).count();
+            let audio = master
+                .audio
+                .iter()
+                .filter(|audio| audio.separate && !audio.alternate)
+                .count();
             if audio > 0 {
                 parts.push(tr_format!(
                     "{audio} 条音轨",
@@ -676,5 +723,56 @@ mod tests {
             assert_eq!(path(Path::new("/Volumes/x"), Some(home)), "/Volumes/x");
             assert_eq!(path(Path::new("/Users/a/Movies"), None), "/Users/a/Movies");
         }
+    }
+
+    #[test]
+    fn variant_shows_short_side_high_frame_rate_hdr_and_codec() {
+        let make = |width, height, fps, range: Option<&str>, codecs: &[&str]| VariantInfo {
+            index: 0,
+            bandwidth: Some(4_000_000),
+            resolution: Some(hs_m3u8_core::hls::Resolution { width, height }),
+            frame_rate: fps,
+            codecs: codecs.iter().map(|s| (*s).to_owned()).collect(),
+            video_range: range.map(str::to_owned),
+            audio_group: None,
+            subtitle_group: None,
+            key: hs_m3u8_core::hls::VariantKey::Stable {
+                id: "v0".to_owned(),
+                audio_group: None,
+                occurrence: 0,
+            },
+        };
+        assert_eq!(
+            variant(&make(
+                1920,
+                1080,
+                Some(29_970),
+                Some("SDR"),
+                &["avc1.640028"]
+            )),
+            "1080p"
+        );
+        assert_eq!(
+            variant(&make(
+                1080,
+                1920,
+                Some(60_000),
+                Some("PQ"),
+                &["hvc1.2.4.L150"]
+            )),
+            "1080p60 PQ"
+        );
+        assert_eq!(
+            variant_codec(&make(1920, 1080, None, None, &["avc1.640028", "mp4a.40.2"])),
+            Some("H.264")
+        );
+        assert_eq!(
+            variant_codec(&make(1920, 1080, None, None, &["av01.0.08M.08"])),
+            Some("AV1")
+        );
+        assert_eq!(
+            variant_codec(&make(1920, 1080, None, None, &["vp09.00.41.08"])),
+            Some("VP9")
+        );
     }
 }

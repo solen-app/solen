@@ -146,10 +146,15 @@ fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
                 streams: Streams::Audio,
             },
         ],
-        (Some(only), None) | (None, Some(only)) => vec![Lane {
+        (Some(only), None) => vec![Lane {
             key: only,
             role: "media",
             streams: Streams::All,
+        }],
+        (None, Some(only)) => vec![Lane {
+            key: only,
+            role: "media",
+            streams: Streams::Audio,
         }],
         (None, None) => unreachable!("存储的约束保证视频与音频至少有一个"),
     }
@@ -342,6 +347,7 @@ impl Shared {
             Proxy::Direct | Proxy::Url(_) => proxy.clone(),
         };
         let mut resolution = None;
+        let mut duration = None;
         // 合并出的还在（上次合并完、换上前中断）时不再合并
         if !exists(&source).await? {
             let initial = Ctx {
@@ -361,12 +367,12 @@ impl Shared {
                     runner: &runner,
                     ..initial
                 };
-                resolution = self.merge(ctx, &lanes, &files, &source).await?;
+                (resolution, duration) = self.merge(ctx, &lanes, &files, &source).await?;
             }
         }
         place(&work_dir, &source, output, task.overwrite).await?;
         Ok(Finished {
-            duration: None,
+            duration,
             bytes: size_of(output).await?,
             resolution,
         })
@@ -658,6 +664,7 @@ impl Shared {
                     }));
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
+                    request.audio_only = lane.streams == Streams::Audio;
                     request.live = None;
                     request.speed_limit = *ctx.speed_limit.borrow();
                     let fetched = self.fetch_hls(request, ctx, reporter).await;
@@ -798,15 +805,15 @@ impl Shared {
         }
     }
 
-    /// 把各路下完的 `files` 合并（一路时转封装）成任务目录里的 `merged`，返回画面的宽高（没有视频时为 None）。合并进度至多每
-    /// [`PROGRESS_INTERVAL`] 报一次。
+    /// 把各路下完的 `files` 合并（一路时转封装或无损提取音频）成任务目录里的 `merged`，返回画面的宽高（没有视频时为 None）
+    /// 与时长。合并进度至多每 [`PROGRESS_INTERVAL`] 报一次。
     async fn merge(
         &self,
         ctx: Ctx<'_>,
         lanes: &[Lane<'_>],
         files: &[PathBuf],
         merged: &Path,
-    ) -> Result<Option<(u32, u32)>, Stop> {
+    ) -> Result<(Option<(u32, u32)>, Option<Duration>), Stop> {
         let mut total = 0;
         for file in files {
             total += size_of(file).await?;
@@ -880,11 +887,24 @@ impl Shared {
             }
         };
         self.events.report_unused(id, &report);
-        Ok(report.streams.iter().find_map(|stream| match stream.shape {
-            hs_m3u8_core::remux::Shape::Video { width, height, .. } => Some((width, height)),
+        let video = report.streams.iter().find_map(|stream| match stream.shape {
+            hs_m3u8_core::remux::Shape::Video { width, height, .. } => {
+                Some(((width, height), stream.duration))
+            }
             hs_m3u8_core::remux::Shape::Audio { .. }
             | hs_m3u8_core::remux::Shape::Subtitle { .. } => None,
-        }))
+        });
+        let audio_duration = report.streams.iter().find_map(|stream| match stream.shape {
+            hs_m3u8_core::remux::Shape::Audio { .. } => Some(stream.duration),
+            hs_m3u8_core::remux::Shape::Video { .. }
+            | hs_m3u8_core::remux::Shape::Subtitle { .. } => None,
+        });
+        let resolution = video.map(|(size, _)| size).filter(|&(w, h)| w > 0 && h > 0);
+        let duration = video
+            .map(|(_, d)| d)
+            .or(audio_duration)
+            .filter(|d| !d.is_zero());
+        Ok((resolution, duration))
     }
 
     fn web_progress(&self, id: TaskId, progress: WebProgress) {

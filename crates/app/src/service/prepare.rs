@@ -109,8 +109,12 @@ pub enum DuplicateChoice {
 /// 停下等用户时给出的可选项；在等什么（[`Ask`]）由它得出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
-    /// HLS 有两档以上：各档变体、音轨、时长、是否直播
-    Quality(Box<Probe>),
+    /// HLS / DASH 有两档以上或所有候选都超出画质上限：各档变体、音轨、时长、是否直播
+    Quality {
+        probe: Box<Probe>,
+        /// 所有标明分辨率的视频候选均高于设定的画质上限时为该上限像素；其余为 None
+        exceeded_limit: Option<u32>,
+    },
     /// 网页视频解析出的各档画质
     WebQuality(Box<Resolved>),
     /// 种子里有两个以上文件
@@ -160,7 +164,7 @@ impl Offer {
     /// 给出这些可选项时任务在等什么。
     pub fn ask(&self) -> Ask {
         match self {
-            Offer::Quality(_) | Offer::WebQuality(_) => Ask::Quality,
+            Offer::Quality { .. } | Offer::WebQuality(_) => Ask::Quality,
             Offer::Files { .. } => Ask::Files,
             Offer::Confirm(_) => Ask::Confirm,
             Offer::Components(_) => Ask::Components,
@@ -175,11 +179,12 @@ impl Offer {
 /// 用户对可选项的选择（[`crate::Handle::choose`]）。保存目录都须是绝对路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// HLS（[`Offer::Quality`] 与认出 HLS 的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类与保存目录
+    /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
+    /// 下标）、输出种类、是否只要音频与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
+        audio_only: bool,
         folder: PathBuf,
     },
     /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标与保存目录
@@ -470,18 +475,40 @@ pub(super) fn pending_title(url: &Url) -> String {
     }
 }
 
-/// 没让用户选轨时 HLS 的选轨：来源默认选中的变体与音频（按身份）；来源本身是媒体播放列表时为最高画质、默认音频。
-fn default_preference(probe: &Probe) -> Preference {
+/// 没让用户选轨时 HLS / DASH 的选轨：按给定的变体下标（没有时为探测默认选中的变体）与所属音频组的默认音轨
+/// （按身份）；来源本身是媒体播放列表时为最高画质、默认音频。
+fn default_preference(probe: &Probe, variant_index: Option<usize>) -> Preference {
     let Some(master) = &probe.master else {
         return Preference::default();
     };
-    let audio = match master.selected.audio.as_slice() {
-        [] => Renditions::Default,
-        [audio] => Renditions::These(vec![audio.choice()]),
-        _ => unreachable!("来源默认最多选中一条独立音轨"),
+    let variant = variant_index
+        .and_then(|index| master.variants.get(index))
+        .unwrap_or(&master.selected.variant);
+    let audio = if variant.index == master.selected.variant.index {
+        match master.selected.audio.as_slice() {
+            [] => Renditions::Default,
+            [audio] => Renditions::These(vec![audio.choice()]),
+            _ => unreachable!("来源默认最多选中一条独立音轨"),
+        }
+    } else if let Some(group) = variant.audio_group.as_deref() {
+        let in_group = || {
+            master
+                .audio
+                .iter()
+                .filter(|audio| audio.group == group && !audio.alternate)
+        };
+        let picked = in_group()
+            .find(|audio| audio.default)
+            .or_else(|| in_group().next());
+        match picked {
+            Some(audio) if audio.separate => Renditions::These(vec![audio.choice()]),
+            _ => Renditions::Default,
+        }
+    } else {
+        Renditions::Default
     };
     Preference {
-        variant: master.selected.variant.choice(),
+        variant: variant.choice(),
         audio,
         ..Preference::default()
     }
@@ -574,6 +601,7 @@ fn hls_draft(
     probe: &Probe,
     preference: Preference,
     output: OutputKind,
+    audio_only: bool,
     folder: PathBuf,
     origin: Option<&Origin>,
 ) -> Draft {
@@ -593,12 +621,15 @@ fn hls_draft(
             preference,
             output,
             live: probe.live,
+            audio_only,
         },
     }
 }
 
-/// 认出 HLS（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：有两档以上时停下选画质，设置了开始前确认时停下
-/// 确认，否则照来源默认的选轨定下，存成 MP4。
+/// 认出 HLS / DASH（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：
+/// - 设了画质上限且所有标明分辨率的视频候选均超限时，强制停在 [`Offer::Quality`] 等待用户改选（不自动退选最低档）；
+/// - 设了画质上限且存在合规档位、未开开始前确认时，按画质取向自动选定具体变体身份直接开始；
+/// - 未设上限时，两档以上停在 [`Offer::Quality`]（默认预选按取向排出的最优档），单档按开始前确认决定停下或直接开始。
 pub(super) fn hls_next(
     task: &Task,
     probe: Box<Probe>,
@@ -606,22 +637,53 @@ pub(super) fn hls_next(
     folder: PathBuf,
     settings: &Settings,
 ) -> Next {
+    let matched = probe.master.as_ref().map(|master| {
+        crate::preference::match_playlist(master, settings.max_height, settings.web_preference)
+    });
+    match matched {
+        Some(crate::preference::PlaylistMatch::Exceeded(limit)) => {
+            return Next::ask(Asked {
+                origin,
+                ..Asked::plain(Offer::Quality {
+                    probe,
+                    exceeded_limit: Some(limit),
+                })
+            });
+        }
+        Some(crate::preference::PlaylistMatch::Within(index)) if !settings.confirm_before_start => {
+            let preference = default_preference(&probe, Some(index));
+            return Next::Settle(Box::new(hls_draft(
+                task,
+                &probe,
+                preference,
+                OutputKind::Mp4,
+                false,
+                folder,
+                origin.as_ref(),
+            )));
+        }
+        _ => {}
+    }
     let several = probe
         .master
         .as_ref()
         .is_some_and(|master| master.variants.len() >= 2);
     let offer = if several {
-        Offer::Quality(probe)
+        Offer::Quality {
+            probe,
+            exceeded_limit: None,
+        }
     } else if settings.confirm_before_start {
         Offer::Confirm(Recognized::Hls(probe))
     } else {
-        let preference = default_preference(&probe);
+        let preference = default_preference(&probe, None);
         let folder = categorized(task, folder, settings, crate::Category::Video);
         return Next::Settle(Box::new(hls_draft(
             task,
             &probe,
             preference,
             OutputKind::Mp4,
+            false,
             folder,
             origin.as_ref(),
         )));
@@ -1360,6 +1422,7 @@ impl Shared {
             failure
         };
         let mut source = Source::new(task.spec.url.clone());
+        source.preference = crate::preference::probe_preference(&settings);
         source.http.headers.clone_from(&task.spec.headers);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
@@ -1626,20 +1689,35 @@ impl Shared {
                 .await;
         }
         self.rename(flow, &task, &resolved.media.title)?;
-        Ok(
-            if resolved.choices.len() == 1 && !settings.confirm_before_start {
-                let option = &resolved.choices[0];
-                let cat = if option.video.is_none() && option.audio.is_some() {
-                    crate::Category::Audio
-                } else {
-                    crate::Category::Video
-                };
-                let folder = categorized(&task, folder, settings, cat);
-                Next::Settle(Box::new(web_draft(&task, &resolved, 0, folder)))
+        // 仅有 1 档混流视频及由其合成的无损音频提取项时，未开开始前确认也视为单档直接开始
+        let single_video_only = resolved.choices.len() == 1
+            || (resolved.choices.len() == 2
+                && resolved.choices[0].video.is_some()
+                && resolved.choices[1].video.is_none()
+                && resolved.choices[1]
+                    .audio
+                    .as_ref()
+                    .is_some_and(|key| key.video.maybe()));
+        let auto_pick = resolved.exceeded_limit.is_none()
+            && !settings.confirm_before_start
+            && (single_video_only || settings.max_height.is_some());
+        Ok(if auto_pick {
+            let option = &resolved.choices[resolved.preferred];
+            let cat = if option.video.is_none() && option.audio.is_some() {
+                crate::Category::Audio
             } else {
-                Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
-            },
-        )
+                crate::Category::Video
+            };
+            let folder = categorized(&task, folder, settings, cat);
+            Next::Settle(Box::new(web_draft(
+                &task,
+                &resolved,
+                resolved.preferred,
+                folder,
+            )))
+        } else {
+            Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
+        })
     }
 
     /// 处理插件 `resolve` 返回的 `redirect`（仅放行 `http`、`https`、`magnet`，其余按插件故障报错）：
@@ -1716,6 +1794,7 @@ impl Shared {
         });
         self.step(flow, Step::Identifying);
         let mut source = Source::new(target.clone());
+        source.preference = crate::preference::probe_preference(settings);
         source.http.headers.clone_from(&merged);
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
@@ -1768,6 +1847,7 @@ impl Shared {
         );
         self.step(flow, Step::Probing);
         let mut source = Source::new(url.clone());
+        source.preference = crate::preference::probe_preference(settings);
         source.http.headers.clone_from(&headers);
         source.http.proxy = settings.proxy.clone();
         let probe = self
@@ -2026,10 +2106,11 @@ fn entry_for(
         }
         (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
         (
-            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
+            Offer::Quality { probe, .. } | Offer::Confirm(Recognized::Hls(probe)),
             Answer::Hls {
                 preference,
                 output,
+                audio_only,
                 folder,
             },
         ) => {
@@ -2037,7 +2118,15 @@ fn entry_for(
             if !offered(probe, &preference) {
                 return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
             }
-            hls_draft(task, probe, preference, output, folder, origin)
+            if audio_only {
+                if output != OutputKind::Mp4 {
+                    return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
+                }
+                if preference.audio == Renditions::None {
+                    return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
+                }
+            }
+            hls_draft(task, probe, preference, output, audio_only, folder, origin)
         }
         (Offer::Streams(options), Answer::Stream(index)) => {
             let picked = options

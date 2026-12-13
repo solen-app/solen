@@ -45,7 +45,17 @@ const MIGRATIONS: [Migration; 15] = [
     rebuild_with_pending,
     localize_tasks_and_settings,
     rebuild_with_queue_and_files,
+    add_audio_only_and_max_height,
 ];
+
+/// 第 16 版：新增画质短边上限（NULL 不限）与 HLS / DASH 任务只要音频标记（旧任务默认 0）。
+fn add_audio_only_and_max_height(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN max_height INTEGER CHECK (max_height IS NULL OR max_height > 0);
+         ALTER TABLE task ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0 CHECK (audio_only IN (0, 1));",
+    )?;
+    Ok(())
+}
 
 /// 队列序号相邻两项之间的默认步长，便于插空重排。
 const QUEUE_STEP: i64 = 1024;
@@ -1273,7 +1283,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
-                       renamed_from, sha256, md5, expected_checksum";
+                       renamed_from, sha256, md5, expected_checksum, audio_only";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1585,6 +1595,7 @@ struct Columns<'a> {
     mp4: Option<String>,
     hls: Option<String>,
     live: Option<bool>,
+    audio_only: bool,
     file_path: Option<String>,
     file_length: Option<i64>,
     file_accepts_ranges: Option<bool>,
@@ -1633,6 +1644,7 @@ impl<'a> Columns<'a> {
             mp4: None,
             hls: None,
             live: None,
+            audio_only: false,
             file_path: None,
             file_length: None,
             file_accepts_ranges: None,
@@ -1662,12 +1674,16 @@ impl<'a> Columns<'a> {
         match &spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务由 insert_pending 建，不经这里"),
             Kind::Hls(hls) => {
+                if hls.audio_only && !matches!(hls.output, OutputSpec::Mp4(_)) {
+                    return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
+                }
                 let (kind, mp4, local) = output_columns(&hls.output)?;
                 columns.preference = Some(to_json(&hls.preference));
                 columns.output_kind = Some(kind);
                 columns.mp4 = mp4;
                 columns.hls = local;
                 columns.live = Some(hls.live);
+                columns.audio_only = hls.audio_only;
             }
             Kind::File(file) => {
                 columns.file_path = Some(named_utf8(&file.path)?);
@@ -1887,7 +1903,7 @@ pub fn settle_with(
                          status = ?38, error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
                          pending_torrent = NULL,
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
-                         overwrite = ?40, renamed_from = ?41
+                         overwrite = ?40, renamed_from = ?41, audio_only = ?42
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -1931,6 +1947,7 @@ pub fn settle_with(
             fallback_pos,
             options.overwrite,
             options.renamed_from,
+            columns.audio_only,
         ],
     )?;
     if settled == 0 {
@@ -2841,6 +2858,7 @@ struct Row {
     sha256: Option<String>,
     md5: Option<String>,
     expected_checksum: Option<String>,
+    audio_only: bool,
 }
 
 impl Row {
@@ -2904,6 +2922,7 @@ impl Row {
             sha256: row.get(55)?,
             md5: row.get(56)?,
             expected_checksum: row.get(57)?,
+            audio_only: row.get(58)?,
         })
     }
 
@@ -2995,6 +3014,9 @@ impl Row {
             (_, None) => None,
             (_, Some(_)) => return Err(corrupt("保存目录")),
         };
+        if self.kind != "hls" && self.audio_only {
+            return Err(corrupt("仅音频标记"));
+        }
         let kind = match (
             self.kind.as_str(),
             self.preference,
@@ -3012,10 +3034,14 @@ impl Row {
                     serde_json::from_str(&preference).map_err(|_| corrupt("选轨偏好"))?;
                 let output = output_spec(&output_kind, self.mp4_path, self.hls_path)
                     .ok_or_else(|| corrupt("输出"))?;
+                if self.audio_only && !matches!(output, OutputSpec::Mp4(_)) {
+                    return Err(corrupt("仅音频输出"));
+                }
                 Kind::Hls(HlsSpec {
                     preference,
                     output,
                     live,
+                    audio_only: self.audio_only,
                 })
             }
             ("file", None, None, None, Some(path), Some(accepts_ranges), None, None)
@@ -3285,6 +3311,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         String,
         String,
         String,
+        Option<u32>,
     );
     let (
         folder,
@@ -3308,11 +3335,12 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         categories,
         on_duplicate,
         checksum,
+        max_height,
     ): Columns = tx.query_row(
             "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                     torrent_proxy, web_preference, confirm_before_start, web_pages, control_enabled,
                     control_port, language, max_concurrent, download_limit, categorize, categories,
-                    on_duplicate, checksum
+                    on_duplicate, checksum, max_height
              FROM settings WHERE id = 1",
             [],
             |row| {
@@ -3338,6 +3366,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                     row.get(18)?,
                     row.get(19)?,
                     row.get(20)?,
+                    row.get(21)?,
                 ))
             },
         )?;
@@ -3370,6 +3399,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         Seeding::Off
     };
     let upload_limit = positive(upload, "上传限速")?;
+    let max_height = positive(max_height, "画质上限")?;
     let folder = folder
         .map(PathBuf::from)
         .map(|folder| {
@@ -3399,6 +3429,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
             "quality" => crate::web::Preference::Quality,
             _ => return Err(Error::Corrupt("设置里的画质取向".to_owned())),
         },
+        max_height,
         confirm_before_start,
         web_pages,
         control_enabled,
@@ -3531,6 +3562,15 @@ pub fn set_confirm_before_start(tx: &Transaction<'_>, confirm: bool) -> Result<(
     tx.execute(
         "UPDATE settings SET confirm_before_start = ?1 WHERE id = 1",
         params![confirm],
+    )?;
+    Ok(())
+}
+
+/// 记下画质短边上限（像素，None 为不限）。
+pub fn set_max_height(tx: &Transaction<'_>, max_height: Option<NonZeroU32>) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET max_height = ?1 WHERE id = 1",
+        params![max_height.map(NonZeroU32::get)],
     )?;
     Ok(())
 }
@@ -3851,6 +3891,7 @@ mod tests {
                 preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                 output,
                 live: true,
+                audio_only: false,
             }),
         }
     }
@@ -5849,5 +5890,98 @@ mod tests {
         ] {
             assert!(tx.execute(bad_sql, []).is_err(), "{bad_sql}");
         }
+    }
+
+    /// 第 14 版升到第 15 版后原有任务保留且 `audio_only = false`、`max_height = None`；
+    /// 新字段往返一致，非法值被 CHECK 或读取校验拒绝。
+    #[test]
+    fn v14_upgrades_with_audio_only_and_max_height_defaults_and_checks() {
+        let dir = scratch("v14-upgrade");
+        let path = dir.join("tasks.sqlite");
+        let existing_hls = spec(OutputSpec::Mp4(m("旧任务.mp4")));
+        let existing_file = file_spec(m("旧文件.zip"));
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let tx = conn.transaction().unwrap();
+            for migration in &MIGRATIONS[..14] {
+                migration(&tx).unwrap();
+            }
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, preference, output_kind, mp4_path, live, work_dir,
+                                   status, created_at)
+                 VALUES ('hls', ?1, ?2, ?3, ?4, 'mp4', ?5, 1, ?6, 'paused', 10)",
+                params![
+                    existing_hls.title,
+                    existing_hls.url.as_str(),
+                    to_json(&existing_hls.headers),
+                    to_json(&existing_hls.hls().unwrap().preference),
+                    text("旧任务.mp4"),
+                    text("旧任务.hsdl"),
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, file_path, file_accepts_ranges, status, created_at)
+                 VALUES ('file', ?1, ?2, '[]', ?3, 1, 'paused', 11)",
+                params![
+                    existing_file.title,
+                    existing_file.url.as_str(),
+                    text("旧文件.zip"),
+                ],
+            )
+            .unwrap();
+            tx.pragma_update(None, "user_version", 14).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        assert_eq!(settings(&tx).unwrap().max_height, None);
+        let tasks = list(&tx).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].spec, existing_hls);
+        assert!(!tasks[0].spec.hls().unwrap().audio_only);
+        assert_eq!(tasks[1].spec.title, existing_file.title);
+
+        let limit = std::num::NonZeroU32::new(720);
+        set_max_height(&tx, limit).unwrap();
+        assert_eq!(settings(&tx).unwrap().max_height, limit);
+        set_max_height(&tx, None).unwrap();
+        assert_eq!(settings(&tx).unwrap().max_height, None);
+        assert!(
+            tx.execute("UPDATE settings SET max_height = 0", [])
+                .is_err()
+        );
+
+        let mut audio_spec = spec(OutputSpec::Mp4(m("原音轨.m4a")));
+        if let Kind::Hls(hls) = &mut audio_spec.kind {
+            hls.audio_only = true;
+            hls.live = false;
+        }
+        let audio_id = insert(&tx, &audio_spec, Some(&m("原音轨.hsdl")), None, 12).unwrap();
+        let loaded = get(&tx, audio_id).unwrap().unwrap();
+        assert_eq!(loaded.spec, audio_spec);
+        assert!(loaded.spec.hls().unwrap().audio_only);
+
+        // 非 HLS 任务或非 MP4 输出带 audio_only = 1 时由读取校验拦截
+        tx.execute(
+            "UPDATE task SET audio_only = 1 WHERE id = ?1",
+            params![tasks[1].id.0],
+        )
+        .unwrap();
+        assert!(matches!(get(&tx, tasks[1].id), Err(Error::Corrupt(_))));
+        tx.execute(
+            "UPDATE task SET audio_only = 0 WHERE id = ?1",
+            params![tasks[1].id.0],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE task SET output_kind = 'hls', mp4_path = NULL, hls_path = ?1 WHERE id = ?2",
+            params![text("原音轨"), audio_id.0],
+        )
+        .unwrap();
+        assert!(matches!(get(&tx, audio_id), Err(Error::Corrupt(_))));
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

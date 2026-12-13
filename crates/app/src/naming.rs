@@ -19,16 +19,23 @@ pub fn path_key(path: &str) -> String {
         .into_owned()
 }
 
-/// 地址路径里不足以当名字、要取上一级目录名的末段（不分大小写，已去掉 `.m3u8`）。
-const GENERIC: [&str; 5] = ["index", "master", "playlist", "prog_index", "main"];
+/// 地址路径里不足以当名字、要取上一级目录名的末段（不分大小写，已去掉 `.m3u8` / `.mpd`）。
+const GENERIC: [&str; 6] = [
+    "index",
+    "master",
+    "playlist",
+    "prog_index",
+    "main",
+    "manifest",
+];
 
 /// 主名最多多少字节：常见文件系统的文件名上限是 255 字节，给编号（` 99999`）与最长的后缀（文件任务的任务目录
 /// `.<扩展名，至多 16 字节>.hsdl`，22 字节）留出余量。
 const STEM_LIMIT: usize = 200;
 
-/// 列表与文件名用的标题：地址路径的最后一段（百分号解码、去掉 `.m3u8`）；是 index、master 之类的通用名时取上一级
-/// 目录名；整理成文件主名（不能出现在文件名里的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，截到 200 字节），
-/// 什么都不剩时用主机名。
+/// 列表与文件名用的标题：地址路径的最后一段（百分号解码、去掉 `.m3u8` / `.mpd`）；是 index、master、manifest 之
+/// 类的通用名时取上一级目录名；整理成文件主名（不能出现在文件名里的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，
+/// 截到 200 字节），什么都不剩时用主机名。
 pub fn title_of(url: &Url) -> String {
     let segments: Vec<String> = url
         .path_segments()
@@ -41,10 +48,12 @@ pub fn title_of(url: &Url) -> String {
         .unwrap_or_default();
     let stem = |s: &str| {
         let lower = s.to_ascii_lowercase();
-        match lower.strip_suffix(".m3u8") {
-            Some(_) => s[..s.len() - ".m3u8".len()].to_owned(),
-            None => s.to_owned(),
+        for suffix in [".m3u8", ".mpd"] {
+            if lower.ends_with(suffix) {
+                return s[..s.len() - suffix.len()].to_owned();
+            }
         }
+        s.to_owned()
     };
     let last = segments.last().map(|s| stem(s)).unwrap_or_default();
     let name = if GENERIC.contains(&last.to_ascii_lowercase().as_str()) && segments.len() >= 2 {
@@ -300,21 +309,30 @@ fn free_stem(
 }
 
 /// 在 `folder` 里给标题 `title` 选主名并拼出输出，返回主名与输出：主名为 `title`，被占用时依次加 ` 2`、` 3`……。
-/// 主名下的 MP4、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储里已有
-/// 任务的输出与任务目录）里，都算占用；这样新任务不会与已有任务共用任务目录，即使那个任务还没在磁盘上留下任何东西。
+/// 主名下的 MP4 / M4A、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储
+/// 里已有任务的输出与任务目录）里，都算占用；这样新任务不会与已有任务共用任务目录，即使那个任务还没在磁盘上留下任何东西。
+/// `audio_only` 为真时只输出无损提取的 `.m4a` 文件（`OutputKind` 须为 `OutputKind::Mp4`）。
 pub fn output_for(
     folder: &Path,
     title: &str,
     kind: OutputKind,
+    audio_only: bool,
     taken: &HashSet<String>,
 ) -> Result<(String, OutputSpec), Error> {
     let stem = free_stem(folder, title, taken, |stem| {
         vec![
             format!("{stem}.mp4"),
+            format!("{stem}.m4a"),
             stem.to_owned(),
             format!("{stem}.hsdl"),
         ]
     })?;
+    if audio_only {
+        return Ok((
+            stem.clone(),
+            OutputSpec::Mp4(folder.join(format!("{stem}.m4a"))),
+        ));
+    }
     let mp4 = folder.join(format!("{stem}.mp4"));
     let hls = folder.join(&stem);
     let output = match kind {
@@ -676,13 +694,17 @@ mod tests {
         std::fs::create_dir_all(dir.join("talk 2.hsdl")).unwrap();
         let none = HashSet::new();
         assert_eq!(
-            output_for(&dir, "talk", OutputKind::Mp4, &none).unwrap(),
+            output_for(&dir, "talk", OutputKind::Mp4, false, &none).unwrap(),
             ("talk".to_owned(), OutputSpec::Mp4(dir.join("talk.mp4")))
+        );
+        assert_eq!(
+            output_for(&dir, "talk", OutputKind::Mp4, true, &none).unwrap(),
+            ("talk".to_owned(), OutputSpec::Mp4(dir.join("talk.m4a")))
         );
         // 存储里的路径与这次的只差大小写，也算占用（Unicode 写法见 path_keys_ignore_case_and_unicode_forms）
         let taken = HashSet::from([path_key(&dir.join("TALK.hsdl").to_string_lossy())]);
         assert_eq!(
-            output_for(&dir, "talk", OutputKind::Both, &taken).unwrap(),
+            output_for(&dir, "talk", OutputKind::Both, false, &taken).unwrap(),
             (
                 "talk 3".to_owned(),
                 OutputSpec::Both {
@@ -693,9 +715,11 @@ mod tests {
         );
         std::fs::write(dir.join("talk.mp4"), b"").unwrap();
         assert_eq!(
-            output_for(&dir, "talk", OutputKind::Hls, &none).unwrap(),
+            output_for(&dir, "talk", OutputKind::Hls, false, &none).unwrap(),
             ("talk 3".to_owned(), OutputSpec::Hls(dir.join("talk 3")))
         );
+        assert_eq!(title("https://a.example/movie/manifest.mpd"), "movie");
+        assert_eq!(title("https://a.example/clip.MPD"), "clip");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

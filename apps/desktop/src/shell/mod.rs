@@ -898,8 +898,9 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
         .map_err(|error| error.to_string())
 }
 
-/// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 m3u8 链接（路径以 `.m3u8` 结尾的 http(s)
-/// 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。其余普通网址不提示。
+/// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 HLS / DASH 链接（路径以 `.m3u8` 或
+/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。
+/// 其余普通网址不提示。
 fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
     let text = text.trim();
     if curl::is_command(text) {
@@ -911,7 +912,10 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
     let url = Url::parse(text).ok()?;
     let taken = match url.scheme() {
         "magnet" => url.query_pairs().any(|(name, _)| name == "xt"),
-        "http" | "https" => url.path().to_ascii_lowercase().ends_with(".m3u8") || claimed(&url),
+        "http" | "https" => {
+            let path = url.path().to_ascii_lowercase();
+            path.ends_with(".m3u8") || path.ends_with(".mpd") || claimed(&url)
+        }
         _ => false,
     };
     taken.then_some(url)
@@ -1028,6 +1032,8 @@ mod tests {
         let none = |_: &Url| false;
         let only_video = |url: &Url| url.host_str() == Some("video.example");
         assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
+        assert!(clipboard_link("https://a.example/v/manifest.mpd?t=1", none).is_some());
+        assert!(clipboard_link("https://a.example/v/STREAM.MPD", none).is_some());
         assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
         assert!(
             clipboard_link(

@@ -119,7 +119,7 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
 /// 一条流右侧的格式标签（如 `HLS`、`MP4`、`WebM`）。
 fn stream_tag(stream: &StreamOption) -> Option<String> {
     match &stream.probed {
-        Ok(StreamMedia::Hls(_)) => Some("HLS".to_owned()),
+        Ok(StreamMedia::Hls(_)) => Some(format::stream_kind(&stream.url).to_owned()),
         Ok(StreamMedia::File(info)) => Some(file_format_tag(info)),
         Err(_) => guess_url_tag(&stream.url).map(str::to_owned),
     }
@@ -160,6 +160,7 @@ fn ext_tag(name: &str) -> Option<&'static str> {
     let (_, ext) = name.rsplit_once('.')?;
     match ext.to_ascii_lowercase().as_str() {
         "m3u8" => Some("HLS"),
+        "mpd" => Some("DASH"),
         "mp4" => Some("MP4"),
         "webm" => Some("WebM"),
         "mov" => Some("MOV"),

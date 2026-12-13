@@ -23,6 +23,7 @@ pub enum Setting {
     CheckUpdates(bool),
     TorrentProxy(Option<Url>),
     WebPreference(Preference),
+    MaxHeight(Option<NonZeroU32>),
     ConfirmBeforeStart(bool),
     WebPages(u8),
     ControlEnabled(bool),
@@ -69,6 +70,7 @@ impl Setting {
             Setting::CheckUpdates(check) => store::set_check_updates(tx, *check),
             Setting::TorrentProxy(proxy) => store::set_torrent_proxy(tx, proxy.as_ref()),
             Setting::WebPreference(preference) => store::set_web_preference(tx, *preference),
+            Setting::MaxHeight(max_height) => store::set_max_height(tx, *max_height),
             Setting::ConfirmBeforeStart(confirm) => store::set_confirm_before_start(tx, *confirm),
             Setting::WebPages(pages) => store::set_web_pages(tx, *pages),
             Setting::ControlEnabled(enabled) => store::set_control_enabled(tx, *enabled),
@@ -124,6 +126,7 @@ impl Shared {
                 | Setting::Language(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebPreference(_)
+                | Setting::MaxHeight(_)
                 | Setting::ConfirmBeforeStart(_)
                 | Setting::WebPages(_)
                 | Setting::ControlEnabled(_)
@@ -195,9 +198,14 @@ impl Handle {
         self.configure(vec![Setting::TorrentProxy(proxy)])
     }
 
-    /// 记下网页视频的画质取向：之后的解析照它挑画质选项。
+    /// 记下画质取向：之后的直链流媒体探测与网页视频解析照它排序与选择。
     pub fn set_web_preference(&self, preference: Preference) -> Result<(), Error> {
         self.configure(vec![Setting::WebPreference(preference)])
+    }
+
+    /// 记下画质短边上限（像素，None 为不限）：所有候选都超限时该条停下等待改选，其余条目继续。
+    pub fn set_max_height(&self, max_height: Option<NonZeroU32>) -> Result<(), Error> {
+        self.configure(vec![Setting::MaxHeight(max_height)])
     }
 
     /// 记下没有要选的任务开始前要不要先停下确认（见 [`Settings::confirm_before_start`]）：之后开始的准备照它。

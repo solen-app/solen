@@ -686,10 +686,11 @@ impl Watch<'_> {
         let cookies = self.session.page.cookies(&stream.url);
         let engine = self.shared.engine.clone();
         let proxy = self.settings.proxy.clone();
+        let preference = crate::preference::probe_preference(self.settings);
         let own = self.task.spec.headers.clone();
         self.probing = Some(Box::pin(async move {
             let cookies = within_cookie_timeout(cookies).await;
-            check(&engine, proxy, &stream, cookies, &own).await
+            check(&engine, proxy, preference, &stream, cookies, &own).await
         }));
     }
 

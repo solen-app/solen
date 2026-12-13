@@ -77,7 +77,10 @@ pub struct Chip {
 /// 等用户选的任务 `row` 对可选项 `offer`、选择为 `picks` 时的舞台。
 pub(super) fn scene(row: &Row, offer: &Offer, picks: &Picks, around: &Around<'_>) -> Scene {
     match offer {
-        Offer::Quality(probe) => choose_quality::hls(row, probe, picks, around),
+        Offer::Quality {
+            probe,
+            exceeded_limit,
+        } => choose_quality::hls(row, probe, *exceeded_limit, picks, around),
         Offer::WebQuality(resolved) => choose_quality::web(row, resolved, picks, around),
         // 登录了 PikPak 时，来源是磁力链接的才能交给云离线
         Offer::Files { info, pikpak } => {

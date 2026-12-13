@@ -419,6 +419,7 @@ fn settings_change_together_or_not_at_all() {
             json!({ "theme": "blood-moon", "torrentProxy": "socks5://" }),
             json!({ "theme": "blood-moon", "proxy": "不是地址" }),
             json!({ "theme": "blood-moon", "webPages": 9 }),
+            json!({ "theme": "blood-moon", "maxHeight": 0 }),
         ] {
             client.call("settings.set", wrong).await.unwrap_err();
         }
@@ -426,14 +427,100 @@ fn settings_change_together_or_not_at_all() {
             client.call("settings.get", json!({})).await.unwrap(),
             before
         );
-        let right = json!({ "theme": "blood-moon", "webPages": 1, "language":"zh-Hant" });
+        assert_eq!(before["maxHeight"], Value::Null);
+        let right =
+            json!({ "theme": "blood-moon", "webPages": 1, "language":"zh-Hant", "maxHeight": 720 });
         client.call("settings.set", right).await.unwrap();
         let saved = client.call("settings.get", json!({})).await.unwrap();
         assert_eq!(saved["language"], "zh-Hant");
         assert_eq!(saved["effectiveLanguage"], "zh-Hant");
+        assert_eq!(saved["maxHeight"], 720);
         // 一起改只报一次
         let changed = |(method, _): &&(String, Value)| method == "settings.changed";
         assert_eq!(client.notices.iter().filter(changed).count(), 1);
+        client
+            .call("settings.set", json!({ "maxHeight": null }))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.call("settings.get", json!({})).await.unwrap()["maxHeight"],
+            Value::Null
+        );
+    });
+}
+
+#[test]
+fn quality_limit_and_audio_only_work_over_ws() {
+    const MASTER: &str = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080\nindex.m3u8?hd\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160\nindex.m3u8?uhd\n";
+    const PLAYLIST: &str =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let segment = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
+    )
+    .unwrap();
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let playlist = |text: &'static str| {
+            axum::routing::get(move || async move {
+                ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], text).into_response()
+            })
+        };
+        let router = axum::Router::new()
+            .route("/master.m3u8", playlist(MASTER))
+            .route("/index.m3u8", playlist(PLAYLIST))
+            .route("/seg0.ts", axum::routing::get(async move || segment));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut client = rig.client().await;
+        client
+            .call("settings.set", json!({ "maxHeight": 720 }))
+            .await
+            .unwrap();
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{address}/master.m3u8") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let asked = client
+            .until(|method, params| method == "task.stage" && params["stage"]["kind"] == "asking")
+            .await;
+        assert_eq!(asked["stage"]["offer"]["kind"], "quality");
+        assert_eq!(asked["stage"]["offer"]["exceededLimit"], 720);
+        assert!(asked["stage"]["offer"]["hls"]["selectedVariant"].is_u64());
+
+        // 只要音频禁止搭配本地 HLS 输出
+        assert_eq!(
+            client
+                .call(
+                    "tasks.choose",
+                    json!({ "id": id, "answer": { "kind": "hls", "output": "hls", "audioOnly": true } })
+                )
+                .await,
+            Err("invalid-input".to_owned())
+        );
+        // 省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        client
+            .call(
+                "tasks.choose",
+                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true } }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, params| method == "task.ended" && params["status"]["kind"] == "done")
+            .await;
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(got["task"]["audioOnly"], true);
+        let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert_eq!(output.extension().and_then(|e| e.to_str()), Some("m4a"));
+        assert!(output.is_file());
     });
 }
 

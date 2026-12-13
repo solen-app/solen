@@ -539,11 +539,12 @@ fn several_streams_stop_for_a_choice() {
     rig.service.choose(id, Answer::Stream(2)).unwrap();
     rig.status(id, &Status::Waiting(Ask::Quality));
     rig.wait("画质的可选项", |rig| {
-        matches!(rig.model.offer(id), Some(Offer::Quality(_)))
+        matches!(rig.model.offer(id), Some(Offer::Quality { .. }))
     });
     let answer = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        audio_only: false,
         folder: rig.folder.clone(),
     };
     rig.service.choose(id, answer).unwrap();

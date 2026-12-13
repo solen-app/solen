@@ -434,7 +434,7 @@ fn a_proxy_given_only_by_its_port_is_identified() {
 fn an_hls_stream_downloads_and_plays() {
     let mut rig = Rig::new("hls");
     let (id, offer) = rig.offer(HLS);
-    let Offer::Quality(probe) = offer else {
+    let Offer::Quality { probe, .. } = offer else {
         panic!("应停下选画质：{offer:?}");
     };
     let master = probe.master.as_ref().expect("是主播放列表");
@@ -449,6 +449,7 @@ fn an_hls_stream_downloads_and_plays() {
             ..TrackPreference::default()
         },
         output: OutputKind::Mp4,
+        audio_only: false,
         folder: rig.out(),
     };
     rig.service.choose(id, answer).unwrap();

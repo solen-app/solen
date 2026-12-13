@@ -244,9 +244,15 @@ impl FailureKind {
                     HttpErrorKind::Status(code) => FailureKind::Status(code),
                     _ => FailureKind::Stalled,
                 },
-                StallReason::RefreshFailed(_)
+                StallReason::RefreshFailed(
+                    RefreshReason::Empty
+                    | RefreshReason::Truncated
+                    | RefreshReason::Syntax { .. }
+                    | RefreshReason::Mpd { .. }
+                    | RefreshReason::NotAPlaylist,
+                )
                 | StallReason::RefreshPending
-                | StallReason::Unrecordable(_)
+                | StallReason::Unrecordable(FetchFailure::Incomplete | FetchFailure::Rejected(_))
                 | StallReason::TrackStopped(_) => FailureKind::Stalled,
             },
             CoreError::Incomplete { .. } | CoreError::SystemProxy(_) => FailureKind::Network,
@@ -728,6 +734,41 @@ mod tests {
                 .message
                 .contains("用户名与密码")
         );
+    }
+
+    #[test]
+    fn dash_errors_and_refresh_reasons_are_classified() {
+        let mpd_url = Url::parse("https://a.example/live/manifest.mpd").unwrap();
+        assert_eq!(
+            FailureKind::of(&CoreError::Mpd {
+                url: Box::new(mpd_url.clone()),
+                line: 3,
+                what: "缺少 Period".to_owned(),
+            }),
+            FailureKind::Malformed
+        );
+        assert_eq!(
+            FailureKind::of(&CoreError::Unsupported(Unsupported::Dash {
+                url: Box::new(mpd_url.clone()),
+                line: 5,
+                what: hs_m3u8_core::DashFeature::MediaTypes(vec!["video/webm".to_owned()]),
+            })),
+            FailureKind::Unsupported
+        );
+        assert_eq!(
+            FailureKind::of(&CoreError::Unsupported(Unsupported::NoSegmentIndex(
+                Box::new(mpd_url)
+            ))),
+            FailureKind::Unsupported
+        );
+        let mpd_refresh = CoreError::LiveStalled {
+            track: 0,
+            cause: StallReason::RefreshFailed(RefreshReason::Mpd {
+                line: 1,
+                what: "标签未闭合".to_owned(),
+            }),
+        };
+        assert_eq!(FailureKind::of(&mpd_refresh), FailureKind::Stalled);
     }
 
     #[test]

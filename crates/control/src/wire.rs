@@ -86,6 +86,7 @@ pub fn task(task: &Task) -> Value {
         "active": millis(task.active),
         "segments": task.total,
         "writeOnly": task.write_only,
+        "audioOnly": task.spec.hls().is_some_and(|hls| hls.audio_only),
         "seeding": task.seeding,
         "queuePos": task.queue_pos,
         "speedLimit": task.speed_limit,
@@ -193,7 +194,14 @@ fn install(progress: InstallProgress) -> Value {
 /// 停下等用户时的可选项；`kind` 与 `tasks.choose` 的 `answer` 怎么对应见 README.md。
 fn offer(offer: &Offer) -> Value {
     match offer {
-        Offer::Quality(probe) => json!({ "kind": "quality", "hls": self::probe(probe) }),
+        Offer::Quality {
+            probe,
+            exceeded_limit,
+        } => json!({
+            "kind": "quality",
+            "hls": self::probe(probe),
+            "exceededLimit": exceeded_limit,
+        }),
         Offer::WebQuality(resolved) => json!({
             "kind": "web-quality",
             "title": resolved.media.title,
@@ -203,6 +211,8 @@ fn offer(offer: &Offer) -> Value {
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                 .map(millis),
             "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
+            "preferred": resolved.preferred,
+            "exceededLimit": resolved.exceeded_limit,
         }),
         Offer::Files { info, pikpak } => json!({
             "kind": "files",
@@ -329,9 +339,14 @@ fn probe(probe: &Probe) -> Value {
                     .collect::<Vec<_>>(),
             )
         });
+    let selected_variant = probe
+        .master
+        .as_ref()
+        .map(|master| master.selected.variant.index);
     json!({
         "live": probe.live,
         "duration": probe.tracks.first().map(|track| millis(track.duration)),
+        "selectedVariant": selected_variant,
         "variants": variants,
         "audio": audio,
     })
@@ -359,6 +374,7 @@ fn choice(choice: &Choice) -> Value {
         AudioCodec::Unknown => "unknown",
     });
     json!({
+        "width": choice.width,
         "height": choice.height,
         "fps": choice.fps,
         "video": video,
@@ -409,6 +425,7 @@ pub fn settings(settings: &Settings) -> Value {
             Preference::Compatible => "compatible",
             Preference::Quality => "quality",
         },
+        "maxHeight": settings.max_height,
         "confirmBeforeStart": settings.confirm_before_start,
         "webPages": settings.web_pages,
         "maxConcurrent": settings.max_concurrent,

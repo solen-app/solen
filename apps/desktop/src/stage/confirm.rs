@@ -33,14 +33,19 @@ pub(super) fn scene(
         }
         Recognized::Hls(probe) => {
             live = probe.live;
-            groups.push(outputs(picks.output));
+            groups.push(outputs(picks.output, picks.audio_only));
             let big = if probe.live {
                 Big::Phrase(tr!("直播", "直播", "Live").to_owned())
             } else {
                 Big::Phrase(format::clock(format::probe_duration(probe)))
             };
+            let is_dash = format::stream_kind(&row.task.spec.url) == "DASH";
             (
-                tr!("识别为 HLS", "識別為 HLS", "HLS detected"),
+                if is_dash {
+                    tr!("识别为 DASH", "識別為 DASH", "DASH detected")
+                } else {
+                    tr!("识别为 HLS", "識別為 HLS", "HLS detected")
+                },
                 big,
                 format::describe(probe).join(" · "),
             )

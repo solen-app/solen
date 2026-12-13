@@ -940,3 +940,33 @@ fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
     );
     assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
 }
+
+/// 网页视频从混流格式无损提取原音轨：仅保留音频流写出 `.m4a`，返回时长且无视频分辨率。
+#[test]
+fn single_muxed_web_format_extracts_audio_only_to_m4a() {
+    let dir = test_dir("web-audio-extract");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let folder = dir.join("out");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            None,
+            Some(key("0")),
+            Container::Mp4,
+            "m4a",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    let task = service.task(id).unwrap();
+    let finished = task.result.as_ref().unwrap();
+    assert!(finished.resolution.is_none());
+    assert!(finished.duration.is_some());
+    let out = folder.join("两路.m4a");
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(bytes.windows(4).any(|w| w == b"soun"));
+    assert!(!bytes.windows(4).any(|w| w == b"vide"));
+}

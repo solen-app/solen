@@ -54,8 +54,10 @@ pub struct Settings {
     /// BT 的节点连接、tracker 与 DHT 经的 SOCKS5 代理（`socks5://` 或 `socks5h://`，带端口，可带用户名与密码）；None
     /// 为直连。与 `proxy` 无关：那个只管 HTTP 的请求
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
-    /// 网页视频的画质选项按什么挑（见 [`crate::web::choices`]）
+    /// 网页视频与直链流媒体的画质取向（见 [`crate::web::choices`] 与 [`hs_m3u8_core::hls::VariantOrder`]）
     pub web_preference: crate::web::Preference,
+    /// 画质短边上限，像素（如 1080；竖屏视频按短边比）；None 为不限。所有候选都超过上限时该条停下等待改选
+    pub max_height: Option<NonZeroU32>,
     /// 没有要选的任务（单个文件、只有一档的 HLS、直播、单文件种子）开始前先停下确认（[`crate::Ask::Confirm`]）；为否
     /// 时它们粘贴后直接开始，存到建任务时给的保存目录
     pub confirm_before_start: bool,
@@ -114,6 +116,7 @@ impl Default for Settings {
             check_updates: true,
             torrent_proxy: None,
             web_preference: crate::web::Preference::Compatible,
+            max_height: None,
             confirm_before_start: false,
             web_pages: 2,
             control_enabled: false,

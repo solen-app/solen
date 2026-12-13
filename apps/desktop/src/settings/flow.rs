@@ -1,5 +1,7 @@
 //! 「下载」一组里管粘贴之后怎么走的几行：开始前先停下确认、内置网页同时开几个、画质怎么排。
 
+use std::num::NonZeroU32;
+
 use gpui_kit::{Context, Div, ParentElement as _, Styled as _, div, px};
 use solen_app::web::Preference;
 use solen_app::{Error, Service};
@@ -11,6 +13,7 @@ use crate::widgets::{self, Toward};
 pub(super) struct Flow {
     pub confirm: bool,
     pub preference: Preference,
+    pub max_height: Option<NonZeroU32>,
     /// 哪一行最近一次没存进去与原因
     pub error: Option<(Line, String)>,
 }
@@ -21,6 +24,7 @@ pub(super) enum Line {
     Confirm,
     Pages,
     Preference,
+    MaxHeight,
 }
 
 impl SettingsView {
@@ -154,13 +158,57 @@ impl SettingsView {
             )
         });
         row(
-            tr!("网页视频的画质", "網頁影片的畫質", "Web video quality"),
+            tr!("画质取向", "畫質取向", "Quality preference"),
             Some(tr!(
-                "兼容优先为 H.264 与 AAC，画质优先多为 AV1 或 VP9",
-                "相容優先為 H.264 與 AAC，畫質優先多為 AV1 或 VP9",
-                "Compatibility favors H.264 and AAC. Quality usually selects AV1 or VP9."
+                "适用于直链流媒体与网页视频；兼容优先为 H.264 与 AAC，画质优先多为 AV1 或 VP9",
+                "適用於直鏈串流與網頁影片；相容優先為 H.264 與 AAC，畫質優先多為 AV1 或 VP9",
+                "Applies to direct streams and web videos. Compatibility favors H.264 and AAC; Quality favors higher bitrate or AV1/VP9."
             )),
             self.flow_choices(Line::Preference, chips.into()),
+        )
+    }
+
+    pub(super) fn render_max_height(&self, cx: &mut Context<Self>) -> Div {
+        let presets: [(Option<u32>, &str); 7] = [
+            (None, tr!("不限", "不限", "No limit")),
+            (Some(2160), "2160p"),
+            (Some(1440), "1440p"),
+            (Some(1080), "1080p"),
+            (Some(720), "720p"),
+            (Some(480), "480p"),
+            (Some(360), "360p"),
+        ];
+        let chips = presets
+            .into_iter()
+            .map(|(height, label)| {
+                let value = height.and_then(NonZeroU32::new);
+                widgets::chip(
+                    (
+                        "max-height",
+                        usize::try_from(height.unwrap_or(0)).unwrap_or(0),
+                    ),
+                    label,
+                    self.flow.max_height == value,
+                    Toward::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        this.pick_flow(
+                            Line::MaxHeight,
+                            |service| service.set_max_height(value),
+                            |flow| flow.max_height = value,
+                            cx,
+                        )
+                    }),
+                )
+            })
+            .collect();
+        row(
+            tr!("画质上限", "畫質上限", "Quality limit"),
+            Some(tr!(
+                "按分辨率短边限制，所有候选均超过上限时停下等待改选",
+                "依解析度短邊限制，所有候選均超過上限時停下等待改選",
+                "Limits by shorter dimension. Tasks wait for manual selection when all options exceed the limit."
+            )),
+            self.flow_choices(Line::MaxHeight, chips),
         )
     }
 }

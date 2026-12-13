@@ -98,6 +98,11 @@ fn trouble(
     around: &Around<'_>,
 ) -> Trouble {
     let advice = match (&row.task.spec.kind, failure.kind) {
+        (Kind::Hls(hls), FailureKind::Mp4Unsupported) if hls.audio_only => Some(tr!(
+            "该音轨编码无法写入 M4A，请放弃或改选其他音轨",
+            "該音軌編碼無法寫入 M4A，請放棄或改選其他音軌",
+            "This audio codec cannot be saved as M4A. Discard the task or choose another track."
+        )),
         (Kind::Web(web), FailureKind::Mp4Unsupported) => match web.container {
             Container::Original => Some(tr!(
                 "放弃后重新粘贴网页，选择其他画质",
