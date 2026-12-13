@@ -10,11 +10,13 @@ mod components;
 mod confirm;
 mod disc;
 mod done;
+mod duplicate;
 mod files;
 mod live;
 mod page;
 mod picks;
 mod preparing;
+mod queued;
 mod record;
 mod running_cloud;
 mod running_file;
@@ -66,6 +68,10 @@ pub struct Scene {
     pub gaps: Option<Vec<f32>>,
     /// 等用户选时可点的：各档、文件或流，与下面几组选项
     pub choosing: Option<Choosing>,
+    /// 重名询问时的冲突详情（由舞台骨架渲染改名输入框）
+    pub duplicate: Option<solen_app::DuplicateOffer>,
+    /// 完成页是否显示单文件哈希与核对区域
+    pub show_checksum: bool,
     /// 操作一行，从左到右；主操作在最右
     pub acts: Vec<Act>,
 }
@@ -131,6 +137,8 @@ impl Scene {
             diagnose: false,
             gaps: None,
             choosing: None,
+            duplicate: None,
+            show_checksum: false,
             acts: Vec::new(),
         }
     }
@@ -152,6 +160,14 @@ pub struct Around<'a> {
     pub plugin_cookie_settings: bool,
     /// 设置里的做种条件；读不出设置时为 None
     pub seeding: Option<Seeding>,
+    /// 同时下载上限（1–10）
+    pub max_concurrent: u8,
+    /// 排队任务在队列里的位次（从 1 起）
+    pub queue_rank: Option<u32>,
+    /// 完成后是否启用了校验
+    pub checksum_enabled: bool,
+    /// 当前设置（用于按类型分目录计算默认保存位置）
+    pub settings: Option<&'a solen_app::Settings>,
 }
 
 /// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
@@ -159,12 +175,13 @@ pub struct Around<'a> {
 pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
     let mut scene = match &row.task.status {
         Status::Preparing => preparing::scene(row, around),
+        Status::Queued => queued::scene(row, around),
         Status::Waiting(_) => match offer(row) {
             Some(offer) => {
                 let picks = picks
                     .filter(|picks| picks.since == row.since)
                     .cloned()
-                    .unwrap_or_else(|| default_picks(row, offer));
+                    .unwrap_or_else(|| default_picks(row, offer, around.settings));
                 choose::scene(row, offer, &picks, around)
             }
             None => choose::stale(row),
@@ -230,22 +247,48 @@ pub fn offer(row: &Row) -> Option<&Offer> {
     }
 }
 
-/// 等用户的任务 `row` 对可选项 `offer` 的默认选择：存到建任务时给的保存目录。
-pub fn default_picks(row: &Row, offer: &Offer) -> Picks {
-    let folder = row
-        .task
-        .spec
-        .pending()
-        .expect("等用户的任务都还没定下")
-        .folder
-        .clone();
+/// 等用户的任务 `row` 对可选项 `offer` 的默认选择：开启按类型分目录且未显式指定目录时预填归入后的目录。
+pub fn default_picks(row: &Row, offer: &Offer, settings: Option<&solen_app::Settings>) -> Picks {
+    let pending = row.task.spec.pending().expect("等用户的任务都还没定下");
+    let mut folder = pending.folder.clone();
+    if pending.auto_categorize
+        && let Some(settings) = settings
+        && settings.categorize
+    {
+        let category = match offer {
+            Offer::Quality(_) | Offer::Confirm(solen_app::Recognized::Hls(_)) => {
+                Some(solen_app::Category::Video)
+            }
+            Offer::WebQuality(resolved) => Some(
+                if resolved.choices.first().is_some_and(|c| c.video.is_none()) {
+                    solen_app::Category::Audio
+                } else {
+                    solen_app::Category::Video
+                },
+            ),
+            Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
+                Some(solen_app::Category::Torrent)
+            }
+            Offer::Confirm(solen_app::Recognized::File(_)) => Some(
+                settings
+                    .categories
+                    .classify_file(row.task.spec.title.as_str()),
+            ),
+            _ => None,
+        };
+        if let Some(category) = category {
+            folder = settings.resolve_folder(&folder, pending.auto_categorize, category);
+        }
+    }
     Picks::new(offer, row.since, folder)
 }
 
 /// 日冕点亮到哪（0 到 1）。
 fn progress_of(mode: Mode) -> f32 {
     match mode {
-        Mode::Downloading { progress, .. } | Mode::Paused { progress } => progress,
+        Mode::Downloading { progress, .. }
+        | Mode::Paused { progress }
+        | Mode::Queued { progress } => progress,
         Mode::Recording { hour, .. } => hour,
         Mode::Failed { progress } => progress.unwrap_or(1.),
         Mode::Preparing => 0.,
@@ -277,6 +320,10 @@ mod testing {
             plugin_installable: false,
             plugin_cookie_settings: false,
             seeding: Some(Seeding::default()),
+            max_concurrent: solen_app::Settings::default().max_concurrent,
+            queue_rank: None,
+            checksum_enabled: true,
+            settings: None,
         }
     }
 

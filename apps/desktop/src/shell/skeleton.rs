@@ -7,6 +7,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -14,7 +15,7 @@ use gpui_kit::{
     Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle,
     canvas, div, point, px, uniform_list,
 };
-use solen_app::{Check, Status, TaskId};
+use solen_app::{Check, ChecksumMatch, Status, TaskId};
 use solen_scene::Mode;
 
 use super::Shell;
@@ -179,6 +180,8 @@ impl Shell {
             diagnose,
             gaps,
             choosing,
+            duplicate,
+            show_checksum,
             acts,
         } = scene;
         let id = row.task.id;
@@ -278,7 +281,45 @@ impl Shell {
         }
         if !stats.is_empty() {
             let columns = if layout.single { 2 } else { stats.len() };
-            content.push(widgets::stats(stats, columns).into_any_element());
+            content.push(
+                widgets::stats_with_limit(
+                    stats,
+                    columns,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_task_speed_popover(id, window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
+        }
+        if show_checksum {
+            content.push(self.checksum_section(row, cx).into_any_element());
+        }
+        if duplicate.is_some()
+            && let Some((_, _, input)) = self
+                .duplicate_input
+                .as_ref()
+                .filter(|(tid, _, _)| *tid == id)
+        {
+            content.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.5))
+                            .text_color(theme::ink_3())
+                            .child(tr!("新文件名", "新檔案名稱", "New file name")),
+                    )
+                    .child(
+                        widgets::input_frame()
+                            .flex_1()
+                            .child(Input::new(input).appearance(false)),
+                    )
+                    .into_any_element(),
+            );
         }
         if !notes.is_empty() {
             content.push(
@@ -781,6 +822,148 @@ impl Shell {
                         .children(extras),
                 )
             })
+    }
+
+    /// 完成页的单文件哈希与实时核对区域（稿 R1）。
+    fn checksum_section(&self, row: &Row, cx: &Context<Self>) -> Div {
+        let id = row.task.id;
+        if let Some((done, total)) = row.checksum_progress {
+            let pct = (done.min(total) * 100).checked_div(total).unwrap_or(0) as u32;
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_color(theme::ink_3())
+                        .child("SHA-256"),
+                )
+                .child(div().text_color(theme::ink_2()).child(tr_format!(
+                    "校验中 {pct}%",
+                    "驗證中 {pct}%",
+                    "Verifying {pct}%"
+                )));
+        }
+        let checksums = &row.task.checksums;
+        if checksums.is_empty() {
+            return div();
+        }
+        let verify_input = self
+            .checksum_input
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .map(|(_, input)| input.clone());
+        let typed = verify_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        let effective = if !typed.is_empty() {
+            typed.as_str()
+        } else {
+            row.task.expected_checksum.as_deref().unwrap_or("")
+        };
+        let verdict_el = match solen_app::compare_checksum(checksums, effective) {
+            ChecksumMatch::Empty => None,
+            ChecksumMatch::Matched(_) => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .text_color(theme::accent())
+                    .child(tr!("✓ 一致", "✓ 一致", "✓ Match")),
+            ),
+            ChecksumMatch::Mismatched(_) => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .text_color(theme::warn())
+                    .child(tr!("不一致", "不一致", "Mismatch")),
+            ),
+            ChecksumMatch::Pending(_) => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(tr!("未计算该算法", "未計算該演算法", "Not computed")),
+            ),
+            ChecksumMatch::Invalid => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "输入完整 SHA-256 或 MD5",
+                        "輸入完整 SHA-256 或 MD5",
+                        "Enter SHA-256 or MD5"
+                    )),
+            ),
+        };
+
+        let mut col = div().flex().flex_col().gap(px(8.));
+        if let Some(sha256) = &checksums.sha256 {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_color(theme::ink_3())
+                            .child("SHA-256"),
+                    )
+                    .child(
+                        widgets::mono(div())
+                            .text_color(theme::ink())
+                            .child(format::checksum_short(sha256)),
+                    )
+                    .child(widgets::copy_link("copy-sha256", sha256.clone()))
+                    .when_some(verify_input, |line, input| {
+                        line.child(div().w(px(16.)).flex_none())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme::ink_3())
+                                    .child(tr!("核对", "核對", "Verify")),
+                            )
+                            .child(
+                                widgets::input_frame()
+                                    .w(px(210.))
+                                    .h(px(30.))
+                                    .child(Input::new(&input).appearance(false)),
+                            )
+                            .children(verdict_el)
+                    }),
+            );
+        }
+        if let Some(md5) = &checksums.md5 {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_color(theme::ink_3())
+                            .child("MD5"),
+                    )
+                    .child(
+                        widgets::mono(div())
+                            .text_color(theme::ink())
+                            .child(format::checksum_short(md5)),
+                    )
+                    .child(widgets::copy_link("copy-md5", md5.clone())),
+            );
+        }
+        col
     }
 
     /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。

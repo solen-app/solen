@@ -96,6 +96,10 @@ pub enum Message {
     Added(String),
     Download(String),
     Renamed(String),
+    DuplicateRenamed(String),
+    Queued(u32),
+    ChecksumMatched(solen_app::ChecksumAlgorithm),
+    ChecksumMismatch(solen_app::ChecksumAlgorithm),
     NewSession(u32),
     Seeding,
     SeedSave(String),
@@ -321,6 +325,38 @@ impl Message {
                 "Download started · Saving as {name}"
             ),
             Self::Renamed(name) => tr_format!("保存为 {name}", "儲存為 {name}", "Saving as {name}"),
+            Self::DuplicateRenamed(name) => tr_format!(
+                "已有同名文件，保存为 {name}",
+                "已有同名檔案，儲存為 {name}",
+                "File existed · saved as {name}"
+            ),
+            Self::Queued(pos) => tr_format!(
+                "排队 · 第 {pos} 位",
+                "排隊 · 第 {pos} 位",
+                "Queued · #{pos}"
+            ),
+            Self::ChecksumMatched(algo) => {
+                let name = match algo {
+                    solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",
+                    solen_app::ChecksumAlgorithm::Md5 => "MD5",
+                };
+                tr_format!(
+                    "{name} 与期望值一致",
+                    "{name} 與期望值一致",
+                    "{name} matches expected value"
+                )
+            }
+            Self::ChecksumMismatch(algo) => {
+                let name = match algo {
+                    solen_app::ChecksumAlgorithm::Sha256 => "SHA-256",
+                    solen_app::ChecksumAlgorithm::Md5 => "MD5",
+                };
+                tr_format!(
+                    "{name} 与期望值不一致",
+                    "{name} 與期望值不一致",
+                    "{name} does not match expected value"
+                )
+            }
             Self::NewSession(session) => tr_format!(
                 "与来源衔接中断，开始会话 {session}",
                 "與來源銜接中斷，開始工作階段 {session}",

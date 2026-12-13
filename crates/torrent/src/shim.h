@@ -48,6 +48,8 @@ public:
 	void save_resume_data(rust::Str id) const;
 	std::uint16_t listen_port() const;
 	void set_upload_limit(std::int32_t bytes_per_second) const;
+	void set_download_limit(std::int32_t bytes_per_second) const;
+	void set_torrent_download_limit(rust::Str id, std::int32_t bytes_per_second) const;
 	void set_proxy(SocksProxy const& proxy) const;
 	void reconnect_proxy(SocksProxy const& proxy) const;
 	NetworkStatus network() const;

@@ -1,7 +1,7 @@
 //! 各方法与它们的参数。参数里有认不出的字段时整条不收。
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -21,6 +21,8 @@ pub enum Call {
     Choose(Choose),
     Act(Act),
     SetHeaders(SetHeaders),
+    Reorder(Reorder),
+    SetSpeedLimit(SetSpeedLimit),
     Settings,
     SetSettings(Box<Patch>),
     Plugins,
@@ -55,6 +57,8 @@ impl Call {
             "tasks.choose" => Call::Choose(read(params)?),
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
+            "tasks.reorder" => Call::Reorder(read(params)?),
+            "tasks.setSpeedLimit" => Call::SetSpeedLimit(read(params)?),
             "settings.get" => read::<Nothing>(params).map(|_| Call::Settings)?,
             "settings.set" => Call::SetSettings(read(params)?),
             "plugins.list" => read::<Nothing>(params).map(|_| Call::Plugins)?,
@@ -151,6 +155,18 @@ pub enum Answer {
     SkipInstall {},
     LoggedIn {},
     SkipLogin {},
+    Duplicate {
+        mode: DuplicateMode,
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DuplicateMode {
+    AutoNumber,
+    Overwrite,
+    Rename,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -194,6 +210,23 @@ pub enum Action {
     SwitchToMatroska,
     Offload,
     OpenPage,
+    StartNow,
+    MoveToFront,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reorder {
+    pub id: i64,
+    pub before: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetSpeedLimit {
+    pub id: i64,
+    /// 字节每秒；null 为不限
+    pub limit: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +258,38 @@ pub struct Patch {
     pub web_preference: Option<Preference>,
     pub confirm_before_start: Option<bool>,
     pub web_pages: Option<u8>,
+    pub max_concurrent: Option<u8>,
+    /// 全局下载限速，字节每秒；null 为不限
+    #[serde(default, deserialize_with = "present")]
+    pub download_limit: Option<Option<NonZeroU64>>,
+    pub categorize: Option<bool>,
+    pub categories: Option<BTreeMap<String, CategoryRulePatch>>,
+    pub on_duplicate: Option<DuplicatePolicy>,
+    pub checksum: Option<ChecksumMode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryRulePatch {
+    pub extensions: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub folder: Option<Option<PathBuf>>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DuplicatePolicy {
+    AutoNumber,
+    Ask,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChecksumMode {
+    Sha256,
+    #[serde(rename = "sha256-md5")]
+    Sha256AndMd5,
+    Off,
 }
 
 /// 写了的字段，null 也算写了。

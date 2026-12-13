@@ -19,6 +19,35 @@ pub fn activity(running: usize, speed: f64) -> Option<String> {
     })
 }
 
+/// 限速值的紧凑写法（1000 进制，整数时不写 `.0`）：`512 KB/s`、`8 MB/s`、`1.5 MB/s`。
+pub fn speed_limit(bytes_per_second: u64) -> String {
+    if bytes_per_second >= 1_000_000 {
+        let mb = bytes_per_second as f64 / 1_000_000.0;
+        if (mb - mb.round()).abs() < 0.05 {
+            format!("{:.0} MB/s", mb.round())
+        } else {
+            format!("{mb:.1} MB/s")
+        }
+    } else if bytes_per_second >= 1_000 {
+        let kb = bytes_per_second as f64 / 1_000.0;
+        if (kb - kb.round()).abs() < 0.05 {
+            format!("{:.0} KB/s", kb.round())
+        } else {
+            format!("{kb:.1} KB/s")
+        }
+    } else {
+        format!("{bytes_per_second} B/s")
+    }
+}
+
+/// 校验值的中间省略写法：`9f2c81aa 3be0…07e4e41a`。短于 20 位时原样返回。
+pub fn checksum_short(hex: &str) -> String {
+    if hex.len() <= 20 || !hex.is_ascii() {
+        return hex.to_owned();
+    }
+    format!("{} {}…{}", &hex[..8], &hex[8..12], &hex[hex.len() - 8..])
+}
+
 /// 任务的来源：磁力链接、种子文件，其余为地址的主机。
 pub fn source(url: &hs_m3u8_core::Url) -> String {
     match url.scheme() {

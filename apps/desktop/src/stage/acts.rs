@@ -32,6 +32,14 @@ pub enum Act {
     ShowPage,
     /// 不在登录用的网页里登录了：关掉网页
     SkipLogin,
+    /// 重名询问：自动编号另存为推荐名
+    DuplicateAutoNumber(String),
+    /// 重名询问：覆盖已有文件（仅当无进行中任务占用该路径时可用）
+    DuplicateOverwrite {
+        allowed: bool,
+    },
+    /// 重名询问：用输入框里的新文件名保存
+    DuplicateRename,
 }
 
 /// 一个操作画得多重。
@@ -81,6 +89,9 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
     let mut acts = vec![Act::Do(last, Rank::Minor)];
     match more[..] {
         [] => {}
+        [action] if row.task.status == Status::Done && action == Action::OpenSourcePage => {
+            acts.push(Act::More(more));
+        }
         [action] => acts.push(Act::Do(action, Rank::Minor)),
         _ => acts.push(Act::More(more)),
     }

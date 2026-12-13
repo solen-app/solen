@@ -1,18 +1,23 @@
 //! 列表一栏：粘贴栏、剪贴板提示、分组的任务列表。舞台是另一层，见 skeleton。
 
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{Icon, IconName};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Div, IntoElement, ParentElement as _, StyleRefinement, Styled as _, div,
-    px,
+    AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, div, px,
 };
 
-use super::{COLUMN_LEFT, COLUMN_TOP, Clip, Shell};
+use super::list::KindFilter;
+use super::{COLUMN_LEFT, COLUMN_TOP, Clip, Popover, Shell};
 use crate::theme;
 use crate::ui::PAD;
-use crate::widgets::{self, Button, Kind, Size};
+use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};
 
 impl Shell {
     /// 列表一栏，宽 `width`。
-    pub(super) fn render_column(&self, width: f32, cx: &Context<Self>) -> Div {
+    pub(super) fn render_column(&self, width: f32, single: bool, cx: &Context<Self>) -> Div {
+        let has_tasks = !self.tasks.read(cx).rows().is_empty();
         div()
             .flex_1()
             .min_h_0()
@@ -25,12 +30,148 @@ impl Shell {
             .gap(px(8.))
             .child(self.paste.clone())
             .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)))
+            .when(has_tasks, |col| col.child(self.render_tools(single, cx)))
             // 撑满一栏剩下的高
             .child(
                 self.list
                     .clone()
                     .cached(StyleRefinement::default().flex_1().w_full().min_h_0()),
             )
+    }
+
+    /// 粘贴栏下方的工具行（高 32）：搜索框 + 结果数/多选计数 + 类型筛选按钮（2.2、2.11）。
+    fn render_tools(&self, single: bool, cx: &Context<Self>) -> Div {
+        let list = self.list.read(cx);
+        let multi_count = if list.is_multi() {
+            list.multi_selected().len()
+        } else {
+            0
+        };
+        let search_text = list.search().to_owned();
+        let visible_count = list.visible_task_count();
+        let kind_filter = list.kind_filter();
+        let filter_open = matches!(self.popover, Some(Popover::KindFilter));
+        let filter_active = kind_filter != KindFilter::All;
+
+        let status_hint =
+            if multi_count >= 2 {
+                Some(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(theme::ink_3())
+                        .child(tr_format!(
+                            "已选 {multi_count} 个 · Esc 取消",
+                            "已選 {multi_count} 個 · Esc 取消",
+                            "{multi_count} selected · Esc"
+                        ))
+                        .into_any_element(),
+                )
+            } else if !search_text.trim().is_empty() {
+                Some(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_size(px(11.5)).text_color(theme::ink_3()).child(
+                            tr_format!(
+                                "{visible_count} 个结果",
+                                "{visible_count} 個結果",
+                                "{visible_count}"
+                            ),
+                        ))
+                        .child(
+                            div()
+                                .id("clear-search")
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .text_size(px(11.5))
+                                .text_color(theme::ink_3())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_search(window, cx);
+                                }))
+                                .child("×"),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+        let filter_btn = div()
+            .id("kind-filter-btn")
+            .flex_none()
+            .h(px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(if filter_open || filter_active {
+                theme::outline()
+            } else {
+                theme::rule()
+            })
+            .bg(if filter_open {
+                theme::hover()
+            } else {
+                theme::wash()
+            })
+            .text_size(px(12.))
+            .text_color(if filter_active {
+                theme::accent()
+            } else {
+                theme::ink_2()
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_popover(Popover::KindFilter, cx);
+            }))
+            .when(single && !filter_active, |el| el.child("▾"))
+            .when(!single || filter_active, |el| {
+                el.child(format!("{} ▾", kind_filter.label()))
+            });
+
+        div()
+            .h(px(32.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(theme::sunken())
+                    .border_1()
+                    .border_color(theme::rule())
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(13.))
+                            .text_color(theme::ink_3()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .child(Input::new(&self.search_input).appearance(false)),
+                    )
+                    .children(status_hint),
+            )
+            .child(filter_btn)
     }
 }
 

@@ -38,6 +38,11 @@ pub(super) fn scene(row: &Row, _around: &Around<'_>) -> Scene {
             stats::count(tr!("分片", "分片", "Segment"), amount.done, None),
             breaks(row),
         ],
+        notes: vec![super::Note::plain(tr!(
+            "直播录制不受总限速",
+            "直播錄製不受總限速",
+            "Live recording is not affected by the global speed limit"
+        ))],
         gaps: Some(row.breaks.this_hour(recorded)),
         ..Scene::new(
             Readout {

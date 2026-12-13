@@ -225,12 +225,13 @@ impl Kept {
     }
 }
 
-/// 读数里停着的速度与剩余。
-fn idle_cells() -> Vec<Stat> {
-    vec![
-        Stat::new(tr!("速度", "速度", "Speed"), "—"),
-        stats::left_time(None),
-    ]
+/// 读数里停着的速度与剩余。暂停的非直播任务可在速度格预设单任务限速。
+fn idle_cells(row: &Row) -> Vec<Stat> {
+    let mut speed = Stat::new(tr!("速度", "速度", "Speed"), "—");
+    if row.task.status == Status::Paused && !row.recording() && row.task.spec.pending().is_none() {
+        speed = speed.speed_limit(row.task.speed_limit);
+    }
+    vec![speed, stats::left_time(None)]
 }
 
 fn kept(row: &Row) -> Kept {
@@ -301,7 +302,7 @@ fn kept_bytes(row: &Row) -> Kept {
             None => tr!("已下载", "已下載", "Downloaded").to_owned(),
         },
         note: None,
-        cells: idle_cells(),
+        cells: idle_cells(row),
     }
 }
 
@@ -334,7 +335,7 @@ fn kept_hls(row: &Row) -> Kept {
         };
     }
     let total = (amount.total > 0).then_some(amount.total);
-    let mut cells = idle_cells();
+    let mut cells = idle_cells(row);
     cells.push(stats::count(tr!("分片", "分片", "Segment"), done, total));
     Kept {
         share: total.map(|_| amount.fraction()),

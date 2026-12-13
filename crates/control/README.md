@@ -34,6 +34,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.choose` | `id`，`answer` | |
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
+| `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
+| `tasks.setSpeedLimit` | `id`，`limit`（字节每秒，null 为不限） | |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
 | `plugins.list` | | `{ plugins, sites }` |
@@ -58,11 +60,12 @@ solen --control-port 0    # 0 为由系统分配端口
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。
-- `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。
+- `settings.get` / `settings.set` 同时包含队列与文件设置：`maxConcurrent`（1–10，默认 3）、`downloadLimit`（全局下载限速，字节每秒或 `null`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）。
+- `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
-`action`：`pause`、`resume`、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+`action`：`pause`、`resume`、`start-now`（排队中的任务绕过并发上限立即开始）、`move-to-front`（移到队列最前）、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
 
 `open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
 
@@ -81,6 +84,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
 | `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
 | `page`（其余） | 在应用的网页中操作，不用回答 |
+| `duplicate` | `{ kind: "duplicate", mode: "auto-number" \| "overwrite" \| "rename", name? }` |
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 

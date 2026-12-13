@@ -5,9 +5,9 @@ set -euo pipefail
 
 # 每行：<包> <不得依赖的包>...，含传递依赖
 rules=(
-  "solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay solen-control"
+  "solen-app gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-control"
   # 控制协议建在业务层上，不知道界面
-  "solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos solen-relay"
+  "solen-control gpui-kit gpui-pre wry solen-webview solen-instance solen-macos"
   # 桌面应用的平台 crate 互不依赖，只由 solen 组合
   "solen-webview hs-m3u8-core solen-app solen-instance solen-macos solen-relay solen-torrent"
   "solen-instance hs-m3u8-core solen-app gpui-kit gpui-pre wry solen-webview solen-macos solen-relay solen-torrent"

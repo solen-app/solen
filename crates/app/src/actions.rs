@@ -48,6 +48,12 @@ pub enum Action {
     Play,
     /// 在文件管理器里显示输出
     Reveal,
+    /// 排队中的任务绕过同时下载上限立即开始
+    StartNow,
+    /// 把排队中的任务移到队列最前
+    MoveToFront,
+    /// 用系统浏览器打开来源网页
+    OpenSourcePage,
 }
 
 /// 任务此刻的操作。
@@ -120,6 +126,12 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
             only(&[Action::Stop, Action::Pause, Action::Discard])
         }
         Status::Running => only(&[Action::Pause, Action::Discard]),
+        Status::Queued => only(&[
+            Action::StartNow,
+            Action::MoveToFront,
+            Action::Pause,
+            Action::Discard,
+        ]),
         Status::Paused | Status::Failed(_) if unresumable(task) => only(&[Action::Forget]),
         Status::Paused | Status::Failed(_) if situation.logging_in => {
             only(&[Action::Pause, Action::Discard])
@@ -137,6 +149,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
             actions.push(Action::Reveal);
             if task.spec.torrent().is_some() && !task.seeding {
                 actions.push(Action::Seed);
+            }
+            if task.spec.openable_source_page().is_some() {
+                actions.push(Action::OpenSourcePage);
             }
             actions.push(Action::Forget);
             only(&actions)
@@ -203,6 +218,9 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
         && matches!(task.spec.kind, Kind::Web(_));
     if install_plugin {
         plan.actions.insert(0, Action::InstallPlugin);
+    }
+    if failure.is_some() && task.spec.openable_source_page().is_some() {
+        plan.actions.push(Action::OpenSourcePage);
     }
     plan.actions.push(Action::Discard);
     plan
@@ -414,6 +432,7 @@ mod tests {
                 title: "talk".into(),
                 url: url.parse().unwrap(),
                 headers: Vec::new(),
+                source_page: None,
                 kind,
             },
             status,
@@ -425,6 +444,12 @@ mod tests {
             seeding: false,
             finished_at: None,
             active: Duration::ZERO,
+            queue_pos: 1024,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: crate::Checksums::default(),
+            expected_checksum: None,
         }
     }
 
@@ -440,6 +465,7 @@ mod tests {
     fn pending(url: &str, status: Status) -> Task {
         let kind = Kind::Pending(PendingSpec {
             folder: "/m".into(),
+            auto_categorize: true,
         });
         task(kind, url, status)
     }
@@ -575,7 +601,7 @@ mod tests {
         };
         assert_eq!(
             plan(&web_failed, installable).actions,
-            [InstallPlugin, Resume, EditHeaders, Discard]
+            [InstallPlugin, Resume, EditHeaders, OpenSourcePage, Discard]
         );
     }
 }

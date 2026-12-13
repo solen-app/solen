@@ -117,10 +117,16 @@ impl Tasks {
         self.quit = Quit::Staying;
     }
 
-    /// 选了退出：暂停在准备、运行的任务（`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃也做完）就
-    /// 退出。停在网页上等用户的留给服务关闭时停下，下次打开仍在等用户。
+    /// 选了退出：先暂停排队中的任务（避免在运行的任务停下后拉起排队任务），再暂停在准备、运行的任务
+    /// （`stop_recordings` 时直播录制改为停止并写出），等都停下（继续、放弃也做完）就退出。停在网页上等用户的留给服务
+    /// 关闭时停下，下次打开仍在等用户。
     pub fn quit_after_stopping(&mut self, stop_recordings: bool, cx: &mut Context<Self>) {
         self.quit = Quit::Waiting;
+        for row in &self.rows {
+            if row.task.status == Status::Queued {
+                self.service.pause(row.task.id);
+            }
+        }
         for row in &self.rows {
             if !matches!(row.task.status, Status::Running | Status::Preparing) {
                 continue;

@@ -333,6 +333,10 @@ fn web_draft(
         url: base.join("page").unwrap(),
         headers: Vec::new(),
         folder,
+        source_page: None,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
         kind: DraftKind::Web(Box::new(WebDraft {
             plugin: TEST_PLUGIN.to_owned(),
             title: "两路".to_owned(),
@@ -356,6 +360,8 @@ fn create(service: &Service, draft: Draft) -> TaskId {
         url: &draft.url,
         headers: &draft.headers,
         folder: &draft.folder,
+        auto_categorize: false,
+        source_page: None,
         torrent: None,
     };
     let id = store::insert_pending(&tx, &pending, 1).unwrap();
@@ -371,7 +377,7 @@ fn refused(service: &Service, draft: Draft) -> Error {
     shared
         .runtime
         .clone()
-        .block_on(shared.establish(draft, |_, _, _| unreachable!("应当定不下")))
+        .block_on(shared.establish(draft, |_, _, _, _, _| unreachable!("应当定不下")))
         .unwrap_err()
 }
 

@@ -5,7 +5,7 @@
 //! 任务下次打开时按暂停处理。
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -33,6 +33,7 @@ mod plugins;
 mod prepare;
 mod resolve;
 mod settings;
+mod speed;
 mod web_task;
 /// 符号链接只在类 Unix 系统上建
 #[cfg(all(test, unix))]
@@ -40,7 +41,9 @@ mod web_tests;
 
 pub use cloud::{CloudPhase, CloudProgress};
 pub use plugins::{GitHub, PluginConfig};
-pub use prepare::{Answer, Offer, Recognized, Stage, Step, StreamOption};
+pub use prepare::{
+    Answer, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step, StreamOption,
+};
 pub use resolve::Resolved;
 pub use settings::Setting;
 pub use web_task::WebProgress;
@@ -179,6 +182,8 @@ pub enum Event {
     Plugin { id: String },
     /// 已配置的插件仓库列表发生了增删（新的见 [`Handle::plugin_repos`]）
     PluginReposChanged,
+    /// 单输出文件完成后校验的实时进度（`done` / `total` 字节），计算完毕后会发 [`Event::Changed`] 携带哈希值
+    ChecksumProgress { id: TaskId, done: u64, total: u64 },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -308,6 +313,8 @@ struct Running {
     /// 开网页的一轮（找流、登录）在内置网页名额里的位子（排着或占着）；别的为 None。随登记撤掉而让出；登记被换掉时挪到
     /// [`Shared::retired`]
     seat: Option<pages::Seat>,
+    /// 是否计入「同时下载数」并发上限：实际下载中的非直播任务（且非「立即开始」绕过）为 true；准备、直播与立即开始为 false
+    occupies_slot: bool,
     /// 是关闭服务（[`Service::close`]）取消的它：那之前还没被取消（用户没先暂停、放弃它）
     closing: bool,
 }
@@ -317,12 +324,21 @@ struct Running {
 enum Control {
     Hls(JobControl),
     File(JobControl<FileProgress>),
-    /// 取消即暂停
-    Torrent(CancellationToken),
-    /// 取消即暂停
-    Cloud(CancellationToken),
-    /// 取消即暂停
-    Web(CancellationToken),
+    /// 取消即暂停；附带单任务限速通道
+    Torrent {
+        cancel: CancellationToken,
+        speed_limit: watch::Sender<Option<NonZeroU64>>,
+    },
+    /// 取消即暂停；附带单任务限速通道
+    Cloud {
+        cancel: CancellationToken,
+        speed_limit: watch::Sender<Option<NonZeroU64>>,
+    },
+    /// 取消即暂停；附带单任务限速通道
+    Web {
+        cancel: CancellationToken,
+        speed_limit: watch::Sender<Option<NonZeroU64>>,
+    },
     /// 还没定下的任务的一轮准备：取消即暂停。定下的任务开着登录用的网页的一轮（见 `login`）也是它：取消即关掉
     /// 网页，任务照旧
     Prepare(CancellationToken),
@@ -333,9 +349,9 @@ impl Control {
         match self {
             Control::Hls(control) => control.cancel(),
             Control::File(control) => control.cancel(),
-            Control::Torrent(cancel)
-            | Control::Cloud(cancel)
-            | Control::Web(cancel)
+            Control::Torrent { cancel, .. }
+            | Control::Cloud { cancel, .. }
+            | Control::Web { cancel, .. }
             | Control::Prepare(cancel) => {
                 cancel.cancel();
             }
@@ -347,11 +363,32 @@ impl Control {
         match self {
             Control::Hls(control) => control.stop(),
             Control::File(_)
-            | Control::Torrent(_)
-            | Control::Cloud(_)
-            | Control::Web(_)
+            | Control::Torrent { .. }
+            | Control::Cloud { .. }
+            | Control::Web { .. }
             | Control::Prepare(_) => {}
         }
+    }
+
+    /// 运行中实时调整单任务下载限速；准备中的任务忽略。
+    fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
+        match self {
+            Control::Hls(control) => control.set_speed_limit(limit),
+            Control::File(control) => control.set_speed_limit(limit),
+            Control::Torrent { speed_limit, .. }
+            | Control::Cloud { speed_limit, .. }
+            | Control::Web { speed_limit, .. } => {
+                speed_limit.send_replace(limit);
+            }
+            Control::Prepare(_) => {}
+        }
+    }
+
+    fn is_core_download(&self) -> bool {
+        matches!(
+            self,
+            Control::Hls(_) | Control::File(_) | Control::Cloud { .. } | Control::Web { .. }
+        )
     }
 }
 
@@ -370,6 +407,7 @@ enum Launched {
 /// 备好了的 BT 任务。
 struct TorrentRun {
     cancel: CancellationToken,
+    speed_limit: watch::Sender<Option<NonZeroU64>>,
     work: Work<torrent::Ended>,
 }
 
@@ -492,6 +530,12 @@ struct Shared {
     pikpak_endpoints: pikpak::Endpoints,
     /// 插件的状态、安装与认领
     plugins: plugins::Plugins,
+    /// 跨引擎速度统计与插件限速中转
+    speed: Arc<speed::SpeedManager>,
+    /// 跨引擎全局限速分配协程；关闭时取消
+    speed_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// 正在后台进行完成后校验的任务的取消令牌；移除任务或关闭服务时取消
+    checksums: Mutex<HashMap<TaskId, CancellationToken>>,
 }
 
 /// 一个在做种的任务的控制。
@@ -609,6 +653,9 @@ impl Service {
             pikpak: Mutex::new(None),
             pikpak_endpoints: pikpak,
             plugins,
+            speed: Arc::new(speed::SpeedManager::new()),
+            speed_task: Mutex::new(None),
+            checksums: Mutex::new(HashMap::new()),
         });
         let service = Service {
             handle: Handle { shared },
@@ -619,6 +666,11 @@ impl Service {
             let startup = service.shared.clone().plugins_on_start(clean_legacy);
             *lock(&service.shared.plugin_startup) =
                 Some(AbortOnDropHandle::new(service.runtime().spawn(startup)));
+            let weak_speed = Arc::downgrade(&service.shared);
+            *lock(&service.shared.speed_task) = Some(AbortOnDropHandle::new(
+                service.runtime().spawn(run_speed_allocator(weak_speed)),
+            ));
+            service.shared.speed.notify();
             let shared = service.shared.clone();
             service.shared.tracker.spawn(async move {
                 for work_dir in finished_web {
@@ -683,11 +735,15 @@ impl Service {
             for seeder in lock(&self.shared.seeders).values() {
                 seeder.cancel.cancel();
             }
+            for cancel in lock(&self.shared.checksums).values() {
+                cancel.cancel();
+            }
         }
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
         drop(lock(&self.shared.plugin_startup).take());
+        drop(lock(&self.shared.speed_task).take());
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
         let tracker = &self.shared.tracker;
@@ -736,6 +792,17 @@ impl Handle {
         folder: &Path,
         at: i64,
     ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
+        self.paste_with_categorize(text, folder, at, true)
+    }
+
+    /// 同 [`Handle::paste`]，并显式指定是否允许按「按类型分目录」自动归入子目录。
+    pub fn paste_with_categorize(
+        &self,
+        text: &str,
+        folder: &Path,
+        at: i64,
+        auto_categorize: bool,
+    ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
         let (shared, text, folder) = (self.shared.clone(), text.to_owned(), folder.to_path_buf());
         self.runtime().spawn(async move {
             let lines = match intake::split(&text, &folder) {
@@ -752,10 +819,13 @@ impl Handle {
                 results.push(match line {
                     Ok(intake) => {
                         let text = intake.url.to_string();
-                        shared.add(intake, at).await.map_err(|reason| Rejected {
-                            text,
-                            reason: Box::new(reason),
-                        })
+                        shared
+                            .add_with_categorize(intake, at, auto_categorize)
+                            .await
+                            .map_err(|reason| Rejected {
+                                text,
+                                reason: Box::new(reason),
+                            })
                     }
                     Err(rejected) => Err(rejected),
                 });
@@ -1143,7 +1213,84 @@ impl Handle {
     /// 任务（运行中）。存储写不进时任务已开始，随即取消，停下后照常发 [`Event::Ended`]。
     pub fn resume(&self, id: TaskId) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.resume(id, Run::Resume)
+        self.shared.resume(id, Run::Resume, false)
+    }
+
+    /// 绕过「同时下载数」并发上限立即开始排队中（或暂停/失败）的任务：这一个不计入并发名额，其余任务照常排队。
+    pub fn start_now(&self, id: TaskId) -> Result<Task, Error> {
+        let _entered = self.runtime().enter();
+        self.shared.resume(id, Run::Resume, true)
+    }
+
+    /// 将指定任务（可多选）移到队列最前，保持传入列表的相对顺序。
+    pub fn move_to_front(&self, ids: &[TaskId]) -> Result<(), Error> {
+        let _entered = self.runtime().enter();
+        let changed = {
+            let mut store = lock(&self.shared.store);
+            let changed = self
+                .shared
+                .write_in(&mut store, |tx| store::move_to_front(tx, ids))?;
+            for task in &changed {
+                self.shared.events.send(Event::Changed {
+                    task: Box::new(task.clone()),
+                });
+            }
+            changed
+        };
+        if !changed.is_empty() {
+            self.shared.drain_queue();
+        }
+        Ok(())
+    }
+
+    /// 将任务 `id` 移动到队列中任务 `before` 之前（`None` 表示排到末尾）。
+    pub fn move_in_queue(&self, id: TaskId, before: Option<TaskId>) -> Result<(), Error> {
+        let _entered = self.runtime().enter();
+        let changed = {
+            let mut store = lock(&self.shared.store);
+            let changed = self
+                .shared
+                .write_in(&mut store, |tx| store::move_in_queue(tx, id, before))?;
+            for task in &changed {
+                self.shared.events.send(Event::Changed {
+                    task: Box::new(task.clone()),
+                });
+            }
+            changed
+        };
+        if !changed.is_empty() {
+            self.shared.drain_queue();
+        }
+        Ok(())
+    }
+
+    /// 设置单任务下载限速（字节每秒；None 为不限），运行中即时生效。直播任务不支持单任务限速，返回 [`Error::InvalidInput`]。
+    pub fn set_task_speed_limit(
+        &self,
+        id: TaskId,
+        limit: Option<NonZeroU64>,
+    ) -> Result<Task, Error> {
+        let _entered = self.runtime().enter();
+        let task = {
+            let mut store = lock(&self.shared.store);
+            let task = self.shared.write_in(&mut store, |tx| {
+                let mut task = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
+                if task.spec.is_live() {
+                    return Err(Error::InvalidInput("直播录制不支持单任务限速".to_owned()));
+                }
+                store::set_task_speed_limit(tx, id, limit)?;
+                task.speed_limit = limit;
+                Ok(task)
+            })?;
+            if let Some(running) = lock(&self.shared.running).get(&id) {
+                running.control.set_speed_limit(limit);
+            }
+            self.shared.events.send(Event::Changed {
+                task: Box::new(task.clone()),
+            });
+            task
+        };
+        Ok(task)
     }
 
     /// 定下的网页视频任务 `id` 因插件未装或已损坏而失败之后，先安装或重装它所需的插件，装好即照新建时的请求继续下
@@ -1151,7 +1298,7 @@ impl Handle {
     /// [`Error::PluginUnavailable`]；其余拒绝的情形同 [`Handle::resume`]。
     pub fn install_task_plugin(&self, id: TaskId) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.resume(id, Run::InstallPlugin)
+        self.shared.resume(id, Run::InstallPlugin, false)
     }
 
     /// 不再续录，只把停着的直播录制任务目录里已录的写成输出（见 [`Engine::merge_recorded`]）：用于来源变了、接不上，
@@ -1160,7 +1307,7 @@ impl Handle {
     /// （[`crate::FailureKind::NothingToWrite`]）停下。返回开始后的任务，停下后照常发 [`Event::Ended`]。
     pub fn write_recorded(&self, id: TaskId) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.resume(id, Run::WriteRecorded)
+        self.shared.resume(id, Run::WriteRecorded, true)
     }
 
     /// 把停着的任务的输出改为只要本地 HLS，任务目录不变，已下的分片照样用：用于内容放不进 MP4
@@ -1298,12 +1445,25 @@ impl Handle {
             .map(drop)
     }
 
-    /// 暂停：取消运行中的任务，保留任务目录；停下后状态为 [`Status::Paused`]。准备中的任务停掉在做的那一步（杀掉
-    /// 这次解析、不再取种子信息、关掉内置网页并让出名额），之后继续时从头准备；停在网页上等用户的任务同样。没在运行
-    /// 时（含别的停下等用户的）什么也不做。
+    /// 暂停：取消运行中的任务，保留任务目录；停下后状态为 [`Status::Paused`]。排队中的任务（[`Status::Queued`]）立即
+    /// 改为暂停并保留原队列顺位。准备中的任务停掉在做的那一步，之后继续时从头准备；停在网页上等用户的任务同样。没在运行
+    /// 且没在排队时什么也不做。
     pub fn pause(&self, id: TaskId) {
         if let Some(running) = lock(&self.shared.running).get(&id) {
             running.control.cancel();
+            return;
+        }
+        let mut store = lock(&self.shared.store);
+        if lock(&self.shared.discarding).contains(&id) {
+            return;
+        }
+        if let Ok(task) = self.shared.task_in(&mut store, id)
+            && task.status == Status::Queued
+        {
+            let ending = Ending::of(Status::Paused);
+            let saved = self.shared.save_in(&mut store, id, &ending);
+            self.shared
+                .announce_in(&mut store, id, ending, None, Vec::new(), saved);
         }
     }
 
@@ -1748,6 +1908,7 @@ impl Shared {
             Status::Preparing
             | Status::Waiting(_)
             | Status::Running
+            | Status::Queued
             | Status::Paused
             | Status::Failed(_) => Ok(task),
         }
@@ -2140,6 +2301,9 @@ impl Shared {
             store::delete(tx, id)?;
             Ok(part)
         })?;
+        if let Some(cancel) = lock(&self.checksums).remove(&id) {
+            cancel.cancel();
+        }
         self.events.send(Event::Removed { id });
         drop(store);
         if let Some((folder, resume)) = part {
@@ -2190,16 +2354,19 @@ impl Shared {
         Ok(unsaved)
     }
 
-    /// 按 `draft` 定下任务的规格，交给 `commit` 记进存储并开始。输出放在 `draft.folder` 里：HLS 的主名为任务的
-    /// 标题（见 [`crate::task_title`]），文件的文件名为服务器给的或由地址得出（见 [`crate::file_name`]）；避开磁盘上已有的
-    /// 与存储里各任务占用的输出与任务目录（不分大小写与 Unicode 写法），被占用时主名后加编号，任务目录为核心的默认位置。
-    /// 取名要查磁盘（网络盘上可能慢），在阻塞线程上、存储锁外做，10 秒内查不完报 [`Error::TimedOut`]；`commit` 报路径被
-    /// 这次取名时还没见过的任务占了时重新取名。
+    /// 按 `draft` 定下任务的规格，交给 `commit` 记进存储并开始（或进入排队）。
+    /// 支持重名询问（返回 [`EstablishOutcome::Duplicate`]）、自动编号记录原名、覆盖已有磁盘文件与自动创建分目录子目录。
     async fn establish(
         self: &Arc<Self>,
         draft: Draft,
-        commit: impl Fn(&TaskSpec, Option<PathBuf>, Option<Vec<u8>>) -> Result<Task, Error>,
-    ) -> Result<Task, Error> {
+        commit: impl Fn(
+            &TaskSpec,
+            Option<PathBuf>,
+            Option<Vec<u8>>,
+            bool,
+            Option<&str>,
+        ) -> Result<Task, Error>,
+    ) -> Result<EstablishOutcome, Error> {
         // 与换请求头时同样校验：网页视频的 Cookie 交给插件子进程，不经核心
         for (name, value) in &draft.headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -2250,23 +2417,59 @@ impl Shared {
                 None
             }
             DraftKind::Cloud { provider } => {
-                let spec =
+                let mut spec =
                     self.cloud_spec(draft.url, folder, *provider, !draft.headers.is_empty())?;
-                return commit(&spec, None, None);
+                spec.source_page = draft.source_page.clone();
+                return commit(&spec, None, None, false, None).map(|_| EstablishOutcome::Settled);
             }
         };
-        let base = match (&draft.kind, &info) {
-            (DraftKind::Hls { title, .. }, _) => naming::task_title(&draft.url, title.as_deref()),
-            (DraftKind::File { name, .. }, _) => naming::file_name(&draft.url, name.as_deref()),
-            (DraftKind::Torrent { .. }, Some(info)) => info.name.clone(),
-            (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
-            (DraftKind::Cloud { .. }, _) => unreachable!("云离线的草稿上面已交给 create_cloud"),
-            (DraftKind::Web(web), _) => {
-                format!(
-                    "{}.{}",
-                    naming::task_title(&draft.url, Some(&web.title)),
-                    web.ext
-                )
+        let base = if let Some(custom) = &draft.custom_name {
+            match &draft.kind {
+                DraftKind::Hls { .. } => {
+                    let stem = custom.strip_suffix(".mp4").unwrap_or(custom);
+                    let cleaned = naming::clean_title(stem);
+                    if cleaned.is_empty() {
+                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
+                    }
+                    cleaned
+                }
+                DraftKind::File { .. } | DraftKind::Web(_) => {
+                    let cleaned = naming::clean_file_name(custom);
+                    if cleaned.is_empty() {
+                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
+                    }
+                    cleaned
+                }
+                DraftKind::Torrent { .. } => {
+                    let single = info.as_ref().is_some_and(TorrentInfo::single_file);
+                    let cleaned = if single {
+                        naming::clean_file_name(custom)
+                    } else {
+                        naming::clean_title(custom)
+                    };
+                    if cleaned.is_empty() {
+                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
+                    }
+                    cleaned
+                }
+                DraftKind::Cloud { .. } => unreachable!("云离线已在上方返回"),
+            }
+        } else {
+            match (&draft.kind, &info) {
+                (DraftKind::Hls { title, .. }, _) => {
+                    naming::task_title(&draft.url, title.as_deref())
+                }
+                (DraftKind::File { name, .. }, _) => naming::file_name(&draft.url, name.as_deref()),
+                (DraftKind::Torrent { .. }, Some(info)) => info.name.clone(),
+                (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
+                (DraftKind::Cloud { .. }, _) => unreachable!("云离线的草稿上面已交给 create_cloud"),
+                (DraftKind::Web(web), _) => {
+                    format!(
+                        "{}.{}",
+                        naming::task_title(&draft.url, Some(&web.title)),
+                        web.ext
+                    )
+                }
             }
         };
         let preference = match &draft.kind {
@@ -2276,57 +2479,244 @@ impl Shared {
             | DraftKind::Cloud { .. }
             | DraftKind::Web(_) => None,
         };
-        // 取名与插入之间别的新建可能插入了占用同一路径的任务，插入时报 PathTaken，就重新取名：每重来一次存储里就多了
-        // 一个这次取名时没见过的任务。冲突的路径取名时已见过，即两处算出的路径不一致，是不变量被破坏，照原样报出
         loop {
-            let taken = {
+            let (taken, taken_active, on_duplicate) = {
                 let mut store = lock(&self.store);
                 let tx = store.transaction()?;
-                store::taken_paths(&tx)?
+                (
+                    store::taken_paths(&tx)?,
+                    store::taken_active_paths(&tx)?,
+                    store::settings(&tx)?.on_duplicate,
+                )
             };
-            let seen = taken.clone();
+            let seen = if draft.overwrite {
+                taken_active.clone()
+            } else {
+                taken.clone()
+            };
+            let ask_duplicate = !draft.overwrite
+                && !draft.auto_number
+                && on_duplicate == crate::DuplicatePolicy::Ask;
             let (folder, base) = (folder.clone(), base.clone());
-            let (title, work_dir, resume, kind) = match &draft.kind {
+            let (title, work_dir, resume, kind, renamed_from) = match &draft.kind {
                 DraftKind::Hls { output, live, .. } => {
                     let output_kind = *output;
-                    let (title, output) = named(&draft.folder, move || {
-                        naming::output_for(&folder, &base, output_kind, &taken)
-                    })
-                    .await?;
-                    let work_dir = output.options().resolved_work_dir()?;
-                    let preference = preference.clone().expect("HLS 的草稿上面已转好选轨偏好");
-                    let kind = Kind::Hls(HlsSpec {
-                        preference,
-                        output,
-                        live: *live,
-                    });
-                    (title, Some(work_dir), None, kind)
+                    let orig_names =
+                        vec![format!("{base}.mp4"), base.clone(), format!("{base}.hsdl")];
+                    if draft.overwrite {
+                        let folder_c = folder.clone();
+                        let names_c = orig_names.clone();
+                        let active_c = taken_active.clone();
+                        let conflict = named(&draft.folder, move || {
+                            Ok(names_c
+                                .into_iter()
+                                .find(|n| {
+                                    active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                })
+                                .map(|n| folder_c.join(n)))
+                        })
+                        .await?;
+                        if let Some(path) = conflict {
+                            return Err(Error::PathTaken(path));
+                        }
+                        let mp4 = folder.join(format!("{base}.mp4"));
+                        let hls = folder.join(&base);
+                        let output_spec = match output_kind {
+                            crate::OutputKind::Mp4 => OutputSpec::Mp4(mp4),
+                            crate::OutputKind::Hls => OutputSpec::Hls(hls),
+                            crate::OutputKind::Both => OutputSpec::Both { mp4, hls },
+                        };
+                        let work_dir = output_spec.options().resolved_work_dir()?;
+                        let preference = preference.clone().expect("HLS 的草稿上面已转好选轨偏好");
+                        let kind = Kind::Hls(HlsSpec {
+                            preference,
+                            output: output_spec,
+                            live: *live,
+                        });
+                        (base.clone(), Some(work_dir), None, kind, None)
+                    } else {
+                        let orig_display = match output_kind {
+                            crate::OutputKind::Mp4 | crate::OutputKind::Both => {
+                                format!("{base}.mp4")
+                            }
+                            crate::OutputKind::Hls => base.clone(),
+                        };
+                        let folder_c = folder.clone();
+                        let base_c = base.clone();
+                        let names_c = orig_names.clone();
+                        let taken_c = taken.clone();
+                        let active_c = taken_active.clone();
+                        let (occupied, (title, output_spec), can_overwrite) =
+                            named(&draft.folder, move || {
+                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
+                                let can_ow = names_c.iter().all(|n| {
+                                    !active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                });
+                                let res =
+                                    naming::output_for(&folder_c, &base_c, output_kind, &taken_c)?;
+                                Ok((occ, res, can_ow))
+                            })
+                            .await?;
+                        if ask_duplicate && occupied {
+                            let suggested = match output_kind {
+                                crate::OutputKind::Mp4 | crate::OutputKind::Both => {
+                                    format!("{title}.mp4")
+                                }
+                                crate::OutputKind::Hls => title,
+                            };
+                            return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
+                                folder,
+                                name: orig_display,
+                                suggested,
+                                can_overwrite,
+                            }));
+                        }
+                        let renamed = (title != base).then_some(orig_display);
+                        let work_dir = output_spec.options().resolved_work_dir()?;
+                        let preference = preference.clone().expect("HLS 的草稿上面已转好选轨偏好");
+                        let kind = Kind::Hls(HlsSpec {
+                            preference,
+                            output: output_spec,
+                            live: *live,
+                        });
+                        (title, Some(work_dir), None, kind, renamed)
+                    }
                 }
                 DraftKind::File {
                     expected,
                     chunk_size,
                     ..
                 } => {
-                    let (name, path) = named(&draft.folder, move || {
-                        naming::file_output_for(&folder, &base, &taken)
-                    })
-                    .await?;
-                    let work_dir = naming::file_work_dir(&path);
-                    let kind = Kind::File(FileSpec {
-                        path,
-                        expected: expected.clone(),
-                        chunk_size: *chunk_size,
-                    });
-                    (name, Some(work_dir), None, kind)
+                    let orig_work = naming::file_work_dir(&folder.join(&base))
+                        .file_name()
+                        .expect("任务目录以文件名结尾")
+                        .to_string_lossy()
+                        .into_owned();
+                    let orig_names = vec![base.clone(), orig_work];
+                    if draft.overwrite {
+                        let folder_c = folder.clone();
+                        let names_c = orig_names.clone();
+                        let active_c = taken_active.clone();
+                        let conflict = named(&draft.folder, move || {
+                            Ok(names_c
+                                .into_iter()
+                                .find(|n| {
+                                    active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                })
+                                .map(|n| folder_c.join(n)))
+                        })
+                        .await?;
+                        if let Some(path) = conflict {
+                            return Err(Error::PathTaken(path));
+                        }
+                        let path = folder.join(&base);
+                        let work_dir = naming::file_work_dir(&path);
+                        let kind = Kind::File(FileSpec {
+                            path,
+                            expected: expected.clone(),
+                            chunk_size: *chunk_size,
+                        });
+                        (base.clone(), Some(work_dir), None, kind, None)
+                    } else {
+                        let folder_c = folder.clone();
+                        let base_c = base.clone();
+                        let names_c = orig_names.clone();
+                        let taken_c = taken.clone();
+                        let active_c = taken_active.clone();
+                        let (occupied, (name, path), can_overwrite) =
+                            named(&draft.folder, move || {
+                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
+                                let can_ow = names_c.iter().all(|n| {
+                                    !active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                });
+                                let res = naming::file_output_for(&folder_c, &base_c, &taken_c)?;
+                                Ok((occ, res, can_ow))
+                            })
+                            .await?;
+                        if ask_duplicate && occupied {
+                            return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
+                                folder,
+                                name: base,
+                                suggested: name,
+                                can_overwrite,
+                            }));
+                        }
+                        let renamed = (name != base).then_some(base);
+                        let work_dir = naming::file_work_dir(&path);
+                        let kind = Kind::File(FileSpec {
+                            path,
+                            expected: expected.clone(),
+                            chunk_size: *chunk_size,
+                        });
+                        (name, Some(work_dir), None, kind, renamed)
+                    }
                 }
                 DraftKind::Torrent { resume, wanted } => {
                     let info = info.as_ref().expect("BT 的草稿上面已读出种子信息");
                     let (single, info_hash) = (info.single_file(), info.info_hash.clone());
                     let fallback = info_hash.clone();
-                    let (root_name, root) = named(&draft.folder, move || {
-                        naming::torrent_root_for(&folder, &base, single, &fallback, &taken)
-                    })
-                    .await?;
+                    let cleaned = if single {
+                        naming::clean_file_name(&base)
+                    } else {
+                        naming::clean_title(&base)
+                    };
+                    let cleaned = if cleaned.is_empty() {
+                        fallback.clone()
+                    } else {
+                        cleaned
+                    };
+                    let orig_names = vec![cleaned.clone()];
+                    let (root_name, root, renamed) = if draft.overwrite {
+                        let key = naming::path_key(&folder.join(&cleaned).to_string_lossy());
+                        if taken_active.contains(&key) {
+                            return Err(Error::PathTaken(folder.join(&cleaned)));
+                        }
+                        let root = folder.join(&cleaned);
+                        (cleaned, root, None)
+                    } else {
+                        let folder_c = folder.clone();
+                        let base_c = base.clone();
+                        let names_c = orig_names.clone();
+                        let taken_c = taken.clone();
+                        let active_c = taken_active.clone();
+                        let fallback_c = fallback.clone();
+                        let (occupied, (root_name, root), can_overwrite) =
+                            named(&draft.folder, move || {
+                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
+                                let can_ow = names_c.iter().all(|n| {
+                                    !active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                });
+                                let res = naming::torrent_root_for(
+                                    &folder_c,
+                                    &base_c,
+                                    single,
+                                    &fallback_c,
+                                    &taken_c,
+                                )?;
+                                Ok((occ, res, can_ow))
+                            })
+                            .await?;
+                        if ask_duplicate && occupied {
+                            return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
+                                folder,
+                                name: cleaned,
+                                suggested: root_name,
+                                can_overwrite,
+                            }));
+                        }
+                        let renamed = (root_name != cleaned).then_some(cleaned);
+                        (root_name, root, renamed)
+                    };
                     let (resume, root_named, wanted) =
                         (resume.clone(), root_name.clone(), wanted.clone());
                     let placed = tokio::task::spawn_blocking(move || {
@@ -2335,37 +2725,112 @@ impl Shared {
                     .await
                     .expect("改根名不会 panic，运行时关闭时本任务也一起丢弃")?;
                     let kind = Kind::Torrent(TorrentSpec { info_hash, root });
-                    (root_name, None, Some(placed), kind)
+                    (root_name, None, Some(placed), kind, renamed)
                 }
                 DraftKind::Cloud { .. } => unreachable!("云离线的草稿上面已交给 create_cloud"),
                 DraftKind::Web(web) => {
-                    let (name, path) = named(&draft.folder, move || {
-                        naming::file_output_for(&folder, &base, &taken)
-                    })
-                    .await?;
-                    let work_dir = naming::file_work_dir(&path);
-                    let kind = Kind::Web(WebSpec {
-                        extractor: web.extractor.clone(),
-                        video_id: web.video_id.clone(),
-                        video: web.video.clone(),
-                        audio: web.audio.clone(),
-                        container: web.container,
-                        path,
-                        plugin: web.plugin.clone(),
-                    });
-                    (name, Some(work_dir), None, kind)
+                    let orig_work = naming::file_work_dir(&folder.join(&base))
+                        .file_name()
+                        .expect("任务目录以文件名结尾")
+                        .to_string_lossy()
+                        .into_owned();
+                    let orig_names = vec![base.clone(), orig_work];
+                    if draft.overwrite {
+                        let folder_c = folder.clone();
+                        let names_c = orig_names.clone();
+                        let active_c = taken_active.clone();
+                        let conflict = named(&draft.folder, move || {
+                            Ok(names_c
+                                .into_iter()
+                                .find(|n| {
+                                    active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                })
+                                .map(|n| folder_c.join(n)))
+                        })
+                        .await?;
+                        if let Some(path) = conflict {
+                            return Err(Error::PathTaken(path));
+                        }
+                        let path = folder.join(&base);
+                        let work_dir = naming::file_work_dir(&path);
+                        let kind = Kind::Web(WebSpec {
+                            extractor: web.extractor.clone(),
+                            video_id: web.video_id.clone(),
+                            video: web.video.clone(),
+                            audio: web.audio.clone(),
+                            container: web.container,
+                            path,
+                            plugin: web.plugin.clone(),
+                        });
+                        (base.clone(), Some(work_dir), None, kind, None)
+                    } else {
+                        let folder_c = folder.clone();
+                        let base_c = base.clone();
+                        let names_c = orig_names.clone();
+                        let taken_c = taken.clone();
+                        let active_c = taken_active.clone();
+                        let (occupied, (name, path), can_overwrite) =
+                            named(&draft.folder, move || {
+                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
+                                let can_ow = names_c.iter().all(|n| {
+                                    !active_c.contains(&naming::path_key(
+                                        &folder_c.join(n).to_string_lossy(),
+                                    ))
+                                });
+                                let res = naming::file_output_for(&folder_c, &base_c, &taken_c)?;
+                                Ok((occ, res, can_ow))
+                            })
+                            .await?;
+                        if ask_duplicate && occupied {
+                            return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
+                                folder,
+                                name: base,
+                                suggested: name,
+                                can_overwrite,
+                            }));
+                        }
+                        let renamed = (name != base).then_some(base);
+                        let work_dir = naming::file_work_dir(&path);
+                        let kind = Kind::Web(WebSpec {
+                            extractor: web.extractor.clone(),
+                            video_id: web.video_id.clone(),
+                            video: web.video.clone(),
+                            audio: web.audio.clone(),
+                            container: web.container,
+                            path,
+                            plugin: web.plugin.clone(),
+                        });
+                        (name, Some(work_dir), None, kind, renamed)
+                    }
                 }
             };
+            // 按类型分目录的子目录可能尚未创建：定下前确保存在
+            if let Err(cause) = tokio::fs::create_dir_all(&folder).await {
+                return Err(Error::Io {
+                    action: crate::IoAction::Create,
+                    path: folder,
+                    cause,
+                });
+            }
             let spec = TaskSpec {
                 title,
                 url: draft.url.clone(),
                 headers: draft.headers.clone(),
+                source_page: draft.source_page.clone(),
                 kind,
             };
-            match commit(&spec, work_dir, resume) {
+            match commit(
+                &spec,
+                work_dir,
+                resume,
+                draft.overwrite,
+                renamed_from.as_deref(),
+            ) {
                 Err(Error::PathTaken(path))
                     if !seen.contains(&naming::path_key(&path.to_string_lossy())) => {}
-                result => return result,
+                result => return result.map(|_| EstablishOutcome::Settled),
             }
         }
     }
@@ -2424,7 +2889,9 @@ impl Shared {
                 let proxy = store::settings(tx)?.proxy;
                 Launched::File(self.engine.start_file(file_request(task, file, proxy)?)?)
             }
-            Kind::Torrent(spec) => Launched::Torrent(self.launch_torrent(tx, task.id, spec)?),
+            Kind::Torrent(spec) => {
+                Launched::Torrent(self.launch_torrent(tx, task.id, spec, task.speed_limit)?)
+            }
             Kind::Cloud(_) => {
                 let proxy = store::settings(tx)?.proxy;
                 Launched::Cloud(self.launch_cloud(tx, task, proxy)?)
@@ -2442,45 +2909,117 @@ impl Shared {
         tx: &Transaction<'_>,
         id: TaskId,
         spec: &TorrentSpec,
+        initial_limit: Option<NonZeroU64>,
     ) -> Result<TorrentRun, Error> {
         let engine = self.torrent_engine(store::torrent_session(tx)?)?;
         let resume = store::torrent_resume(tx, id)?;
         let cancel = CancellationToken::new();
+        let (speed_tx, speed_rx) = watch::channel(initial_limit);
         let events = self.events.clone();
+        let speed = self.speed.clone();
         let (info_hash, folder) = (spec.info_hash.clone(), torrent_folder(spec));
         let seeding = self.seeding.subscribe();
         let work = Box::pin({
             let cancel = cancel.clone();
             async move {
-                torrent::run(
+                let ended = torrent::run(
                     engine,
                     &info_hash,
                     resume,
                     folder,
-                    &seeding,
-                    cancel,
+                    torrent::RunControls {
+                        seeding,
+                        speed_limit: speed_rx,
+                        cancel,
+                    },
                     |progress| {
+                        speed.set_bt_rate(id, progress.download_rate);
                         events.send(Event::TorrentProgress {
                             id,
                             progress: Box::new(progress),
                         });
                     },
                 )
-                .await
+                .await;
+                speed.clear_bt_rate(id);
+                ended
             }
         });
-        Ok(TorrentRun { cancel, work })
+        Ok(TorrentRun {
+            cancel,
+            speed_limit: speed_tx,
+            work,
+        })
     }
 
-    /// 让停着的任务 `id` 再运行一次：`run` 为 [`Run::Resume`] 时照新建时的请求续传续录，为 [`Run::WriteRecorded`] 时
-    /// 不联网，只把任务目录里已录的直播写成输出。返回开始后的任务。
-    fn resume(self: &Arc<Self>, id: TaskId, run: Run) -> Result<Task, Error> {
+    /// 当前占用「同时下载数」并发名额的运行中任务个数（调用方持 `store` 锁）。
+    fn active_slots(&self) -> usize {
+        lock(&self.running)
+            .values()
+            .filter(|running| running.occupies_slot)
+            .count()
+    }
+
+    /// 检查并发名额并按队列顺序唤醒排队中的任务。
+    fn drain_queue(self: &Arc<Self>) {
+        let _entered = self.runtime.enter();
+        loop {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let max = match store.transaction().and_then(|tx| store::settings(&tx)) {
+                Ok(settings) => usize::from(settings.max_concurrent),
+                Err(_) => return,
+            };
+            if self.active_slots() >= max {
+                return;
+            }
+            let next_id = match store.transaction().and_then(|tx| store::queued_ids(&tx)) {
+                Ok(ids) => ids.into_iter().next(),
+                Err(_) => return,
+            };
+            let Some(id) = next_id else {
+                return;
+            };
+            if let Err(error) = self.resume_in(&mut store, id, Run::Resume, false) {
+                // 启动失败的任务标记为失败，避免卡死整条队列
+                let failure = match &error {
+                    Error::Core(core) => Failure::of(core),
+                    Error::NotLoggedIn => Failure {
+                        kind: crate::FailureKind::CloudLogin,
+                        message: error.to_string(),
+                    },
+                    Error::NoWorkDir(_) => Failure {
+                        kind: crate::FailureKind::Unrecoverable,
+                        message: error.to_string(),
+                    },
+                    _ => Failure {
+                        kind: crate::FailureKind::Other,
+                        message: error.to_string(),
+                    },
+                };
+                let ending = Ending::of(Status::Failed(failure));
+                let saved = self.save_in(&mut store, id, &ending);
+                self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+            }
+        }
+    }
+
+    /// 让停着的任务 `id` 再运行一次（或进入排队）；`bypass_queue` 为真时绕过并发上限立即开始。
+    fn resume(self: &Arc<Self>, id: TaskId, run: Run, bypass_queue: bool) -> Result<Task, Error> {
         let mut store = lock(&self.store);
-        self.resume_in(&mut store, id, run)
+        self.resume_in(&mut store, id, run, bypass_queue)
     }
 
     /// 同 [`Shared::resume`]；调用方持着 `store` 锁、在运行时里。
-    fn resume_in(self: &Arc<Self>, store: &mut Store, id: TaskId, run: Run) -> Result<Task, Error> {
+    fn resume_in(
+        self: &Arc<Self>,
+        store: &mut Store,
+        id: TaskId,
+        run: Run,
+        bypass_queue: bool,
+    ) -> Result<Task, Error> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
@@ -2495,6 +3034,21 @@ impl Shared {
                     Err(Error::InvalidInput(format!("{id}不是已定下的网页视频任务")))
                 }
             };
+        }
+        let needs_slot = spec_occupies_slot(&task.spec, run);
+        let max_concurrent = usize::from(store::settings(&tx)?.max_concurrent);
+        if !bypass_queue && needs_slot && self.active_slots() >= max_concurrent {
+            if task.status != Status::Queued {
+                task.status = Status::Queued;
+                store::set_status(&tx, id, &task.status)?;
+                self.commit(tx, applied)?;
+                self.events.send(Event::Changed {
+                    task: Box::new(task.clone()),
+                });
+            } else {
+                self.commit(tx, applied)?;
+            }
+            return Ok(task);
         }
         let job = match run {
             Run::Resume => self.launch(&tx, &task, false)?,
@@ -2526,7 +3080,8 @@ impl Shared {
                 task: Box::new(task.clone()),
             });
         }
-        self.track(&task, job, run);
+        let occupies_slot = needs_slot && !bypass_queue;
+        self.track(&task, job, run, occupies_slot);
         committed.map(|()| task)
     }
 
@@ -2567,19 +3122,25 @@ impl Shared {
     }
 
     /// 登记运行中的任务 `task`，转发它的进度，等它停下后把状态写进存储并发出 [`Event::Ended`]。调用方须在运行时里。
-    fn track(self: &Arc<Self>, task: &Task, job: Launched, run: Run) {
+    fn track(self: &Arc<Self>, task: &Task, job: Launched, run: Run, occupies_slot: bool) {
+        self.speed.notify();
         match job {
-            Launched::Hls(job) => self.track_hls(task, job, run),
-            Launched::File(job) => self.track_file(task, job),
-            Launched::Torrent(job) => self.track_torrent(task, job),
-            Launched::Cloud(run) => self.track_cloud(task, run),
-            Launched::Web(run) => self.track_web(task, run),
+            Launched::Hls(job) => self.track_hls(task, job, run, occupies_slot),
+            Launched::File(job) => self.track_file(task, job, occupies_slot),
+            Launched::Torrent(job) => self.track_torrent(task, job, occupies_slot),
+            Launched::Cloud(run) => self.track_cloud(task, run, occupies_slot),
+            Launched::Web(run) => self.track_web(task, run, occupies_slot),
         }
     }
 
     /// 登记运行中的任务 `id`：暂停与放弃经它找到任务，返回的登记释放时去掉。
-    fn register(self: &Arc<Self>, id: TaskId, control: Control) -> RunningGuard {
-        self.register_with(id, control, None)
+    fn register(
+        self: &Arc<Self>,
+        id: TaskId,
+        control: Control,
+        occupies_slot: bool,
+    ) -> RunningGuard {
+        self.register_entry(id, control, None, occupies_slot)
     }
 
     /// 同 [`Shared::register`]；`step` 为准备的一轮开始时的步骤（下载、录制的为 None）。这个任务已有登记时换掉它：
@@ -2589,6 +3150,16 @@ impl Shared {
         id: TaskId,
         control: Control,
         step: Option<prepare::Step>,
+    ) -> RunningGuard {
+        self.register_entry(id, control, step, false)
+    }
+
+    fn register_entry(
+        self: &Arc<Self>,
+        id: TaskId,
+        control: Control,
+        step: Option<prepare::Step>,
+        occupies_slot: bool,
     ) -> RunningGuard {
         let serial = self.serials.fetch_add(1, Ordering::Relaxed);
         let (stopped_tx, stopped) = watch::channel(false);
@@ -2600,6 +3171,7 @@ impl Shared {
                 serial,
                 step,
                 seat: None,
+                occupies_slot,
                 closing: false,
             },
         );
@@ -2618,21 +3190,89 @@ impl Shared {
         }
     }
 
-    /// 任务 `id` 停下了：在 `store` 锁内把 `ending`（连同这次运行了多久）写进存储（写不进时记为待补写）、发出
-    /// [`Event::Changed`] 与 [`Event::Ended`]，再去掉运行登记 `guard`：等它停下的操作（放弃、之后的继续）的事件都在
-    /// 这之后。
+    /// 任务 `id` 停下了：写结束状态、发事件、撤登记，随后触发完成后校验（若已完成）并唤醒排队中的下一任务。
     fn conclude(
-        &self,
+        self: &Arc<Self>,
         id: TaskId,
         mut ending: Ending,
         leftovers: Vec<Leftover>,
         guard: RunningGuard,
     ) {
         guard.stamp(&mut ending);
-        let mut store = lock(&self.store);
-        let saved = self.save_in(&mut store, id, &ending);
-        self.announce_in(&mut store, id, ending, None, leftovers, saved);
-        drop(guard);
+        let finished_task = {
+            let mut store = lock(&self.store);
+            let saved = self.save_in(&mut store, id, &ending);
+            let done_task = if ending.status == Status::Done {
+                saved.as_ref().ok().cloned()
+            } else {
+                None
+            };
+            self.announce_in(&mut store, id, ending, None, leftovers, saved);
+            drop(guard);
+            done_task
+        };
+        self.speed.notify();
+        self.drain_queue();
+        if let Some(task) = finished_task {
+            self.maybe_start_checksum(&task);
+        }
+    }
+
+    /// 若设置了完成后校验且任务输出为单个文件（跳过 BT），在后台异步计算哈希、汇报进度并持久化。
+    fn maybe_start_checksum(self: &Arc<Self>, task: &Task) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mode = match self.settings() {
+            Ok(settings) => settings.checksum,
+            Err(_) => return,
+        };
+        if mode == crate::ChecksumMode::Off {
+            return;
+        }
+        let Some(path) = single_checksum_path(&task.spec) else {
+            return;
+        };
+        let id = task.id;
+        let cancel = CancellationToken::new();
+        lock(&self.checksums).insert(id, cancel.clone());
+        let shared = self.clone();
+        self.tracker.spawn(async move {
+            let events = shared.events.clone();
+            let cancel_c = cancel.clone();
+            let path_c = path.clone();
+            let computed = tokio::task::spawn_blocking(move || {
+                if !path_c.is_file() {
+                    return Ok(None);
+                }
+                crate::checksum::compute(&path_c, mode, &cancel_c, |done, total| {
+                    events.send(Event::ChecksumProgress { id, done, total });
+                })
+                .map(Some)
+            })
+            .await
+            .expect("文件校验阻塞任务不会 panic");
+            lock(&shared.checksums).remove(&id);
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Ok(Some(checksums)) = computed else {
+                return;
+            };
+            if checksums.is_empty() {
+                return;
+            }
+            let mut store = lock(&shared.store);
+            let saved = shared.write_in(&mut store, |tx| {
+                store::set_checksums(tx, id, &checksums)?;
+                store::get(tx, id)?.ok_or(Error::NotFound(id))
+            });
+            if let Ok(task) = saved {
+                shared.events.send(Event::Changed {
+                    task: Box::new(task),
+                });
+            }
+        });
     }
 
     /// 把任务 `id` 的结束状态 `ending` 写进存储，返回写了之后的任务；写不进时记为待补写（并上之前没写进的），报出
@@ -2698,11 +3338,11 @@ impl Shared {
     }
 
     /// HLS 任务的 [`Shared::track`]：下载开始后的点播总片数与存储里记着的不同时记下。
-    fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run) {
+    fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run, occupies_slot: bool) {
         let (id, total) = (task.id, task.total);
         let live = task.spec.hls().is_some_and(|hls| hls.live);
         let control = job.control();
-        let guard = self.register(id, Control::Hls(control.clone()));
+        let guard = self.register(id, Control::Hls(control.clone()), occupies_slot);
         let shared = self.clone();
         self.tracker.spawn(async move {
             let done = CancellationToken::new();
@@ -2718,6 +3358,7 @@ impl Shared {
             let forwarded = forwarding
                 .await
                 .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
+            shared.speed.clear_live_rate(id);
             // 转发按节流取样，下得快时可能没见过下载阶段；按最后的进度再定一次点播的总片数。停在下载或写出阶段的，
             // 请求不开录制的必是点播，开了录制的要没见过录制阶段才是
             let last = control.progress().borrow().clone();
@@ -2754,18 +3395,28 @@ impl Shared {
     }
 
     /// 文件任务的 [`Shared::track`]。
-    fn track_file(self: &Arc<Self>, task: &Task, job: Job<FileOutput, FileProgress>) {
+    fn track_file(
+        self: &Arc<Self>,
+        task: &Task,
+        job: Job<FileOutput, FileProgress>,
+        occupies_slot: bool,
+    ) {
         let id = task.id;
         let control = job.control();
-        let guard = self.register(id, Control::File(control.clone()));
+        let guard = self.register(id, Control::File(control.clone()), occupies_slot);
         let shared = self.clone();
         self.tracker.spawn(async move {
             let done = CancellationToken::new();
             let events = shared.events.clone();
+            let speed = shared.speed.clone();
+            let mut last_received = 0u64;
             let forwarding = tokio::spawn(throttled(
                 control.progress(),
                 done.clone(),
                 move |progress| {
+                    let delta = progress.received.saturating_sub(last_received);
+                    last_received = progress.received;
+                    speed.record_core_bytes(delta);
                     events.send(Event::FileProgress {
                         id,
                         progress: Box::new(progress),
@@ -2798,9 +3449,16 @@ impl Shared {
     }
 
     /// BT 任务的 [`Shared::track`]：停下时要到的续传数据随结束状态写进存储。
-    fn track_torrent(self: &Arc<Self>, task: &Task, run: TorrentRun) {
+    fn track_torrent(self: &Arc<Self>, task: &Task, run: TorrentRun, occupies_slot: bool) {
         let id = task.id;
-        let guard = self.register(id, Control::Torrent(run.cancel.clone()));
+        let guard = self.register(
+            id,
+            Control::Torrent {
+                cancel: run.cancel.clone(),
+                speed_limit: run.speed_limit.clone(),
+            },
+            occupies_slot,
+        );
         let shared = self.clone();
         self.tracker.spawn(async move {
             let ended = run.work.await;
@@ -2831,9 +3489,16 @@ impl Shared {
     }
 
     /// 云离线任务的 [`Shared::track`]。
-    fn track_cloud(self: &Arc<Self>, task: &Task, run: cloud::CloudRun) {
+    fn track_cloud(self: &Arc<Self>, task: &Task, run: cloud::CloudRun, occupies_slot: bool) {
         let id = task.id;
-        let guard = self.register(id, Control::Cloud(run.cancel.clone()));
+        let guard = self.register(
+            id,
+            Control::Cloud {
+                cancel: run.cancel.clone(),
+                speed_limit: run.speed_limit.clone(),
+            },
+            occupies_slot,
+        );
         let shared = self.clone();
         self.tracker.spawn(async move {
             let (outcome, leftovers) = run.work.await;
@@ -2848,10 +3513,17 @@ impl Shared {
 
     /// 网页视频任务的 [`Shared::track`]：完成且写进了存储之后才删任务目录（里面有换上输出的标记，见
     /// `web_task::placed`）：写进之前中断的，下次开始时据它认出输出是自己的。
-    fn track_web(self: &Arc<Self>, task: &Task, run: web_task::WebRun) {
+    fn track_web(self: &Arc<Self>, task: &Task, run: web_task::WebRun, occupies_slot: bool) {
         let id = task.id;
         let work_dir = task.work_dir.clone();
-        let guard = self.register(id, Control::Web(run.cancel.clone()));
+        let guard = self.register(
+            id,
+            Control::Web {
+                cancel: run.cancel.clone(),
+                speed_limit: run.speed_limit.clone(),
+            },
+            occupies_slot,
+        );
         let shared = self.clone();
         self.tracker.spawn(async move {
             let (outcome, leftovers) = run.work.await;
@@ -2874,10 +3546,121 @@ impl Shared {
                     reason: error.to_string(),
                 });
             }
-            let mut store = lock(&shared.store);
-            shared.announce_in(&mut store, id, ending, None, leftovers, saved);
-            drop(guard);
+            let done_task = {
+                let mut store = lock(&shared.store);
+                let done_task = if ending.status == Status::Done {
+                    saved.as_ref().ok().cloned()
+                } else {
+                    None
+                };
+                shared.announce_in(&mut store, id, ending, None, leftovers, saved);
+                drop(guard);
+                done_task
+            };
+            shared.speed.notify();
+            shared.drain_queue();
+            if let Some(task) = done_task {
+                shared.maybe_start_checksum(&task);
+            }
         });
+    }
+}
+
+/// [`Shared::establish`] 的结果：定下成功，或命中重名询问停下等用户决定。
+#[derive(Debug)]
+enum EstablishOutcome {
+    Settled,
+    Duplicate(DuplicateOffer),
+}
+
+/// 判断已定下规格 `spec` 在以 `run` 方式启动时是否占用「同时下载数」并发名额。
+/// 直播录制与只写出已录的不占名额（晚开始会缺内容）。
+fn spec_occupies_slot(spec: &TaskSpec, run: Run) -> bool {
+    if run == Run::WriteRecorded {
+        return false;
+    }
+    match &spec.kind {
+        Kind::Pending(_) => false,
+        Kind::Hls(hls) => !hls.live,
+        Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => true,
+    }
+}
+
+/// 返回适合做完成后单文件校验的路径；BT 与多文件目录返回 `None`。
+fn single_checksum_path(spec: &TaskSpec) -> Option<PathBuf> {
+    match &spec.kind {
+        Kind::File(file) => Some(file.path.clone()),
+        Kind::Hls(hls) => match &hls.output {
+            OutputSpec::Mp4(path) | OutputSpec::Both { mp4: path, .. } => Some(path.clone()),
+            OutputSpec::Hls(_) => None,
+        },
+        Kind::Web(web) => Some(web.path.clone()),
+        Kind::Cloud(cloud) => cloud.root.clone(),
+        Kind::Torrent(_) | Kind::Pending(_) => None,
+    }
+}
+
+/// 每秒根据各通道实际下载吞吐在 `hs-m3u8-core`、BT 与插件 `download` 中转之间动态分配全局下载限速。
+async fn run_speed_allocator(shared: Weak<Shared>) {
+    let mut prev_plugin_bytes = 0u64;
+    let mut last_tick = Instant::now();
+    loop {
+        let Some(strong) = shared.upgrade() else {
+            return;
+        };
+        let elapsed = last_tick.elapsed().as_secs_f64().max(0.1);
+        last_tick = Instant::now();
+
+        let global = strong
+            .settings()
+            .ok()
+            .and_then(|settings| settings.download_limit);
+        let core_bytes = strong.speed.take_core_bytes();
+        let plugin_now = strong.speed.plugin_transferred();
+        let plugin_bytes = plugin_now.saturating_sub(prev_plugin_bytes);
+        prev_plugin_bytes = plugin_now;
+
+        match global {
+            None => {
+                strong.engine.set_speed_limit(None);
+                strong.bt.set_download_limit(None);
+                strong.speed.plugin_global().set(None);
+            }
+            Some(limit) => {
+                let core_active = lock(&strong.running)
+                    .values()
+                    .any(|r| r.occupies_slot && r.control.is_core_download());
+                let bt_active = strong.speed.bt_active()
+                    || lock(&strong.running)
+                        .values()
+                        .any(|r| matches!(r.control, Control::Torrent { .. }));
+                let plugin_active = strong.speed.plugin_active();
+                let core_rate = (core_bytes as f64 / elapsed) as u64;
+                let bt_rate = strong.speed.bt_total_rate();
+                let plugin_rate = (plugin_bytes as f64 / elapsed) as u64;
+                let live_bps = strong.speed.live_total_rate();
+                let caps = speed::allocate_budgets(
+                    limit.get(),
+                    live_bps,
+                    [core_active, bt_active, plugin_active],
+                    [core_rate, bt_rate, plugin_rate],
+                );
+                strong.engine.set_speed_limit(Some(caps[0]));
+                strong.bt.set_download_limit(Some(caps[1]));
+                strong.speed.plugin_global().set(Some(caps[2]));
+            }
+        }
+        let speed_mgr = strong.speed.clone();
+        let has_limit = global.is_some();
+        drop(strong);
+        if has_limit {
+            tokio::select! {
+                () = speed_mgr.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        } else {
+            speed_mgr.notified().await;
+        }
     }
 }
 
@@ -2930,8 +3713,23 @@ async fn forward_hls(
         total,
         recorded: false,
     };
+    let mut last_received = 0u64;
+    let mut live_sample = (Instant::now(), 0u64);
     throttled(control.progress(), done, |snapshot: Progress| {
-        seen.recorded |= snapshot.stage == JobStage::Recording;
+        let delta = snapshot.received.saturating_sub(last_received);
+        last_received = snapshot.received;
+        if snapshot.stage == JobStage::Recording {
+            seen.recorded = true;
+            let elapsed = live_sample.0.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let bytes = snapshot.received.saturating_sub(live_sample.1);
+                let bps = (bytes as f64 / elapsed.as_secs_f64()) as u64;
+                shared.speed.set_live_rate(id, bps);
+                live_sample = (Instant::now(), snapshot.received);
+            }
+        } else {
+            shared.speed.record_core_bytes(delta);
+        }
         // 点播的总片数在下载开始时就定了；直播与准备阶段不记
         let count = snapshot.segments.total;
         if snapshot.stage == JobStage::Downloading && count > 0 && seen.total != Some(count) {
@@ -3061,6 +3859,7 @@ fn request(task: &Task, proxy: Proxy) -> Result<JobRequest, Error> {
     let mut request = JobRequest::new(source, output_options(task)?);
     if !hls.live {
         request.live = None;
+        request.speed_limit = task.speed_limit;
     }
     Ok(request)
 }
@@ -3073,9 +3872,11 @@ fn file_request(task: &Task, file: &FileSpec, proxy: Proxy) -> Result<FileReques
     source.http.proxy = proxy;
     let mut output = FileOutputOptions::new(file.path.clone());
     output.work_dir = Some(task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?);
+    output.overwrite = task.overwrite;
     let mut request = FileRequest::new(source, output);
     request.chunk_size = file.chunk_size;
     request.expected = Some((&file.expected).into());
+    request.speed_limit = task.speed_limit;
     Ok(request)
 }
 
@@ -3085,6 +3886,7 @@ fn output_options(task: &Task) -> Result<OutputOptions, Error> {
     let hls = task.spec.hls().ok_or(Error::NotHls(task.id))?;
     let mut options = hls.output.options();
     options.work_dir = Some(task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?);
+    options.overwrite = task.overwrite;
     Ok(options)
 }
 

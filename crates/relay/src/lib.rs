@@ -11,18 +11,20 @@
 //! TCP 连接表带进程或用户），不是本用户的直接关掉。
 
 mod request;
+mod speed;
 mod upstream;
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use url::Url;
 
 pub use self::request::Target;
+pub use self::speed::SpeedLimit;
 
 /// 读请求头最多多久：对端连上了却不说话时不让连接一直占着。
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -53,6 +55,16 @@ impl Relay {
     /// 在 127.0.0.1 的一个空闲端口上开始中转，每条连接照 `route` 走，连不过去时调 `report`；在名为 solen-relay 的
     /// 后台线程上跑。建不起监听时为原因。
     pub fn start(route: Route, report: Report) -> Result<Relay, String> {
+        Self::start_throttled(route, report, Vec::new())
+    }
+
+    /// 同 [`Relay::start`]，并对从远端回传给客户端的下行字节流依次施加 `limits` 中的限速器（可同时包含全局与单任务限速）。
+    pub fn start_throttled(
+        route: Route,
+        report: Report,
+        limits: Vec<Arc<SpeedLimit>>,
+    ) -> Result<Relay, String> {
+        let limits = Arc::new(limits);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -75,7 +87,7 @@ impl Relay {
             .spawn(move || {
                 runtime.block_on(async move {
                     tokio::select! {
-                        () = accept_all(&listener, &route, &report) => {}
+                        () = accept_all(&listener, &route, &report, &limits) => {}
                         // 释放 Relay 时发，或它没发就被释放：都停
                         _ = stopped => {}
                     }
@@ -112,13 +124,18 @@ impl Drop for Relay {
 }
 
 /// 一个接一个地收连接，各在自己的任务里处理。收连接出错（多为文件描述符用尽）时隔一秒再收。
-async fn accept_all(listener: &TcpListener, route: &Route, report: &Report) {
+async fn accept_all(
+    listener: &TcpListener,
+    route: &Route,
+    report: &Report,
+    limits: &Arc<Vec<Arc<SpeedLimit>>>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let (route, report) = (route.clone(), report.clone());
+                let (route, report, limits) = (route.clone(), report.clone(), limits.clone());
                 // 任务归运行时所有，中转停下时随运行时取消
-                tokio::spawn(async move { serve(stream, &route, &report).await });
+                tokio::spawn(async move { serve(stream, &route, &report, &limits).await });
             }
             Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
@@ -126,7 +143,7 @@ async fn accept_all(listener: &TcpListener, route: &Route, report: &Report) {
 }
 
 /// 处理一条连接：读请求头、按路线连上目标、转发。出错时能回就回 502 与原因，回不了（对端已断）就关掉。
-async fn serve(mut client: TcpStream, route: &Route, report: &Report) {
+async fn serve(mut client: TcpStream, route: &Route, report: &Report, limits: &[Arc<SpeedLimit>]) {
     let head = match tokio::time::timeout(HEAD_TIMEOUT, request::read_head(&mut client)).await {
         Ok(Ok(head)) => head,
         Ok(Err(request::HeadError::Closed)) | Err(_) => return,
@@ -160,7 +177,48 @@ async fn serve(mut client: TcpStream, route: &Route, report: &Report) {
     if remote.write_all(&outgoing).await.is_err() {
         return;
     }
-    let _ended = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    if limits.is_empty() {
+        let _ended = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    } else {
+        let _ended = copy_throttled(client, remote, limits).await;
+    }
+}
+
+/// 双向转发：上行（`client -> remote`）不限速，下行（`remote -> client`）逐块经过所有 `limits`。
+async fn copy_throttled(
+    client: TcpStream,
+    remote: upstream::Stream,
+    limits: &[Arc<SpeedLimit>],
+) -> std::io::Result<()> {
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let (mut remote_r, mut remote_w) = tokio::io::split(remote);
+    let up = async {
+        let _ = tokio::io::copy(&mut client_r, &mut remote_w).await;
+        let _ = remote_w.shutdown().await;
+    };
+    let down = async {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let cap = limits
+                .iter()
+                .map(|limit| limit.chunk_size())
+                .min()
+                .unwrap_or(16 * 1024);
+            let n = match remote_r.read(&mut buf[..cap]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            for limit in limits {
+                limit.admit(n).await;
+            }
+            if client_w.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = client_w.shutdown().await;
+    };
+    tokio::join!(up, down);
+    Ok(())
 }
 
 /// 照 `upstream` 连上去，并给出连上后先发过去的字节。CONNECT：连上目标（经 HTTP 代理时建好隧道），先发请求头之后

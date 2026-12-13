@@ -121,7 +121,7 @@ pub fn file_name(url: &Url, given: Option<&str>) -> String {
 
 /// 把 `name` 整理成能用的文件名：主名照 [`clean_title`]，扩展名里不能出现在文件名里的字符换成 `_`。主名什么都不剩
 /// 时为空。
-fn clean_file_name(name: &str) -> String {
+pub(crate) fn clean_file_name(name: &str) -> String {
     let (stem, extension) = split_extension(name.trim());
     let stem = clean_title(stem);
     match extension {
@@ -259,6 +259,29 @@ pub fn file_work_dir(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// 检查 `folder` 中 `names` 的任意一项是否已被 `taken` 集合或磁盘上已存在的文件/目录占用。
+pub(crate) fn any_occupied(
+    folder: &Path,
+    names: &[String],
+    taken: &HashSet<String>,
+) -> Result<bool, Error> {
+    for name in names {
+        let path = folder.join(name);
+        if taken.contains(&path_key(&path.to_string_lossy())) {
+            return Ok(true);
+        }
+        let exists = path.try_exists().map_err(|cause| Error::Io {
+            action: crate::IoAction::Check,
+            path: path.clone(),
+            cause,
+        })?;
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `folder` 里不被占用的主名：`stem`，被占用时依次加 ` 2`、` 3`……；`names` 给出一个主名占用的各个文件名，其中任一个
 /// 在磁盘上已存在、或键（[`path_key`]）在 `taken` 里即算占用。
 fn free_stem(
@@ -267,26 +290,9 @@ fn free_stem(
     taken: &HashSet<String>,
     names: impl Fn(&str) -> Vec<String>,
 ) -> Result<String, Error> {
-    let occupied = |stem: &str| -> Result<bool, Error> {
-        for name in names(stem) {
-            let path = folder.join(name);
-            if taken.contains(&path_key(&path.to_string_lossy())) {
-                return Ok(true);
-            }
-            let exists = path.try_exists().map_err(|cause| Error::Io {
-                action: crate::IoAction::Check,
-                path: path.clone(),
-                cause,
-            })?;
-            if exists {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
     let mut chosen = stem.to_owned();
     let mut number = 1;
-    while occupied(&chosen)? {
+    while any_occupied(folder, &names(&chosen), taken)? {
         number += 1;
         chosen = format!("{stem} {number}");
     }

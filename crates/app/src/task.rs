@@ -7,6 +7,7 @@ use hs_m3u8_core::hls::Preference;
 use hs_m3u8_core::{MergedFile, OutputOptions, Target, Url, remux::Container};
 
 use crate::Failure;
+use crate::checksum::Checksums;
 use crate::preference::StoredPreference;
 
 /// 输出要哪几种。
@@ -35,6 +36,14 @@ pub(crate) struct Draft {
     pub headers: Vec<(String, String)>,
     /// 输出放在哪个目录，须是绝对路径
     pub folder: PathBuf,
+    /// 来源网页地址（网页找流、插件重定向等保留原网页）
+    pub source_page: Option<Url>,
+    /// 是否允许覆盖磁盘上已有的同名输出（用户在重名询问中选择覆盖时为 true）
+    pub overwrite: bool,
+    /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
+    pub auto_number: bool,
+    /// 用户在重名询问中指定的自定义文件名/主名
+    pub custom_name: Option<String>,
     pub kind: DraftKind,
 }
 
@@ -99,6 +108,8 @@ pub struct TaskSpec {
     pub url: Url,
     /// 额外的请求头，原样存储（含凭据时同样明文，存储文件只有本人可读写）
     pub headers: Vec<(String, String)>,
+    /// 来源网页地址（从网页找流、插件解析或重定向而来时保留原网页）
+    pub source_page: Option<Url>,
     pub kind: Kind,
 }
 
@@ -119,6 +130,8 @@ pub enum Kind {
 pub struct PendingSpec {
     /// 保存目录（绝对路径）：建任务时给的；定下时没另选保存目录的任务存到这里
     pub folder: PathBuf,
+    /// 按设置「按类型分目录」自动归入子目录；用户显式指定特定保存目录时为 false
+    pub auto_categorize: bool,
 }
 
 /// HLS 任务特有的内容。
@@ -298,6 +311,20 @@ impl TaskSpec {
             }
         }
     }
+
+    /// 可用系统浏览器打开的来源网页（仅 `http` / `https`）：优先 [`TaskSpec::source_page`]，网页视频任务未单独记时为 [`TaskSpec::url`]。
+    pub fn openable_source_page(&self) -> Option<&Url> {
+        let page = self.source_page.as_ref().or(match &self.kind {
+            Kind::Web(_) => Some(&self.url),
+            _ => None,
+        })?;
+        matches!(page.scheme(), "http" | "https").then_some(page)
+    }
+
+    /// 此任务是否是直播录制（不含点播）。
+    pub fn is_live(&self) -> bool {
+        self.hls().is_some_and(|hls| hls.live)
+    }
 }
 
 /// 输出：路径都是以文件名结尾的绝对路径。
@@ -340,7 +367,9 @@ pub enum Status {
     Waiting(Ask),
     /// 在下载或录制
     Running,
-    /// 用户暂停；任务目录保留，继续时续传（还没定下的从头准备）。应用异常退出时还在运行或准备中的，重开后也是这个状态
+    /// 排队中：已定下，等待同时下载名额
+    Queued,
+    /// 用户暂停；任务目录保留，继续时续传（还没定下的从头准备）。应用异常退出时还在运行、准备或排队中的，重开后也是这个状态
     Paused,
     /// 以错误结束；任务目录保留。还没定下的继续时从头准备
     Failed(Failure),
@@ -365,6 +394,8 @@ pub enum Ask {
     Page(PageAsk),
     /// 认这个网址的插件没装或坏了，等用户同意安装（见 [`crate::PluginOffer`]）
     Components,
+    /// 目标位置已有同名文件（设置「重名时 = 询问」），等用户选择另存为、覆盖或改名
+    Duplicate,
 }
 
 /// 要用户在网页里做什么。
@@ -390,6 +421,7 @@ impl Ask {
             Ask::Page(PageAsk::Login) => "page-login",
             Ask::Page(PageAsk::Play) => "page-play",
             Ask::Components => "components",
+            Ask::Duplicate => "duplicate",
         }
     }
 
@@ -404,13 +436,14 @@ impl Ask {
             "page-login" => Ask::Page(PageAsk::Login),
             "page-play" => Ask::Page(PageAsk::Play),
             "components" => Ask::Components,
+            "duplicate" => Ask::Duplicate,
             _ => return None,
         })
     }
 
     /// 全部取值：存储的测试逐个写入读回。
     #[cfg(test)]
-    pub(crate) const EVERY: [Ask; 8] = [
+    pub(crate) const EVERY: [Ask; 9] = [
         Ask::Quality,
         Ask::Files,
         Ask::Stream,
@@ -419,6 +452,7 @@ impl Ask {
         Ask::Page(PageAsk::Login),
         Ask::Page(PageAsk::Play),
         Ask::Components,
+        Ask::Duplicate,
     ];
 }
 
@@ -449,6 +483,18 @@ pub struct Task {
     pub finished_at: Option<i64>,
     /// 处于 [`Status::Running`] 的累计时长，每次停下时累加（准备中的不算）；第 13 版之前的各次运行不在内
     pub active: std::time::Duration,
+    /// 队列顺序键（越小越先开始）；暂停后保留，继续时恢复到原位置
+    pub queue_pos: i64,
+    /// 单任务下载限速，字节每秒；None 为不限（直播录制不适用）
+    pub speed_limit: Option<NonZeroU64>,
+    /// 重名询问中用户明确选择了覆盖已有输出
+    pub overwrite: bool,
+    /// 自动编号避开重名时的原始名称；用于完成页提示「已有同名文件，保存为 …」
+    pub renamed_from: Option<String>,
+    /// 完成后算出的单文件哈希值
+    pub checksums: Checksums,
+    /// 来源或元数据给出的期望哈希值（如有，完成页自动比对）
+    pub expected_checksum: Option<String>,
 }
 
 /// 完成时写出的结果，供之后显示。

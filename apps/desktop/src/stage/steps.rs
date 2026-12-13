@@ -26,6 +26,7 @@ fn label(walked: Walked) -> &'static str {
             Ask::Stream => tr!("选视频流", "選影音串流", "Choose stream"),
             Ask::Confirm => tr!("确认", "確認", "Confirm"),
             Ask::Components => tr!("确认安装", "確認安裝", "Confirm install"),
+            Ask::Duplicate => tr!("重名处理", "重名處理", "File exists"),
             Ask::Page(PageAsk::Challenge) => tr!("人机验证", "人機驗證", "Verification"),
             Ask::Page(PageAsk::Login) => tr!("登录", "登入", "Sign in"),
             Ask::Page(PageAsk::Play) => tr!("播放视频", "播放影片", "Play video"),

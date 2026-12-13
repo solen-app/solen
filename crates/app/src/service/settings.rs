@@ -1,6 +1,6 @@
 //! 读与改设置：各项先都校验过，再在一个事务里写，然后生效。
 
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use rusqlite::Transaction;
 
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
-use crate::{Error, Seeding, Settings, Theme, store};
+use crate::{CategoryRules, ChecksumMode, DuplicatePolicy, Error, Seeding, Settings, Theme, store};
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
 #[derive(Clone)]
@@ -27,6 +27,12 @@ pub enum Setting {
     WebPages(u8),
     ControlEnabled(bool),
     ControlPort(NonZeroU16),
+    MaxConcurrent(u8),
+    DownloadLimit(Option<NonZeroU64>),
+    Categorize(bool),
+    Categories(CategoryRules),
+    OnDuplicate(DuplicatePolicy),
+    Checksum(ChecksumMode),
 }
 
 impl Setting {
@@ -44,6 +50,10 @@ impl Setting {
             Setting::WebPages(pages) if !Settings::WEB_PAGES.contains(pages) => {
                 Err(Error::WebPages(*pages))
             }
+            Setting::MaxConcurrent(count) if !Settings::MAX_CONCURRENT.contains(count) => {
+                Err(Error::MaxConcurrent(*count))
+            }
+            Setting::Categories(rules) => rules.check(),
             _ => Ok(()),
         }
     }
@@ -63,6 +73,12 @@ impl Setting {
             Setting::WebPages(pages) => store::set_web_pages(tx, *pages),
             Setting::ControlEnabled(enabled) => store::set_control_enabled(tx, *enabled),
             Setting::ControlPort(port) => store::set_control_port(tx, *port),
+            Setting::MaxConcurrent(count) => store::set_max_concurrent(tx, *count),
+            Setting::DownloadLimit(limit) => store::set_download_limit(tx, *limit),
+            Setting::Categorize(enabled) => store::set_categorize(tx, *enabled),
+            Setting::Categories(rules) => store::set_categories(tx, rules),
+            Setting::OnDuplicate(policy) => store::set_on_duplicate(tx, *policy),
+            Setting::Checksum(mode) => store::set_checksum(tx, *mode),
         }
     }
 }
@@ -70,6 +86,8 @@ impl Setting {
 impl Shared {
     fn configure(self: &Arc<Self>, changes: Vec<Setting>) -> Result<(), Error> {
         changes.iter().try_for_each(Setting::check)?;
+        let mut drain_queue = false;
+        let mut update_speed = false;
         {
             let mut store = lock(&self.store);
             self.write_in(&mut store, |tx| {
@@ -77,8 +95,11 @@ impl Shared {
             })?;
             self.events.send(Event::SettingsChanged);
             for change in &changes {
-                if let Setting::WebPages(pages) = change {
-                    self.pages.set_limit(usize::from(*pages));
+                match change {
+                    Setting::WebPages(pages) => self.pages.set_limit(usize::from(*pages)),
+                    Setting::MaxConcurrent(_) => drain_queue = true,
+                    Setting::DownloadLimit(_) => update_speed = true,
+                    _ => {}
                 }
             }
         }
@@ -106,8 +127,20 @@ impl Shared {
                 | Setting::ConfirmBeforeStart(_)
                 | Setting::WebPages(_)
                 | Setting::ControlEnabled(_)
-                | Setting::ControlPort(_) => {}
+                | Setting::ControlPort(_)
+                | Setting::MaxConcurrent(_)
+                | Setting::DownloadLimit(_)
+                | Setting::Categorize(_)
+                | Setting::Categories(_)
+                | Setting::OnDuplicate(_)
+                | Setting::Checksum(_) => {}
             }
+        }
+        if drain_queue {
+            self.drain_queue();
+        }
+        if update_speed {
+            self.speed.notify();
         }
         Ok(())
     }
@@ -198,5 +231,35 @@ impl Handle {
     /// 记下控制协议的令牌：32 个随机字节的十六进制（小写）。
     pub fn set_control_token(&self, token: &str) -> Result<(), Error> {
         self.shared.write(|tx| store::set_control_token(tx, token))
+    }
+
+    /// 记下同时下载任务数上限（1 到 10）：调大时排队的任务随即按顺序启动，调小时已在下载的不受影响。
+    pub fn set_max_concurrent(&self, count: u8) -> Result<(), Error> {
+        self.configure(vec![Setting::MaxConcurrent(count)])
+    }
+
+    /// 记下全局下载限速（字节每秒；None 为不限），即时生效。
+    pub fn set_download_limit(&self, limit: Option<NonZeroU64>) -> Result<(), Error> {
+        self.configure(vec![Setting::DownloadLimit(limit)])
+    }
+
+    /// 记下是否启用按类型分目录。
+    pub fn set_categorize(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::Categorize(enabled)])
+    }
+
+    /// 记下按类型分目录规则。
+    pub fn set_categories(&self, rules: CategoryRules) -> Result<(), Error> {
+        self.configure(vec![Setting::Categories(rules)])
+    }
+
+    /// 记下重名文件处理策略。
+    pub fn set_on_duplicate(&self, policy: DuplicatePolicy) -> Result<(), Error> {
+        self.configure(vec![Setting::OnDuplicate(policy)])
+    }
+
+    /// 记下完成后校验模式。
+    pub fn set_checksum(&self, mode: ChecksumMode) -> Result<(), Error> {
+        self.configure(vec![Setting::Checksum(mode)])
     }
 }

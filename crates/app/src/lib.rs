@@ -2,6 +2,8 @@
 //! solen-torrent（BT）之上，不依赖界面框架。
 
 mod actions;
+mod category;
+mod checksum;
 mod crash;
 pub mod curl;
 mod data_dir;
@@ -30,6 +32,11 @@ mod update;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
+pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
+pub use checksum::{
+    ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
+    parse_expected as parse_expected_checksum,
+};
 pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
@@ -51,11 +58,11 @@ pub use plugins::{
 pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
-    Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, GitHub, Handle, Offer,
-    PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting, Snapshot, Stage, Step,
-    StreamOption, UpdateDownload, WebProgress,
+    Answer, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events,
+    GitHub, Handle, Offer, PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting,
+    Snapshot, Stage, Step, StreamOption, UpdateDownload, WebProgress,
 };
-pub use settings::{Seeding, Settings, Theme};
+pub use settings::{DuplicatePolicy, Seeding, Settings, Theme};
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;

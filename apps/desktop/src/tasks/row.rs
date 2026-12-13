@@ -98,6 +98,8 @@ pub struct Row {
     pub cloud_progress: Option<CloudProgress>,
     /// 网页视频任务这次运行最近的进度；继续时清掉
     pub web_progress: Option<WebProgress>,
+    /// 完成后校验的实时进度（已读字节、总字节）；校验完成后随 `task.checksums` 清掉
+    pub checksum_progress: Option<(u64, u64)>,
     /// 任务不在运行时任务目录里已完成的内容；停下时作废重读，运行中留着继续前读到的（云离线的随取回重读）
     pub disk: Disk,
     /// 读任务目录的代次：每次作废 `disk` 时加一，只收发起时代次相同的结果
@@ -152,6 +154,15 @@ impl Row {
                 signals::Message::Raw(failure.message.clone()),
             );
         }
+        if let Some(original) = &task.renamed_from {
+            let _ = original;
+            signals::push(
+                &mut signals,
+                None,
+                Level::Info,
+                signals::Message::DuplicateRenamed(file_name.clone()),
+            );
+        }
         Row {
             task,
             progress: None,
@@ -159,6 +170,7 @@ impl Row {
             torrent_progress: None,
             cloud_progress: None,
             web_progress: None,
+            checksum_progress: None,
             disk: Disk::Unread,
             reading: 0,
             present: None,
@@ -587,6 +599,7 @@ pub mod sample {
             spec: TaskSpec {
                 title: "talk".into(),
                 url: "https://a.example/talk.m3u8".parse().unwrap(),
+                source_page: None,
                 headers: Vec::new(),
                 kind: Kind::Hls(HlsSpec {
                     preference: StoredPreference::try_from(&Preference::default()).unwrap(),
@@ -603,6 +616,12 @@ pub mod sample {
             seeding: false,
             finished_at: None,
             active: std::time::Duration::ZERO,
+            queue_pos: 0,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: solen_app::Checksums::default(),
+            expected_checksum: None,
         };
         Row::new(task, Instant::now(), 0)
     }

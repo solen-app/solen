@@ -308,7 +308,15 @@ fn first_line(text: &str) -> String {
 impl Render for PasteBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.typing(window, cx);
-        let folder = format::path(self.tasks.read(cx).folder(), self.home.as_deref());
+        let tasks = self.tasks.read(cx);
+        let folder = {
+            let base = format::path(tasks.folder(), self.home.as_deref());
+            if tasks.settings().categorize {
+                tr_format!("{base} · 按类型", "{base} · 依類型", "{base} · By type")
+            } else {
+                base
+            }
+        };
         let bar = div()
             .w_full()
             .h(px(if self.standby { STANDBY_HEIGHT } else { HEIGHT }))

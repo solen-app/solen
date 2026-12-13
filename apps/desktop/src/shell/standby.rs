@@ -90,12 +90,18 @@ impl Shell {
             .gap(px(22.))
             .text_size(px(12.))
             .text_color(theme::ink_3())
-            .child(tr_format!(
-                "保存到 {}",
-                "儲存到 {}",
-                "Save to {}",
-                format::path(tasks.folder(), self.home.as_deref())
-            ))
+            .child({
+                let base = format::path(tasks.folder(), self.home.as_deref());
+                if tasks.settings().categorize {
+                    tr_format!(
+                        "保存到 {base} · 按类型",
+                        "儲存到 {base} · 依類型",
+                        "Save to {base} · By type"
+                    )
+                } else {
+                    tr_format!("保存到 {base}", "儲存到 {base}", "Save to {base}")
+                }
+            })
             .child(network)
             .child(pikpak);
         div()

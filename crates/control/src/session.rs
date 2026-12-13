@@ -320,6 +320,14 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             }
             Done::Now(json!({}))
         }
+        Call::Reorder(call::Reorder { id, before }) => {
+            handle.move_in_queue(TaskId(id), before.map(TaskId))?;
+            Done::Now(json!({}))
+        }
+        Call::SetSpeedLimit(call::SetSpeedLimit { id, limit }) => {
+            handle.set_task_speed_limit(TaskId(id), limit)?;
+            Done::Now(json!({}))
+        }
         Call::Settings => Done::Now(wire::settings(&handle.settings()?)),
         Call::SetSettings(patch) => {
             configure(handle, *patch)?;
@@ -475,6 +483,7 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
 }
 
 fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
     let folder = match folder {
         Some(folder) => folder,
         None => context
@@ -488,7 +497,9 @@ fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done,
         .ok()
         .and_then(|since| i64::try_from(since.as_secs()).ok())
         .ok_or_else(|| Fault::internal("系统时间不对"))?;
-    let pasting = context.handle.paste(text, &folder, at);
+    let pasting = context
+        .handle
+        .paste_with_categorize(text, &folder, at, auto_categorize);
     Ok(later(
         async move { pasting.await.map(Ok::<_, Error>) },
         |lines| {
@@ -522,6 +533,8 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::SwitchToMatroska => drop(handle.switch_web_to_matroska(id)?),
         call::Action::Offload => drop(handle.offload(id, CloudProvider::PikPak)?),
         call::Action::OpenPage => handle.open_page(id)?,
+        call::Action::StartNow => drop(handle.start_now(id)?),
+        call::Action::MoveToFront => handle.move_to_front(&[id])?,
         call::Action::Forget => return Ok(later(handle.forget(id), |()| json!({}))),
         call::Action::Discard => {
             return Ok(later(handle.discard(id), |leftovers| {
@@ -576,6 +589,16 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::SkipInstall {} => Answer::SkipInstall,
         call::Answer::LoggedIn {} => Answer::LoggedIn,
         call::Answer::SkipLogin {} => Answer::SkipLogin,
+        call::Answer::Duplicate { mode, name } => Answer::Duplicate(match mode {
+            call::DuplicateMode::AutoNumber => solen_app::DuplicateChoice::AutoNumber,
+            call::DuplicateMode::Overwrite => solen_app::DuplicateChoice::Overwrite,
+            call::DuplicateMode::Rename => {
+                let name = name.ok_or_else(|| {
+                    Fault::invalid_params("duplicate rename requires a non-empty name")
+                })?;
+                solen_app::DuplicateChoice::Rename(name)
+            }
+        }),
     })
 }
 
@@ -614,6 +637,12 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         web_preference,
         confirm_before_start,
         web_pages,
+        max_concurrent,
+        download_limit,
+        categorize,
+        categories,
+        on_duplicate,
+        checksum,
     } = patch;
     let proxy = match proxy.as_deref() {
         None => None,
@@ -653,6 +682,36 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         call::Preference::Compatible => Preference::Compatible,
         call::Preference::Quality => Preference::Quality,
     });
+    let categories = match categories {
+        None => None,
+        Some(patch_map) => {
+            let mut rules = handle.settings()?.categories;
+            for (key, item) in patch_map {
+                let cat = solen_app::Category::parse(&key).ok_or_else(|| {
+                    Fault::invalid_params(format!("unknown category: {key}"))
+                        .with_parameters(json!({"field":"categories"}))
+                })?;
+                let mut current = rules.get(cat).clone();
+                if let Some(exts) = item.extensions {
+                    current.extensions = exts;
+                }
+                if let Some(folder) = item.folder {
+                    current.folder = folder;
+                }
+                rules.set(cat, current);
+            }
+            Some(rules)
+        }
+    };
+    let on_duplicate = on_duplicate.map(|policy| match policy {
+        call::DuplicatePolicy::AutoNumber => solen_app::DuplicatePolicy::AutoNumber,
+        call::DuplicatePolicy::Ask => solen_app::DuplicatePolicy::Ask,
+    });
+    let checksum = checksum.map(|mode| match mode {
+        call::ChecksumMode::Sha256 => solen_app::ChecksumMode::Sha256,
+        call::ChecksumMode::Sha256AndMd5 => solen_app::ChecksumMode::Sha256AndMd5,
+        call::ChecksumMode::Off => solen_app::ChecksumMode::Off,
+    });
     let changes = [
         folder.map(Setting::Folder),
         proxy.map(Setting::Proxy),
@@ -665,6 +724,12 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         preference.map(Setting::WebPreference),
         confirm_before_start.map(Setting::ConfirmBeforeStart),
         web_pages.map(Setting::WebPages),
+        max_concurrent.map(Setting::MaxConcurrent),
+        download_limit.map(Setting::DownloadLimit),
+        categorize.map(Setting::Categorize),
+        categories.map(Setting::Categories),
+        on_duplicate.map(Setting::OnDuplicate),
+        checksum.map(Setting::Checksum),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

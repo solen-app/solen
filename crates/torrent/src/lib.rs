@@ -30,6 +30,8 @@ mod ffi {
         peer_fingerprint: String,
         /// 整个会话的上传限速，字节每秒；0 为不限
         upload_limit: i32,
+        /// 整个会话的下载限速，字节每秒；0 为不限
+        download_limit: i32,
         /// 节点连接、tracker、DHT 与 uTP 经的 SOCKS5 代理；`host` 为空时直连
         proxy: SocksProxy,
         /// 上次 [`Session::session_state`] 写出的 DHT 状态（路由表里的节点），启动时载入就不必从头找节点；空时从头找
@@ -286,6 +288,12 @@ mod ffi {
         fn save_resume_data(self: &Session, id: &str) -> Result<()>;
         fn listen_port(self: &Session) -> u16;
         fn set_upload_limit(self: &Session, bytes_per_second: i32);
+        fn set_download_limit(self: &Session, bytes_per_second: i32);
+        fn set_torrent_download_limit(
+            self: &Session,
+            id: &str,
+            bytes_per_second: i32,
+        ) -> Result<()>;
         fn set_proxy(self: &Session, proxy: &SocksProxy);
         fn reconnect_proxy(self: &Session, proxy: &SocksProxy);
         fn network(self: &Session) -> NetworkStatus;
@@ -478,6 +486,22 @@ impl Session {
     /// 改整个会话的上传限速，字节每秒；0 为不限。
     pub fn set_upload_limit(&self, bytes_per_second: i32) {
         self.inner().set_upload_limit(bytes_per_second);
+    }
+
+    /// 改整个会话的下载限速，字节每秒；0 为不限。
+    pub fn set_download_limit(&self, bytes_per_second: i32) {
+        self.inner().set_download_limit(bytes_per_second);
+    }
+
+    /// 改单个种子的下载限速，字节每秒；0 或负数为不限。没有这个种子时报错。
+    pub fn set_torrent_download_limit(
+        &self,
+        id: &TorrentId,
+        bytes_per_second: i32,
+    ) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .set_torrent_download_limit(id.as_str(), bytes_per_second)?)
     }
 
     /// 改经的代理（见 [`SocksProxy`]；`host` 为空时改回直连）：libtorrent 随即重开监听，之后的连接照它，已连着的不断；

@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, list,
     px,
 };
@@ -37,6 +37,8 @@ pub enum Group {
     Waiting,
     /// 准备中、在运行、放弃中：新建先后，旧的在上
     Active,
+    /// 等待下载名额：启动顺序（queue_pos ASC, id ASC）
+    Queued,
     /// 暂停：新建先后
     Paused,
     /// 完成：在做种的在最前，其余按完成时刻、新的在上，没有完成时刻的（旧版本完成的）在后、按新建先后
@@ -51,6 +53,7 @@ impl Group {
         match &row.task.status {
             Status::Waiting(_) | Status::Failed(_) | Status::DiscardUnfinished => Group::Waiting,
             Status::Preparing | Status::Running => Group::Active,
+            Status::Queued => Group::Queued,
             Status::Paused => Group::Paused,
             Status::Done => Group::Done,
         }
@@ -60,9 +63,88 @@ impl Group {
         match self {
             Group::Waiting => tr!("等你处理", "等你處理", "Needs attention"),
             Group::Active => tr!("进行中", "進行中", "Active"),
+            Group::Queued => tr!("排队中", "排隊中", "Queued"),
             Group::Paused => tr!("已暂停", "已暫停", "Paused"),
             Group::Done => tr!("已完成", "已完成", "Completed"),
         }
+    }
+}
+
+/// 列表的类型筛选。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum KindFilter {
+    #[default]
+    All,
+    File,
+    Video,
+    Live,
+    Torrent,
+    Cloud,
+}
+
+impl KindFilter {
+    pub const ALL: [KindFilter; 6] = [
+        KindFilter::All,
+        KindFilter::File,
+        KindFilter::Video,
+        KindFilter::Live,
+        KindFilter::Torrent,
+        KindFilter::Cloud,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KindFilter::All => tr!("全部类型", "全部類型", "All types"),
+            KindFilter::File => tr!("文件", "檔案", "Files"),
+            KindFilter::Video => tr!("视频", "影片", "Video"),
+            KindFilter::Live => tr!("直播", "直播", "Live"),
+            KindFilter::Torrent => "BT",
+            KindFilter::Cloud => tr!("云离线", "雲離線", "Cloud"),
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            KindFilter::All => tr!("全部", "全部", "All"),
+            _ => self.label(),
+        }
+    }
+
+    fn matches(self, row: &Row) -> bool {
+        match self {
+            KindFilter::All => true,
+            KindFilter::File => matches!(row.task.spec.kind, Kind::File(_)),
+            KindFilter::Video => {
+                (matches!(row.task.spec.kind, Kind::Hls(_)) && !row.recording())
+                    || matches!(row.task.spec.kind, Kind::Web(_))
+            }
+            KindFilter::Live => row.recording(),
+            KindFilter::Torrent => matches!(row.task.spec.kind, Kind::Torrent(_)),
+            KindFilter::Cloud => matches!(row.task.spec.kind, Kind::Cloud(_)),
+        }
+    }
+}
+
+/// 排队行拖动时的负载。
+#[derive(Clone, Copy)]
+struct DraggedQueued(TaskId);
+
+struct DragGhost {
+    title: String,
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(widgets::CONTROL_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::accent())
+            .text_size(px(13.))
+            .text_color(theme::ink())
+            .child(self.title.clone())
     }
 }
 
@@ -90,6 +172,10 @@ pub enum By {
 pub enum ListEvent {
     /// 选中换了；没有任务时 `id` 为 None
     Selected { id: Option<TaskId>, by: By },
+    /// 多选集合发生变化
+    SelectionChanged,
+    /// 点击「排队中」组标题右侧的「同时 N 个 ▾」
+    OpenConcurrency,
 }
 
 pub struct TaskList {
@@ -98,6 +184,14 @@ pub struct TaskList {
     entries: Vec<Entry>,
     state: ListState,
     selected: Option<TaskId>,
+    /// 多选集合（数量 >= 2 时进入多选模式；按选中或列表顺序维护）
+    multi: Vec<TaskId>,
+    /// Shift 连选锚点
+    anchor: Option<TaskId>,
+    /// 搜索过滤关键词（小写匹配任务名、来源主机、文件名）
+    search: String,
+    /// 类型筛选
+    kind_filter: KindFilter,
     /// 要选中、还没加进列表的任务（粘贴的结果可能比任务的事件先到）：加进来时选中它
     wanted: Option<(TaskId, By)>,
     /// 有准备中的行时让小弧转动的定时器；没有时为 None
@@ -119,6 +213,10 @@ impl TaskList {
             entries: Vec::new(),
             state: ListState::new(0, ListAlignment::Top, px(ROW_HEIGHT * 4.)),
             selected: None,
+            multi: Vec::new(),
+            anchor: None,
+            search: String::new(),
+            kind_filter: KindFilter::All,
             wanted: None,
             spinning: None,
             spin_since: Instant::now(),
@@ -126,11 +224,90 @@ impl TaskList {
         };
         list.sync(cx);
         list.selected = list.first_task();
+        list.anchor = list.selected;
         list
     }
 
     pub fn selected(&self) -> Option<TaskId> {
         self.selected
+    }
+
+    /// 当前是否处于多选模式（选中了 2 个及以上任务）。
+    pub fn is_multi(&self) -> bool {
+        self.multi.len() >= 2
+    }
+
+    /// 当前多选的任务编号列表（按列表当前顺序排好）。
+    pub fn multi_selected(&self) -> Vec<TaskId> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Task(id, _) if self.multi.contains(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 清除多选，回到单选。
+    pub fn clear_multi(&mut self, cx: &mut Context<Self>) {
+        if self.multi.is_empty() {
+            return;
+        }
+        self.multi.clear();
+        cx.emit(ListEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    /// 选中当前列表里列出的全部任务（⌘A / Ctrl+A）。
+    pub fn select_all_visible(&mut self, cx: &mut Context<Self>) {
+        let all: Vec<TaskId> = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Task(id, _) => Some(*id),
+                Entry::Group(..) => None,
+            })
+            .collect();
+        if all.len() >= 2 {
+            self.multi = all;
+            if self.selected.is_none() {
+                self.selected = self.multi.first().copied();
+            }
+            cx.emit(ListEvent::SelectionChanged);
+            cx.notify();
+        } else if let Some(&only) = all.first() {
+            self.select(only, By::Key, cx);
+        }
+    }
+
+    pub fn kind_filter(&self) -> KindFilter {
+        self.kind_filter
+    }
+
+    pub fn set_kind_filter(&mut self, filter: KindFilter, cx: &mut Context<Self>) {
+        if self.kind_filter != filter {
+            self.kind_filter = filter;
+            self.sync(cx);
+        }
+    }
+
+    pub fn set_search(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.search != query {
+            self.search = query;
+            self.sync(cx);
+        }
+    }
+
+    pub fn search(&self) -> &str {
+        &self.search
+    }
+
+    /// 当前可见的任务总数（搜索与类型筛选之后）。
+    pub fn visible_task_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Task(..)))
+            .count()
     }
 
     /// 选中任务 `id` 并滚到看得见；它还不在列表里时等它加进来再选。
@@ -139,11 +316,75 @@ impl TaskList {
             self.wanted = Some((id, by));
             return;
         };
+        let had_multi = !self.multi.is_empty();
+        self.multi.clear();
         self.wanted = None;
         self.state.scroll_to_reveal_item(index);
         self.selected = Some(id);
+        self.anchor = Some(id);
+        if had_multi {
+            cx.emit(ListEvent::SelectionChanged);
+        }
         cx.emit(ListEvent::Selected { id: Some(id), by });
         cx.notify();
+    }
+
+    /// 处理点击行：⌘/Ctrl 逐个加减，Shift 按当前可见列表连选，普通点击单选。
+    fn click_row(&mut self, id: TaskId, event: &ClickEvent, cx: &mut Context<Self>) {
+        let mods = event.modifiers();
+        let toggle = if cfg!(target_os = "macos") {
+            mods.platform
+        } else {
+            mods.control
+        };
+        if toggle {
+            if self.multi.is_empty()
+                && let Some(prev) = self.selected
+                && prev != id
+            {
+                self.multi.push(prev);
+            }
+            if let Some(pos) = self.multi.iter().position(|x| *x == id) {
+                self.multi.remove(pos);
+                if self.multi.len() == 1 {
+                    let remain = self.multi.remove(0);
+                    self.selected = Some(remain);
+                    self.anchor = Some(remain);
+                }
+            } else {
+                self.multi.push(id);
+                self.selected = Some(id);
+                self.anchor = Some(id);
+            }
+            cx.emit(ListEvent::SelectionChanged);
+            cx.notify();
+        } else if mods.shift {
+            let visible: Vec<TaskId> = self
+                .entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Task(tid, _) => Some(*tid),
+                    Entry::Group(..) => None,
+                })
+                .collect();
+            let anchor = self.anchor.or(self.selected).unwrap_or(id);
+            let a = visible.iter().position(|x| *x == anchor);
+            let b = visible.iter().position(|x| *x == id);
+            if let (Some(a), Some(b)) = (a, b) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                let range: Vec<TaskId> = visible[lo..=hi].to_vec();
+                if range.len() >= 2 {
+                    self.multi = range;
+                    self.selected = Some(id);
+                    cx.emit(ListEvent::SelectionChanged);
+                    cx.notify();
+                    return;
+                }
+            }
+            self.select(id, By::Click, cx);
+        } else {
+            self.select(id, By::Click, cx);
+        }
     }
 
     /// 换到列表里的下一个任务（`down` 为 false 时上一个）；已在头尾时不动。
@@ -181,8 +422,30 @@ impl TaskList {
     /// 任务变了：重排各行，只把变了的一段告诉虚拟列表（滚动位置不动）；选中的任务不在了时换一个；有准备中的行时
     /// 让小弧转起来。
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let entries = arrange(self.tasks.read(cx).rows());
+        let filtered: Vec<&Row> = {
+            let tasks = self.tasks.read(cx);
+            let q = self.search.trim().to_ascii_lowercase();
+            tasks
+                .rows()
+                .iter()
+                .filter(|row| self.kind_filter.matches(row) && matches_search(row, &q))
+                .collect()
+        };
+        let entries = arrange_refs(&filtered);
         let old = std::mem::replace(&mut self.entries, entries);
+        // 清理已不在当前列表中的多选项
+        let before_multi = self.multi.len();
+        self.multi.retain(|id| {
+            self.entries
+                .iter()
+                .any(|e| matches!(e, Entry::Task(at, _) if at == id))
+        });
+        if self.multi.len() == 1 {
+            self.multi.clear();
+        }
+        if self.multi.len() != before_multi {
+            cx.emit(ListEvent::SelectionChanged);
+        }
         let prefix = old
             .iter()
             .zip(&self.entries)
@@ -255,7 +518,11 @@ impl TaskList {
             unreachable!("虚拟列表的项数随各行一起改");
         };
         match entry {
-            Entry::Group(group, count) => group_title(group, count, index == 0).into_any_element(),
+            Entry::Group(group, count) => {
+                let max_concurrent = self.tasks.read(cx).settings().max_concurrent;
+                self.render_group_title(group, count, index == 0, max_concurrent, cx)
+                    .into_any_element()
+            }
             Entry::Task(id, group) => {
                 let tasks = self.tasks.read(cx);
                 let Some(row) = tasks.row(id) else {
@@ -263,11 +530,22 @@ impl TaskList {
                 };
                 let now = Instant::now();
                 let pages = pages_open(tasks.rows());
-                let look = look(row, now, clock::unix_now(), (pages, tasks.web_pages()));
-                let selected = self.selected == Some(id);
+                let rank = (group == Group::Queued).then(|| tasks.queue_rank(id).unwrap_or(1));
+                let look = look(
+                    row,
+                    now,
+                    clock::unix_now(),
+                    (pages, tasks.web_pages()),
+                    rank,
+                );
+                let selected = if self.is_multi() {
+                    self.multi.contains(&id)
+                } else {
+                    self.selected == Some(id)
+                };
                 let shown = Shown {
                     selected,
-                    beside: selected && !super::single_column(window),
+                    beside: selected && !self.is_multi() && !super::single_column(window),
                     spin: self.spin_since.elapsed().as_secs_f32() / SEEK_TURN.as_secs_f32(),
                 };
                 self.render_row(row, group, look, shown, cx)
@@ -306,7 +584,26 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.select(id, By::Click, cx)));
+            .on_click(cx.listener(move |this, event, _, cx| this.click_row(id, event, cx)));
+        let item = if group == Group::Queued {
+            let drag_title = row.task.spec.title.clone();
+            item.on_drag(DraggedQueued(id), move |_, _, _, cx| {
+                cx.new(|_| DragGhost {
+                    title: drag_title.clone(),
+                })
+            })
+            .drag_over::<DraggedQueued>(|style, _, _, _| {
+                style.border_t_2().border_color(theme::accent())
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedQueued, _, cx| {
+                if dragged.0 != id {
+                    this.tasks
+                        .update(cx, |tasks, cx| tasks.move_in_queue(dragged.0, Some(id), cx));
+                }
+            }))
+        } else {
+            item
+        };
         let item = if selected {
             widgets::lit(item, Toward::Right, color)
         } else {
@@ -398,45 +695,96 @@ impl Render for TaskList {
     }
 }
 
-/// 组标题：组名与里面的任务数；等你处理的组名为警告色。
-fn group_title(group: Group, count: usize, first: bool) -> impl IntoElement {
-    div()
-        .flex()
-        .items_baseline()
-        .gap(px(8.))
-        .px(px(14.))
-        .pt(px(if first { 10. } else { 16. }))
-        .pb(px(6.))
-        .text_size(px(11.))
-        .text_color(theme::ink_3())
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if group == Group::Waiting {
-                    theme::warn()
-                } else {
-                    theme::alpha(theme::ink(), 0.8)
-                })
-                .child(group.title()),
-        )
-        .child(count.to_string())
+impl TaskList {
+    /// 组标题：组名与里面的任务数；等你处理的组名为警告色；排队中右边带「同时 N 个 ▾」。
+    fn render_group_title(
+        &self,
+        group: Group,
+        count: usize,
+        first: bool,
+        max_concurrent: u8,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(14.))
+            .pt(px(if first { 10. } else { 16. }))
+            .pb(px(6.))
+            .text_size(px(11.))
+            .text_color(theme::ink_3())
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if group == Group::Waiting {
+                                theme::warn()
+                            } else {
+                                theme::alpha(theme::ink(), 0.8)
+                            })
+                            .child(group.title()),
+                    )
+                    .child(count.to_string()),
+            )
+            .children((group == Group::Queued).then(|| {
+                div()
+                    .id("queue-concurrent-btn")
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .text_size(px(11.))
+                    .text_color(theme::ink_3())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ListEvent::OpenConcurrency)))
+                    .child(tr_format!(
+                        "同时 {max_concurrent} 个 ▾",
+                        "同時 {max_concurrent} 個 ▾",
+                        "Max {max_concurrent} ▾"
+                    ))
+            }))
+    }
+}
+
+/// 匹配搜索关键词（任务名、来源主机、文件名）。
+fn matches_search(row: &Row, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    row.task.spec.title.to_ascii_lowercase().contains(query)
+        || row.file_name.to_ascii_lowercase().contains(query)
+        || format::source(&row.task.spec.url)
+            .to_ascii_lowercase()
+            .contains(query)
 }
 
 /// 按组、组内按各自的顺序排好的各行（见 [`Group`]）。
 fn arrange(rows: &[Row]) -> Vec<Entry> {
-    let mut groups: [Vec<&Row>; 4] = Default::default();
+    let refs: Vec<&Row> = rows.iter().collect();
+    arrange_refs(&refs)
+}
+
+fn arrange_refs(rows: &[&Row]) -> Vec<Entry> {
+    let mut groups: [Vec<&Row>; 5] = Default::default();
     for row in rows {
         let at = match Group::of(row) {
             Group::Waiting => 0,
             Group::Active => 1,
-            Group::Paused => 2,
-            Group::Done => 3,
+            Group::Queued => 2,
+            Group::Paused => 3,
+            Group::Done => 4,
         };
         groups[at].push(row);
     }
     // 各行本来按新建先后；排序是稳定的，相同的保持新建先后
     groups[0].sort_by_key(|row| std::cmp::Reverse(row.since));
-    groups[3].sort_by_key(|row| {
+    groups[2].sort_by_key(|row| (row.task.queue_pos, row.task.id.0));
+    groups[4].sort_by_key(|row| {
         (
             !row.task.seeding,
             row.task.finished_at.is_none(),
@@ -444,9 +792,15 @@ fn arrange(rows: &[Row]) -> Vec<Entry> {
         )
     });
     let mut entries = Vec::new();
-    for (group, rows) in [Group::Waiting, Group::Active, Group::Paused, Group::Done]
-        .into_iter()
-        .zip(groups)
+    for (group, rows) in [
+        Group::Waiting,
+        Group::Active,
+        Group::Queued,
+        Group::Paused,
+        Group::Done,
+    ]
+    .into_iter()
+    .zip(groups)
     {
         if rows.is_empty() {
             continue;
@@ -539,6 +893,8 @@ enum Mark {
     Seeking,
     /// 等用户处理：警告色虚线圈加圆点
     Needs,
+    /// 排队中：灰环加一圈点线
+    Queued,
     /// 进度环：比例（0 到 1）与颜色
     Progress(f32, Hsla),
     /// 直播录制：直播色圈加实心点
@@ -570,7 +926,7 @@ struct Look {
 }
 
 /// 任务 `row` 在列表里的样子；`now` 为算速度的时刻，`unix` 为此刻的 Unix 秒，`pages` 为开着的内置网页数与上限。
-fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
+fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Option<u32>) -> Look {
     let source = format::source(&row.task.spec.url);
     let text = |main: String| Right::Text {
         main,
@@ -651,6 +1007,18 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8)) -> Look {
                 mark: Mark::Progress(fraction, color),
                 detail: join(parts),
                 right: speed(row, now),
+            }
+        }
+        Status::Queued => {
+            let size = FileAmount::of(row)
+                .and_then(|a| a.total.or((a.bytes > 0).then_some(a.bytes)))
+                .or_else(|| row.task.spec.file().and_then(|f| f.expected.length))
+                .map(|bytes| tr_format!("约 {}", "約 {}", "≈ {}", format::bytes(bytes)));
+            let rank = queue_rank.unwrap_or(1);
+            Look {
+                mark: Mark::Queued,
+                detail: join([Some(source), Some(kind(row)), size]),
+                right: text(tr_format!("第 {rank} 位", "第 {rank} 位", "#{rank}")),
             }
         }
         Status::Paused => {
@@ -845,6 +1213,9 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
             )
         }
         (Ask::Components, _) => tr!("需要安装插件", "需要安裝外掛", "Plugin required").to_owned(),
+        (Ask::Duplicate, _) => {
+            tr!("已有同名文件", "已有同名檔案", "File already exists").to_owned()
+        }
     }
 }
 
@@ -862,6 +1233,7 @@ fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
         Ask::Page(PageAsk::Login) => tr!("登录", "登入", "Sign in"),
         Ask::Page(PageAsk::Play) => tr!("播放", "播放", "Play"),
         Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
+        Ask::Duplicate => tr!("处理重名", "處理重名", "Resolve"),
     }
 }
 
@@ -1025,6 +1397,22 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
             .border_color(theme::alpha(theme::warn(), 0.9))
             .child(widgets::dot(theme::warn(), 6.))
             .into_any_element(),
+        Mark::Queued => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border(px(1.5))
+            .border_dashed()
+            .border_color(theme::outline())
+            .child(
+                div()
+                    .size(px(MARK - 10.))
+                    .rounded_full()
+                    .border(px(1.5))
+                    .border_color(theme::alpha(theme::ink(), 0.2)),
+            )
+            .into_any_element(),
         Mark::Live => frame
             .flex()
             .items_center()
@@ -1039,7 +1427,7 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
                 Mark::Seeking => (spin, SEEK_SPAN, theme::accent()),
                 Mark::Progress(fraction, color) => (0., fraction, color),
                 Mark::Full(color) => (0., 1., color),
-                Mark::Needs | Mark::Live => unreachable!("上面两支已处理"),
+                Mark::Needs | Mark::Live | Mark::Queued => unreachable!("上面三支已处理"),
             };
             frame
                 .child(
@@ -1161,15 +1549,15 @@ mod tests {
         let now = Instant::now();
         let mut preparing = row(1, Status::Preparing, 0);
         preparing.preparation = Some(Stage::Working(Step::Page { found: 2 }));
-        let seen = look(&preparing, now, 0, (2, 2));
+        let seen = look(&preparing, now, 0, (2, 2), None);
         assert_eq!(seen.detail, "正在网页中查找视频流 · 找到 2 条");
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "网页 2 / 2"));
         preparing.preparation = Some(Stage::Working(Step::Identifying));
-        let seen = look(&preparing, now, 30, (0, 2));
+        let seen = look(&preparing, now, 30, (0, 2), None);
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "刚刚粘贴"));
 
         let waiting = row(2, Status::Waiting(Ask::Page(PageAsk::Challenge)), 0);
-        let seen = look(&waiting, now, 0, (0, 2));
+        let seen = look(&waiting, now, 0, (0, 2), None);
         assert_eq!(seen.detail, "a.example · 网站要求人机验证");
         assert_eq!(seen.right, Right::Ask("验证"));
 
@@ -1181,7 +1569,7 @@ mod tests {
             }),
             0,
         );
-        let seen = look(&forbidden, now, 0, (0, 2));
+        let seen = look(&forbidden, now, 0, (0, 2), None);
         assert_eq!(seen.detail, "a.example · 服务器拒绝了请求");
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "403"));
     }

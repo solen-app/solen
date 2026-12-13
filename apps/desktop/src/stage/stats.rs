@@ -30,13 +30,18 @@ pub fn speed(label: &'static str, speed: f64, history: Option<Vec<f64>>) -> Stat
     }
 }
 
-/// 下载速度：按这一行最近几秒的进度算，下面是最近 60 秒的折线。
+/// 下载速度：按这一行最近几秒的进度算，下面是最近 60 秒的折线；非直播任务带上单任务限速入口。
 pub fn download_speed(row: &Row, now: Instant) -> Stat {
-    speed(
+    let stat = speed(
         tr!("速度", "速度", "Speed"),
         row.rate.bytes_per_second(now),
         Some(row.rate.history(now).to_vec()),
-    )
+    );
+    if row.recording() {
+        stat
+    } else {
+        stat.speed_limit(row.task.speed_limit)
+    }
 }
 
 /// 剩余：还剩 `left` 字节，按此刻的下载速度估；不知道剩多少或速度为 0 时写「—」。

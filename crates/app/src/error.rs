@@ -67,6 +67,8 @@ pub enum Error {
     RelativeFolder(std::path::PathBuf),
     #[error("内置网页同时开 {} 到 {} 个：{}", crate::Settings::WEB_PAGES.start(), crate::Settings::WEB_PAGES.end(), .0)]
     WebPages(u8),
+    #[error("同时下载数应在 {} 到 {} 个之间：{}", crate::Settings::MAX_CONCURRENT.start(), crate::Settings::MAX_CONCURRENT.end(), .0)]
+    MaxConcurrent(u8),
     #[error(transparent)]
     Repository(#[from] RepositoryError),
     #[error("参数不合要求：{0}")]

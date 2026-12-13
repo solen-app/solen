@@ -51,12 +51,15 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::Seed => Some("seed"),
         Action::StopSeeding => Some("stop-seeding"),
         Action::OpenPage => Some("open-page"),
+        Action::StartNow => Some("start-now"),
+        Action::MoveToFront => Some("move-to-front"),
         Action::PasteCurl
         | Action::OpenFolder
         | Action::LogIn
         | Action::LocalTorrent
         | Action::Play
-        | Action::Reveal => None,
+        | Action::Reveal
+        | Action::OpenSourcePage => None,
     }
 }
 
@@ -75,6 +78,7 @@ pub fn task(task: &Task) -> Value {
         "title": task.spec.title,
         "url": task.spec.url.as_str(),
         "headers": task.spec.headers,
+        "sourcePage": task.spec.openable_source_page().map(|url| url.as_str()),
         "status": status(&task.status),
         "outputs": task.spec.outputs(),
         "createdAt": task.created_at,
@@ -83,6 +87,15 @@ pub fn task(task: &Task) -> Value {
         "segments": task.total,
         "writeOnly": task.write_only,
         "seeding": task.seeding,
+        "queuePos": task.queue_pos,
+        "speedLimit": task.speed_limit,
+        "overwrite": task.overwrite,
+        "renamedFrom": task.renamed_from,
+        "checksums": {
+            "sha256": task.checksums.sha256,
+            "md5": task.checksums.md5,
+        },
+        "expectedChecksum": task.expected_checksum,
         "result": task.result.as_ref().map(|result| json!({
             "duration": result.duration.map(millis),
             "bytes": result.bytes,
@@ -96,6 +109,7 @@ fn status(status: &Status) -> Value {
         Status::Preparing => json!({ "kind": "preparing" }),
         Status::Waiting(ask) => json!({ "kind": "waiting", "for": ask.code() }),
         Status::Running => json!({ "kind": "running" }),
+        Status::Queued => json!({ "kind": "queued" }),
         Status::Paused => json!({ "kind": "paused" }),
         Status::Failed(failure) => json!({
             "kind": "failed",
@@ -234,6 +248,13 @@ fn offer(offer: &Offer) -> Value {
         Offer::Streams(options) => json!({ "kind": "streams", "streams": streams(options) }),
         Offer::Page(ask) => json!({ "kind": "page", "for": solen_app::Ask::Page(*ask).code() }),
         Offer::Browsing(options) => json!({ "kind": "browsing", "streams": streams(options) }),
+        Offer::Duplicate(offer) => json!({
+            "kind": "duplicate",
+            "folder": offer.folder,
+            "name": offer.name,
+            "suggested": offer.suggested,
+            "canOverwrite": offer.can_overwrite,
+        }),
     }
 }
 
@@ -390,6 +411,24 @@ pub fn settings(settings: &Settings) -> Value {
         },
         "confirmBeforeStart": settings.confirm_before_start,
         "webPages": settings.web_pages,
+        "maxConcurrent": settings.max_concurrent,
+        "downloadLimit": settings.download_limit,
+        "categorize": settings.categorize,
+        "categories": settings
+            .categories
+            .iter()
+            .map(|(cat, rule)| {
+                (
+                    cat.code().to_owned(),
+                    json!({
+                        "extensions": rule.extensions,
+                        "folder": rule.folder,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<String, Value>>(),
+        "onDuplicate": settings.on_duplicate.code(),
+        "checksum": settings.checksum.code(),
     })
 }
 
@@ -441,6 +480,10 @@ pub fn event(event: &Event) -> Notice {
         Event::TorrentProgress { id, progress: now } => progress(id, torrent_progress(now)),
         Event::CloudProgress { id, progress: now } => progress(id, cloud_progress(now)),
         Event::WebProgress { id, progress: now } => progress(id, web_progress(now)),
+        Event::ChecksumProgress { id, done, total } => progress(
+            id,
+            json!({ "kind": "checksum", "done": done, "total": total }),
+        ),
         // 做种开始与停下随 task.changed 报出
         Event::SeedingStarted { .. } => Notice::Nothing,
         // 结果随 tasks.act 的答复与 task.removed、task.changed 报出

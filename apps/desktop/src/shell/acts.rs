@@ -76,6 +76,25 @@ impl Shell {
                 tr!("不登录", "不登入", "Skip sign-in"),
                 Kind::Text,
             ),
+            Act::DuplicateOverwrite { allowed } => Button::new(
+                "dup-overwrite",
+                tr!("覆盖", "覆蓋", "Overwrite"),
+                Kind::Warn,
+            )
+            .disabled(!allowed),
+            Act::DuplicateRename => {
+                Button::new("dup-rename", tr!("改名", "改名", "Rename"), Kind::Secondary)
+            }
+            Act::DuplicateAutoNumber(suggested) => Button::new(
+                "dup-auto",
+                tr_format!(
+                    "另存为 {suggested}",
+                    "另存為 {suggested}",
+                    "Save as {suggested}"
+                ),
+                Kind::Primary,
+            )
+            .size(Size::Large),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -118,6 +137,22 @@ impl Shell {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::SkipLogin, cx);
             }),
+            Act::DuplicateAutoNumber(_) => self.tasks.update(cx, |tasks, cx| {
+                let _chosen = tasks.choose(
+                    id,
+                    Answer::Duplicate(solen_app::DuplicateChoice::AutoNumber),
+                    cx,
+                );
+            }),
+            Act::DuplicateOverwrite { allowed } if allowed => self.tasks.update(cx, |tasks, cx| {
+                let _chosen = tasks.choose(
+                    id,
+                    Answer::Duplicate(solen_app::DuplicateChoice::Overwrite),
+                    cx,
+                );
+            }),
+            Act::DuplicateOverwrite { .. } => {}
+            Act::DuplicateRename => self.submit_duplicate_rename(id, cx),
         }
         cx.notify();
     }
@@ -248,6 +283,15 @@ impl Shell {
                 tr!("取消登录", "取消登入", "Cancel sign-in").into(),
             ),
             Action::Pause => ("pause", tr!("暂停", "暫停", "Pause").into()),
+            Action::StartNow => ("start-now", tr!("立即开始", "立即開始", "Start now").into()),
+            Action::MoveToFront => (
+                "move-to-front",
+                tr!("移到最前", "移到最前", "Move to front").into(),
+            ),
+            Action::OpenSourcePage => (
+                "open-source-page",
+                tr!("打开来源页", "開啟來源頁", "Open source page").into(),
+            ),
             Action::Stop => {
                 detail = recorded();
                 (
@@ -313,6 +357,15 @@ impl Shell {
             Action::OpenPage => self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx)),
             Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
             Action::Pause => self.tasks.read(cx).pause(id),
+            Action::StartNow => self.tasks.update(cx, |tasks, cx| tasks.start_now(id, cx)),
+            Action::MoveToFront => self
+                .tasks
+                .update(cx, |tasks, cx| tasks.move_to_front(id, cx)),
+            Action::OpenSourcePage => {
+                if let Some(url) = spec.openable_source_page() {
+                    cx.open_url(url.as_str());
+                }
+            }
             Action::Stop => self.tasks.read(cx).stop(id),
             Action::Discard => {
                 let confirmed = !needs_confirm(row) || self.confirm_discard == Some(id);

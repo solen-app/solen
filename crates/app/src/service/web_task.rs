@@ -53,6 +53,7 @@ pub enum WebProgress {
 /// 备好了的网页视频任务。
 pub(super) struct WebRun {
     pub cancel: CancellationToken,
+    pub speed_limit: tokio::sync::watch::Sender<Option<std::num::NonZeroU64>>,
     /// 停下的结果，连同收尾时核心没删掉的东西
     pub work: Work<(Outcome, Vec<Leftover>)>,
 }
@@ -174,6 +175,7 @@ struct Ctx<'a> {
     work_dir: &'a Path,
     runner: &'a Arc<Runner>,
     proxy: &'a Proxy,
+    speed_limit: &'a tokio::sync::watch::Receiver<Option<std::num::NonZeroU64>>,
     cancel: &'a CancellationToken,
     leftovers: &'a Mutex<Vec<Leftover>>,
 }
@@ -200,6 +202,7 @@ impl Shared {
         install_first: bool,
     ) -> WebRun {
         let cancel = CancellationToken::new();
+        let (speed_tx, speed_rx) = tokio::sync::watch::channel(task.speed_limit);
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
@@ -211,7 +214,7 @@ impl Shared {
                 Ok(runner) => {
                     let leftovers = Mutex::new(Vec::new());
                     let outcome = match shared
-                        .run_web(&task, runner, &proxy, &token, &leftovers)
+                        .run_web(&task, runner, &proxy, &speed_rx, &token, &leftovers)
                         .await
                     {
                         Ok(finished) => Outcome::Finished(finished),
@@ -225,7 +228,11 @@ impl Shared {
             };
             (outcome, Vec::new())
         });
-        WebRun { cancel, work }
+        WebRun {
+            cancel,
+            speed_limit: speed_tx,
+            work,
+        }
     }
 
     async fn prepare_web_runner(
@@ -274,6 +281,7 @@ impl Shared {
         task: &Task,
         runner: Arc<Runner>,
         proxy: &Proxy,
+        speed_limit: &tokio::sync::watch::Receiver<Option<std::num::NonZeroU64>>,
         cancel: &CancellationToken,
         leftovers: &Mutex<Vec<Leftover>>,
     ) -> Result<Finished, Stop> {
@@ -309,8 +317,13 @@ impl Shared {
                 resolution: None,
             });
         }
-        if exists(output).await? {
+        if !task.overwrite && exists(output).await? {
             return Err(output_taken(output));
+        }
+        if let Some(parent) = output.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| Stop::disk(parent, &error))?;
         }
         tokio::fs::create_dir_all(&work_dir)
             .await
@@ -338,6 +351,7 @@ impl Shared {
                 work_dir: &work_dir,
                 runner: &runner,
                 proxy: &proxy,
+                speed_limit,
                 cancel,
                 leftovers,
             };
@@ -350,7 +364,7 @@ impl Shared {
                 resolution = self.merge(ctx, &lanes, &files, &source).await?;
             }
         }
-        place(&work_dir, &source, output).await?;
+        place(&work_dir, &source, output, task.overwrite).await?;
         Ok(Finished {
             duration: None,
             bytes: size_of(output).await?,
@@ -545,18 +559,39 @@ impl Shared {
                 // 插件报的已下字节含 `.part` 里原有的：以第一次报的为起点
                 let read = Mutex::new(None::<(u64, u64)>);
                 let request = ctx.request.for_download(media);
-                let proxy_url = super::resolve::proxy_url_for(ctx.proxy, &request.url)
-                    .map_err(|error| Stop::plugin(&error))?;
+                let task_limit = solen_relay::SpeedLimit::new(*ctx.speed_limit.borrow());
+                let relay = self
+                    .speed
+                    .start_plugin_relay(ctx.proxy, task_limit.clone())
+                    .map_err(|reason| Stop::failed(FailureKind::Other, reason))?;
+                let mut speed_rx = ctx.speed_limit.clone();
+                let sync_cancel = CancellationToken::new();
+                let sync_done = sync_cancel.clone();
+                let sync_limit = task_limit.clone();
+                let sync_task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = sync_done.cancelled() => break,
+                            changed = speed_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                sync_limit.set(*speed_rx.borrow_and_update());
+                            }
+                        }
+                    }
+                });
                 self.plugins
                     .ensure_runtimes()
                     .await
                     .map_err(|error| Stop::plugin(&error))?;
-                ctx.runner
+                let downloaded = ctx
+                    .runner
                     .download(
                         &request,
                         lane.key,
                         file,
-                        proxy_url.as_ref(),
+                        Some(relay.proxy_url()),
                         &|bytes, _total| {
                             let mut read = lock(&read);
                             let (start, _) = *read.get_or_insert((bytes, bytes));
@@ -565,13 +600,16 @@ impl Shared {
                         },
                         ctx.cancel,
                     )
-                    .await
-                    .map_err(|error| {
-                        if let PluginError::Broken(reason) = &error {
-                            self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
-                        }
-                        Stop::plugin(&error)
-                    })?;
+                    .await;
+                sync_cancel.cancel();
+                let _ = sync_task.await;
+                drop(relay);
+                downloaded.map_err(|error| {
+                    if let PluginError::Broken(reason) = &error {
+                        self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
+                    }
+                    Stop::plugin(&error)
+                })?;
                 let read = *lock(&read);
                 Ok(read.map_or(0, |(start, now)| now.saturating_sub(start)))
             }
@@ -620,6 +658,7 @@ impl Shared {
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
                     request.live = None;
+                    request.speed_limit = *ctx.speed_limit.borrow();
                     let fetched = self.fetch_hls(request, ctx, reporter).await;
                     if let Some(guard) = hook_guard {
                         guard.close().await;
@@ -630,6 +669,7 @@ impl Shared {
                     output.work_dir = Some(part_dir);
                     let mut request = FileRequest::new(source, output);
                     request.chunk_size = format.chunk_size.and_then(std::num::NonZeroU64::new);
+                    request.speed_limit = *ctx.speed_limit.borrow();
                     // 地址每次解析都不同；网站给的大小不一定准，不拿它核对下到的长度
                     request.identity = Some(identity(ctx.spec, lane.key));
                     self.fetch_file(request, ctx, reporter).await
@@ -651,20 +691,31 @@ impl Shared {
             .map_err(|error| Stop::core(&error))?;
         let control = job.control();
         let finished = CancellationToken::new();
+        let speed = self.speed.clone();
+        let mut last_received = 0u64;
         let forwarding = tokio::spawn(throttled(
             control.progress(),
             finished.clone(),
             move |progress: hs_m3u8_core::FileProgress| {
+                let delta = progress.received.saturating_sub(last_received);
+                last_received = progress.received;
+                speed.record_core_bytes(delta);
                 reporter.send(progress.bytes, progress.received);
             },
         ));
+        let mut speed_rx = ctx.speed_limit.clone();
         let waiting = job.wait();
         tokio::pin!(waiting);
-        let result = tokio::select! {
-            result = &mut waiting => result,
-            () = ctx.cancel.cancelled() => {
-                control.cancel();
-                waiting.await
+        let result = loop {
+            tokio::select! {
+                result = &mut waiting => break result,
+                Ok(()) = speed_rx.changed() => {
+                    control.set_speed_limit(*speed_rx.borrow_and_update());
+                }
+                () = ctx.cancel.cancelled() => {
+                    control.cancel();
+                    break waiting.await;
+                }
             }
         };
         finished.cancel();
@@ -699,20 +750,31 @@ impl Shared {
             .map_err(|error| Stop::core(&error))?;
         let control = job.control();
         let finished = CancellationToken::new();
+        let speed = self.speed.clone();
+        let mut last_received = 0u64;
         let forwarding = tokio::spawn(throttled(
             control.progress(),
             finished.clone(),
             move |progress: hs_m3u8_core::Progress| {
+                let delta = progress.received.saturating_sub(last_received);
+                last_received = progress.received;
+                speed.record_core_bytes(delta);
                 reporter.send(progress.bytes, progress.received);
             },
         ));
+        let mut speed_rx = ctx.speed_limit.clone();
         let waiting = job.wait();
         tokio::pin!(waiting);
-        let result = tokio::select! {
-            result = &mut waiting => result,
-            () = ctx.cancel.cancelled() => {
-                control.cancel();
-                waiting.await
+        let result = loop {
+            tokio::select! {
+                result = &mut waiting => break result,
+                Ok(()) = speed_rx.changed() => {
+                    control.set_speed_limit(*speed_rx.borrow_and_update());
+                }
+                () = ctx.cancel.cancelled() => {
+                    control.cancel();
+                    break waiting.await;
+                }
             }
         };
         finished.cancel();
@@ -1060,9 +1122,8 @@ async fn placed(work_dir: &Path, source: &Path, output: &Path) -> Result<bool, S
     Ok(ours)
 }
 
-/// 把 `source` 换上成 `output`，不覆盖已有的文件：先在任务目录里写下标记（见 [`placed`]），能硬链接时硬链接（输出在
-/// 时失败）再删源；文件系统不支持硬链接时改名前再看一次输出在不在。
-async fn place(work_dir: &Path, source: &Path, output: &Path) -> Result<(), Stop> {
+/// 把 `source` 换上成 `output`；`overwrite` 为真时允许替换目标处已有的文件。
+async fn place(work_dir: &Path, source: &Path, output: &Path, overwrite: bool) -> Result<(), Stop> {
     let marker = work_dir.join(PLACING);
     let target = output
         .to_str()
@@ -1080,6 +1141,20 @@ async fn place(work_dir: &Path, source: &Path, output: &Path) -> Result<(), Stop
     .await
     .expect("写入标记的阻塞任务不会 panic")
     .map_err(|error| Stop::disk(&marker, &error))?;
+    if overwrite {
+        if let Err(error) = tokio::fs::rename(source, output).await {
+            if exists(output).await? {
+                remove(output).await?;
+                tokio::fs::rename(source, output)
+                    .await
+                    .map_err(|error| Stop::disk(output, &error))?;
+            } else {
+                remove(&marker).await?;
+                return Err(Stop::disk(output, &error));
+            }
+        }
+        return Ok(());
+    }
     match tokio::fs::hard_link(source, output).await {
         Ok(()) => remove(source).await,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1212,7 +1287,7 @@ mod tests {
         );
         std::fs::write(&source, b"ours").unwrap();
         std::fs::write(&output, b"theirs").unwrap();
-        let taken = place(&work, &source, &output).await;
+        let taken = place(&work, &source, &output, false).await;
         assert!(matches!(
             taken,
             Err(Stop::Failed(Failure {
@@ -1224,7 +1299,7 @@ mod tests {
         assert!(source.exists());
         assert!(!work.join(PLACING).exists());
         std::fs::remove_file(&output).unwrap();
-        assert!(place(&work, &source, &output).await.is_ok());
+        assert!(place(&work, &source, &output, false).await.is_ok());
         assert_eq!(std::fs::read(&output).unwrap(), b"ours");
         assert!(!source.exists());
         assert!(work.join(PLACING).exists());
@@ -1243,7 +1318,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, work.join(PLACING)).unwrap();
         assert!(placed(&work, &source, &output).await.is_err());
         std::fs::write(&source, b"ours").unwrap();
-        assert!(place(&work, &source, &output).await.is_err());
+        assert!(place(&work, &source, &output, false).await.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         assert!(!output.exists());
     }

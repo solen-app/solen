@@ -72,9 +72,19 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             .map_or_else(|| Big::bytes(result.bytes), stopped::time),
         None => Big::Phrase(tr!("下载完成", "下載完成", "Download complete").to_owned()),
     };
+    let has_checksums = !row.task.checksums.is_empty();
+    let show_checksum = row.checksum_progress.is_some() || has_checksums;
+    let after: Vec<(&'static str, Step)> = if has_checksums {
+        vec![(tr!("校验", "驗證", "Verify"), Step::Done)]
+    } else if row.checksum_progress.is_some() {
+        vec![(tr!("校验", "驗證", "Verify"), Step::Now)]
+    } else {
+        vec![(tr!("完成", "完成", "Done"), Step::Done)]
+    };
     Scene {
         stats: cells,
         notes,
+        show_checksum,
         ..Scene::new(
             Readout {
                 state: tr!("已完成", "已完成", "Completed").into(),
@@ -86,7 +96,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 ),
             },
             Mode::Done,
-            steps::finished(row, &[(tr!("完成", "完成", "Done"), Step::Done)]),
+            steps::finished(row, &after),
         )
     }
 }

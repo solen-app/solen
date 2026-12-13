@@ -85,6 +85,7 @@ fn seed_with(
         user_agent: "solen-test-seeder".into(),
         peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
+        download_limit: 0,
         proxy: Default::default(),
         state: Vec::new(),
     })

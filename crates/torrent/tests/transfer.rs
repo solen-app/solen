@@ -53,6 +53,7 @@ fn session_on(listen: &str) -> Session {
         user_agent: "solen-test".into(),
         peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
+        download_limit: 0,
         proxy: Default::default(),
         state: Vec::new(),
     })
@@ -320,6 +321,7 @@ fn session_state_round_trips() {
         user_agent: "solen-test".into(),
         peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
+        download_limit: 0,
         proxy: Default::default(),
         state,
     };
