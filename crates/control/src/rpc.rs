@@ -174,6 +174,9 @@ impl From<Error> for Fault {
             }
             Error::PluginBusy(id) | Error::PluginNotFound(id) => json!({"plugin":id}),
             Error::Permissions { id, missing } => json!({"plugin":id,"missing":missing}),
+            Error::Install(solen_app::plugin::InstallError::Incompatible(reason)) => {
+                json!({"reason":"incompatible","requirement":reason})
+            }
             Error::WorkDirLeft { leftovers, .. } | Error::RecordNotDeleted { leftovers, .. } => {
                 json!({"count":leftovers.len()})
             }

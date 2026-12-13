@@ -17,7 +17,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, IntoElement, ParentElement as _,
     Render, Styled as _, Subscription, Task, Window, div, px,
 };
-use solen_app::plugin::{HostOverlap, Listing, OptionItem, SettingKind};
+use solen_app::plugin::{HostCompat, HostOverlap, Listing, OptionItem, SettingKind};
 use solen_app::{
     Accept, Inspection, InstallFrom, PluginInfo, PluginRepo, PluginSource, PluginState, RepoIndex,
     SiteChoice,
@@ -127,6 +127,7 @@ pub(super) struct PluginItem<'a> {
 
 pub struct PluginsView {
     pub(super) tasks: Entity<Tasks>,
+    pub(super) host_compat: HostCompat,
     pub(super) installed: Vec<PluginInfo>,
     pub(super) sites: Vec<SiteChoice>,
     pub(super) repos: Vec<PluginRepo>,
@@ -179,9 +180,10 @@ impl PluginsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (installed, sites, repos) = {
+        let (host_compat, installed, sites, repos) = {
             let service = tasks.read(cx).service();
             (
+                service.host_compat(),
                 service.plugins(),
                 service.plugin_sites(),
                 service.plugin_repos(),
@@ -237,6 +239,7 @@ impl PluginsView {
         .detach();
         let mut view = PluginsView {
             tasks,
+            host_compat,
             installed,
             sites,
             repos,
@@ -664,7 +667,14 @@ impl PluginsView {
             .installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
-            .or_else(|| item.listing.map(|listing| listing.ops.as_slice()))
+            .or_else(|| {
+                item.listing.map(|listing| {
+                    listing
+                        .default_release(&self.host_compat)
+                        .ok()
+                        .map_or(listing.ops.as_slice(), |rel| rel.ops.as_slice())
+                })
+            })
             .unwrap_or(&[]);
         self.category.matches(ops)
     }
@@ -1029,9 +1039,21 @@ impl PluginsView {
     ) {
         let id = sel.id.as_str();
         let (installed_same, _) = self.split_installed(sel);
+        let current_channel = installed_same.and_then(|info| match &info.source {
+            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
+            _ => None,
+        });
         let url_str = self
             .listing_for(id, sel.repository.as_deref())
-            .and_then(|(_, listing)| listing.readme_url.clone());
+            .and_then(|(_, listing)| {
+                let channel = current_channel.unwrap_or(&listing.default_channel);
+                listing
+                    .select_release(channel, &self.host_compat)
+                    .ok()
+                    .and_then(|rel| rel.effective_readme_url(listing))
+                    .or(listing.readme_url.as_deref())
+                    .map(str::to_owned)
+            });
         if !force
             && let Some((cached_sel, cached_url, _)) = &self.readme
             && cached_sel.same(sel)

@@ -2,6 +2,7 @@
 
 mod archive;
 pub mod claims;
+pub mod compat;
 pub mod conformance;
 pub mod install;
 pub mod lock;
@@ -15,15 +16,16 @@ pub use crate::claims::{
     ClaimDecision, ClaimIndex, HostOverlap, InvariantViolation, LookupError, PluginClaims,
     RuleTrace,
 };
+pub use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
 pub use crate::install::{
     BoxFuture, Fetch, FetchError, FetchRequest, Home, InstallError, InstallProgress, InstallStage,
     Package, Staged,
 };
 pub use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
 pub use crate::manifest::{
-    ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadedPlugin,
-    Manifest, ManifestError, Op, PROTOCOL_VERSION, Permission, Refuse, RuntimeKind, SettingDef,
-    SettingKind, Translations, UnisolatedReason, validate_rel_path,
+    ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadError,
+    LoadedPlugin, Manifest, ManifestError, Op, PROTOCOL_VERSION, Permission, Refuse, RuntimeKind,
+    SettingDef, SettingKind, Translations, UnisolatedReason, validate_rel_path,
 };
 pub use crate::protocol::{
     ClaimAnswer, ConnectionFault, Cookie, CookieReason, DownloadBy, DownloadRequest, Entry, Format,
@@ -31,7 +33,9 @@ pub use crate::protocol::{
     Protocol, Redirect, ResolveOutput, ResolveRequest, SearchItem, SearchOutput, SegmentRequest,
     Size, Track,
 };
-pub use crate::registry::{History, Index, Listing, Release, Wheels};
+pub use crate::registry::{
+    ChannelSelectionError, History, Index, Listing, Release, UpdateCandidate, Wheels,
+};
 pub use crate::runner::{
     HookSession, PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command, materialize_sdk, site_of,
 };

@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use hs_m3u8_core::{CancellationToken, Engine, FileOutputOptions, FileRequest, Proxy, Source, Url};
+use hs_m3u8_core::{
+    CancellationToken, Engine, FileOutputOptions, FileRequest, HttpErrorKind, Proxy, Source, Url,
+};
 use solen_plugin::{
-    BoxFuture, Bundle, ClaimDecision, ClaimIndex, ClaimRule, Fetch, FetchError, FetchRequest, Home,
-    HostOverlap, HostPattern, Index, InstallError, InstallProgress, InstallStage, Isolation,
-    LoadedPlugin, OptionItem, Package, Permission, PluginClaims, Runner, SettingKind,
+    BoxFuture, Bundle, ChannelSelectionError, ClaimDecision, ClaimIndex, ClaimRule, Fetch,
+    FetchError, FetchRequest, Home, HostCompat, HostOverlap, HostPattern, Index, InstallError,
+    InstallProgress, InstallStage, Isolation, LoadedPlugin, OptionItem, Package, Permission,
+    PluginClaims, Release, Runner, SettingKind, UpdateCandidate,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -66,6 +69,8 @@ pub struct PluginConfig {
     pub legacy: Option<PathBuf>,
     /// 多久查一次已装插件的新版（跟着设置里的「自动检查更新」）；None 为不查
     pub update_every: Option<Duration>,
+    /// 当前宿主的插件兼容能力（Solen 版本、协议版本、界面协议与运行时）
+    pub host_compat: HostCompat,
 }
 
 /// GitHub 的地址，以 `/` 结尾。
@@ -96,11 +101,12 @@ impl PluginConfig {
             root,
             bundle,
             repository: DEFAULT_REPOSITORY.to_owned(),
-            index: Index::url(DEFAULT_REPOSITORY).expect("默认仓库的写法合规"),
+            index: Index::v2_url(DEFAULT_REPOSITORY).expect("默认仓库的写法合规"),
             repo_index_base: None,
             github: GitHub::official(),
             legacy: None,
             update_every: Some(PluginConfig::UPDATE_EVERY),
+            host_compat: HostCompat::current(),
         }
     }
 
@@ -110,7 +116,7 @@ impl PluginConfig {
             root,
             bundle: None,
             repository: DEFAULT_REPOSITORY.to_owned(),
-            index: Url::parse("http://127.0.0.1:9/index.json").expect("写死的地址"),
+            index: Url::parse("http://127.0.0.1:9/index-v2.json").expect("写死的地址"),
             repo_index_base: None,
             github: GitHub {
                 api: Url::parse("http://127.0.0.1:9/").expect("写死的地址"),
@@ -118,6 +124,7 @@ impl PluginConfig {
             },
             legacy: None,
             update_every: None,
+            host_compat: HostCompat::current(),
         }
     }
 }
@@ -130,8 +137,9 @@ pub(super) struct IndexView {
 }
 
 impl IndexView {
-    fn build(body: &[u8], expected_repo: &str) -> Result<IndexView, Error> {
-        let index = Index::parse(body).map_err(|error| Error::PluginIndex(error.0))?;
+    fn build(body: &[u8], expected_repo: &str, host: &HostCompat) -> Result<IndexView, Error> {
+        let index =
+            Index::parse_for_host(body, host).map_err(|error| Error::PluginIndex(error.0))?;
         if !index.repository.eq_ignore_ascii_case(expected_repo) {
             return Err(Error::PluginIndex(format!(
                 "索引声明的仓库为 {}，与目标仓库 {expected_repo} 不符",
@@ -140,9 +148,12 @@ impl IndexView {
         }
         let mut suggest = Vec::with_capacity(index.plugins.len());
         for listing in &index.plugins {
+            let Ok(release) = listing.default_release(host) else {
+                continue;
+            };
             let claims = PluginClaims {
                 id: listing.id.clone(),
-                rules: listing.claims.clone(),
+                rules: release.claims.clone(),
             };
             let built = ClaimIndex::build(&[claims], BTreeMap::new())
                 .map_err(|error| Error::PluginIndex(format!("{}：{}", listing.id, error.0)))?;
@@ -314,11 +325,11 @@ impl Registry {
     }
 
     /// 照手里已有的各仓库索引重算各插件的 `update`，返回这一项变了的插件编号。
-    fn refresh_updates(&mut self) -> Vec<String> {
+    fn refresh_updates(&mut self, host: &HostCompat) -> Vec<String> {
         let mut changed = Vec::new();
         let ids: Vec<String> = self.entries.keys().cloned().collect();
         for id in ids {
-            let update = available(self, &id);
+            let update = available(self, &id, host);
             let entry = self.entries.get_mut(&id).expect("刚列出的编号");
             if entry.update != update {
                 entry.update = update;
@@ -379,13 +390,13 @@ impl Plugins {
         sites: BTreeMap<String, String>,
         extra_repos: Vec<PluginRepoRow>,
     ) -> Result<Plugins, Error> {
-        let home = Home::new(config.root, config.bundle);
+        let home = Home::with_compat(config.root, config.bundle, config.host_compat);
         let mut entries = BTreeMap::new();
         for row in rows {
             let (plugin, state) = match (&row.installed, row.state) {
-                (Some(slot), RowState::Installed) => match home.load(&row.id, &slot.dir) {
+                (Some(slot), RowState::Installed) => match home.load_for_host(&row.id, &slot.dir) {
                     Ok(plugin) => (Some(plugin), PluginState::Ready),
-                    Err(error) => (None, PluginState::Broken(error.0)),
+                    Err(error) => (None, PluginState::Broken(error.to_string())),
                 },
                 _ => (None, PluginState::Pending),
             };
@@ -462,20 +473,42 @@ impl Plugins {
         })
     }
 
-    /// 仓库 `repository` 的 `index.json` 下载地址。
-    fn index_url_of(&self, repository: &str) -> Result<Url, Error> {
+    /// 仓库 `repository` 的索引下载地址：优先 `index-v2.json`，HTTP 404 时回退 `index.json`。
+    fn index_urls_of(&self, repository: &str) -> Result<(Url, Option<Url>), Error> {
         if repository.eq_ignore_ascii_case(&self.repository) {
-            return Ok(self.index_url.clone());
+            if self.index_url.path().ends_with("/index-v2.json") {
+                let fallback = sibling_url(&self.index_url, "index.json")?;
+                return Ok((self.index_url.clone(), Some(fallback)));
+            }
+            if self.index_url.path().ends_with("/index.json") {
+                let primary = sibling_url(&self.index_url, "index-v2.json")?;
+                return Ok((primary, Some(self.index_url.clone())));
+            }
+            return Ok((self.index_url.clone(), None));
         }
         if let Some(base) = &self.repo_index_base {
-            return base
+            let v2 = base
+                .join(&format!("{repository}/index-v2.json"))
+                .map_err(|error| {
+                    Error::InvalidInput(format!("仓库 {repository} 地址无效：{error}"))
+                })?;
+            let v1 = base
                 .join(&format!("{repository}/index.json"))
                 .map_err(|error| {
                     Error::InvalidInput(format!("仓库 {repository} 地址无效：{error}"))
-                });
+                })?;
+            return Ok((v2, Some(v1)));
         }
-        Index::url(repository)
-            .ok_or_else(|| Error::InvalidInput(format!("GitHub 仓库 {repository:?} 不合法")))
+        let v2 = Index::v2_url(repository)
+            .ok_or_else(|| Error::InvalidInput(format!("GitHub 仓库 {repository:?} 不合法")))?;
+        let v1 = Index::url(repository)
+            .ok_or_else(|| Error::InvalidInput(format!("GitHub 仓库 {repository:?} 不合法")))?;
+        Ok((v2, Some(v1)))
+    }
+
+    /// 当前宿主的插件兼容能力。
+    pub(super) fn host_compat(&self) -> &HostCompat {
+        self.home.compat()
     }
 
     /// 返回指定仓库的索引拉取单飞锁。
@@ -750,7 +783,7 @@ impl Shared {
             let mut registry = lock(&self.plugins.registry);
             if registry.find_repo(&repo.repository).is_some() {
                 registry.indexes.insert(key, (Instant::now(), view.clone()));
-                registry.refresh_updates()
+                registry.refresh_updates(self.plugins.host_compat())
             } else {
                 Vec::new()
             }
@@ -761,28 +794,41 @@ impl Shared {
         Ok((repo, view))
     }
 
-    /// 联网拉取并解析校验仓库 `repository` 的 `index.json`（不写入缓存，供普通拉取与添加仓库校验共用）。
+    /// 联网拉取并解析校验仓库 `repository` 的索引（优先 `index-v2.json`，仅在 HTTP 404 时回退 `index.json`，不写入缓存）。
     async fn fetch_and_parse_index(
         self: &Arc<Self>,
         repository: &str,
     ) -> Result<Arc<IndexView>, Error> {
-        let url = self.plugins.index_url_of(repository)?;
-        let mut source = Source::new(url);
-        source.http.proxy = self.settings()?.proxy;
-        let fetched = self
-            .engine
-            .fetch(&source, INDEX_LIMIT)
-            .await
-            .map_err(|error| Error::PluginIndex(error.to_string()))?;
+        let (primary_url, fallback_url) = self.plugins.index_urls_of(repository)?;
+        let proxy = self.settings()?.proxy;
+        let mut source = Source::new(primary_url);
+        source.http.proxy = proxy.clone();
+        let fetched = match self.engine.fetch(&source, INDEX_LIMIT).await {
+            Ok(fetched) => fetched,
+            Err(hs_m3u8_core::Error::Http {
+                kind: HttpErrorKind::Status(404),
+                ..
+            }) if fallback_url.is_some() => {
+                let mut fallback = Source::new(fallback_url.expect("已判 Some"));
+                fallback.http.proxy = proxy;
+                self.engine
+                    .fetch(&fallback, INDEX_LIMIT)
+                    .await
+                    .map_err(|error| Error::PluginIndex(error.to_string()))?
+            }
+            Err(error) => return Err(Error::PluginIndex(error.to_string())),
+        };
         let expected = repository.to_owned();
-        let view =
-            match tokio::task::spawn_blocking(move || IndexView::build(&fetched.body, &expected))
-                .await
-            {
-                Ok(result) => result?,
-                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(_) => return Err(Error::Closed),
-            };
+        let host = self.plugins.host_compat().clone();
+        let view = match tokio::task::spawn_blocking(move || {
+            IndexView::build(&fetched.body, &expected, &host)
+        })
+        .await
+        {
+            Ok(result) => result?,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => return Err(Error::Closed),
+        };
         Ok(Arc::new(view))
     }
 
@@ -899,7 +945,7 @@ impl Shared {
     /// 索引里的插件 `id` 停下等装时的可选项，状态照它此刻的。
     fn listing_offer(&self, repository: &str, view: &IndexView, id: &str) -> PluginOffer {
         let listing = view.index.get(id).expect("找到的插件在索引里");
-        let release = listing.release(&listing.default_channel);
+        let release = listing.default_release(self.plugins.host_compat()).ok();
         let wheels = release
             .and_then(|release| solen_plugin::TARGET.and_then(|target| release.wheels.get(target)))
             .map_or(0, |wheels| wheels.size);
@@ -908,15 +954,27 @@ impl Shared {
             Some(PluginState::Broken(reason)) => OfferState::Broken(reason),
             _ => OfferState::Missing,
         };
+        let (name, name_i18n) = release.map_or_else(
+            || (listing.name.clone(), listing.name_i18n.clone()),
+            |rel| {
+                let (name, i18n) = rel.display_name(listing);
+                (name.to_owned(), i18n.clone())
+            },
+        );
+        let permissions = release.map_or_else(
+            || listing.permissions.clone(),
+            |rel| rel.permissions.clone(),
+        );
+        let follow = release.map_or_else(|| listing.follow.clone(), |rel| rel.follow.clone());
         PluginOffer {
             id: id.to_owned(),
-            name: listing.name.clone(),
-            name_i18n: listing.name_i18n.clone(),
+            name,
+            name_i18n,
             version: release.map(|release| release.version.clone()),
             repository: Some(repository.to_owned()),
-            permissions: listing.permissions.clone(),
-            isolation: Isolation::of(&listing.permissions),
-            follow: listing.follow.clone(),
+            isolation: Isolation::of(&permissions),
+            permissions,
+            follow,
             size: release.map(|release| release.size.saturating_add(wheels)),
             state,
         }
@@ -1273,17 +1331,17 @@ impl Shared {
                     .clone()
                     .or_else(|| self.repo_channel(id, &repo.repository))
                     .unwrap_or_else(|| listing.default_channel.clone());
-                let release = listing
-                    .release(&channel)
-                    .ok_or_else(|| Error::InvalidInput(format!("插件 {id} 没有渠道 {channel}")))?;
+                let release =
+                    select_channel_release(listing, &channel, self.plugins.host_compat())?;
                 {
                     let mut registry = lock(&self.plugins.registry);
                     if let Some(entry) = registry.entries.get_mut(id)
                         && entry.job.as_ref().is_some_and(|job| job.id == job_id)
                         && entry.row.is_none()
                     {
-                        entry.name = listing.name.clone();
-                        entry.name_i18n = listing.name_i18n.clone();
+                        let (display_name, display_i18n) = release.display_name(listing);
+                        entry.name = display_name.to_owned();
+                        entry.name_i18n = display_i18n.clone();
                     }
                 }
                 let package = Package::Release {
@@ -1296,13 +1354,14 @@ impl Shared {
                     .home
                     .stage(package, &fetch, &progress, cancel)
                     .await?;
-                if staged.plugin.manifest.version != release.version {
-                    return Err(InstallError::Package(format!(
-                        "包里的版本是 {}，索引里是 {}",
-                        staged.plugin.manifest.version, release.version
-                    ))
-                    .into());
-                }
+                let skip_v1_non_default_claims =
+                    view.index.version == 1 && channel != listing.default_channel;
+                verify_release_matches_staged(
+                    listing,
+                    release,
+                    &staged,
+                    skip_v1_non_default_claims,
+                )?;
                 let source = PluginSource::Repo {
                     repository: repo.repository,
                     channel,
@@ -1547,7 +1606,7 @@ impl Shared {
             entry.state = PluginState::Ready;
             registry.sites = sites;
             registry.claims = Arc::new(index);
-            let changed = registry.refresh_updates();
+            let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
         self.retire_runner(old_runner);
@@ -1581,12 +1640,32 @@ impl Shared {
             InstallProgress::at(InstallStage::Checking),
             &Mutex::new(None),
         );
+        // 在解运行时和启动插件前先核对上一版的兼容性、编号与版本号
+        let plugin =
+            self.plugins
+                .home
+                .load_for_host(id, &previous.dir)
+                .map_err(|error| match error {
+                    solen_plugin::LoadError::Incompatible(reason) => {
+                        InstallError::Incompatible(reason)
+                    }
+                    solen_plugin::LoadError::Manifest(err) => InstallError::Broken(err.0),
+                })?;
+        if plugin.manifest.id != id {
+            return Err(InstallError::Broken(format!(
+                "上一版目录里的插件是 {}，不是 {id}",
+                plugin.manifest.id
+            ))
+            .into());
+        }
+        if plugin.manifest.version != previous.version {
+            return Err(InstallError::Broken(format!(
+                "上一版目录里的版本是 {}，与记录 {} 不符",
+                plugin.manifest.version, previous.version
+            ))
+            .into());
+        }
         self.plugins.home.check(id, &previous.dir, cancel).await?;
-        let plugin = self
-            .plugins
-            .home
-            .load(id, &previous.dir)
-            .map_err(|error| InstallError::Broken(error.0))?;
         let (old_runner, other_changed) = {
             let mut store = lock(&self.store);
             let mut registry = lock(&self.plugins.registry);
@@ -1636,7 +1715,7 @@ impl Shared {
             entry.state = PluginState::Ready;
             registry.sites = sites;
             registry.claims = Arc::new(index);
-            let changed = registry.refresh_updates();
+            let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
         self.retire_runner(old_runner);
@@ -1986,7 +2065,7 @@ impl Shared {
             };
             registry.sites = sites;
             registry.claims = Arc::new(index);
-            let changed = registry.refresh_updates();
+            let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
         for other in other_changed {
@@ -1998,8 +2077,8 @@ impl Shared {
     }
 }
 
-/// 照来源仓库的已缓存索引算插件 `id` 渠道上的新版：只对从已配置仓库装、装好了的；版本与在用的不同即算。
-fn available(registry: &Registry, id: &str) -> Option<Available> {
+/// 照来源仓库的已缓存索引算插件 `id` 渠道上的新版：只在当前渠道选更晚发布的兼容版本，不跨渠道、不自动降级。
+fn available(registry: &Registry, id: &str, host: &HostCompat) -> Option<Available> {
     let entry = registry.entries.get(id)?;
     let row = entry.row.as_ref()?;
     let installed = row.installed.as_ref()?;
@@ -2012,18 +2091,19 @@ fn available(registry: &Registry, id: &str) -> Option<Available> {
     };
     let view = registry.cached_index(repository)?;
     let listing = view.index.get(id)?;
-    let release = listing.release(channel)?;
-    if release.version == installed.version {
+    let UpdateCandidate::Available(release) =
+        listing.select_update(channel, &installed.version, host)
+    else {
         return None;
-    }
+    };
     let granted: BTreeSet<Permission> = row.permissions.iter().copied().collect();
-    let more = listing
+    let more = release
         .permissions
         .iter()
         .any(|permission| !granted.contains(permission));
-    // 新版的认领与已启用的别的插件新出现的重合（索引里的认领是默认渠道那一版的）
+    // 使用选中兼容版本的认领规则判断与已启用插件是否出现新的重合主机
     let overlapping = if row.enabled {
-        let claims = registry.claims_of(Some((id, Some(listing.claims.as_slice()))));
+        let claims = registry.claims_of(Some((id, Some(release.claims.as_slice()))));
         match ClaimIndex::build(&claims, registry.sites.clone()) {
             Ok(next) => {
                 next.check_invariants().is_err()
@@ -2127,6 +2207,11 @@ async fn keep_current(shared: Weak<Shared>, every: Duration) {
 }
 
 impl Handle {
+    /// 当前宿主的插件兼容能力声明（供界面和控制协议按同一套规则筛选展示兼容版本）。
+    pub fn host_compat(&self) -> HostCompat {
+        self.shared.plugins.host_compat().clone()
+    }
+
     /// 装上的与等着装的插件，与这次运行里没装成的（还没记进存储）。
     pub fn plugins(&self) -> Vec<PluginInfo> {
         let registry = lock(&self.shared.plugins.registry);
@@ -2240,7 +2325,7 @@ impl Handle {
                 registry
                     .indexes
                     .insert(repo_key(&repo_name), (Instant::now(), view.clone()));
-                registry.refresh_updates()
+                registry.refresh_updates(shared.plugins.host_compat())
             };
             shared.plugin_repos_changed();
             for id in changed {
@@ -2268,7 +2353,7 @@ impl Handle {
                 .repos
                 .retain(|r| !r.repository.eq_ignore_ascii_case(&repo_name));
             registry.indexes.remove(&repo_key(&repo_name));
-            registry.refresh_updates()
+            registry.refresh_updates(self.shared.plugins.host_compat())
         };
         self.shared.plugin_repos_changed();
         for id in changed {
@@ -2389,7 +2474,7 @@ impl Handle {
             });
             let old_runner = entry.runner.take();
             let other_changed = if other_changed {
-                registry.refresh_updates()
+                registry.refresh_updates(self.shared.plugins.host_compat())
             } else {
                 Vec::new()
             };
@@ -2779,33 +2864,34 @@ impl Shared {
                     .clone()
                     .or_else(|| self.repo_channel(id, &repo.repository))
                     .unwrap_or_else(|| listing.default_channel.clone());
-                let release = listing
-                    .release(&channel)
-                    .ok_or_else(|| Error::InvalidInput(format!("插件 {id} 没有渠道 {channel}")))?;
+                let release =
+                    select_channel_release(listing, &channel, self.plugins.host_compat())?;
+                let (name, name_i18n) = release.display_name(listing);
+                let (description, description_i18n) = release.display_description(listing);
                 let inspection = Inspection {
                     id: listing.id.clone(),
-                    name: listing.name.clone(),
-                    name_i18n: listing.name_i18n.clone(),
+                    name: name.to_owned(),
+                    name_i18n: name_i18n.clone(),
                     version: release.version.clone(),
-                    author: listing.author.clone(),
-                    description: listing.description.clone(),
-                    description_i18n: listing.description_i18n.clone(),
+                    author: release.display_author(listing).map(str::to_owned),
+                    description: description.map(str::to_owned),
+                    description_i18n: description_i18n.clone(),
                     source: PluginSource::Repo {
                         repository: repo.repository,
                         channel,
                     },
                     commit: Some(release.commit.clone()),
-                    ops: listing.ops.clone(),
-                    permissions: listing.permissions.clone(),
-                    follow: listing.follow.clone(),
-                    isolation: Isolation::of(&listing.permissions),
+                    ops: release.ops.clone(),
+                    permissions: release.permissions.clone(),
+                    follow: release.follow.clone(),
+                    isolation: Isolation::of(&release.permissions),
                     dependencies: solen_plugin::TARGET
                         .and_then(|target| release.wheels.get(target))
                         .map(|wheels| (wheels.count, wheels.size)),
                     overlaps: Vec::new(),
                     installed,
                 };
-                (inspection, listing.claims.clone())
+                (inspection, release.claims.clone())
             }
             InstallFrom::GitHub {
                 repository,
@@ -3142,4 +3228,122 @@ fn is_readme_url_allowed(url: &Url) -> bool {
         return matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     }
     false
+}
+
+/// 将 URL 路径的最后一段替换为 `filename`（用于 `index-v2.json` 与 `index.json` 互相推导）。
+fn sibling_url(url: &Url, filename: &str) -> Result<Url, Error> {
+    let mut next = url.clone();
+    {
+        let mut segments = next
+            .path_segments_mut()
+            .map_err(|()| Error::InvalidInput(format!("索引地址 {url} 无法解析路径")))?;
+        segments.pop_if_empty().pop().push(filename);
+    }
+    Ok(next)
+}
+
+/// 从索引条目 `listing` 的 `channel` 选出兼容 `host` 的最新包；无渠道或无兼容包时返回对应错误。
+fn select_channel_release<'a>(
+    listing: &'a solen_plugin::Listing,
+    channel: &str,
+    host: &HostCompat,
+) -> Result<&'a Release, Error> {
+    listing
+        .select_release(channel, host)
+        .map_err(|error| match error {
+            ChannelSelectionError::MissingChannel => {
+                Error::InvalidInput(format!("插件 {} 没有渠道 {channel}", listing.id))
+            }
+            ChannelSelectionError::Incompatible { reason, .. } => {
+                Error::Install(InstallError::Incompatible(reason))
+            }
+        })
+}
+
+/// 核对索引选中的 `release` 与解包后包内 `plugin.json` / `claims` / `requirements.lock.json` 一致，任一声明不符即拒绝安装。
+fn verify_release_matches_staged(
+    listing: &solen_plugin::Listing,
+    release: &Release,
+    staged: &solen_plugin::Staged,
+    skip_v1_non_default_claims: bool,
+) -> Result<(), Error> {
+    let manifest = &staged.plugin.manifest;
+    if manifest.id != listing.id {
+        return Err(InstallError::Package(format!(
+            "包里的插件是 {}，与索引里的 {} 不符",
+            manifest.id, listing.id
+        ))
+        .into());
+    }
+    if manifest.version != release.version {
+        return Err(InstallError::Package(format!(
+            "包里的版本是 {}，与索引里的 {} 不符",
+            manifest.version, release.version
+        ))
+        .into());
+    }
+    if manifest.protocol != release.protocol {
+        return Err(InstallError::Package(format!(
+            "包里的协议版本是 {}，与索引里的 {} 不符",
+            manifest.protocol, release.protocol
+        ))
+        .into());
+    }
+    if manifest.min_solen_version != release.min_solen_version {
+        return Err(InstallError::Package(format!(
+            "包里的最低 Solen 版本（{:?}）与索引里的（{:?}）不符",
+            manifest.min_solen_version.map(|v| v.to_string()),
+            release.min_solen_version.map(|v| v.to_string())
+        ))
+        .into());
+    }
+    if release.ui_version.is_some() {
+        return Err(InstallError::Package(format!(
+            "索引声明了界面协议第 {:?} 版，与包内清单不符",
+            release.ui_version
+        ))
+        .into());
+    }
+    let manifest_ops: BTreeSet<_> = manifest.ops.iter().copied().collect();
+    let release_ops: BTreeSet<_> = release.ops.iter().copied().collect();
+    if manifest_ops != release_ops {
+        return Err(InstallError::Package("包里的 ops 声明与索引不符".to_owned()).into());
+    }
+    let manifest_runtimes: BTreeSet<_> = manifest.runtimes.iter().copied().collect();
+    let release_runtimes: BTreeSet<_> = release.runtimes.iter().copied().collect();
+    if manifest_runtimes != release_runtimes {
+        return Err(InstallError::Package("包里的 runtimes 声明与索引不符".to_owned()).into());
+    }
+    let manifest_perms: BTreeSet<_> = manifest.permissions.iter().copied().collect();
+    let release_perms: BTreeSet<_> = release.permissions.iter().copied().collect();
+    if manifest_perms != release_perms {
+        return Err(InstallError::Package("包里的权限声明与索引不符".to_owned()).into());
+    }
+    if manifest.follow != release.follow {
+        return Err(InstallError::Package(format!(
+            "包里的 follow（{:?}）与索引里的（{:?}）不符",
+            manifest.follow, release.follow
+        ))
+        .into());
+    }
+    if !skip_v1_non_default_claims && staged.plugin.rules != release.claims {
+        return Err(InstallError::Package("包里的认领规则与索引不符".to_owned()).into());
+    }
+    if let Some(target) = solen_plugin::TARGET
+        && let Some(expected) = release.wheels.get(target)
+    {
+        let actual_wheels = staged.wheels()?;
+        let actual_count = actual_wheels.len() as u64;
+        let actual_size = actual_wheels
+            .iter()
+            .fold(0u64, |acc, wheel| acc.saturating_add(wheel.size));
+        if actual_count != expected.count || actual_size != expected.size {
+            return Err(InstallError::Package(format!(
+                "包里的依赖库（{actual_count} 个 / {actual_size} 字节）与索引（{} 个 / {} 字节）不符",
+                expected.count, expected.size
+            ))
+            .into());
+        }
+    }
+    Ok(())
 }

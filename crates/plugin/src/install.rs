@@ -27,8 +27,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::archive::{self, UnpackError};
+use crate::compat::{HostCompat, IncompatReason};
 use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
-use crate::manifest::{LoadedPlugin, ManifestError, RuntimeKind};
+use crate::manifest::{LoadError, LoadedPlugin, ManifestError, RuntimeKind};
 use crate::protocol::{HelloAck, PluginError};
 use crate::runner::{Runner, RunnerConfig, clean_command};
 use crate::runtime::Bundle;
@@ -129,6 +130,9 @@ pub enum InstallError {
     /// 插件包不对：解不开、越界的路径与链接、清单或锁定文件不合规定、编号或版本与要装的不符
     #[error("插件包不对：{0}")]
     Package(String),
+    /// 插件要求高于当前 Solen 宿主能力（最低版本、协议版本、界面协议或运行时不兼容）
+    #[error("插件与当前 Solen 不兼容：{0}")]
+    Incompatible(IncompatReason),
     /// 在这台机器上装不了：应用不发布这个平台、没有这个平台的依赖库、清单要的运行时应用没带
     #[error("此平台无法安装：{0}")]
     Unsupported(String),
@@ -152,6 +156,7 @@ impl InstallError {
             InstallError::Download { retryable, .. } => *retryable,
             InstallError::Mismatch { .. } => true,
             InstallError::Package(_)
+            | InstallError::Incompatible(_)
             | InstallError::Unsupported(_)
             | InstallError::Disk(_)
             | InstallError::Pip(_)
@@ -232,6 +237,8 @@ pub struct Home {
     root: PathBuf,
     /// 应用不发布的平台为 None：插件装不了
     bundle: Option<Bundle>,
+    /// 当前宿主的兼容能力（安装、回退、加载均在启动插件前据此校验）
+    compat: HostCompat,
     /// 解运行时一次只做一个
     unpacking: tokio::sync::Mutex<()>,
     /// 同一个目标文件（共用的 wheel 或包）的并发下载互斥，避免争用续传目录
@@ -240,12 +247,21 @@ pub struct Home {
 
 impl Home {
     pub fn new(root: PathBuf, bundle: Option<Bundle>) -> Home {
+        Self::with_compat(root, bundle, HostCompat::current())
+    }
+
+    pub fn with_compat(root: PathBuf, bundle: Option<Bundle>, compat: HostCompat) -> Home {
         Home {
             root,
             bundle,
+            compat,
             unpacking: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn compat(&self) -> &HostCompat {
+        &self.compat
     }
 
     pub fn root(&self) -> &Path {
@@ -324,9 +340,14 @@ impl Home {
         unpacked.map(|()| paths)
     }
 
-    /// 读出装好的版本 `slot` 的插件定义。
+    /// 读出装好的版本 `slot` 的插件定义（仅校验清单合法性）。
     pub fn load(&self, id: &str, slot: &str) -> Result<LoadedPlugin, ManifestError> {
         LoadedPlugin::load(&self.slot_dir(id, slot).join("package"))
+    }
+
+    /// 读出装好的版本 `slot` 的插件定义，并在启动前校验与当前宿主的兼容性。
+    pub fn load_for_host(&self, id: &str, slot: &str) -> Result<LoadedPlugin, LoadError> {
+        LoadedPlugin::load_for_host(&self.slot_dir(id, slot).join("package"), &self.compat)
     }
 
     /// 装好的版本 `slot` 的进程管理器的配置：数据与缓存目录是插件 `id` 的，`settings` 为存着的设置项的值。应用不
@@ -445,12 +466,17 @@ impl Home {
             return Err(InstallError::Cancelled);
         }
         let package_dir = dir.join("package");
+        let compat = self.compat.clone();
         let read = blocking({
             let package_dir = package_dir.clone();
             move || {
                 rename_blocking(&root, &package_dir)?;
-                let plugin = LoadedPlugin::load(&package_dir)
-                    .map_err(|error| InstallError::Package(error.0))?;
+                let plugin = LoadedPlugin::load_for_host(&package_dir, &compat).map_err(
+                    |error| match error {
+                        LoadError::Incompatible(reason) => InstallError::Incompatible(reason),
+                        LoadError::Manifest(err) => InstallError::Package(err.0),
+                    },
+                )?;
                 let lock = if plugin.manifest.requires.is_empty() {
                     None
                 } else {
@@ -595,17 +621,23 @@ impl Home {
         Ok(slot)
     }
 
-    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前核对它还起得来），数据目录用插件自己的。
+    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前先校验平台支持与当前宿主兼容，通过后再解运行时并自检），数据目录用插件自己的。
     pub async fn check(
         &self,
         id: &str,
         slot: &str,
         cancel: &CancellationToken,
     ) -> Result<HelloAck, InstallError> {
+        if !self.available() {
+            return Err(InstallError::Unsupported(
+                "应用没有为这个平台带插件的运行时".to_owned(),
+            ));
+        }
+        let plugin = self.load_for_host(id, slot).map_err(|error| match error {
+            LoadError::Incompatible(reason) => InstallError::Incompatible(reason),
+            LoadError::Manifest(err) => InstallError::Broken(err.0),
+        })?;
         self.ensure_runtimes().await?;
-        let plugin = self
-            .load(id, slot)
-            .map_err(|error| InstallError::Broken(error.0))?;
         let config = self
             .runner_config(plugin, slot, BTreeMap::new(), CHECK_TIMEOUT)
             .ok_or_else(|| {

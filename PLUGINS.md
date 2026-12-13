@@ -47,6 +47,7 @@
 |---|---|---|
 | `protocol` | 是 | 固定整数 `1` |
 | `id` | 是 | 插件唯一编号：小写 ASCII 字母或数字开头，仅含 `[a-z0-9_-]`，长度 1–64；在插件仓库中须与目录名 `plugins/<id>/` 一致 |
+| `min_solen_version` | 条件必填 | 最低 Solen 版本（含该版本），格式为 `主.次.修订` 三段非负整数（无前导零与后缀），不得低于 `0.7.0`。纯 0.6.x 兼容的协议 1 插件请省略此字段；使用了 `*_i18n` 译文字段、协议 2 或界面协议等 0.7.0 及以上能力的插件必须声明 |
 | `name` | 是 | 显示名称，非空字符串 |
 | `version` | 是 | 插件版本号，仅含 `[A-Za-z0-9.+-_]`，长度 1–64 |
 | `description` | 否 | 一句话说明，存在时不可为空白 |
@@ -512,9 +513,14 @@ python solen_plugin.py verify-lock plugins/<id> --channel stable
 - **跟随上游发版（`follow`）**：若清单声明了 `"follow": "<包名>"`（须在 `requires` 中），插件仓库定时 CI 对各渠道重新解析依赖；当该上游包版本变化时，自动更新 `locks/<渠道>.json`、执行构建与全套一致性检查，通过后自动提交并以 `<清单 version>+<上游包版本>`（如 `1.0.0+2026.12.6`）上架；检查未通过时自动创建告警 Issue，该渠道保留上一版。新增或修改 `follow` 的 PR 会在检查报告中显著标出。
 - **确定性 `.zip` 包**：每个渠道独立打包。包内剔除 `locks/`、`tests/`、`claims.tests.json`、`__pycache__/` 与隐藏文件；若存在 `locks/<渠道>.json` 则写入包内根部 `requirements.lock.json`；包内 `plugin.json` 的 `version` 写为实际上架版本号；所有条目按 POSIX 相对路径字典序排列、时间戳与权限固定，同一提交连续打包两次产出的字节与 SHA-256 完全一致。
 
-### 7.3 仓库索引（`index.json`）
+### 7.3 仓库索引（`index.json` 与 `index-v2.json`）
 
-合并入主干或 `follow` 自动更新后，仓库 CI 将各渠道 `.zip` 上传至 GitHub Release，并重新生成 `index.json` 发布到固定标签 `index` 的 Release（直链 `https://github.com/<owner>/<repo>/releases/download/index/index.json`）：
+合并入主干或 `follow` 自动更新后，仓库 CI 将各渠道 `.zip` 上传至 GitHub Release，并在固定标签 `index` 的 Release 下同时维护两份索引：
+
+- `index.json`（格式版本 `1`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index.json`）：供 0.6.x 旧版宿主使用，只列出旧客户端可解析、可安装的协议 1 兼容包（不含 `min_solen_version`、`*_i18n` 等 0.7.0 新增清单字段）。
+- `index-v2.json`（格式版本 `2`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index-v2.json`）：供 0.7.0 及以上宿主使用，每条渠道按发布先后从新到旧保留多个可安装版本（按 `(protocol, min_solen_version, ui_version)` 兼容基线各保留最新一版），每版独立记录兼容要求、操作、运行时、权限、认领规则、包地址、大小、SHA-256、依赖信息与 README 地址。新宿主优先拉取 `index-v2.json`（仅在 HTTP 404 时回退 `index.json`），按当前渠道筛选最新兼容版并核对包内清单。
+
+`index.json`（version 1）示例：
 
 ```json
 {

@@ -497,6 +497,14 @@ pub fn error(err: &solen_app::Error) -> String {
             ),
             reason.clone(),
         ),
+        E::Install(solen_app::plugin::InstallError::Incompatible(reason)) => (
+            tr!(
+                "插件与当前 Solen 不兼容",
+                "外掛與目前 Solen 不相容",
+                "Plugin is incompatible with this version of Solen"
+            ),
+            incompat_reason(reason),
+        ),
         E::Install(cause) => (
             tr!("插件安装失败", "外掛安裝失敗", "Plugin installation failed"),
             cause.to_string(),
@@ -516,6 +524,74 @@ pub fn error(err: &solen_app::Error) -> String {
         ),
     };
     format!("{title} · {detail}")
+}
+
+/// 将插件与当前宿主不兼容的原因转为三语书面提示。
+pub fn incompat_reason(reason: &solen_app::plugin::IncompatReason) -> String {
+    use solen_app::plugin::IncompatReason as R;
+    match reason {
+        R::SolenVersion { required, current } => tr_format!(
+            "需要 Solen {required} 或更高版本（当前为 {current}）",
+            "需要 Solen {required} 或更高版本（目前為 {current}）",
+            "Requires Solen {required} or later (current: {current})"
+        ),
+        R::Protocol {
+            required,
+            supported,
+        } => {
+            if supported.is_empty() {
+                tr_format!(
+                    "需要插件协议第 {required} 版（当前版本不支持）",
+                    "需要外掛協定第 {required} 版（目前版本不支援）",
+                    "Requires plugin protocol v{required} (not supported)"
+                )
+            } else {
+                let list = supported
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(tr!("、", "、", ", "));
+                tr_format!(
+                    "需要插件协议第 {required} 版（当前支持第 {list} 版）",
+                    "需要外掛協定第 {required} 版（目前支援第 {list} 版）",
+                    "Requires plugin protocol v{required} (supported: v{list})"
+                )
+            }
+        }
+        R::UiVersion {
+            required,
+            supported,
+        } => {
+            if supported.is_empty() {
+                tr_format!(
+                    "需要插件界面协议第 {required} 版（当前版本不支持）",
+                    "需要外掛介面協定第 {required} 版（目前版本不支援）",
+                    "Requires plugin UI protocol v{required} (not supported)"
+                )
+            } else {
+                let list = supported
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(tr!("、", "、", ", "));
+                tr_format!(
+                    "需要插件界面协议第 {required} 版（当前支持第 {list} 版）",
+                    "需要外掛介面協定第 {required} 版（目前支援第 {list} 版）",
+                    "Requires plugin UI protocol v{required} (supported: v{list})"
+                )
+            }
+        }
+        R::Runtime { runtime } => tr_format!(
+            "需要当前版本不支持的运行时 {runtime}",
+            "需要目前版本不支援的執行環境 {runtime}",
+            "Requires unsupported runtime {runtime}"
+        ),
+        R::UnsupportedCapability { detail } => tr_format!(
+            "需要当前版本不支持的插件能力（{detail}）",
+            "需要目前版本不支援的外掛能力（{detail}）",
+            "Requires unsupported plugin capability ({detail})"
+        ),
+    }
 }
 
 pub fn curl_error(error: &solen_app::curl::CurlError) -> String {

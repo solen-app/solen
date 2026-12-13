@@ -689,6 +689,7 @@ fn plugin_repos_and_indexes_over_ws() {
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_app::plugin::HostCompat::current(),
         },
     )
     .unwrap();

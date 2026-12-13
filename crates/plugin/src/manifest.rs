@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
+use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
+
 /// 当前支持的插件协议版本。
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -17,6 +19,17 @@ const MAX_ID_LEN: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ManifestError(pub String);
+
+/// 从目录或 JSON 加载插件时的错误：区分与当前宿主不兼容和清单本身不合法。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadError {
+    /// 清单声明了当前宿主不满足的版本、协议、界面版本或运行时要求。
+    #[error("{0}")]
+    Incompatible(IncompatReason),
+    /// 清单语法、字段值、能力下限、入口文件或认领规则不合法。
+    #[error("{0}")]
+    Manifest(#[from] ManifestError),
+}
 
 /// 插件提供的显示文本。键与设置值、媒体标题、权限和诊断信息均不参与翻译。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +433,8 @@ impl Default for ClaimsSource {
 pub struct Manifest {
     pub protocol: u32,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_solen_version: Option<SolenVersion>,
     pub name: String,
     #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
     pub name_i18n: crate::Translations,
@@ -461,6 +476,10 @@ pub struct LoadedPlugin {
 impl Manifest {
     /// 解析 JSON 文本并校验清单自身字段（外部 `claims` 文件在 [`LoadedPlugin::load`] 中读取校验）。
     pub fn parse_json(json: &str) -> Result<Self, ManifestError> {
+        inspect_raw_manifest(json, None).map_err(|error| match error {
+            LoadError::Manifest(err) => err,
+            LoadError::Incompatible(reason) => ManifestError::new(reason.to_string()),
+        })?;
         let manifest: Manifest = serde_json::from_str(json)
             .map_err(|error| ManifestError::new(format!("plugin.json 解析失败：{error}")))?;
         manifest.validate_self()?;
@@ -470,6 +489,43 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// 结合当前宿主兼容要求解析清单：在严格字段反序列化前先核对 `min_solen_version`、`protocol`、`ui.version` 与 `runtimes`。
+    pub fn parse_json_for_host(json: &str, host: &HostCompat) -> Result<Self, LoadError> {
+        inspect_raw_manifest(json, Some(host))?;
+        let manifest: Manifest = serde_json::from_str(json)
+            .map_err(|error| ManifestError::new(format!("plugin.json 解析失败：{error}")))?;
+        manifest.validate_self()?;
+        if let ClaimsSource::Inline(rules) = &manifest.claims {
+            manifest.validate_rules(rules)?;
+        }
+        Ok(manifest)
+    }
+
+    /// 此清单实际用到的能力要求的最低 Solen 版本；纯 0.6.x 兼容的协议 1 清单返回 `None`。
+    pub fn required_min_solen_version(&self) -> Option<SolenVersion> {
+        let uses_i18n = !self.name_i18n.is_empty()
+            || !self.description_i18n.is_empty()
+            || self.settings.iter().any(|setting| {
+                !setting.title_i18n.is_empty()
+                    || match &setting.kind {
+                        SettingKind::Enum { options, .. } => {
+                            options.iter().any(|opt| !opt.label_i18n.is_empty())
+                        }
+                        _ => false,
+                    }
+            });
+        if self.protocol >= 2 || uses_i18n || self.min_solen_version.is_some() {
+            Some(MIN_CAPABILITY_SOLEN_VERSION)
+        } else {
+            None
+        }
+    }
+
+    /// 清单是否可被 0.6.x 旧宿主解析安装（仅协议 1 且不含 `min_solen_version`、译文字段等 0.7.0 新增字段）。
+    pub fn is_legacy_compatible(&self) -> bool {
+        self.required_min_solen_version().is_none()
+    }
+
     /// 校验除外部认领文件内容外的清单字段与约束。
     pub fn validate_self(&self) -> Result<(), ManifestError> {
         if self.protocol != PROTOCOL_VERSION {
@@ -477,6 +533,28 @@ impl Manifest {
                 "不支持的插件协议版本 {}（当前支持 {}）",
                 self.protocol, PROTOCOL_VERSION
             )));
+        }
+        if let Some(min_ver) = self.min_solen_version
+            && min_ver < MIN_CAPABILITY_SOLEN_VERSION
+        {
+            return Err(ManifestError::new(format!(
+                "min_solen_version 不能低于 {MIN_CAPABILITY_SOLEN_VERSION}（0.6.x 无法解析该字段，兼容旧版请省略）"
+            )));
+        }
+        if let Some(required) = self.required_min_solen_version() {
+            match self.min_solen_version {
+                Some(declared) if declared >= required => {}
+                Some(declared) => {
+                    return Err(ManifestError::new(format!(
+                        "清单使用了需要 Solen {required} 及以上版本的能力，min_solen_version（{declared}）不能低于 {required}"
+                    )));
+                }
+                None => {
+                    return Err(ManifestError::new(format!(
+                        "清单使用了需要 Solen {required} 及以上版本的能力，必须声明 min_solen_version（不低于 {required}）"
+                    )));
+                }
+            }
         }
         validate_identifier(&self.id, "插件编号 id")?;
         if self.name.trim().is_empty() {
@@ -648,6 +726,18 @@ impl Isolation {
 impl LoadedPlugin {
     /// 从本地目录加载插件：读取 `plugin.json`、核对入口脚本存在、加载并校验认领规则。
     pub fn load(dir: &Path) -> Result<Self, ManifestError> {
+        Self::load_inner(dir, None).map_err(|error| match error {
+            LoadError::Manifest(err) => err,
+            LoadError::Incompatible(reason) => ManifestError::new(reason.to_string()),
+        })
+    }
+
+    /// 从本地目录加载插件并在安装依赖、启动进程之前核对与 `host` 的兼容性。
+    pub fn load_for_host(dir: &Path, host: &HostCompat) -> Result<Self, LoadError> {
+        Self::load_inner(dir, Some(host))
+    }
+
+    fn load_inner(dir: &Path, host: Option<&HostCompat>) -> Result<Self, LoadError> {
         let dir = std::path::absolute(dir).map_err(|error| {
             ManifestError::new(format!("规整插件目录 {} 失败：{error}", dir.display()))
         })?;
@@ -655,16 +745,16 @@ impl LoadedPlugin {
         let text = std::fs::read_to_string(&manifest_path).map_err(|error| {
             ManifestError::new(format!("读取 {} 失败：{error}", manifest_path.display()))
         })?;
+        inspect_raw_manifest(&text, host)?;
         let manifest: Manifest = serde_json::from_str(&text).map_err(|error| {
             ManifestError::new(format!("{} 解析失败：{error}", manifest_path.display()))
         })?;
         manifest.validate_self()?;
         let entry_path = resolve_rel_path(&dir, &manifest.entry);
         if !entry_path.is_file() {
-            return Err(ManifestError::new(format!(
-                "入口脚本不存在：{}",
-                entry_path.display()
-            )));
+            return Err(
+                ManifestError::new(format!("入口脚本不存在：{}", entry_path.display())).into(),
+            );
         }
         let rules = match &manifest.claims {
             ClaimsSource::Inline(rules) => rules.clone(),
@@ -693,6 +783,141 @@ impl LoadedPlugin {
     pub fn entry_path(&self) -> PathBuf {
         resolve_rel_path(&self.dir, &self.manifest.entry)
     }
+}
+
+/// 原始 `plugin.json` 兼容预检结果：返回该清单是否可由 0.6.x 旧宿主解析安装。
+///
+/// 在严格 `Manifest` 反序列化之前运行，以便对高版本 Solen、协议 2、不兼容界面协议或未来新字段给出明确的兼容性错误。
+pub(crate) fn inspect_raw_manifest(
+    json: &str,
+    host: Option<&HostCompat>,
+) -> Result<bool, LoadError> {
+    let raw: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| ManifestError::new(format!("plugin.json 解析失败：{error}")))?;
+    let Some(obj) = raw.as_object() else {
+        return Err(ManifestError::new("plugin.json 顶层须为 JSON 对象").into());
+    };
+    let Some(protocol_val) = obj.get("protocol") else {
+        return Err(ManifestError::new("plugin.json 缺少必填字段 protocol").into());
+    };
+    let Some(protocol) = protocol_val
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return Err(ManifestError::new("plugin.json 的 protocol 须为非负整数").into());
+    };
+
+    let has_min_key = obj.contains_key("min_solen_version");
+    let min_solen_version = match obj.get("min_solen_version") {
+        None => None,
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(
+                    ManifestError::new("min_solen_version 须为 主.次.修订 格式的字符串").into(),
+                );
+            };
+            let parsed = SolenVersion::parse(text)?;
+            if parsed < MIN_CAPABILITY_SOLEN_VERSION {
+                return Err(ManifestError::new(format!(
+                    "min_solen_version 不能低于 {MIN_CAPABILITY_SOLEN_VERSION}（0.6.x 无法解析该字段，兼容旧版请省略）"
+                ))
+                .into());
+            }
+            Some(parsed)
+        }
+    };
+
+    let has_ui_key = obj.contains_key("ui");
+    let ui_version = match obj.get("ui") {
+        None => None,
+        Some(value) => {
+            let Some(ui_obj) = value.as_object() else {
+                return Err(ManifestError::new("plugin.json 的 ui 须为 JSON 对象").into());
+            };
+            let Some(version) = ui_obj
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v >= 1)
+            else {
+                return Err(ManifestError::new("plugin.json 的 ui.version 须为正整数").into());
+            };
+            Some(version)
+        }
+    };
+
+    let uses_i18n = raw_manifest_uses_i18n(obj);
+    if protocol >= 2 && min_solen_version.is_none() {
+        return Err(ManifestError::new(format!(
+            "插件协议第 {protocol} 版必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
+        ))
+        .into());
+    }
+    if ui_version.is_some() && min_solen_version.is_none() {
+        return Err(ManifestError::new(format!(
+            "清单声明了 ui.version，必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
+        ))
+        .into());
+    }
+    if uses_i18n && min_solen_version.is_none() {
+        return Err(ManifestError::new(format!(
+            "清单使用了多语言译文字段，必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
+        ))
+        .into());
+    }
+
+    if let Some(host) = host {
+        let raw_runtimes = match obj.get("runtimes") {
+            None => vec!["python".to_owned()],
+            Some(value) => {
+                let Some(arr) = value.as_array() else {
+                    return Err(ManifestError::new("plugin.json 的 runtimes 须为字符串数组").into());
+                };
+                let mut list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(name) = item.as_str() else {
+                        return Err(
+                            ManifestError::new("plugin.json 的 runtimes 元素须为字符串").into()
+                        );
+                    };
+                    list.push(name.to_owned());
+                }
+                list
+            }
+        };
+        host.check_all(min_solen_version, protocol, ui_version, &raw_runtimes)
+            .map_err(LoadError::Incompatible)?;
+    }
+
+    Ok(protocol == 1 && !has_min_key && !has_ui_key && !uses_i18n)
+}
+
+fn raw_manifest_uses_i18n(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj.contains_key("name_i18n") || obj.contains_key("description_i18n") {
+        return true;
+    }
+    let Some(settings) = obj.get("settings").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    for setting in settings {
+        let Some(setting_obj) = setting.as_object() else {
+            continue;
+        };
+        if setting_obj.contains_key("title_i18n") {
+            return true;
+        }
+        if let Some(options) = setting_obj
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            && options
+                .iter()
+                .filter_map(serde_json::Value::as_object)
+                .any(|opt| opt.contains_key("label_i18n"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 校验认领规则集合 `rules` 与声明的权限 `permissions`、操作 `ops` 一致，并编译检查每条正则（清单与仓库索引共用）。
@@ -958,5 +1183,106 @@ mod tests {
         assert_eq!(sub.intersection(&deeper), Some(deeper.clone()));
         assert_eq!(sub.intersection(&sub_exact), Some(sub_exact.clone()));
         assert_eq!(deeper.intersection(&sub_exact), Some(sub_exact));
+    }
+
+    #[test]
+    fn min_solen_version_capability_rules_and_host_compat_precheck() {
+        let legacy = Manifest::parse_json(
+            r#"{
+                "protocol": 1, "id": "legacy", "name": "旧插件", "version": "1.0.0",
+                "entry": "main.py", "ops": ["resolve"]
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.is_legacy_compatible());
+        assert_eq!(legacy.min_solen_version, None);
+
+        // 三语协议 1 插件必须声明 min_solen_version >= 0.7.0
+        let i18n_without_min = r#"{
+            "protocol": 1, "id": "i18n", "name": "三语", "name_i18n": { "en": "i18n" },
+            "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(Manifest::parse_json(i18n_without_min).is_err());
+
+        // 空译文对象在 0.6.x 中也会因 deny_unknown_fields 失败，必须要求 min_solen_version
+        let empty_i18n_without_min = r#"{
+            "protocol": 1, "id": "i18n", "name": "三语", "name_i18n": {},
+            "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(Manifest::parse_json(empty_i18n_without_min).is_err());
+
+        // min_solen_version 低于 0.7.0 须拒绝（0.6.x 无法解析该字段）
+        let below_070 = r#"{
+            "protocol": 1, "id": "low", "min_solen_version": "0.6.1", "name": "低版本",
+            "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(Manifest::parse_json(below_070).is_err());
+
+        // 带三语和 min_solen_version: 0.7.0 的协议 1 清单合法且不归入旧版兼容
+        let i18n_070 = Manifest::parse_json(
+            r#"{
+                "protocol": 1, "id": "i18n", "min_solen_version": "0.7.0",
+                "name": "三语", "name_i18n": { "en": "i18n" },
+                "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+            }"#,
+        )
+        .unwrap();
+        assert!(!i18n_070.is_legacy_compatible());
+        assert_eq!(i18n_070.min_solen_version, Some(SolenVersion::new(0, 7, 0)));
+
+        // 宿主兼容预检在 deny_unknown_fields 之前报告版本、协议与界面协议不兼容
+        let host_070 = HostCompat {
+            solen_version: SolenVersion::new(0, 7, 0),
+            protocols: vec![1],
+            ui_versions: vec![],
+            runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+        };
+        let future_071 = r#"{
+            "protocol": 1, "id": "future", "min_solen_version": "0.7.1",
+            "name": "未来", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+            "future_unknown_field": true
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(future_071, &host_070),
+            Err(LoadError::Incompatible(IncompatReason::SolenVersion {
+                required: SolenVersion::new(0, 7, 1),
+                current: SolenVersion::new(0, 7, 0),
+            }))
+        );
+
+        let ui_incompat = r#"{
+            "protocol": 1, "id": "ui", "min_solen_version": "0.7.0",
+            "name": "界面", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+            "ui": { "version": 2, "entries": [] }
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(ui_incompat, &host_070),
+            Err(LoadError::Incompatible(IncompatReason::UiVersion {
+                required: 2,
+                supported: vec![],
+            }))
+        );
+
+        let proto2_no_min = r#"{
+            "protocol": 2, "id": "p2", "name": "协议2", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(matches!(
+            Manifest::parse_json_for_host(proto2_no_min, &host_070),
+            Err(LoadError::Manifest(_))
+        ));
+
+        let proto2_with_min = r#"{
+            "protocol": 2, "id": "p2", "min_solen_version": "0.7.0",
+            "name": "协议2", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+            "ui": { "version": 1 }
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(proto2_with_min, &host_070),
+            Err(LoadError::Incompatible(IncompatReason::Protocol {
+                required: 2,
+                supported: vec![1],
+            }))
+        );
     }
 }

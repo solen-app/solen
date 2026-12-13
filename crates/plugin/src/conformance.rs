@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::claims::{ClaimDecision, ClaimIndex, PluginClaims};
+use crate::compat::SolenVersion;
 use crate::manifest::{LoadedPlugin, Op, RuntimeKind, SettingKind};
 use crate::protocol::HelloAck;
 use crate::runner::{Runner, RunnerConfig};
@@ -63,6 +64,10 @@ pub struct CheckReport {
     pub plugin_id: String,
     pub version: String,
     pub package_version: Option<String>,
+    pub protocol: u32,
+    pub min_solen_version: Option<SolenVersion>,
+    pub ui_version: Option<u32>,
+    pub legacy_compatible: bool,
     pub isolated: bool,
     pub isolation: String,
     pub total_rules: usize,
@@ -236,6 +241,10 @@ async fn check_with_runner(
         plugin_id: ack.id,
         version: ack.version,
         package_version: ack.package_version,
+        protocol: plugin.manifest.protocol,
+        min_solen_version: plugin.manifest.min_solen_version,
+        ui_version: None,
+        legacy_compatible: plugin.manifest.is_legacy_compatible(),
         isolated: isolation.is_isolated(),
         isolation: isolation.to_string(),
         total_rules: plugin.rules.len(),

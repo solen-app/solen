@@ -453,7 +453,14 @@ impl PluginsView {
             Some(repo) => format!("{id}@{repo}"),
             None => id.clone(),
         };
-        let version = row_version(&item);
+        let selected_release = item
+            .listing
+            .and_then(|l| l.default_release(&self.host_compat).ok());
+        let incompatible = item.installed.is_none()
+            && item
+                .listing
+                .is_some_and(|l| l.default_release(&self.host_compat).is_err());
+        let version = row_version(&item, &self.host_compat);
         let description = item
             .installed
             .and_then(|info| {
@@ -463,26 +470,37 @@ impl PluginsView {
             })
             .or_else(|| {
                 item.listing.and_then(|listing| {
-                    listing
-                        .description_i18n
-                        .get(crate::i18n::current().tag())
-                        .or(listing.description.as_deref())
+                    let (desc, i18n) = selected_release.map_or(
+                        (listing.description.as_deref(), &listing.description_i18n),
+                        |r| r.display_description(listing),
+                    );
+                    i18n.get(crate::i18n::current().tag()).or(desc)
                 })
             });
         let ops = item
             .installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
+            .or_else(|| selected_release.map(|r| r.ops.as_slice()))
             .or_else(|| item.listing.map(|listing| listing.ops.as_slice()))
             .unwrap_or(&[]);
         let author = item
             .installed
             .and_then(|info| info.author.as_deref())
-            .or_else(|| item.listing.and_then(|listing| listing.author.as_deref()));
+            .or_else(|| {
+                item.listing.and_then(|listing| {
+                    selected_release
+                        .and_then(|r| r.display_author(listing))
+                        .or(listing.author.as_deref())
+                })
+            });
         let (hosts_count, any_host) = if let Some(info) = item.installed
             && (!info.hosts.is_empty() || info.any_host)
         {
             (info.hosts.len(), info.any_host)
+        } else if let Some(release) = selected_release {
+            let (hosts, any_host) = text::claims_hosts(&release.claims);
+            (hosts.len(), any_host)
         } else if let Some(listing) = item.listing {
             let (hosts, any_host) = text::listing_hosts(listing);
             (hosts.len(), any_host)
@@ -508,12 +526,18 @@ impl PluginsView {
         }
 
         let status_badge = item.installed.and_then(status_tag).or_else(|| {
-            item.installed_elsewhere.then_some((
-                tr!("已装自其他来源", "已裝自其他來源", "From another source"),
-                false,
-            ))
+            if item.installed_elsewhere {
+                Some((
+                    tr!("已装自其他来源", "已裝自其他來源", "From another source"),
+                    false,
+                ))
+            } else if incompatible {
+                Some((tr!("不兼容", "不相容", "Incompatible"), true))
+            } else {
+                None
+            }
         });
-        let action = self.render_row_action(&item, &row_key, cx);
+        let action = self.render_row_action(&item, &row_key, incompatible, cx);
 
         let click_id = id;
         let click_repo = item.repository.map(str::to_owned);
@@ -613,6 +637,7 @@ impl PluginsView {
         &self,
         item: &PluginItem<'_>,
         row_key: &str,
+        incompatible: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = item.id.to_owned();
@@ -709,6 +734,14 @@ impl PluginsView {
                 }
             }
         }
+        if incompatible {
+            return div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(theme::ink_3())
+                .child(tr!("不兼容", "不相容", "Incompatible"))
+                .into_any_element();
+        }
         let install_id = id.clone();
         let from = InstallFrom::Repo {
             repository: item.repository.map(str::to_owned),
@@ -734,13 +767,19 @@ impl PluginsView {
     }
 }
 
-fn row_version(item: &PluginItem<'_>) -> Option<String> {
+fn row_version(item: &PluginItem<'_>, host: &solen_app::plugin::HostCompat) -> Option<String> {
     if let Some(ver) = item.installed.and_then(|info| info.version.as_ref()) {
         return Some(ver.clone());
     }
     item.listing.and_then(|listing| {
         listing
-            .release(&listing.default_channel)
+            .default_release(host)
+            .ok()
+            .or_else(|| {
+                listing
+                    .releases(&listing.default_channel)
+                    .and_then(|list| list.first())
+            })
             .map(|release| release.version.clone())
     })
 }

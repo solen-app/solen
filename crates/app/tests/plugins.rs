@@ -119,6 +119,7 @@ fn service_with_plugins(
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -849,6 +850,7 @@ if __name__ == "__main__":
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1147,6 +1149,8 @@ if __name__ == "__main__":
     );
 
     // 卸载 repo-vid 并立即原地重装同一编号：后台删目录不会误删紧随其后的新装版本，旧 data/state.db 已被清理
+    *index_doc.lock().unwrap() = build_index("2.1.0", "/pkg/v21.zip", v21_bytes.len(), &v21_sha);
+    rt.block_on(service.plugin_index(true)).unwrap().unwrap();
     let data_file = dir.join("plugins/installed/repo-vid/data/state.db");
     assert!(data_file.is_file());
     service.uninstall_plugin("repo-vid").unwrap();
@@ -1564,6 +1568,7 @@ if __name__ == "__main__":
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1621,6 +1626,7 @@ if __name__ == "__main__":
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1810,6 +1816,7 @@ fn legacy_05x_database_and_components_migrate_and_recover_offline_tasks() {
             },
             legacy: Some(clean_dir.join("components")),
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1994,6 +2001,7 @@ if __name__ == "__main__":
             },
             legacy: Some(comp_dir.clone()),
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -2171,6 +2179,7 @@ fn plugin_page_queries_match_urls_enable_overlaps_data_dir_and_readme() {
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -2972,6 +2981,7 @@ if __name__ == "__main__":
                 "name": "Shared Off",
                 "ops": ["resolve"],
                 "runtimes": ["python"],
+                "permissions": ["any-host"],
                 "default_channel": "stable",
                 "claims": [{ "hosts": ["shared-off.test"] }],
                 "channels": {
@@ -3000,6 +3010,7 @@ if __name__ == "__main__":
                 "name": "Shared OrgA",
                 "ops": ["resolve"],
                 "runtimes": ["python"],
+                "permissions": ["any-host"],
                 "default_channel": "stable",
                 "claims": [{ "hosts": ["shared-a.test"] }],
                 "channels": {
@@ -3039,6 +3050,7 @@ if __name__ == "__main__":
                 },
                 legacy: None,
                 update_every: None,
+                host_compat: solen_plugin::HostCompat::current(),
             },
         )
         .unwrap();
@@ -3215,4 +3227,712 @@ if __name__ == "__main__":
         media_bytes
     );
     service.close().unwrap();
+}
+
+/// 0.7.0 第 4 批验收：
+/// - `index-v2.json` 同渠道共存 0.7.0 与 0.7.1 两个包：0.7.0 宿主只选前者，不提示升到 0.7.1，0.7.1 宿主可选后者；
+/// - 最低版本满足但界面版本不兼容、索引与包内清单冲突、手动安装（本地/GitHub）不兼容、回退到不兼容上一版
+///   均在装依赖和启动插件之前拒绝，且保留当前已安装可用版本；
+/// - `index-v2.json` 404 时平滑回退 `index.json`，500/损坏时不静默降级。
+#[test]
+fn plugin_version_compat_selection_mismatch_manual_and_rollback_preserve_working_version() {
+    use solen_app::Error;
+    use solen_plugin::{
+        HostCompat, IncompatReason, InstallError, Permission, RuntimeKind, SolenVersion,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    let dir = test_dir("compat-selection");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let media_bytes = b"COMPAT-VIDEO-STREAM".to_vec();
+    let media_server_bytes = media_bytes.clone();
+
+    let (media_base, _media_task) = rt.block_on(async move {
+        let app = axum::Router::new().route(
+            "/video.mp4",
+            axum::routing::get(move || {
+                let bytes = media_server_bytes.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "video/mp4")], bytes) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), task)
+    });
+
+    let make_script = |title: &str, version: &str| -> String {
+        format!(
+            r#"from solen_plugin import Plugin
+plugin = Plugin("compat-demo", {version:?})
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    ctx.stage("resolving")
+    return {{
+        "media": {{
+            "id": "v1",
+            "title": {title:?},
+            "formats": [{{
+                "id": "mp4",
+                "url": "{media_base}/video.mp4",
+                "protocol": "http",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+            }}],
+        }}
+    }}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        )
+    };
+
+    // 1. 构造 3 个发布包：
+    //    - 1.0.0：旧协议 1（无 min_solen_version、无 _i18n，0.6.x 兼容）
+    //    - 1.1.0：协议 1 + 三语清单 + min_solen_version = 0.7.0
+    //    - 2.0.0：协议 1 + 三语清单 + min_solen_version = 0.7.1 + 新增 any-host 权限
+    //    - 1.2.0-conflict：索引宣称无权限，但包内清单声明了 any-host（索引与包冲突）
+    let manifest_100 = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "name": "兼容演示",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["legacy-compat.test"] }]
+    })
+    .to_string();
+    let (zip_100, sha_100) = make_zip(
+        &dir.join("pkg-100.zip"),
+        &[
+            ("plugin.json", manifest_100.as_bytes()),
+            ("main.py", make_script("Compat100", "1.0.0").as_bytes()),
+        ],
+    );
+
+    let manifest_110 = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.0",
+        "name": "兼容演示三语",
+        "name_i18n": { "en": "Compat Demo i18n", "zh-Hant": "相容展示三語" },
+        "version": "1.1.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["compat070.test"] }]
+    })
+    .to_string();
+    let (zip_110, sha_110) = make_zip(
+        &dir.join("pkg-110.zip"),
+        &[
+            ("plugin.json", manifest_110.as_bytes()),
+            ("main.py", make_script("Compat110", "1.1.0").as_bytes()),
+        ],
+    );
+
+    let manifest_200 = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.1",
+        "name": "兼容演示071",
+        "name_i18n": { "en": "Compat Demo 071" },
+        "version": "2.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "permissions": ["any-host"],
+        "claims": [{ "any_host": true, "pattern": "^https://compat071\\.test/" }]
+    })
+    .to_string();
+    let (zip_200, sha_200) = make_zip(
+        &dir.join("pkg-200.zip"),
+        &[
+            ("plugin.json", manifest_200.as_bytes()),
+            ("main.py", make_script("Compat200", "2.0.0").as_bytes()),
+        ],
+    );
+
+    let manifest_conflict = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.0",
+        "name": "冲突包",
+        "version": "1.2.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "permissions": ["any-host"],
+        "claims": [{ "hosts": ["compat070.test"] }]
+    })
+    .to_string();
+    let (zip_conflict, sha_conflict) = make_zip(
+        &dir.join("pkg-conflict.zip"),
+        &[
+            ("plugin.json", manifest_conflict.as_bytes()),
+            ("main.py", make_script("Conflict", "1.2.0").as_bytes()),
+        ],
+    );
+
+    // GitHub 不兼容源码包（要求 ui.version = 2，min_solen_version = 0.7.0）
+    let gh_commit = "a".repeat(40);
+    let manifest_gh_ui = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.0",
+        "name": "界面不兼容",
+        "version": "1.3.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "ui": { "version": 2, "entries": [] }
+    })
+    .to_string();
+    let (gh_zip, _gh_sha) = make_zip(
+        &dir.join("gh-ui-incompat.zip"),
+        &[
+            ("repo-top/plugin.json", manifest_gh_ui.as_bytes()),
+            ("repo-top/main.py", b"raise SystemExit('must not run')\n"),
+        ],
+    );
+
+    // 本地目录：不兼容界面版本（含哨兵脚本，验证绝不启动）
+    let sentinel = dir.join("must-not-run.sentinel");
+    let sentinel_script = format!(
+        "from pathlib import Path\nPath({:?}).write_text('ran')\n",
+        sentinel.to_string_lossy()
+    );
+    let local_ui_incompat = dir.join("local-ui-incompat");
+    std::fs::create_dir_all(&local_ui_incompat).unwrap();
+    std::fs::write(local_ui_incompat.join("plugin.json"), &manifest_gh_ui).unwrap();
+    std::fs::write(local_ui_incompat.join("main.py"), &sentinel_script).unwrap();
+
+    // 动态可控的索引服务端
+    #[derive(Clone)]
+    struct IndexResp {
+        v2_status: axum::http::StatusCode,
+        v2_body: String,
+        v1_body: String,
+    }
+    let state = Arc::new(Mutex::new(IndexResp {
+        v2_status: axum::http::StatusCode::OK,
+        v2_body: String::new(),
+        v1_body: String::new(),
+    }));
+
+    let (base, _server_task) = {
+        let state = state.clone();
+        let z100 = zip_100.clone();
+        let z110 = zip_110.clone();
+        let z200 = zip_200.clone();
+        let zconf = zip_conflict.clone();
+        let zgh = gh_zip.clone();
+        let gh_sha_path = format!("/owner/repo/zip/{gh_commit}");
+        let gh_commit_json = serde_json::json!({ "sha": gh_commit }).to_string();
+        rt.block_on(async move {
+            let s_v2 = state.clone();
+            let s_v1 = state.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/index-v2.json",
+                    axum::routing::get(move || {
+                        let resp = s_v2.lock().unwrap().clone();
+                        async move { (resp.v2_status, resp.v2_body) }
+                    }),
+                )
+                .route(
+                    "/index.json",
+                    axum::routing::get(move || {
+                        let body = s_v1.lock().unwrap().v1_body.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    "/pkg/100.zip",
+                    axum::routing::get(move || {
+                        let b = z100.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/pkg/110.zip",
+                    axum::routing::get(move || {
+                        let b = z110.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/pkg/200.zip",
+                    axum::routing::get(move || {
+                        let b = z200.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/pkg/conflict.zip",
+                    axum::routing::get(move || {
+                        let b = zconf.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/repos/owner/repo/commits/v1.3.0",
+                    axum::routing::get(move || {
+                        let body = gh_commit_json.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    &gh_sha_path,
+                    axum::routing::get(move || {
+                        let b = zgh.clone();
+                        async move { b }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), task)
+        })
+    };
+
+    // 写入 v1（仅含 0.6.x 兼容包 1.0.0）与 v2（同渠道含 2.0.0[0.7.1]、1.1.0[0.7.0]、1.0.0[0.6.x] 与仅界面不兼容插件）
+    let v1_index = serde_json::json!({
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": 100,
+        "plugins": [{
+            "id": "compat-demo",
+            "name": "兼容演示",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "default_channel": "stable",
+            "claims": [{ "hosts": ["legacy-compat.test"] }],
+            "channels": {
+                "stable": {
+                    "version": "1.0.0",
+                    "commit": "1".repeat(40),
+                    "url": format!("{base}/pkg/100.zip"),
+                    "size": zip_100.len(),
+                    "sha256": sha_100,
+                    "updated_at": 100
+                }
+            }
+        }]
+    })
+    .to_string();
+
+    let v2_index_normal = serde_json::json!({
+        "version": 2,
+        "repository": "solen-app/plugins",
+        "generated_at": 300,
+        "plugins": [
+            {
+                "id": "compat-demo",
+                "name": "兼容演示三语",
+                "name_i18n": { "en": "Compat Demo i18n" },
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [
+                        {
+                            "version": "2.0.0",
+                            "commit": "2".repeat(40),
+                            "url": format!("{base}/pkg/200.zip"),
+                            "size": zip_200.len(),
+                            "sha256": sha_200,
+                            "updated_at": 300,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.1",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": ["any-host"],
+                            "claims": [{ "any_host": true, "pattern": "^https://compat071\\.test/" }]
+                        },
+                        {
+                            "version": "1.1.0",
+                            "commit": "1".repeat(40),
+                            "url": format!("{base}/pkg/110.zip"),
+                            "size": zip_110.len(),
+                            "sha256": sha_110,
+                            "updated_at": 200,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.0",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["compat070.test"] }],
+                            "name": "兼容演示三语",
+                            "name_i18n": { "en": "Compat Demo i18n", "zh-Hant": "相容展示三語" }
+                        },
+                        {
+                            "version": "1.0.0",
+                            "commit": "0".repeat(40),
+                            "url": format!("{base}/pkg/100.zip"),
+                            "size": zip_100.len(),
+                            "sha256": sha_100,
+                            "updated_at": 100,
+                            "protocol": 1,
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["legacy-compat.test"] }]
+                        }
+                    ]
+                }
+            },
+            {
+                "id": "ui-mismatch",
+                "name": "界面版本不兼容插件",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [{
+                        "version": "1.0.0",
+                        "commit": "3".repeat(40),
+                        "url": format!("{base}/pkg/110.zip"),
+                        "size": zip_110.len(),
+                        "sha256": sha_110,
+                        "updated_at": 250,
+                        "protocol": 1,
+                        "min_solen_version": "0.7.0",
+                        "ui_version": 2,
+                        "ops": ["resolve"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "claims": [{ "hosts": ["ui-mismatch.test"] }]
+                    }]
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v1_body = v1_index.clone();
+        guard.v2_body = v2_index_normal.clone();
+    }
+
+    let host_070 = HostCompat {
+        solen_version: SolenVersion::new(0, 7, 0),
+        protocols: vec![1],
+        ui_versions: vec![],
+        runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+    };
+    let host_071 = HostCompat {
+        solen_version: SolenVersion::new(0, 7, 1),
+        ..host_070.clone()
+    };
+
+    let open_service = |compat: HostCompat| {
+        let (service, events) = Service::new(
+            Store::open(&dir.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig {
+                root: dir.join("plugins"),
+                bundle: Some(runtime_bundle()),
+                repository: "solen-app/plugins".to_owned(),
+                index: Url::parse(&format!("{base}/index-v2.json")).unwrap(),
+                repo_index_base: None,
+                github: GitHub {
+                    api: Url::parse(&format!("{base}/")).unwrap(),
+                    archive: Url::parse(&format!("{base}/")).unwrap(),
+                },
+                legacy: None,
+                update_every: None,
+                host_compat: compat,
+            },
+        )
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
+        (service, events)
+    };
+
+    // --- 阶段 1：0.7.0 宿主面对 index-v2.json（同渠道 0.7.1 + 0.7.0 + 0.6.x） ---
+    let (service, mut events) = open_service(host_070.clone());
+
+    // 1a. 先测试仅存在旧索引（v2 返回 404 时平滑回退 index.json 并安装旧包 1.0.0）
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_status = axum::http::StatusCode::NOT_FOUND;
+    }
+    let idx_v1 = rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    assert_eq!(idx_v1.version, 1);
+    service
+        .install_plugin(
+            "compat-demo",
+            InstallFrom::Repo {
+                repository: None,
+                id: "compat-demo".to_owned(),
+                channel: None,
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let installed_100 = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(installed_100.version.as_deref(), Some("1.0.0"));
+    assert_eq!(installed_100.state, PluginState::Ready);
+
+    // 1b. v2 返回 500 时绝不静默降级到 index.json
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    assert!(matches!(
+        rt.block_on(service.plugin_index(true)).unwrap(),
+        Err(Error::PluginIndex(_))
+    ));
+
+    // 1c. 恢复 v2：0.7.0 宿主只选中 1.1.0（跳过 2.0.0[0.7.1]），并以此版本计算更新与权限
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_status = axum::http::StatusCode::OK;
+    }
+    let idx_v2 = rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    assert_eq!(idx_v2.version, 2);
+
+    let inspect_repo = rt
+        .block_on(service.inspect_plugin(InstallFrom::Repo {
+            repository: None,
+            id: "compat-demo".to_owned(),
+            channel: None,
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inspect_repo.version, "1.1.0");
+    assert!(inspect_repo.permissions.is_empty());
+
+    // 界面版本不兼容插件：最低版本满足(0.7.0)但 ui_version=2 不兼容，明确报错
+    let ui_err = rt
+        .block_on(service.inspect_plugin(InstallFrom::Repo {
+            repository: None,
+            id: "ui-mismatch".to_owned(),
+            channel: None,
+        }))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        ui_err,
+        Error::Install(InstallError::Incompatible(IncompatReason::UiVersion {
+            required: 2,
+            ..
+        }))
+    ));
+
+    // 从 1.0.0 更新：应检测到 1.1.0（而非 2.0.0），更新后 1.1.0 为当前、1.0.0 为上一版
+    let before_update = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "compat-demo")
+        .unwrap();
+    assert_eq!(
+        before_update.update.as_ref().map(|u| u.version.as_str()),
+        Some("1.1.0")
+    );
+    service
+        .update_plugin("compat-demo", Accept::default())
+        .unwrap();
+    let installed_110 = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(installed_110.version.as_deref(), Some("1.1.0"));
+    assert_eq!(installed_110.previous.as_deref(), Some("1.0.0"));
+    assert_eq!(installed_110.state, PluginState::Ready);
+    assert_eq!(installed_110.update, None);
+
+    // 验证 1.1.0（三语清单）真实可下载
+    let tid = paste_one(&rt, &service, "https://compat070.test/v/1", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, tid)), Status::Done);
+    assert_eq!(
+        std::fs::read(out_dir.join("Compat110.mp4")).unwrap(),
+        media_bytes
+    );
+
+    // 1d. 索引与包冲突：索引声称 1.2.0 无权限，但包内声明 any-host → 拒绝安装并保留 1.1.0
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_body = serde_json::json!({
+            "version": 2,
+            "repository": "solen-app/plugins",
+            "generated_at": 400,
+            "plugins": [{
+                "id": "compat-demo",
+                "name": "冲突包",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [{
+                        "version": "1.2.0",
+                        "commit": "4".repeat(40),
+                        "url": format!("{base}/pkg/conflict.zip"),
+                        "size": zip_conflict.len(),
+                        "sha256": sha_conflict,
+                        "updated_at": 400,
+                        "protocol": 1,
+                        "min_solen_version": "0.7.0",
+                        "ops": ["resolve"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "claims": [{ "hosts": ["compat070.test"] }]
+                    }]
+                }
+            }]
+        })
+        .to_string();
+    }
+    let _ = rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    service
+        .update_plugin("compat-demo", Accept::default())
+        .unwrap();
+    let after_conflict = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_conflict.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_conflict.state, PluginState::UpdateFailed(_)));
+
+    // 1e. 手动安装（本地目录与 GitHub 标签）不兼容界面版本：在启动插件前拒绝，且保留 1.1.0
+    let local_err = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(local_ui_incompat.clone())))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        local_err,
+        Error::Install(InstallError::Incompatible(IncompatReason::UiVersion {
+            required: 2,
+            ..
+        }))
+    ));
+    service
+        .install_plugin(
+            "compat-demo",
+            InstallFrom::Local(local_ui_incompat.clone()),
+            Accept::default(),
+        )
+        .unwrap();
+    let after_local = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_local.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_local.state, PluginState::UpdateFailed(_)));
+    assert!(!sentinel.exists(), "不兼容的本地插件不应启动子进程");
+
+    service
+        .install_plugin(
+            "compat-demo",
+            InstallFrom::GitHub {
+                repository: "owner/repo".to_owned(),
+                tag: "v1.3.0".to_owned(),
+                path: String::new(),
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let after_gh = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_gh.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_gh.state, PluginState::UpdateFailed(_)));
+
+    // 1f. 篡改上一版槽位为不兼容清单 + 哨兵脚本，验证回退在启动前被拒绝，不运行子进程且保留 1.1.0
+    let installed_root = dir.join("plugins/installed/compat-demo");
+    let prev_slot_dir = std::fs::read_dir(&installed_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("v1.0.0-"))
+        })
+        .expect("应存在 1.0.0 上一版槽位");
+    std::fs::write(
+        prev_slot_dir.join("package/plugin.json"),
+        serde_json::json!({
+            "protocol": 1,
+            "id": "compat-demo",
+            "min_solen_version": "0.7.1",
+            "name": "高版本上一版",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(prev_slot_dir.join("package/main.py"), &sentinel_script).unwrap();
+
+    service.rollback_plugin("compat-demo").unwrap();
+    let after_rb = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_rb.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_rb.state, PluginState::UpdateFailed(_)));
+    assert!(!sentinel.exists(), "不兼容的上一版在回退时不得启动子进程");
+
+    // 确认 1.1.0 依旧完好可用
+    let tid2 = paste_one(&rt, &service, "https://compat070.test/v/2", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, tid2)), Status::Done);
+    service.close().unwrap();
+    drop(events);
+    drop(service);
+
+    // --- 阶段 2：升级宿主到 0.7.1，确认同一 index-v2.json 立即识别 2.0.0 并可安装 ---
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_body = v2_index_normal;
+    }
+    let (service_071, mut events_071) = open_service(host_071);
+    let _ = rt
+        .block_on(service_071.plugin_index(true))
+        .unwrap()
+        .unwrap();
+    let info_071 = service_071
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "compat-demo")
+        .unwrap();
+    assert_eq!(
+        info_071.update.as_ref().map(|u| u.version.as_str()),
+        Some("2.0.0")
+    );
+    assert!(info_071.update.as_ref().unwrap().confirm);
+    service_071
+        .update_plugin(
+            "compat-demo",
+            Accept {
+                permissions: vec![Permission::AnyHost],
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let installed_200 = wait_plugin_settled(&rt, &service_071, &mut events_071, "compat-demo");
+    assert_eq!(installed_200.version.as_deref(), Some("2.0.0"));
+    assert_eq!(installed_200.state, PluginState::Ready);
+    service_071.close().unwrap();
+    drop(events_071);
+    drop(service_071);
+
+    // --- 阶段 3：把已装 2.0.0 的数据目录交回 0.7.0 宿主，验证不自动降级到 1.1.0 ---
+    let (service_back, _events_back) = open_service(host_070);
+    let _ = rt
+        .block_on(service_back.plugin_index(true))
+        .unwrap()
+        .unwrap();
+    let back_info = service_back
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "compat-demo")
+        .unwrap();
+    assert_eq!(back_info.version.as_deref(), Some("2.0.0"));
+    assert!(
+        matches!(back_info.state, PluginState::Broken(_)),
+        "启动加载不兼容的 2.0.0 应标为不可运行"
+    );
+    assert_eq!(back_info.update, None, "绝不自动降级到更早发布的 1.1.0");
+    service_back.close().unwrap();
 }
