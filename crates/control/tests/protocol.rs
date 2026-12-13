@@ -726,6 +726,19 @@ fn plugin_repos_and_indexes_over_ws() {
         assert_eq!(added["repo"]["repository"], "third-org/plugins");
         assert_eq!(added["repo"]["builtin"], false);
         assert_eq!(added["index"]["plugins"][0]["id"], "third-one");
+        // 控制协议 v1 向后兼容：`channels.stable` 保持选中兼容版对象，`channelReleases.stable` 为候选数组
+        assert_eq!(
+            added["index"]["plugins"][0]["channels"]["stable"]["version"],
+            "2.0.0"
+        );
+        assert_eq!(
+            added["index"]["plugins"][0]["channels"]["stable"]["compatible"],
+            true
+        );
+        assert_eq!(
+            added["index"]["plugins"][0]["channelReleases"]["stable"][0]["version"],
+            "2.0.0"
+        );
         client
             .until(|method, _| method == "plugin.reposChanged")
             .await;

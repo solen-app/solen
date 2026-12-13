@@ -124,8 +124,16 @@ pub struct History {
     pub channel: String,
     pub published_at: i64,
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     pub summary_i18n: Translations,
+}
+
+fn deserialize_lossy_translations<'de, D>(deserializer: D) -> Result<Translations, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
+    Translations::from_map_lossy(raw).map_err(serde::de::Error::custom)
 }
 
 /// 按渠道为指定宿主筛选兼容版本时的失败原因。
@@ -421,13 +429,13 @@ struct RawIndexV1 {
 struct RawListingV1 {
     id: String,
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     name_i18n: Translations,
     #[serde(default)]
     author: Option<String>,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     description_i18n: Translations,
     ops: Vec<Op>,
     runtimes: Vec<RuntimeKind>,
@@ -584,13 +592,13 @@ struct RawIndexV2 {
 struct RawListingV2 {
     id: String,
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     name_i18n: Translations,
     #[serde(default)]
     author: Option<String>,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     description_i18n: Translations,
     default_channel: String,
     #[serde(default)]
@@ -638,11 +646,11 @@ struct RawReleaseV2 {
     readme_url: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     name_i18n: Translations,
     #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lossy_translations")]
     description_i18n: Translations,
     #[serde(default)]
     author: Option<String>,
@@ -741,15 +749,7 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                 for name in &rel.ops {
                     match parse_op(name) {
                         Some(op) => ops.push(op),
-                        None => {
-                            all_ops_known = false;
-                            if base_compat.is_ok() {
-                                return Err(at(ManifestError(format!(
-                                    "渠道 {channel} 版本 {} 含不识别的操作 {name:?}",
-                                    rel.version
-                                ))));
-                            }
-                        }
+                        None => all_ops_known = false,
                     }
                 }
                 let mut runtimes = Vec::new();
@@ -763,18 +763,13 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                 for name in &rel.permissions {
                     match parse_permission(name) {
                         Some(perm) => permissions.push(perm),
-                        None => {
-                            all_perms_known = false;
-                            if base_compat.is_ok() {
-                                return Err(at(ManifestError(format!(
-                                    "渠道 {channel} 版本 {} 含不识别的权限 {name:?}",
-                                    rel.version
-                                ))));
-                            }
-                        }
+                        None => all_perms_known = false,
                     }
                 }
 
+                // 仅在版本/协议/界面/运行时与操作/权限均被当前宿主识别时，才将认领错误上抛为整份索引无效；
+                // 含未知操作或未知权限的候选版本会在 `Release::check_compat` 中标为不兼容，绝不阻断同索引其他包。
+                let candidate_known = base_compat.is_ok() && all_ops_known && all_perms_known;
                 let (claims, claims_unsupported) = match serde_json::from_value::<Vec<ClaimRule>>(
                     serde_json::Value::Array(rel.claims),
                 ) {
@@ -782,7 +777,7 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                         if all_ops_known && all_perms_known {
                             match validate_claim_rules(&rules, &permissions, &ops) {
                                 Ok(()) => (rules, None),
-                                Err(err) if base_compat.is_ok() => {
+                                Err(err) if candidate_known => {
                                     return Err(at(ManifestError(format!(
                                         "渠道 {channel} 版本 {}：{}",
                                         rel.version, err.0
@@ -797,7 +792,7 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                         }
                     }
                     Err(error) => {
-                        if base_compat.is_ok() {
+                        if candidate_known {
                             return Err(at(ManifestError(format!(
                                 "渠道 {channel} 版本 {} 的认领规则不合法：{error}",
                                 rel.version
@@ -1205,6 +1200,111 @@ mod tests {
                 .claims_unsupported
                 .is_some()
         );
+    }
+
+    #[test]
+    fn v2_ignores_unknown_i18n_languages_and_marks_unknown_ops_or_perms_incompatible() {
+        let doc = serde_json::json!({
+            "version": 2,
+            "repository": "solen-app/plugins",
+            "generated_at": 300,
+            "plugins": [{
+                "id": "polyglot",
+                "name": "多语插件",
+                "name_i18n": { "en": "Polyglot", "ja": "多言語プラグイン" },
+                "description": "描述",
+                "description_i18n": { "zh-Hant": "描述繁", "ko": "설명" },
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [
+                        {
+                            "version": "1.2.0",
+                            "commit": "c3",
+                            "url": "https://github.com/a/b/120.zip",
+                            "size": 10,
+                            "sha256": "c".repeat(64),
+                            "updated_at": 300,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.0",
+                            "ops": ["resolve", "future_op"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["poly.test"] }],
+                            "name": "多语新版",
+                            "name_i18n": { "en": "Polyglot New", "ja": "新版" },
+                            "description": "新版描述",
+                            "description_i18n": { "en": "New desc", "fr": "Nouveau" }
+                        },
+                        {
+                            "version": "1.1.0",
+                            "commit": "c2",
+                            "url": "https://github.com/a/b/110.zip",
+                            "size": 10,
+                            "sha256": "b".repeat(64),
+                            "updated_at": 200,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.0",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": ["future-perm"],
+                            "claims": [{ "hosts": ["poly.test"] }]
+                        },
+                        {
+                            "version": "1.0.0",
+                            "commit": "c1",
+                            "url": "https://github.com/a/b/100.zip",
+                            "size": 10,
+                            "sha256": "a".repeat(64),
+                            "updated_at": 100,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.0",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["poly.test"] }],
+                            "name": "多语稳定版",
+                            "name_i18n": { "en": "Polyglot Stable", "de": "Stabil" }
+                        }
+                    ]
+                },
+                "history": [{
+                    "version": "1.2.0",
+                    "channel": "stable",
+                    "published_at": 300,
+                    "summary": "更新说明",
+                    "summary_i18n": { "en": "Release notes", "ja": "リリースノート" }
+                }]
+            }]
+        });
+        let host = host_070();
+        let parsed = Index::parse_for_host(doc.to_string().as_bytes(), &host).unwrap();
+        let listing = parsed.get("polyglot").unwrap();
+
+        // 未知语言键被忽略，已支持语言键保留
+        assert_eq!(listing.name_i18n.get("en"), Some("Polyglot"));
+        assert_eq!(listing.name_i18n.get("ja"), None);
+        assert_eq!(listing.description_i18n.get("zh-Hant"), Some("描述繁"));
+        assert_eq!(listing.description_i18n.get("ko"), None);
+        assert_eq!(
+            listing.history[0].summary_i18n.get("en"),
+            Some("Release notes")
+        );
+        assert_eq!(listing.history[0].summary_i18n.get("ja"), None);
+
+        // 含未知操作（1.2.0）或未知权限（1.1.0）的候选版本标为不兼容而不阻断索引，选包落到兼容的 1.0.0
+        let releases = listing.releases("stable").unwrap();
+        assert!(matches!(
+            releases[0].check_compat(&host),
+            Err(IncompatReason::UnsupportedCapability { .. })
+        ));
+        assert!(matches!(
+            releases[1].check_compat(&host),
+            Err(IncompatReason::UnsupportedCapability { .. })
+        ));
+        let selected = listing.select_release("stable", &host).unwrap();
+        assert_eq!(selected.version, "1.0.0");
+        assert_eq!(selected.name_i18n.get("en"), Some("Polyglot Stable"));
+        assert_eq!(selected.name_i18n.get("de"), None);
     }
 
     #[test]

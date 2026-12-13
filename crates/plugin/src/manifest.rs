@@ -53,6 +53,21 @@ impl TryFrom<BTreeMap<String, String>> for Translations {
 }
 
 impl Translations {
+    /// 索引解析专用：保留当前支持的语言键并校验其非空且不含控制字符，忽略未来版本新增的未知语言键。
+    pub(crate) fn from_map_lossy(entries: BTreeMap<String, String>) -> Result<Self, ManifestError> {
+        let mut filtered = BTreeMap::new();
+        for (tag, text) in entries {
+            if !matches!(tag.as_str(), "en" | "zh-Hans" | "zh-Hant") {
+                continue;
+            }
+            if text.trim().is_empty() || text.chars().any(char::is_control) {
+                return Err(ManifestError(format!("{tag} 译文为空或含控制字符")));
+            }
+            filtered.insert(tag, text);
+        }
+        Ok(Self(filtered.into()))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

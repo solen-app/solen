@@ -40,7 +40,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
 | `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
 | `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
-| `plugins.index` | `refresh?`，`repository?` | 指定插件仓库索引（优先 `index-v2.json`，404 时回退 `index.json`；各渠道按新到旧返回候选版本及兼容标记；省略 `repository` 为默认仓库） |
+| `plugins.index` | `refresh?`，`repository?` | 指定插件仓库索引（优先 `index-v2.json`，404 时回退 `index.json`；`channels.<渠道>` 为当前宿主选中的兼容版对象、无兼容版时省略，`channelReleases.<渠道>` 按新到旧返回候选版本数组及兼容标记；省略 `repository` 为默认仓库） |
 | `plugins.indexes` | `refresh?` | `{ repos }`：全部已配置插件仓库各自的索引或错误信息 |
 | `plugins.inspect` | `kind: "repo" \| "github" \| "local"` 及来源参数（`repo` 可选 `repository`） | 安装前需确认的清单、权限、依赖大小与重合主机 |
 | `plugins.install` | `id`，`from`，`permissions?`，`sites?` | |

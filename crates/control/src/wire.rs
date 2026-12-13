@@ -861,14 +861,17 @@ fn release(rel: &Release, host: &HostCompat) -> Value {
 }
 
 fn listing(item: &Listing, host: &HostCompat) -> Value {
-    let channels: serde_json::Map<String, Value> = item
-        .channels
-        .iter()
-        .map(|(ch, list)| {
-            let items: Vec<Value> = list.iter().map(|rel| release(rel, host)).collect();
-            (ch.clone(), Value::Array(items))
-        })
-        .collect();
+    // 保持控制协议 v1 向后兼容：`channels.<渠道>` 仍为当前宿主选中的兼容版单个对象（无兼容版时省略）；
+    // 新增 `channelReleases.<渠道>` 返回该渠道按新到旧排列的全部候选版本及兼容标记。
+    let mut channels = serde_json::Map::new();
+    let mut channel_releases = serde_json::Map::new();
+    for (ch, list) in &item.channels {
+        if let Ok(selected) = item.select_release(ch, host) {
+            channels.insert(ch.clone(), release(selected, host));
+        }
+        let items: Vec<Value> = list.iter().map(|rel| release(rel, host)).collect();
+        channel_releases.insert(ch.clone(), Value::Array(items));
+    }
     let history: Vec<Value> = item
         .history
         .iter()
@@ -897,6 +900,7 @@ fn listing(item: &Listing, host: &HostCompat) -> Value {
         "defaultChannel": item.default_channel,
         "readmeUrl": item.readme_url,
         "channels": channels,
+        "channelReleases": channel_releases,
         "history": history,
     })
 }
