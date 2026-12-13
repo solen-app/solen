@@ -190,7 +190,11 @@ pub fn match_limit(choices: &[Choice], max_height: Option<NonZeroU32>) -> LimitM
     if with_res.is_empty() {
         return LimitMatch::Unbounded;
     }
-    match with_res.into_iter().find(|&(_, side)| side <= limit) {
+    match with_res
+        .into_iter()
+        .filter(|&(_, side)| side <= limit)
+        .max_by(|(i1, s1), (i2, s2)| s1.cmp(s2).then_with(|| i2.cmp(i1)))
+    {
         Some((index, _)) => LimitMatch::Within(index),
         None => LimitMatch::Exceeded(limit),
     }
@@ -853,6 +857,18 @@ mod tests {
         assert_eq!(
             match_limit(&found, NonZeroU32::new(720)),
             LimitMatch::Exceeded(720)
+        );
+        // 混合竖屏（720×1280，短边 720）与未知宽 1080p 时，上限 1080 应选短边更大的 1080p 而非 720p
+        let mut portrait_720 = format("p720", Some("avc1"), Some("mp4a.40.2"), Some(1280), 2000.0);
+        portrait_720.width = Some(720);
+        let unknown_w_1080 = format("h1080", Some("avc1"), Some("mp4a.40.2"), Some(1080), 3500.0);
+        let mixed = choices(
+            &info(vec![portrait_720, unknown_w_1080]),
+            Preference::Compatible,
+        );
+        assert_eq!(
+            match_limit(&mixed, NonZeroU32::new(1080)),
+            LimitMatch::Within(1)
         );
     }
 

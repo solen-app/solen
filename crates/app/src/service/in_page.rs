@@ -344,6 +344,7 @@ impl Shared {
         let mut source = Source::new(task.spec.url.clone());
         source.http.headers = headers;
         source.http.proxy = settings.proxy.clone();
+        source.preference = crate::preference::probe_preference(settings);
         // 没读出 Cookie 时这次取与之前的一样：失败的说明里写上
         let failed = |mut failure: Failure| {
             if let Some(reason) = &unread {

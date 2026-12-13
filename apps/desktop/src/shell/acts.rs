@@ -250,7 +250,12 @@ impl Shell {
                 tr!("改存本地 HLS", "改存本地 HLS", "Use local HLS").into(),
             ),
             Action::SwitchToMatroska => {
-                ("switch-mkv", tr!("改用 MKV", "改用 MKV", "Use MKV").into())
+                let audio_only = row.task.spec.web().is_some_and(|web| web.video.is_none());
+                if audio_only {
+                    ("switch-mkv", tr!("改用 MKA", "改用 MKA", "Use MKA").into())
+                } else {
+                    ("switch-mkv", tr!("改用 MKV", "改用 MKV", "Use MKV").into())
+                }
             }
             Action::InstallPlugin => ("install-plugin", self.install_plugin_label(row, cx)),
             Action::Resume if matches!(row.task.status, Status::Waiting(_)) => {

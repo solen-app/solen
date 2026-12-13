@@ -274,16 +274,16 @@ pub(super) fn outputs(selected: OutputKind, audio_only: bool) -> Group {
     }
 }
 
-/// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道高度的为「原画」。
+/// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道分辨率的为「原画」。
 pub fn web_tier(option: &Choice) -> String {
-    let resolution = match (option.video.is_some(), option.height) {
+    let resolution = match (option.video.is_some(), option.short_side()) {
         (false, _) => tr!("音频", "音訊", "Audio").to_owned(),
-        (true, Some(height)) => {
+        (true, Some(side)) => {
             let fps = option
                 .fps
                 .filter(|fps| *fps > 30.5)
                 .map_or_else(String::new, |fps| format!("{}", fps.round()));
-            format!("{height}p{fps}")
+            format!("{side}p{fps}")
         }
         (true, None) => tr!("原画", "原畫", "Original").to_owned(),
     };
@@ -321,10 +321,14 @@ fn codecs(option: &Choice) -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join(" + ");
-    let container = match option.container {
-        Container::Mp4 => "MP4".to_owned(),
-        Container::Matroska => "MKV".to_owned(),
-        Container::Original => option.ext.to_uppercase(),
+    let container = if option.video.is_none() {
+        option.ext.to_uppercase()
+    } else {
+        match option.container {
+            Container::Mp4 => "MP4".to_owned(),
+            Container::Matroska => "MKV".to_owned(),
+            Container::Original => option.ext.to_uppercase(),
+        }
     };
     format!("{streams} · {container}")
 }

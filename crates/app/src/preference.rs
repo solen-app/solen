@@ -301,7 +301,7 @@ fn variant_sort_key(v: &VariantInfo, compatible: bool) -> (Option<(u64, bool, bo
     (order, v.bandwidth.unwrap_or(0))
 }
 
-/// 将本次探测的序号转换成可续传的身份。未指定画质时音轨须属于最高画质的音频组。
+/// 将本次探测的序号转换成可续传的身份。未指定画质时锁定按偏好选中的变体（`master.selected.variant`）及其默认音轨。
 pub fn track_preference(
     probe: &Probe,
     variant: Option<usize>,
@@ -316,18 +316,21 @@ pub fn track_preference(
     };
     let mut preference = Preference::default();
     let selected = if let Some(index) = variant {
-        let info = master.variants.get(index).ok_or("画质序号超出范围")?;
-        preference.variant = info.choice();
-        info
+        master.variants.get(index).ok_or("画质序号超出范围")?
     } else {
         &master.selected.variant
     };
+    preference.variant = selected.choice();
     if let Some(index) = audio {
         let info = master.audio.get(index).ok_or("音轨序号超出范围")?;
         if selected.audio_group.as_ref() != Some(&info.group) {
             return Err("该画质不包含所选音轨");
         }
         preference.audio = Renditions::These(vec![info.choice()]);
+    } else if selected.index == master.selected.variant.index
+        && let Some(default_audio) = master.selected.audio.first()
+    {
+        preference.audio = Renditions::These(vec![default_audio.choice()]);
     }
     Ok(preference)
 }
@@ -425,5 +428,82 @@ mod tests {
                 Err(Error::InvalidInput(_))
             ));
         }
+    }
+
+    /// 省略 `variant` 但指定 `audio` 时仍锁定 `master.selected.variant`（不退回 `VariantChoice::Best`）。
+    #[test]
+    fn track_preference_locks_selected_variant_even_when_variant_omitted() {
+        let make_variant = |index: usize, id: &str, group: &str| VariantInfo {
+            index,
+            bandwidth: Some(4_000_000),
+            resolution: Some(Resolution {
+                width: 1920,
+                height: 1080,
+            }),
+            codecs: vec!["avc1.640028".to_owned()],
+            frame_rate: None,
+            video_range: None,
+            audio_group: Some(group.to_owned()),
+            subtitle_group: None,
+            key: VariantKey::Stable {
+                id: id.to_owned(),
+                audio_group: Some(group.to_owned()),
+                occurrence: 0,
+            },
+        };
+        let v0 = make_variant(0, "av1", "g_av1");
+        let v1 = make_variant(1, "avc", "g_avc");
+        let a0 = hs_m3u8_core::AudioInfo {
+            index: 0,
+            group: "g_av1".to_owned(),
+            name: Some("EN".to_owned()),
+            language: Some("en".to_owned()),
+            default: true,
+            channels: None,
+            bandwidth: None,
+            alternate: false,
+            separate: true,
+            key: RenditionKey::Stable {
+                id: "a0".to_owned(),
+                occurrence: 0,
+            },
+        };
+        let a1 = hs_m3u8_core::AudioInfo {
+            index: 1,
+            group: "g_avc".to_owned(),
+            name: Some("JA".to_owned()),
+            language: Some("ja".to_owned()),
+            default: false,
+            channels: None,
+            bandwidth: None,
+            alternate: false,
+            separate: true,
+            key: RenditionKey::Stable {
+                id: "a1".to_owned(),
+                occurrence: 0,
+            },
+        };
+        let probe = Probe {
+            live: false,
+            tracks: Vec::new(),
+            master: Some(MasterInfo {
+                variants: vec![v0, v1.clone()],
+                audio: vec![a0, a1.clone()],
+                subtitles: Vec::new(),
+                selected: hs_m3u8_core::Selected {
+                    variant: v1.clone(),
+                    muxed_audio: false,
+                    audio: vec![a1.clone()],
+                    subtitles: Vec::new(),
+                    skipped_subtitles: Vec::new(),
+                },
+            }),
+        };
+        let pref = track_preference(&probe, None, Some(1)).unwrap();
+        assert_eq!(pref.variant, v1.choice());
+        assert_eq!(pref.audio, Renditions::These(vec![a1.choice()]));
+        let default_pref = track_preference(&probe, None, None).unwrap();
+        assert_eq!(default_pref.variant, v1.choice());
+        assert_eq!(default_pref.audio, Renditions::These(vec![a1.choice()]));
     }
 }

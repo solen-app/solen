@@ -654,27 +654,11 @@ fn tracks(
     variant: Option<usize>,
     audio: Option<usize>,
 ) -> Result<Tracks, Fault> {
-    if variant.is_none() && audio.is_none() {
-        let Some(Stage::Asking(
-            Offer::Quality { probe, .. } | Offer::Confirm(Recognized::Hls(probe)),
-        )) = handle.stage(id)?
-        else {
-            return Ok(Tracks::default());
-        };
-        let Some(master) = &probe.master else {
-            return Ok(Tracks::default());
-        };
-        return solen_app::track_preference(
-            &probe,
-            Some(master.selected.variant.index),
-            master.selected.audio.first().map(|a| a.index),
-        )
-        .map_err(Fault::invalid_params);
-    }
     let probe: Box<Probe> = match handle.stage(id)? {
         Some(Stage::Asking(
             Offer::Quality { probe, .. } | Offer::Confirm(Recognized::Hls(probe)),
         )) => probe,
+        _ if variant.is_none() && audio.is_none() => return Ok(Tracks::default()),
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
     solen_app::track_preference(&probe, variant, audio).map_err(Fault::invalid_params)
