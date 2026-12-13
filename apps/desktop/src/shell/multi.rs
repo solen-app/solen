@@ -574,10 +574,9 @@ impl Shell {
             }
         }
         for &id in &ids {
-            if tasks
-                .row(id)
-                .is_some_and(|r| matches!(r.task.status, Status::Running | Status::Preparing))
-            {
+            if tasks.row(id).is_some_and(|r| {
+                r.task.status != Status::Queued && row_plan(r).actions.contains(&Action::Pause)
+            }) {
                 tasks.pause(id);
             }
         }

@@ -2427,13 +2427,7 @@ impl Shared {
         let base = if let Some(custom) = &draft.custom_name {
             match &draft.kind {
                 DraftKind::Hls { .. } => {
-                    let stem = if custom.len() >= 4
-                        && custom[custom.len() - 4..].eq_ignore_ascii_case(".mp4")
-                    {
-                        &custom[..custom.len() - 4]
-                    } else {
-                        custom.as_str()
-                    };
+                    let stem = strip_ascii_suffix_ignore_case(custom, ".mp4");
                     let cleaned = naming::clean_title(stem);
                     if cleaned.is_empty() {
                         return Err(Error::InvalidInput("文件名不能为空".to_owned()));
@@ -2449,13 +2443,7 @@ impl Shared {
                 }
                 DraftKind::Web(web) => {
                     let suffix = format!(".{}", web.ext);
-                    let stem = if custom.len() > suffix.len()
-                        && custom[custom.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-                    {
-                        &custom[..custom.len() - suffix.len()]
-                    } else {
-                        custom.as_str()
-                    };
+                    let stem = strip_ascii_suffix_ignore_case(custom, &suffix);
                     let cleaned = naming::clean_title(stem);
                     if cleaned.is_empty() {
                         return Err(Error::InvalidInput("文件名不能为空".to_owned()));
@@ -3977,7 +3965,37 @@ enum Run {
     InstallPlugin,
 }
 
+/// 忽略 ASCII 大小写地去掉字符串末尾的纯 ASCII 后缀，对含中文等多字节 UTF-8 字符安全。
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
+    let n = suffix.len();
+    if suffix.is_ascii()
+        && s.len() >= n
+        && s.as_bytes()[s.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+    {
+        &s[..s.len() - n]
+    } else {
+        s
+    }
+}
+
 /// 加锁；持锁期间只做内存与 SQLite 的读写，不会 panic，锁中毒即不变量被破坏。
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("持锁期间不会 panic")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_ascii_suffix_ignore_case;
+
+    #[test]
+    fn strip_ascii_suffix_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(strip_ascii_suffix_ignore_case("视频", ".mp4"), "视频");
+        assert_eq!(
+            strip_ascii_suffix_ignore_case("测试视频", ".mp4"),
+            "测试视频"
+        );
+        assert_eq!(strip_ascii_suffix_ignore_case("视频.MP4", ".mp4"), "视频");
+        assert_eq!(strip_ascii_suffix_ignore_case(".mp4", ".mp4"), "");
+        assert_eq!(strip_ascii_suffix_ignore_case("a.MKV", ".mkv"), "a");
+    }
 }
