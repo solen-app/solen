@@ -104,13 +104,19 @@ impl Setting {
 impl Shared {
     fn configure(self: &Arc<Self>, mut changes: Vec<Setting>) -> Result<(), Error> {
         changes.iter().try_for_each(Setting::check)?;
-        // 修改监听端口前预检端口占用：占用时直接报错，不落库也不影响运行中会话；传入 None 且会话在跑时挑新随机端口一并落库
+        let mut using_proxy = self.bt.proxy_url().is_some();
+        for change in &changes {
+            if let Setting::TorrentProxy(proxy) = change {
+                using_proxy = proxy.is_some();
+            }
+        }
+        // 修改监听端口前预检端口占用（直连模式）：占用时直接报错，不落库也不影响运行中会话；传入 None 时立即挑新随机端口落库
         for change in &mut changes {
             match change {
                 Setting::TorrentPort(Some(port)) => {
-                    self.bt.check_listen_port_change(*port)?;
+                    self.bt.check_listen_port_change(*port, using_proxy)?;
                 }
-                Setting::TorrentPort(slot @ None) if self.bt.existing().is_some() => {
+                Setting::TorrentPort(slot @ None) => {
                     *slot = Some(crate::torrent::pick_random_port());
                 }
                 Setting::DhtBootstrapNodes(nodes) => {

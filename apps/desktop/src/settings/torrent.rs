@@ -246,17 +246,17 @@ impl SettingsView {
                 "目前使用 BT 代理，不監聽外部連入連接埠；切回直接連線後使用此處連接埠",
                 "Listening is disabled while a BT proxy is active. This port is used on direct connections."
             ))
-        } else if let Some(err) = live_error {
-            widgets::error_text(tr_format!(
-                "监听失败：{err}",
-                "監聽失敗：{err}",
-                "Listen failed · {err}"
-            ))
         } else if let Some(port) = live_port {
             widgets::caption(tr_format!(
                 "当前正在监听端口 {port}",
                 "目前正在監聽連接埠 {port}",
                 "Currently listening on port {port}"
+            ))
+        } else if let Some(err) = live_error {
+            widgets::error_text(tr_format!(
+                "监听失败：{err}",
+                "監聽失敗：{err}",
+                "Listen failed · {err}"
             ))
         } else if let Some(port) = self.torrent_port {
             widgets::caption(tr_format!(
@@ -331,9 +331,9 @@ impl SettingsView {
         row(
             tr!("DHT 引导节点", "DHT 引導節點", "DHT bootstrap nodes"),
             Some(tr!(
-                "冷启动加入 DHT 网络所用的多组引导节点，DHT 状态会定期保存以加快下次启动",
-                "冷啟動加入 DHT 網路所用的多組引導節點，DHT 狀態會定期儲存以加快下次啟動",
-                "Bootstrap nodes used to join DHT on cold start. DHT routing state is persisted periodically."
+                "冷启动加入 DHT 网络所用的多组引导节点，修改在下次启动 DHT 或检测网络时生效；DHT 状态会定期保存以加快下次启动",
+                "冷啟動加入 DHT 網路所用的多組引導節點，修改在下次啟動 DHT 或檢測網路時生效；DHT 狀態會定期儲存以加快下次啟動",
+                "Bootstrap nodes used for DHT cold start. Changes take effect on next DHT start or network check. DHT state is persisted periodically."
             )),
             div()
                 .flex()

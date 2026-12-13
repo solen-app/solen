@@ -2,6 +2,7 @@
 //! 下载），并照用户的操作后退、刷新、换地址。
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Entity, Task};
 use hs_m3u8_core::Url;
@@ -25,6 +26,9 @@ pub enum Blocked {
     Download(Url),
 }
 
+/// 同一 `magnet:` 链接在这么长时间内重复触发时去重，避免网页双重回调或误双击建出重复任务。
+const MAGNET_DEDUP_WINDOW: Duration = Duration::from_secs(2);
+
 pub struct Tab {
     id: u64,
     task: TaskId,
@@ -45,6 +49,8 @@ pub struct Tab {
     error: Option<String>,
     /// 网页的出口没照此刻的设置的原因（见 [`crate::web_route::WebRoute::acquire`]）
     proxy_note: Option<String>,
+    /// 最近一次在可见状态下转交新建任务的 `magnet:` 链接与时刻，用于短窗口去重
+    recent_magnet: Option<(Url, Instant)>,
     /// 网页开着期间持有的出口
     _lease: Rc<Lease>,
     _engine: Task<()>,
@@ -75,6 +81,7 @@ impl Tab {
             blocked: None,
             error: None,
             proxy_note,
+            recent_magnet: None,
             _lease: lease,
             _engine: engine,
         }
@@ -170,9 +177,18 @@ impl Tab {
                     self.blocked = url.map(Blocked::Download);
                 }
                 Engine::Magnet(url) => {
-                    // 仅在网页可见（用户正在交互）时转为新建磁力任务，防止后台探测网页静默跳转建任务
+                    // 仅在网页可见（用户正在交互）时转为新建磁力任务，防止后台探测网页静默跳转建任务；
+                    // 并在批内与短窗口内对相同链接去重，避免部分网页平台双重回调。
                     if self.on_screen {
-                        magnets.push(url);
+                        let now = Instant::now();
+                        let duplicate_recent =
+                            self.recent_magnet.as_ref().is_some_and(|(prev, at)| {
+                                prev == &url && now.duration_since(*at) < MAGNET_DEDUP_WINDOW
+                            });
+                        if !duplicate_recent && !magnets.contains(&url) {
+                            self.recent_magnet = Some((url.clone(), now));
+                            magnets.push(url);
+                        }
                     }
                 }
             }

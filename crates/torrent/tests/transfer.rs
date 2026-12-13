@@ -867,5 +867,20 @@ fn runtime_listen_port_private_guard_and_reannounce() {
         .collect();
     assert_eq!(urls, vec![tracker.url.clone()]);
     session.force_reannounce(&meta.id).unwrap();
-    solen_torrent::hide_file(path_str(&file));
+    assert!(solen_torrent::hide_file(path_str(&file)));
+
+    // 裸磁力链接允许追加公共 tracker，之后 force_reannounce 照常可用（不会因已补公共 tracker 而误跳过 DHT/LSD）
+    let bare_id = session
+        .add_magnet(
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            path_str(&dir),
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .add_trackers(&bare_id, &["http://public.example:80/announce".to_owned()])
+            .unwrap(),
+        1
+    );
+    session.force_reannounce(&bare_id).unwrap();
 }

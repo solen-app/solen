@@ -453,10 +453,10 @@ std::uint32_t Session::add_trackers(rust::Str id, rust::Slice<rust::String const
 	std::string const key = string_of(id);
 	auto found = m_handles.find(key);
 	if (found == m_handles.end()) throw std::invalid_argument("没有这个种子：" + key);
-	// 私有种子绝不追加公共 tracker
+	std::vector<lt::announce_entry> const present = found->second.trackers();
+	// 已解析的私有种子（priv=1）在底层硬拒绝追加任何公共 tracker；尚未取得元数据的磁力链接由业务层按是否自带 tracker 决定
 	std::shared_ptr<lt::torrent_info const> const info = found->second.torrent_file();
 	if (info && info->priv()) return 0;
-	std::vector<lt::announce_entry> const present = found->second.trackers();
 	// 补在已有的之后，各占一层（层号最大 255，超出的同在 255 层）
 	int tier = 0;
 	for (lt::announce_entry const& entry : present) tier = std::max(tier, int(entry.tier) + 1);
@@ -481,6 +481,13 @@ bool Session::added_tracker(std::string const& id, std::string const& url) const
 	std::lock_guard<std::mutex> lock(m_mutex);
 	auto found = m_added_trackers.find(id);
 	return found != m_added_trackers.end() && found->second.count(url) > 0;
+}
+
+bool Session::has_own_trackers_locked(std::string const& id, std::vector<lt::announce_entry> const& trackers) const {
+	auto const found = m_added_trackers.find(id);
+	return std::any_of(trackers.begin(), trackers.end(), [&](lt::announce_entry const& entry) {
+		return found == m_added_trackers.end() || found->second.count(entry.url) == 0;
+	});
 }
 
 void Session::drop_added_trackers(std::string const& id, lt::add_torrent_params& params) const {
@@ -555,12 +562,22 @@ void Session::set_outgoing_utp(bool enabled) const {
 }
 
 void Session::force_reannounce(rust::Str id) const {
+	std::string const key = string_of(id);
 	lt::torrent_handle h = handle(id);
 	// 不带 ignore_min_interval，严格遵守 tracker 的 min_interval
 	h.force_reannounce(0, -1, lt::reannounce_flags_t{});
 	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
-	// 私有种子及带 tracker 但尚未拿到元数据的磁力链接不触达 DHT / LSD
-	if ((info && !info->priv()) || (!info && trackers_of(h).empty())) {
+	// 私有种子及自带 tracker 且尚未取得元数据的磁力链接不触达 DHT / LSD；
+	// 仅补入了公共 tracker 的裸磁力链接仍需继续通过 DHT / LSD 寻找节点
+	bool allow_dht_lsd = false;
+	if (info) {
+		allow_dht_lsd = !info->priv();
+	} else {
+		std::vector<lt::announce_entry> const present = trackers_of(h);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		allow_dht_lsd = !has_own_trackers_locked(key, present);
+	}
+	if (allow_dht_lsd) {
 		h.force_dht_announce();
 		h.force_lsd_announce();
 	}
@@ -644,8 +661,9 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 		} else if (lt::alert_cast<lt::alerts_dropped_alert>(a)) {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
-		} else if (lt::alert_cast<lt::listen_succeeded_alert>(a)) {
-			{
+		} else if (auto* t = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
+			// 仅当非回环接口监听成功且会话已取得监听端口时清除旧监听错误，避免回环接口成功掩盖外网端口占用失败
+			if (!t->address.is_loopback() && m_session.listen_port() != 0) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
 				m_network.listen_error.clear();
 			}
@@ -712,19 +730,29 @@ rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& opti
 	return bytes_out(torrent.generate_buf());
 }
 
-void hide_file(rust::Str path) {
+bool hide_file(rust::Str path) {
 #ifdef _WIN32
-	if (path.empty()) return;
+	if (path.empty()) return false;
 	int const needed = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
-	if (needed <= 0) return;
+	if (needed <= 0) return false;
 	std::wstring wide(static_cast<std::size_t>(needed), L'\0');
-	if (MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wide.data(), needed) <= 0) return;
-	DWORD const attrs = GetFileAttributesW(wide.c_str());
-	if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN) == 0) {
-		SetFileAttributesW(wide.c_str(), attrs | FILE_ATTRIBUTE_HIDDEN);
+	if (MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wide.data(), needed) <= 0) return false;
+	// 超过 MAX_PATH 时规范化并补充长路径扩展前缀（\\?\ 或 \\?\UNC\）
+	if (wide.size() >= MAX_PATH && wide.rfind(L"\\\\?\\", 0) != 0) {
+		std::replace(wide.begin(), wide.end(), L'/', L'\\');
+		if (wide.rfind(L"\\\\", 0) == 0) {
+			wide = L"\\\\?\\UNC\\" + wide.substr(2);
+		} else {
+			wide = L"\\\\?\\" + wide;
+		}
 	}
+	DWORD const attrs = GetFileAttributesW(wide.c_str());
+	if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+	if ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0) return true;
+	return SetFileAttributesW(wide.c_str(), attrs | FILE_ATTRIBUTE_HIDDEN) != 0;
 #else
 	(void)path;
+	return true;
 #endif
 }
 

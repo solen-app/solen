@@ -6,6 +6,7 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hs_m3u8_core::{Engine, Proxy, Source, Url};
@@ -89,14 +90,37 @@ pub(crate) async fn fetch(
     Err(failures.join("；"))
 }
 
-/// 并发拉取多组列表（每组内按镜像顺序回退），将成功拉取的列表按组顺序合并去重；全部失败时汇总失败原因。
-pub(crate) async fn fetch_merged(
+/// 分组并发拉取公共 tracker 列表的结果：保留仍失败的分组供调用方经备用代理补拉或后续重试。
+pub(crate) struct MergedFetch {
+    /// 成功拉取并按组顺序去重后的 tracker 地址
+    pub trackers: Vec<String>,
+    /// 未能成功拉取的分组（保持原顺序）
+    pub failed_groups: Vec<Vec<Url>>,
+    /// 各失败分组对应的错误说明
+    pub errors: Vec<String>,
+}
+
+/// 将 `extra` 按原有顺序合并进 `base`，跳过已存在的条目。
+pub(crate) fn merge_dedup(base: &mut Vec<String>, extra: impl IntoIterator<Item = String>) {
+    for url in extra {
+        if !base.iter().any(|known| known == &url) {
+            base.push(url);
+        }
+    }
+}
+
+/// 并发拉取多组列表（每组内按镜像顺序回退），将成功拉取的列表按组顺序合并去重并记录失败分组。
+pub(crate) async fn fetch_groups(
     engine: &Engine,
     groups: &[Vec<Url>],
     proxy: &Proxy,
-) -> Result<Vec<String>, String> {
+) -> MergedFetch {
     if groups.is_empty() {
-        return Err("没有公共 tracker 列表来源".to_owned());
+        return MergedFetch {
+            trackers: Vec::new(),
+            failed_groups: Vec::new(),
+            errors: vec!["没有公共 tracker 列表来源".to_owned()],
+        };
     }
     let mut handles = Vec::with_capacity(groups.len());
     for group in groups {
@@ -107,25 +131,26 @@ pub(crate) async fn fetch_merged(
             async move { fetch(&engine, &group, &proxy).await },
         ));
     }
-    let mut merged = Vec::new();
-    let mut failures = Vec::new();
-    for handle in handles {
+    let mut trackers = Vec::new();
+    let mut failed_groups = Vec::new();
+    let mut errors = Vec::new();
+    for (group, handle) in groups.iter().zip(handles) {
         match handle.await {
-            Ok(Ok(list)) => {
-                for url in list {
-                    if !merged.iter().any(|known| known == &url) {
-                        merged.push(url);
-                    }
-                }
+            Ok(Ok(list)) => merge_dedup(&mut trackers, list),
+            Ok(Err(why)) => {
+                failed_groups.push(group.clone());
+                errors.push(why);
             }
-            Ok(Err(why)) => failures.push(why),
-            Err(error) => failures.push(error.to_string()),
+            Err(error) => {
+                failed_groups.push(group.clone());
+                errors.push(error.to_string());
+            }
         }
     }
-    if merged.is_empty() {
-        Err(failures.join("；"))
-    } else {
-        Ok(merged)
+    MergedFetch {
+        trackers,
+        failed_groups,
+        errors,
     }
 }
 
@@ -135,12 +160,20 @@ pub(crate) fn load_cache(path: &Path) -> Option<Vec<String>> {
     parse(&body).ok()
 }
 
-/// 将成功拉取的公共 tracker 列表原子写入缓存文件（先写临时文件再替换）。
+/// 生成进程内唯一临时文件名用的递增序号，避免并发写缓存互相踩踏。
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 将成功拉取的公共 tracker 列表原子写入缓存文件（先写独立临时文件再替换）。
 pub(crate) fn save_cache(path: &Path, trackers: &[String]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("txt.tmp");
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("public_trackers.txt");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     let content = trackers.join("\n") + "\n";
     std::fs::write(&tmp, content.as_bytes())?;
     if let Err(error) = std::fs::rename(&tmp, path) {

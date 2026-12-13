@@ -1295,11 +1295,18 @@ fn public_tracker_cache_bt_settings_and_reannounce_work_end_to_end() {
     {
         let (service, _events) = service_with(&store_path, vec![public.list.clone()]);
         service.set_proxy(&Proxy::Direct).unwrap();
-        // 端口范围校验与持久化
+        // 端口范围校验、随机端口立即落库与指定端口持久化
         assert!(matches!(
             service.set_torrent_port(Some(80)),
             Err(Error::TorrentPort(80))
         ));
+        service.set_torrent_port(None).unwrap();
+        let random_port = service
+            .settings()
+            .unwrap()
+            .torrent_port
+            .expect("设置随机端口应立即分配并落库");
+        assert!(solen_app::Settings::TORRENT_PORT.contains(&random_port));
         service.set_torrent_port(Some(51413)).unwrap();
         assert_eq!(service.settings().unwrap().torrent_port, Some(51413));
         // 自定义 DHT 引导节点校验与持久化

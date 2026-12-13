@@ -1115,7 +1115,12 @@ impl Shell {
         if elapsed >= COOLDOWN {
             None
         } else {
-            Some((COOLDOWN - elapsed).as_secs() + 1)
+            Some(
+                (COOLDOWN - elapsed)
+                    .saturating_sub(std::time::Duration::from_nanos(1))
+                    .as_secs()
+                    + 1,
+            )
         }
     }
 

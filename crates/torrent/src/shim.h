@@ -88,6 +88,8 @@ private:
 	void mark_lost() const;
 	// `url` 是 add_trackers 给种子 `id` 补的
 	bool added_tracker(std::string const& id, std::string const& url) const;
+	// 种子 `id` 是否存在非 add_trackers 补入的自带 tracker（调用方须已持有 m_mutex）
+	bool has_own_trackers_locked(std::string const& id, std::vector<lt::announce_entry> const& trackers) const;
 	// 从种子 `id` 的续传数据里去掉 add_trackers 补的 tracker
 	void drop_added_trackers(std::string const& id, lt::add_torrent_params& params) const;
 	// 事件里的种子的编号；不是经这个会话加入的时抛出（加入失败的事件不来查）
@@ -146,7 +148,7 @@ rust::Vec<std::uint8_t> place(rust::Slice<std::uint8_t const> resume, rust::Str 
 
 // 照 `options` 为 `path`（文件或目录）建种子文件，返回 bencode 写出的种子文件。
 rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& options);
-// 在 Windows 上为 `path` 设置隐藏属性（FILE_ATTRIBUTE_HIDDEN）；文件不存在或非 Windows 平台时无操作。
-void hide_file(rust::Str path);
+// 在 Windows 上为 `path` 设置隐藏属性（FILE_ATTRIBUTE_HIDDEN）；已隐藏或设置成功（及非 Windows 平台）返回 true。
+bool hide_file(rust::Str path);
 
 } // namespace solen

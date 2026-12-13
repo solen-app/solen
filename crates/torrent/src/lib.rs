@@ -308,7 +308,7 @@ mod ffi {
         fn add_trackers(self: &Session, id: &str, urls: &[String]) -> Result<u32>;
         fn pop_alerts(self: &Session, wait_ms: u32) -> Result<Vec<Alert>>;
         fn create_torrent(path: &str, options: &CreateOptions) -> Result<Vec<u8>>;
-        fn hide_file(path: &str);
+        fn hide_file(path: &str) -> bool;
         fn resume_from_torrent_file(torrent: &[u8]) -> Result<Vec<u8>>;
         fn magnet_id(uri: &str) -> Result<String>;
         fn describe(resume: &[u8]) -> Result<Described>;
@@ -517,7 +517,7 @@ impl Session {
         self.inner().set_listen_interfaces(interfaces);
     }
 
-    /// 改 DHT 引导节点（`主机:端口` 以逗号相连）。
+    /// 改 DHT 引导节点（`主机:端口` 以逗号相连）；libtorrent 在 DHT 已启动时更新配置，主要在下次 DHT 重启或冷启动时生效。
     pub fn set_dht_bootstrap_nodes(&self, nodes: &str) {
         self.inner().set_dht_bootstrap_nodes(nodes);
     }
@@ -633,9 +633,9 @@ pub fn create_torrent(path: &str, options: &CreateOptions) -> Result<Vec<u8>, Er
     Ok(ffi::create_torrent(path, options)?)
 }
 
-/// 在 Windows 上为 `path` 设置隐藏属性（`FILE_ATTRIBUTE_HIDDEN`），文件不存在或非 Windows 平台时无操作。
-pub fn hide_file(path: &str) {
-    ffi::hide_file(path);
+/// 在 Windows 上为 `path` 设置隐藏属性（`FILE_ATTRIBUTE_HIDDEN`，支持超 `MAX_PATH` 长路径），已隐藏或设置成功（及非 Windows 平台）返回 `true`。
+pub fn hide_file(path: &str) -> bool {
+    ffi::hide_file(path)
 }
 
 impl fmt::Debug for Alert {

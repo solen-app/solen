@@ -2530,7 +2530,7 @@ pub fn torrent_session(tx: &Transaction<'_>) -> Result<SessionState, Error> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(SessionState {
-        port,
+        port: port.filter(|port| Settings::TORRENT_PORT.contains(port)),
         dht: dht.unwrap_or_default(),
     })
 }
@@ -3402,6 +3402,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         checksum,
         max_height,
     } = row;
+    let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
         None => Vec::new(),
         Some(text) => {

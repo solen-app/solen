@@ -123,9 +123,17 @@ impl ZeroPeerBackoff {
     }
 }
 
-/// 是否应启用出站 uTP：仅在启用 BT 代理且探出代理无 UDP 转发（`Silent` 或 `Refused`）时关闭，切回直连或恢复 `Usable` 时开启。
+/// 是否应启用出站 uTP：仅在启用 BT 代理且探出代理无 UDP 转发（`Silent` 或 `Refused`）时关闭，切回直连或恢复 `Usable` 时开启；
+/// 若 `Silent` 仅是提示重启应用以刷新旧 TUN 假地址（代理 UDP 实际已通），则保持开启。
 pub(crate) fn outgoing_utp_for(has_proxy: bool, check: &ProxyCheck) -> bool {
-    !(has_proxy && matches!(check, ProxyCheck::Silent(_) | ProxyCheck::Refused(_)))
+    if !has_proxy {
+        return true;
+    }
+    match check {
+        ProxyCheck::Refused(_) => false,
+        ProxyCheck::Silent(why) => why == crate::netcheck::RESTART_AFTER_FAKE_IP,
+        _ => true,
+    }
 }
 
 /// 检测 `port`（IPv4 TCP 与 UDP）在本机是否未被占用；已占用时返回 [`Error::TorrentPortInUse`]。
@@ -1032,9 +1040,9 @@ impl Bt {
         Ok(Some(SessionState { port, dht }))
     }
 
-    /// 预检修改 BT 监听端口到 `port` 是否与本机其他程序冲突（直连且非当前已监听端口时校验 TCP 与 UDP 绑定）。
-    pub fn check_listen_port_change(&self, port: u16) -> Result<(), Error> {
-        if !matches!(self.network, TorrentNetwork::Internet) {
+    /// 预检修改 BT 监听端口到 `port` 是否与本机其他程序冲突（启用代理时不监听端口跳过检测，直连且非当前已监听端口时校验 TCP 与 UDP 绑定）。
+    pub fn check_listen_port_change(&self, port: u16, using_proxy: bool) -> Result<(), Error> {
+        if using_proxy || !matches!(self.network, TorrentNetwork::Internet) {
             return Ok(());
         }
         let running = lock(&self.running);
@@ -1802,8 +1810,8 @@ fn hide_if_exists(part_path: &Path, hidden: &mut bool) {
     }
     if let Some(path) = part_path.to_str()
         && part_path.exists()
+        && solen_torrent::hide_file(path)
     {
-        solen_torrent::hide_file(path);
         *hidden = true;
     }
 }
@@ -2362,6 +2370,11 @@ mod tests {
             true,
             &ProxyCheck::Refused("no udp".into())
         ));
+        // 提示重启以刷新旧假地址时代理本身 UDP 已通，应保留 uTP 开启
+        assert!(outgoing_utp_for(
+            true,
+            &ProxyCheck::Silent(crate::netcheck::RESTART_AFTER_FAKE_IP.to_owned())
+        ));
         // 切回直连即使曾有旧结论也恢复开启
         assert!(outgoing_utp_for(
             false,
@@ -2375,6 +2388,21 @@ mod tests {
         let port = occupied.local_addr().unwrap().port();
         assert!(matches!(
             check_port_available(port),
+            Err(Error::TorrentPortInUse(p)) if p == port
+        ));
+        // 启用 BT 代理时不监听端口，跳过本机端口占用预检
+        let bt = Bt::new(
+            TorrentNetwork::Internet,
+            None,
+            Some(Url::parse("socks5://127.0.0.1:7897").unwrap()),
+            None,
+            Vec::new(),
+            std::env::temp_dir().join("solen-magnet-proxy-port"),
+            None,
+        );
+        assert!(bt.check_listen_port_change(port, true).is_ok());
+        assert!(matches!(
+            bt.check_listen_port_change(port, false),
             Err(Error::TorrentPortInUse(p)) if p == port
         ));
         drop(occupied);

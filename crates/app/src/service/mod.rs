@@ -1600,33 +1600,56 @@ impl Drop for DiscardGuard {
     }
 }
 
-/// 用下载代理拉取公共 tracker 合并列表；若失败且已配 BT 代理（且与下载代理不同），自动回退经 BT 代理拉取。
+/// 单次合并拉取公共 tracker 列表的结果。
+struct PublicFetchOutcome {
+    /// 已成功拉取并合并去重的 tracker 地址（非空）
+    trackers: Vec<String>,
+    /// 全部来源分组是否均已成功拉取（仅全齐时才覆盖持久化缓存并停止后台重试）
+    complete: bool,
+}
+
+/// 用下载代理拉取公共 tracker 合并列表；若有分组失败且已配 BT 代理（且与下载代理不同），仅对失败分组回退经 BT 代理补拉并合并。
 async fn fetch_public_once(
     engine: &Engine,
     groups: &[Vec<Url>],
     download_proxy: &Proxy,
     bt_proxy: Option<&Url>,
-) -> Result<Vec<String>, String> {
-    match public_trackers::fetch_merged(engine, groups, download_proxy).await {
-        Ok(list) => Ok(list),
-        Err(first_err) => {
-            if let Some(bt_url) = bt_proxy {
-                let fallback = Proxy::Url(bt_url.clone());
-                if &fallback != download_proxy {
-                    return public_trackers::fetch_merged(engine, groups, &fallback)
-                        .await
-                        .map_err(|second_err| {
-                            format!("{first_err}；经 BT 代理回退仍失败：{second_err}")
-                        });
+) -> Result<PublicFetchOutcome, String> {
+    let mut first = public_trackers::fetch_groups(engine, groups, download_proxy).await;
+    if !first.failed_groups.is_empty()
+        && let Some(bt_url) = bt_proxy
+    {
+        let fallback = Proxy::Url(bt_url.clone());
+        if &fallback != download_proxy {
+            let second =
+                public_trackers::fetch_groups(engine, &first.failed_groups, &fallback).await;
+            public_trackers::merge_dedup(&mut first.trackers, second.trackers);
+            if second.failed_groups.is_empty() {
+                first.failed_groups.clear();
+                first.errors.clear();
+            } else {
+                first.failed_groups = second.failed_groups;
+                if !second.errors.is_empty() {
+                    first.errors.push(format!(
+                        "经 BT 代理回退仍失败：{}",
+                        second.errors.join("；")
+                    ));
                 }
             }
-            Err(first_err)
         }
     }
+    if first.trackers.is_empty() {
+        return Err(first.errors.join("；"));
+    }
+    Ok(PublicFetchOutcome {
+        trackers: first.trackers,
+        complete: first.failed_groups.is_empty(),
+    })
 }
 
-/// 从 `groups` 合并拉取公共 tracker 列表（下载代理失败时回退 BT 代理），成功后原子持久化到本地缓存并交付 BT 引擎；
-/// 没取到隔一阵再取（[`public_trackers::FIRST_RETRY`] 起每次翻倍），其间代理设置改了即刻再取、间隔从头算；取到或服务已释放即止。
+/// 从 `groups` 合并拉取公共 tracker 列表（下载代理部分或全部失败时回退 BT 代理），全齐后原子持久化到本地缓存并交付 BT 引擎；
+/// 部分成功时先交付使用但不覆盖磁盘完整缓存，继续退避补齐；全失败或未全齐时隔一阵再取（[`public_trackers::FIRST_RETRY`] 起每次翻倍），
+/// 其间代理设置改了即刻再取、间隔从头算；全部取齐或服务已释放即止。
 async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, groups: Vec<Vec<Url>>) {
     let mut wait = public_trackers::FIRST_RETRY;
     loop {
@@ -1650,16 +1673,12 @@ async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, groups: Vec
             return;
         };
         match fetched {
-            Ok(trackers) => {
-                if let Some(cache_path) = shared.bt.public_cache_path() {
-                    let to_save = trackers.clone();
-                    let _saved = tokio::task::spawn_blocking(move || {
-                        public_trackers::save_cache(&cache_path, &to_save)
-                    })
-                    .await;
+            Ok(outcome) => {
+                let complete = outcome.complete;
+                shared.apply_public_outcome(outcome).await;
+                if complete {
+                    return;
                 }
-                shared.bt.set_public(PublicTrackers::Ready(trackers.into()));
-                return;
             }
             Err(why) => shared.bt.set_public(PublicTrackers::Failed(why)),
         }
@@ -1678,16 +1697,8 @@ async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, groups: Vec
     }
 }
 
-/// 持久化首次随机分配的监听端口，并定期将运行中 BT 会话的 DHT 路由表状态写回 SQLite，降低异常退出后的冷启动耗时。
-async fn persist_dht_loop(shared: Weak<Shared>, newly_picked_port: Option<u16>) {
-    if let Some(port) = newly_picked_port
-        && let Some(shared) = shared.upgrade()
-        && shared
-            .write(|tx| store::set_torrent_port_if_unset(tx, port))
-            .is_ok()
-    {
-        shared.events.send(Event::SettingsChanged);
-    }
+/// 定期将运行中 BT 会话的 DHT 路由表状态写回 SQLite，降低异常退出后的冷启动耗时。
+async fn persist_dht_loop(shared: Weak<Shared>) {
     let mut ticks = tokio::time::interval_at(
         tokio::time::Instant::now() + DHT_FIRST_SAVE,
         DHT_SAVE_INTERVAL,
@@ -2089,12 +2100,49 @@ impl Shared {
         self.torrent_engine(saved)
     }
 
+    /// 将拉取到的公共 tracker 结果应用到 BT 引擎：全部来源分组成功时原子更新本地缓存，
+    /// 部分分组成功时不覆盖磁盘完整缓存、与内存已有列表合并去重后立即供会话使用。
+    async fn apply_public_outcome(&self, outcome: PublicFetchOutcome) -> PublicTrackers {
+        if outcome.complete {
+            if let Some(cache_path) = self.bt.public_cache_path() {
+                let to_save = outcome.trackers.clone();
+                let _saved = tokio::task::spawn_blocking(move || {
+                    public_trackers::save_cache(&cache_path, &to_save)
+                })
+                .await;
+            }
+            let ready = PublicTrackers::Ready(outcome.trackers.into());
+            self.bt.set_public(ready.clone());
+            ready
+        } else {
+            let mut merged = outcome.trackers;
+            if let PublicTrackers::Ready(existing) = self.bt.public() {
+                public_trackers::merge_dedup(&mut merged, existing.iter().cloned());
+            }
+            let ready = PublicTrackers::Ready(merged.into());
+            self.bt.set_public(ready.clone());
+            ready
+        }
+    }
+
     /// BT 引擎；还没有时照 `saved` 建会话（见 [`Bt::engine`]），第一次建时开始后台刷新公共 tracker 列表与定期保存 DHT 状态。
     fn torrent_engine(
         self: &Arc<Self>,
         saved: torrent::SessionState,
     ) -> Result<Arc<torrent::Engine>, Error> {
         let (engine, newly_picked_port) = self.bt.engine(saved)?;
+        if let Some(port) = newly_picked_port {
+            let weak = Arc::downgrade(self);
+            self.runtime.spawn(async move {
+                if let Some(shared) = weak.upgrade()
+                    && shared
+                        .write(|tx| store::set_torrent_port_if_unset(tx, port))
+                        .is_ok()
+                {
+                    shared.events.send(Event::SettingsChanged);
+                }
+            });
+        }
         if let Some(groups) = self.bt.begin_public() {
             let fetching = self.runtime.spawn(fetch_public_trackers(
                 Arc::downgrade(self),
@@ -2106,9 +2154,7 @@ impl Shared {
         {
             let mut saving = lock(&self.dht_save);
             if saving.is_none() {
-                let task = self
-                    .runtime
-                    .spawn(persist_dht_loop(Arc::downgrade(self), newly_picked_port));
+                let task = self.runtime.spawn(persist_dht_loop(Arc::downgrade(self)));
                 *saving = Some(AbortOnDropHandle::new(task));
             }
         }
@@ -2188,18 +2234,7 @@ impl Shared {
                                 )
                                 .await
                                 {
-                                    Ok(Ok(list)) => {
-                                        if let Some(cache_path) = self.bt.public_cache_path() {
-                                            let to_save = list.clone();
-                                            let _saved = tokio::task::spawn_blocking(move || {
-                                                public_trackers::save_cache(&cache_path, &to_save)
-                                            })
-                                            .await;
-                                        }
-                                        let ready = PublicTrackers::Ready(list.into());
-                                        self.bt.set_public(ready.clone());
-                                        ready
-                                    }
+                                    Ok(Ok(outcome)) => self.apply_public_outcome(outcome).await,
                                     Ok(Err(why)) => PublicTrackers::Failed(why),
                                     Err(_) => PublicTrackers::Failed(
                                         "拉取公共 tracker 列表超时".to_owned(),
