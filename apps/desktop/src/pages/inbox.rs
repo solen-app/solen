@@ -40,6 +40,8 @@ pub enum Engine {
     Popup(Option<Url>),
     /// 网页要下载一个文件；地址同上
     Download(Option<Url>),
+    /// 网页尝试跳转到 magnet: 协议链接（已拦截导航，由上层按需新建磁力任务）
+    Magnet(Url),
 }
 
 /// 能丢的事各自限量的那一份。
@@ -62,9 +64,11 @@ impl Engine {
             | Engine::Completed(_)
             | Engine::Crashed => None,
             Engine::Message { body, .. } if script::reports_page(body) => Some(Lane::Reports),
-            Engine::Message { .. } | Engine::Title(_) | Engine::Popup(_) | Engine::Download(_) => {
-                Some(Lane::Flood)
-            }
+            Engine::Message { .. }
+            | Engine::Title(_)
+            | Engine::Popup(_)
+            | Engine::Download(_)
+            | Engine::Magnet(_) => Some(Lane::Flood),
         }
     }
 }

@@ -50,6 +50,10 @@ public:
 	void set_upload_limit(std::int32_t bytes_per_second) const;
 	void set_download_limit(std::int32_t bytes_per_second) const;
 	void set_torrent_download_limit(rust::Str id, std::int32_t bytes_per_second) const;
+	void set_listen_interfaces(rust::Str interfaces) const;
+	void set_dht_bootstrap_nodes(rust::Str nodes) const;
+	void set_outgoing_utp(bool enabled) const;
+	void force_reannounce(rust::Str id, bool announce_dht_lsd) const;
 	void set_proxy(SocksProxy const& proxy) const;
 	void reconnect_proxy(SocksProxy const& proxy) const;
 	NetworkStatus network() const;
@@ -84,6 +88,8 @@ private:
 	void mark_lost() const;
 	// `url` 是 add_trackers 给种子 `id` 补的
 	bool added_tracker(std::string const& id, std::string const& url) const;
+	// 种子 `id` 是否存在非 add_trackers 补入的自带 tracker（调用方须已持有 m_mutex）
+	bool has_own_trackers_locked(std::string const& id, std::vector<lt::announce_entry> const& trackers) const;
 	// 从种子 `id` 的续传数据里去掉 add_trackers 补的 tracker
 	void drop_added_trackers(std::string const& id, lt::add_torrent_params& params) const;
 	// 事件里的种子的编号；不是经这个会话加入的时抛出（加入失败的事件不来查）
@@ -114,7 +120,8 @@ private:
 
 	// 取事件时记下的网络状况（见 network()）
 	struct Network {
-		std::string listen_error;
+		// 按 (是否 IPv6, socket_type) 记录各监听通道的最近失败原因，避免双栈或 TCP/uTP 之间互相抹除
+		std::map<std::pair<bool, std::uint8_t>, std::string> listen_errors;
 		std::uint16_t upnp_port = 0;
 		std::string upnp_error;
 		std::uint16_t natpmp_port = 0;
@@ -142,5 +149,7 @@ rust::Vec<std::uint8_t> place(rust::Slice<std::uint8_t const> resume, rust::Str 
 
 // 照 `options` 为 `path`（文件或目录）建种子文件，返回 bencode 写出的种子文件。
 rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& options);
+// 在 Windows 上为 `path` 设置隐藏属性（FILE_ATTRIBUTE_HIDDEN）；已隐藏或设置成功（及非 Windows 平台）返回 true。
+bool hide_file(rust::Str path);
 
 } // namespace solen

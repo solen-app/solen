@@ -87,6 +87,7 @@ fn seed_with(
         upload_limit: 0,
         download_limit: 0,
         proxy: Default::default(),
+        outgoing_utp: true,
         state: Vec::new(),
     })
     .unwrap();
@@ -1277,4 +1278,92 @@ fn a_magnet_waiting_for_files_keeps_its_choices_across_reopening() {
     assert_eq!(settled.spec.torrent().unwrap().root, folder.join("album"));
     assert_eq!(settled.spec.title, "album");
     rt.block_on(service.discard(task)).unwrap().unwrap();
+}
+
+/// 8b 综合验证：公共 tracker 缓存持久化（重启后即使拉取源不可用仍即刻使用缓存）、监听端口范围与持久化、
+/// 自定义 DHT 引导节点持久化、以及运行/做种中的 `reannounce_torrent` 与诊断排序。
+#[test]
+fn public_tracker_cache_bt_settings_and_reannounce_work_end_to_end() {
+    let dir = test_dir("bt-8b-e2e");
+    let (seeder, id) = seed(&dir.join("seed"), false, false);
+    let public = Tracker::start(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    public.point_to(&seeder);
+    let store_path = dir.join("tasks.sqlite");
+    let rt = runtime();
+
+    // 首次拉取公共 tracker 并落盘到 <dir>/public_trackers.txt
+    {
+        let (service, _events) = service_with(&store_path, vec![public.list.clone()]);
+        service.set_proxy(&Proxy::Direct).unwrap();
+        // 端口范围校验、随机端口立即落库与指定端口持久化
+        assert!(matches!(
+            service.set_torrent_port(Some(80)),
+            Err(Error::TorrentPort(80))
+        ));
+        service.set_torrent_port(None).unwrap();
+        let random_port = service
+            .settings()
+            .unwrap()
+            .torrent_port
+            .expect("设置随机端口应立即分配并落库");
+        assert!(solen_app::Settings::TORRENT_PORT.contains(&random_port));
+        service.set_torrent_port(Some(51413)).unwrap();
+        assert_eq!(service.settings().unwrap().torrent_port, Some(51413));
+        // 自定义 DHT 引导节点校验与持久化
+        assert!(matches!(
+            service.set_dht_bootstrap_nodes(vec!["bad-node".to_owned()]),
+            Err(Error::DhtBootstrap(_))
+        ));
+        service
+            .set_dht_bootstrap_nodes(vec![
+                "DHT.Libtorrent.Org:25401".to_owned(),
+                "router.bt.ouinet.work:6881".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(
+            service.settings().unwrap().dht_bootstrap_nodes,
+            vec![
+                "dht.libtorrent.org:25401".to_owned(),
+                "router.bt.ouinet.work:6881".to_owned()
+            ]
+        );
+        // 粘贴裸 40 位 InfoHash（自动补全 magnet:），经公共 tracker 找到做种方
+        let raw_hash = id.to_string();
+        let _resume = fetched(&rt, &service, &dir, &raw_hash);
+        assert!(public.announced(&id));
+        service.close().unwrap();
+    }
+    let cache_file = dir.join("public_trackers.txt");
+    assert!(cache_file.is_file(), "公共 tracker 缓存应已落盘");
+
+    // 二次重启：给一个不可达的公共 tracker 列表源，但因为有缓存文件，启动即用仍能找到节点并下完
+    let (seeder2, id2) = seed(&dir.join("seed2"), false, false);
+    public.point_to(&seeder2);
+    let (service, mut events) = service_with(&store_path, vec![Url::parse(REFUSED).unwrap()]);
+    service.set_proxy(&Proxy::Direct).unwrap();
+    // 设置在重启后完整保留
+    assert_eq!(service.settings().unwrap().torrent_port, Some(51413));
+    assert_eq!(
+        service.settings().unwrap().dht_bootstrap_nodes,
+        vec![
+            "dht.libtorrent.org:25401".to_owned(),
+            "router.bt.ouinet.work:6881".to_owned()
+        ]
+    );
+    let (task, _) = start(&rt, &service, &id2.to_string(), &dir.join("downloads"), all);
+    assert_eq!(
+        rt.block_on(until(&mut events, task.id, |_| false)),
+        Some(Status::Done)
+    );
+    rt.block_on(seeding(&mut events, task.id));
+    // 做种中可手动刷新节点，且诊断按 Bad → Warn → Ok 排序
+    service.reannounce_torrent(task.id).unwrap();
+    let checks = rt.block_on(service.diagnose(task.id)).unwrap().unwrap();
+    assert!(
+        checks.windows(2).all(|pair| pair[0].level >= pair[1].level),
+        "诊断面板应按 Bad → Warn → Ok 置顶异常项：{checks:?}"
+    );
+    service.close().unwrap();
+    drop(seeder);
+    drop(seeder2);
 }

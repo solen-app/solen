@@ -54,6 +54,10 @@ pub struct Settings {
     /// BT 的节点连接、tracker 与 DHT 经的 SOCKS5 代理（`socks5://` 或 `socks5h://`，带端口，可带用户名与密码）；None
     /// 为直连。与 `proxy` 无关：那个只管 HTTP 的请求
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
+    /// BT 监听端口（1024–65535）；None 表示尚未固定，首次启动 BT 会话时随机挑选并持久化沿用
+    pub torrent_port: Option<u16>,
+    /// 自定义 DHT 引导节点列表（`主机:端口`）；为空时使用内置多组引导节点
+    pub dht_bootstrap_nodes: Vec<String>,
     /// 网页视频与直链流媒体的画质取向（见 [`crate::web::choices`] 与 [`hs_m3u8_core::hls::VariantOrder`]）
     pub web_preference: crate::web::Preference,
     /// 画质短边上限，像素（如 1080；竖屏视频按短边比）；None 为不限。所有候选均高于上限时自动回退选最低档
@@ -86,6 +90,8 @@ impl Settings {
     pub const WEB_PAGES: std::ops::RangeInclusive<u8> = 1..=3;
     /// [`Settings::max_concurrent`] 能取的值。
     pub const MAX_CONCURRENT: std::ops::RangeInclusive<u8> = 1..=10;
+    /// [`Settings::torrent_port`] 能取的值。
+    pub const TORRENT_PORT: std::ops::RangeInclusive<u16> = 1024..=65535;
     /// 没设过时的 [`Settings::control_port`]：在各平台自动分配的端口范围之外，不与临时连接相撞。
     pub const CONTROL_PORT: NonZeroU16 = NonZeroU16::new(27680).unwrap();
 
@@ -115,6 +121,8 @@ impl Default for Settings {
             upload_limit: None,
             check_updates: true,
             torrent_proxy: None,
+            torrent_port: None,
+            dht_bootstrap_nodes: Vec::new(),
             web_preference: crate::web::Preference::Compatible,
             max_height: None,
             confirm_before_start: false,
@@ -184,6 +192,86 @@ pub enum Theme {
     BloodMoon,
 }
 
+/// 自定义 DHT 引导节点格式错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DhtBootstrapError {
+    #[error("DHT 引导节点格式应为「主机:端口」：{0}")]
+    Format(String),
+    #[error("DHT 引导节点 IPv6 地址无效：{0}")]
+    Ipv6(String),
+    #[error("DHT 引导节点主机无效：{0}")]
+    Host(String),
+    #[error("DHT 引导节点端口应在 1 到 65535 之间：{0}")]
+    Port(String),
+}
+
+/// 解析与校验自定义 DHT 引导节点列表：每项须为 `主机:端口`（IPv6 为 `[地址]:端口`），端口在 `1..=65535`，
+/// 自动去首尾空白与去重；任一项格式无效或主机含非法字符时返回 [`DhtBootstrapError`]。
+pub fn normalize_dht_bootstrap_nodes<S: AsRef<str>>(
+    nodes: &[S],
+) -> Result<Vec<String>, DhtBootstrapError> {
+    let mut out = Vec::new();
+    for raw in nodes {
+        let entry = raw.as_ref().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (host, port) = parse_dht_bootstrap_node(entry)?;
+        let normalized = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if !out.iter().any(|existing| existing == &normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+/// 从多行或逗号分隔文本解析自定义 DHT 引导节点列表。
+pub fn parse_dht_bootstrap_text(text: &str) -> Result<Vec<String>, DhtBootstrapError> {
+    let raw: Vec<&str> = text
+        .split(['\n', '\r', ',', '，', ';', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalize_dht_bootstrap_nodes(&raw)
+}
+
+/// 解析单个 DHT 引导节点（`主机:端口` 或 `[IPv6]:端口`），返回 `(host, port)`。
+pub fn parse_dht_bootstrap_node(entry: &str) -> Result<(String, u16), DhtBootstrapError> {
+    let entry = entry.trim();
+    let (host, port_str) = if let Some(rest) = entry.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once("]:")
+            .ok_or_else(|| DhtBootstrapError::Format(entry.to_owned()))?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(DhtBootstrapError::Ipv6(entry.to_owned()));
+        }
+        (host, tail)
+    } else {
+        let (host, port) = entry
+            .rsplit_once(':')
+            .ok_or_else(|| DhtBootstrapError::Format(entry.to_owned()))?;
+        if host.is_empty()
+            || host.contains(':')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(DhtBootstrapError::Host(entry.to_owned()));
+        }
+        (host, port)
+    };
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| DhtBootstrapError::Port(entry.to_owned()))?;
+    Ok((host.to_ascii_lowercase(), port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,5 +300,26 @@ mod tests {
         assert!(Seeding::Off.reached(0, wanted, 0));
         // 大数不溢出
         assert!(!until(u32::MAX, 0).reached(u64::MAX, u64::MAX, 0));
+    }
+
+    #[test]
+    fn dht_bootstrap_nodes_parse_dedup_and_reject_invalid_entries() {
+        let parsed = parse_dht_bootstrap_text(
+            "DHT.Libtorrent.Org:25401, router.bt.ouinet.work:6881\n[2001:db8::1]:6881\ndht.libtorrent.org:25401",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "dht.libtorrent.org:25401",
+                "router.bt.ouinet.work:6881",
+                "[2001:db8::1]:6881",
+            ]
+        );
+        assert!(parse_dht_bootstrap_text("").unwrap().is_empty());
+        assert!(parse_dht_bootstrap_text("no-port").is_err());
+        assert!(parse_dht_bootstrap_text("host:0").is_err());
+        assert!(parse_dht_bootstrap_text("bad host:6881").is_err());
+        assert!(parse_dht_bootstrap_text("[not-ipv6]:6881").is_err());
     }
 }

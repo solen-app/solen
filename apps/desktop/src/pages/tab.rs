@@ -23,6 +23,8 @@ pub enum Blocked {
     Popup(Url),
     /// 下载这个文件
     Download(Url),
+    /// 磁力链接（由用户点击确认后再新建磁力任务）
+    Magnet(Url),
 }
 
 pub struct Tab {
@@ -167,6 +169,10 @@ impl Tab {
                         self.decided(decided);
                     }
                     self.blocked = url.map(Blocked::Download);
+                }
+                Engine::Magnet(url) => {
+                    // 放入地址栏下方的确认栏，由用户点击确认后才新建磁力任务，防止隐藏 iframe 或脚本跳转静默建单
+                    self.blocked = Some(Blocked::Magnet(url));
                 }
             }
         }

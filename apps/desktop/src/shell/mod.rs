@@ -172,6 +172,10 @@ pub struct Shell {
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
+    /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
+    reannounce_at: HashMap<TaskId, Instant>,
+    reannounce_error: Option<(TaskId, String)>,
+    _reannounce_tick: Option<gpui_kit::Task<()>>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, stage::Picks>,
     /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
@@ -317,6 +321,9 @@ impl Shell {
             more: None,
             editing_headers: None,
             diagnosis: None,
+            reannounce_at: HashMap::new(),
+            reannounce_error: None,
+            _reannounce_tick: None,
             picks: HashMap::new(),
             folded: None,
             _subscriptions: vec![

@@ -29,7 +29,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 16] = [
+const MIGRATIONS: [Migration; 17] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -46,6 +46,7 @@ const MIGRATIONS: [Migration; 16] = [
     localize_tasks_and_settings,
     rebuild_with_queue_and_files,
     add_audio_only_and_max_height,
+    add_dht_bootstrap_nodes,
 ];
 
 /// 第 16 版：新增画质短边上限（NULL 不限）与 HLS / DASH 任务只要音频标记（旧任务默认 0）。
@@ -53,6 +54,15 @@ fn add_audio_only_and_max_height(tx: &Transaction<'_>) -> Result<(), Error> {
     tx.execute_batch(
         "ALTER TABLE settings ADD COLUMN max_height INTEGER CHECK (max_height IS NULL OR max_height > 0);
          ALTER TABLE task ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0 CHECK (audio_only IN (0, 1));",
+    )?;
+    Ok(())
+}
+
+/// 第 17 版：设置新增自定义 DHT 引导节点列表（JSON 数组或 NULL 表示使用内置默认节点）。
+fn add_dht_bootstrap_nodes(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN dht_bootstrap_nodes TEXT
+            CHECK (dht_bootstrap_nodes IS NULL OR (json_valid(dht_bootstrap_nodes) AND json_type(dht_bootstrap_nodes) = 'array'));",
     )?;
     Ok(())
 }
@@ -2519,17 +2529,46 @@ pub fn torrent_session(tx: &Transaction<'_>) -> Result<SessionState, Error> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let dht = dht.unwrap_or_default();
+    let dht_populated = !dht.is_empty();
     Ok(SessionState {
-        port,
-        dht: dht.unwrap_or_default(),
+        port: port.filter(|port| Settings::TORRENT_PORT.contains(port)),
+        dht,
+        dht_populated,
     })
 }
 
-/// 记下关闭时的 BT 会话状态；没有端口（[`SessionState::port`] 为 None）时存着的端口照旧。
+/// 记下关闭时的 BT 会话状态；没有端口（[`SessionState::port`] 为 None）时存着的端口照旧；
+/// 若本次 DHT 路由表无有效节点（`dht_populated == false`），仅在存储里尚无旧 DHT 数据时写入，绝不覆盖已有的非空 DHT 缓存。
 pub fn set_torrent_session(tx: &Transaction<'_>, state: &SessionState) -> Result<(), Error> {
+    let dht = (!state.dht.is_empty()).then_some(state.dht.as_slice());
+    if state.dht_populated {
+        tx.execute(
+            "UPDATE settings SET torrent_port = COALESCE(?1, torrent_port), torrent_dht = COALESCE(?2, torrent_dht) WHERE id = 1",
+            params![state.port, dht],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE settings SET torrent_port = COALESCE(?1, torrent_port), \
+             torrent_dht = CASE WHEN torrent_dht IS NULL OR length(torrent_dht) = 0 THEN ?2 ELSE torrent_dht END \
+             WHERE id = 1",
+            params![state.port, dht],
+        )?;
+    }
+    Ok(())
+}
+
+/// 仅持久化 BT 的 DHT 状态（定期落盘时调用，不改动已保存的监听端口）。
+pub fn set_torrent_dht(tx: &Transaction<'_>, dht: &[u8]) -> Result<(), Error> {
+    tx.execute("UPDATE settings SET torrent_dht = ?1 WHERE id = 1", [dht])?;
+    Ok(())
+}
+
+/// 仅在数据库尚未记录端口（NULL）时持久化首次随机分配的监听端口。
+pub fn set_torrent_port_if_unset(tx: &Transaction<'_>, port: u16) -> Result<(), Error> {
     tx.execute(
-        "UPDATE settings SET torrent_port = COALESCE(?1, torrent_port), torrent_dht = ?2 WHERE id = 1",
-        params![state.port, state.dht],
+        "UPDATE settings SET torrent_port = COALESCE(torrent_port, ?1) WHERE id = 1",
+        params![port],
     )?;
     Ok(())
 }
@@ -3289,31 +3328,69 @@ fn utf8(path: &Path) -> Result<String, Error> {
 
 /// 读出设置；保存目录不是绝对路径、代理（含 BT 的）或主题认不出、做种的数不是正数时报 [`Error::Corrupt`]。
 pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
-    type Columns = (
-        Option<String>,
-        String,
-        String,
-        bool,
-        Option<u32>,
-        Option<u32>,
-        Option<u32>,
-        bool,
-        Option<String>,
-        String,
-        bool,
-        u8,
-        bool,
-        Option<u16>,
-        Option<String>,
-        u8,
-        Option<i64>,
-        bool,
-        String,
-        String,
-        String,
-        Option<u32>,
-    );
-    let (
+    struct Row {
+        folder: Option<String>,
+        proxy: String,
+        theme: String,
+        seed: bool,
+        ratio: Option<u32>,
+        minutes: Option<u32>,
+        upload: Option<u32>,
+        check_updates: bool,
+        torrent_proxy: Option<String>,
+        torrent_port: Option<u16>,
+        dht_bootstrap_nodes: Option<String>,
+        web_preference: String,
+        confirm_before_start: bool,
+        web_pages: u8,
+        control_enabled: bool,
+        control_port: Option<u16>,
+        language: Option<String>,
+        max_concurrent: u8,
+        download_limit: Option<i64>,
+        categorize: bool,
+        categories: String,
+        on_duplicate: String,
+        checksum: String,
+        max_height: Option<u32>,
+    }
+    let row = tx.query_row(
+        "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
+                torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
+                web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
+                categorize, categories, on_duplicate, checksum, max_height
+         FROM settings WHERE id = 1",
+        [],
+        |row| {
+            Ok(Row {
+                folder: row.get(0)?,
+                proxy: row.get(1)?,
+                theme: row.get(2)?,
+                seed: row.get(3)?,
+                ratio: row.get(4)?,
+                minutes: row.get(5)?,
+                upload: row.get(6)?,
+                check_updates: row.get(7)?,
+                torrent_proxy: row.get(8)?,
+                torrent_port: row.get(9)?,
+                dht_bootstrap_nodes: row.get(10)?,
+                web_preference: row.get(11)?,
+                confirm_before_start: row.get(12)?,
+                web_pages: row.get(13)?,
+                control_enabled: row.get(14)?,
+                control_port: row.get(15)?,
+                language: row.get(16)?,
+                max_concurrent: row.get(17)?,
+                download_limit: row.get(18)?,
+                categorize: row.get(19)?,
+                categories: row.get(20)?,
+                on_duplicate: row.get(21)?,
+                checksum: row.get(22)?,
+                max_height: row.get(23)?,
+            })
+        },
+    )?;
+    let Row {
         folder,
         proxy,
         theme,
@@ -3323,6 +3400,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         upload,
         check_updates,
         torrent_proxy,
+        torrent_port,
+        dht_bootstrap_nodes,
         web_preference,
         confirm_before_start,
         web_pages,
@@ -3336,40 +3415,17 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         on_duplicate,
         checksum,
         max_height,
-    ): Columns = tx.query_row(
-            "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
-                    torrent_proxy, web_preference, confirm_before_start, web_pages, control_enabled,
-                    control_port, language, max_concurrent, download_limit, categorize, categories,
-                    on_duplicate, checksum, max_height
-             FROM settings WHERE id = 1",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                    row.get(13)?,
-                    row.get(14)?,
-                    row.get(15)?,
-                    row.get(16)?,
-                    row.get(17)?,
-                    row.get(18)?,
-                    row.get(19)?,
-                    row.get(20)?,
-                    row.get(21)?,
-                ))
-            },
-        )?;
+    } = row;
+    let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
+    let dht_bootstrap_nodes = match dht_bootstrap_nodes {
+        None => Vec::new(),
+        Some(text) => {
+            let parsed: Vec<String> = serde_json::from_str(&text)
+                .map_err(|_| Error::Corrupt("设置里的 DHT 引导节点".to_owned()))?;
+            crate::settings::normalize_dht_bootstrap_nodes(&parsed)
+                .map_err(|_| Error::Corrupt("设置里的 DHT 引导节点".to_owned()))?
+        }
+    };
     let control_port = match control_port {
         Some(port) => NonZeroU16::new(port)
             .ok_or_else(|| Error::Corrupt("设置里控制协议的端口".to_owned()))?,
@@ -3424,6 +3480,8 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         upload_limit,
         check_updates,
         torrent_proxy,
+        torrent_port,
+        dht_bootstrap_nodes,
         web_preference: match web_preference.as_str() {
             "compatible" => crate::web::Preference::Compatible,
             "quality" => crate::web::Preference::Quality,
@@ -3596,6 +3654,29 @@ pub fn set_torrent_proxy(tx: &Transaction<'_>, proxy: Option<&Url>) -> Result<()
     tx.execute(
         "UPDATE settings SET torrent_proxy = ?1 WHERE id = 1",
         params![proxy.map(Url::as_str)],
+    )?;
+    Ok(())
+}
+
+/// 记下 BT 监听端口（1024–65535；None 表示清除固定端口，待建会话时随机挑选）。
+pub fn set_torrent_port(tx: &Transaction<'_>, port: Option<u16>) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET torrent_port = ?1 WHERE id = 1",
+        params![port],
+    )?;
+    Ok(())
+}
+
+/// 记下自定义 DHT 引导节点列表（为空时存 NULL，表示使用内置默认节点）。
+pub fn set_dht_bootstrap_nodes(tx: &Transaction<'_>, nodes: &[String]) -> Result<(), Error> {
+    let value = if nodes.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(nodes).expect("字符串数组序列化不会失败"))
+    };
+    tx.execute(
+        "UPDATE settings SET dht_bootstrap_nodes = ?1 WHERE id = 1",
+        params![value],
     )?;
     Ok(())
 }
@@ -5021,6 +5102,7 @@ mod tests {
             &SessionState {
                 port: Some(51413),
                 dht: b"dht".to_vec(),
+                dht_populated: true,
             },
         )
         .unwrap();
@@ -5032,11 +5114,27 @@ mod tests {
             &SessionState {
                 port: None,
                 dht: b"later".to_vec(),
+                dht_populated: true,
             },
         )
         .unwrap();
         let kept = torrent_session(&tx).unwrap();
         assert_eq!((kept.port, kept.dht), (Some(51413), b"later".to_vec()));
+        // 0 节点关闭时即使 bencode 字典非空（dht_populated == false），也不覆盖已有的非空 DHT 缓存
+        set_torrent_session(
+            &tx,
+            &SessionState {
+                port: None,
+                dht: b"empty-routing-table".to_vec(),
+                dht_populated: false,
+            },
+        )
+        .unwrap();
+        let preserved = torrent_session(&tx).unwrap();
+        assert_eq!(
+            (preserved.port, preserved.dht),
+            (Some(51413), b"later".to_vec())
+        );
         // BT 代理：存进去读得回；存储里认不出的报为损坏，不带出原文（可能有密码）
         let socks = Url::parse("socks5://me:secret@127.0.0.1:1080").unwrap();
         set_torrent_proxy(&tx, Some(&socks)).unwrap();

@@ -2,8 +2,9 @@
 
 use std::num::NonZeroU32;
 
+use gpui_kit::component::input::Input;
 use gpui_kit::{Context, Div, FontWeight, ParentElement as _, Styled as _, Window, div, px};
-use solen_app::Seeding;
+use solen_app::{Seeding, Settings};
 
 use super::{SettingsView, row};
 use crate::widgets::{self, Button, Kind, Toward};
@@ -119,6 +120,269 @@ impl SettingsView {
                 div().flex().flex_wrap().gap(px(8.)).children(upload),
             ),
         ]
+    }
+
+    /// 保存用户输入的 BT 监听端口（1024–65535），对运行中会话即时生效；端口冲突或越界时明确报错。
+    pub(super) fn save_torrent_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.torrent_port_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.randomize_torrent_port(window, cx);
+            return;
+        }
+        let Ok(port) = raw.parse::<u16>() else {
+            self.torrent_port_error = Some(
+                tr!(
+                    "请输入 1024 到 65535 之间的端口",
+                    "請輸入 1024 到 65535 之間的連接埠",
+                    "Enter a port between 1024 and 65535"
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        if !Settings::TORRENT_PORT.contains(&port) {
+            self.torrent_port_error =
+                Some(crate::i18n::error(&solen_app::Error::TorrentPort(port)));
+            cx.notify();
+            return;
+        }
+        match self.tasks.read(cx).service().set_torrent_port(Some(port)) {
+            Ok(()) => {
+                self.torrent_port = Some(port);
+                self.torrent_port_error = None;
+                self.torrent_port_input.update(cx, |input, cx| {
+                    input.set_value(port.to_string(), window, cx)
+                });
+                self.network_report = None;
+                self.network_check = None;
+            }
+            Err(error) => {
+                self.torrent_port_error = Some(crate::i18n::error(&error));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 重新随机挑选一个 1024–65535 空闲端口并立即保存生效。
+    fn randomize_torrent_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = self.tasks.read(cx).service();
+        match service.set_torrent_port(None) {
+            Ok(()) => {
+                let updated = service.settings().ok().and_then(|s| s.torrent_port);
+                self.torrent_port = updated;
+                self.torrent_port_error = None;
+                let text = updated.map(|p| p.to_string()).unwrap_or_default();
+                self.torrent_port_input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                self.network_report = None;
+                self.network_check = None;
+            }
+            Err(error) => {
+                self.torrent_port_error = Some(crate::i18n::error(&error));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 保存自定义 DHT 引导节点（留空恢复内置多组节点）。
+    pub(super) fn save_dht_bootstrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.dht_nodes_input.read(cx).value().to_string();
+        let parsed = match solen_app::parse_dht_bootstrap_text(&raw) {
+            Ok(nodes) => nodes,
+            Err(why) => {
+                self.dht_nodes_error = Some(crate::i18n::dht_bootstrap_error(&why));
+                cx.notify();
+                return;
+            }
+        };
+        match self
+            .tasks
+            .read(cx)
+            .service()
+            .set_dht_bootstrap_nodes(parsed.clone())
+        {
+            Ok(()) => {
+                self.dht_bootstrap_nodes = parsed;
+                self.dht_nodes_error = None;
+                let text = self.dht_bootstrap_nodes.join(", ");
+                self.dht_nodes_input
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+            Err(error) => {
+                self.dht_nodes_error = Some(crate::i18n::error(&error));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 恢复内置默认 DHT 引导节点。
+    fn reset_dht_bootstrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .tasks
+            .read(cx)
+            .service()
+            .set_dht_bootstrap_nodes(Vec::new())
+        {
+            Ok(()) => {
+                self.dht_bootstrap_nodes.clear();
+                self.dht_nodes_error = None;
+                self.dht_nodes_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            }
+            Err(error) => {
+                self.dht_nodes_error = Some(crate::i18n::error(&error));
+            }
+        }
+        cx.notify();
+    }
+
+    /// BT 监听端口一行。
+    pub(super) fn render_torrent_port(&self, cx: &mut Context<Self>) -> Div {
+        let (live_port, live_error) = self.tasks.read(cx).service().bt_listen_status();
+        let status = if self.torrent_proxy.is_some() {
+            widgets::caption(tr!(
+                "当前使用 BT 代理，不监听外部连入端口；切回直连后使用此处端口",
+                "目前使用 BT 代理，不監聽外部連入連接埠；切回直接連線後使用此處連接埠",
+                "Listening is disabled while a BT proxy is active. This port is used on direct connections."
+            ))
+        } else if let Some(err) = live_error {
+            widgets::error_text(tr_format!(
+                "监听失败：{err}",
+                "監聽失敗：{err}",
+                "Listen failed · {err}"
+            ))
+        } else if let Some(port) = live_port {
+            widgets::caption(tr_format!(
+                "当前正在监听端口 {port}",
+                "目前正在監聽連接埠 {port}",
+                "Currently listening on port {port}"
+            ))
+        } else if let Some(port) = self.torrent_port {
+            widgets::caption(tr_format!(
+                "启动 BT 后将监听端口 {port}",
+                "啟動 BT 後將監聽連接埠 {port}",
+                "Will listen on port {port} when BT starts"
+            ))
+        } else {
+            widgets::caption(tr!(
+                "首次启动 BT 时将自动随机分配端口并沿用",
+                "首次啟動 BT 時將自動隨機分配連接埠並沿用",
+                "A random port will be picked and remembered on first BT use"
+            ))
+        };
+        row(
+            tr!("监听端口", "監聽連接埠", "Listening port"),
+            Some(tr!(
+                "范围 1024–65535，修改立即生效；若外部节点无法连入，请在路由器开启 UPnP 或手动映射 TCP / UDP（运营商级 NAT / CGNAT 下映射无效）",
+                "範圍 1024–65535，修改立即生效；若外部節點無法連入，請在路由器開啟 UPnP 或手動對應 TCP / UDP（電信業者級 NAT / CGNAT 下對應無效）",
+                "Range 1024–65535, applied immediately. Enable UPnP or forward TCP / UDP on your router for incoming peers (ineffective behind CGNAT)."
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            widgets::input_frame()
+                                .px(px(6.))
+                                .w(px(116.))
+                                .child(Input::new(&self.torrent_port_input).appearance(false)),
+                        )
+                        .child(
+                            Button::new(
+                                "save-torrent-port",
+                                tr!("保存", "儲存", "Save"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.save_torrent_port(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(
+                                "random-torrent-port",
+                                tr!("随机端口", "隨機連接埠", "Random port"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.randomize_torrent_port(window, cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(status)
+                .children(self.torrent_port_error.clone().map(widgets::error_text)),
+        )
+    }
+
+    /// DHT 引导节点一行。
+    pub(super) fn render_dht_bootstrap(&self, cx: &mut Context<Self>) -> Div {
+        let defaults = solen_app::default_dht_bootstrap_nodes().join(", ");
+        let has_custom = !self.dht_bootstrap_nodes.is_empty();
+        row(
+            tr!("DHT 引导节点", "DHT 引導節點", "DHT bootstrap nodes"),
+            Some(tr!(
+                "冷启动加入 DHT 网络所用的多组引导节点，修改在下次启动 DHT 或检测网络时生效；DHT 状态会定期保存以加快下次启动",
+                "冷啟動加入 DHT 網路所用的多組引導節點，修改在下次啟動 DHT 或檢測網路時生效；DHT 狀態會定期儲存以加快下次啟動",
+                "Bootstrap nodes used for DHT cold start. Changes take effect on next DHT start or network check. DHT state is persisted periodically."
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    widgets::input_frame()
+                        .w_full()
+                        .child(Input::new(&self.dht_nodes_input).appearance(false)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "save-dht-nodes",
+                                tr!("保存", "儲存", "Save"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.save_dht_bootstrap(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(
+                                "reset-dht-nodes",
+                                tr!("恢复默认", "恢復預設", "Reset to default"),
+                                Kind::Secondary,
+                            )
+                            .disabled(!has_custom)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.reset_dht_bootstrap(window, cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(widgets::caption(tr_format!(
+                    "内置默认：{defaults}",
+                    "內建預設：{defaults}",
+                    "Built-in default · {defaults}"
+                )))
+                .children(self.dht_nodes_error.clone().map(widgets::error_text)),
+        )
     }
 
     /// 改 BT 代理：`via` 为经代理（填了端口时核对后存），否则改回直连；存进了才换。

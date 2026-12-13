@@ -79,6 +79,11 @@ const PROXY_RECHECK: Duration = Duration::from_secs(30);
 const PROXY_RECHECK_USABLE: Duration = Duration::from_secs(10 * 60);
 /// 放弃（等任务停下、删任务目录）最多等多久；删大目录也在这之内做完。
 const DISCARD_TIMEOUT: Duration = Duration::from_secs(30);
+/// BT 会话启动后首次持久化 DHT 路由表的等待时长与之后定期持久化间隔。
+const DHT_FIRST_SAVE: Duration = Duration::from_secs(60);
+const DHT_SAVE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// 手动「检测网络」遇公共 tracker 列表尚未拉取时，本次按需拉取最多等待多久（留足时间给后续 UDP 探测）。
+const NETWORK_PUBLIC_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 正在下载的更新（[`Handle::download_update`]）。
 pub struct UpdateDownload {
@@ -516,6 +521,8 @@ struct Shared {
     bt: Bt,
     /// 取公共 tracker 列表的任务（BT 会话建起时开始，取到为止）；关闭时取消
     public_fetch: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// 定期持久化 BT DHT 状态（及首次随机端口）的后台任务；关闭时取消
+    dht_save: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 启动后清扫旧插件文件、补装迁移插件与定期检查更新的后台任务；关闭时取消
     plugin_startup: Mutex<Option<AbortOnDropHandle<()>>>,
     /// 看着 BT 代理的任务与它看着的地址（BT 会话已建、设了代理时有，见 `Shared::watch_torrent_proxy`）；改了代理或
@@ -625,11 +632,12 @@ impl Service {
         let events = Outbox::default();
         let receiver = events.subscribe();
         let plugins = plugins::Plugins::new(plugins, plugin_rows, site_plugins, plugin_repos)?;
-        let probe_dir = store
-            .path()
-            .and_then(Path::parent)
+        let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
+        let probe_dir = data_root
+            .as_deref()
             .map(|dir| dir.join("tmp").join("magnet"))
             .unwrap_or_else(|| std::env::temp_dir().join("solen-magnet"));
+        let public_cache = data_root.map(|dir| dir.join("public_trackers.txt"));
         let shared = Arc::new(Shared {
             engine,
             store: Mutex::new(store),
@@ -648,9 +656,13 @@ impl Service {
                 network,
                 settings.upload_limit,
                 settings.torrent_proxy.clone(),
+                settings.torrent_port,
+                settings.dht_bootstrap_nodes.clone(),
                 probe_dir,
+                public_cache,
             ),
             public_fetch: Mutex::new(None),
+            dht_save: Mutex::new(None),
             plugin_startup: Mutex::new(None),
             proxy_probe: Mutex::new(None),
             proxy_changed: Arc::new(Notify::new()),
@@ -749,6 +761,7 @@ impl Service {
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
+        drop(lock(&self.shared.dht_save).take());
         drop(lock(&self.shared.plugin_startup).take());
         drop(lock(&self.shared.speed_task).take());
         drop(lock(&self.shared.proxy_probe).take());
@@ -973,6 +986,33 @@ impl Handle {
             let engine = shared.bt.existing().ok_or(Error::Closed)?;
             torrent::diagnose(&engine, &spec.info_hash, seeding, limit, shared.bt.proxy()).await
         })
+    }
+
+    /// 手动刷新正在下载或做种的 BT 任务的节点（严格遵守 tracker `min_interval`，私有种子不触达 DHT / LSD）。
+    pub fn reannounce_torrent(&self, id: TaskId) -> Result<(), Error> {
+        let spec = {
+            let mut store = lock(&self.shared.store);
+            let tx = store.transaction()?;
+            let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            task.spec.torrent().cloned()
+        };
+        let not_running = || Error::InvalidInput("只有在下或做种的 BT 任务能刷新节点".to_owned());
+        let spec = spec.ok_or_else(not_running)?;
+        let active = lock(&self.shared.running).contains_key(&id)
+            || lock(&self.shared.seeders).contains_key(&id);
+        if !active {
+            return Err(not_running());
+        }
+        let engine = self.shared.bt.existing().ok_or(Error::Closed)?;
+        engine.reannounce(&spec.info_hash)
+    }
+
+    /// 运行中 BT 会话当前实际监听的端口与最近监听错误（未启动 BT 会话时为 None）。
+    pub fn bt_listen_status(&self) -> (Option<u16>, Option<String>) {
+        match self.shared.bt.existing() {
+            Some(engine) => (engine.listen_port(), engine.listen_error()),
+            None => (None, None),
+        }
     }
 
     /// 检测 BT 用的网络（见 [`crate::NetworkReport`]）：并行探直连与 IPv6 的 DHT、UDP 的 tracker（公共 tracker 列表
@@ -1560,32 +1600,85 @@ impl Drop for DiscardGuard {
     }
 }
 
-/// 从 `sources` 取公共 tracker 列表，经设置里的代理（每次取时读），结果交给 BT 引擎（[`Bt::set_public`]）；没取到隔一阵
-/// 再取（[`public_trackers::FIRST_RETRY`] 起每次翻倍），其间代理设置改了即刻再取、间隔从头算；取到或服务已释放即止。
-async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, sources: Vec<Url>) {
+/// 单次合并拉取公共 tracker 列表的结果。
+struct PublicFetchOutcome {
+    /// 已成功拉取并合并去重的 tracker 地址（非空）
+    trackers: Vec<String>,
+    /// 全部来源分组是否均已成功拉取（仅全齐时才覆盖持久化缓存并停止后台重试）
+    complete: bool,
+}
+
+/// 用下载代理拉取公共 tracker 合并列表；若有分组失败且已配 BT 代理（且与下载代理不同），仅对失败分组回退经 BT 代理补拉并合并。
+async fn fetch_public_once(
+    engine: &Engine,
+    groups: &[Vec<Url>],
+    download_proxy: &Proxy,
+    bt_proxy: Option<&Url>,
+) -> Result<PublicFetchOutcome, String> {
+    let mut first = public_trackers::fetch_groups(engine, groups, download_proxy).await;
+    if !first.failed_groups.is_empty()
+        && let Some(bt_url) = bt_proxy
+    {
+        let fallback = Proxy::Url(bt_url.clone());
+        if &fallback != download_proxy {
+            let second =
+                public_trackers::fetch_groups(engine, &first.failed_groups, &fallback).await;
+            public_trackers::merge_dedup(&mut first.trackers, second.trackers);
+            if second.failed_groups.is_empty() {
+                first.failed_groups.clear();
+                first.errors.clear();
+            } else {
+                first.failed_groups = second.failed_groups;
+                if !second.errors.is_empty() {
+                    first.errors.push(format!(
+                        "经 BT 代理回退仍失败：{}",
+                        second.errors.join("；")
+                    ));
+                }
+            }
+        }
+    }
+    if first.trackers.is_empty() {
+        return Err(first.errors.join("；"));
+    }
+    Ok(PublicFetchOutcome {
+        trackers: first.trackers,
+        complete: first.failed_groups.is_empty(),
+    })
+}
+
+/// 从 `groups` 合并拉取公共 tracker 列表（下载代理部分或全部失败时回退 BT 代理），全齐后原子持久化到本地缓存并交付 BT 引擎；
+/// 部分成功时先交付使用但不覆盖磁盘完整缓存，继续退避补齐；全失败或未全齐时隔一阵再取（[`public_trackers::FIRST_RETRY`] 起每次翻倍），
+/// 其间代理设置改了即刻再取、间隔从头算；全部取齐或服务已释放即止。
+async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, groups: Vec<Vec<Url>>) {
     let mut wait = public_trackers::FIRST_RETRY;
     loop {
-        let proxy = match shared.upgrade() {
+        let proxies = match shared.upgrade() {
             Some(shared) => {
                 let mut store = lock(&shared.store);
                 store
                     .transaction()
                     .and_then(|tx| store::settings(&tx))
-                    .map(|settings| settings.proxy)
+                    .map(|settings| (settings.proxy, settings.torrent_proxy))
             }
             None => return,
         };
-        let fetched = match proxy {
-            Ok(proxy) => public_trackers::fetch(&engine, &sources, &proxy).await,
+        let fetched = match proxies {
+            Ok((download_proxy, bt_proxy)) => {
+                fetch_public_once(&engine, &groups, &download_proxy, bt_proxy.as_ref()).await
+            }
             Err(error) => Err(format!("无法读取代理设置：{error}")),
         };
         let Some(shared) = shared.upgrade() else {
             return;
         };
         match fetched {
-            Ok(trackers) => {
-                shared.bt.set_public(PublicTrackers::Ready(trackers.into()));
-                return;
+            Ok(outcome) => {
+                let complete = outcome.complete;
+                shared.apply_public_outcome(outcome).await;
+                if complete {
+                    return;
+                }
             }
             Err(why) => shared.bt.set_public(PublicTrackers::Failed(why)),
         }
@@ -1601,6 +1694,27 @@ async fn fetch_public_trackers(shared: Weak<Shared>, engine: Engine, sources: Ve
         } else {
             (wait * 2).min(public_trackers::LAST_RETRY)
         };
+    }
+}
+
+/// 定期将运行中 BT 会话的 DHT 路由表状态写回 SQLite，降低异常退出后的冷启动耗时。
+async fn persist_dht_loop(shared: Weak<Shared>) {
+    let mut ticks = tokio::time::interval_at(
+        tokio::time::Instant::now() + DHT_FIRST_SAVE,
+        DHT_SAVE_INTERVAL,
+    );
+    loop {
+        ticks.tick().await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let Some(engine) = shared.bt.existing() else {
+            return;
+        };
+        // 等待统计刷新且仅在 DHT 路由表节点数大于 0 时落库，避免离线/无 UDP 代理时以空表覆盖已有缓存
+        if let Ok(Some(bytes)) = engine.snapshot_dht_if_populated().await {
+            let _saved = shared.write(|tx| store::set_torrent_dht(tx, &bytes));
+        }
     }
 }
 
@@ -1983,26 +2097,70 @@ impl Shared {
         self.torrent_engine(saved)
     }
 
-    /// BT 引擎；还没有时照 `saved` 建会话（见 [`Bt::engine`]），第一次建时开始取公共 tracker 列表。
+    /// 将拉取到的公共 tracker 结果应用到 BT 引擎：全部来源分组成功时原子更新本地缓存，
+    /// 部分分组成功时不覆盖磁盘完整缓存、与内存已有列表合并去重后立即供会话使用。
+    async fn apply_public_outcome(&self, outcome: PublicFetchOutcome) -> PublicTrackers {
+        if outcome.complete {
+            if let Some(cache_path) = self.bt.public_cache_path() {
+                let to_save = outcome.trackers.clone();
+                let _saved = tokio::task::spawn_blocking(move || {
+                    public_trackers::save_cache(&cache_path, &to_save)
+                })
+                .await;
+            }
+            let ready = PublicTrackers::Ready(outcome.trackers.into());
+            self.bt.set_public(ready.clone());
+            ready
+        } else {
+            let mut merged = outcome.trackers;
+            if let PublicTrackers::Ready(existing) = self.bt.public() {
+                public_trackers::merge_dedup(&mut merged, existing.iter().cloned());
+            }
+            let ready = PublicTrackers::Ready(merged.into());
+            self.bt.set_public(ready.clone());
+            ready
+        }
+    }
+
+    /// BT 引擎；还没有时照 `saved` 建会话（见 [`Bt::engine`]），第一次建时开始后台刷新公共 tracker 列表与定期保存 DHT 状态。
     fn torrent_engine(
         self: &Arc<Self>,
         saved: torrent::SessionState,
     ) -> Result<Arc<torrent::Engine>, Error> {
-        let engine = self.bt.engine(saved)?;
-        if let Some(sources) = self.bt.begin_public() {
+        let (engine, newly_picked_port) = self.bt.engine(saved)?;
+        if let Some(port) = newly_picked_port {
+            let weak = Arc::downgrade(self);
+            self.runtime.spawn(async move {
+                if let Some(shared) = weak.upgrade()
+                    && shared
+                        .write(|tx| store::set_torrent_port_if_unset(tx, port))
+                        .is_ok()
+                {
+                    shared.events.send(Event::SettingsChanged);
+                }
+            });
+        }
+        if let Some(groups) = self.bt.begin_public() {
             let fetching = self.runtime.spawn(fetch_public_trackers(
                 Arc::downgrade(self),
                 self.engine.clone(),
-                sources,
+                groups,
             ));
             *lock(&self.public_fetch) = Some(AbortOnDropHandle::new(fetching));
+        }
+        {
+            let mut saving = lock(&self.dht_save);
+            if saving.is_none() {
+                let task = self.runtime.spawn(persist_dht_loop(Arc::downgrade(self)));
+                *saving = Some(AbortOnDropHandle::new(task));
+            }
         }
         self.watch_torrent_proxy();
         Ok(engine)
     }
 
     async fn check_network(self: &Arc<Self>) -> Result<crate::NetworkReport, Error> {
-        use crate::netcheck::{self, DHT_BOOTSTRAP, Udp};
+        use crate::netcheck::{self, Udp};
         let socket = |error: std::io::Error| Error::Io {
             action: crate::IoAction::Open,
             path: "UDP".into(),
@@ -2012,12 +2170,20 @@ impl Shared {
         if let Some(engine) = &engine {
             engine.request_stats();
         }
+        let bootstrap_hosts = {
+            let configured = self.bt.dht_bootstrap();
+            if configured.is_empty() {
+                netcheck::resolve_dht_bootstrap(&[])
+            } else {
+                configured
+            }
+        };
         let (v4, trackers) = (
             Udp::direct(false).await.map_err(socket)?,
             Udp::direct(false).await.map_err(socket)?,
         );
         let direct = async {
-            let (found, unresolved) = netcheck::bootstrap(&DHT_BOOTSTRAP, false).await;
+            let (found, unresolved) = netcheck::bootstrap(&bootstrap_hosts, false).await;
             netcheck::dht(&v4, &found, unresolved).await
         };
         let ipv6 = async {
@@ -2026,7 +2192,7 @@ impl Shared {
             }
             Some(match Udp::direct(true).await {
                 Ok(udp) => {
-                    let (found, unresolved) = netcheck::bootstrap(&DHT_BOOTSTRAP, true).await;
+                    let (found, unresolved) = netcheck::bootstrap(&bootstrap_hosts, true).await;
                     let measured = netcheck::dht(&udp, &found, unresolved).await;
                     match measured.failure {
                         Some(why) => Err(why),
@@ -2038,36 +2204,97 @@ impl Shared {
         };
         let udp_trackers = async {
             use crate::language::diagnostic;
-            match self.bt.public() {
-                PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list)
-                    .await
-                    .map_err(|why| diagnostic!("{why}", "{why}", "{why}")),
-                PublicTrackers::Off => Err(diagnostic!(
-                    "未启用公共 tracker",
-                    "未啟用公共 tracker",
-                    "Public trackers are disabled"
-                )),
-                PublicTrackers::Idle => Err(diagnostic!(
-                    "首次使用 BT 时获取公共 tracker 列表",
-                    "首次使用 BT 時取得公共 tracker 清單",
-                    "The public tracker list is fetched on first use of BitTorrent"
-                )),
-                PublicTrackers::Fetching => Err(diagnostic!(
-                    "正在获取公共 tracker 列表",
-                    "正在取得公共 tracker 清單",
-                    "Fetching the public tracker list"
-                )),
-                PublicTrackers::Failed(why) => Err(diagnostic!(
-                    "公共 tracker 列表获取失败（{why}）",
-                    "無法取得公共 tracker 清單（{why}）",
-                    "Could not fetch the public tracker list ({why})"
-                )),
+            let mut fetch_timed_out = false;
+            // 遇 Idle 时主动先拉取公共 tracker 列表（带下载代理 + BT 代理回退）再测 UDP tracker；若已在 Fetching 则短暂等待
+            let state = match self.bt.public() {
+                PublicTrackers::Idle => {
+                    let groups = self.bt.public_sources();
+                    if groups.is_empty() {
+                        PublicTrackers::Off
+                    } else {
+                        let proxies = {
+                            let mut store = lock(&self.store);
+                            store
+                                .transaction()
+                                .and_then(|tx| store::settings(&tx))
+                                .map(|s| (s.proxy, s.torrent_proxy))
+                        };
+                        match proxies {
+                            Ok((download_proxy, bt_proxy)) => {
+                                match tokio::time::timeout(
+                                    NETWORK_PUBLIC_FETCH_TIMEOUT,
+                                    fetch_public_once(
+                                        &self.engine,
+                                        &groups,
+                                        &download_proxy,
+                                        bt_proxy.as_ref(),
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(outcome)) => self.apply_public_outcome(outcome).await,
+                                    Ok(Err(why)) => PublicTrackers::Failed(why),
+                                    Err(_) => {
+                                        fetch_timed_out = true;
+                                        PublicTrackers::Idle
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                PublicTrackers::Failed(format!("无法读取代理设置：{error}"))
+                            }
+                        }
+                    }
+                }
+                PublicTrackers::Fetching => {
+                    let mut rx = self.bt.subscribe_public();
+                    let _ = tokio::time::timeout(
+                        NETWORK_PUBLIC_FETCH_TIMEOUT,
+                        rx.wait_for(|state| !matches!(state, PublicTrackers::Fetching)),
+                    )
+                    .await;
+                    self.bt.public()
+                }
+                other => other,
+            };
+            if fetch_timed_out {
+                Err(diagnostic!(
+                    "拉取公共 tracker 列表超时",
+                    "取得公共 tracker 清單逾時",
+                    "Timed out fetching the public tracker list"
+                ))
+            } else {
+                match state {
+                    PublicTrackers::Ready(list) => netcheck::udp_trackers(&trackers, &list)
+                        .await
+                        .map_err(|why| diagnostic!("{why}", "{why}", "{why}")),
+                    PublicTrackers::Off => Err(diagnostic!(
+                        "未启用公共 tracker",
+                        "未啟用公共 tracker",
+                        "Public trackers are disabled"
+                    )),
+                    PublicTrackers::Idle => Err(diagnostic!(
+                        "尚未获取公共 tracker 列表",
+                        "尚未取得公共 tracker 清單",
+                        "The public tracker list has not been fetched yet"
+                    )),
+                    PublicTrackers::Fetching => Err(diagnostic!(
+                        "正在获取公共 tracker 列表",
+                        "正在取得公共 tracker 清單",
+                        "Fetching the public tracker list"
+                    )),
+                    PublicTrackers::Failed(why) => Err(diagnostic!(
+                        "公共 tracker 列表获取失败（{why}）",
+                        "無法取得公共 tracker 清單（{why}）",
+                        "Could not fetch the public tracker list ({why})"
+                    )),
+                }
             }
         };
         let proxy_url = self.bt.proxy_url();
         let proxied = async {
             let url = proxy_url.as_ref()?;
-            Some(netcheck::through_proxy(url, &DHT_BOOTSTRAP).await)
+            Some(netcheck::through_proxy(url, &bootstrap_hosts).await)
         };
         let (dht, ipv6, trackers, proxied) = tokio::join!(direct, ipv6, udp_trackers, proxied);
         let proxy = match (proxy_url, proxied) {
@@ -2129,7 +2356,7 @@ impl Shared {
                     Some(None) | None => return,
                 }
                 last_probe = Some(tokio::time::Instant::now());
-                let (check, fake) = crate::netcheck::probe_proxy(&url, hosts).await;
+                let (check, fake) = crate::netcheck::probe_proxy(&url, &hosts).await;
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };

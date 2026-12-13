@@ -328,6 +328,26 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             handle.set_task_speed_limit(TaskId(id), limit)?;
             Done::Now(json!({}))
         }
+        Call::Diagnose(call::Id { id }) => {
+            let lang = effective_language(handle);
+            later(handle.diagnose(TaskId(id)), move |checks| {
+                wire::checks(&checks, lang)
+            })
+        }
+        Call::CheckNetwork => {
+            let lang = effective_language(handle);
+            let task = handle.check_network();
+            Done::Later(
+                async move {
+                    match task.await {
+                        Ok(Ok(report)) => Ok(wire::network_report(&report, lang)),
+                        Ok(Err(error)) => Err(Fault::from(error)),
+                        Err(error) => Err(Fault::internal(error.to_string())),
+                    }
+                }
+                .boxed(),
+            )
+        }
         Call::Settings => Done::Now(wire::settings(&handle.settings()?)),
         Call::SetSettings(patch) => {
             configure(handle, *patch)?;
@@ -535,6 +555,7 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::OpenPage => handle.open_page(id)?,
         call::Action::StartNow => drop(handle.start_now(id)?),
         call::Action::MoveToFront => handle.move_to_front(&[id])?,
+        call::Action::Reannounce => handle.reannounce_torrent(id)?,
         call::Action::Forget => return Ok(later(handle.forget(id), |()| json!({}))),
         call::Action::Discard => {
             return Ok(later(handle.discard(id), |leftovers| {
@@ -664,6 +685,15 @@ fn tracks(
     solen_app::track_preference(&probe, variant, audio).map_err(Fault::invalid_params)
 }
 
+/// 当前有效界面语言（用于诊断与网络检测结果本地化）。
+fn effective_language(handle: &Handle) -> solen_app::Language {
+    handle
+        .settings()
+        .ok()
+        .and_then(|s| s.language)
+        .unwrap_or_else(solen_app::Language::system)
+}
+
 /// 要改的设置；有一项不对时都不改。
 fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
     let url = |text: &str| {
@@ -677,6 +707,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         seeding,
         upload_limit,
         torrent_proxy,
+        torrent_port,
+        dht_bootstrap_nodes,
         check_updates,
         web_preference,
         max_height,
@@ -765,6 +797,8 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         seeding.map(Setting::Seeding),
         upload_limit.map(Setting::UploadLimit),
         torrent_proxy.map(Setting::TorrentProxy),
+        torrent_port.map(Setting::TorrentPort),
+        dht_bootstrap_nodes.map(Setting::DhtBootstrapNodes),
         check_updates.map(Setting::CheckUpdates),
         preference.map(Setting::WebPreference),
         max_height.map(Setting::MaxHeight),

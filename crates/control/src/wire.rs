@@ -415,6 +415,8 @@ pub fn settings(settings: &Settings) -> Value {
         },
         "uploadLimit": settings.upload_limit,
         "torrentProxy": settings.torrent_proxy.as_ref().map(|url| url.as_str()),
+        "torrentPort": settings.torrent_port,
+        "dhtBootstrapNodes": settings.dht_bootstrap_nodes,
         "checkUpdates": settings.check_updates,
         "webPreference": match settings.web_preference {
             Preference::Compatible => "compatible",
@@ -441,6 +443,65 @@ pub fn settings(settings: &Settings) -> Value {
             .collect::<serde_json::Map<String, Value>>(),
         "onDuplicate": settings.on_duplicate.code(),
         "checksum": settings.checksum.code(),
+    })
+}
+
+fn check_level(level: solen_app::CheckLevel) -> &'static str {
+    match level {
+        solen_app::CheckLevel::Ok => "ok",
+        solen_app::CheckLevel::Warn => "warn",
+        solen_app::CheckLevel::Bad => "bad",
+    }
+}
+
+pub fn checks(checks: &[solen_app::Check], lang: solen_app::Language) -> Value {
+    use solen_app::CheckItem as I;
+    json!({
+        "checks": checks
+            .iter()
+            .map(|check| {
+                let item = match check.item {
+                    I::Listen => "listen",
+                    I::PortMapping => "port-mapping",
+                    I::Incoming => "incoming",
+                    I::Dht => "dht",
+                    I::Trackers => "trackers",
+                    I::PublicTrackers => "public-trackers",
+                    I::Swarm => "swarm",
+                    I::Upload => "upload",
+                };
+                json!({
+                    "item": item,
+                    "level": check_level(check.level),
+                    "text": check.text.get(lang),
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+pub fn network_report(report: &solen_app::NetworkReport, lang: solen_app::Language) -> Value {
+    use solen_app::NetItem as I;
+    json!({
+        "checks": report
+            .checks
+            .iter()
+            .map(|check| {
+                let item = match check.item {
+                    I::Dht => "dht",
+                    I::UdpTrackers => "udp-trackers",
+                    I::Ipv6 => "ipv6",
+                    I::Proxy => "proxy",
+                    I::Incoming => "incoming",
+                };
+                json!({
+                    "item": item,
+                    "level": check_level(check.level),
+                    "text": check.text.get(lang),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "verdict": report.verdict.get(lang),
     })
 }
 

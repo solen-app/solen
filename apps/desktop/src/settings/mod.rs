@@ -17,6 +17,7 @@ pub use self::queue::{COMMON_LIMITS_MB, SpeedUnit};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -154,6 +155,16 @@ pub struct SettingsView {
     torrent_address: Entity<ProxyEditor>,
     /// BT 代理最近一次没存进去的原因
     torrent_proxy_error: Option<String>,
+    /// 存着的 BT 监听端口（1024–65535，None 为尚未固定）与输入框
+    torrent_port: Option<u16>,
+    torrent_port_input: Entity<InputState>,
+    torrent_port_error: Option<String>,
+    _torrent_port_typed: Subscription,
+    /// 自定义 DHT 引导节点（为空时用内置默认节点）与输入框
+    dht_bootstrap_nodes: Vec<String>,
+    dht_nodes_input: Entity<InputState>,
+    dht_nodes_error: Option<String>,
+    _dht_nodes_typed: Subscription,
     /// 网络检测：在做时有（释放即取消），做完的结果或没做成的原因
     network_check: Option<Task<()>>,
     network_report: Option<Result<solen_app::NetworkReport, String>>,
@@ -251,6 +262,53 @@ impl SettingsView {
                 cx.notify();
             });
         });
+        let torrent_port = settings.torrent_port;
+        let torrent_port_input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || "1024–65535");
+            match torrent_port {
+                Some(port) => state.default_value(port.to_string()),
+                None => state,
+            }
+        });
+        let torrent_port_typed = cx.subscribe_in(
+            &torrent_port_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_torrent_port(window, cx),
+                InputEvent::Change => {
+                    this.torrent_port_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let dht_bootstrap_nodes = settings.dht_bootstrap_nodes.clone();
+        let dht_nodes_input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || {
+                tr!(
+                    "留空使用默认引导节点（逗号分隔 主机:端口）",
+                    "留空使用預設引導節點（逗號分隔 主機:連接埠）",
+                    "Leave blank for built-in nodes (host:port, comma-separated)"
+                )
+            });
+            if dht_bootstrap_nodes.is_empty() {
+                state
+            } else {
+                state.default_value(dht_bootstrap_nodes.join(", "))
+            }
+        });
+        let dht_nodes_typed = cx.subscribe_in(
+            &dht_nodes_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_dht_bootstrap(window, cx),
+                InputEvent::Change => {
+                    this.dht_nodes_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let mode = mode_of(&proxy);
         SettingsView {
             tasks,
@@ -279,6 +337,14 @@ impl SettingsView {
             torrent_proxy: settings.torrent_proxy,
             torrent_address,
             torrent_proxy_error: None,
+            torrent_port,
+            torrent_port_input,
+            torrent_port_error: None,
+            _torrent_port_typed: torrent_port_typed,
+            dht_bootstrap_nodes,
+            dht_nodes_input,
+            dht_nodes_error: None,
+            _dht_nodes_typed: dht_nodes_typed,
             network_check: None,
             network_report: None,
             _torrent_typed: torrent_typed,
@@ -316,6 +382,20 @@ impl SettingsView {
             // 检测结果（与在做的检测）是按旧的设置量的
             self.network_report = None;
             self.network_check = None;
+        }
+        if self.torrent_port != settings.torrent_port {
+            self.torrent_port = settings.torrent_port;
+            let text = self.torrent_port.map(|p| p.to_string()).unwrap_or_default();
+            self.torrent_port_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.torrent_port_error = None;
+        }
+        if self.dht_bootstrap_nodes != settings.dht_bootstrap_nodes {
+            self.dht_bootstrap_nodes = settings.dht_bootstrap_nodes.clone();
+            let text = self.dht_bootstrap_nodes.join(", ");
+            self.dht_nodes_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.dht_nodes_error = None;
         }
         self.language = settings.language;
         self.seeding = settings.seeding;
@@ -360,6 +440,8 @@ impl Render for SettingsView {
                 vec![
                     seeding,
                     upload,
+                    self.render_torrent_port(cx),
+                    self.render_dht_bootstrap(cx),
                     self.render_torrent_proxy(cx),
                     self.render_network_check(cx),
                 ]

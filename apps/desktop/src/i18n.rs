@@ -425,6 +425,24 @@ pub fn error(err: &solen_app::Error) -> String {
                 range.end()
             );
         }
+        E::TorrentPort(value) => {
+            let range = solen_app::Settings::TORRENT_PORT;
+            return tr_format!(
+                "BT 监听端口应在 {} 到 {} 之间，当前为 {value}",
+                "BT 監聽連接埠應在 {} 到 {} 之間，目前為 {value}",
+                "Enter a BT listening port between {} and {}. Received {value}.",
+                range.start(),
+                range.end()
+            );
+        }
+        E::TorrentPortInUse(port) => {
+            return tr_format!(
+                "端口 {port} 已被其他程序占用，请更换端口",
+                "連接埠 {port} 已被其他程式占用，請更換連接埠",
+                "Port {port} is already in use by another program. Choose another port."
+            );
+        }
+        E::DhtBootstrap(problem) => return dht_bootstrap_error(problem),
         E::Repository(problem) => {
             use solen_app::RepositoryError::*;
             return match problem {
@@ -729,6 +747,33 @@ pub fn curl_error(error: &solen_app::curl::CurlError) -> String {
             "命令的地址（{command}）与任务的地址（{target}）不同源",
             "指令的網址（{command}）與任務的網址（{target}）不同源",
             "The command origin ({command}) must match the task origin ({target})."
+        ),
+    }
+}
+
+/// 自定义 DHT 引导节点格式错误的三语提示。
+pub fn dht_bootstrap_error(error: &solen_app::DhtBootstrapError) -> String {
+    use solen_app::DhtBootstrapError as E;
+    match error {
+        E::Format(entry) => tr_format!(
+            "DHT 引导节点格式应为「主机:端口」：{entry}",
+            "DHT 引導節點格式應為「主機:連接埠」：{entry}",
+            "Use host:port format for DHT bootstrap node: {entry}"
+        ),
+        E::Ipv6(entry) => tr_format!(
+            "DHT 引导节点 IPv6 地址无效：{entry}",
+            "DHT 引導節點 IPv6 位址無效：{entry}",
+            "Invalid IPv6 address for DHT bootstrap node: {entry}"
+        ),
+        E::Host(entry) => tr_format!(
+            "DHT 引导节点主机无效：{entry}",
+            "DHT 引導節點主機無效：{entry}",
+            "Invalid host for DHT bootstrap node: {entry}"
+        ),
+        E::Port(entry) => tr_format!(
+            "DHT 引导节点端口应在 1 到 65535 之间：{entry}",
+            "DHT 引導節點連接埠應在 1 到 65535 之間：{entry}",
+            "DHT bootstrap node port must be between 1 and 65535: {entry}"
         ),
     }
 }

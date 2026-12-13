@@ -69,6 +69,12 @@ pub enum Error {
     WebPages(u8),
     #[error("同时下载数应在 {} 到 {} 个之间：{}", crate::Settings::MAX_CONCURRENT.start(), crate::Settings::MAX_CONCURRENT.end(), .0)]
     MaxConcurrent(u8),
+    #[error("BT 监听端口应在 {} 到 {} 之间：{}", crate::Settings::TORRENT_PORT.start(), crate::Settings::TORRENT_PORT.end(), .0)]
+    TorrentPort(u16),
+    #[error("BT 监听端口 {0} 已被其他程序占用，请更换端口")]
+    TorrentPortInUse(u16),
+    #[error(transparent)]
+    DhtBootstrap(#[from] crate::settings::DhtBootstrapError),
     #[error(transparent)]
     Repository(#[from] RepositoryError),
     #[error("参数不合要求：{0}")]

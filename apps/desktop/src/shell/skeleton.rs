@@ -267,7 +267,17 @@ impl Shell {
                     }
                 }
                 Options::Files(items) => {
-                    placed.push(self.file_list(id, items, layout, cx).into_any_element());
+                    let (has_videos, has_junk) = match crate::stage::offer(row) {
+                        Some(solen_app::Offer::Files { info, .. }) => (
+                            crate::stage::has_video_files(&info.files),
+                            crate::stage::has_excludable_junk(&info.files),
+                        ),
+                        _ => (false, false),
+                    };
+                    placed.push(
+                        self.file_list(id, items, (has_videos, has_junk), layout, cx)
+                            .into_any_element(),
+                    );
                 }
                 Options::Streams(items) => {
                     content.push(self.options_list(id, items, cx).into_any_element());
@@ -679,11 +689,12 @@ impl Shell {
             })
     }
 
-    /// 种子里的文件：上面是全选、全不选，下面按行列出（上千个文件时只画看得见的行），点一行勾上或去掉。
+    /// 种子里的文件：上面是快捷筛选（全选、仅视频、排除小杂项、全不选），下面按行列出（上千个文件时只画看得见的行），点一行勾上或去掉。
     fn file_list(
         &self,
         id: TaskId,
         items: Vec<FileItem>,
+        (has_videos, has_junk): (bool, bool),
         layout: Layout,
         cx: &Context<Self>,
     ) -> Div {
@@ -761,6 +772,30 @@ impl Shell {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pick(id, Pick::AllFiles(true), cx)
                             })),
+                    )
+                    .child(
+                        Button::new(
+                            "only-videos",
+                            tr!("仅视频", "僅影片", "Videos only"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .disabled(!has_videos)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.pick(id, Pick::OnlyVideos, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new(
+                            "exclude-junk",
+                            tr!("排除小杂项", "排除小雜項", "Exclude small junk"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .disabled(!has_junk)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick(id, Pick::ExcludeSmallJunk, cx)
+                        })),
                     )
                     .child(
                         Button::new(
@@ -976,7 +1011,7 @@ impl Shell {
         col
     }
 
-    /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。
+    /// 在下或做种的 BT 任务的诊断一节：按 `Bad → Warn → Ok` 置顶异常项，并附带冷却的手动「刷新节点」按钮。
     pub(super) fn diagnosis_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
         let active = row.task.status == Status::Running || row.task.seeding;
         if row.task.spec.torrent().is_none() || !active {
@@ -993,23 +1028,60 @@ impl Shell {
                 .size(Size::Small)
                 .on_click(cx.listener(move |this, _, _, cx| this.diagnose(id, run, cx)))
         };
+        let remaining = self.reannounce_cooldown_secs(id);
+        let reannounce_label: String = match remaining {
+            Some(secs) => tr_format!(
+                "刷新节点 ({secs}s)",
+                "重新整理節點 ({secs}s)",
+                "Refresh peers ({secs}s)"
+            ),
+            None => tr!("刷新节点", "重新整理節點", "Refresh peers").to_owned(),
+        };
+        let reannounce_btn = || {
+            Button::new("reannounce", reannounce_label.clone(), Kind::Secondary)
+                .size(Size::Small)
+                .disabled(remaining.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| this.reannounce(id, cx)))
+        };
+        let actions = |label: &'static str| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(button(label))
+                .child(reannounce_btn())
+        };
+        let reannounce_err = self
+            .reannounce_error
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .map(|(_, msg)| widgets::error_text(msg.clone()));
         let body: AnyElement = match shown.map(|diagnosis| &diagnosis.result) {
-            None => button(tr!(
+            None => actions(tr!(
                 "诊断网络与节点",
                 "診斷網路與節點",
                 "Check network and peers"
             ))
             .into_any_element(),
-            Some(None) => {
-                widgets::note(tr!("正在诊断…", "正在診斷…", "Checking…"), false).into_any_element()
-            }
+            Some(None) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(widgets::note(
+                    tr!("正在诊断…", "正在診斷…", "Checking…"),
+                    false,
+                ))
+                .child(reannounce_btn())
+                .into_any_element(),
             Some(Some(Err(reason))) => div()
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(px(8.))
                 .child(widgets::error_text(reason.clone()))
-                .child(button(tr!("重新诊断", "重新診斷", "Check again")))
+                .child(actions(tr!("重新诊断", "重新診斷", "Check again")))
                 .into_any_element(),
             Some(Some(Ok(checks))) => div()
                 .flex()
@@ -1020,7 +1092,7 @@ impl Shell {
                     widgets::check_line(check.level, check.text.get(crate::i18n::current()))
                         .into_any_element()
                 }))
-                .child(button(tr!("重新诊断", "重新診斷", "Check again")))
+                .child(actions(tr!("重新诊断", "重新診斷", "Check again")))
                 .into_any_element(),
         };
         Some(
@@ -1030,8 +1102,59 @@ impl Shell {
                 .items_start()
                 .gap(px(8.))
                 .child(widgets::caption(tr!("诊断", "診斷", "Diagnostics")))
-                .child(body),
+                .child(body)
+                .children(reannounce_err),
         )
+    }
+
+    /// 手动刷新节点冷却时长（秒）。
+    fn reannounce_cooldown_secs(&self, id: TaskId) -> Option<u64> {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+        let at = *self.reannounce_at.get(&id)?;
+        let elapsed = at.elapsed();
+        if elapsed >= COOLDOWN {
+            None
+        } else {
+            Some(
+                (COOLDOWN - elapsed)
+                    .saturating_sub(std::time::Duration::from_nanos(1))
+                    .as_secs()
+                    + 1,
+            )
+        }
+    }
+
+    /// 手动触发 BT 任务 `id` 刷新节点，并启动 15 秒界面冷却倒计时。
+    fn reannounce(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self.reannounce_cooldown_secs(id).is_some() {
+            return;
+        }
+        match self.tasks.read(cx).service().reannounce_torrent(id) {
+            Ok(()) => {
+                self.reannounce_at.insert(id, std::time::Instant::now());
+                self.reannounce_error = None;
+                self._reannounce_tick = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(1))
+                            .await;
+                        let keep = this.update(cx, |this, cx| {
+                            this.reannounce_at
+                                .retain(|_, at| at.elapsed() < std::time::Duration::from_secs(15));
+                            cx.notify();
+                            !this.reannounce_at.is_empty()
+                        });
+                        if !matches!(keep, Ok(true)) {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(error) => {
+                self.reannounce_error = Some((id, crate::i18n::error(&error)));
+            }
+        }
+        cx.notify();
     }
 
     /// 诊断 BT 任务 `id`（这时的运行为 `run`），结果写进诊断一节；之前的结果作废。

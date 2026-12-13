@@ -7497,6 +7497,7 @@ version = "0.6.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "getrandom 0.4.3",
  "hs-m3u8-core",
  "icu_locale_core",
  "icu_normalizer",
