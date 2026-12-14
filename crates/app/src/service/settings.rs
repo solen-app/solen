@@ -155,6 +155,7 @@ impl Shared {
             match change {
                 Setting::Proxy(ref proxy) => {
                     self.proxy_changed.notify_one();
+                    self.plugins.on_proxy_changed();
                     for (plugin_id, runner) in self.plugins.active_runners() {
                         if runner.is_multiplex() {
                             let probe = self.plugins.probe_url_for_proxy(&plugin_id);

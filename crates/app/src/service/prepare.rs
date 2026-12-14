@@ -1647,7 +1647,7 @@ impl Shared {
                         break;
                     }
                     Claim::Nobody if self.plugins.available() => {
-                        match self.suggest(&task.spec.url).await {
+                        match self.suggest(&task.spec.url, &flow.cancel).await {
                             Suggest::Drm => {
                                 return Err(Stop::failed(
                                     FailureKind::Unsupported,
@@ -1667,6 +1667,9 @@ impl Shared {
                             }
                             Suggest::Nobody => break,
                             Suggest::Unknown(reason) => {
+                                if flow.cancel.is_cancelled() {
+                                    return Err(Stop::Cancelled);
+                                }
                                 unasked = Some(reason);
                                 break;
                             }

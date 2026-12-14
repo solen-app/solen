@@ -4007,3 +4007,547 @@ if __name__ == "__main__":
     );
     service_back.close().unwrap();
 }
+
+/// 回归验证 13b P1：
+/// 1. 冷启动时代理拒绝 GitHub 索引（502），后台更新检查与新任务 `suggest`、非强制 `plugin_index(false)` 并发合并单飞、共享失败，
+///    总代理连接次数受 `INDEX_RETRY`（2 次）严格约束，本地直链下载在数秒内完成（不再串行耗时 137 秒 / 32 次连接）；
+/// 2. 负缓存窗口内非强制调用与后续直链任务 0 新增代理连接且不掩盖错误；
+/// 3. 手动 `refresh: true`、修改代理设置与增删第三方仓库均立即清除负缓存，允许立刻重试恢复。
+#[test]
+fn index_single_flight_negative_cache_and_invalidation_under_refusing_proxy() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = test_dir("index-single-flight-backoff");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let connect_hits = Arc::new(AtomicUsize::new(0));
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let index_healthy = Arc::new(AtomicBool::new(false));
+
+    let valid_index_json = |repo: &str| {
+        serde_json::json!({
+            "version": 2,
+            "repository": repo,
+            "generated_at": 1_796_621_898,
+            "plugins": []
+        })
+        .to_string()
+    };
+
+    let (media_base, index_base, proxy_url) = rt.block_on(async {
+        // 1. 本地媒体服务器
+        let body = payload.clone();
+        let media_app = axum::Router::new().route(
+            "/cold_test.bin",
+            get(move || {
+                let b = body.clone();
+                async move { ([("content-type", "application/octet-stream")], b) }
+            }),
+        );
+        let media_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let media_addr = media_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(media_listener, media_app).await.unwrap() });
+
+        // 2. 可控故障/恢复的本地索引服务器（含第三方仓库端点）
+        let hits = index_hits.clone();
+        let healthy = index_healthy.clone();
+        let default_doc = valid_index_json("solen-app/plugins");
+        let extra_doc = valid_index_json("third/repo");
+        let index_app = axum::Router::new()
+            .route(
+                "/index-v2.json",
+                get(move || {
+                    let hits = hits.clone();
+                    let healthy = healthy.clone();
+                    let doc = default_doc.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if healthy.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                [("content-type", "application/json")],
+                                doc,
+                            )
+                        } else {
+                            (
+                                StatusCode::BAD_GATEWAY,
+                                [("content-type", "text/plain")],
+                                "upstream proxy error".to_owned(),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/third/repo/index-v2.json",
+                get(move || {
+                    let doc = extra_doc.clone();
+                    async move { (StatusCode::OK, [("content-type", "application/json")], doc) }
+                }),
+            );
+        let index_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let index_addr = index_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(index_listener, index_app).await.unwrap() });
+
+        // 3. 本地代理：对 CONNECT（如 github.com:443）计数并回 502，对本地媒体 GET 透传到 media_addr
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let c_hits = connect_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c_hits = c_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = client.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("CONNECT ") {
+                        c_hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    // 明文代理转发本地媒体请求（重写绝对 URI 为路径）
+                    let mut parts = first_line.split_whitespace();
+                    let (Some(method), Some(uri), Some(ver)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return;
+                    };
+                    let Ok(parsed) = Url::parse(uri) else {
+                        return;
+                    };
+                    if parsed.port() != Some(media_addr.port()) {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(media_addr).await else {
+                        return;
+                    };
+                    let path = parsed.path();
+                    let rest = req.split_once("\r\n").map_or("", |(_, r)| r);
+                    let rewritten = format!("{method} {path} {ver}\r\n{rest}");
+                    if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+
+        (
+            format!("http://{media_addr}"),
+            format!("http://{index_addr}"),
+            Url::parse(&format!("http://{proxy_addr}")).unwrap(),
+        )
+    });
+
+    // --- 阶段 1：预写 502 代理配置后冷启动（开启后台更新检查），模拟 13b 冷启动场景 ---
+    let cold_db = dir.join("cold/tasks.sqlite");
+    std::fs::create_dir_all(cold_db.parent().unwrap()).unwrap();
+    {
+        let (init_svc, _) = Service::new(
+            Store::open(&cold_db).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig::without_plugins(dir.join("cold/plugins")),
+        )
+        .unwrap();
+        init_svc.set_proxy(&Proxy::Url(proxy_url.clone())).unwrap();
+        init_svc.close().unwrap();
+    }
+
+    let started = Instant::now();
+    let (cold_svc, mut cold_ev) = Service::new(
+        Store::open(&cold_db).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("cold/plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(
+                "https://github.com/solen-app/plugins/releases/download/index/index-v2.json",
+            )
+            .unwrap(),
+            repo_index_base: None,
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: Some(Duration::from_secs(3600)),
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+
+    // 紧接着并发触发：粘贴本地直链（走 suggest）+ 2 个非强制 plugin_index(false)
+    let f1 = cold_svc.plugin_index(false);
+    let f2 = cold_svc.plugin_index(false);
+    let tid = paste_one(
+        &rt,
+        &cold_svc,
+        &format!("{media_base}/cold_test.bin"),
+        &out_dir,
+    );
+    assert_eq!(rt.block_on(wait_ended(&mut cold_ev, tid)), Status::Done);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "冷启动 502 代理下本地直链下载耗时过长：{elapsed:?}"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("cold_test.bin")).unwrap(),
+        payload
+    );
+
+    let r1 = rt.block_on(f1).unwrap();
+    let r2 = rt.block_on(f2).unwrap();
+    assert!(matches!(r1, Err(solen_app::Error::PluginIndex(_))));
+    assert!(matches!(r2, Err(solen_app::Error::PluginIndex(_))));
+    let hits_after_burst = connect_hits.load(Ordering::SeqCst);
+    assert!(
+        hits_after_burst <= 2,
+        "后台检查 + suggest + 并发非强制索引查询应合并为单飞 1 轮（<=2 次连接），实测 {hits_after_burst}"
+    );
+
+    // 负缓存窗口内再调用 3 次非强制查询与 1 次本地直链下载：0 新增代理连接
+    for _ in 0..3 {
+        let err = rt.block_on(cold_svc.plugin_index(false)).unwrap();
+        assert!(matches!(err, Err(solen_app::Error::PluginIndex(_))));
+    }
+    let tid2 = paste_one(
+        &rt,
+        &cold_svc,
+        &format!("{media_base}/cold_test.bin?second=1"),
+        &out_dir,
+    );
+    assert_eq!(rt.block_on(wait_ended(&mut cold_ev, tid2)), Status::Done);
+    assert_eq!(
+        connect_hits.load(Ordering::SeqCst),
+        hits_after_burst,
+        "负缓存窗口内非强制调用不应新增任何代理连接"
+    );
+
+    // 手动 refresh: true 跳过负缓存重新尝试并如实上抛错误
+    let refresh_err = rt.block_on(cold_svc.plugin_index(true)).unwrap();
+    assert!(matches!(refresh_err, Err(solen_app::Error::PluginIndex(_))));
+    assert!(
+        connect_hits.load(Ordering::SeqCst) > hits_after_burst,
+        "手动 refresh: true 必须清除负缓存重新请求代理"
+    );
+    cold_svc.close().unwrap();
+
+    // --- 阶段 2：无成功缓存前提下，分别验证 refresh: true、增删仓库、代理变更清除负缓存即时恢复 ---
+    let open_recover_service = |name: &str| {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let (svc, _ev) = Service::new(
+            Store::open(&sub.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig {
+                root: sub.join("plugins"),
+                bundle: Some(runtime_bundle()),
+                repository: "solen-app/plugins".to_owned(),
+                index: Url::parse(&format!("{index_base}/index-v2.json")).unwrap(),
+                repo_index_base: Some(Url::parse(&format!("{index_base}/")).unwrap()),
+                github: GitHub {
+                    api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                    archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+                },
+                legacy: None,
+                update_every: None,
+                host_compat: solen_plugin::HostCompat::current(),
+            },
+        )
+        .unwrap();
+        svc.set_proxy(&Proxy::Direct).unwrap();
+        svc
+    };
+
+    // 2a. 502 失败写入负缓存 -> 服务端恢复 -> 非强制仍在负缓存 -> 手动 refresh: true 立即成功
+    {
+        index_healthy.store(false, Ordering::SeqCst);
+        let svc = open_recover_service("recover-refresh");
+        let before = index_hits.load(Ordering::SeqCst);
+        let err = rt.block_on(svc.plugin_index(false)).unwrap();
+        assert!(matches!(err, Err(solen_app::Error::PluginIndex(_))));
+        let after_fail = index_hits.load(Ordering::SeqCst);
+        assert!(after_fail - before <= 2);
+
+        index_healthy.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(
+                rt.block_on(svc.plugin_index(false)).unwrap(),
+                Err(solen_app::Error::PluginIndex(_))
+            ),
+            "负缓存窗口内非强制调用应直接返回失败"
+        );
+        assert_eq!(index_hits.load(Ordering::SeqCst), after_fail);
+
+        let ok_idx = rt.block_on(svc.plugin_index(true)).unwrap().unwrap();
+        assert_eq!(ok_idx.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), after_fail + 1);
+        svc.close().unwrap();
+    }
+
+    // 2b. 添加第三方仓库清除负缓存：默认仓库失败进负缓存后添加 third/repo，非强制查询立即重拉成功
+    {
+        index_healthy.store(false, Ordering::SeqCst);
+        let svc = open_recover_service("recover-add-repo");
+        assert!(matches!(
+            rt.block_on(svc.plugin_index(false)).unwrap(),
+            Err(solen_app::Error::PluginIndex(_))
+        ));
+        let before_add_hits = index_hits.load(Ordering::SeqCst);
+        index_healthy.store(true, Ordering::SeqCst);
+        let _added = rt
+            .block_on(svc.add_plugin_repo("third/repo"))
+            .unwrap()
+            .unwrap();
+        let after_add = rt.block_on(svc.plugin_index(false)).unwrap().unwrap();
+        assert_eq!(after_add.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), before_add_hits + 1);
+        svc.close().unwrap();
+    }
+
+    // 2c. 移除第三方仓库清除负缓存：先预加 third/repo，再让默认仓库失败进负缓存，移除 third/repo 后非强制查询立即重拉成功
+    {
+        index_healthy.store(false, Ordering::SeqCst);
+        let svc = open_recover_service("recover-remove-repo");
+        let _added = rt
+            .block_on(svc.add_plugin_repo("third/repo"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rt.block_on(svc.plugin_index(false)).unwrap(),
+            Err(solen_app::Error::PluginIndex(_))
+        ));
+        let before_rm_hits = index_hits.load(Ordering::SeqCst);
+        index_healthy.store(true, Ordering::SeqCst);
+        svc.remove_plugin_repo("third/repo").unwrap();
+        let after_rm = rt.block_on(svc.plugin_index(false)).unwrap().unwrap();
+        assert_eq!(after_rm.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), before_rm_hits + 1);
+        svc.close().unwrap();
+    }
+
+    // 2d. 代理指向关闭端口（Connection Refused）写入负缓存 -> 改回 Direct 立即清负缓存，非强制查询立刻重拉成功
+    {
+        index_healthy.store(true, Ordering::SeqCst);
+        let svc = open_recover_service("recover-proxy-change");
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let closed_proxy = Url::parse(&format!("http://127.0.0.1:{closed_port}")).unwrap();
+        svc.set_proxy(&Proxy::Url(closed_proxy)).unwrap();
+        assert!(matches!(
+            rt.block_on(svc.plugin_index(false)).unwrap(),
+            Err(solen_app::Error::PluginIndex(_))
+        ));
+        let before_switch = index_hits.load(Ordering::SeqCst);
+        svc.set_proxy(&Proxy::Direct).unwrap();
+        let recovered = rt.block_on(svc.plugin_index(false)).unwrap().unwrap();
+        assert_eq!(recovered.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), before_switch + 1);
+        svc.close().unwrap();
+    }
+}
+
+/// 验证新任务 `suggest` 在索引挂死/极慢时受短时上限超时约束、响应任务取消，且单仓库慢/失败不拖垮其他健康仓库。
+#[test]
+fn suggest_respects_short_timeout_and_cancellation_on_stalled_index() {
+    use std::time::{Duration, Instant};
+
+    use solen_app::{Ask, Offer, Stage};
+
+    let dir = test_dir("suggest-timeout-cancel");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let clip = b"fast-local-file-body-0123456789".to_vec();
+    let extra_index_doc = serde_json::json!({
+        "version": 2,
+        "repository": "fast/repo",
+        "generated_at": 1_796_621_898,
+        "plugins": [{
+            "id": "fast-vid",
+            "name": "快速推荐插件",
+            "default_channel": "stable",
+            "channels": {
+                "stable": [{
+                    "version": "1.0.0",
+                    "protocol": 1,
+                    "commit": "4444444444444444444444444444444444444444",
+                    "url": "https://example.invalid/fast.zip",
+                    "size": 128,
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "ops": ["resolve"],
+                    "runtimes": ["python"],
+                    "permissions": [],
+                    "claims": [{ "hosts": ["fast-suggest.test"] }],
+                    "wheels": {},
+                    "updated_at": 1_796_621_898
+                }]
+            }
+        }]
+    })
+    .to_string();
+
+    let base = rt.block_on(async {
+        let body = clip.clone();
+        let fast_doc = extra_index_doc.clone();
+        let app = axum::Router::new()
+            .route(
+                "/stalled/index-v2.json",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    (StatusCode::OK, "{}")
+                }),
+            )
+            .route(
+                "/fast/repo/index-v2.json",
+                get(move || {
+                    let doc = fast_doc.clone();
+                    async move { (StatusCode::OK, [("content-type", "application/json")], doc) }
+                }),
+            )
+            .route(
+                "/fast.bin",
+                get(move || {
+                    let b = body.clone();
+                    async move { ([("content-type", "application/octet-stream")], b) }
+                }),
+            )
+            .route(
+                "/plain-page",
+                get(|| async {
+                    (
+                        [("content-type", "text/html")],
+                        "<html><body>plain</body></html>",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/stalled/index-v2.json")).unwrap(),
+            repo_index_base: Some(Url::parse(&format!("{base}/")).unwrap()),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 1. 索引挂死 30 秒时，本地直链在约 2.5 秒（SUGGEST_TIMEOUT）跳过推荐并完成下载
+    let t0 = Instant::now();
+    let fast_id = paste_one(&rt, &service, &format!("{base}/fast.bin"), &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, fast_id)), Status::Done);
+    let fast_elapsed = t0.elapsed();
+    assert!(
+        fast_elapsed < Duration::from_secs(6),
+        "挂死索引下 suggest 应在短超时内放行本地直链，实测 {fast_elapsed:?}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("fast.bin")).unwrap(), clip);
+
+    // 2. 索引挂死期间暂停任务：suggest 立即响应取消（远快于 2.5s 超时）
+    let t_cancel = Instant::now();
+    let cancel_id = paste_one(&rt, &service, &format!("{base}/fast.bin?c=1"), &out_dir);
+    std::thread::sleep(Duration::from_millis(120));
+    service.pause(cancel_id);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, cancel_id)),
+        Status::Paused
+    );
+    let cancel_elapsed = t_cancel.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(1500),
+        "任务暂停时 suggest 应立即取消，不应等满超时，实测 {cancel_elapsed:?}"
+    );
+
+    // 3. 索引超时时粘贴未认领网页：错误说明仍保留「未能查询插件仓库」与超时信息
+    let page_id = paste_one(&rt, &service, &format!("{base}/plain-page"), &out_dir);
+    match rt.block_on(wait_ended(&mut events, page_id)) {
+        Status::Failed(f) => {
+            assert!(
+                f.message.contains("未能查询插件仓库") && f.message.contains("超时"),
+                "超时跳过推荐后网页失败信息应提示仓库查询超时：{}",
+                f.message
+            );
+        }
+        other => panic!("预期网页失败：{other:?}"),
+    }
+
+    // 4. 添加健康的第三方仓库：即使默认仓库挂死超时，仍能命中第三方仓库推荐插件
+    let _added = rt
+        .block_on(service.add_plugin_repo("fast/repo"))
+        .unwrap()
+        .unwrap();
+    let sug_id = paste_one(&rt, &service, "https://fast-suggest.test/watch/1", &out_dir);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, sug_id)),
+        Status::Waiting(Ask::Components)
+    );
+    match service.stage(sug_id).unwrap() {
+        Some(Stage::Asking(Offer::Components(offer))) => {
+            assert_eq!(offer.id, "fast-vid");
+            assert_eq!(offer.repository.as_deref(), Some("fast/repo"));
+        }
+        other => panic!("预期来自健康第三方仓库的 Offer::Components：{other:?}"),
+    }
+    service.close().unwrap();
+}
