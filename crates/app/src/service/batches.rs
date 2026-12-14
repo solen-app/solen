@@ -421,6 +421,206 @@ impl Shared {
         Ok(SubmitOutcome::Batch(Box::new(batch)))
     }
 
+    pub(super) fn create_batch_from_browse(
+        self: &Arc<Self>,
+        outcome: crate::BrowseOutcome,
+        folder: &Path,
+        auto_categorize: bool,
+        created_at: i64,
+    ) -> Result<Batch, Error> {
+        if outcome.entries.is_empty() {
+            return Err(intake::InputError::Empty.into());
+        }
+        if outcome.entries.len() > intake::MAX_LINES {
+            return Err(intake::InputError::TooMany(outcome.entries.len()).into());
+        }
+        let entries: Vec<BatchEntryInput> = outcome
+            .entries
+            .into_iter()
+            .map(|item| {
+                let raw_text = item.url.to_string();
+                if !matches!(item.url.scheme(), "http" | "https") {
+                    return BatchEntryInput {
+                        raw_text,
+                        parsed: Err(BatchUnusable::InvalidLink {
+                            detail: format!("browse 条目仅支持 http 或 https 地址：{}", item.url),
+                        }),
+                    };
+                }
+                let prefilled_duration = item
+                    .duration
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .map(|d| std::time::Duration::from_secs(d.round() as u64));
+                let prefilled_size = item.size;
+                BatchEntryInput {
+                    raw_text,
+                    parsed: Ok(BatchParsedInput {
+                        url: item.url,
+                        headers: Vec::new(),
+                        prefilled_title: item.title,
+                        prefilled_size,
+                        prefilled_exact_size: prefilled_size.is_some(),
+                        prefilled_duration,
+                        prefilled_resolution: None,
+                        prefilled_media: None,
+                        prefilled_kind: None,
+                    }),
+                }
+            })
+            .collect();
+        let source_name = if outcome.source_name.trim().is_empty() {
+            let (name, name_i18n) = self.plugins.name(&outcome.plugin_id);
+            let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+            name_i18n.get(lang.tag()).unwrap_or(&name).to_owned()
+        } else {
+            outcome.source_name
+        };
+        let draft = BatchDraft {
+            title: outcome.title,
+            source: BatchSource::Plugin {
+                plugin_id: outcome.plugin_id,
+                source_name,
+                account_id: outcome.account_id,
+            },
+            entries,
+            folder: folder.to_path_buf(),
+            auto_categorize,
+            incognito: false,
+            created_at,
+        };
+        self.create_batch(draft)
+    }
+
+    /// 当插件账号退登、重新登录或插件停用/卸载时，刷新仍在 `Previewing` 阶段的对应插件批次。
+    /// - `only_attention == true`（重新登录/重新启用）：仅重探此前处于 `NeedsAttention` 的条目，避免重复探测已就绪的外链；
+    /// - `only_attention == false`（退登/停用/卸载）：取消在途 prober 并将非 `Unusable` 条目重置为 `Probing` 重新校验（已退登账号直接在宿主内存短路为 `LoginRequired`，绝不复活孤儿目录）。
+    pub(super) fn refresh_plugin_preview_batches(
+        self: &Arc<Self>,
+        plugin_id: &str,
+        account_id: Option<&str>,
+        only_attention: bool,
+    ) {
+        let to_reprobe: Vec<BatchId> = {
+            let mut store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(tx) = store.transaction() else {
+                return;
+            };
+            let Ok(applied) = self.apply_unsaved(&tx) else {
+                return;
+            };
+            let Ok(all_batches) = batch_store::list_batches(&tx) else {
+                return;
+            };
+            let mut changed_batches: Vec<Batch> = Vec::new();
+            for mut batch in all_batches {
+                if batch.phase != BatchPhase::Previewing {
+                    continue;
+                }
+                let matches_source = match &batch.source {
+                    BatchSource::Plugin {
+                        plugin_id: src_pid,
+                        account_id: src_acc,
+                        ..
+                    } if src_pid == plugin_id => match account_id {
+                        Some(acc) => src_acc.as_deref() == Some(acc),
+                        None => true,
+                    },
+                    _ => false,
+                };
+                let has_matching_attention = only_attention
+                    && batch.items.iter().any(|item| match &item.probe_state {
+                        BatchProbeState::NeedsAttention {
+                            attention:
+                                BatchAttention::LoginRequired {
+                                    plugin_id: Some(p), ..
+                                },
+                        } if p == plugin_id => match (&batch.source, account_id) {
+                            (
+                                BatchSource::Plugin {
+                                    plugin_id: src_pid,
+                                    account_id: Some(bound),
+                                    ..
+                                },
+                                Some(acc),
+                            ) if src_pid == plugin_id => bound == acc,
+                            _ => true,
+                        },
+                        BatchProbeState::NeedsAttention {
+                            attention: BatchAttention::PluginMissing { plugin_id: p, .. },
+                        } if p == plugin_id && account_id.is_none() => true,
+                        BatchProbeState::NeedsAttention { .. }
+                            if matches_source && account_id.is_none() =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    });
+                if !matches_source && !has_matching_attention {
+                    continue;
+                }
+                let mut touched = false;
+                for item in &mut batch.items {
+                    if item.url.is_none()
+                        || matches!(item.probe_state, BatchProbeState::Unusable { .. })
+                    {
+                        continue;
+                    }
+                    let should_reset = if only_attention {
+                        match &item.probe_state {
+                            BatchProbeState::NeedsAttention {
+                                attention:
+                                    BatchAttention::LoginRequired {
+                                        plugin_id: Some(p), ..
+                                    },
+                            } => p == plugin_id,
+                            BatchProbeState::NeedsAttention {
+                                attention: BatchAttention::PluginMissing { plugin_id: p, .. },
+                            } => p == plugin_id && account_id.is_none(),
+                            BatchProbeState::NeedsAttention { .. }
+                                if matches_source && account_id.is_none() =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if should_reset {
+                        item.probe_state = BatchProbeState::Probing;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    self.cancel_batch_prober(batch.id);
+                    if batch_store::save_reconciled_preview(&tx, &batch, &[]).is_ok() {
+                        changed_batches.push(batch);
+                    }
+                }
+            }
+            if changed_batches.is_empty() {
+                return;
+            }
+            if self.commit(tx, applied).is_err() {
+                return;
+            }
+            let mut ids = Vec::with_capacity(changed_batches.len());
+            for batch in changed_batches {
+                ids.push(batch.id);
+                self.events.send(Event::BatchChanged {
+                    batch: Box::new(batch),
+                });
+            }
+            ids
+        };
+        for id in to_reprobe {
+            self.spawn_batch_prober(id);
+        }
+    }
+
     pub(super) fn create_batch(self: &Arc<Self>, draft: BatchDraft) -> Result<Batch, Error> {
         if draft.entries.is_empty() {
             return Err(intake::InputError::Empty.into());
@@ -685,6 +885,7 @@ impl Shared {
             headers: Vec<(String, String)>,
             prefs: BatchPreferences,
             overrides: BatchItemOverride,
+            plugin_binding: Option<(String, Option<String>)>,
         }
         let targets: Vec<ProbeTarget> = {
             let mut store = lock(&self.store);
@@ -701,6 +902,14 @@ impl Shared {
                 return;
             }
             let prefs = batch.preferences.clone();
+            let plugin_binding = match &batch.source {
+                BatchSource::Plugin {
+                    plugin_id,
+                    account_id,
+                    ..
+                } => Some((plugin_id.clone(), account_id.clone())),
+                _ => None,
+            };
             batch
                 .items
                 .into_iter()
@@ -713,6 +922,7 @@ impl Shared {
                         headers,
                         prefs: prefs.clone(),
                         overrides: item.overrides,
+                        plugin_binding: plugin_binding.clone(),
                     })
                 })
                 .collect()
@@ -735,6 +945,7 @@ impl Shared {
                     headers,
                     prefs,
                     overrides,
+                    plugin_binding,
                 } = target;
                 let shared_c = shared.clone();
                 let cancel_c = cancel.clone();
@@ -749,7 +960,16 @@ impl Shared {
                         return;
                     }
                     let outcome = shared_c
-                        .probe_batch_item(&url, &headers, &prefs, &overrides, &cancel_c)
+                        .probe_batch_item(
+                            &url,
+                            &headers,
+                            &prefs,
+                            &overrides,
+                            plugin_binding
+                                .as_ref()
+                                .map(|(p, a)| (p.as_str(), a.as_deref())),
+                            &cancel_c,
+                        )
                         .await;
                     if cancel_c.is_cancelled() {
                         return;
@@ -771,6 +991,7 @@ impl Shared {
         headers: &[(String, String)],
         prefs: &BatchPreferences,
         overrides: &BatchItemOverride,
+        plugin_binding: Option<(&str, Option<&str>)>,
         cancel: &CancellationToken,
     ) -> Option<(BatchMediaKind, BatchProbeState, BatchProbeMeta)> {
         let effective_cap = overrides.effective_max_height(prefs);
@@ -902,15 +1123,42 @@ impl Shared {
                         },
                     ));
                 };
-                let default_account = self
-                    .write(|tx| store::default_active_plugin_account(tx, &plugin_id))
-                    .ok()
-                    .flatten();
+                // 当本批次源自同一插件的带账号 `browse` 时，仅对该插件认领的 URL 继承其绑定账号；
+                // 若该账号在预览期间已退登或失效，直接在宿主内存短路返回 `LoginRequired`，绝不调用 Runner 复活孤儿账号目录，也绝不静默切换其他账号。
+                let bound_account = match plugin_binding {
+                    Some((src_plugin, Some(acc))) if src_plugin == plugin_id => Some(acc),
+                    _ => None,
+                };
+                let probe_account = if let Some(bound) = bound_account {
+                    let accounts = self
+                        .write(|tx| store::plugin_accounts(tx, &plugin_id))
+                        .unwrap_or_default();
+                    let still_active = accounts.iter().any(|a| {
+                        a.account_id == bound && a.state == crate::PluginAccountState::Active
+                    });
+                    if !still_active {
+                        return Some((
+                            BatchMediaKind::Unknown,
+                            BatchProbeState::NeedsAttention {
+                                attention: BatchAttention::LoginRequired {
+                                    plugin_id: Some(plugin_id),
+                                    plugin_name: Some(plugin_name),
+                                },
+                            },
+                            BatchProbeMeta::default(),
+                        ));
+                    }
+                    Some(bound.to_owned())
+                } else {
+                    self.write(|tx| store::default_active_plugin_account(tx, &plugin_id))
+                        .ok()
+                        .flatten()
+                };
                 let Ok(resolving) = self.resolving_with(
                     runner,
                     url.clone(),
                     headers,
-                    default_account,
+                    probe_account,
                     cancel.clone(),
                     (prefs.web_preference, effective_cap),
                 ) else {
@@ -969,8 +1217,15 @@ impl Shared {
                                 extractor: resolved.media.source.clone(),
                                 video_id: resolved.media.id.clone(),
                             });
+                        let has_video = resolved.choices.iter().any(|c| c.video.is_some());
+                        let has_audio = resolved.choices.iter().any(|c| c.audio.is_some());
+                        let media_kind = if has_video || has_audio {
+                            BatchMediaKind::WebVideo
+                        } else {
+                            BatchMediaKind::File
+                        };
                         return Some((
-                            BatchMediaKind::WebVideo,
+                            media_kind,
                             BatchProbeState::Ready,
                             BatchProbeMeta {
                                 title: Some(naming::clean_title(&resolved.media.title))
@@ -989,7 +1244,7 @@ impl Shared {
                                 live: !matches!(resolved.media.live, Live::No),
                                 content_id,
                                 selected_video_key: choice.video.as_ref().map(|k| k.id.clone()),
-                                has_video: resolved.choices.iter().any(|c| c.video.is_some()),
+                                has_video,
                             },
                         ));
                     }
@@ -1374,7 +1629,11 @@ impl Shared {
         let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
             return;
         };
-        item.media_kind = kind;
+        if kind != BatchMediaKind::Unknown
+            || !matches!(state, BatchProbeState::NeedsAttention { .. })
+        {
+            item.media_kind = kind;
+        }
         item.probe_state = state;
         // 保留上游可能已预填的标题/大小/时长/分辨率（若本次探测没有更具体的值）
         let prev_title = item.meta.title.take();
@@ -1382,11 +1641,17 @@ impl Shared {
         let prev_exact_size = item.meta.exact_size;
         let prev_duration = item.meta.duration_secs;
         let prev_resolution = item.meta.resolution;
+        let prev_has_video = item.meta.has_video;
         item.meta = meta;
+        if matches!(item.probe_state, BatchProbeState::NeedsAttention { .. }) {
+            item.meta.has_video |= prev_has_video;
+        }
         if item.meta.title.is_none() {
             item.meta.title = prev_title;
         }
-        if item.meta.size.is_none() && prev_size.is_some() {
+        if (item.meta.size.is_none() || (!item.meta.exact_size && prev_exact_size))
+            && prev_size.is_some()
+        {
             item.meta.size = prev_size;
             item.meta.exact_size = prev_exact_size;
         }
@@ -1620,15 +1885,21 @@ impl Shared {
     }
 
     async fn start_batch(self: &Arc<Self>, id: BatchId, started_at: i64) -> Result<Batch, Error> {
-        // 先在锁外预读本机 `.torrent` 文件的种子字节，避免持 `store` 锁读磁盘（且不提前取消后台探测，防止失败时预览僵死）
-        let file_urls: Vec<Url> = {
+        // 先在锁外预读本机 `.torrent` 文件的种子字节，并对源自带账号插件 `browse` 的条目实时核对同插件认领归属，
+        // 避免持 `store` 锁读磁盘或做异步插件认领（且不提前取消后台探测，防止失败时预览僵死）。
+        struct PluginClaimCheck {
+            plugin_id: String,
+            account_id: String,
+            candidates: Vec<(BatchItemId, Url)>,
+        }
+        let (file_urls, plugin_claim_check): (Vec<Url>, Option<PluginClaimCheck>) = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
             let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
             if batch.phase != BatchPhase::Previewing {
                 return Err(crate::BatchError::AlreadyStarted(id).into());
             }
-            batch
+            let files = batch
                 .items
                 .iter()
                 .filter(|item| item.checked && item.can_check())
@@ -1636,8 +1907,52 @@ impl Shared {
                     let url = item.url.as_ref()?;
                     (url.scheme() == "file").then(|| url.clone())
                 })
-                .collect()
+                .collect();
+            let plugin_check = match &batch.source {
+                BatchSource::Plugin {
+                    plugin_id,
+                    account_id: Some(acc),
+                    ..
+                } => {
+                    let candidates = batch
+                        .items
+                        .iter()
+                        .filter(|item| item.checked && item.can_check())
+                        .filter_map(|item| {
+                            let url = item.url.as_ref()?;
+                            matches!(url.scheme(), "http" | "https").then(|| (item.id, url.clone()))
+                        })
+                        .collect();
+                    Some(PluginClaimCheck {
+                        plugin_id: plugin_id.clone(),
+                        account_id: acc.clone(),
+                        candidates,
+                    })
+                }
+                _ => None,
+            };
+            (files, plugin_check)
         };
+
+        // 严格防跨插件账号上下文泄密：仅当来源插件仍已安装且启用，且此刻 `self.claim(url)` 仍归同一插件认领时，才允许继承该 `account_id`。
+        let mut inherited_accounts: HashMap<BatchItemId, String> = HashMap::new();
+        if let Some(PluginClaimCheck {
+            plugin_id: source_plugin_id,
+            account_id: bound_account_id,
+            candidates,
+        }) = plugin_claim_check
+            && self.plugins.runner(&source_plugin_id).is_some()
+        {
+            let claim_cancel = CancellationToken::new();
+            for (item_id, url) in candidates {
+                if matches!(
+                    self.claim(&url, &claim_cancel).await,
+                    Claim::Plugin(claimed) if claimed == source_plugin_id
+                ) {
+                    inherited_accounts.insert(item_id, bound_account_id.clone());
+                }
+            }
+        }
 
         struct PreloadedTorrent {
             hash: String,
@@ -1798,6 +2113,14 @@ impl Shared {
         all_batch_item_ids.extend_from_slice(&start_reconcile_outcome.removed_ids);
         let is_incognito_batch = lock(&self.incognito_batches).contains(&id);
         let mut pending_task_secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
+        // 若在锁外 claim 到拿锁期间原插件刚被停用或卸载，清空继承账号，防止已停用/已卸载插件的账号落到任务或其他插件
+        let source_plugin_still_active = match &batch.source {
+            BatchSource::Plugin { plugin_id, .. } => self.plugins.runner(plugin_id).is_some(),
+            _ => false,
+        };
+        if !source_plugin_still_active {
+            inherited_accounts.clear();
+        }
         let (source_browser, source_page) = match &batch.source {
             BatchSource::Extension {
                 browser, page_url, ..
@@ -1851,6 +2174,7 @@ impl Shared {
                 rule.format_title(&base_display, url)
             };
 
+            let item_plugin_account = inherited_accounts.get(&item.id).map(String::as_str);
             let tid = store::insert_pending_with_batch(
                 &tx,
                 &NewPending {
@@ -1862,7 +2186,7 @@ impl Shared {
                     source_page: source_page.as_ref(),
                     source_browser,
                     torrent: torrent_pair.as_ref().map(|(h, r)| (h.as_str(), *r)),
-                    plugin_account: None,
+                    plugin_account: item_plugin_account,
                 },
                 Some(id),
                 started_at,

@@ -1077,7 +1077,7 @@ impl Shell {
         self.open_settings_at(Section::Browser, window, cx);
     }
 
-    /// 插件 `browse` 返回候选条目：关闭插件页覆层，批量新建准备任务并在主窗口选中第一条任务。
+    /// 插件 `browse` 返回非空候选条目：关闭插件页覆层，新建批量预览并在主窗口选中进入批量预览舞台。
     fn finish_plugin_browse(
         &mut self,
         outcome: solen_app::BrowseOutcome,
@@ -1085,35 +1085,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_overlay(window, cx);
-        let receiver = match self
+        match self
             .tasks
-            .update(cx, |tasks, cx| tasks.create_from_browse(outcome, cx))
+            .update(cx, |tasks, cx| tasks.create_batch_from_browse(outcome, cx))
         {
-            Ok(rx) => rx,
+            Ok(batch_id) => {
+                self.viewing = true;
+                self.select_batch(batch_id, By::Paste, cx);
+            }
             Err(reason) => {
                 self.tell(reason, cx);
-                return;
             }
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(pasted) = receiver.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, _, cx| {
-                for refusal in &pasted.refused {
-                    this.tell(format!("{} · {}", refusal.reason, refusal.text), cx);
-                }
-                let target = pasted
-                    .created
-                    .first()
-                    .copied()
-                    .or_else(|| pasted.refused.iter().find_map(|r| r.existing));
-                if let Some(id) = target {
-                    this.select(id, By::Paste, cx);
-                }
-            });
-        })
-        .detach();
+        }
     }
 
     /// 打开设置（已开着时照旧）并换到 `section` 这一组。

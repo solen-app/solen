@@ -978,6 +978,7 @@ impl ExistingTaskIndex {
         tasks: &[Task],
         discarding: &std::collections::HashSet<TaskId>,
         ephemeral_task_headers: &HashMap<TaskId, Vec<(String, String)>>,
+        batch_plugin_account: Option<&str>,
     ) -> Self {
         let mut idx = Self {
             by_content: HashMap::new(),
@@ -1104,6 +1105,15 @@ impl ExistingTaskIndex {
             }
 
             // 5. 请求 URL（含 `source_page`）与请求头身份
+            // 当预览批次绑定了特定插件账号时，跳过其他已绑定不同账号的列表任务，避免不同账号的同 URL 资源互相误判为「列表已有」
+            let different_bound_account = batch_plugin_account.is_some_and(|batch_acc| {
+                task.plugin_account
+                    .as_deref()
+                    .is_some_and(|task_acc| task_acc != batch_acc)
+            });
+            if different_bound_account {
+                continue;
+            }
             let task_track = match &task.spec.kind {
                 Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => EffectiveTrack::Whole,
                 Kind::Hls(_) | Kind::Web(_) | Kind::Pending(_) if is_audio_only => {
@@ -1189,7 +1199,16 @@ pub fn reconcile_preview_batch_with_ephemeral(
     if batch.phase != BatchPhase::Previewing {
         return ReconcileOutcome::default();
     }
-    let existing = ExistingTaskIndex::build(tasks, discarding, ephemeral_task_headers);
+    let batch_plugin_account = match &batch.source {
+        BatchSource::Plugin { account_id, .. } => account_id.as_deref(),
+        _ => None,
+    };
+    let existing = ExistingTaskIndex::build(
+        tasks,
+        discarding,
+        ephemeral_task_headers,
+        batch_plugin_account,
+    );
 
     let mut kept: Vec<BatchItem> = Vec::with_capacity(batch.items.len());
     let mut removed_ids: Vec<BatchItemId> = Vec::new();
@@ -1275,6 +1294,15 @@ pub fn reconcile_preview_batch_with_ephemeral(
             });
             if (rep.meta.title.is_none() || rep_title_is_bare_hash) && item.meta.title.is_some() {
                 rep.meta.title = item.meta.title.take();
+            }
+            if (rep.meta.size.is_none() || (!rep.meta.exact_size && item.meta.exact_size))
+                && item.meta.size.is_some()
+            {
+                rep.meta.size = item.meta.size;
+                rep.meta.exact_size = item.meta.exact_size;
+            }
+            if rep.meta.duration_secs.is_none() && item.meta.duration_secs.is_some() {
+                rep.meta.duration_secs = item.meta.duration_secs;
             }
             for line in item.merged_lines {
                 rep.merged_lines.push(line);
@@ -1949,5 +1977,104 @@ mod tests {
             }
         );
         assert!(!batch.items[0].checked);
+    }
+
+    #[test]
+    fn plugin_batch_reconcile_distinguishes_bound_accounts_and_preserves_merged_metadata() {
+        let url = Url::parse("https://hub.example.test/private/export").unwrap();
+        let existing_acc1 = Task {
+            id: TaskId(31),
+            spec: TaskSpec {
+                title: "Export".to_owned(),
+                url: url.clone(),
+                headers: Vec::new(),
+                source_page: None,
+                source_browser: None,
+                kind: Kind::Pending(crate::PendingSpec {
+                    folder: PathBuf::from(if cfg!(windows) { r"C:\dl" } else { "/dl" }),
+                    auto_categorize: true,
+                    torrent_info_hash: None,
+                }),
+            },
+            status: Status::Done,
+            work_dir: None,
+            created_at: 1,
+            finished_at: Some(2),
+            active: Duration::from_secs(1),
+            result: None,
+            total: None,
+            write_only: false,
+            seeding: false,
+            queue_pos: 1,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: crate::Checksums::default(),
+            expected_checksum: None,
+            batch_id: None,
+            plugin_account: Some("acc-1".to_owned()),
+            account_wait: None,
+            web_saved_bytes: 0,
+        };
+
+        let mut first = make_item(1, 0, url.as_str());
+        first.meta.size = Some(1000);
+        first.meta.exact_size = false;
+        first.meta.duration_secs = None;
+        let mut dup = make_item(2, 1, url.as_str());
+        dup.meta.size = Some(4096);
+        dup.meta.exact_size = true;
+        dup.meta.duration_secs = Some(841);
+
+        let mut prefs = sample_prefs();
+        prefs.max_height = None;
+        let mut batch_other_acc = Batch {
+            id: BatchId(10),
+            title: "插件浏览".to_owned(),
+            source: BatchSource::Plugin {
+                plugin_id: "hub".to_owned(),
+                source_name: "Hub".to_owned(),
+                account_id: Some("acc-2".to_owned()),
+            },
+            phase: BatchPhase::Previewing,
+            preferences: prefs,
+            original_count: 2,
+            created_at: 10,
+            started_at: None,
+            items: vec![first, dup],
+        };
+        let removed = reconcile_preview_batch(
+            &mut batch_other_acc,
+            std::slice::from_ref(&existing_acc1),
+            &HashSet::new(),
+        );
+        assert_eq!(removed, vec![BatchItemId(2)]);
+        assert_eq!(batch_other_acc.items.len(), 1);
+        assert_eq!(batch_other_acc.items[0].merged_lines.len(), 2);
+        assert_eq!(batch_other_acc.items[0].meta.size, Some(4096));
+        assert!(batch_other_acc.items[0].meta.exact_size);
+        assert_eq!(batch_other_acc.items[0].meta.duration_secs, Some(841));
+        assert_eq!(
+            batch_other_acc.items[0].duplicate,
+            BatchDuplicate::None,
+            "不同插件账号的同 URL 不应误判为列表已有"
+        );
+        assert!(batch_other_acc.items[0].checked);
+
+        // 同一账号 acc-1 则精准命中列表已有并默认取消勾选
+        batch_other_acc.source = BatchSource::Plugin {
+            plugin_id: "hub".to_owned(),
+            source_name: "Hub".to_owned(),
+            account_id: Some("acc-1".to_owned()),
+        };
+        reconcile_preview_batch(&mut batch_other_acc, &[existing_acc1], &HashSet::new());
+        assert_eq!(
+            batch_other_acc.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: TaskId(31),
+                torrent_locked: false,
+            }
+        );
+        assert!(!batch_other_acc.items[0].checked);
     }
 }

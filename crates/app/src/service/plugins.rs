@@ -2617,8 +2617,10 @@ impl Handle {
                     runner.stop_workers().await;
                 }
             });
+            self.shared.refresh_plugin_preview_batches(id, None, false);
         } else {
             self.shared.retire_runner(old_runner);
+            self.shared.refresh_plugin_preview_batches(id, None, true);
         }
         self.shared.plugin_changed(id);
         Ok(())
@@ -2665,6 +2667,7 @@ impl Handle {
         };
         self.shared
             .fail_account_waiting_tasks_for_uninstalled_plugin(id);
+        self.shared.refresh_plugin_preview_batches(id, None, false);
         for other in other_changed {
             if other != id {
                 self.shared.plugin_changed(&other);

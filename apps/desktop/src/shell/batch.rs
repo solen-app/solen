@@ -3900,7 +3900,17 @@ fn build_preview_row_data(batch: &Batch, item: &BatchItem, tasks: &Tasks) -> Pre
             (override_summary(&item.overrides, batch), Tone::Accent)
         }
         (BatchProbeState::Probing, _) => {
-            (tr!("探测中", "探測中", "Probing").to_owned(), Tone::Normal)
+            let txt = if let Some(secs) = item.meta.duration_secs.filter(|&s| s > 0) {
+                let clock_str = format::clock(Duration::from_secs(secs));
+                tr_format!(
+                    "探测中 · {clock_str}",
+                    "探測中 · {clock_str}",
+                    "Probing · {clock_str}"
+                )
+            } else {
+                tr!("探测中", "探測中", "Probing").to_owned()
+            };
+            (txt, Tone::Normal)
         }
         (BatchProbeState::Ready, _) if !item.overrides.is_empty() => {
             (override_summary(&item.overrides, batch), Tone::Accent)
