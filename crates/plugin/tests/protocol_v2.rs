@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 fn workspace_root() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SOLEN_TEST_WORKSPACE") {
+        return PathBuf::from(override_dir);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -29,6 +32,11 @@ fn workspace_root() -> PathBuf {
 }
 
 fn dev_python() -> PathBuf {
+    if let Some(override_py) = std::env::var_os("SOLEN_TEST_PYTHON") {
+        let p = PathBuf::from(override_py);
+        assert!(p.is_file(), "SOLEN_TEST_PYTHON 不存在：{}", p.display());
+        return p;
+    }
     let venv = workspace_root().join(".venv");
     let candidate = if cfg!(windows) {
         venv.join("Scripts/python.exe")

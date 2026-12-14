@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -60,7 +60,6 @@ pub(super) struct HookBuildContext<'a> {
     pub page_url: &'a Url,
     pub format: &'a Format,
     pub runner: &'a Arc<Runner>,
-    pub work_dir: &'a Path,
     pub task_id: TaskId,
     pub account_id: Option<&'a str>,
     pub role: &'a str,
@@ -75,7 +74,6 @@ impl HlsHookGuard {
             page_url,
             format,
             runner,
-            work_dir,
             task_id,
             account_id,
             role,
@@ -102,19 +100,10 @@ impl HlsHookGuard {
         }
 
         let hook_dir = if has_segment {
-            let base = if runner.is_multiplex() {
-                runner.slot_staging_task_dir(account_id, task_id.0)
-            } else {
-                work_dir.to_path_buf()
-            };
+            let base = runner.slot_staging_task_dir(account_id, task_id.0);
             let dir = base.join(format!("hooks-{role}"));
-            tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-                PluginError::Disk(format!(
-                    "创建分片回调临时目录 {} 失败：{error}",
-                    dir.display()
-                ))
-            })?;
-            Some(dir)
+            let verified_dir = runner.prepare_staging_subdir(&dir)?;
+            Some(verified_dir)
         } else {
             None
         };
@@ -157,6 +146,9 @@ impl HlsHookGuard {
         }
         if let Some(dir) = self.hook_dir {
             let _cleaned = tokio::fs::remove_dir_all(&dir).await;
+            if let Some(parent) = dir.parent() {
+                let _ = tokio::fs::remove_dir(parent).await;
+            }
         }
     }
 }

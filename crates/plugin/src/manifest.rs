@@ -1104,16 +1104,30 @@ impl Manifest {
     pub fn isolation(&self) -> Isolation {
         Isolation::of(&self.permissions)
     }
+
+    /// 该插件在指定数据目录 `data_path` 上启动子进程时的实际隔离方式，见 [`Isolation::of_in`]。
+    pub fn isolation_in(&self, data_path: Option<&Path>) -> Isolation {
+        Isolation::of_in(&self.permissions, data_path)
+    }
 }
 
 impl Isolation {
     /// 声明了权限 `permissions` 的插件在当前机器上启动子进程时的隔离方式：未声明 `browser-cookies` 且当前系统支持
     /// 沙盒时一律隔离。
     pub fn of(permissions: &[Permission]) -> Isolation {
+        Self::of_in(permissions, None)
+    }
+
+    /// 声明了权限 `permissions` 的插件在给定数据目录 `data_path` 上的实际隔离方式（Windows 下额外核对目标磁盘是否支持持久文件权限）。
+    pub fn of_in(permissions: &[Permission], data_path: Option<&Path>) -> Isolation {
         if permissions.contains(&Permission::BrowserCookies) {
             return Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission);
         }
-        match solen_sandbox::support() {
+        let sup = match data_path {
+            Some(path) => solen_sandbox::support_for_path(path),
+            None => solen_sandbox::support(),
+        };
+        match sup {
             solen_sandbox::Support::Supported(backend) => Isolation::Isolated(backend),
             solen_sandbox::Support::Unsupported(reason) => {
                 Isolation::Unisolated(UnisolatedReason::Platform(reason))

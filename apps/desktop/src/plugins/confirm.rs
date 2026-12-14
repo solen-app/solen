@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Styled as _, Window, div, px,
 };
-use solen_app::plugin::{HostOverlap, Isolation, Permission};
+use solen_app::plugin::{HostOverlap, Isolation, Permission, SandboxBackend};
 use solen_app::{Accept, Inspection, InstallFrom};
 
 use super::{Modal, PluginsView, text};
@@ -262,20 +262,44 @@ impl PluginsView {
 
         // 任意代码与本机运行隔离方式
         let (run_text, run_warn) = match inspection.isolation {
-            Isolation::Isolated(_) => (
+            Isolation::Isolated(SandboxBackend::MacosSeatbelt) => (
                 tr!(
-                    "插件是任意代码。在这台设备上将以沙盒隔离方式运行：只读插件包，仅可读写插件自身数据目录并访问网络。",
-                    "外掛是任意程式碼。在這台裝置上將以沙箱隔離方式執行：只讀外掛包，僅可讀寫外掛自身資料目錄並訪問網路。",
-                    "Plugins run arbitrary code. On this device the sandbox allows reading the package, writing only to the plugin’s own data folder and accessing the network."
+                    "插件是任意代码。在这台设备上将脱离本应用隐私授权链并以 Seatbelt 沙盒运行：只读运行时与插件包，仅可读写所属数据目录并访问网络。",
+                    "外掛是任意程式碼。在這台裝置上將脫離本應用程式隱私授權鏈並以 Seatbelt 沙箱執行：唯讀執行階段與外掛包，僅可讀寫所屬資料目錄並存取網路。",
+                    "Plugins run arbitrary code. On this device the subprocess runs outside Solen’s TCC privacy grant under a Seatbelt sandbox: read-only runtime and package, write access limited to its own data slot, plus outbound network."
+                ),
+                false,
+            ),
+            Isolation::Isolated(SandboxBackend::LinuxLandlock { .. }) => (
+                tr!(
+                    "插件是任意代码。在这台设备上将以 Landlock 沙盒隔离运行：只读运行时与插件包，仅可读写所属数据目录并访问网络。",
+                    "外掛是任意程式碼。在這台裝置上將以 Landlock 沙箱隔離執行：唯讀執行階段與外掛包，僅可讀寫所屬資料目錄並存取網路。",
+                    "Plugins run arbitrary code. On this device the subprocess runs under a Landlock sandbox: read-only runtime and package, write access limited to its own data slot, plus outbound network."
+                ),
+                false,
+            ),
+            Isolation::Isolated(SandboxBackend::WindowsRestrictedToken) => (
+                tr!(
+                    "插件是任意代码。在这台设备上将以低完整性受限令牌、最小目录权限与独立 Job Object 隔离运行：只读运行时与插件包，仅可读写所属数据目录并访问网络，无法访问其他账号、应用数据库与个人文件。",
+                    "外掛是任意程式碼。在這台裝置上將以低完整性受限權杖、最小目錄權限與獨立 Job Object 隔離執行：唯讀執行階段與外掛包，僅可讀寫所屬資料目錄並存取網路，無法存取其他帳號、應用程式資料庫與個人檔案。",
+                    "Plugins run arbitrary code. On this device the subprocess runs with a Low-IL Restricted Token, least-privilege folder ACLs and a dedicated Job Object: read-only runtime and package, write access limited to its own data slot, plus outbound network, blocking access to other accounts, Solen’s database and personal files."
                 ),
                 false,
             ),
             Isolation::Unisolated(_) => (
-                tr!(
-                    "插件是任意代码。在这台设备上未启用沙盒隔离，运行权限与本应用相同。",
-                    "外掛是任意程式碼。在這台裝置上未啟用沙箱隔離，執行權限與本應用程式相同。",
-                    "Plugins run arbitrary code. On this device the plugin runs without a sandbox and has the same privileges as Solen."
-                ),
+                if cfg!(windows) {
+                    tr!(
+                        "插件是任意代码。在这台设备上未启用沙盒隔离，文件与网络访问权限与本应用相同（子进程树仍由 Job Object 托管回收）。",
+                        "外掛是任意程式碼。在這台裝置上未啟用沙箱隔離，檔案與網路存取權限與本應用程式相同（子行程樹仍由 Job Object 託管回收）。",
+                        "Plugins run arbitrary code. On this device the plugin runs without a sandbox and has the same file and network privileges as Solen (subprocess trees are still managed via a Job Object)."
+                    )
+                } else {
+                    tr!(
+                        "插件是任意代码。在这台设备上未启用沙盒隔离，运行权限与本应用相同。",
+                        "外掛是任意程式碼。在這台裝置上未啟用沙箱隔離，執行權限與本應用程式相同。",
+                        "Plugins run arbitrary code. On this device the plugin runs without a sandbox and has the same privileges as Solen."
+                    )
+                },
                 true,
             ),
         };

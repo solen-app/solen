@@ -249,6 +249,7 @@ fn record(file: &Path, port: u16, token: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     std::io::Write::write_all(&mut options.open(&temporary)?, text.as_bytes())?;
+    solen_sandbox::restrict_path_to_current_user(&temporary)?;
     std::fs::rename(&temporary, file)
 }
 

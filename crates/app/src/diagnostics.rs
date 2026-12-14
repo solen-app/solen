@@ -713,7 +713,11 @@ fn build_environment_json(
     home: Option<&Path>,
 ) -> Value {
     let managed = context.managed_by.clone().or_else(crate::detect_managed_by);
-    let sandbox = match solen_plugin::sandbox_support() {
+    let support = match snapshot.data_root.as_deref() {
+        Some(root) => solen_plugin::sandbox_support_for_path(root),
+        None => solen_plugin::sandbox_support(),
+    };
+    let sandbox = match support {
         SandboxSupport::Supported(backend) => json!({
             "supported": true,
             "backend": sandbox_backend_code(backend),
@@ -757,16 +761,18 @@ fn sandbox_backend_code(backend: SandboxBackend) -> String {
     match backend {
         SandboxBackend::MacosSeatbelt => "macos-seatbelt".to_owned(),
         SandboxBackend::LinuxLandlock { abi } => format!("linux-landlock-v{abi}"),
+        SandboxBackend::WindowsRestrictedToken => "windows-restricted-token".to_owned(),
     }
 }
 
 fn sandbox_reason_code(reason: SandboxUnsupportedReason) -> &'static str {
     match reason {
-        SandboxUnsupportedReason::Windows => "windows-unsupported",
         SandboxUnsupportedReason::MissingSymbol(_) => "missing-symbol",
         SandboxUnsupportedReason::MissingHelper(_) => "missing-helper",
         SandboxUnsupportedReason::KernelUnsupported => "kernel-unsupported",
         SandboxUnsupportedReason::KernelDisabled => "kernel-disabled",
+        SandboxUnsupportedReason::WindowsTokenUnavailable => "token-unavailable",
+        SandboxUnsupportedReason::FilesystemLacksAcls => "filesystem-lacks-acls",
         SandboxUnsupportedReason::OtherPlatform => "other-platform",
     }
 }

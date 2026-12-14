@@ -2,14 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
+use solen_sandbox::{Child, ChildStdin, ChildStdout, SpawnError, StdioMode};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{
     Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot,
 };
@@ -21,7 +20,7 @@ use crate::manifest::{
 use crate::protocol::{CookieReason, HelloAck, PluginError, WireError};
 use crate::runner::{
     HELLO_TIMEOUT, REPLY_LIMIT, STDERR_TAIL, STDERR_WAIT, STOP_WAIT, classify_spawn_error,
-    clean_command, killer, materialize_sdk,
+    clean_spawn_spec, materialize_sdk,
 };
 
 /// `login` / `browse` 打开会话（`event: "open"`）的单次请求终态限时（30 秒）。
@@ -351,17 +350,9 @@ pub fn validate_hello_ack(manifest: &Manifest, ack: &HelloAck) -> Result<(), Str
     Ok(())
 }
 
-/// 强制终止进程组并等待退出（至多 [`STOP_WAIT`]）。
+/// 强制终止进程组 / Job Object 并等待退出（至多 [`STOP_WAIT`]）。
 pub(crate) async fn force_kill_child(child: &mut Child) {
-    if let Some(pid) = child.id() {
-        let killed = tokio::process::Command::from(killer(pid)).status().await;
-        if !killed.is_ok_and(|status| status.success()) {
-            let _signalled = child.start_kill();
-        }
-    } else {
-        let _signalled = child.start_kill();
-    }
-    let _waited = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+    child.terminate_tree(STOP_WAIT).await;
 }
 
 /// 在单进程管道上执行协议 2 优雅退出：发送 `op: "shutdown"` 并在 3 秒宽限期内等待 `ok` 与退出状态码；
@@ -634,20 +625,22 @@ impl MultiplexProc {
         }
 
         let tmp_dir = slot_cache_dir.join("tmp");
-        for dir in [&slot_data_dir, &slot_cache_dir, &tmp_dir, &spec.sdk_dir] {
-            std::fs::create_dir_all(dir).map_err(|err| {
-                PluginError::Broken(format!("创建目录 {} 失败：{err}", dir.display()))
+        let roots = [spec.base_data_dir.as_path(), spec.base_cache_dir.as_path()];
+        for dir in [&slot_data_dir, &slot_cache_dir, &tmp_dir] {
+            solen_sandbox::ensure_verified_dir(&roots, dir).map_err(|err| {
+                PluginError::Broken(format!("创建或核验槽目录 {} 失败：{err}", dir.display()))
             })?;
         }
+        std::fs::create_dir_all(&spec.sdk_dir).map_err(|err| {
+            PluginError::Broken(format!("创建目录 {} 失败：{err}", spec.sdk_dir.display()))
+        })?;
         let sdk_path = materialize_sdk(&spec.sdk_dir)?;
         let python = spec
             .runtimes
             .get(&RuntimeKind::Python)
             .expect("上方已核对 Python 运行时存在");
 
-        let mut command = clean_command(python);
-        #[cfg(unix)]
-        command.process_group(0);
+        let mut command = clean_spawn_spec(python);
         command
             .current_dir(&slot_data_dir)
             .env("TMPDIR", &tmp_dir)
@@ -664,16 +657,17 @@ impl MultiplexProc {
             command.arg(site_dir);
         }
         command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(StdioMode::Piped)
+            .stdout(StdioMode::Piped)
             .stderr(if suppress_stderr {
-                Stdio::null()
+                StdioMode::Null
             } else {
-                Stdio::piped()
+                StdioMode::Piped
             })
             .kill_on_drop(true);
 
         let mut effective_python = python.clone();
+        let mut sandbox_policy: Option<solen_sandbox::Policy> = None;
         if !spec
             .plugin
             .manifest
@@ -687,7 +681,7 @@ impl MultiplexProc {
             ] {
                 command.env_remove(name);
             }
-            if solen_sandbox::support().is_supported() {
+            if solen_sandbox::support_for_path(&slot_data_dir).is_supported() {
                 let policy = build_slot_sandbox_policy(
                     &spec.plugin,
                     &spec.runtimes,
@@ -698,12 +692,15 @@ impl MultiplexProc {
                     &slot_cache_dir,
                 )?;
                 effective_python = policy.effective_program(python);
-                solen_sandbox::apply(&mut command, &policy)
-                    .map_err(|err| PluginError::Broken(format!("配置插件沙盒失败：{err}")))?;
+                sandbox_policy = Some(policy);
             }
         }
 
-        let mut child = command.spawn().map_err(classify_spawn_error)?;
+        let mut child =
+            solen_sandbox::spawn(&command, sandbox_policy.as_ref()).map_err(|err| match err {
+                SpawnError::Sandbox(sbx) => PluginError::Broken(format!("配置插件沙盒失败：{sbx}")),
+                SpawnError::Process(io_err) => classify_spawn_error(io_err),
+            })?;
         let mut stdin = child.stdin.take().expect("stdin 已设为 piped");
         let mut stdout = BufReader::new(child.stdout.take().expect("stdout 已设为 piped"));
         let stderr = Arc::new(Mutex::new(String::new()));

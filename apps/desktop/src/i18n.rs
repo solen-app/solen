@@ -75,14 +75,30 @@ pub fn category(category: solen_app::Category) -> &'static str {
 }
 
 pub fn isolation(iso: solen_app::plugin::Isolation) -> String {
-    use solen_app::plugin::{Isolation, SandboxUnsupportedReason as Reason, UnisolatedReason};
+    use solen_app::plugin::{
+        Isolation, SandboxBackend as Backend, SandboxUnsupportedReason as Reason, UnisolatedReason,
+    };
     let reason = match iso {
         Isolation::Isolated(backend) => {
-            return tr_format!(
-                "隔离 · {backend}",
-                "隔離 · {backend}",
-                "Sandboxed · {backend}"
-            );
+            return match backend {
+                Backend::MacosSeatbelt => tr!(
+                    "隔离 · macOS Seatbelt",
+                    "隔離 · macOS Seatbelt",
+                    "Sandboxed · macOS Seatbelt"
+                )
+                .to_owned(),
+                Backend::LinuxLandlock { abi } => tr_format!(
+                    "隔离 · Linux Landlock ABI v{abi}",
+                    "隔離 · Linux Landlock ABI v{abi}",
+                    "Sandboxed · Linux Landlock ABI v{abi}"
+                ),
+                Backend::WindowsRestrictedToken => tr!(
+                    "隔离 · 受限令牌 + Job Object",
+                    "隔離 · 受限權杖 + Job Object",
+                    "Sandboxed · Restricted Token + Job Object"
+                )
+                .to_owned(),
+            };
         }
         Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission) => tr!(
             "需读取浏览器登录信息",
@@ -91,7 +107,7 @@ pub fn isolation(iso: solen_app::plugin::Isolation) -> String {
         )
         .to_owned(),
         Isolation::Unisolated(UnisolatedReason::Platform(reason)) => match reason {
-            Reason::Windows | Reason::OtherPlatform => tr!(
+            Reason::OtherPlatform => tr!(
                 "当前平台不支持插件隔离",
                 "目前平台不支援外掛隔離",
                 "unsupported on this platform"
@@ -116,6 +132,18 @@ pub fn isolation(iso: solen_app::plugin::Isolation) -> String {
             Reason::KernelDisabled => {
                 tr!("未启用 Landlock", "未啟用 Landlock", "Landlock disabled").to_owned()
             }
+            Reason::WindowsTokenUnavailable => tr!(
+                "当前环境不支持受限令牌",
+                "目前環境不支援受限權杖",
+                "restricted token unavailable"
+            )
+            .to_owned(),
+            Reason::FilesystemLacksAcls => tr!(
+                "数据磁盘不支持文件权限（需 NTFS）",
+                "資料磁碟不支援檔案權限（需 NTFS）",
+                "data drive lacks file permissions (NTFS required)"
+            )
+            .to_owned(),
         },
     };
     tr_format!(

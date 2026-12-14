@@ -734,7 +734,14 @@ impl Shared {
                 tokio::fs::create_dir_all(base.verified_dir)
                     .await
                     .map_err(|err| Stop::disk(base.verified_dir, &err))?;
+                if let Some(verified_root) = base.verified_dir.parent() {
+                    solen_plugin::restrict_path_to_current_user(verified_root)
+                        .map_err(|err| Stop::disk(verified_root, &err))?;
+                }
+                solen_plugin::restrict_path_to_current_user(base.verified_dir)
+                    .map_err(|err| Stop::disk(base.verified_dir, &err))?;
                 match promote_and_verify_staged_track(
+                    &runner,
                     &staging_file,
                     &verified_file,
                     lane.key.size,
@@ -747,7 +754,9 @@ impl Shared {
                         continue;
                     }
                     Err(_) => {
-                        let _ = tokio::fs::remove_file(&staging_file).await;
+                        if runner.verify_staging_file_parent(&staging_file).is_ok() {
+                            let _ = tokio::fs::remove_file(&staging_file).await;
+                        }
                         let _ = tokio::fs::remove_file(&verified_file).await;
                     }
                 }
@@ -965,7 +974,14 @@ impl Shared {
                 tokio::fs::create_dir_all(ctx.verified_dir)
                     .await
                     .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
+                if let Some(verified_root) = ctx.verified_dir.parent() {
+                    solen_plugin::restrict_path_to_current_user(verified_root)
+                        .map_err(|err| Stop::disk(verified_root, &err))?;
+                }
+                solen_plugin::restrict_path_to_current_user(ctx.verified_dir)
+                    .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
                 let verified_size = promote_and_verify_staged_track(
+                    ctx.runner,
                     &staging_file,
                     &verified_file,
                     lane.key.size,
@@ -1009,7 +1025,6 @@ impl Shared {
                             page_url: &ctx.request.url,
                             format,
                             runner: ctx.runner,
-                            work_dir: ctx.work_dir,
                             task_id: ctx.id,
                             account_id: ctx.account_id,
                             role: lane.role,
@@ -1372,12 +1387,16 @@ impl Shared {
 /// 当 `detach_open_fds` 为真（常驻 `multiplex` 模式）时，直接从该已核验句柄流式写出到全新宿主私有 inode `verified_file`
 /// 并删除原 inode，防止存活的常驻子进程利用未关闭的可写文件描述符或 `mmap` 在核验后篡改合并输入或用户最终输出文件。
 async fn promote_and_verify_staged_track(
+    runner: &solen_plugin::Runner,
     staging_file: &Path,
     verified_file: &Path,
     expected_size: Option<u64>,
     detach_open_fds: bool,
 ) -> Result<u64, String> {
     static VERIFY_STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    // 在以宿主权限执行 rename 移走暂存文件前，先核验从插件 cache_dir 到暂存父目录的每一级分量均无符号链接或 NTFS Junction。
+    runner.verify_staging_file_parent(staging_file)?;
 
     let parent = verified_file
         .parent()

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -10,8 +9,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use solen_sandbox::{Child, ChildStdin, ChildStdout, SpawnError, SpawnSpec, StdioMode};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -149,56 +148,27 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let dir_guard = self.shared_dir_guard.take();
-        let Some(child) = self.child.take() else {
+        let Some(mut child) = self.child.take() else {
             drop(dir_guard);
             return;
         };
-        let Some(pid) = child.id() else {
+        if child.id().is_none() {
             drop(dir_guard);
             return;
-        };
-        let mut child = child;
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             let handle = tokio::spawn(async move {
                 let _keep_dir = dir_guard;
-                let killed = tokio::process::Command::from(killer(pid)).status().await;
-                if !killed.is_ok_and(|status| status.success()) {
-                    let _signalled = child.start_kill();
-                }
-                let _exited = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+                child.terminate_tree(STOP_WAIT).await;
             });
             let mut dying = self.dying.lock().expect("dying 锁不会中毒");
             dying.retain(|task| !task.is_finished());
             dying.push(handle);
         } else {
-            let killed = killer(pid).status();
-            if !killed.is_ok_and(|status| status.success()) {
-                let _signalled = child.start_kill();
-            }
-            let _exited = child.wait();
+            child.terminate_tree_sync(STOP_WAIT);
             drop(dir_guard);
         }
     }
-}
-
-pub(crate) fn killer(pid: u32) -> std::process::Command {
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut cmd = std::process::Command::new("kill");
-        cmd.args(["-KILL", "--", &format!("-{pid}")]);
-        cmd
-    };
-    #[cfg(windows)]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt as _;
-        const NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = std::process::Command::new("taskkill");
-        cmd.args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(NO_WINDOW);
-        cmd
-    };
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    cmd
 }
 
 #[derive(Clone)]
@@ -295,9 +265,12 @@ impl Runner {
             .unwrap_or(SessionScope::Plugin)
     }
 
-    /// 该插件在当前机器上的子进程隔离状态。
+    /// 该插件在当前机器及配置的数据目录上的子进程隔离状态。
     pub fn isolation(&self) -> Isolation {
-        self.config.plugin.manifest.isolation()
+        self.config
+            .plugin
+            .manifest
+            .isolation_in(Some(&self.config.data_dir))
     }
 
     /// 返回指定业务请求（带可选 `account_id`）所属的常驻进程槽位键。
@@ -318,6 +291,33 @@ impl Runner {
         slot_cache_dir
             .join("staging")
             .join(format!("task-{task_id}"))
+    }
+
+    /// 在本插件受控缓存根下安全校验并创建暂存子目录（拒绝任何符号链接或 NTFS Junction 重解析点）。
+    pub fn prepare_staging_subdir(&self, subdir: &Path) -> Result<PathBuf, PluginError> {
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        solen_sandbox::ensure_verified_dir(&roots, subdir).map_err(|err| {
+            PluginError::Disk(format!(
+                "校验或创建暂存目录 {} 失败：{err}",
+                subdir.display()
+            ))
+        })
+    }
+
+    /// 核验插件暂存输出文件 `staging_file` 所在的父目录链（相对本插件 `cache_dir`）不含任何符号链接或重解析点。
+    pub fn verify_staging_file_parent(&self, staging_file: &Path) -> Result<(), String> {
+        let Some(parent) = staging_file.parent() else {
+            return Err(format!("暂存路径缺少父目录：{}", staging_file.display()));
+        };
+        solen_sandbox::verify_no_reparse_under(&self.config.cache_dir, parent).map_err(|err| {
+            format!(
+                "暂存目录包含非法符号链接或重解析点（{}）：{err}",
+                parent.display()
+            )
+        })
     }
 
     /// 等待给定 `task_id` 在此插件跨代际所有常驻子进程上的阻塞 I/O 完全收尾（或进程已退出）。
@@ -1286,10 +1286,13 @@ impl Runner {
             )));
         }
 
-        std::fs::create_dir_all(dir).map_err(|err| {
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        let abs_dir = solen_sandbox::ensure_verified_dir(&roots, dir).map_err(|err| {
             PluginError::Disk(format!("创建下载暂存目录 {} 失败：{err}", dir.display()))
         })?;
-        let abs_dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
 
         let mut payload = serde_json::json!({
             "op": "download",
@@ -1431,11 +1434,8 @@ impl Runner {
         work_dir: Option<&Path>,
         account_id: Option<&str>,
     ) -> HookSession {
-        let work_dir = work_dir.map(|dir| {
-            std::fs::canonicalize(dir)
-                .or_else(|_| std::path::absolute(dir))
-                .unwrap_or_else(|_| dir.to_path_buf())
-        });
+        let work_dir =
+            work_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
         let inner = Arc::new(HookSessionInner {
             runner: self.clone(),
             account_id: account_id.map(str::to_owned),
@@ -1891,17 +1891,32 @@ impl Runner {
             None
         };
 
-        let (sdk_path, tmp_dir) =
-            prepare_dirs_and_sdk_at(&proc_data_dir, &proc_cache_dir, &self.config.sdk_dir)?;
+        let (sdk_path, tmp_dir) = prepare_dirs_and_sdk_at(
+            &self.config.data_dir,
+            &self.config.cache_dir,
+            &proc_data_dir,
+            &proc_cache_dir,
+            &self.config.sdk_dir,
+        )?;
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        for extra in extra_rw_dirs {
+            solen_sandbox::ensure_verified_dir(&roots, extra).map_err(|err| {
+                PluginError::Broken(format!(
+                    "可写工作目录 {} 包含非法符号链接或重解析点：{err}",
+                    extra.display()
+                ))
+            })?;
+        }
         let python = self
             .config
             .runtimes
             .get(&RuntimeKind::Python)
             .expect("上方已核对 Python 运行时在列");
 
-        let mut command = clean_command(python);
-        #[cfg(unix)]
-        command.process_group(0);
+        let mut command = clean_spawn_spec(python);
         command
             .current_dir(&proc_data_dir)
             .env("TMPDIR", &tmp_dir)
@@ -1918,16 +1933,17 @@ impl Runner {
             command.arg(site_dir);
         }
         command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(StdioMode::Piped)
+            .stdout(StdioMode::Piped)
             .stderr(if suppress_stderr {
-                Stdio::null()
+                StdioMode::Null
             } else {
-                Stdio::piped()
+                StdioMode::Piped
             })
             .kill_on_drop(true);
 
         let mut effective_python = python.clone();
+        let mut sandbox_policy: Option<solen_sandbox::Policy> = None;
         if !self
             .config
             .plugin
@@ -1942,7 +1958,7 @@ impl Runner {
             ] {
                 command.env_remove(name);
             }
-            if solen_sandbox::support().is_supported() {
+            if solen_sandbox::support_for_path(&proc_data_dir).is_supported() {
                 let policy = self.build_sandbox_policy_at(
                     python,
                     &sdk_path,
@@ -1951,12 +1967,15 @@ impl Runner {
                     extra_rw_dirs,
                 )?;
                 effective_python = policy.effective_program(python);
-                solen_sandbox::apply(&mut command, &policy)
-                    .map_err(|err| PluginError::Broken(format!("配置插件沙盒失败：{err}")))?;
+                sandbox_policy = Some(policy);
             }
         }
 
-        let mut child = command.spawn().map_err(classify_spawn_error)?;
+        let mut child =
+            solen_sandbox::spawn(&command, sandbox_policy.as_ref()).map_err(|err| match err {
+                SpawnError::Sandbox(sbx) => PluginError::Broken(format!("配置插件沙盒失败：{sbx}")),
+                SpawnError::Process(io_err) => classify_spawn_error(io_err),
+            })?;
         let stdin = child.stdin.take().expect("stdin 已设为 piped");
         let stdout = BufReader::new(child.stdout.take().expect("stdout 已设为 piped"));
         let stderr = Arc::new(Mutex::new(String::new()));
@@ -2134,16 +2153,22 @@ impl Runner {
 }
 
 fn prepare_dirs_and_sdk_at(
+    root_data_dir: &Path,
+    root_cache_dir: &Path,
     data_dir: &Path,
     cache_dir: &Path,
     sdk_dir: &Path,
 ) -> Result<(PathBuf, PathBuf), PluginError> {
     let tmp_dir = cache_dir.join("tmp");
-    for dir in [data_dir, cache_dir, &tmp_dir, sdk_dir] {
-        std::fs::create_dir_all(dir).map_err(|error| {
-            PluginError::Broken(format!("创建目录 {} 失败：{error}", dir.display()))
+    let roots = [root_data_dir, root_cache_dir];
+    for dir in [data_dir, cache_dir, &tmp_dir] {
+        solen_sandbox::ensure_verified_dir(&roots, dir).map_err(|error| {
+            PluginError::Broken(format!("创建或核验目录 {} 失败：{error}", dir.display()))
         })?;
     }
+    std::fs::create_dir_all(sdk_dir).map_err(|error| {
+        PluginError::Broken(format!("创建目录 {} 失败：{error}", sdk_dir.display()))
+    })?;
     let sdk = materialize_sdk(sdk_dir)?;
     Ok((sdk, tmp_dir))
 }
@@ -2969,19 +2994,14 @@ pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
     Ok(target)
 }
 
-/// 构造干净的子进程命令：移除代理环境变量，Windows 下隐藏控制台窗口。
-pub fn clean_command(program: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(program);
+/// 构造干净的跨平台子进程启动描述：移除代理环境变量（进程树与无窗口属性由 [`solen_sandbox::spawn`] 统一施加）。
+pub fn clean_spawn_spec(program: &Path) -> SpawnSpec {
+    let mut spec = SpawnSpec::new(program);
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
-        command.env_remove(name);
-        command.env_remove(name.to_ascii_lowercase());
+        spec.env_remove(name);
+        spec.env_remove(name.to_ascii_lowercase());
     }
-    #[cfg(windows)]
-    {
-        const NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(NO_WINDOW);
-    }
-    command
+    spec
 }
 
 pub(crate) fn classify_spawn_error(error: std::io::Error) -> PluginError {
