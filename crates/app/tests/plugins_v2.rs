@@ -1744,12 +1744,16 @@ fn account_forbidden_rotation_relogin_resume_fd_isolation_and_hot_upgrade() {
     let hold_dl = Arc::new(AtomicBool::new(false));
     let dl_entered = Arc::new(tokio::sync::Notify::new());
     let dl_release = Arc::new(tokio::sync::Notify::new());
+    let entered_mids = Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::<String>::new(),
+    ));
 
     let base = {
         let body = payload_v1.clone();
         let hold = hold_dl.clone();
         let entered = dl_entered.clone();
         let release = dl_release.clone();
+        let mids = entered_mids.clone();
         rt.block_on(async move {
             let app = axum::Router::new()
                 .route(
@@ -1763,10 +1767,18 @@ fn account_forbidden_rotation_relogin_resume_fd_isolation_and_hot_upgrade() {
                     get({
                         let h = hold.clone();
                         let e = entered.clone();
-                        move || {
+                        let mids = mids.clone();
+                        move |uri: axum::http::Uri| {
                             let h = h.clone();
                             let e = e.clone();
+                            let mids = mids.clone();
                             async move {
+                                if let Some(mid) =
+                                    uri.query().and_then(|q| q.strip_prefix("mid="))
+                                    && !mid.is_empty()
+                                {
+                                    mids.lock().unwrap().insert(mid.to_owned());
+                                }
                                 e.notify_waiters();
                                 if h.load(Ordering::SeqCst) {
                                     "hold"
@@ -1990,7 +2002,7 @@ def on_download(ctx, req):
         ctx.check_cancelled()
         if not Path(ctx.data_dir).is_dir():
             fail("broken", "在途下载期间共享 data_dir 被脚底删除")
-        with urllib.request.urlopen(f"{{BASE}}/hold-state", timeout=5) as st:
+        with urllib.request.urlopen(f"{{BASE}}/hold-state?mid={{req.get('media_id', '')}}", timeout=5) as st:
             state = st.read().decode("utf-8").strip()
         if state == "go":
             break
@@ -2343,23 +2355,44 @@ if __name__ == "__main__":
 
     // 7. 已定稿 Web 任务停在 Waiting(Ask::AccountRequired) 时：discard 与卸载插件均须清理 offers 并广播 Event::Stage { stage: None }
     login_quick(&service, "vault-mux", "uid", "acc-4");
+    entered_mids.lock().unwrap().clear();
     hold_dl.store(true, Ordering::SeqCst);
-    let entered_d1 = dl_entered.notified();
     let tid_disc = rt
         .block_on(service.paste("https://vault.test/stage-disc.bin", &out_dir, 3055))
         .unwrap()[0]
         .as_ref()
         .unwrap()
         .id;
-    rt.block_on(entered_d1);
-    let entered_d2 = dl_entered.notified();
     let tid_uninst = rt
         .block_on(service.paste("https://vault.test/stage-uninst.bin", &out_dir, 3056))
         .unwrap()[0]
         .as_ref()
         .unwrap()
         .id;
-    rt.block_on(entered_d2);
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let notified = dl_entered.notified();
+                {
+                    let seen = entered_mids.lock().unwrap();
+                    if seen.contains("stage-disc") && seen.contains("stage-uninst") {
+                        break;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("两条下载任务均应在 15s 内定稿并进入挂起循环");
+    });
+    assert_eq!(
+        service.task(tid_disc).unwrap().plugin_account.as_deref(),
+        Some("acc-4")
+    );
+    assert_eq!(
+        service.task(tid_uninst).unwrap().plugin_account.as_deref(),
+        Some("acc-4")
+    );
     rt.block_on(service.logout_plugin_account("vault-mux", "acc-4"))
         .unwrap()
         .unwrap();
