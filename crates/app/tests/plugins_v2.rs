@@ -1953,6 +1953,34 @@ def on_resolve(_ctx, req):
     }}}}
 
 
+def _open_shared_leaked_fd(path: str) -> int:
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        generic_rw = 0x80000000 | 0x40000000
+        share_all = 0x00000001 | 0x00000002 | 0x00000004
+        create_always = 2
+        attr_normal = 0x80
+        invalid = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(path, generic_rw, share_all, None, create_always, attr_normal, None)
+        if handle is None or handle == invalid:
+            raise OSError(ctypes.get_last_error(), "CreateFileW failed")
+        return msvcrt.open_osfhandle(handle, os.O_RDWR)
+    return os.open(path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+
+
 @plugin.on("download")
 def on_download(ctx, req):
     import time
@@ -1971,7 +1999,7 @@ def on_download(ctx, req):
     with urllib.request.urlopen(f"{{BASE}}/blob.bin", timeout=15) as resp:
         data = resp.read()
     ctx.check_cancelled()
-    fd = os.open(str(dest), os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+    fd = _open_shared_leaked_fd(str(dest))
     os.write(fd, data)
     os.fsync(fd)
     # 故意不关闭 fd，保留在长驻子进程内存表中试图在 download ok 后做二次覆写

@@ -654,6 +654,7 @@ if __name__ == "__main__":
         ResolveOutput::Media(_)
     ));
     rt.block_on(runner_gen2.wait_idle());
+    rt.block_on(runner_gen2.stop_workers());
     rt.block_on(runner.stop_workers());
 }
 

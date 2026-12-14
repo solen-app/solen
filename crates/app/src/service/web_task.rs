@@ -1367,6 +1367,8 @@ async fn promote_and_verify_staged_track(
     expected_size: Option<u64>,
     detach_open_fds: bool,
 ) -> Result<u64, String> {
+    static VERIFY_STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
     let parent = verified_file
         .parent()
         .ok_or_else(|| format!("核验路径缺少父目录：{}", verified_file.display()))?;
@@ -1374,8 +1376,9 @@ async fn promote_and_verify_staged_track(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("核验文件名无效：{}", verified_file.display()))?;
-    let incoming = parent.join(format!(".incoming-{name}"));
-    let isolating = parent.join(format!(".isolating-{name}"));
+    let nonce = VERIFY_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let incoming = parent.join(format!(".incoming-{nonce}-{name}"));
+    let isolating = parent.join(format!(".isolating-{nonce}-{name}"));
     let _ = tokio::fs::remove_file(&incoming).await;
     tokio::fs::rename(staging_file, &incoming)
         .await
