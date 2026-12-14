@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "syn
 [dev-dependencies]
 # 测试的客户端，与 axum 用的同一版
 tokio-tungstenite = "0.29.0"
+zip.workspace = true
 
 [lints]
 workspace = true

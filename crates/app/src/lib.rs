@@ -11,6 +11,7 @@ mod crash;
 pub mod curl;
 mod data_dir;
 mod diagnosis;
+mod diagnostics;
 mod error;
 mod failure;
 mod file;
@@ -24,6 +25,7 @@ mod plugins;
 mod preference;
 mod proxy_probe;
 mod public_trackers;
+pub mod redact;
 mod service;
 mod settings;
 mod socks;
@@ -56,12 +58,16 @@ pub use checksum::{
 pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
+pub use diagnostics::{
+    BUILD_COMMIT, DiagnosticsContext, DiagnosticsReport, RendererSummary,
+    default_diagnostics_filename, is_excluded_path,
+};
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
 pub use failure::{Failure, FailureKind, is_expired_download, maybe_a_page};
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
 pub use naming::{file_name, task_title, title_of};
-pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes};
+pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes, fuzz_bencode};
 pub use page::{
     MIN_AUTO_ADOPT_FILE_BYTES, Page, PageEvent, PageHost, PagePace, PageSession, StreamMedia,
     Verdict,

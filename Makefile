@@ -97,11 +97,13 @@ acceptance_app: libtorrent_present
 # 模糊测试外面来的输入（fuzz/targets），每个目标跑 FUZZ_SECONDS 秒；崩溃的输入留在 fuzz/artifacts。不加 sanitizer：
 # 被测的是没有 unsafe 的 Rust，加了要用 nightly
 FUZZ_SECONDS ?= 60
+FUZZ_TARGETS := control intake curl special_link torrent
 fuzz: libtorrent_present
 	@cargo fuzz --version >/dev/null 2>&1 || { echo "缺少 cargo-fuzz，版本见 .github/workflows/check.yml"; exit 1; }
 	host=$$(rustc -vV | sed -n 's/^host: //p') && test -n "$$host" && \
-		cargo fuzz run --target "$$host" -s none --features targets control -- -max_total_time=$(FUZZ_SECONDS) && \
-		cargo fuzz run --target "$$host" -s none --features targets intake -- -max_total_time=$(FUZZ_SECONDS)
+		for target in $(FUZZ_TARGETS); do \
+			cargo fuzz run --target "$$host" -s none --features targets "$$target" -- -max_total_time=$(FUZZ_SECONDS) || exit 1; \
+		done
 
 # 任务存储与生命周期（app）、网盘的登录与接口（cloud）、插件协议、安装校验与进程管理（plugin）的行覆盖各不低于 80%
 rs_cov: libtorrent_present runtime_present

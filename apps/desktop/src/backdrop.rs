@@ -45,6 +45,41 @@ static RENDERER: OnceLock<Arc<Shared>> = OnceLock::new();
 /// 背景停了的原因已经报过。
 static TOLD: AtomicBool = AtomicBool::new(false);
 
+/// 渲染线程是否运行、降级或停用的结构化摘要（供诊断包写入 `environment.json`）。
+pub fn renderer_summary() -> solen_app::RendererSummary {
+    let Some(shared) = RENDERER.get() else {
+        return solen_app::RendererSummary {
+            status: "not-started".to_owned(),
+            software: false,
+            detail: None,
+        };
+    };
+    let state = shared.lock();
+    match &state.failed {
+        Some(Stopped {
+            reason,
+            software: true,
+        }) => solen_app::RendererSummary {
+            status: "software-fallback".to_owned(),
+            software: true,
+            detail: Some(reason.clone()),
+        },
+        Some(Stopped {
+            reason,
+            software: false,
+        }) => solen_app::RendererSummary {
+            status: "stopped".to_owned(),
+            software: false,
+            detail: Some(reason.clone()),
+        },
+        None => solen_app::RendererSummary {
+            status: "gpu".to_owned(),
+            software: false,
+            detail: None,
+        },
+    }
+}
+
 /// 窗口的动态背景：动画走到哪、送参数与取图。由主窗口的视图持有；释放时撤掉还没画的一帧。
 pub struct Backdrop {
     shared: Arc<Shared>,

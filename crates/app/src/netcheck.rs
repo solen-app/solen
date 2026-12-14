@@ -1086,6 +1086,12 @@ pub(crate) async fn has_public_ipv6() -> bool {
     )
 }
 
+/// 供模糊测试直接喂任意字节给 DHT bencode 解码器。
+#[doc(hidden)]
+pub fn fuzz_bencode(data: &[u8]) {
+    let _ = bencode::decode(data);
+}
+
 /// 只认 DHT 回应要用到的那点 bencode：整数、字节串、列表、字典。
 mod bencode {
     #[derive(Debug, PartialEq, Eq)]

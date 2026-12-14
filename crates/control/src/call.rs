@@ -62,6 +62,7 @@ pub enum Call {
     SetBatchItemOverride(SetBatchItemOverride),
     StartBatch(Id),
     BatchAct(BatchAct),
+    ExportDiagnostics(ExportDiagnostics),
     Info,
     Quit(Quit),
 }
@@ -117,6 +118,7 @@ impl Call {
             "batches.setItemOverride" => Call::SetBatchItemOverride(read(params)?),
             "batches.start" => Call::StartBatch(read(params)?),
             "batches.act" => Call::BatchAct(read(params)?),
+            "diagnostics.export" => Call::ExportDiagnostics(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
             method => return Err(Fault::unknown_method(method)),
@@ -715,4 +717,10 @@ pub enum BatchAction {
     ApplyCurl,
     DiscardFailedGroup,
     Discard,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportDiagnostics {
+    pub path: Option<PathBuf>,
 }

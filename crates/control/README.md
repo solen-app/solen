@@ -75,6 +75,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batches.setItemOverride` | `id`，`itemId`，`maxHeight?`（正整数、`null` 或 `"inherit"`），`audioOnly?`，`customName?` | `{ batch }`（仅限 `"previewing"` 阶段） |
 | `batches.start` | `id` | `{ batch }`（仅限 `"previewing"` 阶段）：按预览顺序将已勾选项连续排入队列并套用批次偏好与命名模板 |
 | `batches.act` | `id`，`action`，`failureKind?`（同 `status.reason`，如 `"network"` 或 `"status:403"`），`curl?` | `discard` 为 `{ leftovers }`，其余（`pause` / `resume` / `move-to-front` / `retry-failed` / `install-plugin` / `apply-curl` / `discard-failed-group`）为 `{ count }` |
+| `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 

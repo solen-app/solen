@@ -7522,6 +7522,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "winreg",
+ "zip",
 ]
 
 [[package]]
@@ -7555,15 +7556,18 @@ dependencies = [
  "solen-app",
  "tokio",
  "tokio-tungstenite",
+ "zip",
 ]
 
 [[package]]
 name = "solen-fuzz"
 version = "0.6.1"
 dependencies = [
+ "hs-m3u8-core",
  "libfuzzer-sys",
  "solen-app",
  "solen-control",
+ "solen-torrent",
 ]
 
 [[package]]

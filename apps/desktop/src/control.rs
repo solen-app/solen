@@ -15,15 +15,28 @@ use crate::tasks::{Departure, Quit, Tasks};
 /// 外部程序要退出应用：有任务在运行时也退出，与答复的一端。
 type QuitRequest = (bool, oneshot::Sender<Quitting>);
 
-/// 把退出的请求交给界面线程。
-struct Exit(mpsc::UnboundedSender<QuitRequest>);
+/// 把退出的请求交给界面线程，并向诊断包导出提供宿主运行信息。
+struct Exit {
+    quit: mpsc::UnboundedSender<QuitRequest>,
+    portable: bool,
+}
 
 impl Host for Exit {
     fn quit(&self, force: bool) -> oneshot::Receiver<Quitting> {
         let (reply, receiver) = oneshot::channel();
         // 应用已在退出、没人收时答复的一端随之释放，请求方得到错误
-        let _leaving = self.0.send((force, reply));
+        let _leaving = self.quit.send((force, reply));
         receiver
+    }
+
+    fn diagnostics_context(&self) -> solen_app::DiagnosticsContext {
+        solen_app::DiagnosticsContext {
+            portable: Some(self.portable),
+            managed_by: None,
+            renderer: Some(crate::backdrop::renderer_summary()),
+            home_dir: dirs::home_dir(),
+            extra_logs: Vec::new(),
+        }
     }
 }
 
@@ -55,7 +68,13 @@ impl Global for Installed {}
 impl Control {
     /// 照 `port`（启动参数给的，0 为由系统分配）或设置开，并留到应用退出；`file` 为告诉外部程序怎么连的文件。没能开成时
     /// 提示原因，可在设置里再开。
-    pub fn install(tasks: Entity<Tasks>, file: PathBuf, port: Option<u16>, cx: &mut App) {
+    pub fn install(
+        tasks: Entity<Tasks>,
+        file: PathBuf,
+        port: Option<u16>,
+        portable: bool,
+        cx: &mut App,
+    ) {
         let control = cx.new(|cx| {
             let (sender, mut requests) = mpsc::unbounded_channel::<QuitRequest>();
             let quitting = cx.spawn(async move |this, cx| {
@@ -76,7 +95,10 @@ impl Control {
             });
             Control {
                 tasks,
-                host: Arc::new(Exit(sender)),
+                host: Arc::new(Exit {
+                    quit: sender,
+                    portable,
+                }),
                 file,
                 running: None,
                 by_argument: port.is_some(),

@@ -119,7 +119,7 @@ fn prune_old_logs(dir: &Path, keep: usize) {
     }
 }
 
-/// 生成崩溃报告文本，并对 `message` 做基础敏感信息脱敏。
+/// 生成崩溃报告文本，并对 `message` 做全向量敏感信息脱敏。
 fn format_crash_report(
     unix_secs: u64,
     pid: u32,
@@ -130,7 +130,8 @@ fn format_crash_report(
     backtrace: &str,
 ) -> String {
     let timestamp = format_utc(unix_secs);
-    let safe_message = redact_sensitive(message);
+    let safe_message = crate::redact::redact_text(message);
+    let safe_backtrace = crate::redact::redact_text(backtrace);
     format!(
         "Solen Crash Report\n\
          time: {timestamp} (unix: {unix_secs})\n\
@@ -141,14 +142,14 @@ fn format_crash_report(
          location: {location}\n\
          message: {safe_message}\n\n\
          backtrace:\n\
-         {backtrace}\n",
+         {safe_backtrace}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
     )
 }
 
 /// 将 Unix 秒格式化为 `YYYY-MM-DDTHH:MM:SSZ`（UTC），不引入外部日期库。
-fn format_utc(unix_secs: u64) -> String {
+pub(crate) fn format_utc(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
     let hour = secs_of_day / 3_600;
@@ -159,7 +160,7 @@ fn format_utc(unix_secs: u64) -> String {
 }
 
 /// Howard Hinnant 算法：自 1970-01-01 起的天数转公历年月日。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -171,103 +172,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m as u32, d as u32)
-}
-
-/// 对崩溃消息中可能出现的 URL 凭据与常见认证头/查询参数做基础脱敏。
-fn redact_sensitive(input: &str) -> String {
-    let mut out = redact_url_userinfo(input);
-    for key in [
-        "authorization:",
-        "proxy-authorization:",
-        "cookie:",
-        "set-cookie:",
-    ] {
-        out = redact_header_value(&out, key);
-    }
-    for key in [
-        "token=",
-        "access_token=",
-        "refresh_token=",
-        "password=",
-        "passwd=",
-        "secret=",
-        "api_key=",
-        "apikey=",
-    ] {
-        out = redact_param_value(&out, key);
-    }
-    out
-}
-
-/// 遮盖形如 `scheme://user:pass@host` 中的 userinfo。
-fn redact_url_userinfo(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find("://") {
-        let after_scheme = pos + 3;
-        out.push_str(&rest[..after_scheme]);
-        rest = &rest[after_scheme..];
-        let authority_end = rest
-            .find(['/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', ')', ']'])
-            .unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if let Some(at) = authority.rfind('@') {
-            out.push_str("<redacted>@");
-            out.push_str(&authority[at + 1..]);
-        } else {
-            out.push_str(authority);
-        }
-        rest = &rest[authority_end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-/// 遮盖 `<header>: <value>` 到行尾（大小写不敏感）。
-fn redact_header_value(input: &str, needle_lower: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while let Some(rel) = lower[cursor..].find(needle_lower) {
-        let start = cursor + rel;
-        let key_end = start + needle_lower.len();
-        out.push_str(&input[cursor..key_end]);
-        let value_end = input[key_end..]
-            .find(['\r', '\n'])
-            .map_or(input.len(), |offset| key_end + offset);
-        out.push_str(" <redacted>");
-        cursor = value_end;
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-/// 遮盖 `<key>=<value>` 直到分隔符（大小写不敏感）。
-fn redact_param_value(input: &str, needle_lower: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while let Some(rel) = lower[cursor..].find(needle_lower) {
-        let start = cursor + rel;
-        // 避免误伤长词中间的子串：前面不能是字母数字或下划线
-        let boundary = start == 0
-            || !input.as_bytes()[start - 1].is_ascii_alphanumeric()
-                && input.as_bytes()[start - 1] != b'_';
-        let key_end = start + needle_lower.len();
-        if !boundary {
-            out.push_str(&input[cursor..key_end]);
-            cursor = key_end;
-            continue;
-        }
-        out.push_str(&input[cursor..key_end]);
-        let value_end = input[key_end..]
-            .find(['&', ';', ' ', '\t', '\r', '\n', '"', '\'', ',', ')', ']'])
-            .map_or(input.len(), |offset| key_end + offset);
-        out.push_str("<redacted>");
-        cursor = value_end;
-    }
-    out.push_str(&input[cursor..]);
-    out
 }
 
 #[cfg(test)]
@@ -287,7 +191,7 @@ mod tests {
                    Authorization: Bearer super-secret-jwt\n\
                    Cookie: sid=xyz; a=1\n\
                    not_token=keep_me password=hunter2";
-        let safe = redact_sensitive(raw);
+        let safe = crate::redact::redact_text(raw);
         assert!(!safe.contains("alice:s3cret"), "{safe}");
         assert!(
             safe.contains("http://<redacted>@127.0.0.1:7890/path"),

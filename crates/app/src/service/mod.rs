@@ -239,13 +239,24 @@ pub type Events = mpsc::UnboundedReceiver<Event>;
 
 /// 事件的发送端：每个订阅方各有一条无界队列、各收到一份，先后一致；接收端已丢弃的订阅方随下一次发送去掉。
 #[derive(Clone, Default)]
-pub(crate) struct Outbox(Arc<Mutex<Vec<mpsc::UnboundedSender<Event>>>>);
+pub(crate) struct Outbox {
+    subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<Event>>>>,
+    app_log: Arc<Mutex<crate::diagnostics::AppLog>>,
+}
 
 impl Outbox {
     fn subscribe(&self) -> Events {
         let (sender, receiver) = mpsc::unbounded_channel();
-        lock(&self.0).push(sender);
+        lock(&self.subscribers).push(sender);
         receiver
+    }
+
+    fn record_log(&self, category: &str, message: &str) {
+        lock(&self.app_log).push(category, message);
+    }
+
+    fn snapshot_logs(&self) -> Vec<String> {
+        lock(&self.app_log).snapshot()
     }
 
     fn report_unused(&self, id: TaskId, report: &hs_m3u8_core::remux::MediaReport) {
@@ -293,7 +304,73 @@ impl Outbox {
     }
 
     fn send(&self, event: Event) {
-        lock(&self.0).retain(|subscriber| subscriber.send(event.clone()).is_ok());
+        record_event_log(&self.app_log, &event);
+        lock(&self.subscribers).retain(|subscriber| subscriber.send(event.clone()).is_ok());
+    }
+}
+
+/// 将关键非敏感运行事件摘要写入进程内诊断日志（写入前即全量脱敏，绝不记录请求头、账号原文或插件登录视图）。
+fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
+    match event {
+        Event::Ended {
+            id,
+            status: Status::Failed(failure),
+            unsaved,
+            ..
+        } => {
+            let unsaved_note = unsaved
+                .as_deref()
+                .map(|u| format!(" (unsaved: {u})"))
+                .unwrap_or_default();
+            lock(log).push(
+                "task.failed",
+                &format!(
+                    "task={} kind={} message={}{unsaved_note}",
+                    id.0,
+                    failure.kind.code(),
+                    failure.message
+                ),
+            );
+        }
+        Event::Ended {
+            id,
+            status: Status::Done,
+            ..
+        } => {
+            lock(log).push("task.done", &format!("task={}", id.0));
+        }
+        Event::MediaWarning { id, text } => {
+            lock(log).push("media.warn", &format!("task={} {text}", id.0));
+        }
+        Event::Orphaned { paths, reason } => {
+            lock(log).push(
+                "fs.orphan",
+                &format!("count={} reason={reason}", paths.len()),
+            );
+        }
+        Event::SeedingEnded {
+            id,
+            end: SeedEnd::Failed(reason),
+            ..
+        } => {
+            lock(log).push("bt.seed", &format!("task={} failed={reason}", id.0));
+        }
+        Event::Plugin { id } => {
+            lock(log).push("plugin", &format!("changed id={id}"));
+        }
+        Event::ChecksumFailed { id, reason } => {
+            lock(log).push("checksum", &format!("task={} failed={reason}", id.0));
+        }
+        Event::SpeedLimitUnavailable { reason } => {
+            lock(log).push("speed-limit", &format!("unavailable={reason}"));
+        }
+        Event::BrowserHandoffFailed { browser, reason } => {
+            lock(log).push(
+                "browser",
+                &format!("handoff-failed browser={} reason={reason}", browser.code()),
+            );
+        }
+        _ => {}
     }
 }
 
@@ -726,6 +803,16 @@ impl Service {
             Engine::new(max_requests)
         };
         let events = Outbox::default();
+        events.record_log(
+            "service",
+            &format!(
+                "started solen={} commit={} platform={}/{}",
+                env!("CARGO_PKG_VERSION"),
+                crate::diagnostics::BUILD_COMMIT,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
         let receiver = events.subscribe();
         let plugins = plugins::Plugins::new(
             plugins,
@@ -1828,6 +1915,69 @@ impl Handle {
             });
             result
         })
+    }
+
+    /// 向进程内诊断日志缓冲区追加一条运行日志（写入前立即做全向量脱敏）。
+    pub fn record_diagnostic_log(&self, category: &str, message: &str) {
+        self.shared.events.record_log(category, message);
+    }
+
+    /// 导出脱敏后的诊断包（`.zip` 归档）至 `dest`。
+    ///
+    /// 锁序严格分离：分步独立拍内存与存储快照，持锁期间不做任何磁盘压缩或目录扫描；
+    /// 物理路径层统一排除 `<plugins_root>/installed/*/data/**`、`cache/**`、`verified/**`、
+    /// `<plugins_root>/staging/**` 及原始数据库与控制文件。
+    pub fn export_diagnostics(
+        &self,
+        dest: &Path,
+        context: crate::DiagnosticsContext,
+    ) -> Result<crate::DiagnosticsReport, Error> {
+        let (data_root, settings, pikpak_configured, tasks, batches) = {
+            let mut store = lock(&self.shared.store);
+            let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
+            let tx = store.transaction()?;
+            let settings = store::settings(&tx)?;
+            let pikpak_configured = store::pikpak_account(&tx)?.is_some();
+            let tasks = store::list(&tx)?;
+            let batches = crate::batch_store::list_batches(&tx)?;
+            (data_root, settings, pikpak_configured, tasks, batches)
+        };
+        let plugins = self.plugins();
+        let plugin_repos = self.plugin_repos();
+        let plugin_sites = self.plugin_sites();
+        let plugins_root = self.shared.plugins.home_root().to_path_buf();
+        let data_root = data_root.or_else(|| plugins_root.parent().map(Path::to_path_buf));
+        let incognito_tasks: HashSet<TaskId> = lock(&self.shared.ephemeral_headers)
+            .keys()
+            .copied()
+            .collect();
+        let memory_logs = self.shared.events.snapshot_logs();
+
+        let snapshot = crate::diagnostics::ExportSnapshot {
+            data_root,
+            plugins_root,
+            settings,
+            pikpak_configured,
+            plugins,
+            plugin_repos,
+            plugin_sites,
+            tasks,
+            incognito_tasks,
+            batches,
+            memory_logs,
+        };
+        let report = crate::diagnostics::write_bundle(dest, snapshot, context)?;
+        self.shared.events.record_log(
+            "diagnostics",
+            &format!(
+                "exported entries={} crash_logs={} failed_tasks={} bytes={}",
+                report.entries.len(),
+                report.crash_logs,
+                report.failed_tasks,
+                report.bytes
+            ),
+        );
+        Ok(report)
     }
 }
 

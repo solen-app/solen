@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "r
 tokio-util.workspace = true
 url.workspace = true
 # 解开插件包（插件仓库打的 zip 用 Deflate 压缩）：只要读与 Deflate，flate2 用纯 Rust 的 zlib-rs
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

@@ -147,6 +147,12 @@ pub struct SettingsView {
     notices_error: Option<String>,
     /// 数据目录打不开的原因
     data_dir_error: Option<String>,
+    /// 诊断包是否正在后台导出
+    diagnostics_busy: bool,
+    /// 最近一次导出的诊断包摘要
+    diagnostics_exported: Option<solen_app::DiagnosticsReport>,
+    /// 最近一次导出诊断包失败的原因
+    diagnostics_error: Option<String>,
     updates: Entity<Updates>,
     /// 「自动检查更新」最近一次没存进去的原因
     updates_error: Option<String>,
@@ -335,6 +341,9 @@ impl SettingsView {
             seeding_error: None,
             notices_error: None,
             data_dir_error: None,
+            diagnostics_busy: false,
+            diagnostics_exported: None,
+            diagnostics_error: None,
             updates,
             updates_error: None,
             _system: system,
@@ -468,6 +477,7 @@ impl Render for SettingsView {
             Section::About => vec![
                 self.render_updates(cx),
                 self.render_data_dir(cx),
+                self.render_diagnostics(cx),
                 self.render_about(cx),
             ],
         };

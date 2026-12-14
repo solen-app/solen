@@ -605,6 +605,33 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             )
         }
         Call::BatchAct(act) => batch_act(handle, act)?,
+        Call::ExportDiagnostics(call::ExportDiagnostics { path }) => {
+            let dest = match path {
+                Some(path) => path,
+                None => default_or_folder(context, None)?
+                    .join(solen_app::default_diagnostics_filename()),
+            };
+            let handle = handle.clone();
+            let diag_ctx = context.host.diagnostics_context();
+            let task =
+                tokio::task::spawn_blocking(move || handle.export_diagnostics(&dest, diag_ctx));
+            Done::Later(
+                async move {
+                    match task.await {
+                        Ok(Ok(report)) => Ok(json!({
+                            "path": report.path,
+                            "bytes": report.bytes,
+                            "entries": report.entries,
+                            "crashLogs": report.crash_logs,
+                            "failedTasks": report.failed_tasks,
+                        })),
+                        Ok(Err(error)) => Err(Fault::from(error)),
+                        Err(error) => Err(Fault::internal(error.to_string())),
+                    }
+                }
+                .boxed(),
+            )
+        }
         Call::Info => Done::Now(json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
