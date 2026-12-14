@@ -2313,5 +2313,81 @@ if __name__ == "__main__":
         Status::Done
     );
 
+    // 7. 已定稿 Web 任务停在 Waiting(Ask::AccountRequired) 时：discard 与卸载插件均须清理 offers 并广播 Event::Stage { stage: None }
+    login_quick(&service, "vault-mux", "uid", "acc-4");
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_d1 = dl_entered.notified();
+    let tid_disc = rt
+        .block_on(service.paste("https://vault.test/stage-disc.bin", &out_dir, 3055))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_d1);
+    let entered_d2 = dl_entered.notified();
+    let tid_uninst = rt
+        .block_on(service.paste("https://vault.test/stage-uninst.bin", &out_dir, 3056))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_d2);
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-4"))
+        .unwrap()
+        .unwrap();
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert!(service.stage(tid_disc).unwrap().is_some());
+    assert!(service.stage(tid_uninst).unwrap().is_some());
+
+    while events.try_recv().is_ok() {}
+    rt.block_on(service.discard(tid_disc)).unwrap().unwrap();
+    let mut saw_disc_stage_cleared = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, Event::Stage { id, stage: None } if id == tid_disc) {
+            saw_disc_stage_cleared = true;
+        }
+    }
+    assert!(
+        saw_disc_stage_cleared,
+        "放弃停在 AccountRequired 的已定稿任务时必须广播 Event::Stage {{ stage: None }}"
+    );
+
+    while events.try_recv().is_ok() {}
+    service.uninstall_plugin("vault-mux").unwrap();
+    let saw_uninst_stage_cleared = rt.block_on(async {
+        let mut saw_stage_none = false;
+        let mut saw_failed = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(saw_stage_none && saw_failed) {
+                match events.recv().await.unwrap() {
+                    Event::Stage { id, stage: None } if id == tid_uninst => {
+                        saw_stage_none = true;
+                    }
+                    Event::Ended {
+                        id,
+                        status: Status::Failed(_),
+                        ..
+                    } if id == tid_uninst => {
+                        saw_failed = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("卸载插件应在 10s 内使等待账号的任务转 Failed 并清空 Stage");
+        saw_stage_none
+    });
+    assert!(
+        saw_uninst_stage_cleared,
+        "卸载插件使 AccountRequired 任务转 Failed 时必须广播 Event::Stage {{ stage: None }}"
+    );
+    assert_eq!(
+        service.stage(tid_uninst).unwrap(),
+        None,
+        "卸载插件使 AccountRequired 任务转 Failed 后不得残留 Stage"
+    );
+
     service.close().unwrap();
 }

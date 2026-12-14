@@ -1787,7 +1787,9 @@ impl Shared {
             if lock(&self.running).contains_key(&id) || lock(&self.discarding).contains(&id) {
                 continue;
             }
-            lock(&self.offers).remove(&id);
+            if lock(&self.offers).remove(&id).is_some() {
+                self.events.send(Event::Stage { id, stage: None });
+            }
             let ending = Ending::of(Status::Failed(Failure {
                 kind: FailureKind::Plugin,
                 message: format!("插件 {plugin_id} 已卸载"),

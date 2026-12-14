@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import concurrent.futures
 import contextlib
 import email.parser
@@ -665,51 +666,56 @@ class _DaemonWorkerPool:
 
     def __init__(self, max_workers: int) -> None:
         self._max_workers = max(1, max_workers)
-        self._queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
-        self._lock = threading.Lock()
+        self._tasks: collections.deque[Callable[[], None]] = collections.deque()
+        self._cond = threading.Condition(threading.Lock())
         self._spawned = 0
-        self._idle = 0
+        self._busy = 0
         self._closed = False
 
     def submit(self, task: Callable[[], None]) -> None:
         should_spawn = False
-        with self._lock:
+        with self._cond:
             if self._closed:
                 return
-            self._queue.put(task)
-            if self._idle == 0 and self._spawned < self._max_workers:
+            self._tasks.append(task)
+            available = self._spawned - self._busy
+            if len(self._tasks) > available and self._spawned < self._max_workers:
                 self._spawned += 1
                 should_spawn = True
+            else:
+                self._cond.notify()
         if should_spawn:
-            threading.Thread(target=self._worker_loop, daemon=True).start()
+            try:
+                threading.Thread(target=self._worker_loop, daemon=True).start()
+            except BaseException:
+                with self._cond:
+                    self._spawned = max(0, self._spawned - 1)
+                    self._cond.notify()
+                raise
 
     def _worker_loop(self) -> None:
         while True:
-            with self._lock:
+            with self._cond:
+                while not self._tasks and not self._closed:
+                    self._cond.wait()
                 if self._closed:
                     return
-                self._idle += 1
-            item = self._queue.get()
-            with self._lock:
-                self._idle = max(0, self._idle - 1)
-            if item is None:
-                return
-            with contextlib.suppress(Exception):
-                item()
+                item = self._tasks.popleft()
+                self._busy += 1
+            try:
+                with contextlib.suppress(Exception):
+                    item()
+            finally:
+                with self._cond:
+                    self._busy = max(0, self._busy - 1)
 
     def shutdown(self) -> None:
-        with self._lock:
+        with self._cond:
             if self._closed:
                 return
             self._closed = True
-            spawned = self._spawned
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        for _ in range(spawned):
-            self._queue.put(None)
+            self._tasks.clear()
+            self._cond.notify_all()
 
 
 @dataclass

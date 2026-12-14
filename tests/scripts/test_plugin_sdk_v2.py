@@ -452,6 +452,82 @@ if __name__ == "__main__":
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=2.0)
+        proc.stdin.close()
+        proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
+def test_multiplex_worker_pool_scales_under_back_to_back_burst_after_idle(tmp_path: Path) -> None:
+    warmup_req_id = 11
+    burst_ids = (12, 13, 14)
+    shutdown_id = 99
+    script = tmp_path / "burst_plugin.py"
+    script.write_text(
+        """from collections.abc import Mapping
+import threading
+import solen_plugin
+
+plugin = solen_plugin.Plugin("burst-v2", "1.0.0", protocol=2)
+barrier = threading.Barrier(3, timeout=3.0)
+
+@plugin.on("resolve")
+def on_resolve(_ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+    url = str(req["url"])
+    if url.endswith("/warmup"):
+        return {"redirect": {"url": url}}
+    barrier.wait()
+    return {"redirect": {"url": url}}
+
+if __name__ == "__main__":
+    plugin.run()
+""",
+        encoding="utf-8",
+    )
+    sdk_dir = str(Path(solen_plugin.__file__).resolve().parent)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = sdk_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "serve"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    try:
+        _send(proc.stdin, {"id": 0, "op": "hello", "protocol": 2, "session": {"mode": "multiplex", "scope": "plugin"}})
+        assert "ok" in _recv(proc.stdout)
+
+        # 先跑完 1 次热身请求，使首个守护工作线程进入空闲等待态
+        _send(proc.stdin, {"id": warmup_req_id, "op": "resolve", "url": "https://burst.test/warmup"})
+        assert "ok" in _recv(proc.stdout)
+
+        # 单次写入背靠背连续下发 3 条必须在 Barrier(3) 同时汇合的请求：线程池必须立即扩容至 3 个并发工作线程
+        burst_payload = "".join(
+            json.dumps({"id": rid, "op": "resolve", "url": f"https://burst.test/{rid}"}) + "\n" for rid in burst_ids
+        )
+        proc.stdin.write(burst_payload)
+        proc.stdin.flush()
+
+        seen: set[int] = set()
+        while len(seen) < len(burst_ids):
+            frame = _recv(proc.stdout)
+            assert "ok" in frame, f"背靠背突发请求未并发扩容导致 Barrier 超时失败: {frame}"
+            seen.add(int(cast("int", frame["id"])))
+        assert seen == set(burst_ids)
+
+        _send(proc.stdin, {"id": shutdown_id, "op": "shutdown"})
+        assert _recv(proc.stdout) == {"id": shutdown_id, "ok": {}}
+        assert proc.wait(timeout=3.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
         proc.stdin.close()
         proc.stdout.close()
         if proc.stderr is not None:

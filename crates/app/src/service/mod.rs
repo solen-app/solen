@@ -1967,10 +1967,20 @@ async fn run_discard(
         return Ok(Vec::new());
     }
     // 先记为放弃没做完：之后被打断、超时或删不掉记录，任务都停在这个状态，不能继续，只能再放弃
-    let task = shared.change(|tx| {
-        store::set_status(tx, id, &Status::DiscardUnfinished)?;
-        store::get(tx, id)?.ok_or(Error::NotFound(id))
-    })?;
+    let task = {
+        let mut store = lock(&shared.store);
+        let task = shared.write_in(&mut store, |tx| {
+            store::set_status(tx, id, &Status::DiscardUnfinished)?;
+            store::get(tx, id)?.ok_or(Error::NotFound(id))
+        })?;
+        if lock(&shared.offers).remove(&id).is_some() {
+            shared.events.send(Event::Stage { id, stage: None });
+        }
+        shared.events.send(Event::Changed {
+            task: Box::new(task.clone()),
+        });
+        task
+    };
     if task.spec.web().is_some() {
         shared.discard_web(&task).await?;
         return shared
@@ -2153,6 +2163,7 @@ impl Shared {
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
         lock(&self.browsing_pages).remove(&id);
+        lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
         if let Some(batch_id) = effects.removed_batch {
             self.events.send(Event::BatchRemoved { id: batch_id });
