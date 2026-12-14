@@ -7,7 +7,7 @@
 //!
 //! 直播录制不受总限速约束但计入总速度；分配器先从总限速扣除在录直播的估算码率，再将剩余预算按实际吞吐分配给活跃的非直播通道。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,11 @@ const IDLE_PROBE_BPS: u64 = 64 * 1024;
 pub(super) struct SpeedManager {
     /// 全部插件 `download` 共用的全局限速器。
     plugin_global: Arc<SpeedLimit>,
-    /// 活跃中的插件 `download` 个数。
+    /// 协议 2 `multiplex` 常驻进程通过进度帧上报的累计下载字节数。
+    multiplex_bytes: AtomicU64,
+    /// 当前活跃中的协议 2 `multiplex` 下载任务：`task_id -> (plugin_id, 单任务限速)`。
+    multiplex_tasks: Mutex<HashMap<TaskId, (String, Option<NonZeroU64>)>>,
+    /// 活跃中的插件 `download` 个数（含协议 1 中转与协议 2 `multiplex`）。
     plugin_active: AtomicUsize,
     /// 活跃中的走自有引擎（`Route::Own`）的网页视频下载个数。
     core_web_active: AtomicUsize,
@@ -49,6 +53,8 @@ impl SpeedManager {
     pub(super) fn new() -> Self {
         Self {
             plugin_global: SpeedLimit::new(None),
+            multiplex_bytes: AtomicU64::new(0),
+            multiplex_tasks: Mutex::new(HashMap::new()),
             plugin_active: AtomicUsize::new(0),
             core_web_active: AtomicUsize::new(0),
             core_bytes: AtomicU64::new(0),
@@ -147,7 +153,61 @@ impl SpeedManager {
     }
 
     pub(super) fn plugin_transferred(&self) -> u64 {
-        self.plugin_global.transferred()
+        self.plugin_global
+            .transferred()
+            .saturating_add(self.multiplex_bytes.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn record_multiplex_plugin_bytes(&self, delta: u64) {
+        if delta > 0 {
+            self.multiplex_bytes.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn enter_multiplex_plugin(
+        self: &Arc<Self>,
+        id: TaskId,
+        plugin_id: String,
+        limit: Option<NonZeroU64>,
+    ) -> MultiplexPluginGuard {
+        lock(&self.multiplex_tasks).insert(id, (plugin_id, limit));
+        self.plugin_active.fetch_add(1, Ordering::Relaxed);
+        self.notify();
+        MultiplexPluginGuard {
+            id,
+            manager: self.clone(),
+        }
+    }
+
+    /// 更新活跃 `multiplex` 下载任务的单任务限速，返回 `(plugin_id, 该插件当前全部在途任务的限速快照)` 供推送 `op: "control"`。
+    pub(super) fn update_multiplex_task_limit(
+        &self,
+        id: TaskId,
+        limit: Option<NonZeroU64>,
+    ) -> Option<(String, BTreeMap<i64, Option<u64>>)> {
+        let mut tasks = lock(&self.multiplex_tasks);
+        let (plugin_id, slot) = tasks.get_mut(&id)?;
+        *slot = limit;
+        let plugin = plugin_id.clone();
+        let snapshot = tasks
+            .iter()
+            .filter(|(_, (pid, _))| pid == &plugin)
+            .map(|(tid, (_, lim))| (tid.0, lim.map(NonZeroU64::get)))
+            .collect();
+        Some((plugin, snapshot))
+    }
+
+    /// 返回当前有活跃 `multiplex` 下载任务的各插件及其并发任务数，以及无状态中转活跃下载数。
+    pub(super) fn active_plugin_breakdown(&self) -> (HashMap<String, usize>, usize) {
+        let tasks = lock(&self.multiplex_tasks);
+        let mut by_plugin: HashMap<String, usize> = HashMap::new();
+        for (pid, _) in tasks.values() {
+            *by_plugin.entry(pid.clone()).or_insert(0) += 1;
+        }
+        let multiplex_total = tasks.len();
+        let total = self.plugin_active.load(Ordering::Relaxed);
+        let relay_count = total.saturating_sub(multiplex_total);
+        (by_plugin, relay_count)
     }
 
     pub(super) fn plugin_active(&self) -> bool {
@@ -226,6 +286,20 @@ pub(super) struct CoreWebGuard {
 impl Drop for CoreWebGuard {
     fn drop(&mut self) {
         self.manager.core_web_active.fetch_sub(1, Ordering::Relaxed);
+        self.manager.notify();
+    }
+}
+
+/// 协议 2 `multiplex` 插件 `download` 的活跃计数守卫，释放时自动移除任务记录并唤醒分配器。
+pub(super) struct MultiplexPluginGuard {
+    id: TaskId,
+    manager: Arc<SpeedManager>,
+}
+
+impl Drop for MultiplexPluginGuard {
+    fn drop(&mut self) {
+        lock(&self.manager.multiplex_tasks).remove(&self.id);
+        self.manager.plugin_active.fetch_sub(1, Ordering::Relaxed);
         self.manager.notify();
     }
 }

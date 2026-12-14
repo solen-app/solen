@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::manifest::{ManifestError, PROTOCOL_VERSION, RuntimeKind};
+use crate::manifest::{ManifestError, PROTOCOL_V2, PROTOCOL_VERSION, RuntimeKind, UI_PROTOCOL_V1};
 
 /// `min_solen_version` 字段、三语清单与协议 2 等能力引入的最低 Solen 版本。
 pub const MIN_CAPABILITY_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 7, 0);
@@ -108,7 +108,7 @@ pub struct HostCompat {
     pub solen_version: SolenVersion,
     /// 支持的插件通信协议版本列表。
     pub protocols: Vec<u32>,
-    /// 支持的可选界面协议版本列表（当前为空，协议 2 界面渲染器接入后填入）。
+    /// 支持的可选界面协议版本列表。
     pub ui_versions: Vec<u32>,
     /// 宿主认识并可提供的运行时集合。
     pub runtimes: BTreeSet<RuntimeKind>,
@@ -119,8 +119,8 @@ impl HostCompat {
     pub fn current() -> Self {
         Self {
             solen_version: SolenVersion::host_default(),
-            protocols: vec![PROTOCOL_VERSION],
-            ui_versions: Vec::new(),
+            protocols: vec![PROTOCOL_VERSION, PROTOCOL_V2],
+            ui_versions: vec![UI_PROTOCOL_V1],
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
         }
     }

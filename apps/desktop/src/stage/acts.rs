@@ -26,6 +26,10 @@ pub enum Act {
         id: String,
         settings: bool,
     },
+    /// 在任务舞台内打开协议 2 插件的原生登录会话（稿 `L4`）
+    PluginLogin {
+        plugin: String,
+    },
     /// 从选流打开网页，由用户在里面找
     OpenPage,
     /// 再打开用户收起了的网页

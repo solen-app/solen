@@ -17,6 +17,7 @@ mod headers;
 mod main_window;
 mod native_messaging;
 mod pages;
+mod plugin_ui;
 mod plugins;
 mod rate;
 mod route;

@@ -99,6 +99,49 @@ fn collect_pasted(lines: Vec<Result<Task, Rejected>>) -> Pasted {
 }
 
 impl Tasks {
+    /// 将插件 `browse` 返回的候选条目批量建为准备任务。
+    pub fn create_from_browse(
+        &mut self,
+        outcome: solen_app::BrowseOutcome,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Pasted>, String> {
+        if self.quitting() {
+            return Err(tr!(
+                "正在退出，无法新建任务",
+                "正在結束，無法新建任務",
+                "Cannot add tasks while quitting"
+            )
+            .to_owned());
+        }
+        let at = now_seconds()?;
+        let (reply, receiver) = oneshot::channel();
+        let summary = outcome.plugin_id.clone();
+        let handle = self
+            .service
+            .create_tasks_from_browse(outcome, &self.folder, at);
+        cx.background_executor()
+            .spawn(async move {
+                let result = match handle.await {
+                    Ok(lines) => collect_pasted(lines),
+                    Err(join) => Pasted {
+                        created: Vec::new(),
+                        refused: vec![Refusal {
+                            text: summary,
+                            reason: tr_format!(
+                                "新建时出错：{join}",
+                                "新建時出錯：{join}",
+                                "Could not add tasks. {join}"
+                            ),
+                            existing: None,
+                        }],
+                    },
+                };
+                let _unwatched = reply.send(result);
+            })
+            .detach();
+        Ok(receiver)
+    }
+
     /// 智能提交粘贴文本：2 条及以上有效链接进入批量预览，否则走单任务新建流程。
     pub fn submit_text(
         &mut self,

@@ -1,0 +1,290 @@
+"""`solen_plugin.py` 协议第 2 版（`multiplex`、控制面、令牌桶、异步协程与登录异常脱敏）单元测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import threading
+import time
+from typing import TYPE_CHECKING, TextIO, cast
+
+import solen_plugin
+from solen_plugin import AccountRequiredError, ControlUpdate, Plugin
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+EXPECTED_PROTOCOL_V2 = 2
+TEST_SPEED_LIMIT = 65536
+DL_FIRST_REQ_ID = 10
+DL_SECOND_REQ_ID = 11
+CANCEL_CTRL_REQ_ID = 12
+
+
+def _open_pipe_pair() -> tuple[TextIO, TextIO]:
+    r_fd, w_fd = os.pipe()
+    reader = os.fdopen(r_fd, "r", encoding="utf-8")
+    writer = os.fdopen(w_fd, "w", encoding="utf-8", buffering=1)
+    return reader, writer
+
+
+def _send(writer: TextIO, payload: Mapping[str, object]) -> None:
+    writer.write(json.dumps(payload, ensure_ascii=True) + "\n")
+    writer.flush()
+
+
+def _recv(reader: TextIO) -> dict[str, object]:
+    line = reader.readline()
+    assert line.endswith("\n"), f"未读到完整协议行：{line!r}"
+    parsed: object = json.loads(line)
+    assert isinstance(parsed, dict)
+    return cast("dict[str, object]", parsed)
+
+
+def _build_demo_v2_plugin(
+    tmp_path: Path,
+    shutdown_called: threading.Event,
+    control_seen: list[ControlUpdate],
+) -> Plugin:
+    manifest_path = tmp_path / "plugin.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "protocol": EXPECTED_PROTOCOL_V2,
+                "id": "demo-v2",
+                "name": "Demo V2",
+                "version": "2.1.0",
+                "entry": "main.py",
+                "ops": ["login", "browse", "resolve"],
+                "runtimes": ["python"],
+                "ui": {"version": 1, "entries": [{"key": "feed", "label": "浏览", "op": "browse"}]},
+                "session": {"mode": "multiplex", "scope": "account"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    plugin = Plugin.from_manifest(manifest_path)
+
+    @plugin.on_hello
+    def hello_hook(_ctx: solen_plugin.Context) -> str:
+        return "sdk-v2"
+
+    @plugin.on_control
+    def control_hook(update: ControlUpdate) -> None:
+        control_seen.append(update)
+
+    @plugin.on_shutdown
+    def shutdown_hook() -> None:
+        shutdown_called.set()
+
+    @plugin.op("login")
+    def login_handler(_ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        secret = str(req.get("values"))
+        msg = f"boom-with-secret:{secret}"
+        raise ValueError(msg)
+
+    @plugin.op("browse")
+    async def browse_handler(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        await asyncio.sleep(0.01)
+        return {"entries": [{"url": f"https://demo.test/{ctx.account_id or 'anon'}/1", "title": ctx.proxy}]}
+
+    @plugin.op("resolve")
+    def resolve_handler(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        if ctx.account_id is None:
+            msg = "请先登录账号"
+            raise AccountRequiredError(msg, reason="missing")
+        return {"redirect": {"url": f"https://cdn.demo.test/{ctx.account_id}"}}
+
+    return plugin
+
+
+def test_from_manifest_v2_hello_async_login_redaction_and_shutdown(tmp_path: Path) -> None:
+    shutdown_called = threading.Event()
+    control_seen: list[ControlUpdate] = []
+    plugin = _build_demo_v2_plugin(tmp_path, shutdown_called, control_seen)
+
+    req_r, req_w = _open_pipe_pair()
+    rep_r, rep_w = _open_pipe_pair()
+    server = threading.Thread(
+        target=plugin.serve_streams,
+        args=(req_r, rep_w),
+        kwargs={"exit_on_abort": False},
+        daemon=True,
+    )
+    server.start()
+
+    try:
+        _send(
+            req_w,
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": EXPECTED_PROTOCOL_V2,
+                "ui_versions": [1],
+                "session": {"mode": "multiplex", "scope": "account", "role": "account", "account_id": "u42"},
+                "data_dir": str(tmp_path / "data"),
+                "cache_dir": str(tmp_path / "cache"),
+                "settings": {},
+                "proxy": "http://127.0.0.1:7890",
+                "speed_limit": None,
+            },
+        )
+        ok_ack = solen_plugin.as_mapping(_recv(rep_r).get("ok"))
+        assert ok_ack is not None
+        assert ok_ack["protocol"] == EXPECTED_PROTOCOL_V2
+        assert ok_ack["ui_version"] == 1
+        assert ok_ack["session"] == "multiplex"
+        assert ok_ack["package_version"] == "sdk-v2"
+
+        _send(
+            req_w,
+            {
+                "id": 1,
+                "op": "login",
+                "flow": "f1",
+                "event": "submit",
+                "action": "verify",
+                "values": {"password": "TOP-SECRET-PASSWORD-9988"},
+            },
+        )
+        login_err = solen_plugin.as_mapping(_recv(rep_r).get("error"))
+        assert login_err is not None
+        assert login_err["kind"] == "other"
+        assert "TOP-SECRET-PASSWORD-9988" not in str(login_err["message"])
+
+        _send(
+            req_w,
+            {"id": 2, "op": "control", "proxy": "socks5://127.0.0.1:1080", "speed_limit": TEST_SPEED_LIMIT},
+        )
+        assert _recv(rep_r) == {"id": 2, "ok": {}}
+        assert len(control_seen) == 1
+        assert control_seen[0].proxy == "socks5://127.0.0.1:1080"
+        assert control_seen[0].speed_limit == TEST_SPEED_LIMIT
+
+        _send(req_w, {"id": 3, "op": "browse", "flow": "b1", "event": "open", "entry": "feed", "account_id": "u42"})
+        browse_ok = solen_plugin.as_mapping(_recv(rep_r).get("ok"))
+        assert browse_ok is not None
+        first = solen_plugin.as_mapping(solen_plugin.as_list(browse_ok.get("entries"))[0])
+        assert first == {"url": "https://demo.test/u42/1", "title": "socks5://127.0.0.1:1080"}
+
+        _send(req_w, {"id": 4, "op": "resolve", "url": "https://demo.test/p", "account_id": None})
+        ar_err = solen_plugin.as_mapping(_recv(rep_r).get("error"))
+        assert ar_err == {"kind": "account_required", "message": "请先登录账号", "reason": "missing"}
+
+        _send(req_w, {"id": 5, "op": "shutdown"})
+        assert _recv(rep_r) == {"id": 5, "ok": {}}
+        server.join(timeout=3.0)
+        assert not server.is_alive()
+        assert shutdown_called.is_set()
+    finally:
+        for stream in (req_w, req_r, rep_w, rep_r):
+            stream.close()
+
+
+def test_multiplex_cancel_keeps_sibling_download_alive_and_throttles(tmp_path: Path) -> None:
+    plugin = Plugin("mux-dl", "1.0.0", protocol=EXPECTED_PROTOCOL_V2, session_mode="multiplex")
+    dl1_started = threading.Event()
+    dl1_cancel_callback_fired = threading.Event()
+    allow_dl2_finish = threading.Event()
+
+    @plugin.op("download")
+    def download_handler(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        name = str(req.get("name"))
+        if name == "first.bin":
+            ctx.on_cancel(dl1_cancel_callback_fired.set)
+            dl1_started.set()
+            for _ in range(100):
+                ctx.throttle(16384)
+                time.sleep(0.02)
+            return {}
+        allow_dl2_finish.wait(timeout=5.0)
+        ctx.progress(1024.0, 1024.0)
+        return {"done": name}
+
+    req_r, req_w = _open_pipe_pair()
+    rep_r, rep_w = _open_pipe_pair()
+    server = threading.Thread(
+        target=plugin.serve_streams,
+        args=(req_r, rep_w),
+        kwargs={"exit_on_abort": False},
+        daemon=True,
+    )
+    server.start()
+
+    try:
+        _send(
+            req_w,
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": EXPECTED_PROTOCOL_V2,
+                "session": {"mode": "multiplex", "scope": "plugin", "role": "worker", "account_id": None},
+                "data_dir": str(tmp_path),
+                "cache_dir": str(tmp_path),
+                "settings": {},
+                "speed_limit": 8192,
+            },
+        )
+        assert "ok" in _recv(rep_r)
+
+        _send(req_w, {"id": DL_FIRST_REQ_ID, "op": "download", "name": "first.bin", "speed_limit": 4096})
+        _send(req_w, {"id": DL_SECOND_REQ_ID, "op": "download", "name": "second.bin", "speed_limit": None})
+        assert dl1_started.wait(timeout=3.0)
+
+        _send(req_w, {"id": CANCEL_CTRL_REQ_ID, "op": "cancel", "target_id": DL_FIRST_REQ_ID})
+        seen: dict[int, dict[str, object]] = {}
+        while DL_FIRST_REQ_ID not in seen or CANCEL_CTRL_REQ_ID not in seen:
+            frame = _recv(rep_r)
+            fid = int(cast("int", frame["id"]))
+            if "ok" in frame or "error" in frame:
+                seen[fid] = frame
+
+        assert seen[CANCEL_CTRL_REQ_ID] == {"id": CANCEL_CTRL_REQ_ID, "ok": {"cancelled": True}}
+        err_first = solen_plugin.as_mapping(seen[DL_FIRST_REQ_ID].get("error"))
+        assert err_first is not None
+        assert err_first["kind"] == "cancelled"
+        assert dl1_cancel_callback_fired.is_set()
+
+        allow_dl2_finish.set()
+        while DL_SECOND_REQ_ID not in seen:
+            frame = _recv(rep_r)
+            fid = int(cast("int", frame["id"]))
+            if "ok" in frame or "error" in frame:
+                seen[fid] = frame
+        assert seen[DL_SECOND_REQ_ID] == {"id": DL_SECOND_REQ_ID, "ok": {"done": "second.bin"}}
+
+        _send(req_w, {"id": 13, "op": "shutdown"})
+        assert _recv(rep_r) == {"id": 13, "ok": {}}
+        server.join(timeout=3.0)
+    finally:
+        for stream in (req_w, req_r, rep_w, rep_r):
+            stream.close()
+
+
+def test_reply_channel_seals_closed_request_ids() -> None:
+    buf = io.StringIO()
+    plugin = Plugin("seal", "1.0.0", protocol=EXPECTED_PROTOCOL_V2, session_mode="stateless")
+    late_ctx: list[solen_plugin.Context] = []
+
+    @plugin.op("resolve")
+    def resolve_handler(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        late_ctx.append(ctx)
+        return {"redirect": {"url": "https://seal.test/1"}}
+
+    inp = io.StringIO(
+        json.dumps({"id": 0, "op": "hello", "protocol": EXPECTED_PROTOCOL_V2, "session": {"mode": "stateless"}})
+        + "\n"
+        + json.dumps({"id": 1, "op": "resolve", "url": "https://seal.test"})
+        + "\n"
+        + json.dumps({"id": 2, "op": "shutdown"})
+        + "\n"
+    )
+    plugin.serve_streams(inp, buf, exit_on_abort=False)
+    assert len(late_ctx) == 1
+    late_ctx[0].stage("late")
+    late_ctx[0].progress(10.0, 20.0)
+    lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+    assert [line["id"] for line in lines] == [0, 1, 2]

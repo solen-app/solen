@@ -69,10 +69,12 @@ pub fn ops_summary(ops: &[Op]) -> String {
         match op {
             Op::Resolve => push(tr!("解析", "解析", "Resolve")),
             Op::Download => push(tr!("下载", "下載", "Download")),
+            Op::Login => push(tr!("登录", "登入", "Sign in")),
+            Op::Browse => push(tr!("浏览", "瀏覽", "Browse")),
             Op::Key => push(tr!("取密钥", "取金鑰", "Get keys")),
             Op::Segment => push(tr!("处理分片", "處理分片", "Process segments")),
             Op::Search => push(tr!("搜索", "搜尋", "Search")),
-            Op::Claim | Op::Options => {}
+            Op::Claim | Op::Options | Op::Logout | Op::Cleanup => {}
         }
     }
     if labels.is_empty() {
@@ -271,8 +273,17 @@ mod tests {
     #[test]
     fn ops_and_commit_formatting_are_clean() {
         assert_eq!(
-            ops_summary(&[Op::Resolve, Op::Claim, Op::Download, Op::Options]),
-            "解析 · 下载"
+            ops_summary(&[
+                Op::Resolve,
+                Op::Claim,
+                Op::Download,
+                Op::Options,
+                Op::Login,
+                Op::Logout,
+                Op::Browse,
+                Op::Cleanup,
+            ]),
+            "解析 · 下载 · 登录 · 浏览"
         );
         assert_eq!(short_commit("abcdef1234567890"), "abcdef1");
         assert_eq!(short_commit("abc"), "abc");

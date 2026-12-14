@@ -18,6 +18,7 @@ use solen_plugin::{
     SegmentRequest,
 };
 
+use crate::TaskId;
 use crate::file::open_no_follow;
 
 /// 插件写出分片输出文件的硬上限（512 MiB），防止恶意或异常插件写出超大文件耗尽内存。
@@ -55,17 +56,32 @@ pub(super) struct HlsHookGuard {
     hook_dir: Option<PathBuf>,
 }
 
+pub(super) struct HookBuildContext<'a> {
+    pub page_url: &'a Url,
+    pub format: &'a Format,
+    pub runner: &'a Arc<Runner>,
+    pub work_dir: &'a Path,
+    pub task_id: TaskId,
+    pub account_id: Option<&'a str>,
+    pub role: &'a str,
+    pub runtime: tokio::runtime::Handle,
+    pub parent_cancel: &'a CancellationToken,
+}
+
 impl HlsHookGuard {
     /// 按 `format` 的 `hooks`、`segment_query`、`key_query` 组装核心 [`Hooks`]；若该格式无需任何回调与附加参数则返回 `Ok(None)`。
-    pub(super) async fn build(
-        page_url: &Url,
-        format: &Format,
-        runner: &Arc<Runner>,
-        work_dir: &Path,
-        role: &str,
-        runtime: tokio::runtime::Handle,
-        parent_cancel: &CancellationToken,
-    ) -> Result<Option<Self>, PluginError> {
+    pub(super) async fn build(ctx: HookBuildContext<'_>) -> Result<Option<Self>, PluginError> {
+        let HookBuildContext {
+            page_url,
+            format,
+            runner,
+            work_dir,
+            task_id,
+            account_id,
+            role,
+            runtime,
+            parent_cancel,
+        } = ctx;
         let segment_query = format
             .segment_query
             .as_deref()
@@ -86,7 +102,12 @@ impl HlsHookGuard {
         }
 
         let hook_dir = if has_segment {
-            let dir = work_dir.join(format!("hooks-{role}"));
+            let base = if runner.is_multiplex() {
+                runner.slot_staging_task_dir(account_id, task_id.0)
+            } else {
+                work_dir.to_path_buf()
+            };
+            let dir = base.join(format!("hooks-{role}"));
             tokio::fs::create_dir_all(&dir).await.map_err(|error| {
                 PluginError::Disk(format!(
                     "创建分片回调临时目录 {} 失败：{error}",
@@ -99,7 +120,9 @@ impl HlsHookGuard {
         };
 
         let session = if has_key || has_segment {
-            Some(Arc::new(runner.hook_session(hook_dir.as_deref())))
+            Some(Arc::new(
+                runner.hook_session_for_account(hook_dir.as_deref(), account_id),
+            ))
         } else {
             None
         };

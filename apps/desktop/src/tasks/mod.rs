@@ -151,7 +151,13 @@ impl Tasks {
         let rows: Vec<Row> = match service.tasks() {
             Ok(tasks) => (0..)
                 .zip(tasks)
-                .map(|(since, task)| Row::new(task, now, since))
+                .map(|(since, task)| {
+                    let mut row = Row::new(task, now, since);
+                    if let Ok(Some(stage)) = service.stage(row.task.id) {
+                        row.set_preparation(Some(stage));
+                    }
+                    row
+                })
                 .collect(),
             Err(error) => {
                 problems.push(tr_format!(

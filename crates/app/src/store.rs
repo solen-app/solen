@@ -1,7 +1,7 @@
 //! 任务存储：一个 SQLite 文件。表结构的版本记在 `PRAGMA user_version`，打开时按版本迁移；读写函数接受调用方
 //! 开好的事务，事务边界由服务层定。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,14 +13,14 @@ use hs_m3u8_core::{Proxy, Url};
 use crate::browser::{BrowserKind, BrowserSettings};
 use crate::category::CategoryRules;
 use crate::checksum::{ChecksumMode, Checksums};
-use crate::plugins::PluginSource;
+use crate::plugins::{PluginAccountInfo, PluginAccountState, PluginSource};
 use crate::preference::StoredPreference;
 use crate::torrent::{Resume, SessionState};
 use crate::web::Container;
 use crate::{
-    Ask, CloudFile, CloudProvider, CloudSpec, DuplicatePolicy, Error, Expected, Failure,
-    FailureKind, FileSpec, Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding, Settings,
-    Status, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec, naming,
+    AccountWait, Ask, CloudFile, CloudProvider, CloudSpec, DuplicatePolicy, Error, Expected,
+    Failure, FailureKind, FileSpec, Finished, HlsSpec, Kind, OutputSpec, PendingSpec, Seeding,
+    Settings, Status, Task, TaskId, TaskSpec, Theme, TorrentSpec, WebSpec, naming,
 };
 use solen_cloud::pikpak::Account;
 use solen_plugin::{FormatKey, Permission, Track};
@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 19] = [
+const MIGRATIONS: [Migration; 20] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -50,6 +50,7 @@ const MIGRATIONS: [Migration; 19] = [
     add_dht_bootstrap_nodes,
     add_browser_extension_support,
     crate::batch_store::migrate_v19,
+    rebuild_with_plugin_accounts,
 ];
 
 /// 第 18 版：设置新增浏览器扩展接管规则（JSON 对象或 NULL 表示默认规则），任务新增来源浏览器标记。
@@ -61,6 +62,174 @@ fn add_browser_extension_support(tx: &Transaction<'_>) -> Result<(), Error> {
             CHECK (source_browser IS NULL OR source_browser IN ('chrome', 'edge', 'firefox'));",
     )?;
     Ok(())
+}
+
+/// 第 20 版：插件账号元数据表 `plugin_account`（单默认账号部分唯一索引），以及 `task` 表的插件账号固化绑定列
+/// `plugin_account`（无外键级联置空/删除）、跨重启持久化的 `account_required` 等待目标 `account_wait`（放行已定稿
+/// `kind = 'web'` 任务进入 `ask = 'account-required'` 等待态）和网页任务低频落盘进度 `web_saved_bytes`；
+/// 重建 `task` 表时完整保留第 18/19 版新增的 `source_browser`、`batch_id`、`file_etag_origin` 并显式重建 `idx_task_batch`。
+fn rebuild_with_plugin_accounts(tx: &Transaction<'_>) -> Result<(), Error> {
+    let counter = task_counter(tx)?;
+    tx.execute_batch(
+        "CREATE TABLE plugin_account (
+            plugin TEXT NOT NULL REFERENCES plugin (id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL CHECK (account_id != '' AND length(account_id) <= 128),
+            name TEXT NOT NULL CHECK (name != ''),
+            handle TEXT CHECK (handle != ''),
+            detail TEXT CHECK (detail != ''),
+            detail_i18n TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(detail_i18n) AND json_type(detail_i18n) = 'object'),
+            is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+            state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'expired')),
+            logged_in_at INTEGER NOT NULL,
+            PRIMARY KEY (plugin, account_id)
+        ) STRICT;
+        CREATE UNIQUE INDEX plugin_account_one_default
+            ON plugin_account (plugin) WHERE is_default = 1;
+        CREATE TABLE task_v20 (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL CHECK (kind IN ('pending', 'hls', 'file', 'torrent', 'cloud', 'web')),
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            headers TEXT NOT NULL,
+            source_page TEXT,
+            source_browser TEXT CHECK (source_browser IS NULL OR source_browser IN ('chrome', 'edge', 'firefox')),
+            preference TEXT,
+            output_kind TEXT CHECK (output_kind IN ('mp4', 'hls', 'both')),
+            mp4_path TEXT,
+            hls_path TEXT,
+            live INTEGER CHECK (live IN (0, 1)),
+            audio_only INTEGER NOT NULL DEFAULT 0 CHECK (audio_only IN (0, 1)),
+            file_path TEXT,
+            file_length INTEGER CHECK (file_length >= 0),
+            file_accepts_ranges INTEGER CHECK (file_accepts_ranges IN (0, 1)),
+            file_etag TEXT,
+            file_etag_origin TEXT,
+            file_last_modified TEXT,
+            file_content_type TEXT,
+            chunk_size INTEGER CHECK (chunk_size > 0),
+            torrent_info_hash TEXT UNIQUE CHECK (length(torrent_info_hash) = 40
+                                                 AND torrent_info_hash NOT GLOB '*[^0-9a-f]*'),
+            torrent_root TEXT,
+            torrent_resume BLOB,
+            torrent_trusted INTEGER CHECK (torrent_trusted IN (0, 1)),
+            torrent_seeding INTEGER CHECK (torrent_seeding IN (0, 1)),
+            cloud_provider TEXT CHECK (cloud_provider IN ('pikpak')),
+            cloud_user TEXT CHECK (cloud_user != ''),
+            cloud_job TEXT CHECK (cloud_job != ''),
+            cloud_before TEXT CHECK (cloud_before IS NULL OR cloud_job IS NULL),
+            cloud_folder TEXT,
+            cloud_root TEXT,
+            web_extractor TEXT CHECK (web_extractor != ''),
+            web_video_id TEXT CHECK (web_video_id != ''),
+            web_video TEXT CHECK (web_video != ''),
+            web_audio TEXT CHECK (web_audio != ''),
+            web_container TEXT CHECK (web_container IN ('mp4', 'matroska', 'original')),
+            web_path TEXT,
+            web_plugin TEXT CHECK (web_plugin != ''),
+            folder TEXT,
+            auto_categorize INTEGER NOT NULL DEFAULT 1 CHECK (auto_categorize IN (0, 1)),
+            ask TEXT CHECK (ask IN ('quality', 'files', 'stream', 'confirm', 'page-challenge', 'page-login',
+                                    'page-play', 'components', 'duplicate', 'account-required')),
+            pending_torrent BLOB,
+            work_dir TEXT,
+            status TEXT NOT NULL CHECK (status IN ('preparing', 'waiting', 'running', 'queued', 'paused', 'failed',
+                                                   'done', 'discard-unfinished')),
+            error TEXT,
+            failure TEXT CHECK (
+                (status = 'failed') = (failure IS NOT NULL)
+                AND (failure IS NULL
+                     OR failure IN ('network', 'certificate', 'disk', 'output-taken', 'source-changed', 'not-expected',
+                                    'malformed', 'stalled', 'nothing-to-write', 'mp4-unsupported', 'unsupported',
+                                    'unrecoverable', 'cloud-login', 'cloud-quota', 'cloud-failed', 'cloud-api',
+                                    'integrity', 'web-login', 'web-geo', 'web-extract', 'web-gone',
+                                    'web-changed', 'web-denied', 'web-blocked', 'web-cookies',
+                                    'web-cookies-denied', 'plugin', 'other')
+                     OR failure GLOB 'status:[0-9][0-9][0-9]')
+            ),
+            cookie_reason TEXT CHECK (cookie_reason IS NULL OR (failure IS 'web-cookies' AND json_valid(cookie_reason))),
+            created_at INTEGER NOT NULL,
+            finished_at INTEGER,
+            active_ms INTEGER NOT NULL DEFAULT 0 CHECK (active_ms >= 0),
+            total INTEGER CHECK (total >= 0),
+            duration_ms INTEGER CHECK (duration_ms >= 0),
+            bytes INTEGER CHECK (bytes >= 0),
+            width INTEGER CHECK (width > 0),
+            height INTEGER CHECK (height > 0),
+            write_only INTEGER NOT NULL DEFAULT 0 CHECK (write_only IN (0, 1)),
+            queue_pos INTEGER NOT NULL DEFAULT 0,
+            speed_limit INTEGER CHECK (speed_limit > 0),
+            overwrite INTEGER NOT NULL DEFAULT 0 CHECK (overwrite IN (0, 1)),
+            renamed_from TEXT CHECK (renamed_from != ''),
+            sha256 TEXT CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+            md5 TEXT CHECK (length(md5) = 32 AND md5 NOT GLOB '*[^0-9a-f]*'),
+            expected_checksum TEXT CHECK (expected_checksum != ''),
+            batch_id INTEGER,
+            plugin_account TEXT CHECK (plugin_account != '' AND length(plugin_account) <= 128),
+            account_wait TEXT CHECK (account_wait IS NULL OR (json_valid(account_wait) AND json_type(account_wait) = 'object')),
+            web_saved_bytes INTEGER NOT NULL DEFAULT 0 CHECK (web_saved_bytes >= 0),
+            CHECK (status != 'preparing' OR kind = 'pending'),
+            CHECK (status != 'waiting' OR kind = 'pending' OR (kind = 'web' AND ask = 'account-required')),
+            CHECK (status NOT IN ('running', 'queued', 'done') OR kind != 'pending'),
+            CHECK ((status = 'waiting') = (ask IS NOT NULL)),
+            CHECK ((ask IS 'account-required') = (account_wait IS NOT NULL)),
+            CHECK (kind IN ('pending', 'web') OR plugin_account IS NULL),
+            CHECK (kind = 'web' OR web_saved_bytes = 0),
+            CHECK ((kind = 'pending') = (folder IS NOT NULL)),
+            CHECK (kind != 'pending' OR work_dir IS NULL),
+            CHECK (pending_torrent IS NULL OR (kind = 'pending' AND torrent_info_hash IS NOT NULL)),
+            CHECK (kind != 'hls' OR (preference IS NOT NULL AND output_kind IS NOT NULL AND live IS NOT NULL)),
+            CHECK (kind = 'hls' OR (preference IS NULL AND output_kind IS NULL AND live IS NULL AND mp4_path IS NULL
+                                    AND hls_path IS NULL AND total IS NULL AND write_only = 0)),
+            CHECK ((kind = 'file') = (file_path IS NOT NULL AND file_accepts_ranges IS NOT NULL)),
+            CHECK (kind = 'file' OR (file_path IS NULL AND file_accepts_ranges IS NULL AND file_length IS NULL
+                                     AND file_etag IS NULL AND file_etag_origin IS NULL AND file_last_modified IS NULL
+                                     AND file_content_type IS NULL AND chunk_size IS NULL)),
+            CHECK ((kind = 'torrent') = (torrent_root IS NOT NULL AND torrent_resume IS NOT NULL
+                                         AND torrent_trusted IS NOT NULL AND torrent_seeding IS NOT NULL)),
+            CHECK (kind = 'torrent' OR (torrent_root IS NULL AND torrent_resume IS NULL AND torrent_trusted IS NULL
+                                        AND torrent_seeding IS NULL)),
+            CHECK (kind != 'torrent' OR torrent_info_hash IS NOT NULL),
+            CHECK (kind IN ('torrent', 'pending') OR torrent_info_hash IS NULL),
+            CHECK (torrent_seeding IS NOT 1 OR status = 'done'),
+            CHECK (kind != 'torrent' OR (work_dir IS NULL AND headers = '[]')),
+            CHECK ((kind = 'cloud') = (cloud_provider IS NOT NULL AND cloud_user IS NOT NULL
+                                       AND cloud_folder IS NOT NULL)),
+            CHECK (kind = 'cloud' OR (cloud_provider IS NULL AND cloud_user IS NULL AND cloud_job IS NULL
+                                      AND cloud_before IS NULL AND cloud_folder IS NULL AND cloud_root IS NULL)),
+            CHECK (kind != 'cloud' OR (headers = '[]' AND (cloud_root IS NULL) = (work_dir IS NULL)
+                                       AND (cloud_root IS NULL OR cloud_job IS NOT NULL))),
+            CHECK ((kind = 'web') = (web_extractor IS NOT NULL AND web_video_id IS NOT NULL
+                                     AND web_container IS NOT NULL AND web_path IS NOT NULL
+                                     AND web_plugin IS NOT NULL)),
+            CHECK (kind = 'web' OR (web_extractor IS NULL AND web_video_id IS NULL AND web_video IS NULL
+                                    AND web_audio IS NULL AND web_container IS NULL AND web_path IS NULL
+                                    AND web_plugin IS NULL)),
+            CHECK (kind != 'web' OR ((web_video IS NOT NULL OR web_audio IS NOT NULL) AND work_dir IS NOT NULL))
+        ) STRICT;
+        INSERT INTO task_v20 (id, kind, title, url, headers, source_page, source_browser, preference, output_kind, mp4_path, hls_path,
+                              live, audio_only, file_path, file_length, file_accepts_ranges, file_etag, file_etag_origin,
+                              file_last_modified, file_content_type, chunk_size, torrent_info_hash, torrent_root,
+                              torrent_resume, torrent_trusted, torrent_seeding, cloud_provider, cloud_user, cloud_job,
+                              cloud_before, cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
+                              web_container, web_path, web_plugin, folder, auto_categorize, ask, pending_torrent,
+                              work_dir, status, error, failure, cookie_reason, created_at, finished_at, active_ms,
+                              total, duration_ms, bytes, width, height, write_only, queue_pos, speed_limit, overwrite,
+                              renamed_from, sha256, md5, expected_checksum, batch_id)
+            SELECT id, kind, title, url, headers, source_page, source_browser, preference, output_kind, mp4_path, hls_path,
+                   live, audio_only, file_path, file_length, file_accepts_ranges, file_etag, file_etag_origin,
+                   file_last_modified, file_content_type, chunk_size, torrent_info_hash, torrent_root,
+                   torrent_resume, torrent_trusted, torrent_seeding, cloud_provider, cloud_user, cloud_job,
+                   cloud_before, cloud_folder, cloud_root, web_extractor, web_video_id, web_video, web_audio,
+                   web_container, web_path, web_plugin, folder, auto_categorize, ask, pending_torrent,
+                   work_dir, status, error, failure, cookie_reason, created_at, finished_at, active_ms,
+                   total, duration_ms, bytes, width, height, write_only, queue_pos, speed_limit, overwrite,
+                   renamed_from, sha256, md5, expected_checksum, batch_id
+            FROM task;
+        DROP TABLE task;
+        ALTER TABLE task_v20 RENAME TO task;
+        CREATE INDEX idx_task_batch ON task(batch_id) WHERE batch_id IS NOT NULL;",
+    )?;
+    keep_task_counter(tx, counter)
 }
 
 /// 第 16 版：新增画质短边上限（NULL 不限）与 HLS / DASH 任务只要音频标记（旧任务默认 0）。
@@ -1307,7 +1476,8 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
-                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin";
+                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
+                       plugin_account, account_wait, web_saved_bytes";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1610,6 +1780,284 @@ pub(crate) fn remove_plugin_repo(tx: &Transaction<'_>, repository: &str) -> Resu
     Ok(deleted > 0)
 }
 
+struct RawPluginAccountRow {
+    account_id: String,
+    name: String,
+    handle: Option<String>,
+    detail: Option<String>,
+    detail_i18n: String,
+    is_default: bool,
+    state: String,
+    logged_in_at: i64,
+}
+
+fn read_plugin_account_row(
+    plugin_col: &str,
+    raw: RawPluginAccountRow,
+) -> Result<PluginAccountInfo, Error> {
+    let corrupt = |what: &str| Error::Corrupt(format!("插件 {plugin_col} 账号的{what}"));
+    solen_plugin::validate_account_id(&raw.account_id).map_err(|_| corrupt("编号"))?;
+    let state = PluginAccountState::parse(&raw.state).ok_or_else(|| corrupt("状态"))?;
+    let detail_i18n: solen_plugin::Translations =
+        serde_json::from_str(&raw.detail_i18n).map_err(|_| corrupt("多语言说明"))?;
+    Ok(PluginAccountInfo {
+        account_id: raw.account_id,
+        name: raw.name,
+        handle: raw.handle,
+        detail: raw.detail,
+        detail_i18n,
+        is_default: raw.is_default,
+        state,
+        logged_in_at: raw.logged_in_at,
+    })
+}
+
+/// 读取插件 `plugin` 的已登录账号列表（默认账号在前，其次按登录时刻从新到旧）。
+pub(crate) fn plugin_accounts(
+    tx: &Transaction<'_>,
+    plugin: &str,
+) -> Result<Vec<PluginAccountInfo>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT account_id, name, handle, detail, detail_i18n, is_default, state, logged_in_at
+         FROM plugin_account
+         WHERE plugin = ?1
+         ORDER BY is_default DESC, logged_in_at DESC, account_id ASC",
+    )?;
+    let rows = stmt.query_map([plugin], |row| {
+        Ok(RawPluginAccountRow {
+            account_id: row.get(0)?,
+            name: row.get(1)?,
+            handle: row.get(2)?,
+            detail: row.get(3)?,
+            detail_i18n: row.get(4)?,
+            is_default: row.get(5)?,
+            state: row.get(6)?,
+            logged_in_at: row.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(read_plugin_account_row(plugin, row?)?);
+    }
+    Ok(out)
+}
+
+/// 读取全部插件的已登录账号列表，按插件编号分组。
+pub(crate) fn all_plugin_accounts(
+    tx: &Transaction<'_>,
+) -> Result<BTreeMap<String, Vec<PluginAccountInfo>>, Error> {
+    let mut stmt = tx.prepare(
+        "SELECT plugin, account_id, name, handle, detail, detail_i18n, is_default, state, logged_in_at
+         FROM plugin_account
+         ORDER BY plugin ASC, is_default DESC, logged_in_at DESC, account_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            RawPluginAccountRow {
+                account_id: row.get(1)?,
+                name: row.get(2)?,
+                handle: row.get(3)?,
+                detail: row.get(4)?,
+                detail_i18n: row.get(5)?,
+                is_default: row.get(6)?,
+                state: row.get(7)?,
+                logged_in_at: row.get(8)?,
+            },
+        ))
+    })?;
+    let mut out: BTreeMap<String, Vec<PluginAccountInfo>> = BTreeMap::new();
+    for row in rows {
+        let (plugin, raw) = row?;
+        let info = read_plugin_account_row(&plugin, raw)?;
+        out.entry(plugin).or_default().push(info);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+fn default_active_plugin_account(
+    tx: &Transaction<'_>,
+    plugin: &str,
+) -> Result<Option<String>, Error> {
+    Ok(tx
+        .query_row(
+            "SELECT account_id FROM plugin_account
+             WHERE plugin = ?1 AND is_default = 1 AND state = 'active'",
+            [plugin],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 写入或更新登录成功的插件账号元数据，并按发起入口（`from_plugin_detail`）维护单默认账号不变量；返回本次账号是否成为默认账号。
+pub(crate) fn upsert_plugin_account(
+    tx: &Transaction<'_>,
+    plugin: &str,
+    meta: &solen_plugin::AccountMeta,
+    from_plugin_detail: bool,
+    logged_in_at: i64,
+) -> Result<bool, Error> {
+    solen_plugin::validate_account_id(&meta.id).map_err(Error::InvalidInput)?;
+    let current_default: Option<(String, String)> = tx
+        .query_row(
+            "SELECT account_id, state FROM plugin_account WHERE plugin = ?1 AND is_default = 1",
+            [plugin],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let make_default = match current_default {
+        None => true,
+        Some((ref def_id, _)) if def_id == &meta.id => true,
+        Some(_) if from_plugin_detail => true,
+        Some((_, ref def_state)) => def_state != "active",
+    };
+    if make_default {
+        tx.execute(
+            "UPDATE plugin_account SET is_default = 0
+             WHERE plugin = ?1 AND is_default = 1 AND account_id != ?2",
+            params![plugin, meta.id],
+        )?;
+    }
+    let detail_i18n = to_json(&meta.detail_i18n);
+    tx.execute(
+        "INSERT INTO plugin_account (plugin, account_id, name, handle, detail, detail_i18n, is_default, state, logged_in_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8)
+         ON CONFLICT (plugin, account_id) DO UPDATE SET
+             name = excluded.name,
+             handle = excluded.handle,
+             detail = excluded.detail,
+             detail_i18n = excluded.detail_i18n,
+             is_default = excluded.is_default,
+             state = 'active',
+             logged_in_at = excluded.logged_in_at",
+        params![
+            plugin,
+            meta.id,
+            meta.name,
+            meta.handle,
+            meta.detail,
+            detail_i18n,
+            make_default,
+            logged_in_at,
+        ],
+    )?;
+    Ok(make_default)
+}
+
+/// 将已登录账号 `(plugin, account_id)` 切换为默认账号。
+pub(crate) fn set_default_plugin_account(
+    tx: &Transaction<'_>,
+    plugin: &str,
+    account_id: &str,
+) -> Result<(), Error> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM plugin_account WHERE plugin = ?1 AND account_id = ?2",
+            params![plugin, account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(Error::InvalidInput(format!(
+            "插件 {plugin} 没有已登录账号 {account_id}"
+        )));
+    }
+    tx.execute(
+        "UPDATE plugin_account SET is_default = 0 WHERE plugin = ?1 AND is_default = 1",
+        [plugin],
+    )?;
+    tx.execute(
+        "UPDATE plugin_account SET is_default = 1 WHERE plugin = ?1 AND account_id = ?2",
+        params![plugin, account_id],
+    )?;
+    Ok(())
+}
+
+/// 将已登录账号 `(plugin, account_id)` 标记为 `expired`；实际发生了状态变化时返回 `true`。
+pub(crate) fn mark_plugin_account_expired(
+    tx: &Transaction<'_>,
+    plugin: &str,
+    account_id: &str,
+) -> Result<bool, Error> {
+    let changed = tx.execute(
+        "UPDATE plugin_account SET state = 'expired'
+         WHERE plugin = ?1 AND account_id = ?2 AND state != 'expired'",
+        params![plugin, account_id],
+    )?;
+    Ok(changed > 0)
+}
+
+/// 删除已退登的 `(plugin, account_id)` 元数据行、在剩余账号中顺位提升新默认账号，并将绑定该账号的未完成任务的
+/// `web_saved_bytes` 更新为宿主私有 `verified/` 中保留的已核验轨字节数（其余清零），返回进度发生变更的任务。
+pub(crate) fn logout_plugin_account(
+    tx: &Transaction<'_>,
+    plugin: &str,
+    account_id: &str,
+    verified_bytes: &HashMap<TaskId, u64>,
+) -> Result<Vec<Task>, Error> {
+    let was_default: Option<bool> = tx
+        .query_row(
+            "SELECT is_default FROM plugin_account WHERE plugin = ?1 AND account_id = ?2",
+            params![plugin, account_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(was_default) = was_default else {
+        return Err(Error::InvalidInput(format!(
+            "插件 {plugin} 没有已登录账号 {account_id}"
+        )));
+    };
+    tx.execute(
+        "DELETE FROM plugin_account WHERE plugin = ?1 AND account_id = ?2",
+        params![plugin, account_id],
+    )?;
+    if was_default {
+        let next_default: Option<String> = tx
+            .query_row(
+                "SELECT account_id FROM plugin_account
+                 WHERE plugin = ?1
+                 ORDER BY CASE WHEN state = 'active' THEN 0 ELSE 1 END,
+                          logged_in_at DESC,
+                          account_id ASC
+                 LIMIT 1",
+                [plugin],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(next_id) = next_default {
+            tx.execute(
+                "UPDATE plugin_account SET is_default = 1 WHERE plugin = ?1 AND account_id = ?2",
+                params![plugin, next_id],
+            )?;
+        }
+    }
+    let affected_ids: Vec<TaskId> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM task
+             WHERE kind = 'web' AND web_plugin = ?1 AND plugin_account = ?2
+               AND status NOT IN ('done', 'discard-unfinished')",
+        )?;
+        let rows = stmt.query_map(params![plugin, account_id], |row| row.get(0).map(TaskId))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut updated_tasks = Vec::new();
+    for tid in affected_ids {
+        let keep = i64::try_from(verified_bytes.get(&tid).copied().unwrap_or(0))
+            .expect("已核验字节数远小于 i64::MAX");
+        let changed = tx.execute(
+            "UPDATE task SET web_saved_bytes = ?2 WHERE id = ?1 AND web_saved_bytes != ?2",
+            params![tid.0, keep],
+        )?;
+        if changed > 0
+            && let Some(task) = get(tx, tid)?
+        {
+            updated_tasks.push(task);
+        }
+    }
+    Ok(updated_tasks)
+}
+
 /// 任务在表里各种类特有的列与任务目录的值（种类为 [`Columns::kind`]，只属于别的种类的列为 None：表上的 CHECK 按
 /// 种类核对），由 [`settle_with`] 写进表。
 struct Columns<'a> {
@@ -1820,6 +2268,8 @@ pub struct NewPending<'a> {
     /// 来源是磁力链接或种子文件时：种子的编号（信息哈希的十六进制，小写），与已到手的续传数据（种子文件转成的；
     /// 磁力链接还没取到时为 None）
     pub torrent: Option<(&'a str, Option<&'a [u8]>)>,
+    /// `browse` 同插件地址预绑定的插件账号编号（其余入口为 None）
+    pub plugin_account: Option<&'a str>,
 }
 
 /// 新建还没定下的任务，状态为准备中；返回分配的编号。保存目录不是绝对路径或不是 UTF-8 时报
@@ -1845,6 +2295,9 @@ pub fn insert_pending_with_batch(
             pending.folder.display()
         )));
     }
+    if let Some(acc) = pending.plugin_account {
+        solen_plugin::validate_account_id(acc).map_err(Error::InvalidInput)?;
+    }
     let (info_hash, resume) = pending.torrent.unzip();
     if let Some(info_hash) = info_hash
         && let Some(existing) = task_with_torrent(tx, info_hash)?
@@ -1858,8 +2311,8 @@ pub fn insert_pending_with_batch(
     )?;
     tx.execute(
         "INSERT INTO task (kind, title, url, headers, source_page, source_browser, folder, auto_categorize, torrent_info_hash,
-                           pending_torrent, status, created_at, queue_pos, batch_id)
-         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'preparing', ?10, ?11, ?12)",
+                           pending_torrent, plugin_account, status, created_at, queue_pos, batch_id)
+         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'preparing', ?11, ?12, ?13)",
         params![
             pending.title,
             pending.url.as_str(),
@@ -1870,6 +2323,7 @@ pub fn insert_pending_with_batch(
             pending.auto_categorize,
             info_hash,
             resume.flatten(),
+            pending.plugin_account,
             created_at,
             next_pos,
             batch_id.map(|b| b.0),
@@ -1887,6 +2341,8 @@ pub struct SettleOptions<'a> {
     pub overwrite: bool,
     /// 自动编号避开重名时的原始名称
     pub renamed_from: Option<&'a str>,
+    /// 网页视频任务定稿时固化写入的插件账号编号（非网页视频任务自动置 NULL）
+    pub plugin_account: Option<&'a str>,
 }
 
 /// 把还没定下的任务 `id` 定下为 `spec`（默认直接运行，不覆盖）。
@@ -1931,6 +2387,15 @@ pub fn settle_with(
         params![QUEUE_STEP, id.0],
         |row| row.get(0),
     )?;
+    let plugin_account = match &spec.kind {
+        Kind::Web(_) => {
+            if let Some(acc) = options.plugin_account {
+                solen_plugin::validate_account_id(acc).map_err(Error::InvalidInput)?;
+            }
+            options.plugin_account
+        }
+        _ => None,
+    };
     let settled = tx.execute(
         "UPDATE task SET kind = ?2, title = ?3, url = ?4, headers = ?5, source_page = COALESCE(?6, source_page),
                          preference = ?7, output_kind = ?8,
@@ -1942,10 +2407,11 @@ pub fn settle_with(
                          cloud_before = ?30, web_extractor = ?31, web_video_id = ?32, web_video = ?33,
                          web_audio = ?34, web_container = ?35, web_path = ?36, web_plugin = ?37,
                          status = ?38, error = NULL, failure = NULL, cookie_reason = NULL, folder = NULL, ask = NULL,
-                         pending_torrent = NULL,
+                         account_wait = NULL, pending_torrent = NULL,
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
-                         source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44
+                         source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44,
+                         plugin_account = CASE WHEN ?2 = 'web' THEN COALESCE(?45, plugin_account) ELSE NULL END
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -1992,6 +2458,7 @@ pub fn settle_with(
             columns.audio_only,
             spec.source_browser.map(BrowserKind::code),
             columns.file_etag_origin,
+            plugin_account,
         ],
     )?;
     if settled == 0 {
@@ -2075,7 +2542,7 @@ pub fn set_redirected_magnet(
     }
     if tx.execute(
         "UPDATE task SET source_page = COALESCE(source_page, CASE WHEN url LIKE 'http://%' OR url LIKE 'https://%' THEN url END),
-                         url = ?2, headers = '[]', torrent_info_hash = ?3, pending_torrent = NULL
+                         url = ?2, headers = '[]', torrent_info_hash = ?3, pending_torrent = NULL, plugin_account = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![id.0, url.as_str(), info_hash],
     )? == 0
@@ -2096,7 +2563,7 @@ pub fn set_redirected_url(
     let encoded = serde_json::to_string(headers).expect("字符串对列表总能写成 JSON");
     if tx.execute(
         "UPDATE task SET source_page = COALESCE(source_page, CASE WHEN url LIKE 'http://%' OR url LIKE 'https://%' THEN url END),
-                         url = ?2, headers = ?3, torrent_info_hash = NULL, pending_torrent = NULL
+                         url = ?2, headers = ?3, torrent_info_hash = NULL, pending_torrent = NULL, plugin_account = NULL
          WHERE id = ?1 AND kind = 'pending'",
         params![id.0, url.as_str(), encoded],
     )? == 0
@@ -2161,7 +2628,10 @@ pub fn taken_paths(tx: &Transaction<'_>) -> Result<HashSet<String>, Error> {
 }
 
 /// 除任务 `except` 之外的任务占用的路径的比较键；`except` 为 None 时为全部任务的。
-fn taken_except(tx: &Transaction<'_>, except: Option<TaskId>) -> Result<HashSet<String>, Error> {
+pub(crate) fn taken_except(
+    tx: &Transaction<'_>,
+    except: Option<TaskId>,
+) -> Result<HashSet<String>, Error> {
     let mut statement = tx.prepare(
         "SELECT mp4_path, hls_path, file_path, torrent_root, cloud_root, web_path, work_dir FROM task
          WHERE ?1 IS NULL OR id != ?1",
@@ -2332,6 +2802,16 @@ pub fn set_write_only(tx: &Transaction<'_>, id: TaskId, write_only: bool) -> Res
 
 /// 改状态；没有这个任务时报 [`Error::NotFound`]。状态与种类对不上（见 [`Status`]）的由表上的 CHECK 拦下。
 pub fn set_status(tx: &Transaction<'_>, id: TaskId, status: &Status) -> Result<(), Error> {
+    set_status_with_wait(tx, id, status, None)
+}
+
+/// 改状态并同步维护 `account_wait` 列（进入 `Ask::AccountRequired` 时必填 `account_wait`，离开时自动清为 `NULL`）。
+pub(crate) fn set_status_with_wait(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    status: &Status,
+    account_wait: Option<&AccountWait>,
+) -> Result<(), Error> {
     let (name, error, failure, ask) = match status {
         Status::Preparing => ("preparing", None, None, None),
         Status::Waiting(ask) => ("waiting", None, None, Some(ask.code())),
@@ -2354,11 +2834,68 @@ pub fn set_status(tx: &Transaction<'_>, id: TaskId, status: &Status) -> Result<(
         }) => Some(to_json(reason)),
         _ => None,
     };
+    let wait_json = match status {
+        Status::Waiting(Ask::AccountRequired) => account_wait.map(to_json),
+        _ => None,
+    };
     let changed = tx.execute(
-        "UPDATE task SET status = ?2, error = ?3, failure = ?4, ask = ?5, cookie_reason = ?6 WHERE id = ?1",
-        params![id.0, name, error, failure, ask, cookie_reason],
+        "UPDATE task SET status = ?2, error = ?3, failure = ?4, ask = ?5, cookie_reason = ?6, account_wait = ?7 WHERE id = ?1",
+        params![id.0, name, error, failure, ask, cookie_reason, wait_json],
     )?;
     if changed == 0 {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 更新未定稿或网页视频任务绑定的插件账号编号。
+pub(crate) fn set_task_plugin_account(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    account_id: Option<&str>,
+) -> Result<(), Error> {
+    if let Some(acc) = account_id {
+        solen_plugin::validate_account_id(acc).map_err(Error::InvalidInput)?;
+    }
+    if tx.execute(
+        "UPDATE task SET plugin_account = ?2 WHERE id = ?1 AND kind IN ('pending', 'web')",
+        params![id.0, account_id],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 低频更新网页视频任务已持久化的下载字节数。
+pub(crate) fn set_web_saved_bytes(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    bytes: u64,
+) -> Result<(), Error> {
+    let val = i64::try_from(bytes)
+        .map_err(|_| Error::InvalidInput(format!("网页暂存字节数 {bytes} 超出允许范围")))?;
+    if tx.execute(
+        "UPDATE task SET web_saved_bytes = ?2 WHERE id = ?1 AND kind = 'web'",
+        params![id.0, val],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 记录落盘阶段因自动编号避开新出现重名文件而保留的原名。
+pub(crate) fn set_renamed_from(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    renamed_from: Option<&str>,
+) -> Result<(), Error> {
+    if tx.execute(
+        "UPDATE task SET renamed_from = ?2 WHERE id = ?1",
+        params![id.0, renamed_from],
+    )? == 0
+    {
         return Err(Error::NotFound(id));
     }
     Ok(())
@@ -2978,6 +3515,9 @@ struct Row {
     source_browser: Option<String>,
     batch_id: Option<i64>,
     file_etag_origin: Option<String>,
+    plugin_account: Option<String>,
+    account_wait: Option<String>,
+    web_saved_bytes: i64,
 }
 
 impl Row {
@@ -3045,6 +3585,9 @@ impl Row {
             source_browser: row.get(59)?,
             batch_id: row.get(60)?,
             file_etag_origin: row.get(61)?,
+            plugin_account: row.get(62)?,
+            account_wait: row.get(63)?,
+            web_saved_bytes: row.get(64)?,
         })
     }
 
@@ -3247,8 +3790,14 @@ impl Row {
         };
         let status = match (self.status.as_str(), self.error, self.failure, self.ask) {
             ("preparing", None, None, None) if !settled => Status::Preparing,
-            ("waiting", None, None, Some(ask)) if !settled => {
-                Status::Waiting(Ask::parse(&ask).ok_or_else(|| corrupt("在等什么"))?)
+            ("waiting", None, None, Some(ask)) => {
+                let parsed = Ask::parse(&ask).ok_or_else(|| corrupt("在等什么"))?;
+                let allowed =
+                    !settled || (parsed == Ask::AccountRequired && matches!(kind, Kind::Web(_)));
+                if !allowed {
+                    return Err(corrupt("状态"));
+                }
+                Status::Waiting(parsed)
             }
             ("running", None, None, None) if settled => Status::Running,
             ("queued", None, None, None) if settled => Status::Queued,
@@ -3291,6 +3840,24 @@ impl Row {
             .as_deref()
             .map(|code| BrowserKind::parse(code).ok_or_else(|| corrupt("来源浏览器")))
             .transpose()?;
+        let account_wait: Option<AccountWait> = self
+            .account_wait
+            .map(|text| serde_json::from_str(&text).map_err(|_| corrupt("账号等待信息")))
+            .transpose()?;
+        if (status == Status::Waiting(Ask::AccountRequired)) != account_wait.is_some() {
+            return Err(corrupt("账号等待信息"));
+        }
+        if let Some(ref acc) = self.plugin_account {
+            solen_plugin::validate_account_id(acc).map_err(|_| corrupt("插件账号编号"))?;
+            if !matches!(kind, Kind::Pending(_) | Kind::Web(_)) {
+                return Err(corrupt("插件账号列"));
+            }
+        }
+        let web_saved_bytes =
+            u64::try_from(self.web_saved_bytes).map_err(|_| corrupt("网页暂存进度"))?;
+        if !matches!(kind, Kind::Web(_)) && web_saved_bytes != 0 {
+            return Err(corrupt("网页暂存进度"));
+        }
         Ok(Task {
             id,
             spec: TaskSpec {
@@ -3320,6 +3887,9 @@ impl Row {
             },
             expected_checksum: self.expected_checksum,
             batch_id: self.batch_id.map(crate::BatchId),
+            plugin_account: self.plugin_account,
+            account_wait,
+            web_saved_bytes,
         })
     }
 }
@@ -4067,6 +4637,7 @@ mod tests {
             source_page: spec.source_page.as_ref(),
             source_browser: spec.source_browser,
             torrent: None,
+            plugin_account: None,
         };
         let id = insert_pending(tx, &pending, created_at)?;
         let settled = settle(tx, id, spec, work_dir, resume);
@@ -5651,6 +6222,7 @@ mod tests {
             source_page: None,
             source_browser: None,
             torrent,
+            plugin_account: None,
         }
     }
 
@@ -5687,8 +6259,24 @@ mod tests {
         );
         assert!(taken_paths(&tx).unwrap().is_empty());
         for ask in Ask::EVERY {
-            set_status(&tx, id, &Status::Waiting(ask)).unwrap();
-            assert_eq!(get(&tx, id).unwrap().unwrap().status, Status::Waiting(ask));
+            if ask == Ask::AccountRequired {
+                assert!(set_status(&tx, id, &Status::Waiting(ask)).is_err());
+                let wait = AccountWait {
+                    plugin: "alpha".into(),
+                    reason: solen_plugin::AccountReason::Missing,
+                    target: crate::AccountWaitTarget::AnyAccount,
+                    message: "请登录".into(),
+                };
+                set_status_with_wait(&tx, id, &Status::Waiting(ask), Some(&wait)).unwrap();
+                let loaded = get(&tx, id).unwrap().unwrap();
+                assert_eq!(loaded.status, Status::Waiting(ask));
+                assert_eq!(loaded.account_wait, Some(wait));
+            } else {
+                set_status(&tx, id, &Status::Waiting(ask)).unwrap();
+                let loaded = get(&tx, id).unwrap().unwrap();
+                assert_eq!(loaded.status, Status::Waiting(ask));
+                assert_eq!(loaded.account_wait, None);
+            }
             assert_eq!(waiting_for(&tx, ask).unwrap(), [id]);
         }
         set_status(&tx, id, &Status::Paused).unwrap();
@@ -6206,6 +6794,186 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(get(&tx, audio_id), Err(Error::Corrupt(_))));
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 第 16 版升到第 17 版保留全部任务与编号计数；验证 `plugin_account` 单默认账号不变量、退登保留 `task.plugin_account`
+    /// 与清零未核验 `web_saved_bytes`、已定稿 `Kind::Web` 进入 `Ask::AccountRequired` 以及卸载级联删除。
+    #[test]
+    fn v16_upgrades_to_v17_and_enforces_plugin_account_invariants() {
+        let dir = scratch("v16-upgrade");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = conn.transaction().unwrap();
+            for migration in &MIGRATIONS[..19] {
+                migration(&tx).unwrap();
+            }
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, source_browser, batch_id, web_extractor, web_video_id,
+                                   web_video, web_container, web_path, web_plugin, work_dir, status, created_at, queue_pos)
+                 VALUES ('web', '演示.mp4', 'https://example.test/v/1', '[]', 'chrome', 42, 'Ex', 'v1',
+                         '{\"id\":\"1\",\"ext\":\"mp4\",\"video\":\"unknown\",\"audio\":\"unknown\",\"height\":720,\"language\":null,\"size\":1024}',
+                         'original', ?1, 'tg-demo', ?2, 'paused', 20, 1024)",
+                params![text("演示.mp4"), text("演示.mp4.hsdl")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, file_path, file_accepts_ranges, file_etag, file_etag_origin,
+                                   work_dir, status, created_at, queue_pos)
+                 VALUES ('file', 'f.bin', 'https://cdn.example.test/f.bin', '[]', ?1, 1, '\"strong-1\"',
+                         'https://cdn.example.test', ?2, 'paused', 21, 2048)",
+                params![text("f.bin"), text("f.bin.hsdl")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO task (kind, title, url, headers, folder, status, created_at, queue_pos)
+                 VALUES ('pending', 'x', 'https://example.test/x', '[]', ?1, 'paused', 22, 3072)",
+                params![text("")],
+            )
+            .unwrap();
+            tx.execute("DELETE FROM task WHERE title = 'x'", [])
+                .unwrap();
+            tx.pragma_update(None, "user_version", 19).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        let has_batch_idx: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_task_batch'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_batch_idx, 1, "重建 task_v20 后必须保留 idx_task_batch 索引");
+        let tasks = list(&tx).unwrap();
+        assert_eq!(tasks.len(), 2);
+        let web_id = tasks[0].id;
+        assert_eq!(tasks[0].spec.source_browser, Some(BrowserKind::Chrome));
+        assert_eq!(tasks[0].batch_id, Some(crate::BatchId(42)));
+        assert_eq!(tasks[0].plugin_account, None);
+        assert_eq!(tasks[0].account_wait, None);
+        assert_eq!(tasks[0].web_saved_bytes, 0);
+        assert_eq!(
+            tasks[1].spec.file().unwrap().expected.etag_origin.as_deref(),
+            Some("https://cdn.example.test")
+        );
+        // 编号计数器保留（id=3 已删，新任务应分配 4）
+        let next_id = insert_pending(&tx, &pending(&m(""), None), 23).unwrap();
+        assert_eq!(next_id.0, 4);
+
+        put_plugin(
+            &tx,
+            &PluginRow {
+                id: "tg-demo".into(),
+                state: RowState::Installed,
+                source: PluginSource::Local {
+                    dir: m("plugins/tg-demo"),
+                },
+                installed: Some(Slot {
+                    version: "1.0.0".into(),
+                    dir: "v1.0.0-1".into(),
+                }),
+                previous: None,
+                commit: None,
+                skipped: None,
+                enabled: true,
+                auto_update: false,
+                permissions: Vec::new(),
+                settings: BTreeMap::new(),
+                installed_at: 30,
+            },
+        )
+        .unwrap();
+
+        let acc1 = solen_plugin::AccountMeta {
+            id: "10001".into(),
+            name: "甲号".into(),
+            handle: Some("@alpha".into()),
+            detail: Some("配额 10 GB".into()),
+            detail_i18n: Default::default(),
+        };
+        let acc2 = solen_plugin::AccountMeta {
+            id: "10002".into(),
+            name: "乙号".into(),
+            handle: None,
+            detail: None,
+            detail_i18n: Default::default(),
+        };
+        // 首次登录从任务舞台发起也自动设为默认账号
+        assert!(upsert_plugin_account(&tx, "tg-demo", &acc1, false, 100).unwrap());
+        assert_eq!(
+            default_active_plugin_account(&tx, "tg-demo").unwrap(),
+            Some("10001".to_owned())
+        );
+        // 原默认账号 active 时，从任务舞台登录另一账号不改变默认账号
+        assert!(!upsert_plugin_account(&tx, "tg-demo", &acc2, false, 110).unwrap());
+        assert_eq!(
+            default_active_plugin_account(&tx, "tg-demo").unwrap(),
+            Some("10001".to_owned())
+        );
+        // 从插件详情登录则切换默认账号
+        let acc3 = solen_plugin::AccountMeta {
+            id: "10003".into(),
+            name: "丙号".into(),
+            handle: Some("@gamma".into()),
+            detail: None,
+            detail_i18n: Default::default(),
+        };
+        assert!(upsert_plugin_account(&tx, "tg-demo", &acc3, true, 120).unwrap());
+        assert_eq!(
+            default_active_plugin_account(&tx, "tg-demo").unwrap(),
+            Some("10003".to_owned())
+        );
+        // 部分唯一索引禁止同一插件同时存在两行 is_default = 1
+        assert!(
+            tx.execute(
+                "UPDATE plugin_account SET is_default = 1 WHERE plugin = 'tg-demo' AND account_id = '10001'",
+                [],
+            )
+            .is_err()
+        );
+
+        // 绑定账号到已定稿 Web 任务，写入进度并转入 Waiting(Ask::AccountRequired)
+        set_task_plugin_account(&tx, web_id, Some("10003")).unwrap();
+        set_web_saved_bytes(&tx, web_id, 524_288).unwrap();
+        let wait = AccountWait {
+            plugin: "tg-demo".into(),
+            reason: solen_plugin::AccountReason::Expired,
+            target: crate::AccountWaitTarget::Specific("10003".into()),
+            message: "会话已过期".into(),
+        };
+        set_status_with_wait(
+            &tx,
+            web_id,
+            &Status::Waiting(Ask::AccountRequired),
+            Some(&wait),
+        )
+        .unwrap();
+        mark_plugin_account_expired(&tx, "tg-demo", "10003").unwrap();
+        assert_eq!(default_active_plugin_account(&tx, "tg-demo").unwrap(), None);
+
+        // 退登 10003：删除 plugin_account 行、顺位提升 active 且最新的 10002 为默认账号、清零 web_saved_bytes，
+        // 但 task.plugin_account 仍保留 "10003" 供重新登录核对！
+        let changed = logout_plugin_account(&tx, "tg-demo", "10003", &HashMap::new()).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].id, web_id);
+        assert_eq!(changed[0].web_saved_bytes, 0);
+        assert_eq!(changed[0].plugin_account.as_deref(), Some("10003"));
+        assert_eq!(
+            default_active_plugin_account(&tx, "tg-demo").unwrap(),
+            Some("10002".to_owned())
+        );
+
+        // 卸载插件级联删除其全部 plugin_account
+        delete_plugin(&tx, "tg-demo").unwrap();
+        assert!(plugin_accounts(&tx, "tg-demo").unwrap().is_empty());
+
         drop(tx);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

@@ -28,7 +28,11 @@ use crate::{
 const TEST_PLUGIN: &str = "html5";
 
 fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("solen-web-tests").join(name);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("solen-web-tests-{}", std::process::id()))
+        .join(format!("{name}-{seq}"));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -256,6 +260,7 @@ fn plugins_that_cannot_start_are_marked_broken() {
             runner,
             page,
             &[],
+            None,
             hs_m3u8_core::CancellationToken::new(),
             (crate::web::Preference::Compatible, None),
         )
@@ -349,6 +354,7 @@ fn web_draft(
         overwrite: false,
         auto_number: false,
         custom_name: None,
+        plugin_account: None,
         kind: DraftKind::Web(Box::new(WebDraft {
             plugin: TEST_PLUGIN.to_owned(),
             title: "两路".to_owned(),
@@ -376,6 +382,7 @@ fn create(service: &Service, draft: Draft) -> TaskId {
         source_page: None,
         source_browser: None,
         torrent: None,
+        plugin_account: None,
     };
     let id = store::insert_pending(&tx, &pending, 1).unwrap();
     let task = store::get(&tx, id).unwrap().unwrap();
@@ -396,7 +403,7 @@ fn refused(service: &Service, draft: Draft) -> Error {
     shared
         .runtime
         .clone()
-        .block_on(shared.establish(draft, None, |_, _, _, _, _| unreachable!("应当定不下")))
+        .block_on(shared.establish(draft, None, |_| unreachable!("应当定不下")))
         .unwrap_err()
 }
 
@@ -1168,6 +1175,7 @@ fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
                 source_page: None,
                 source_browser: None,
                 auto_categorize: false,
+                plugin_account: None,
             };
             let id = store::insert_pending(tx, &pending, 1)?;
             store::settle(tx, id, &spec, Some(&work_dir), None)?;

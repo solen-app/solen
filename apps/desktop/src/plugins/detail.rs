@@ -11,16 +11,21 @@ use gpui_kit::{
     Styled as _, div, px,
 };
 use solen_app::plugin::{
-    ChannelSelectionError, HostPattern, IncompatReason, Isolation, Listing, Release, SettingKind,
+    ChannelSelectionError, HostPattern, IncompatReason, Isolation, Listing, Op, Release,
+    SettingKind,
 };
-use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState, SettingValue, SiteChoice};
+use solen_app::{
+    InstallFrom, PluginAccountInfo, PluginAccountState, PluginFlowPhase, PluginInfo, PluginSource,
+    PluginState, SettingValue, SiteChoice,
+};
 
 use super::list::repo_install_from;
 use super::{
-    COLUMN_GAP, ChoiceState, PluginsEvent, PluginsView, ReadmeState, SIDE, SelectedPlugin, readme,
-    text,
+    ActiveDetailFlow, COLUMN_GAP, ChoiceState, PluginsEvent, PluginsView, ReadmeState, SIDE,
+    SelectedPlugin, readme, text,
 };
 use crate::format;
+use crate::plugin_ui::{self, FlowCallbacks, FlowKind};
 use crate::theme;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Stat, Toward};
 
@@ -107,6 +112,12 @@ impl PluginsView {
                 );
         };
         let selected_id = sel.id.as_str();
+
+        if let Some(active) = &self.active_flow
+            && active.plugin_id == selected_id
+        {
+            return self.render_detail_flow(active, single, cx);
+        }
 
         let listing_hit = self.listing_for(selected_id, sel.repository.as_deref());
         let listing_repo = listing_hit.map(|(repo, _)| repo);
@@ -407,6 +418,14 @@ impl PluginsView {
                 self.render_channel_and_auto(selected_id, info, listing, cx)
                     .into_any_element(),
             );
+        }
+
+        // 账号与浏览入口（稿 L1：已安装且清单声明了 login 或 browse）
+        if let Some(info) = installed
+            && info.version.is_some()
+            && let Some(l1) = self.render_accounts_and_browse_section(selected_id, info, cx)
+        {
+            sections.push(l1.into_any_element());
         }
 
         // 一句说明
@@ -1589,6 +1608,618 @@ impl PluginsView {
             .gap(px(10.))
             .child(widgets::caption(tr!("说明", "說明", "Documentation")))
             .child(body)
+    }
+
+    /// 详情右栏交互视图（稿 `L2` 登录 / 稿 `L3` 浏览）。
+    fn render_detail_flow(
+        &self,
+        active: &ActiveDetailFlow,
+        single: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let now = std::time::Instant::now();
+        let snap = &active.snapshot;
+        let title_text = match &snap.phase {
+            PluginFlowPhase::Showing { view, .. } => {
+                crate::i18n::plugin(&view.title, &view.title_i18n).to_owned()
+            }
+            _ => active.fallback_title.clone(),
+        };
+        let status_pill = plugin_ui::flow_status_pill(snap, active.kind, now);
+        let pad_x = if single { SIDE } else { COLUMN_GAP };
+
+        let top_bar = div()
+            .flex_none()
+            .px(px(pad_x))
+            .pt(px(20.))
+            .pb(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        Button::new(
+                            "flow-back-detail",
+                            tr!("‹ 详情", "‹ 詳情", "‹ Details"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_active_flow(window, cx);
+                        })),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(title_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when_some(status_pill, |right, pill| {
+                        right.child(
+                            div()
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(theme::rule())
+                                .text_size(px(12.))
+                                .text_color(theme::ink_2())
+                                .child(pill),
+                        )
+                    })
+                    .child(
+                        Button::new(
+                            "close-plugins-flow",
+                            tr!("关闭", "關閉", "Close"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_active_flow(window, cx);
+                            cx.emit(PluginsEvent::Dismissed);
+                        })),
+                    )
+                    .child(widgets::kbd("Esc")),
+            );
+
+        let source_bar =
+            div()
+                .flex_none()
+                .px(px(pad_x))
+                .pb(px(14.))
+                .child(plugin_ui::render_host_source_line(
+                    &snap.plugin_name,
+                    &snap.plugin_name_i18n,
+                    snap.plugin_version.as_deref(),
+                    snap.plugin_source.as_ref(),
+                    snap.plugin_commit.as_deref(),
+                    active.kind == FlowKind::Login,
+                ));
+
+        let (body, actions_row) = plugin_ui::render_flow_body_and_actions(
+            snap,
+            active.inputs.as_ref(),
+            now,
+            false,
+            None,
+            FlowCallbacks {
+                toward: Toward::Right,
+                on_select_value: std::rc::Rc::new(|this: &mut Self, key, val, cx| {
+                    this.select_flow_value(key, val, cx);
+                }),
+                on_submit_action: std::rc::Rc::new(|this: &mut Self, act_id, window, cx| {
+                    this.submit_active_flow(act_id, window, cx);
+                }),
+                on_cancel: std::rc::Rc::new(|this: &mut Self, window, cx| {
+                    this.cancel_active_flow(window, cx);
+                }),
+                on_reopen: std::rc::Rc::new(|this: &mut Self, window, cx| {
+                    this.reopen_active_flow(window, cx);
+                }),
+            },
+            cx,
+        );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(source_bar)
+            .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(pad_x))
+                    .py(px(22.))
+                    .child(body)
+                    .overflow_y_scrollbar()
+                    .id(SharedString::from(format!(
+                        "detail-flow-scroll-{}",
+                        snap.flow_id
+                    ))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(pad_x))
+                    .pb(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(div().h(px(1.)).bg(theme::rule()))
+                    .child(actions_row),
+            )
+    }
+
+    /// 详情页「账号」与「浏览」一节（稿 `L1`）。
+    fn render_accounts_and_browse_section(
+        &self,
+        id: &str,
+        info: &PluginInfo,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let has_login = info.ops.contains(&Op::Login);
+        let has_browse = info.ops.contains(&Op::Browse) && !info.ui_entries.is_empty();
+        if !has_login && !has_browse {
+            return None;
+        }
+        let usable = info.enabled
+            && matches!(
+                info.state,
+                PluginState::Ready | PluginState::UpdateFailed(_)
+            );
+        if !usable {
+            let reason = if !info.enabled {
+                tr!(
+                    "启用插件后可登录账号与浏览内容",
+                    "啟用外掛後可登入帳號與瀏覽內容",
+                    "Enable this plugin to sign in or browse"
+                )
+            } else {
+                tr!(
+                    "插件就绪后可登录账号与浏览内容",
+                    "外掛就緒後可登入帳號與瀏覽內容",
+                    "Accounts and browse entries are available when the plugin is ready"
+                )
+            };
+            return Some(widgets::note(reason, false));
+        }
+
+        let mut columns: Vec<AnyElement> = Vec::new();
+        if has_login {
+            let has_active_single_flight = self
+                .tasks
+                .read(cx)
+                .service()
+                .active_plugin_login(id)
+                .is_some();
+            let notice = self
+                .detail_notice
+                .as_ref()
+                .filter(|(pid, _)| pid == id)
+                .map(|(_, msg)| msg.clone());
+            let total_accounts = info.accounts.len();
+            let mut acct_children: Vec<AnyElement> = Vec::new();
+            acct_children
+                .push(widgets::caption(tr!("账号", "帳號", "Accounts")).into_any_element());
+            if let Some(msg) = notice {
+                acct_children.push(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::accent())
+                        .child(msg)
+                        .into_any_element(),
+                );
+            }
+            if info.accounts.is_empty() {
+                let pid = id.to_owned();
+                let btn_label = if has_active_single_flight {
+                    tr!("继续登录…", "繼續登入…", "Continue sign-in…")
+                } else {
+                    tr!("登录", "登入", "Sign in")
+                };
+                acct_children.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(theme::ink_2())
+                                .child(tr!("尚未登录账号", "尚未登入帳號", "No account signed in")),
+                        )
+                        .child(
+                            Button::new(
+                                SharedString::from(format!("plugin-login-{id}")),
+                                btn_label,
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.start_login_flow(pid.clone(), window, cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                for (a_idx, acc) in info.accounts.iter().enumerate() {
+                    acct_children.push(
+                        self.render_account_card(id, acc, a_idx, total_accounts, cx)
+                            .into_any_element(),
+                    );
+                }
+                let pid = id.to_owned();
+                let add_label = if has_active_single_flight {
+                    tr!(
+                        "继续进行中的登录…",
+                        "繼續進行中的登入…",
+                        "Continue active sign-in…"
+                    )
+                } else {
+                    tr!("登录其他账号", "登入其他帳號", "Sign in to another account")
+                };
+                acct_children.push(
+                    div()
+                        .flex()
+                        .child(
+                            Button::new(
+                                SharedString::from(format!("plugin-login-more-{id}")),
+                                add_label,
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.start_login_flow(pid.clone(), window, cx);
+                                },
+                            )),
+                        )
+                        .into_any_element(),
+                );
+            }
+
+            columns.push(
+                div()
+                    .flex_1()
+                    .min_w(px(260.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(acct_children)
+                    .into_any_element(),
+            );
+        }
+
+        if has_browse {
+            let entry_buttons: Vec<AnyElement> = info
+                .ui_entries
+                .iter()
+                .map(|entry| {
+                    let pid = id.to_owned();
+                    let ekey = entry.key.clone();
+                    let label = crate::i18n::plugin(&entry.label, &entry.label_i18n).to_owned();
+                    let fallback = label.clone();
+                    Button::new(
+                        SharedString::from(format!("plugin-browse-{id}-{}", entry.key)),
+                        label,
+                        Kind::Secondary,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_browse_flow(
+                            pid.clone(),
+                            ekey.clone(),
+                            fallback.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+
+            columns.push(
+                div()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(widgets::caption(tr!("浏览", "瀏覽", "Browse")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .children(entry_buttons),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .pt(px(14.))
+                .border_t_1()
+                .border_color(theme::rule())
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap_x(px(28.))
+                .gap_y(px(16.))
+                .children(columns),
+        )
+    }
+
+    fn render_account_card(
+        &self,
+        plugin_id: &str,
+        acc: &PluginAccountInfo,
+        idx: usize,
+        total_accounts: usize,
+        cx: &Context<Self>,
+    ) -> Div {
+        let avatar_char = acc
+            .name
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "•".to_owned());
+        let handle_or_id = acc.handle.as_deref().unwrap_or(&acc.account_id).to_owned();
+        let day = crate::clock::local(acc.logged_in_at, "%m-%d").unwrap_or_else(|| "—".to_owned());
+        let is_expired = acc.state == PluginAccountState::Expired;
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if total_accounts >= 2 && acc.is_default {
+            meta_parts.push(tr!("默认", "預設", "Default").to_owned());
+        }
+        meta_parts.push(if is_expired {
+            tr_format!("已过期 · {day}", "已過期 · {day}", "Expired · {day}")
+        } else {
+            tr_format!("已登录 · {day}", "已登入 · {day}", "Signed in · {day}")
+        });
+        if let Some(det) = acc.detail.as_deref() {
+            let localized = crate::i18n::plugin(det, &acc.detail_i18n);
+            if !localized.is_empty() {
+                meta_parts.push(localized.to_owned());
+            }
+        }
+
+        let confirming_count = self
+            .confirm_logout
+            .as_ref()
+            .filter(|(pid, aid, _)| pid == plugin_id && aid == &acc.account_id)
+            .map(|(_, _, n)| *n);
+
+        let pid_def = plugin_id.to_owned();
+        let aid_def = acc.account_id.clone();
+        let pid_out = plugin_id.to_owned();
+        let aid_out = acc.account_id.clone();
+
+        div()
+            .px(px(14.))
+            .py(px(12.))
+            .rounded(px(widgets::CONTAINER_RADIUS))
+            .bg(theme::wash())
+            .border_1()
+            .border_color(if is_expired {
+                theme::alpha(theme::warn(), 0.45)
+            } else {
+                theme::rule()
+            })
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(theme::wash())
+                            .border_1()
+                            .border_color(theme::outline())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::ink())
+                            .child(avatar_char),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::ink())
+                                            .child(acc.name.clone()),
+                                    )
+                                    .child(
+                                        widgets::mono(div())
+                                            .flex_none()
+                                            .text_size(px(11.5))
+                                            .text_color(theme::ink_3())
+                                            .child(handle_or_id),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(if is_expired {
+                                        theme::warn()
+                                    } else {
+                                        theme::ink_3()
+                                    })
+                                    .child(meta_parts.join(" · ")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(total_accounts >= 2 && !acc.is_default, |ops| {
+                                ops.child(
+                                    Button::new(
+                                        SharedString::from(format!("acct-default-{plugin_id}-{idx}")),
+                                        tr!("设为默认", "設為預設", "Set default"),
+                                        Kind::Text,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.detail_error = this
+                                            .tasks
+                                            .read(cx)
+                                            .service()
+                                            .set_default_plugin_account(&pid_def, &aid_def)
+                                            .err()
+                                            .map(|err| crate::i18n::error(&err));
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(is_expired, |ops| {
+                                let pid_re = plugin_id.to_owned();
+                                ops.child(
+                                    Button::new(
+                                        SharedString::from(format!("acct-relogin-{plugin_id}-{idx}")),
+                                        tr!("重新登录", "重新登入", "Sign in again"),
+                                        Kind::Warn,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_login_flow(pid_re.clone(), window, cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("acct-logout-{plugin_id}-{idx}")),
+                                    tr!("退出登录", "登出", "Sign out"),
+                                    Kind::Text,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_logout_account(
+                                        pid_out.clone(),
+                                        aid_out.clone(),
+                                        cx,
+                                    );
+                                })),
+                            ),
+                    ),
+            )
+            .when_some(confirming_count, |card, active_tasks| {
+                let pid_yes = plugin_id.to_owned();
+                let aid_yes = acc.account_id.clone();
+                card.child(
+                    div()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(theme::rule())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(theme::warn())
+                                .child(tr_format!(
+                                    "将停止正在使用此账号的 {active_tasks} 个任务并清除本地会话数据。",
+                                    "將停止正在使用此帳號的 {active_tasks} 個任務並清除本機工作階段資料。",
+                                    "Stops {active_tasks} active tasks using this account and clears local session data."
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new(
+                                        SharedString::from(format!(
+                                            "acct-logout-cancel-{plugin_id}-{idx}"
+                                        )),
+                                        tr!("取消", "取消", "Cancel"),
+                                        Kind::Text,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_logout = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Button::new(
+                                        SharedString::from(format!(
+                                            "acct-logout-confirm-{plugin_id}-{idx}"
+                                        )),
+                                        tr!("确认退出", "確認登出", "Sign out"),
+                                        Kind::Warn,
+                                    )
+                                    .size(Size::Small)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.execute_logout_account(
+                                            pid_yes.clone(),
+                                            aid_yes.clone(),
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

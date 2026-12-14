@@ -114,7 +114,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 清搜索 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表。
+    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 舞台内插件登录会话 → 清搜索 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表。
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
@@ -124,6 +124,8 @@ impl Shell {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
+        } else if self.stage_login.is_some() {
+            self.cancel_stage_login(window, cx);
         } else if !self.list.read(cx).search().is_empty() {
             self.clear_search(window, cx);
         } else if self.list.read(cx).is_multi() {
@@ -206,7 +208,7 @@ impl Shell {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
                 Act::Start { ready, .. } => *ready,
-                Act::ShowPage | Act::DuplicateAutoNumber(_) => true,
+                Act::ShowPage | Act::DuplicateAutoNumber(_) | Act::PluginLogin { .. } => true,
                 _ => false,
             })
         });

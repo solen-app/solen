@@ -1961,6 +1961,13 @@ fn asking(ask: Ask, offer: Option<&Offer>) -> String {
         (Ask::Duplicate, _) => {
             tr!("已有同名文件", "已有同名檔案", "File already exists").to_owned()
         }
+        (Ask::AccountRequired, Some(Offer::AccountRequired(offer))) => tr_format!(
+            "需要登录 · {}",
+            "需要登入 · {}",
+            "Sign-in required · {}",
+            crate::i18n::plugin(&offer.name, &offer.name_i18n)
+        ),
+        (Ask::AccountRequired, _) => tr!("需要登录", "需要登入", "Sign-in required").to_owned(),
     }
 }
 
@@ -1979,6 +1986,7 @@ fn ask_label(ask: Ask, offer: Option<&Offer>) -> &'static str {
         Ask::Page(PageAsk::Play) => tr!("播放", "播放", "Play"),
         Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
         Ask::Duplicate => tr!("处理重名", "處理重名", "Resolve"),
+        Ask::AccountRequired => tr!("去登录", "去登入", "Sign in"),
     }
 }
 

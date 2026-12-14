@@ -471,6 +471,15 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             handle.set_site_plugin(&host, &plugin)?;
             Done::Now(json!({}))
         }
+        Call::SetPluginDefaultAccount(call::PluginAccountParam { id, account_id }) => {
+            handle.set_default_plugin_account(&id, &account_id)?;
+            Done::Now(json!({}))
+        }
+        Call::LogoutPluginAccount(call::PluginAccountParam { id, account_id }) => {
+            later(handle.logout_plugin_account(&id, &account_id), |()| {
+                json!({})
+            })
+        }
         Call::BrowserStatus => {
             let statuses = match std::env::current_exe() {
                 Ok(exe) => handle.refresh_browser_statuses(&exe, &context.data_dir),
@@ -856,17 +865,18 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         },
         call::Answer::Web { choice, folder } => {
             let cat = match handle.stage(id)? {
-                Some(Stage::Asking(Offer::WebQuality(resolved))) => Some(
-                    if resolved
-                        .choices
-                        .get(choice)
-                        .is_some_and(|c| c.video.is_none())
-                    {
-                        solen_app::Category::Audio
-                    } else {
-                        solen_app::Category::Video
-                    },
-                ),
+                Some(Stage::Asking(Offer::WebQuality(resolved))) => {
+                    match resolved.choices.get(choice) {
+                        Some(c) if c.is_generic_asset() => Some(
+                            handle
+                                .settings()?
+                                .categories
+                                .classify_file(&format!("asset.{}", c.ext)),
+                        ),
+                        Some(c) if c.video.is_none() => Some(solen_app::Category::Audio),
+                        _ => Some(solen_app::Category::Video),
+                    }
+                }
                 _ => Some(solen_app::Category::Video),
             };
             Answer::Web {

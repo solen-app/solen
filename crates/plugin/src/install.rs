@@ -30,9 +30,11 @@ use crate::archive::{self, UnpackError};
 use crate::compat::{HostCompat, IncompatReason};
 use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
 use crate::manifest::{LoadError, LoadedPlugin, ManifestError, RuntimeKind};
+use crate::multiplex::{SlotGateRegistry, SlotKey};
 use crate::protocol::{HelloAck, PluginError};
 use crate::runner::{Runner, RunnerConfig, clean_command};
 use crate::runtime::Bundle;
+use crate::ui::account_dir_key;
 
 /// pip 离线安装最多多久：不联网，只解包。
 const PIP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -243,6 +245,8 @@ pub struct Home {
     unpacking: tokio::sync::Mutex<()>,
     /// 同一个目标文件（共用的 wheel 或包）的并发下载互斥，避免争用续传目录
     downloads: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// 跨 `Runner` 代际全局共享的槽位生命周期互斥锁表
+    slot_gates: Arc<SlotGateRegistry>,
 }
 
 impl Home {
@@ -257,7 +261,12 @@ impl Home {
             compat,
             unpacking: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(HashMap::new()),
+            slot_gates: Arc::new(SlotGateRegistry::new()),
         }
+    }
+
+    pub fn slot_gates(&self) -> &Arc<SlotGateRegistry> {
+        &self.slot_gates
     }
 
     pub fn compat(&self) -> &HostCompat {
@@ -290,6 +299,16 @@ impl Home {
     /// 插件 `id` 的缓存目录。
     pub fn cache_dir(&self, id: &str) -> PathBuf {
         self.installed(id).join("cache")
+    }
+
+    /// 插件 `id` 的宿主私有下载核验根目录（绝不加入任何子进程沙盒白名单）。
+    pub fn verified_dir(&self, id: &str) -> PathBuf {
+        self.installed(id).join("verified")
+    }
+
+    /// 插件 `id` 下指定任务的宿主私有核验目录 `installed/<id>/verified/task-<task_id>`。
+    pub fn verified_task_dir(&self, id: &str, task_id: i64) -> PathBuf {
+        self.verified_dir(id).join(format!("task-{task_id}"))
     }
 
     /// 插件 `id` 装好的版本 `slot` 的目录。
@@ -370,6 +389,9 @@ impl Home {
             sdk_dir: self.sdk_dir(),
             settings,
             timeout,
+            slot_gates: self.slot_gates.clone(),
+            initial_proxy: String::new(),
+            initial_speed_limit: None,
         })
     }
 
@@ -589,6 +611,9 @@ impl Home {
             sdk_dir: self.sdk_dir(),
             settings: BTreeMap::new(),
             timeout: CHECK_TIMEOUT,
+            slot_gates: Arc::new(SlotGateRegistry::new()),
+            initial_proxy: String::new(),
+            initial_speed_limit: None,
         };
         hello(config, cancel).await?;
         // 放成版本目录：只留包与依赖库
@@ -646,6 +671,133 @@ impl Home {
         hello(config, cancel).await
     }
 
+    /// 将已关停的临时登录槽 `ephemeral/<flow>` 原子移交至正式账号目录 `accounts/<account_key>`。
+    ///
+    /// 调用前临时登录子进程（以及同账号重登时的旧账号子进程）须已关停退出；本方法同时在跨代际槽锁保护下执行：
+    /// - 新账号：清空 `cache/ephemeral/<flow>/tmp/` 后，将 `data` 与 `cache` 分别重命名到位；
+    /// - 已有同账号重登：采用 `.bak` 崩溃安全三步目录替换更新 `data/accounts/<account_key>`，清理 `cache/ephemeral/<flow>`
+    ///   并保留 `cache/accounts/<account_key>/staging/` 下的断点文件、删除其余旧缓存。
+    pub async fn commit_ephemeral_account(
+        &self,
+        plugin_id: &str,
+        flow: &str,
+        account_id: &str,
+    ) -> Result<(), InstallError> {
+        let account_key = account_dir_key(account_id);
+        let _ephem_guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Login(flow.to_owned()))
+            .await;
+        let _acct_guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Account(account_key.clone()))
+            .await;
+
+        let data_root = self.data_dir(plugin_id);
+        let cache_root = self.cache_dir(plugin_id);
+        let flow_owned = flow.to_owned();
+        blocking(move || {
+            let ephem_data = data_root.join("ephemeral").join(&flow_owned);
+            let ephem_cache = cache_root.join("ephemeral").join(&flow_owned);
+            let accounts_data_parent = data_root.join("accounts");
+            let accounts_cache_parent = cache_root.join("accounts");
+            std::fs::create_dir_all(&accounts_data_parent)
+                .map_err(|err| InstallError::disk(&accounts_data_parent, &err))?;
+            std::fs::create_dir_all(&accounts_cache_parent)
+                .map_err(|err| InstallError::disk(&accounts_cache_parent, &err))?;
+
+            let acct_data = accounts_data_parent.join(&account_key);
+            let acct_cache = accounts_cache_parent.join(&account_key);
+            let _ = std::fs::remove_dir_all(ephem_cache.join("tmp"));
+
+            if !acct_data.exists() {
+                if ephem_data.is_dir() {
+                    rename_blocking(&ephem_data, &acct_data)?;
+                } else {
+                    std::fs::create_dir_all(&acct_data)
+                        .map_err(|err| InstallError::disk(&acct_data, &err))?;
+                }
+            } else {
+                let bak_data = accounts_data_parent.join(format!("{account_key}.bak"));
+                if bak_data.exists() {
+                    std::fs::remove_dir_all(&bak_data)
+                        .map_err(|err| InstallError::disk(&bak_data, &err))?;
+                }
+                rename_blocking(&acct_data, &bak_data)?;
+                let promoted = if ephem_data.is_dir() {
+                    rename_blocking(&ephem_data, &acct_data)
+                } else {
+                    std::fs::create_dir_all(&acct_data)
+                        .map_err(|err| InstallError::disk(&acct_data, &err))
+                };
+                if let Err(err) = promoted {
+                    let _rollback = rename_dir(&bak_data, &acct_data);
+                    return Err(err);
+                }
+                let _ = std::fs::remove_dir_all(&bak_data);
+            }
+
+            if !acct_cache.exists() {
+                if ephem_cache.is_dir() {
+                    rename_blocking(&ephem_cache, &acct_cache)?;
+                } else {
+                    std::fs::create_dir_all(&acct_cache)
+                        .map_err(|err| InstallError::disk(&acct_cache, &err))?;
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&ephem_cache);
+                if let Ok(entries) = std::fs::read_dir(&acct_cache) {
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy() != "staging" {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                let _ = std::fs::remove_dir_all(&path);
+                            } else {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// 清理已取消、失败或超时的临时登录槽目录 `ephemeral/<flow>`（获取临时槽锁确认进程已退出后执行）。
+    pub async fn discard_ephemeral_login(&self, plugin_id: &str, flow: &str) {
+        let _guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Login(flow.to_owned()))
+            .await;
+        let ephem_data = self.data_dir(plugin_id).join("ephemeral").join(flow);
+        let ephem_cache = self.cache_dir(plugin_id).join("ephemeral").join(flow);
+        blocking_cleanup(move || {
+            let _ = std::fs::remove_dir_all(&ephem_data);
+            let _ = std::fs::remove_dir_all(&ephem_cache);
+        })
+        .await;
+    }
+
+    /// 删除指定账号的本地会话与缓存目录（获取账号槽锁确认进程已退出后执行）。
+    pub async fn remove_account_dirs(&self, plugin_id: &str, account_id: &str) {
+        let account_key = account_dir_key(account_id);
+        let _guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Account(account_key.clone()))
+            .await;
+        let acct_data = self.data_dir(plugin_id).join("accounts").join(&account_key);
+        let acct_cache = self
+            .cache_dir(plugin_id)
+            .join("accounts")
+            .join(&account_key);
+        blocking_cleanup(move || {
+            let _ = std::fs::remove_dir_all(&acct_data);
+            let _ = std::fs::remove_dir_all(&acct_cache);
+        })
+        .await;
+    }
+
     /// 删掉插件 `id` 的全部（各版本与数据目录）；删不掉的留给下次启动的 [`Home::sweep`]。
     pub async fn remove(&self, id: &str) {
         let dir = self.installed(id);
@@ -655,10 +807,24 @@ impl Home {
         .await;
     }
 
-    /// 删掉不再用的：`staging/`、`packages/`；`keep` 里没有的插件的目录，与各插件 `keep` 里没有的版本目录（数据与
-    /// 缓存目录留着）；`digests` 里没有的依赖库；不是这一版应用带的运行时。删不掉的留着，下次再删。在没有插件进程
-    /// 在跑时调用。
+    /// 删掉不再用的：`staging/`、`packages/`；`keep` 里没有的插件的目录，与各插件 `keep` 里没有的版本目录（数据、缓存与
+    /// 核验目录留着）；`digests` 里没有的依赖库；不是这一版应用带的运行时。在没有插件进程在跑时调用。
     pub async fn sweep(&self, keep: BTreeMap<String, BTreeSet<String>>, digests: BTreeSet<String>) {
+        self.sweep_runtime_state(keep, digests, None, None).await;
+    }
+
+    /// 应用启动时（无任何插件子进程运行）的完整清扫：包含 [`Home::sweep`] 的全部范围，并额外清理：
+    /// 1. `data/ephemeral/`、`cache/ephemeral/` 与各层 `cache/**/tmp/`；
+    /// 2. 同账号重登三步替换中断遗留的 `data/accounts/<account_key>.bak`（主目录缺失时原子回滚恢复，并存时删除 `.bak`）；
+    /// 3. 已不在 SQLite `plugin_account`（`valid_accounts`）中的孤儿 `accounts/<account_key>` 目录；
+    /// 4. 已不在未完成任务集合（`active_task_ids`）中的孤儿 `verified/task-<id>` 与 `staging/task-<id>` 目录。
+    pub async fn sweep_runtime_state(
+        &self,
+        keep: BTreeMap<String, BTreeSet<String>>,
+        digests: BTreeSet<String>,
+        valid_accounts: Option<BTreeMap<String, BTreeSet<String>>>,
+        active_task_ids: Option<BTreeSet<i64>>,
+    ) {
         let root = self.root.clone();
         let runtimes: BTreeSet<String> = self
             .bundle
@@ -690,6 +856,18 @@ impl Home {
                     })
                     .unwrap_or_default()
             };
+            let sweep_task_dirs = |parent: &Path, active: &BTreeSet<i64>| {
+                for name in names(parent) {
+                    let keep_task = name
+                        .strip_prefix("task-")
+                        .and_then(|num| num.parse::<i64>().ok())
+                        .is_some_and(|tid| active.contains(&tid));
+                    if !keep_task {
+                        let _left = std::fs::remove_dir_all(parent.join(&name));
+                    }
+                }
+            };
+
             let sdk = root.join("sdk");
             for name in names(&sdk) {
                 if name != current_sdk_dir {
@@ -705,8 +883,72 @@ impl Home {
                     }
                     Some(slots) => {
                         for name in names(&dir) {
-                            if name != "data" && name != "cache" && !slots.contains(&name) {
+                            if name != "data"
+                                && name != "cache"
+                                && name != "verified"
+                                && !slots.contains(&name)
+                            {
                                 let _left = std::fs::remove_dir_all(dir.join(&name));
+                            }
+                        }
+
+                        let data_dir = dir.join("data");
+                        let cache_dir = dir.join("cache");
+                        let verified_dir = dir.join("verified");
+
+                        let _ = std::fs::remove_dir_all(data_dir.join("ephemeral"));
+                        let _ = std::fs::remove_dir_all(cache_dir.join("ephemeral"));
+                        for tmp_parent in [
+                            cache_dir.clone(),
+                            cache_dir.join("anonymous"),
+                            cache_dir.join("shared"),
+                        ] {
+                            let _ = std::fs::remove_dir_all(tmp_parent.join("tmp"));
+                        }
+
+                        let data_accounts = data_dir.join("accounts");
+                        for acct_entry in names(&data_accounts) {
+                            if let Some(stem) = acct_entry.strip_suffix(".bak") {
+                                let bak_path = data_accounts.join(&acct_entry);
+                                let primary_path = data_accounts.join(stem);
+                                if !primary_path.exists() {
+                                    let _ = rename_dir(&bak_path, &primary_path);
+                                } else {
+                                    let _ = std::fs::remove_dir_all(&bak_path);
+                                }
+                            }
+                        }
+
+                        let cache_accounts = cache_dir.join("accounts");
+                        for acct_key in names(&cache_accounts) {
+                            let _ =
+                                std::fs::remove_dir_all(cache_accounts.join(&acct_key).join("tmp"));
+                        }
+
+                        if let Some(ref acc_map) = valid_accounts {
+                            let allowed_keys: BTreeSet<String> = acc_map
+                                .get(&id)
+                                .into_iter()
+                                .flatten()
+                                .map(|aid| account_dir_key(aid))
+                                .collect();
+                            for base in [&data_accounts, &cache_accounts] {
+                                for acct_key in names(base) {
+                                    if !allowed_keys.contains(&acct_key) {
+                                        let _ = std::fs::remove_dir_all(base.join(&acct_key));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(ref active_tids) = active_task_ids {
+                            sweep_task_dirs(&verified_dir, active_tids);
+                            sweep_task_dirs(&cache_dir.join("staging"), active_tids);
+                            for acct_key in names(&cache_accounts) {
+                                sweep_task_dirs(
+                                    &cache_accounts.join(&acct_key).join("staging"),
+                                    active_tids,
+                                );
                             }
                         }
                     }

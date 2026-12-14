@@ -30,6 +30,7 @@ pub(crate) mod hooks;
 mod in_page;
 mod login;
 mod pages;
+mod plugin_accounts;
 mod plugins;
 mod prepare;
 mod resolve;
@@ -462,6 +463,10 @@ struct Ending {
     ran: Duration,
     /// 完成的时刻，Unix 秒；没完成时为 None，不改存储里的
     finished_at: Option<i64>,
+    /// 进入 `Status::Waiting(Ask::AccountRequired)` 时一并持久化的插件与等待目标
+    account_wait: Option<crate::AccountWait>,
+    /// 网页视频任务低频持久化的已下载暂存字节数；None 时不改存储里的
+    web_saved_bytes: Option<u64>,
 }
 
 impl Ending {
@@ -475,6 +480,8 @@ impl Ending {
             seeding: None,
             ran: Duration::ZERO,
             finished_at: None,
+            account_wait: None,
+            web_saved_bytes: None,
         }
     }
 
@@ -483,6 +490,7 @@ impl Ending {
         self.ran += earlier.ran;
         self.total = self.total.or(earlier.total);
         self.resume = self.resume.or_else(|| earlier.resume.clone());
+        self.web_saved_bytes = self.web_saved_bytes.or(earlier.web_saved_bytes);
         self
     }
 
@@ -499,6 +507,14 @@ impl Ending {
         }
         if let Some(seeding) = self.seeding {
             task.seeding = seeding;
+        }
+        task.account_wait = if self.status == Status::Waiting(crate::Ask::AccountRequired) {
+            self.account_wait.clone()
+        } else {
+            None
+        };
+        if let Some(bytes) = self.web_saved_bytes {
+            task.web_saved_bytes = bytes;
         }
     }
 }
@@ -558,6 +574,8 @@ struct Shared {
     pikpak_endpoints: pikpak::Endpoints,
     /// 插件的状态、安装与认领
     plugins: plugins::Plugins,
+    /// 插件原生 `login` / `browse` 活跃交互会话表
+    plugin_flows: plugin_accounts::PluginFlows,
     /// 跨引擎速度统计与插件限速中转
     speed: Arc<speed::SpeedManager>,
     /// 跨引擎全局限速分配协程；关闭时取消
@@ -640,11 +658,21 @@ impl Service {
             .filter(|task| task.seeding)
             .map(|task| task.id)
             .collect();
-        // 完成了的网页视频任务的任务目录：完成时写存储没成、事后补写的，或写进后、删之前退出的，留到这里删
-        let finished_web: Vec<PathBuf> = tasks
+        // 完成了的网页视频任务的任务目录与核验目录：完成时写存储没成、事后补写的，或写进后、删之前退出的，留到这里删
+        let finished_web: Vec<(TaskId, String, Option<String>, Option<PathBuf>)> = tasks
             .into_iter()
-            .filter(|task| task.status == Status::Done && task.spec.web().is_some())
-            .filter_map(|task| task.work_dir)
+            .filter_map(|task| {
+                if task.status != Status::Done {
+                    return None;
+                }
+                let web = task.spec.web()?;
+                Some((
+                    task.id,
+                    web.plugin.clone(),
+                    task.plugin_account,
+                    task.work_dir,
+                ))
+            })
             .collect();
         tx.commit()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -662,7 +690,14 @@ impl Service {
         };
         let events = Outbox::default();
         let receiver = events.subscribe();
-        let plugins = plugins::Plugins::new(plugins, plugin_rows, site_plugins, plugin_repos)?;
+        let plugins = plugins::Plugins::new(
+            plugins,
+            plugin_rows,
+            site_plugins,
+            plugin_repos,
+            &settings.proxy,
+            settings.download_limit.map(NonZeroU64::get),
+        )?;
         let data_root = store.path().and_then(Path::parent).map(Path::to_path_buf);
         let probe_dir = data_root
             .as_deref()
@@ -703,6 +738,7 @@ impl Service {
             pikpak: Mutex::new(None),
             pikpak_endpoints: pikpak,
             plugins,
+            plugin_flows: plugin_accounts::PluginFlows::new(),
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
             checksums: Mutex::new(HashMap::new()),
@@ -733,7 +769,13 @@ impl Service {
             service.shared.speed.notify();
             let shared = service.shared.clone();
             service.shared.tracker.spawn(async move {
-                for work_dir in finished_web {
+                for (tid, plugin_id, account_id, work_dir) in finished_web {
+                    shared
+                        .clean_web_plugin_artifacts(&plugin_id, account_id.as_deref(), tid)
+                        .await;
+                    let Some(work_dir) = work_dir else {
+                        continue;
+                    };
                     // 这期间移除了那个任务、又新建了同一输出的任务时，目录是新任务的
                     let taken = shared.write(|tx| {
                         Ok(store::list(tx)?.iter().any(|task| {
@@ -809,15 +851,20 @@ impl Service {
         drop(lock(&self.shared.speed_task).take());
         drop(lock(&self.shared.proxy_probe).take());
         let runtime = self.runtime.as_ref().expect("运行时只在释放时取走");
+        runtime.block_on(self.shared.cancel_all_plugin_flows());
         let tracker = &self.shared.tracker;
         tracker.close();
         let _timed_out =
             runtime.block_on(async { tokio::time::timeout(CLOSE_TIMEOUT, tracker.wait()).await });
         let runners = self.shared.plugins.take_runners();
         runtime.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
             for runner in runners {
-                runner.stop_workers().await;
+                set.spawn(async move {
+                    runner.stop_workers().await;
+                });
             }
+            while set.join_next().await.is_some() {}
         });
         // 在途的换令牌发出后旧的 refresh_token 即作废：等它收下、存好新的（一次接口请求的时限内）
         let session = lock(&self.shared.pikpak).clone();
@@ -1463,6 +1510,14 @@ impl Handle {
             });
             task
         };
+        if let Some((plugin_id, snapshot)) =
+            self.shared.speed.update_multiplex_task_limit(id, limit)
+            && let Some(runner) = self.shared.plugins.runner(&plugin_id)
+        {
+            self.runtime().spawn(async move {
+                runner.update_control(None, None, Some(&snapshot)).await;
+            });
+        }
         Ok(task)
     }
 
@@ -1567,9 +1622,21 @@ impl Handle {
             let (Some(spec), Some(work_dir)) = (task.spec.web(), task.work_dir.as_deref()) else {
                 return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
             };
+            let verified_dir = shared.plugins.home().verified_task_dir(&spec.plugin, id.0);
+            let staging_dir = shared
+                .plugins
+                .runner(&spec.plugin)
+                .map(|r| r.slot_staging_task_dir(task.plugin_account.as_deref(), id.0));
             tokio::time::timeout(
                 INSPECT_TIMEOUT,
-                web_task::saved_web(&shared.engine, spec, work_dir),
+                web_task::saved_web(
+                    &shared.engine,
+                    spec,
+                    work_dir,
+                    &verified_dir,
+                    staging_dir.as_deref(),
+                    task.web_saved_bytes,
+                ),
             )
             .await
             .map_err(|_| Error::TimedOut {
@@ -1902,7 +1969,7 @@ async fn run_discard(
         store::get(tx, id)?.ok_or(Error::NotFound(id))
     })?;
     if task.spec.web().is_some() {
-        shared.discard_web(id, task.work_dir.as_deref()).await?;
+        shared.discard_web(&task).await?;
         return shared
             .remove(id)
             .map(|()| Vec::new())
@@ -2924,13 +2991,7 @@ impl Shared {
         self: &Arc<Self>,
         draft: Draft,
         batch_rule: Option<&crate::BatchTaskRule>,
-        commit: impl Fn(
-            &TaskSpec,
-            Option<PathBuf>,
-            Option<Vec<u8>>,
-            bool,
-            Option<&str>,
-        ) -> Result<Task, Error>,
+        commit: impl Fn(Established<'_>) -> Result<Task, Error>,
     ) -> Result<EstablishOutcome, Error> {
         // 与换请求头时同样校验：网页视频的 Cookie 交给插件子进程，不经核心
         for (name, value) in &draft.headers {
@@ -2986,7 +3047,15 @@ impl Shared {
                     self.cloud_spec(draft.url, folder, *provider, !draft.headers.is_empty())?;
                 spec.source_page = draft.source_page.clone();
                 spec.source_browser = draft.source_browser;
-                return commit(&spec, None, None, false, None).map(|_| EstablishOutcome::Settled);
+                return commit(Established {
+                    spec: &spec,
+                    work_dir: None,
+                    resume: None,
+                    overwrite: false,
+                    renamed_from: None,
+                    plugin_account: None,
+                })
+                .map(|_| EstablishOutcome::Settled);
             }
         };
         let base = if let Some(custom) = &draft.custom_name {
@@ -3416,13 +3485,14 @@ impl Shared {
                 source_browser: draft.source_browser,
                 kind,
             };
-            match commit(
-                &spec,
+            match commit(Established {
+                spec: &spec,
                 work_dir,
                 resume,
-                draft.overwrite,
-                renamed_from.as_deref(),
-            ) {
+                overwrite: draft.overwrite,
+                renamed_from: renamed_from.as_deref(),
+                plugin_account: draft.plugin_account.as_deref(),
+            }) {
                 Err(Error::PathTaken(path))
                     if !seen.contains(&naming::path_key(&path.to_string_lossy())) => {}
                 result => return result.map(|_| EstablishOutcome::Settled),
@@ -4296,6 +4366,13 @@ impl Shared {
     fn track_web(self: &Arc<Self>, task: &Task, run: web_task::WebRun, occupies_slot: bool) {
         let id = task.id;
         let work_dir = task.work_dir.clone();
+        let plugin_id = task
+            .spec
+            .web()
+            .map(|w| w.plugin.clone())
+            .unwrap_or_default();
+        let plugin_account = task.plugin_account.clone();
+        let saved_bytes = run.saved_bytes.clone();
         let guard = self.register(
             id,
             Control::Web {
@@ -4307,24 +4384,34 @@ impl Shared {
         let shared = self.clone();
         self.tracker.spawn(async move {
             let (outcome, leftovers) = run.work.await;
-            let (status, result) = web_task::ending(outcome);
+            let (status, result, account_wait) = web_task::ending(outcome);
+            let persisted_saved = if status == Status::Done {
+                Some(0)
+            } else {
+                Some(saved_bytes.load(Ordering::Relaxed))
+            };
             let mut ending = Ending {
                 result,
+                account_wait: account_wait.clone(),
+                web_saved_bytes: persisted_saved,
                 ..Ending::of(status)
             };
             guard.stamp(&mut ending);
             let saved = shared.save_in(&mut lock(&shared.store), id, &ending);
             // 登记还在：删目录的这一段里任务不能继续、放弃要等、移除不收
-            if saved.is_ok()
-                && ending.status == Status::Done
-                && let Some(work_dir) = work_dir
-                && let Err(error) = web_task::remove_work_dir(&work_dir).await
-            {
-                // 输出已写好，留下的目录不影响结果
-                shared.events.send(Event::Orphaned {
-                    paths: vec![work_dir],
-                    reason: error.to_string(),
-                });
+            if saved.is_ok() && ending.status == Status::Done {
+                shared
+                    .clean_web_plugin_artifacts(&plugin_id, plugin_account.as_deref(), id)
+                    .await;
+                if let Some(work_dir) = work_dir
+                    && let Err(error) = web_task::remove_work_dir(&work_dir).await
+                {
+                    // 输出已写好，留下的目录不影响结果
+                    shared.events.send(Event::Orphaned {
+                        paths: vec![work_dir],
+                        reason: error.to_string(),
+                    });
+                }
             }
             let done_task = {
                 let mut store = lock(&shared.store);
@@ -4333,7 +4420,14 @@ impl Shared {
                 } else {
                     None
                 };
-                shared.announce_in(&mut store, id, ending, None, leftovers, saved);
+                let offer = account_wait.map(|wait| {
+                    let offer =
+                        prepare::Offer::AccountRequired(shared.build_account_offer(&wait, None));
+                    lock(&shared.offers)
+                        .insert(id, prepare::Asked::account_required(offer.clone(), wait));
+                    offer
+                });
+                shared.announce_in(&mut store, id, ending, offer, leftovers, saved);
                 drop(guard);
                 done_task
             };
@@ -4344,6 +4438,16 @@ impl Shared {
             }
         });
     }
+}
+
+/// [`Shared::establish`] 交给提交闭包的已定稿规格与选项。
+pub(super) struct Established<'a> {
+    pub spec: &'a TaskSpec,
+    pub work_dir: Option<PathBuf>,
+    pub resume: Option<Vec<u8>>,
+    pub overwrite: bool,
+    pub renamed_from: Option<&'a str>,
+    pub plugin_account: Option<&'a str>,
 }
 
 /// [`Shared::establish`] 的结果：定下成功，或命中重名询问停下等用户决定。
@@ -4387,6 +4491,7 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
     let mut prev_plugin_bytes = 0u64;
     let mut last_tick = Instant::now();
     let mut last_error: Option<String> = None;
+    let mut last_multiplex_caps: HashMap<String, Option<u64>> = HashMap::new();
     loop {
         let Some(strong) = shared.upgrade() else {
             return;
@@ -4417,6 +4522,15 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                         strong.engine.set_speed_limit(None);
                         strong.bt.set_download_limit(None);
                         strong.speed.plugin_global().set(None);
+                        for (pid, runner) in strong.plugins.active_runners() {
+                            if runner.is_multiplex() && last_multiplex_caps.get(&pid) != Some(&None)
+                            {
+                                last_multiplex_caps.insert(pid, None);
+                                strong.runtime.spawn(async move {
+                                    runner.update_control(None, Some(None), None).await;
+                                });
+                            }
+                        }
                         false
                     }
                     Some(limit) => {
@@ -4445,6 +4559,30 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                         strong.engine.set_speed_limit(Some(engine_cap));
                         strong.bt.set_download_limit(Some(caps[1]));
                         strong.speed.plugin_global().set(Some(caps[2]));
+
+                        let (by_plugin, relay_count) = strong.speed.active_plugin_breakdown();
+                        let total_plugin_tasks = relay_count + by_plugin.values().sum::<usize>();
+                        for (pid, runner) in strong.plugins.active_runners() {
+                            if !runner.is_multiplex() {
+                                continue;
+                            }
+                            let count = by_plugin.get(&pid).copied().unwrap_or(0);
+                            let per_proc = if count > 0 && total_plugin_tasks > 0 {
+                                (caps[2].get().saturating_mul(count as u64)
+                                    / total_plugin_tasks as u64)
+                                    .max(1024)
+                            } else {
+                                caps[2].get()
+                            };
+                            if last_multiplex_caps.get(&pid) != Some(&Some(per_proc)) {
+                                last_multiplex_caps.insert(pid, Some(per_proc));
+                                strong.runtime.spawn(async move {
+                                    runner
+                                        .update_control(None, Some(Some(per_proc)), None)
+                                        .await;
+                                });
+                            }
+                        }
                         true
                     }
                 }
@@ -4640,7 +4778,7 @@ fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error
 }
 
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {
-    store::set_status(tx, id, &ending.status)?;
+    store::set_status_with_wait(tx, id, &ending.status, ending.account_wait.as_ref())?;
     store::add_run(tx, id, ending.ran, ending.finished_at)?;
     if let Some(result) = &ending.result {
         store::set_result(tx, id, result)?;
@@ -4653,6 +4791,12 @@ fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), 
     }
     if let Some(seeding) = ending.seeding {
         store::set_seeding_task(tx, id, seeding)?;
+    }
+    if let Some(bytes) = ending.web_saved_bytes {
+        match store::set_web_saved_bytes(tx, id, bytes) {
+            Ok(()) | Err(Error::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }

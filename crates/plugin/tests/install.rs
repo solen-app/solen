@@ -858,11 +858,7 @@ if __name__ == "__main__":
     );
     let resolved = runner_v1
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://demo.test/watch/1").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://demo.test/watch/1").unwrap()),
             None,
             &cancel,
         )

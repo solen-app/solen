@@ -801,11 +801,16 @@ impl Shared {
                         },
                     ));
                 };
+                let default_account = self
+                    .write(|tx| store::default_active_plugin_account(tx, &plugin_id))
+                    .ok()
+                    .flatten();
                 let Ok(resolving) = self.resolving_with(
                     &plugin_id,
                     runner,
                     url.clone(),
                     headers,
+                    default_account,
                     cancel.clone(),
                     (prefs.web_preference, effective_cap),
                 ) else {
@@ -972,6 +977,21 @@ impl Shared {
                         ));
                     }
                     Err(solen_plugin::PluginError::Cancelled) => return None,
+                    Err(solen_plugin::PluginError::AccountRequired { .. }) => {
+                        return Some((
+                            BatchMediaKind::WebVideo,
+                            BatchProbeState::NeedsAttention {
+                                attention: BatchAttention::LoginRequired {
+                                    plugin_id: Some(plugin_id),
+                                    plugin_name: Some(plugin_name),
+                                },
+                            },
+                            BatchProbeMeta {
+                                has_video: true,
+                                ..BatchProbeMeta::default()
+                            },
+                        ));
+                    }
                     Err(err) => {
                         let failure = Failure::of_plugin(&err);
                         return Some(match failure.kind {
@@ -1668,6 +1688,7 @@ impl Shared {
                     source_page: None,
                     source_browser: None,
                     torrent: torrent_pair.as_ref().map(|(h, r)| (h.as_str(), *r)),
+                    plugin_account: None,
                 },
                 Some(id),
                 started_at,

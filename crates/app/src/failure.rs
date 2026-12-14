@@ -337,6 +337,11 @@ impl FailureKind {
     pub fn of_plugin(error: &PluginError) -> FailureKind {
         match error {
             PluginError::Login(_) => FailureKind::WebLogin,
+            PluginError::AccountRequired {
+                reason: solen_plugin::AccountReason::Forbidden,
+                ..
+            } => FailureKind::WebDenied,
+            PluginError::AccountRequired { .. } => FailureKind::WebLogin,
             PluginError::Geo(_) => FailureKind::WebGeo,
             PluginError::Unavailable(_) => FailureKind::WebGone,
             PluginError::Drm(_) => FailureKind::Unsupported,
@@ -351,7 +356,9 @@ impl FailureKind {
             PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
                 FailureKind::Network
             }
-            PluginError::Broken(_) | PluginError::Crashed(_) => FailureKind::Plugin,
+            PluginError::Broken(_) | PluginError::Crashed(_) | PluginError::CollateralReset(_) => {
+                FailureKind::Plugin
+            }
             PluginError::Disk(_) => FailureKind::Disk,
             PluginError::Unsupported(_) | PluginError::Other(_) => FailureKind::WebExtract,
             PluginError::Proxy(_)
