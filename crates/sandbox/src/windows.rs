@@ -2101,7 +2101,7 @@ fn ensure_readonly_acl_entry(
             } => (has_normal, has_restricted),
         };
 
-    if is_dir && !respect_owner_protected {
+    if is_dir && spec.protected_mode == ProtectedSubtreeMode::RepairAll {
         // `RepairAll` 目录（如 `site_dir`）进入慢路径传播可继承 ACE 前，先核验整棵子树不含 NTFS Junction / 符号链接。
         crate::file_verify::verify_dir_tree_no_reparse(path).map_err(|err| Error::InvalidPath {
             path: path.to_path_buf(),
@@ -2613,7 +2613,7 @@ fn check_writable_wx_acl_state(
             &mut sd_raw,
         )
     };
-    if rc != 0 || dacl.is_null() || sacl.is_null() {
+    if rc != 0 || dacl.is_null() {
         return WritableWxCheck::NeedsRepair;
     }
     let _sd_guard = LocalAllocGuard(sd_raw);
@@ -2677,6 +2677,9 @@ fn check_writable_wx_acl_state(
         return owner_protected_fallback();
     }
 
+    if sacl.is_null() {
+        return owner_protected_fallback();
+    }
     let Some(sacl_aces) = inspect_acl_aces(sacl) else {
         return owner_protected_fallback();
     };
@@ -3342,6 +3345,24 @@ mod tests {
             &new_wx_sids,
             false,
             false
+        ));
+
+        // 7c. 隐式 Medium IL（sacl == null）且带 SE_DACL_PROTECTED + user_sid 的宿主私有子项不得被误判为 NeedsRepair
+        let owner_no_sacl = prot_rw_promoted.join("host-private-no-sacl");
+        std::fs::create_dir_all(&owner_no_sacl).unwrap();
+        ensure_owner_only_protected_acl(&owner_no_sacl, host.user_sid()).unwrap();
+        assert!(
+            check_writable_wx_acl_state(&owner_no_sacl, &new_wx_sids, true, false)
+                == WritableWxCheck::SkipOwnerProtected
+        );
+        ensure_writable_wx_slot_acl(&promoted_canon, host.user_sid(), new_slot_sid.as_psid())
+            .unwrap();
+        assert!(check_owner_only_acl_fast(
+            &owner_no_sacl,
+            host.user_sid(),
+            sid_system.as_psid(),
+            sid_admins.as_psid(),
+            true,
         ));
 
         let _ = std::fs::remove_dir_all(&base);
