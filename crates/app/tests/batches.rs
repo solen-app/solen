@@ -1241,6 +1241,7 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
             ],
             folder: downloads.clone(),
             auto_categorize: false,
+            incognito: false,
             created_at: 40,
         };
         let created_priv = service.create_batch(draft).unwrap();

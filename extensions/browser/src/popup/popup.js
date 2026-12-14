@@ -26,12 +26,27 @@ const elStatusDot = document.getElementById("status-dot");
 const elStatusTitle = document.getElementById("status-title");
 const elStatusDetail = document.getElementById("status-detail");
 const elIncognito = document.getElementById("incognito-banner");
+const elSiteOverlayRow = document.getElementById("site-overlay-row");
+const elSiteOverlayTitle = document.getElementById("site-overlay-title");
+const elSiteOverlayHost = document.getElementById("site-overlay-host");
+const elSiteOverlayIncognito = document.getElementById("site-overlay-incognito");
+const elChkSiteOverlay = document.getElementById("chk-site-overlay");
 const elMediaHeading = document.getElementById("media-heading");
 const elMediaSummary = document.getElementById("media-summary");
+const elMediaBatchBar = document.getElementById("media-batch-bar");
+const elChkSelectAll = document.getElementById("chk-select-all");
+const elSelectAllText = document.getElementById("select-all-text");
+const elSelectedCount = document.getElementById("selected-count");
+const elBtnDownloadSelected = document.getElementById("btn-download-selected");
 const elMediaList = document.getElementById("media-list");
 const elMediaEmpty = document.getElementById("media-empty");
 const elFeedback = document.getElementById("feedback");
 const elShortcut = document.getElementById("shortcut-hint");
+
+/** @type {Set<string>} 当前弹窗勾选的可下载媒体 URL 集合 */
+const selectedUrls = new Set();
+/** @type {Record<string, any> | null} */
+let currentState = null;
 
 function initStaticText() {
   elRefresh.textContent = msg("btnRefresh");
@@ -39,8 +54,52 @@ function initStaticText() {
   elMediaHeading.textContent = msg("sectionMedia");
   elMediaEmpty.textContent = msg("mediaEmpty");
   elIncognito.textContent = msg("incognitoNotice");
+  elSiteOverlayTitle.textContent = msg("overlayToggleLabel");
+  elSiteOverlayIncognito.textContent = msg("overlayToggleIncognitoHint");
+  elSelectAllText.textContent = msg("selectAllDownloadable");
   const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
   elShortcut.textContent = msg(isMac ? "shortcutHintMac" : "shortcutHintOther");
+}
+
+function showFeedback(text, isOk = false) {
+  if (!text) {
+    elFeedback.classList.add("hidden");
+    elFeedback.textContent = "";
+    elFeedback.classList.remove("ok");
+    return;
+  }
+  elFeedback.textContent = text;
+  elFeedback.classList.toggle("ok", Boolean(isOk));
+  elFeedback.classList.remove("hidden");
+}
+
+function isItemSelectable(item) {
+  return Boolean(item && item.status === "supported" && !item.drm && item.downloadable !== false);
+}
+
+function getDownloadableItems(state) {
+  const items = Array.isArray(state?.media) ? state.media : [];
+  return items.filter(isItemSelectable);
+}
+
+function syncBatchBar() {
+  const downloadable = getDownloadableItems(currentState);
+  const totalDownloadable = downloadable.length;
+  elMediaBatchBar.classList.toggle("hidden", totalDownloadable === 0);
+  if (totalDownloadable === 0) {
+    return;
+  }
+  let count = 0;
+  for (const item of downloadable) {
+    if (selectedUrls.has(item.url)) {
+      count += 1;
+    }
+  }
+  elChkSelectAll.checked = count > 0 && count === totalDownloadable;
+  elChkSelectAll.indeterminate = count > 0 && count < totalDownloadable;
+  elSelectedCount.textContent = msg("selectedCount", [String(count)]);
+  elBtnDownloadSelected.textContent = msg("btnDownloadSelected", [String(count)]);
+  elBtnDownloadSelected.disabled = count === 0 || !currentState?.host?.appRunning;
 }
 
 function renderStatus(state) {
@@ -63,20 +122,73 @@ function renderStatus(state) {
     elStatusDetail.textContent = host.lastError || msg("statusDisconnectedDetail");
     elSettings.disabled = true;
   }
-  elIncognito.classList.toggle("hidden", !state.tab?.incognito);
+  const incognito = Boolean(state.tab?.incognito);
+  elIncognito.classList.toggle("hidden", !incognito);
+
+  const siteHost = state.tab?.host || "";
+  if (siteHost) {
+    elSiteOverlayRow.classList.remove("hidden");
+    elSiteOverlayHost.textContent = siteHost;
+    elChkSiteOverlay.checked = Boolean(state.overlayEnabled);
+    elSiteOverlayIncognito.classList.toggle("hidden", !incognito);
+  } else {
+    elSiteOverlayRow.classList.add("hidden");
+  }
 }
 
 function renderMedia(state) {
   const items = Array.isArray(state.media) ? state.media : [];
-  const downloadableCount = items.filter((item) => item.status === "supported").length;
-  elMediaSummary.textContent = msg("mediaSummary", [String(items.length), String(downloadableCount)]);
+  const downloadable = items.filter(isItemSelectable);
+  const validUrls = new Set(downloadable.map((i) => i.url));
+  for (const existing of Array.from(selectedUrls)) {
+    if (!validUrls.has(existing)) {
+      selectedUrls.delete(existing);
+    }
+  }
+
+  elMediaSummary.textContent = msg("mediaSummary", [String(items.length), String(downloadable.length)]);
   elMediaList.replaceChildren();
   elMediaEmpty.classList.toggle("hidden", items.length > 0);
-  elFeedback.classList.add("hidden");
+  if (state.lastFeedback) {
+    showFeedback(state.lastFeedback, false);
+  } else {
+    showFeedback("");
+  }
 
   for (const item of items) {
+    const selectable = isItemSelectable(item);
     const row = document.createElement("div");
     row.className = "media-item";
+    if (!selectable) {
+      row.classList.add("unselectable");
+    } else if (selectedUrls.has(item.url)) {
+      row.classList.add("selected");
+    }
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "media-checkbox";
+    chk.checked = selectable && selectedUrls.has(item.url);
+    // DRM 与仅识别不可下载条目严禁勾选
+    chk.disabled = !selectable;
+    if (item.status === "drm" || item.drm) {
+      chk.title = msg("drmHint");
+    }
+    chk.addEventListener("change", () => {
+      if (!selectable) {
+        chk.checked = false;
+        return;
+      }
+      if (chk.checked) {
+        selectedUrls.add(item.url);
+        row.classList.add("selected");
+      } else {
+        selectedUrls.delete(item.url);
+        row.classList.remove("selected");
+      }
+      syncBatchBar();
+    });
+    row.appendChild(chk);
 
     const info = document.createElement("div");
     info.className = "media-info";
@@ -96,11 +208,11 @@ function renderMedia(state) {
     meta.appendChild(fmtBadge);
 
     const stateBadge = document.createElement("span");
-    if (item.status === "drm") {
+    if (item.status === "drm" || item.drm) {
       stateBadge.className = "badge drm";
       stateBadge.textContent = item.drmSystem ? `DRM (${item.drmSystem})` : msg("badgeDrm");
       stateBadge.title = msg("drmHint");
-    } else if (item.status === "supported") {
+    } else if (selectable) {
       stateBadge.className = "badge supported";
       stateBadge.textContent = msg("badgeDownloadable");
     } else {
@@ -126,49 +238,122 @@ function renderMedia(state) {
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = item.status === "supported" ? "btn btn-primary" : "btn btn-secondary";
-    btn.textContent = item.status === "drm" ? "DRM" : msg("btnDownload");
-    btn.disabled = item.status !== "supported" || !state.host?.appRunning;
-    if (item.status === "drm") {
+    btn.className = selectable ? "btn btn-primary" : "btn btn-secondary";
+    btn.textContent = item.status === "drm" || item.drm ? "DRM" : msg("btnDownload");
+    btn.disabled = !selectable || !state.host?.appRunning;
+    if (item.status === "drm" || item.drm) {
       btn.title = msg("drmHint");
     }
     btn.addEventListener("click", async () => {
+      if (!selectable) return;
       btn.disabled = true;
-      elFeedback.classList.add("hidden");
+      showFeedback("");
       try {
         const res = await sendBg({ type: "popup_download_media", url: item.url });
         if (res && res.ok && res.accepted) {
           btn.textContent = msg("btnSent");
         } else {
           btn.disabled = false;
-          elFeedback.textContent = msg("sendFailed", [res?.message || "unknown"]);
-          elFeedback.classList.remove("hidden");
+          showFeedback(msg("sendFailed", [res?.message || "unknown"]));
         }
       } catch (err) {
         btn.disabled = false;
-        elFeedback.textContent = msg("sendFailed", [err instanceof Error ? err.message : String(err)]);
-        elFeedback.classList.remove("hidden");
+        showFeedback(msg("sendFailed", [err instanceof Error ? err.message : String(err)]));
       }
     });
     row.appendChild(btn);
     elMediaList.appendChild(row);
   }
+
+  syncBatchBar();
 }
 
 async function refresh() {
   try {
     const state = await sendBg({ type: "popup_state" });
     if (state && state.ok) {
+      currentState = state;
       renderStatus(state);
       renderMedia(state);
     }
   } catch (err) {
-    renderStatus({
+    currentState = {
       host: { reachable: false, appRunning: false, lastError: err instanceof Error ? err.message : String(err) },
       tab: null,
-    });
+      media: [],
+    };
+    renderStatus(currentState);
+    renderMedia(currentState);
   }
 }
+
+elChkSelectAll.addEventListener("change", () => {
+  const downloadable = getDownloadableItems(currentState);
+  selectedUrls.clear();
+  if (elChkSelectAll.checked) {
+    for (const item of downloadable) {
+      selectedUrls.add(item.url);
+    }
+  }
+  if (currentState) {
+    renderMedia(currentState);
+  }
+});
+
+elBtnDownloadSelected.addEventListener("click", async () => {
+  const downloadable = getDownloadableItems(currentState);
+  const chosen = downloadable.filter((item) => selectedUrls.has(item.url)).map((item) => item.url);
+  if (chosen.length === 0) {
+    return;
+  }
+  elBtnDownloadSelected.disabled = true;
+  showFeedback("");
+  try {
+    const res = await sendBg({ type: "popup_download_media_batch", urls: chosen });
+    if (res && res.ok && res.accepted) {
+      showFeedback(
+        res.kind === "batch" || chosen.length >= 2 ? msg("btnBatchSent") : msg("btnSent"),
+        true,
+      );
+      selectedUrls.clear();
+      if (currentState) {
+        renderMedia(currentState);
+      }
+    } else {
+      showFeedback(msg("sendFailed", [res?.message || "unknown"]));
+      syncBatchBar();
+    }
+  } catch (err) {
+    showFeedback(msg("sendFailed", [err instanceof Error ? err.message : String(err)]));
+    syncBatchBar();
+  }
+});
+
+elChkSiteOverlay.addEventListener("change", async () => {
+  const enabled = elChkSiteOverlay.checked;
+  elChkSiteOverlay.disabled = true;
+  try {
+    const res = await sendBg({
+      type: "overlay_set_site_enabled",
+      enabled,
+      tabId: currentState?.tab?.id ?? -1,
+      incognito: Boolean(currentState?.tab?.incognito),
+      pageUrl: currentState?.tab?.url || "",
+    });
+    if (res && res.ok) {
+      if (currentState) {
+        currentState.overlayEnabled = Boolean(res.enabled);
+      }
+      elChkSiteOverlay.checked = Boolean(res.enabled);
+    } else {
+      elChkSiteOverlay.checked = !enabled;
+    }
+  } catch {
+    elChkSiteOverlay.checked = !enabled;
+  } finally {
+    elChkSiteOverlay.disabled = false;
+  }
+});
 
 elRefresh.addEventListener("click", () => {
   void refresh();

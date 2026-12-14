@@ -23,10 +23,22 @@ from typing import Any, cast
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXT_SRC = REPO_ROOT / "extensions" / "browser" / "src"
 RUST_BROWSER_RS = REPO_ROOT / "crates" / "app" / "src" / "browser.rs"
+RUST_INTAKE_RS = REPO_ROOT / "crates" / "app" / "src" / "intake.rs"
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 REQUIRED_LOCALES = ("zh_CN", "zh_TW", "en")
 REQUIRED_ICONS = ("16.png", "32.png", "48.png", "128.png")
+REQUIRED_SHARED_MODULES = ("constants.js", "rules.js", "media.js", "native.js", "batch.js", "overlay.js")
+REQUIRED_PERMISSIONS = (
+    "alarms",
+    "contextMenus",
+    "cookies",
+    "downloads",
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "webRequest",
+)
 ZIP_FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 MANIFEST_V3 = 3
 TARGETS = ("chromium", "firefox")
@@ -63,7 +75,7 @@ def read_rust_constants(browser_rs: Path = RUST_BROWSER_RS) -> dict[str, str]:
 
 
 def read_js_constants(constants_js: Path) -> dict[str, str]:
-    """从 `extensions/browser/src/shared/constants.js` 提取宿主名与版本常量。"""
+    """从 `extensions/browser/src/shared/constants.js` 提取宿主名、版本与批量上限常量。"""
     text = constants_js.read_text(encoding="utf-8")
     wanted = ("NATIVE_HOST_NAME", "EXTENSION_VERSION", "MIN_EXTENSION_VERSION")
     found: dict[str, str] = {}
@@ -73,7 +85,22 @@ def read_js_constants(constants_js: Path) -> dict[str, str]:
             msg = f"{constants_js} 中缺少常量 {name}"
             raise ValueError(msg)
         found[name] = match.group(1)
+    max_match = re.search(r"export const MAX_BATCH_ITEMS\s*=\s*(\d+)\s*;", text)
+    if not max_match:
+        msg = f"{constants_js} 中缺少常量 MAX_BATCH_ITEMS"
+        raise ValueError(msg)
+    found["MAX_BATCH_ITEMS"] = max_match.group(1)
     return found
+
+
+def read_rust_max_batch_lines(intake_rs: Path = RUST_INTAKE_RS) -> str:
+    """从 `crates/app/src/intake.rs` 提取 `MAX_LINES` 以确保扩展批量上限与宿主一致。"""
+    text = intake_rs.read_text(encoding="utf-8")
+    match = re.search(r"pub const MAX_LINES:\s*usize\s*=\s*(\d+)\s*;", text)
+    if not match:
+        msg = f"{intake_rs} 中缺少常量 MAX_LINES"
+        raise ValueError(msg)
+    return match.group(1)
 
 
 def _load_json_dict(path: Path) -> dict[str, Any]:
@@ -157,9 +184,34 @@ def _check_js_syntax(src: Path) -> None:
             raise ValueError(msg)
 
 
-def verify_extension(src: Path = EXT_SRC, browser_rs: Path = RUST_BROWSER_RS) -> dict[str, str]:
+def _check_shared_modules(src: Path) -> None:
+    for mod in REQUIRED_SHARED_MODULES:
+        path = src / "shared" / mod
+        if not path.is_file():
+            msg = f"缺少共享 JS 模块：{path}"
+            raise ValueError(msg)
+
+
+def _check_permissions(name: str, manifest: dict[str, Any]) -> None:
+    perms: object = manifest.get("permissions")
+    if not isinstance(perms, list):
+        msg = f"{name} 缺少 permissions 数组"
+        raise TypeError(msg)
+    perm_set: set[str] = {p for p in cast("list[object]", perms) if isinstance(p, str)}
+    missing = [p for p in REQUIRED_PERMISSIONS if p not in perm_set]
+    if missing:
+        msg = f"{name} 缺少必需权限：{missing}"
+        raise ValueError(msg)
+
+
+def verify_extension(
+    src: Path = EXT_SRC,
+    browser_rs: Path = RUST_BROWSER_RS,
+    intake_rs: Path = RUST_INTAKE_RS,
+) -> dict[str, str]:
     """校验浏览器扩展源码、清单、三语键集、图标与 Rust 宿主常量的一致性。"""
     rust_consts = read_rust_constants(browser_rs)
+    rust_max_lines = read_rust_max_batch_lines(intake_rs)
     js_consts = read_js_constants(src / "shared" / "constants.js")
 
     chromium = _load_json_dict(src / "manifest.chromium.json")
@@ -168,6 +220,10 @@ def verify_extension(src: Path = EXT_SRC, browser_rs: Path = RUST_BROWSER_RS) ->
     if chromium.get("manifest_version") != MANIFEST_V3 or firefox.get("manifest_version") != MANIFEST_V3:
         msg = "Chromium 与 Firefox 清单均须为 manifest_version 3"
         raise ValueError(msg)
+
+    _check_permissions("manifest.chromium.json", chromium)
+    _check_permissions("manifest.firefox.json", firefox)
+    _check_shared_modules(src)
 
     ver_c = chromium.get("version")
     ver_f = firefox.get("version")
@@ -181,6 +237,10 @@ def verify_extension(src: Path = EXT_SRC, browser_rs: Path = RUST_BROWSER_RS) ->
 
     if js_consts["MIN_EXTENSION_VERSION"] != rust_consts["MIN_EXTENSION_VERSION"]:
         msg = "JS 与 Rust 的 MIN_EXTENSION_VERSION 不一致"
+        raise ValueError(msg)
+
+    if js_consts["MAX_BATCH_ITEMS"] != rust_max_lines:
+        msg = f"JS MAX_BATCH_ITEMS ({js_consts['MAX_BATCH_ITEMS']}) 与 Rust intake::MAX_LINES ({rust_max_lines}) 不一致"
         raise ValueError(msg)
 
     pub_key = chromium.get("key")

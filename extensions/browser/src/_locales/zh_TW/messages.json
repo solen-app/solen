@@ -11,6 +11,10 @@
     "message": "使用 Solen 下載",
     "description": "Context menu item to send a single link or media to Solen"
   },
+  "contextDownloadAllLinks": {
+    "message": "使用 Solen 下載全部連結",
+    "description": "Context menu item to send all links on page or selection to Solen batch preview"
+  },
   "statusConnected": {
     "message": "已連線至 Solen",
     "description": "Native host connected and desktop app running"
@@ -109,5 +113,101 @@
   "shortcutHintOther": {
     "message": "按住 Alt 點擊下載可暫時交給瀏覽器",
     "description": "Bypass modifier hint on Windows/Linux"
+  },
+  "selectAllDownloadable": {
+    "message": "全選可下載",
+    "description": "Select all downloadable media items in popup"
+  },
+  "selectedCount": {
+    "message": "已選 $COUNT$ 項",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "btnDownloadSelected": {
+    "message": "下載已選（$COUNT$）",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "btnBatchSent": {
+    "message": "已送批次預覽",
+    "description": "Batch submitted to Solen batch preview"
+  },
+  "overlayToggleLabel": {
+    "message": "在此網站顯示影片懸浮按鈕",
+    "description": "Per-site toggle for floating video download bar"
+  },
+  "overlayToggleIncognitoHint": {
+    "message": "僅本次私密工作階段有效，不儲存網站紀錄",
+    "description": "Private window note for per-site overlay toggle"
+  },
+  "overlayBtnDownload": {
+    "message": "Solen 下載",
+    "description": "Floating video overlay primary download button"
+  },
+  "overlayBtnStreams": {
+    "message": "選擇串流（$COUNT$）",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "overlayBtnBatchAll": {
+    "message": "全部進批次預覽（$COUNT$）",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "overlayBtnDisableSite": {
+    "message": "在此網站關閉",
+    "description": "Hide floating video overlay on current site"
+  },
+  "overlayDrmLabel": {
+    "message": "DRM · 不可下載",
+    "description": "DRM badge inside floating video overlay"
+  },
+  "overlaySent": {
+    "message": "已傳送至 Solen",
+    "description": "Status text after sending from floating overlay"
+  },
+  "overlayErrorNotRunning": {
+    "message": "Solen 未執行",
+    "description": "Error text in floating overlay when Solen desktop is not running"
+  },
+  "batchNoLinks": {
+    "message": "目前頁面或選取範圍未找到可下載連結",
+    "description": "Feedback when Download all links finds no valid links"
+  },
+  "errNoDownloadableMedia": {
+    "message": "未選取可下載的媒體項目",
+    "description": "Error when no downloadable media is selected"
+  },
+  "errDrmRestricted": {
+    "message": "偵測到 DRM 版權保護，不允許下載",
+    "description": "Error when attempting to download DRM media"
+  },
+  "errUnsupportedMedia": {
+    "message": "此媒體格式暫不支援直接下載",
+    "description": "Error when attempting to download unsupported media"
+  },
+  "errInvalidUrl": {
+    "message": "下載地址無效",
+    "description": "Error when media URL is invalid"
+  },
+  "errNoActiveSite": {
+    "message": "目前分頁不是可設定的網站",
+    "description": "Error when toggling overlay on non-web tab"
+  },
+  "errBatchTooLarge": {
+    "message": "批次請求超過通訊單幀上限，請縮小選取範圍後重試",
+    "description": "Error when download_batch payload exceeds Native Messaging frame size limit"
+  },
+  "errRequestFailed": {
+    "message": "傳送失敗",
+    "description": "Generic send failure label"
+  },
+  "errSolenRejected": {
+    "message": "Solen 拒絕了本次下載請求",
+    "description": "Fallback message when Solen desktop rejects a handoff"
   }
 }

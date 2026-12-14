@@ -106,11 +106,18 @@ export function inspectHlsManifest(text) {
     }
   }
   let bestShortSide = 0;
+  let bestWidth = null;
+  let bestHeight = null;
   for (const match of source.matchAll(/RESOLUTION\s*=\s*(\d+)x(\d+)/gi)) {
     const w = Number(match[1]);
     const h = Number(match[2]);
     if (w > 0 && h > 0) {
-      bestShortSide = Math.max(bestShortSide, Math.min(w, h));
+      const shortSide = Math.min(w, h);
+      if (shortSide > bestShortSide) {
+        bestShortSide = shortSide;
+        bestWidth = w;
+        bestHeight = h;
+      }
     }
   }
   let durationSec = 0;
@@ -126,6 +133,8 @@ export function inspectHlsManifest(text) {
     drm,
     drmSystem,
     quality: bestShortSide > 0 ? `${bestShortSide}p` : null,
+    width: bestWidth,
+    height: bestHeight,
     durationSec: hasInf ? Math.round(durationSec) : null,
   };
 }
@@ -159,6 +168,8 @@ export function inspectDashManifest(text) {
     }
   }
   let bestShortSide = 0;
+  let bestWidth = null;
+  let bestHeight = null;
   for (const match of source.matchAll(/<Representation\b[^>]*>/gi)) {
     const tag = match[0];
     const wMatch = tag.match(/\bwidth\s*=\s*"(\d+)"/i);
@@ -167,7 +178,12 @@ export function inspectDashManifest(text) {
       const w = Number(wMatch[1]);
       const h = Number(hMatch[1]);
       if (w > 0 && h > 0) {
-        bestShortSide = Math.max(bestShortSide, Math.min(w, h));
+        const shortSide = Math.min(w, h);
+        if (shortSide > bestShortSide) {
+          bestShortSide = shortSide;
+          bestWidth = w;
+          bestHeight = h;
+        }
       }
     }
   }
@@ -183,6 +199,8 @@ export function inspectDashManifest(text) {
     drm,
     drmSystem,
     quality: bestShortSide > 0 ? `${bestShortSide}p` : null,
+    width: bestWidth,
+    height: bestHeight,
     durationSec,
   };
 }

@@ -18,7 +18,8 @@ use crate::batch::{
     Batch, BatchAttention, BatchDraft, BatchDuplicate, BatchEntryInput, BatchId, BatchItem,
     BatchItemId, BatchItemOverride, BatchMediaKind, BatchParsedInput, BatchPhase, BatchPreferences,
     BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, RawContentId,
-    fallback_url_title, magnet_info_hash, reconcile_preview_batch, strong_origin_etag,
+    fallback_url_title, magnet_info_hash, reconcile_preview_batch_with_ephemeral,
+    strong_origin_etag,
 };
 use crate::store::{self, NewPending};
 use crate::web::pick_preferred;
@@ -304,10 +305,21 @@ fn default_batch_title(source: &BatchSource, lang: crate::Language) -> String {
                 cleaned
             }
         }
-        BatchSource::Extension { page_title, .. } => page_title
+        BatchSource::Extension {
+            page_title,
+            page_url,
+            ..
+        } => page_title
             .as_deref()
-            .map(naming::clean_title)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                page_url
+                    .as_deref()
+                    .and_then(|s| Url::parse(s).ok())
+                    .and_then(|u| u.host_str().map(str::to_owned))
+            })
             .unwrap_or_else(|| pick("网页媒体", "網頁媒體", "Page media")),
     }
 }
@@ -403,6 +415,7 @@ impl Shared {
             entries,
             folder,
             auto_categorize,
+            incognito: false,
             created_at,
         })?;
         Ok(SubmitOutcome::Batch(Box::new(batch)))
@@ -438,7 +451,11 @@ impl Shared {
             .unwrap_or_else(|| default_batch_title(&draft.source, lang));
 
         let mut items: Vec<BatchItem> = Vec::with_capacity(original_count);
+        let mut sentinel_secrets: HashMap<BatchItemId, Vec<(String, String)>> = HashMap::new();
+        let incognito = draft.incognito;
         for (ordinal, entry) in draft.entries.into_iter().enumerate() {
+            // 负数哨兵仅用于 create_batch 内部追踪 reconcile_preview_batch 合并前后的代表项敏感头（不触发 removed_ids，且 insert_batch 会覆写为数据库分配的正数 ID）
+            let sentinel = BatchItemId(-(i64::try_from(ordinal).unwrap_or(0) + 1));
             match entry.parsed {
                 Ok(parsed) => {
                     let magnet_hash = magnet_info_hash(&parsed.url);
@@ -459,6 +476,53 @@ impl Shared {
                             BatchMediaKind::Unknown
                         }
                     });
+                    // 校验 HTTP(S) 请求头并剥离非 HTTP(S) 链接的请求头
+                    let sanitized_headers = if matches!(parsed.url.scheme(), "http" | "https") {
+                        let mut bad_header = None;
+                        for (name, value) in &parsed.headers {
+                            if let Err(detail) = super::check_option_header(name, value) {
+                                bad_header = Some(detail);
+                                break;
+                            }
+                        }
+                        if let Some(detail) = bad_header {
+                            items.push(BatchItem {
+                                id: BatchItemId(0),
+                                batch_id: BatchId(0),
+                                ordinal,
+                                raw_text: entry.raw_text.clone(),
+                                merged_lines: vec![entry.raw_text],
+                                merged_basis: None,
+                                url: None,
+                                headers: Vec::new(),
+                                checked: false,
+                                user_toggled: false,
+                                media_kind: BatchMediaKind::Unknown,
+                                probe_state: BatchProbeState::Unusable {
+                                    reason: BatchUnusable::InvalidLink { detail },
+                                },
+                                meta: BatchProbeMeta::default(),
+                                duplicate: BatchDuplicate::None,
+                                overrides: BatchItemOverride::default(),
+                                task_id: None,
+                            });
+                            continue;
+                        }
+                        parsed.headers
+                    } else {
+                        Vec::new()
+                    };
+                    // 私密/无痕窗口铁律：敏感请求头在入库前彻底剥离，仅存内存表，严禁写入 batch_item / 事件 / 日志
+                    let stored_headers = if incognito {
+                        let (safe, secret) =
+                            crate::browser::split_sensitive_headers(&sanitized_headers);
+                        if !secret.is_empty() {
+                            sentinel_secrets.insert(sentinel, secret);
+                        }
+                        safe
+                    } else {
+                        sanitized_headers
+                    };
                     // 磁力链接无需联网探测即可在预览中就绪；其余进入后台限并发探测
                     let probe_state = if parsed.url.scheme() == "magnet" {
                         if content_id.is_some() {
@@ -476,17 +540,18 @@ impl Shared {
                     let checked = probe_state.checkable();
                     let title = parsed
                         .prefilled_title
+                        .map(|t| naming::clean_file_name(&t))
                         .filter(|t| !t.trim().is_empty())
                         .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
                     items.push(BatchItem {
-                        id: BatchItemId(0),
+                        id: if incognito { sentinel } else { BatchItemId(0) },
                         batch_id: BatchId(0),
                         ordinal,
                         raw_text: entry.raw_text.clone(),
                         merged_lines: vec![entry.raw_text],
                         merged_basis: None,
                         url: Some(parsed.url),
-                        headers: parsed.headers,
+                        headers: stored_headers,
                         checked,
                         user_toggled: false,
                         media_kind,
@@ -497,7 +562,7 @@ impl Shared {
                             size: parsed.prefilled_size,
                             exact_size: parsed.prefilled_exact_size,
                             duration_secs: parsed.prefilled_duration.map(|d| d.as_secs()),
-                            resolution: None,
+                            resolution: parsed.prefilled_resolution,
                             live: false,
                             content_id,
                             selected_video_key: None,
@@ -559,9 +624,44 @@ impl Shared {
                 started_at: None,
                 items,
             };
-            let _ = reconcile_preview_batch(&mut batch, &tasks, &discarding);
+            let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let outcome = reconcile_preview_batch_with_ephemeral(
+                &mut batch,
+                &tasks,
+                &discarding,
+                &sentinel_secrets,
+                &task_ephemeral,
+            );
+            // 若批内初始合并中代表项缺少敏感头而被合并项有，迁移给代表项
+            if incognito {
+                for (removed_sentinel, rep_sentinel) in outcome.merged_into {
+                    if let Some(secret) = sentinel_secrets.remove(&removed_sentinel)
+                        && !secret.is_empty()
+                    {
+                        sentinel_secrets.entry(rep_sentinel).or_insert(secret);
+                    }
+                }
+            }
+            let kept_secrets: Vec<Option<Vec<(String, String)>>> = if incognito {
+                batch
+                    .items
+                    .iter()
+                    .map(|item| sentinel_secrets.remove(&item.id))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             batch_store::insert_batch(&tx, &mut batch)?;
             self.commit(tx, applied)?;
+            if incognito {
+                lock(&self.incognito_batches).insert(batch.id);
+                let mut eph = lock(&self.ephemeral_batch_headers);
+                for (item, secret) in batch.items.iter().zip(kept_secrets) {
+                    if let Some(headers) = secret {
+                        eph.insert(item.id, headers);
+                    }
+                }
+            }
             self.events.send(Event::BatchAdded {
                 batch: Box::new(batch.clone()),
             });
@@ -606,10 +706,11 @@ impl Shared {
                 .into_iter()
                 .filter(|item| matches!(item.probe_state, BatchProbeState::Probing))
                 .filter_map(|item| {
+                    let headers = self.effective_batch_item_headers(item.id, &item.headers);
                     item.url.map(|url| ProbeTarget {
                         item_id: item.id,
                         url,
-                        headers: item.headers,
+                        headers,
                         prefs: prefs.clone(),
                         overrides: item.overrides,
                     })
@@ -1275,20 +1376,43 @@ impl Shared {
         };
         item.media_kind = kind;
         item.probe_state = state;
-        // 保留上游可能已预填的标题（若本次探测没有更具体的标题）
+        // 保留上游可能已预填的标题/大小/时长/分辨率（若本次探测没有更具体的值）
         let prev_title = item.meta.title.take();
+        let prev_size = item.meta.size;
+        let prev_exact_size = item.meta.exact_size;
+        let prev_duration = item.meta.duration_secs;
+        let prev_resolution = item.meta.resolution;
         item.meta = meta;
         if item.meta.title.is_none() {
             item.meta.title = prev_title;
         }
+        if item.meta.size.is_none() && prev_size.is_some() {
+            item.meta.size = prev_size;
+            item.meta.exact_size = prev_exact_size;
+        }
+        if item.meta.duration_secs.is_none() {
+            item.meta.duration_secs = prev_duration;
+        }
+        if item.meta.resolution.is_none() {
+            item.meta.resolution = prev_resolution;
+        }
         if !item.probe_state.checkable() {
             item.checked = false;
         }
-        let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
-        if batch_store::save_reconciled_preview(&tx, &batch, &removed).is_err() {
+        let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
+        let task_ephemeral = lock(&self.ephemeral_headers).clone();
+        let outcome = reconcile_preview_batch_with_ephemeral(
+            &mut batch,
+            &tasks,
+            &discarding,
+            &item_ephemeral,
+            &task_ephemeral,
+        );
+        if batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids).is_err() {
             return;
         }
         if self.commit(tx, applied).is_ok() {
+            self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
             self.events.send(Event::BatchChanged {
                 batch: Box::new(batch),
             });
@@ -1356,14 +1480,23 @@ impl Shared {
             }
             batch.preferences = preferences.clone();
             batch_store::set_batch_preferences(&tx, id, &preferences)?;
-            let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
-            batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
+            let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let outcome = reconcile_preview_batch_with_ephemeral(
+                &mut batch,
+                &tasks,
+                &discarding,
+                &item_ephemeral,
+                &task_ephemeral,
+            );
+            batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids)?;
             let reprobe = video_prefs_changed
                 && batch
                     .items
                     .iter()
                     .any(|i| matches!(i.probe_state, BatchProbeState::Probing) && i.url.is_some());
             self.commit(tx, applied)?;
+            self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
             self.events.send(Event::BatchChanged {
                 batch: Box::new(batch.clone()),
             });
@@ -1458,14 +1591,23 @@ impl Shared {
             if cancel_and_restart {
                 self.cancel_batch_prober(id);
             }
-            let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
-            batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
+            let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let outcome = reconcile_preview_batch_with_ephemeral(
+                &mut batch,
+                &tasks,
+                &discarding,
+                &item_ephemeral,
+                &task_ephemeral,
+            );
+            batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids)?;
             let reprobe = cancel_and_restart
                 && batch
                     .items
                     .iter()
                     .any(|i| matches!(i.probe_state, BatchProbeState::Probing) && i.url.is_some());
             self.commit(tx, applied)?;
+            self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
             self.events.send(Event::BatchChanged {
                 batch: Box::new(batch.clone()),
             });
@@ -1546,6 +1688,7 @@ impl Shared {
         }
 
         // 将未探测完的 `.torrent` 信息回填并做一次最终去重合并（含先磁力后 `.torrent` 升级为本机 `file:`），避免提前点击开始时重复种子或已占种子抛错阻断整批
+        let mut start_reconcile_outcome = crate::batch::ReconcileOutcome::default();
         if !preloaded_torrents.is_empty() {
             for item in &mut batch.items {
                 let maybe_preloaded = item.url.as_ref().and_then(|u| preloaded_torrents.get(u));
@@ -1564,8 +1707,20 @@ impl Shared {
                     });
                 }
             }
-            let removed = reconcile_preview_batch(&mut batch, &tasks, &discarding);
-            batch_store::save_reconciled_preview(&tx, &batch, &removed)?;
+            let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
+            let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            start_reconcile_outcome = reconcile_preview_batch_with_ephemeral(
+                &mut batch,
+                &tasks,
+                &discarding,
+                &item_ephemeral,
+                &task_ephemeral,
+            );
+            batch_store::save_reconciled_preview(
+                &tx,
+                &batch,
+                &start_reconcile_outcome.removed_ids,
+            )?;
         }
 
         // 核对尚未定下的 `file:` 种子任务（`store::task_with_torrent`）是否已在列表中占用 BT 哈希，并过滤批内重复哈希
@@ -1623,6 +1778,10 @@ impl Shared {
         if selected_ids.is_empty() {
             if let Some(taken_tid) = first_taken {
                 self.commit(tx, applied)?;
+                self.apply_batch_ephemeral_merges(
+                    &start_reconcile_outcome.merged_into,
+                    &start_reconcile_outcome.removed_ids,
+                );
                 self.events.send(Event::BatchChanged {
                     batch: Box::new(batch),
                 });
@@ -1635,6 +1794,22 @@ impl Shared {
         let mut started_links: Vec<(BatchItemId, TaskId, usize, usize)> =
             Vec::with_capacity(seq_total);
         let mut created_tasks: Vec<Task> = Vec::with_capacity(seq_total);
+        let mut all_batch_item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
+        all_batch_item_ids.extend_from_slice(&start_reconcile_outcome.removed_ids);
+        let is_incognito_batch = lock(&self.incognito_batches).contains(&id);
+        let mut pending_task_secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
+        let (source_browser, source_page) = match &batch.source {
+            BatchSource::Extension {
+                browser, page_url, ..
+            } => (
+                *browser,
+                page_url
+                    .as_deref()
+                    .and_then(|s| Url::parse(s).ok())
+                    .filter(|u| matches!(u.scheme(), "http" | "https")),
+            ),
+            _ => (None, None),
+        };
 
         for (idx, sel_id) in selected_ids.into_iter().enumerate() {
             let item = batch
@@ -1684,14 +1859,21 @@ impl Shared {
                     headers: &item.headers,
                     folder: &batch.preferences.folder,
                     auto_categorize: batch.preferences.auto_categorize,
-                    source_page: None,
-                    source_browser: None,
+                    source_page: source_page.as_ref(),
+                    source_browser,
                     torrent: torrent_pair.as_ref().map(|(h, r)| (h.as_str(), *r)),
                     plugin_account: None,
                 },
                 Some(id),
                 started_at,
             )?;
+            let item_secret = lock(&self.ephemeral_batch_headers)
+                .get(&item.id)
+                .cloned()
+                .unwrap_or_default();
+            if is_incognito_batch || !item_secret.is_empty() {
+                pending_task_secrets.push((tid, item_secret));
+            }
             let task = store::get(&tx, tid)?.expect("刚插入的批次子任务一定存在");
             started_links.push((item.id, tid, seq_idx, seq_total));
             created_tasks.push(task);
@@ -1701,6 +1883,14 @@ impl Shared {
         let updated_batch = batch_store::get_batch(&tx, id)?.expect("刚激活的批次一定存在");
         self.commit(tx, applied)?;
         self.cancel_batch_prober(id);
+        // 事务提交成功后，将无痕批次条目的内存敏感头迁移到对应子任务的 ephemeral_headers，再清理预览级敏感头表
+        if !pending_task_secrets.is_empty() {
+            let mut task_eph = lock(&self.ephemeral_headers);
+            for (tid, secret) in pending_task_secrets {
+                task_eph.insert(tid, secret);
+            }
+        }
+        self.clear_batch_ephemeral(id, &all_batch_item_ids);
 
         for task in created_tasks {
             self.launch_prepared_task_in_lock(task);
@@ -2049,9 +2239,11 @@ impl Shared {
             let applied = self.apply_unsaved(&tx)?;
             let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
             if batch.phase == BatchPhase::Previewing {
+                let item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
                 self.cancel_batch_prober(id);
                 batch_store::delete_batch(&tx, id)?;
                 self.commit(tx, applied)?;
+                self.clear_batch_ephemeral(id, &item_ids);
                 self.events.send(Event::BatchRemoved { id });
                 true
             } else {
