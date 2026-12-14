@@ -15,6 +15,7 @@ mod disk_access;
 mod format;
 mod headers;
 mod main_window;
+mod native_messaging;
 mod pages;
 mod plugins;
 mod rate;
@@ -175,6 +176,12 @@ fn application() -> gpui_kit::Application {
 }
 
 fn main() {
+    // 浏览器 Native Messaging 宿主模式必须在初始化 GPUI / wgpu / 托盘之前立即拦截进入，
+    // 且严禁向 stdout 打印任何非协议帧内容（清单 path 为纯可执行文件路径，不附带参数）。
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(caller) = native_messaging::detect_invocation(&raw_args) {
+        std::process::exit(native_messaging::run_stdio_bridge(caller));
+    }
     // panic 是不变量被破坏：照常打印后中止进程，不让界面带着坏掉的状态继续，也不让任务服务里的任务悄悄消失；存储里
     // 还标着运行中的任务下次打开时按暂停处理。背景渲染器等 GPU 画完与释放的那一刻除外：wgpu 把设备丢失等外部故障当 panic
     // 报，渲染器收住后只停掉背景（见 solen_scene::panics_contained）
@@ -311,6 +318,8 @@ fn main() {
                     cx.set_quit_mode(QuitMode::Explicit);
                     let update_dir = data_dir.update();
                     let control_file = data_dir.control();
+                    let bridge_file = data_dir.browser_bridge();
+                    let data_dir_root = data_dir.root.clone();
                     let migration_notice = data_dir.notice;
                     let tasks = cx.new(|cx| {
                         Tasks::new(service, events, folder, data_dir.root, settings, handoffs, cx)
@@ -325,6 +334,12 @@ fn main() {
                     });
                     main_window::install(tasks.clone(), pages, updates, cx);
                     Control::install(tasks.clone(), control_file, control_port, cx);
+                    native_messaging::BrowserBridge::install(
+                        tasks.clone(),
+                        bridge_file,
+                        data_dir_root,
+                        cx,
+                    );
                     let mut problems = Vec::new();
                     if let Some(notice) = migration_notice {
                         problems.push(notice);

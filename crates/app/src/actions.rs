@@ -436,6 +436,7 @@ mod tests {
                 url: url.parse().unwrap(),
                 headers: Vec::new(),
                 source_page: None,
+                source_browser: None,
                 kind,
             },
             status,

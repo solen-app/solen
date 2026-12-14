@@ -60,7 +60,20 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
     cx.subscribe(&tasks, |_, event: &TasksEvent, cx| match event {
         TasksEvent::HandedOver(handoff) => hand_over(handoff.clone(), cx),
         TasksEvent::Configured(settings) => configured(settings, cx),
-        TasksEvent::PluginsChanged | TasksEvent::PluginReposChanged => {}
+        TasksEvent::BrowserUi(action) => {
+            if let Some(Ok((window, shell))) = show(None, cx)
+                && action == &crate::native_messaging::BrowserUiAction::OpenBrowserSettings
+            {
+                let _ = window.update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.open_browser_settings(window, cx);
+                    });
+                });
+            }
+        }
+        TasksEvent::PluginsChanged
+        | TasksEvent::PluginReposChanged
+        | TasksEvent::BrowserChanged => {}
     })
     .detach();
     cx.set_global(MainWindow {

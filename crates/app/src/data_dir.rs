@@ -84,6 +84,11 @@ impl DataDir {
     pub fn public_trackers(&self) -> PathBuf {
         self.root.join("public_trackers.txt")
     }
+
+    /// 浏览器 Native Messaging 本机桥接握手文件（`<root>/browser-bridge.json`，仅当前用户可读）。
+    pub fn browser_bridge(&self) -> PathBuf {
+        self.root.join("browser-bridge.json")
+    }
 }
 
 /// 非 Windows 平台：沿用系统应用数据目录下的 `solen`，首次启动迁移同级旧版 `hs-dlx` 数据。
@@ -295,7 +300,11 @@ fn migrate_directory(
         let name_str = name.to_string_lossy();
         if matches!(
             name_str.as_ref(),
-            "tasks.sqlite.lock" | "tasks.sqlite.instance" | "control.json" | MIGRATING_LOCK
+            "tasks.sqlite.lock"
+                | "tasks.sqlite.instance"
+                | "control.json"
+                | "browser-bridge.json"
+                | MIGRATING_LOCK
         ) {
             continue;
         }
@@ -352,7 +361,12 @@ fn migrate_directory(
             leftovers.push(format!("{}（{error}）", from.display()));
         }
     }
-    for ignored in ["tasks.sqlite.instance", "control.json", MIGRATING_LOCK] {
+    for ignored in [
+        "tasks.sqlite.instance",
+        "control.json",
+        "browser-bridge.json",
+        MIGRATING_LOCK,
+    ] {
         let path = src.join(ignored);
         if path.exists()
             && let Err(error) = remove_entry(&path)

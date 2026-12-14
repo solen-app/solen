@@ -7,6 +7,7 @@ use hs_m3u8_core::hls::Preference;
 use hs_m3u8_core::{MergedFile, OutputOptions, Target, Url, remux::Container};
 
 use crate::Failure;
+use crate::browser::BrowserKind;
 use crate::checksum::Checksums;
 use crate::preference::StoredPreference;
 
@@ -38,6 +39,8 @@ pub(crate) struct Draft {
     pub folder: PathBuf,
     /// 来源网页地址（网页找流、插件重定向等保留原网页）
     pub source_page: Option<Url>,
+    /// 来源浏览器（从浏览器扩展交接的任务记录对应浏览器，如 Chrome / Edge / Firefox）
+    pub source_browser: Option<BrowserKind>,
     /// 是否允许覆盖磁盘上已有的同名输出（用户在重名询问中选择覆盖时为 true）
     pub overwrite: bool,
     /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
@@ -112,6 +115,8 @@ pub struct TaskSpec {
     pub headers: Vec<(String, String)>,
     /// 来源网页地址（从网页找流、插件解析或重定向而来时保留原网页）
     pub source_page: Option<Url>,
+    /// 来源浏览器（从浏览器扩展交接的任务记录对应浏览器）
+    pub source_browser: Option<BrowserKind>,
     pub kind: Kind,
 }
 

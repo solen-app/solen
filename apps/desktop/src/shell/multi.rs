@@ -833,7 +833,7 @@ fn multi_table_row(row: &Row, queue_rank: Option<u32>, now: Instant) -> Div {
                         .truncate()
                         .child(format!(
                             "{} · {kind_label}",
-                            format::source(&row.task.spec.url)
+                            format::task_source(&row.task.spec)
                         )),
                 ),
         )

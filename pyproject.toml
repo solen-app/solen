@@ -58,6 +58,8 @@ ignore = [
 "scripts/windows_installer.py" = ["S603", "S607"]
 # 下载写死的 https 地址（锁定版本的 GitHub 发布）；运行 PATH 里的 rustc 与刚核对、解开的 Python 与 QuickJS-NG
 "scripts/runtime.py" = ["S310", "S603", "S607"]
+# 浏览器扩展校验脚本：调用本机 PATH 里的 node（若存在）执行只读语法检查
+"scripts/browser_ext.py" = ["S603"]
 # 插件辅助模块：常驻服务需兜住插件或第三方解析库未捕获的一切 Exception 转成协议 other 错误回传宿主；lock/verify-lock 在校验 https（或回环测试地址）后请求 PyPI 索引并调用当前 sys.executable 执行离线 pip 安装
 "crates/plugin/src/solen_plugin.py" = ["BLE001", "S310", "S603"]
 # 示例插件：download 在校验 http/https 协议后经标准库 urllib 请求测试流地址

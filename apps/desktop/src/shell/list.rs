@@ -784,7 +784,7 @@ fn matches_search(row: &Row, query: &str) -> bool {
     }
     row.task.spec.title.to_ascii_lowercase().contains(query)
         || row.file_name.to_ascii_lowercase().contains(query)
-        || format::source(&row.task.spec.url)
+        || format::task_source(&row.task.spec)
             .to_ascii_lowercase()
             .contains(query)
 }
@@ -956,7 +956,7 @@ struct Look {
 
 /// 任务 `row` 在列表里的样子；`now` 为算速度的时刻，`unix` 为此刻的 Unix 秒，`pages` 为开着的内置网页数与上限。
 fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Option<u32>) -> Look {
-    let source = format::source(&row.task.spec.url);
+    let source = format::task_source(&row.task.spec);
     let text = |main: String| Right::Text {
         main,
         sub: None,

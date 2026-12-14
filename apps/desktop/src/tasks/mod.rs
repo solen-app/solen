@@ -65,6 +65,10 @@ pub enum TasksEvent {
     PluginsChanged,
     /// 插件仓库列表发生了增删
     PluginReposChanged,
+    /// 浏览器扩展的注册状态或最近一次连接状态变了
+    BrowserChanged,
+    /// 浏览器扩展请求激活窗口或打开设置的「浏览器扩展」组
+    BrowserUi(crate::native_messaging::BrowserUiAction),
 }
 
 /// 任务此刻合起来的样子。
@@ -110,6 +114,8 @@ pub struct Tasks {
     free_space: Option<Result<u64, String>>,
     /// 已装插件中有新版本的数量（供顶栏插件按钮显示角标）
     plugin_updates: usize,
+    /// 本机已安装浏览器的 Native Messaging 注册与扩展连接状态缓存
+    browser_statuses: Vec<solen_app::BrowserStatus>,
     pikpak: PikPak,
     /// 收得了后打开的实例转交来的（再次打开应用会回到窗口）；macOS 上总能点程序坞回到窗口，用不到
     #[cfg(not(target_os = "macos"))]
@@ -206,6 +212,7 @@ impl Tasks {
             }
         });
         let plugin_updates = count_plugin_updates(&service);
+        let browser_statuses = service.browser_statuses();
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
@@ -219,6 +226,7 @@ impl Tasks {
             stays: 0,
             free_space: None,
             plugin_updates,
+            browser_statuses,
             pikpak: PikPak::default(),
             #[cfg(not(target_os = "macos"))]
             receives_handoffs,
@@ -498,6 +506,18 @@ impl Tasks {
             Event::PluginReposChanged => {
                 self.plugin_updates = count_plugin_updates(&self.service);
                 cx.emit(TasksEvent::PluginReposChanged);
+            }
+            Event::BrowserChanged => {
+                self.browser_statuses = self.service.browser_statuses();
+                cx.emit(TasksEvent::BrowserChanged);
+            }
+            Event::BrowserHandoffFailed { browser, reason } => {
+                let name = browser.display_name();
+                self.add_notice(tr_format!(
+                    "{name} 交来的下载没能建任务：{reason}",
+                    "{name} 交來的下載沒能建立任務：{reason}",
+                    "Could not create a task from {name}. {reason}"
+                ));
             }
         }
         cx.notify();
@@ -949,6 +969,70 @@ impl Tasks {
         self.settings.on_duplicate = policy;
         cx.notify();
         Ok(())
+    }
+
+    /// 当前已知的本机已安装浏览器状态。
+    pub fn browser_statuses(&self) -> &[solen_app::BrowserStatus] {
+        &self.browser_statuses
+    }
+
+    /// 是否至少有一个已安装浏览器处于有效已连接状态（待机底部指示用）。
+    pub fn any_browser_connected(&self) -> bool {
+        self.browser_statuses
+            .iter()
+            .any(solen_app::BrowserStatus::is_connected)
+    }
+
+    /// 刷新本机浏览器安装与 Native Messaging 注册状态。
+    pub fn refresh_browser_statuses(&mut self, cx: &mut Context<Self>) {
+        if let Ok(exe) = std::env::current_exe() {
+            self.browser_statuses = self.service.refresh_browser_statuses(&exe, &self.data_dir);
+            cx.notify();
+        }
+    }
+
+    /// 为指定浏览器重新注册 Native Messaging 清单。
+    pub fn register_browser_host(
+        &mut self,
+        browser: solen_app::BrowserKind,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|error| {
+            tr_format!(
+                "找不到程序路径：{error}",
+                "找不到程式路徑：{error}",
+                "Could not locate executable path. {error}"
+            )
+        })?;
+        self.browser_statuses = self
+            .service
+            .register_browser_host(browser, &exe, &self.data_dir)
+            .map_err(|error| crate::i18n::error(&error))?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 保存浏览器扩展接管规则。
+    pub fn set_browser_settings(
+        &mut self,
+        browser: solen_app::BrowserSettings,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_browser_settings(browser.clone())
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.browser = browser;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 转发扩展发来的窗口动作（激活主窗口或打开设置的「浏览器扩展」组）。
+    pub fn request_browser_ui(
+        &mut self,
+        action: crate::native_messaging::BrowserUiAction,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(TasksEvent::BrowserUi(action));
     }
 
     /// 换完成后校验模式。

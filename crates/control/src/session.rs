@@ -44,6 +44,8 @@ pub struct Context {
     pub token: String,
     /// 设置里没设过保存目录时用的
     pub folder: PathBuf,
+    /// 应用数据根目录（用于 Native Messaging 注册与校验）
+    pub data_dir: PathBuf,
     /// 通过了鉴权的连接各占一个
     pub slots: Arc<Semaphore>,
     /// 通过了鉴权的连接数
@@ -469,6 +471,28 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             handle.set_site_plugin(&host, &plugin)?;
             Done::Now(json!({}))
         }
+        Call::BrowserStatus => {
+            let statuses = match std::env::current_exe() {
+                Ok(exe) => handle.refresh_browser_statuses(&exe, &context.data_dir),
+                Err(_) => handle.browser_statuses(),
+            };
+            Done::Now(wire::browser_statuses(&statuses))
+        }
+        Call::BrowserRegister(call::BrowserRegister { browser }) => {
+            let exe = std::env::current_exe()
+                .map_err(|error| Fault::internal(format!("找不到程序路径：{error}")))?;
+            let statuses = match browser {
+                Some(code) => {
+                    let kind = solen_app::BrowserKind::parse(&code).ok_or_else(|| {
+                        Fault::invalid_params(format!("unknown browser: {code}"))
+                            .with_parameters(json!({"field": "browser"}))
+                    })?;
+                    handle.register_browser_host(kind, &exe, &context.data_dir)?
+                }
+                None => handle.register_browser_hosts(&exe, &context.data_dir),
+            };
+            Done::Now(wire::browser_statuses(&statuses))
+        }
         Call::Info => Done::Now(json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
@@ -720,6 +744,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         categories,
         on_duplicate,
         checksum,
+        browser,
     } = patch;
     let proxy = match proxy.as_deref() {
         None => None,
@@ -789,6 +814,25 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         call::ChecksumMode::Sha256AndMd5 => solen_app::ChecksumMode::Sha256AndMd5,
         call::ChecksumMode::Off => solen_app::ChecksumMode::Off,
     });
+    let browser = match browser {
+        None => None,
+        Some(patch) => {
+            let mut current = handle.settings()?.browser;
+            if let Some(auto_takeover) = patch.auto_takeover {
+                current.auto_takeover = auto_takeover;
+            }
+            if let Some(min_size_bytes) = patch.min_size_bytes {
+                current.min_size_bytes = min_size_bytes;
+            }
+            if let Some(extensions) = patch.extensions {
+                current.extensions = extensions;
+            }
+            if let Some(excluded_sites) = patch.excluded_sites {
+                current.excluded_sites = excluded_sites;
+            }
+            Some(current)
+        }
+    };
     let changes = [
         folder.map(Setting::Folder),
         proxy.map(Setting::Proxy),
@@ -810,6 +854,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         categories.map(Setting::Categories),
         on_duplicate.map(Setting::OnDuplicate),
         checksum.map(Setting::Checksum),
+        browser.map(Setting::Browser),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

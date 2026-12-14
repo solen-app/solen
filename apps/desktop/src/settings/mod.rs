@@ -3,6 +3,7 @@
 
 mod about;
 mod appearance;
+mod browser;
 mod cloud;
 mod control;
 mod files;
@@ -55,6 +56,8 @@ pub enum Section {
     Queue,
     /// 做种、上传限速、BT 代理、网络检测
     Torrent,
+    /// 浏览器扩展连接状态、Native Messaging 注册与接管规则
+    Browser,
     /// 云离线的网盘账号
     Cloud,
     Appearance,
@@ -65,10 +68,11 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Download,
         Section::Queue,
         Section::Torrent,
+        Section::Browser,
         Section::Cloud,
         Section::Appearance,
         Section::Control,
@@ -80,6 +84,7 @@ impl Section {
             Section::Download => tr!("下载", "下載", "Download"),
             Section::Queue => tr!("队列与速度", "佇列與速度", "Queue & speed"),
             Section::Torrent => "BT",
+            Section::Browser => tr!("浏览器扩展", "瀏覽器擴充功能", "Browser extension"),
             Section::Cloud => tr!("网盘", "雲端硬碟", "Cloud"),
             Section::Appearance => tr!("外观", "外觀", "Appearance"),
             Section::Control => tr!("外部控制", "外部控制", "External control"),
@@ -92,6 +97,7 @@ impl Section {
             Section::Download => "settings-download",
             Section::Queue => "settings-queue",
             Section::Torrent => "settings-torrent",
+            Section::Browser => "settings-browser",
             Section::Cloud => "settings-cloud",
             Section::Appearance => "settings-appearance",
             Section::Control => "settings-control",
@@ -173,6 +179,7 @@ pub struct SettingsView {
     section: Section,
     files: files::FileSettings,
     queue: queue::QueueSettings,
+    browser: browser::BrowserExtensionSettings,
     flow: flow::Flow,
     control: control::ControlSettings,
     /// 设置被别处（控制协议）改了时换上新的
@@ -205,6 +212,7 @@ impl SettingsView {
         let control = control::ControlSettings::new(&settings, window, cx);
         let files = files::FileSettings::new(&settings);
         let queue = queue::QueueSettings::new(&settings, window, cx);
+        let browser = browser::BrowserExtensionSettings::new(&settings, window, cx);
         let proxy = settings.proxy;
         let saved = match &proxy {
             Proxy::Url(url) => Some(url),
@@ -351,6 +359,7 @@ impl SettingsView {
             section: Section::Download,
             files,
             queue,
+            browser,
             flow: flow::Flow {
                 confirm: settings.confirm_before_start,
                 preference: settings.web_preference,
@@ -402,6 +411,7 @@ impl SettingsView {
         self.upload_limit = settings.upload_limit;
         self.files.follow(settings);
         self.queue.follow(settings, window, cx);
+        self.browser.follow(settings, window, cx);
         self.flow.confirm = settings.confirm_before_start;
         self.flow.preference = settings.web_preference;
         self.flow.max_height = settings.max_height;
@@ -412,6 +422,10 @@ impl SettingsView {
     /// 换到 `section` 这一组。
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        if section == Section::Browser {
+            self.tasks
+                .update(cx, |tasks, cx| tasks.refresh_browser_statuses(cx));
+        }
         cx.notify();
     }
 }
@@ -446,6 +460,7 @@ impl Render for SettingsView {
                     self.render_network_check(cx),
                 ]
             }
+            Section::Browser => self.render_browser(cx),
             Section::Cloud => vec![self.render_pikpak(cx)],
             Section::Appearance => vec![self.render_language(cx), self.render_theme(cx)],
             Section::Control => self.render_control(cx),
@@ -523,10 +538,13 @@ impl Render for SettingsView {
                     .min_h_0()
                     .pr(px(SIDE))
                     .pb(px(24.))
-                    .children(rows.into_iter().map(|row| {
-                        row.max_w(px(MAX_WIDTH))
-                            .border_t_1()
-                            .border_color(theme::rule())
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        let styled = row.max_w(px(MAX_WIDTH));
+                        if self.section == Section::Browser && index == 0 {
+                            styled
+                        } else {
+                            styled.border_t_1().border_color(theme::rule())
+                        }
                     }))
                     .overflow_y_scrollbar()
                     .id(("settings-rows", self.section as usize)),

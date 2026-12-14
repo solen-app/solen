@@ -2,6 +2,7 @@
 //! solen-torrent（BT）之上，不依赖界面框架。
 
 mod actions;
+pub mod browser;
 mod category;
 mod checksum;
 mod crash;
@@ -32,6 +33,12 @@ mod update;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
+pub use browser::{
+    BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,
+    BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, FIREFOX_EXTENSION_ID,
+    MIN_EXTENSION_VERSION, NATIVE_HOST_NAME, RegistrationIssue, normalize_excluded_sites,
+    normalize_extensions, parse_browser_extensions, parse_site_host,
+};
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{
     ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
