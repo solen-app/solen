@@ -78,16 +78,21 @@ import {{
   formatDuration,
 }} from "{media_url}";
 import {{
+  MAX_BATCH_FRAME_BYTES,
   extractRegistrableSite,
+  isHttpsDowngrade,
   isSameSiteForCookies,
   shouldAttachReferer,
   normalizeLinkUrl,
   collectDownloadableLinks,
   buildTargetHeaders,
+  packBatchItemsWithHeaderTable,
+  utf8JsonByteLength,
   filterSelectableMediaItems,
 }} from "{batch_url}";
 import {{
   shouldAttachVideoOverlay,
+  computeVideoOverlayPosition,
   isOverlayDisabledForHost,
   applyOverlaySiteToggle,
   selectOverlayMediaForVideo,
@@ -296,9 +301,35 @@ assert.equal(extractRegistrableSite("127.0.0.1"), "127.0.0.1");
 assert.equal(isSameSiteForCookies("https://app.example.com/list", "https://cdn.example.com/file.zip"), true);
 assert.equal(isSameSiteForCookies("https://app.example.com/list", "https://files.thirdparty.org/file.zip"), false);
 assert.equal(isSameSiteForCookies("https://a.co.uk/list", "https://b.co.uk/file.zip"), false);
+assert.equal(isSameSiteForCookies("https://alice.github.io/list", "https://bob.github.io/file.zip"), false);
+assert.equal(isSameSiteForCookies("https://app.pages.dev/list", "https://other.pages.dev/file.zip"), false);
 assert.equal(isSameSiteForCookies("https://app.example.com/list", "http://cdn.example.com/file.zip"), false);
+assert.equal(isHttpsDowngrade("https://app.example.com/watch", "http://app.example.com/v.mp4"), true);
 assert.equal(shouldAttachReferer("https://app.example.com/list", "http://other.example.net/file.zip"), false);
 assert.equal(shouldAttachReferer("https://app.example.com/list", "https://other.example.net/file.zip"), true);
+
+// 即使 strictSameSiteCookies 为 false，HTTPS -> HTTP 降级也严禁发送 Cookie
+const downgradeMediaHeaders = buildTargetHeaders({{
+  targetUrl: "http://media.example.com/v.mp4",
+  pageUrl: "https://media.example.com/watch",
+  userAgent: "TestUA/1.0",
+  cookieHeader: "sid=secret",
+  strictSameSiteCookies: false,
+}});
+assert.equal(downgradeMediaHeaders.some(([k]) => k.toLowerCase() === "cookie"), false);
+
+// headerTable 压缩：2000 条共享 2KB Cookie 的同站链接帧体积必须远小于 960 KiB 上限
+const bigCookie = "sid=" + "x".repeat(2048);
+const bigBatch = Array.from({{ length: 2000 }}, (_, i) => ({{
+  url: `https://cdn.example.com/files/part-${{i}}.zip`,
+  filename: `part-${{i}}.zip`,
+  headers: [["Referer", "https://www.example.com/list"], ["Cookie", bigCookie]],
+}}));
+const packed = packBatchItemsWithHeaderTable(bigBatch);
+assert.equal(packed.headerTable.length, 1);
+assert.equal(packed.items[0].headerGroup, 0);
+assert.equal(packed.items[0].headers, undefined);
+assert.ok(utf8JsonByteLength(packed) < MAX_BATCH_FRAME_BYTES);
 
 const sameSiteHeaders = buildTargetHeaders({{
   targetUrl: "https://cdn.example.com/a.zip",
@@ -391,6 +422,26 @@ assert.equal(
   shouldAttachVideoOverlay({{ width: 640, height: 360, visible: true, opacity: 1, inFullscreen: true }}),
   false,
 );
+// 视频滚出顶部只剩底部控制栏露出或刚进入底部时，严禁遮挡原生控制栏或漂移出视频外
+assert.equal(
+  computeVideoOverlayPosition(
+    {{ top: -345, bottom: 55, left: 100, right: 740, width: 640, height: 400 }},
+    {{ width: 1280, height: 800 }},
+  ),
+  null,
+);
+assert.equal(
+  computeVideoOverlayPosition(
+    {{ top: 780, bottom: 1180, left: 100, right: 740, width: 640, height: 400 }},
+    {{ width: 1280, height: 800 }},
+  ),
+  null,
+);
+const validPos = computeVideoOverlayPosition(
+  {{ top: 80, bottom: 480, left: 100, right: 740, width: 640, height: 400 }},
+  {{ width: 1280, height: 800 }},
+);
+assert.deepEqual(validPos, {{ top: 90, right: 550 }});
 
 // 无痕窗口关闭站点：绝不修改 persistedDisabledHosts 且 shouldPersist 必须为 false
 const incognitoOff = applyOverlaySiteToggle({{

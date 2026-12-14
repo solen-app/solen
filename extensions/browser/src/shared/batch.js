@@ -3,18 +3,32 @@
 import { MAX_BATCH_ITEMS } from "./constants.js";
 import { normalizeHost } from "./rules.js";
 
-// 常见多段公共后缀（防止 a.co.uk 与 b.co.uk 被误判为同站点）
+// 常见多段公共后缀与共享多租户托管后缀（防止 a.co.uk 与 b.co.uk 或 alice.github.io 与 bob.github.io 被误判为同站点）
 const MULTI_PART_PUBLIC_SUFFIXES = new Set([
-  "co.uk", "org.uk", "gov.uk", "ac.uk", "net.uk",
+  // 主流多段 ccTLD
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "net.uk", "me.uk",
   "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
   "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw",
   "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk",
-  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-  "co.kr", "or.kr", "ne.kr", "go.kr",
-  "com.au", "net.au", "org.au", "edu.au",
-  "com.br", "net.br", "org.br",
-  "com.sg", "com.my", "co.nz", "co.in", "com.mx",
+  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp",
+  "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "com.br", "net.br", "org.br", "gov.br",
+  "com.sg", "com.my", "co.nz", "org.nz", "co.in", "org.in", "com.mx",
+  "co.za", "org.za", "com.tr", "com.ar", "com.co", "com.pe",
+  "com.vn", "co.id", "co.th", "com.ph", "com.ua", "com.eg",
+  "com.sa", "com.ng", "co.il", "com.pl", "com.es", "com.pt",
+  // 常见共享托管多租户公共后缀（PSL Private Section）
+  "github.io", "gitlab.io", "pages.dev", "workers.dev",
+  "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+  "appspot.com", "herokuapp.com", "cloudfront.net", "amazonaws.com",
+  "azurewebsites.net", "blogspot.com", "wordpress.com", "tumblr.com",
+  "fly.dev", "onrender.com", "railway.app", "surge.sh",
+  "itch.io", "neocities.org", "glitch.me", "replit.dev",
 ]);
+
+// Native Messaging 单帧安全上限（规范 1 MiB，预留本机 IPC 鉴权信封与 JSON 外层开销）
+export const MAX_BATCH_FRAME_BYTES = 960 * 1024;
 
 const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 
@@ -105,6 +119,26 @@ export function isSameSiteForCookies(pageUrl, targetUrl) {
 }
 
 /**
+ * 判断是否发生 HTTPS -> HTTP 协议降级（降级时严禁发送 Cookie 或 Referer）。
+ *
+ * @param {string} pageUrl
+ * @param {string} targetUrl
+ * @returns {boolean}
+ */
+export function isHttpsDowngrade(pageUrl, targetUrl) {
+  if (!pageUrl || !targetUrl) {
+    return false;
+  }
+  try {
+    const page = new URL(pageUrl);
+    const target = new URL(targetUrl);
+    return page.protocol === "https:" && target.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 判断是否应附加 Referer 头（防止从 HTTPS 页面降级向明文 HTTP 发送 Referer）。
  *
  * @param {string} pageUrl
@@ -129,10 +163,7 @@ export function shouldAttachReferer(pageUrl, targetUrl) {
   ) {
     return false;
   }
-  if (page.protocol === "https:" && target.protocol === "http:") {
-    return false;
-  }
-  return true;
+  return !isHttpsDowngrade(pageUrl, targetUrl);
 }
 
 /**
@@ -293,10 +324,57 @@ export function buildTargetHeaders({
   if (userAgent) {
     headers.push(["User-Agent", userAgent]);
   }
-  if (cookieHeader && (!strictSameSiteCookies || isSameSiteForCookies(pageUrl, targetUrl))) {
+  const downgrade = isHttpsDowngrade(pageUrl, targetUrl);
+  if (
+    cookieHeader &&
+    !downgrade &&
+    (!strictSameSiteCookies || isSameSiteForCookies(pageUrl, targetUrl))
+  ) {
     headers.push(["Cookie", cookieHeader]);
   }
   return headers;
+}
+
+/**
+ * 将批量条目的请求头压缩为去重索引表 `headerTable` + 每条 `headerGroup`，
+ * 避免 2000 条同站链接重复序列化相同 Cookie / User-Agent / Referer 击穿 1 MiB Native Messaging 帧上限。
+ *
+ * @param {Array<Record<string, any>>} rawItems
+ * @returns {{ headerTable: [string, string][][], items: Array<Record<string, any>> }}
+ */
+export function packBatchItemsWithHeaderTable(rawItems) {
+  /** @type {[string, string][][]} */
+  const headerTable = [];
+  /** @type {Map<string, number>} */
+  const tableIndex = new Map();
+  const items = [];
+  for (const raw of rawItems) {
+    const { headers, ...rest } = raw;
+    const list = Array.isArray(headers) ? headers : [];
+    const entry = { ...rest };
+    if (list.length > 0) {
+      const key = JSON.stringify(list);
+      let idx = tableIndex.get(key);
+      if (idx === undefined) {
+        idx = headerTable.length;
+        headerTable.push(list);
+        tableIndex.set(key, idx);
+      }
+      entry.headerGroup = idx;
+    }
+    items.push(entry);
+  }
+  return { headerTable, items };
+}
+
+/**
+ * 估算待发送 JSON 负载的 UTF-8 字节数（用于在扩展侧拦截超出 Native Messaging 1 MiB 上限的帧）。
+ *
+ * @param {unknown} payload
+ * @returns {number}
+ */
+export function utf8JsonByteLength(payload) {
+  return new TextEncoder().encode(JSON.stringify(payload)).byteLength;
 }
 
 /**

@@ -482,7 +482,50 @@
     }
   }
 
-  function isVideoEligible(video) {
+  const DIRECT_DOWNLOADABLE_FORMATS = {
+    m3u8: "HLS",
+    mpd: "DASH",
+    mp4: "MP4",
+    m4v: "MP4",
+    m4a: "M4A",
+    webm: "WEBM",
+    mkv: "MKV",
+    mov: "MOV",
+    mp3: "MP3",
+    opus: "OPUS",
+    ogg: "OPUS",
+  };
+  const SEGMENT_EXT_RE = /\.(m4s|cmfv|cmfa|cmft|ts)(\?|#|$)/i;
+  const INIT_SEGMENT_RE = /(?:^|[/_-])(init|seg|chunk|frag)[_-]?\d*\.(mp4|m4s|m4v|m4a)(\?|#|$)/i;
+
+  function classifyDirectDownloadableUrl(rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const pathname = parsed.pathname.toLowerCase();
+    const lastSeg = pathname.split("/").filter(Boolean).pop() || "";
+    const dot = lastSeg.lastIndexOf(".");
+    const ext = dot > 0 ? lastSeg.slice(dot + 1) : "";
+    if (SEGMENT_EXT_RE.test(pathname) && ext !== "m3u8" && ext !== "mpd") {
+      return null;
+    }
+    if ((ext === "mp4" || ext === "m4v" || ext === "m4a") && INIT_SEGMENT_RE.test(pathname)) {
+      return null;
+    }
+    if (lastSeg.includes("format=mpd")) return "DASH";
+    if (lastSeg.includes("format=m3u8")) return "HLS";
+    return Object.prototype.hasOwnProperty.call(DIRECT_DOWNLOADABLE_FORMATS, ext)
+      ? DIRECT_DOWNLOADABLE_FORMATS[ext]
+      : null;
+  }
+
+  function computeVideoOverlayPosition(video) {
     if (!video || !video.isConnected || isInFullscreen()) {
       return null;
     }
@@ -499,53 +542,83 @@
     if (rect.width < VIDEO_MIN_WIDTH || rect.height < VIDEO_MIN_HEIGHT) {
       return null;
     }
-    if (
-      rect.bottom <= 0 ||
-      rect.right <= 0 ||
-      rect.top >= window.innerHeight ||
-      rect.left >= window.innerWidth
-    ) {
+    const visTop = Math.max(0, rect.top);
+    const visBottom = Math.min(window.innerHeight, rect.bottom);
+    const visLeft = Math.max(0, rect.left);
+    const visRight = Math.min(window.innerWidth, rect.right);
+    if (visBottom - visTop < 96 || visRight - visLeft < 160) {
       return null;
     }
-    return rect;
+    const BAR_HEIGHT = 34;
+    const BOTTOM_CONTROLS_RESERVE = 56;
+    const minTop = Math.max(8, rect.top + 10);
+    const maxTop = Math.min(
+      window.innerHeight - BAR_HEIGHT - 8,
+      rect.bottom - BOTTOM_CONTROLS_RESERVE - BAR_HEIGHT,
+    );
+    if (minTop > maxTop) {
+      return null;
+    }
+    const right = Math.max(8, window.innerWidth - Math.min(window.innerWidth, rect.right) + 10);
+    return {
+      top: Math.round(minTop),
+      right: Math.round(right),
+    };
   }
 
   function resolveCandidatesForVideo(video) {
-    const videoDrm = Boolean(video.mediaKeys || drmElements.has(video) || overlayState.drmDetected);
-    if (videoDrm) {
-      return { drm: true, drmSystem: overlayState.drmSystem || "DRM", downloadable: [] };
-    }
     const directUrls = extractMediaElementUrls(video);
     const directSet = new Set(directUrls);
     const known = Array.isArray(overlayState.media) ? overlayState.media : [];
+    const knownByUrl = new Map();
+    for (const item of known) {
+      if (item && item.url) knownByUrl.set(item.url, item);
+    }
+
+    const matchedDrmItem =
+      directUrls.map((u) => knownByUrl.get(u)).find((i) => i && (i.drm || i.status === "drm")) ||
+      (directUrls.length === 0 ? known.find((i) => i && (i.drm || i.status === "drm")) : null);
+    const videoDrm = Boolean(
+      video.mediaKeys || drmElements.has(video) || overlayState.drmDetected || matchedDrmItem,
+    );
+    if (videoDrm) {
+      return {
+        drm: true,
+        drmSystem: matchedDrmItem?.drmSystem || overlayState.drmSystem || "DRM",
+        downloadable: [],
+      };
+    }
+
     const downloadable = known
       .filter((item) => item && item.status === "supported" && !item.drm && item.downloadable !== false)
       .slice();
 
-    // 若视频自身有直接 HTTP(S) 源且尚未出现在后台列表，补充为可下载候选
+    // 仅对后台尚未收录且命中可下载白名单（排除 FLV / 切片 / 未知格式）的直链补充候选；
+    // 已在 knownByUrl 中标记为 drm 或 detected-only 的条目绝不允许伪装为 supported。
     for (const url of directUrls) {
-      if (!downloadable.some((i) => i.url === url)) {
-        const seg = url.split("?")[0].split("/").filter(Boolean).pop() || "video";
-        downloadable.push({
-          url,
-          filename: seg,
-          format: seg.toLowerCase().endsWith(".m3u8")
-            ? "HLS"
-            : seg.toLowerCase().endsWith(".mpd")
-              ? "DASH"
-              : "MP4",
-          quality:
-            video.videoWidth > 0 && video.videoHeight > 0
-              ? `${Math.min(video.videoWidth, video.videoHeight)}p`
-              : null,
-          durationSec:
-            Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : null,
-          sizeBytes: null,
-          status: "supported",
-          downloadable: true,
-          drm: false,
-        });
+      if (knownByUrl.has(url)) {
+        continue;
       }
+      const fmt = classifyDirectDownloadableUrl(url);
+      if (!fmt) {
+        continue;
+      }
+      const seg = url.split("?")[0].split("/").filter(Boolean).pop() || "video";
+      downloadable.push({
+        url,
+        filename: seg,
+        format: fmt,
+        quality:
+          video.videoWidth > 0 && video.videoHeight > 0
+            ? `${Math.min(video.videoWidth, video.videoHeight)}p`
+            : null,
+        durationSec:
+          Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : null,
+        sizeBytes: null,
+        status: "supported",
+        downloadable: true,
+        drm: false,
+      });
     }
 
     const score = (item) => {
@@ -618,7 +691,7 @@
         } else if (reply && reply.code === "app-not-running") {
           setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
         } else {
-          setEntryFeedback(entry, reply?.message || "Failed", true);
+          setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
         }
       });
       bar.appendChild(dlBtn);
@@ -672,7 +745,7 @@
             } else if (reply && reply.code === "app-not-running") {
               setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
             } else {
-              setEntryFeedback(entry, reply?.message || "Failed", true);
+              setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
             }
           });
           menu.appendChild(opt);
@@ -701,7 +774,7 @@
           } else if (reply && reply.code === "app-not-running") {
             setEntryFeedback(entry, msg("overlayErrorNotRunning", undefined, "Solen is not running"), true);
           } else {
-            setEntryFeedback(entry, reply?.message || "Failed", true);
+            setEntryFeedback(entry, reply?.message || msg("errRequestFailed", undefined, "Request failed"), true);
           }
         });
         batchWrap.appendChild(batchBtn);
@@ -751,8 +824,8 @@
     const activeVideos = new Set();
 
     for (const video of videos) {
-      const rect = isVideoEligible(video);
-      if (!rect) continue;
+      const pos = computeVideoOverlayPosition(video);
+      if (!pos) continue;
       const candidates = resolveCandidatesForVideo(video);
       if (!candidates.drm && candidates.downloadable.length === 0) {
         continue;
@@ -780,11 +853,8 @@
         videoOverlays.set(video, entry);
       }
 
-      // 定位在视频右上角内侧偏上，严格远离底部原生播放控制与全屏控件
-      const top = Math.max(8, Math.min(window.innerHeight - 44, rect.top + 10));
-      const right = Math.max(8, window.innerWidth - rect.right + 10);
-      entry.bar.style.top = `${Math.round(top)}px`;
-      entry.bar.style.right = `${Math.round(right)}px`;
+      entry.bar.style.top = `${pos.top}px`;
+      entry.bar.style.right = `${pos.right}px`;
       const nextSig = buildOverlaySignature(entry, candidates);
       if (nextSig !== entry.signature) {
         entry.signature = nextSig;

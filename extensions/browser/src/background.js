@@ -22,10 +22,14 @@ import {
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
 } from "./shared/constants.js";
 import {
+  MAX_BATCH_FRAME_BYTES,
   buildTargetHeaders,
   collectDownloadableLinks,
   filterSelectableMediaItems,
+  isHttpsDowngrade,
   isSameSiteForCookies,
+  packBatchItemsWithHeaderTable,
+  utf8JsonByteLength,
 } from "./shared/batch.js";
 import {
   classifyMediaResource,
@@ -92,6 +96,16 @@ const inFlightDownloads = new Set();
 
 /** @type {Map<number, string>} Firefox 异步评估窗口期收到的新文件名，评估结束后补评一次 */
 const pendingFilenames = new Map();
+
+function i18nMsg(key, fallback) {
+  try {
+    const text = api.i18n?.getMessage?.(key);
+    if (text) return text;
+  } catch {
+    // 忽略
+  }
+  return fallback;
+}
 
 function promisify(fn, ...args) {
   if (typeof globalThis.browser !== "undefined") {
@@ -216,13 +230,15 @@ async function broadcastOverlayStateToHost(targetHost, enabled, incognito) {
   }
 }
 
-async function maybeClearSessionOverlayOverrides() {
+async function maybeClearSessionOverlayOverrides(removedTabId = -1) {
   if (Object.keys(sessionOverlayOverrides).length === 0 || !api.tabs?.query) {
     return;
   }
   try {
     const tabs = await promisify(api.tabs.query.bind(api.tabs), {});
-    const hasIncognito = Array.isArray(tabs) && tabs.some((t) => Boolean(t?.incognito));
+    const hasIncognito =
+      Array.isArray(tabs) &&
+      tabs.some((t) => t && t.id !== removedTabId && Boolean(t.incognito));
     if (!hasIncognito) {
       sessionOverlayOverrides = {};
     }
@@ -449,8 +465,10 @@ async function collectHeaders(
   }
   const userAgent = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
   let cookieHeader = "";
+  const downgrade = isHttpsDowngrade(pageUrl, downloadUrl);
   const allowCookies =
     Boolean(api.cookies) &&
+    !downgrade &&
     (!incognito || isPrivateCookieStore(cookieStoreId)) &&
     (!strictSameSiteCookies || isSameSiteForCookies(pageUrl, downloadUrl));
   if (allowCookies) {
@@ -545,16 +563,27 @@ async function submitSingleDownload({
  * 将批量链接或多选媒体提交给 Solen 桌面端进入第 7 批批量预览。
  */
 async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
-  const reply = await bridge.request(
-    "download_batch",
-    {
-      pageUrl: pageUrl || null,
-      pageTitle: pageTitle || null,
-      incognito: Boolean(incognito),
-      items,
-    },
-    10_000,
-  );
+  const packed = packBatchItemsWithHeaderTable(items);
+  const payload = {
+    pageUrl: pageUrl || null,
+    pageTitle: pageTitle || null,
+    incognito: Boolean(incognito),
+    headerTable: packed.headerTable,
+    items: packed.items,
+  };
+  if (utf8JsonByteLength(payload) > MAX_BATCH_FRAME_BYTES) {
+    return {
+      ok: false,
+      accepted: false,
+      appRunning: hostState.appRunning,
+      code: "frame-too-large",
+      message: i18nMsg(
+        "errBatchTooLarge",
+        "Batch payload exceeds messaging frame limit. Select fewer links and retry.",
+      ),
+    };
+  }
+  const reply = await bridge.request("download_batch", payload, 10_000);
   if (typeof reply.appRunning === "boolean") {
     hostState.appRunning = reply.appRunning;
     hostState.reachable = true;
@@ -653,7 +682,7 @@ async function handleContextDownloadAllLinks(info, tab) {
         strictSameSiteCookies: true,
       });
       if (!reply || !reply.ok || !reply.accepted) {
-        recordTabFeedback(tabId, reply?.message || "Solen rejected the download");
+        recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
       }
       return;
     }
@@ -670,7 +699,7 @@ async function handleContextDownloadAllLinks(info, tab) {
       items,
     });
     if (!reply || !reply.ok || !reply.accepted) {
-      recordTabFeedback(tabId, reply?.message || "Solen rejected the batch");
+      recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
     }
   } catch (err) {
     recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
@@ -930,7 +959,7 @@ if (api.contextMenus?.onClicked) {
           method: "GET",
         });
         if (!reply || !reply.ok || !reply.accepted) {
-          recordTabFeedback(tab?.id ?? -1, reply?.message || "Solen rejected the download");
+          recordTabFeedback(tab?.id ?? -1, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
         }
       } catch (err) {
         recordTabFeedback(tab?.id ?? -1, err instanceof Error ? err.message : String(err));
@@ -1036,7 +1065,7 @@ if (api.tabs) {
       clearTimeout(t);
       overlayPushTimers.delete(tabId);
     }
-    void maybeClearSessionOverlayOverrides();
+    void maybeClearSessionOverlayOverrides(tabId);
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading" && changeInfo.url) {
@@ -1141,17 +1170,34 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "overlay_set_site_enabled") {
     void (async () => {
       let host = "";
-      let incognito = false;
+      // 默认按最保守无痕态兜底：除非明确解析到非无痕目标标签页，否则绝不允许写入 storage.local
+      let incognito = true;
       if (sender.tab && typeof sender.tab.id === "number") {
         host = extractHttpHost(sender.tab.url || msg.pageUrl || "");
         incognito = Boolean(sender.tab.incognito);
       } else {
-        const tab = await getActiveTabSafe();
-        host = extractHttpHost(tab?.url || msg.pageUrl || "");
-        incognito = Boolean(tab?.incognito);
+        let targetTab = null;
+        if (typeof msg.tabId === "number" && msg.tabId >= 0) {
+          try {
+            targetTab = await promisify(api.tabs.get.bind(api.tabs), msg.tabId);
+          } catch {
+            targetTab = null;
+          }
+        }
+        if (!targetTab) {
+          targetTab = await getActiveTabSafe();
+        }
+        if (targetTab && targetTab.url) {
+          host = extractHttpHost(targetTab.url);
+          incognito = Boolean(targetTab.incognito || msg.incognito);
+        } else {
+          // 查不到有效目标标签页时即使回退 msg.pageUrl，也强制视为无痕态不落盘
+          host = extractHttpHost(msg.pageUrl || "");
+          incognito = true;
+        }
       }
       if (!host) {
-        sendResponse({ ok: false, message: "No active website host" });
+        sendResponse({ ok: false, message: i18nMsg("errNoActiveSite", "Current tab is not a configurable website") });
         return;
       }
       const nextEnabled = await setOverlaySiteEnabled(host, Boolean(msg.enabled), incognito);
@@ -1169,16 +1215,44 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const targetUrl = String(msg.url || "");
       const item = bucket?.items.get(targetUrl);
       if (bucket?.drmDetected || item?.drm || item?.status === "drm") {
-        sendResponse({ ok: false, accepted: false, code: "drm-restricted", message: "DRM protected media cannot be downloaded" });
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
         return;
       }
       if (item && item.status !== "supported") {
-        sendResponse({ ok: false, accepted: false, code: "unsupported-media", message: "Media format is not supported for direct download" });
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "unsupported-media",
+          message: i18nMsg("errUnsupportedMedia", "This media format is not supported for direct download"),
+        });
         return;
       }
       if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
-        sendResponse({ ok: false, accepted: false, code: "invalid-url", message: "Invalid media URL" });
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "invalid-url",
+          message: i18nMsg("errInvalidUrl", "Invalid download URL"),
+        });
         return;
+      }
+      // 未在 tabMedia 命中的直链必须经 classifyMediaResource 二次核验，严禁放行 FLV / 切片 / 未知格式
+      if (!item) {
+        const classified = classifyMediaResource(targetUrl, "");
+        if (!classified || !classified.downloadable) {
+          sendResponse({
+            ok: false,
+            accepted: false,
+            code: "unsupported-media",
+            message: i18nMsg("errUnsupportedMedia", "This media format is not supported for direct download"),
+          });
+          return;
+        }
       }
       try {
         const reply = await submitSingleDownload({
@@ -1209,13 +1283,23 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
       const bucket = tabMedia.get(tabId);
       if (bucket?.drmDetected) {
-        sendResponse({ ok: false, accepted: false, code: "drm-restricted", message: "DRM protected media cannot be downloaded" });
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
         return;
       }
       const allItems = bucket ? Array.from(bucket.items.values()) : [];
       const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
       if (selected.length === 0) {
-        sendResponse({ ok: false, accepted: false, code: "no-downloadable-media", message: "No downloadable streams selected" });
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "no-downloadable-media",
+          message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"),
+        });
         return;
       }
       try {
@@ -1300,15 +1384,23 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const bucket = tabMedia.get(tabId);
       const item = bucket?.items.get(msg.url);
       if (!item) {
-        sendResponse({ ok: false, message: "Media item not found" });
+        sendResponse({ ok: false, message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected") });
         return;
       }
       if (item.status === "drm" || item.drm) {
-        sendResponse({ ok: false, code: "drm-restricted", message: "DRM protected media cannot be downloaded" });
+        sendResponse({
+          ok: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
         return;
       }
       if (item.status !== "supported") {
-        sendResponse({ ok: false, code: "unsupported-media", message: "Media format is not supported for direct download" });
+        sendResponse({
+          ok: false,
+          code: "unsupported-media",
+          message: i18nMsg("errUnsupportedMedia", "This media format is not supported for direct download"),
+        });
         return;
       }
       const ctx = await resolveTabContext(tabId, Boolean(tab?.incognito));
@@ -1347,7 +1439,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ok: false,
           accepted: false,
           code: "no-downloadable-media",
-          message: "No downloadable media items selected",
+          message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"),
         });
         return;
       }

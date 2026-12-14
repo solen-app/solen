@@ -662,6 +662,53 @@ fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_l
         assert_eq!(std::fs::read(&out_file).unwrap(), PUBLIC_BODY);
     }
 
+    // 另测：无痕批次含同 URL 但不同凭据（或列表已有同 URL 无凭据任务）绝不误合并或误判为列表已有
+    let dup_check = service
+        .create_batch(solen_app::BatchDraft {
+            title: Some("私密凭据去重测试".to_owned()),
+            source: solen_app::BatchSource::Extension {
+                browser: Some(BrowserKind::Chrome),
+                page_title: Some("私密凭据去重测试".to_owned()),
+                page_url: Some(page_url.to_string()),
+            },
+            entries: vec![
+                solen_app::BatchEntryInput {
+                    raw_text: base.join("/private/secret.bin").unwrap().to_string(),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        base.join("/private/secret.bin").unwrap(),
+                        vec![("Cookie".to_owned(), SECRET_COOKIE.to_owned())],
+                    )),
+                },
+                solen_app::BatchEntryInput {
+                    raw_text: base.join("/private/secret.bin").unwrap().to_string(),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        base.join("/private/secret.bin").unwrap(),
+                        vec![("Cookie".to_owned(), ROTATED_COOKIE.to_owned())],
+                    )),
+                },
+            ],
+            folder: download_dir.clone(),
+            auto_categorize: false,
+            incognito: true,
+            created_at: 1_700_000_515,
+        })
+        .unwrap();
+    assert_eq!(
+        dup_check.items.len(),
+        2,
+        "无痕批次同 URL 但不同 Cookie 凭据绝不应被剥离后误合并"
+    );
+    assert!(
+        dup_check
+            .items
+            .iter()
+            .all(|i| matches!(i.duplicate, solen_app::BatchDuplicate::None) && i.checked),
+        "无痕批次不同凭据不应误判为列表已有"
+    );
+    rt.block_on(service.discard_batch(dup_check.id))
+        .unwrap()
+        .unwrap();
+
     // 另测无痕预览批次直接放弃不会残留敏感头
     let discarded = service
         .create_batch(solen_app::BatchDraft {

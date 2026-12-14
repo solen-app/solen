@@ -681,6 +681,16 @@ async fn handle_download_batch_request(
     let mut valid_count = 0usize;
     let mut first_valid: Option<SingleCandidate> = None;
 
+    let header_table: Vec<Vec<(String, String)>> = payload
+        .get("headerTable")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|entry| parse_headers_array(Some(entry)))
+                .collect()
+        })
+        .unwrap_or_default();
+
     for item in raw_items {
         let raw_url = item
             .get("url")
@@ -698,7 +708,12 @@ async fn handle_download_batch_request(
             entries.push(BatchEntryInput {
                 raw_text: raw_url.to_owned(),
                 parsed: Err(BatchUnusable::Unsupported {
-                    detail: "暂不支持直接下载".to_owned(),
+                    detail: tr!(
+                        "暂不支持直接下载",
+                        "暫不支援直接下載",
+                        "Direct download is not supported"
+                    )
+                    .to_owned(),
                 }),
             });
             continue;
@@ -707,7 +722,7 @@ async fn handle_download_batch_request(
             entries.push(BatchEntryInput {
                 raw_text: String::new(),
                 parsed: Err(BatchUnusable::InvalidLink {
-                    detail: "缺少下载地址".to_owned(),
+                    detail: tr!("缺少下载地址", "缺少下載地址", "Missing download URL").to_owned(),
                 }),
             });
             continue;
@@ -715,10 +730,15 @@ async fn handle_download_batch_request(
         let parsed_url = match hs_m3u8_core::Url::parse(raw_url) {
             Ok(url) if matches!(url.scheme(), "http" | "https" | "magnet") => url,
             Ok(url) => {
+                let scheme = url.scheme();
                 entries.push(BatchEntryInput {
                     raw_text: raw_url.to_owned(),
                     parsed: Err(BatchUnusable::Unsupported {
-                        detail: format!("不支持的协议：{}", url.scheme()),
+                        detail: tr_format!(
+                            "不支持的协议：{scheme}",
+                            "不支援的通訊協定：{scheme}",
+                            "Unsupported scheme: {scheme}"
+                        ),
                     }),
                 });
                 continue;
@@ -734,7 +754,25 @@ async fn handle_download_batch_request(
             }
         };
         let headers = if matches!(parsed_url.scheme(), "http" | "https") {
-            parse_headers_array(item.get("headers"))
+            let mut merged = item
+                .get("headerGroup")
+                .and_then(Value::as_u64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| header_table.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            let per_item = parse_headers_array(item.get("headers"));
+            for (name, value) in per_item {
+                if let Some((_, existing)) = merged
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                {
+                    *existing = value;
+                } else {
+                    merged.push((name, value));
+                }
+            }
+            merged
         } else {
             Vec::new()
         };

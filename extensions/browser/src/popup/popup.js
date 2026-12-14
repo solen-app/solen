@@ -336,6 +336,8 @@ elChkSiteOverlay.addEventListener("change", async () => {
     const res = await sendBg({
       type: "overlay_set_site_enabled",
       enabled,
+      tabId: currentState?.tab?.id ?? -1,
+      incognito: Boolean(currentState?.tab?.incognito),
       pageUrl: currentState?.tab?.url || "",
     });
     if (res && res.ok) {

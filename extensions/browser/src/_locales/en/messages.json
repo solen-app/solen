@@ -177,5 +177,37 @@
   "batchNoLinks": {
     "message": "No downloadable links found on this page or selection",
     "description": "Feedback when Download all links finds no valid links"
+  },
+  "errNoDownloadableMedia": {
+    "message": "No downloadable media items selected",
+    "description": "Error when no downloadable media is selected"
+  },
+  "errDrmRestricted": {
+    "message": "DRM-protected media cannot be downloaded",
+    "description": "Error when attempting to download DRM media"
+  },
+  "errUnsupportedMedia": {
+    "message": "This media format is not supported for direct download",
+    "description": "Error when attempting to download unsupported media"
+  },
+  "errInvalidUrl": {
+    "message": "Invalid download URL",
+    "description": "Error when media URL is invalid"
+  },
+  "errNoActiveSite": {
+    "message": "Current tab is not a configurable website",
+    "description": "Error when toggling overlay on non-web tab"
+  },
+  "errBatchTooLarge": {
+    "message": "Batch payload exceeds messaging frame limit. Select fewer links and retry.",
+    "description": "Error when download_batch payload exceeds Native Messaging frame size limit"
+  },
+  "errRequestFailed": {
+    "message": "Request failed",
+    "description": "Generic send failure label"
+  },
+  "errSolenRejected": {
+    "message": "Solen rejected the download request",
+    "description": "Fallback message when Solen desktop rejects a handoff"
   }
 }

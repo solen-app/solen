@@ -974,7 +974,11 @@ struct ExistingTaskIndex {
 }
 
 impl ExistingTaskIndex {
-    fn build(tasks: &[Task], discarding: &std::collections::HashSet<TaskId>) -> Self {
+    fn build(
+        tasks: &[Task],
+        discarding: &std::collections::HashSet<TaskId>,
+        ephemeral_task_headers: &HashMap<TaskId, Vec<(String, String)>>,
+    ) -> Self {
         let mut idx = Self {
             by_content: HashMap::new(),
             by_torrent: HashMap::new(),
@@ -1122,12 +1126,16 @@ impl ExistingTaskIndex {
             // 避免把已定稿的 480p 视频任务误判为 1080p 批次条目的重复项
             let allow_mode_fallback =
                 is_audio_only || matches!(task.spec.kind, Kind::Pending(_) | Kind::File(_));
+            let effective_task_headers = match ephemeral_task_headers.get(&task.id) {
+                Some(secret) => crate::browser::merge_ephemeral_headers(&task.spec.headers, secret),
+                None => task.spec.headers.clone(),
+            };
             for candidate_url in [Some(&task.spec.url), task.spec.source_page.as_ref()]
                 .into_iter()
                 .flatten()
             {
                 let req_whole =
-                    request_identity(candidate_url, &task.spec.headers, task_track.clone());
+                    request_identity(candidate_url, &effective_task_headers, task_track.clone());
                 if allow_mode_fallback {
                     idx.by_url_and_mode
                         .entry((
@@ -1144,6 +1152,15 @@ impl ExistingTaskIndex {
     }
 }
 
+/// 预览批次去重重算的返回值：含需从存储删除的重复条目 ID，以及所有批内合并映射（供迁移仅内存无痕敏感头）。
+#[derive(Debug, Default)]
+pub struct ReconcileOutcome {
+    /// 已持久化且被合并删除的条目 ID（`id > 0`）
+    pub removed_ids: Vec<BatchItemId>,
+    /// 所有批内合并的 `(被合并条目 ID, 代表条目 ID)`（含 `create_batch` 内部哨兵 ID）
+    pub merged_into: Vec<(BatchItemId, BatchItemId)>,
+}
+
 /// 对预览批次 `batch` 执行完整的批内确定重复合并、列表已有匹配与疑似重复重算。
 /// - 批内确定重复（相同 `ContentIdentity` 或相同 `RequestIdentity`，且两者均无各自独立的单条覆盖冲突）：后出现的行合并进前序代表行的 `merged_lines` 并返回被合并删除的 `BatchItemId` 列表；
 /// - 列表已有：匹配 `tasks` 中非自身的已有任务，未手动改过勾选状态的自动取消勾选；
@@ -1153,13 +1170,30 @@ pub fn reconcile_preview_batch(
     tasks: &[Task],
     discarding: &std::collections::HashSet<TaskId>,
 ) -> Vec<BatchItemId> {
+    let empty_items = HashMap::new();
+    let empty_tasks = HashMap::new();
+    reconcile_preview_batch_with_ephemeral(batch, tasks, discarding, &empty_items, &empty_tasks)
+        .removed_ids
+}
+
+/// 带仅内存私密敏感头上下文的预览批次去重重算：
+/// 敏感头仅在内存用于区分不同登录凭据的 `RequestIdentity`，绝不写回 `BatchItem.headers`；
+/// 返回的 `merged_into` 供调用方将后序被合并条目的内存敏感头迁移给代表条目后再清理。
+pub fn reconcile_preview_batch_with_ephemeral(
+    batch: &mut Batch,
+    tasks: &[Task],
+    discarding: &std::collections::HashSet<TaskId>,
+    ephemeral_item_headers: &HashMap<BatchItemId, Vec<(String, String)>>,
+    ephemeral_task_headers: &HashMap<TaskId, Vec<(String, String)>>,
+) -> ReconcileOutcome {
     if batch.phase != BatchPhase::Previewing {
-        return Vec::new();
+        return ReconcileOutcome::default();
     }
-    let existing = ExistingTaskIndex::build(tasks, discarding);
+    let existing = ExistingTaskIndex::build(tasks, discarding, ephemeral_task_headers);
 
     let mut kept: Vec<BatchItem> = Vec::with_capacity(batch.items.len());
     let mut removed_ids: Vec<BatchItemId> = Vec::new();
+    let mut merged_into: Vec<(BatchItemId, BatchItemId)> = Vec::new();
     let mut seen_content: HashMap<ContentIdentity, usize> = HashMap::new();
     let mut seen_request: HashMap<RequestIdentity, usize> = HashMap::new();
 
@@ -1176,10 +1210,13 @@ pub fn reconcile_preview_batch(
             .content_id
             .as_ref()
             .map(|raw| content_identity(raw, &track));
-        let r_id = item
-            .url
-            .as_ref()
-            .map(|url| request_identity(url, &item.headers, track.clone()));
+        let r_id = item.url.as_ref().map(|url| {
+            let effective = match ephemeral_item_headers.get(&item.id) {
+                Some(secret) => crate::browser::merge_ephemeral_headers(&item.headers, secret),
+                None => item.headers.clone(),
+            };
+            request_identity(url, &effective, track.clone())
+        });
 
         // 仅在待合并项没有自定义单独文件名时与前序同身份项合并
         let can_merge = item.overrides.custom_name.is_none();
@@ -1245,6 +1282,9 @@ pub fn reconcile_preview_batch(
             if rep.merged_basis.is_none() {
                 rep.merged_basis = Some(basis);
             }
+            if item.id.0 != 0 && rep.id.0 != 0 {
+                merged_into.push((item.id, rep.id));
+            }
             if item.id.0 > 0 {
                 removed_ids.push(item.id);
             }
@@ -1259,6 +1299,17 @@ pub fn reconcile_preview_batch(
             seen_request.insert(rid, idx);
         }
         kept.push(item);
+    }
+
+    // 批内合并后，同步把被合并条目的内存敏感头视作代表条目的有效敏感头（供下方「列表已有」比对，绝不落盘）
+    let mut effective_item_secrets: HashMap<BatchItemId, Vec<(String, String)>> = HashMap::new();
+    for &(removed_id, rep_id) in &merged_into {
+        if !ephemeral_item_headers.contains_key(&rep_id)
+            && !effective_item_secrets.contains_key(&rep_id)
+            && let Some(secret) = ephemeral_item_headers.get(&removed_id)
+        {
+            effective_item_secrets.insert(rep_id, secret.clone());
+        }
     }
 
     // 重新编号 ordinal，并判定列表已有与疑似重复
@@ -1277,10 +1328,16 @@ pub fn reconcile_preview_batch(
             .content_id
             .as_ref()
             .map(|raw| content_identity(raw, &track));
-        let r_id = item
-            .url
-            .as_ref()
-            .map(|url| request_identity(url, &item.headers, track.clone()));
+        let r_id = item.url.as_ref().map(|url| {
+            let secret = ephemeral_item_headers
+                .get(&item.id)
+                .or_else(|| effective_item_secrets.get(&item.id));
+            let effective = match secret {
+                Some(sec) => crate::browser::merge_ephemeral_headers(&item.headers, sec),
+                None => item.headers.clone(),
+            };
+            request_identity(url, &effective, track.clone())
+        });
 
         // 1. 检查是否已在列表中
         let effective_cap = item.overrides.effective_max_height(&batch.preferences);
@@ -1378,7 +1435,10 @@ pub fn reconcile_preview_batch(
     }
 
     batch.items = kept;
-    removed_ids
+    ReconcileOutcome {
+        removed_ids,
+        merged_into,
+    }
 }
 
 #[cfg(test)]

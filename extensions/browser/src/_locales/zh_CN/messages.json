@@ -177,5 +177,37 @@
   "batchNoLinks": {
     "message": "当前页面或选区未找到可下载链接",
     "description": "Feedback when Download all links finds no valid links"
+  },
+  "errNoDownloadableMedia": {
+    "message": "未选择可下载的媒体条目",
+    "description": "Error when no downloadable media is selected"
+  },
+  "errDrmRestricted": {
+    "message": "检测到 DRM 版权保护，不允许下载",
+    "description": "Error when attempting to download DRM media"
+  },
+  "errUnsupportedMedia": {
+    "message": "该媒体格式暂不支持直接下载",
+    "description": "Error when attempting to download unsupported media"
+  },
+  "errInvalidUrl": {
+    "message": "下载地址无效",
+    "description": "Error when media URL is invalid"
+  },
+  "errNoActiveSite": {
+    "message": "当前标签页不是可配置的网站",
+    "description": "Error when toggling overlay on non-web tab"
+  },
+  "errBatchTooLarge": {
+    "message": "批量请求超过通信单帧上限，请缩小选区后重试",
+    "description": "Error when download_batch payload exceeds Native Messaging frame size limit"
+  },
+  "errRequestFailed": {
+    "message": "发送失败",
+    "description": "Generic send failure label"
+  },
+  "errSolenRejected": {
+    "message": "Solen 拒绝了本次下载请求",
+    "description": "Fallback message when Solen desktop rejects a handoff"
   }
 }

@@ -2219,6 +2219,34 @@ impl Shared {
         }
     }
 
+    /// 批内重复合并后，若被合并条目带有仅内存敏感头而代表条目缺失，将其迁移给代表条目后再清理被合并条目。
+    pub(super) fn apply_batch_ephemeral_merges(
+        &self,
+        merged_into: &[(crate::BatchItemId, crate::BatchItemId)],
+        removed_ids: &[crate::BatchItemId],
+    ) {
+        if merged_into.is_empty() && removed_ids.is_empty() {
+            return;
+        }
+        let mut map = lock(&self.ephemeral_batch_headers);
+        for &(removed_id, rep_id) in merged_into {
+            if let Some(secret) = map.remove(&removed_id)
+                && !secret.is_empty()
+            {
+                match map.get_mut(&rep_id) {
+                    Some(existing) if existing.is_empty() => *existing = secret,
+                    None => {
+                        map.insert(rep_id, secret);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        for id in removed_ids {
+            map.remove(id);
+        }
+    }
+
     /// 清理被合并或删除的预览批次条目的仅内存敏感头。
     pub(super) fn remove_batch_item_ephemeral(&self, item_ids: &[crate::BatchItemId]) {
         if item_ids.is_empty() {

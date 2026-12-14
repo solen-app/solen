@@ -44,6 +44,47 @@ export function shouldAttachVideoOverlay(metrics) {
 }
 
 /**
+ * 计算视频悬浮条在视口中的安全定位，确保：
+ * - 视频与视口的可见交集达到最小可用尺寸（避免只剩底部播放栏露出时硬钉在顶部）；
+ * - 悬浮条严格留在视频右上角内侧且远离底部原生控制栏与全屏按钮（预留底部 56px），不漂移到视频外部。
+ * 无法安全摆放时返回 null（隐藏悬浮条）。
+ *
+ * @param {{ top: number, bottom: number, left: number, right: number, width: number, height: number }} rect
+ * @param {{ width: number, height: number }} viewport
+ * @returns {{ top: number, right: number } | null}
+ */
+export function computeVideoOverlayPosition(rect, viewport) {
+  if (!rect || !viewport) {
+    return null;
+  }
+  if (rect.width < VIDEO_OVERLAY_MIN_WIDTH || rect.height < VIDEO_OVERLAY_MIN_HEIGHT) {
+    return null;
+  }
+  const visTop = Math.max(0, rect.top);
+  const visBottom = Math.min(viewport.height, rect.bottom);
+  const visLeft = Math.max(0, rect.left);
+  const visRight = Math.min(viewport.width, rect.right);
+  const visHeight = visBottom - visTop;
+  const visWidth = visRight - visLeft;
+  if (visHeight < 96 || visWidth < 160) {
+    return null;
+  }
+  // 底部预留 56px 原生播放控制栏与全屏按钮区域 + 悬浮条自身高 34px
+  const BAR_HEIGHT = 34;
+  const BOTTOM_CONTROLS_RESERVE = 56;
+  const minTop = Math.max(8, rect.top + 10);
+  const maxTop = Math.min(viewport.height - BAR_HEIGHT - 8, rect.bottom - BOTTOM_CONTROLS_RESERVE - BAR_HEIGHT);
+  if (minTop > maxTop) {
+    return null;
+  }
+  const right = Math.max(8, viewport.width - Math.min(viewport.width, rect.right) + 10);
+  return {
+    top: Math.round(minTop),
+    right: Math.round(right),
+  };
+}
+
+/**
  * 判断指定站点当前是否禁用了视频悬浮按钮。
  *
  * @param {string} host
