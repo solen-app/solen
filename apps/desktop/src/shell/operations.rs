@@ -109,6 +109,7 @@ impl Shell {
             .read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default();
+        crate::clipboard::mark_consumed(&text);
         self.clipboard_monitor.note_manual_paste(&text);
         if editor.update(cx, |editor, cx| editor.paste_command(&text, cx)) {
             self.save_headers(true, window, cx);
@@ -280,6 +281,7 @@ impl Shell {
             let _closed = this.update_in(cx, |this, window, cx| {
                 if let Ok(new_id) = result {
                     this.clear_replace_input(id, false, window, cx);
+                    this.return_to_batch = None;
                     this.select(new_id, super::By::Paste, cx);
                 }
                 cx.notify();

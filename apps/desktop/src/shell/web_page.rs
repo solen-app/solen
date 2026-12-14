@@ -99,6 +99,7 @@ impl Shell {
             steps,
             usable,
             login,
+            can_continue_login,
         } = heading;
         let answer = |answer: Answer| {
             cx.listener(move |this, _, _, cx| {
@@ -108,11 +109,15 @@ impl Shell {
                 });
             })
         };
-        // 登录用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录
+        // 登录或换源取址用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录/返回
         let leave = if login {
             Button::new(
                 "skip-login",
-                tr!("不登录", "不登入", "Skip sign-in"),
+                if can_continue_login {
+                    tr!("不登录", "不登入", "Skip sign-in")
+                } else {
+                    tr!("返回", "返回", "Back")
+                },
                 Kind::Text,
             )
             .on_click(answer(Answer::SkipLogin))
@@ -184,7 +189,7 @@ impl Shell {
                 .disabled(usable == 0)
                 .on_click(answer(Answer::Found))
             }))
-            .children(login.then(|| {
+            .children((login && can_continue_login).then(|| {
                 Button::new(
                     "logged-in",
                     tr!("已登录，继续", "已登入，繼續", "Signed in, continue"),

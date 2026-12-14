@@ -5,28 +5,33 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use hs_m3u8_core::hls::Preference;
+use hs_m3u8_core::remux::Streams;
 use hs_m3u8_core::{
     CancellationToken, Error as CoreError, FileInfo, HttpErrorKind, Proxy, Resource, Saved, Source,
     Url, WorkDirProblem, check_option_header,
 };
-use solen_plugin::{ClaimDecision, Live, PluginError, Protocol, ResolveOutput, ResolveRequest};
+use solen_plugin::{
+    AccountReason, ClaimDecision, Live, PluginError, Protocol, ResolveOutput, ResolveRequest,
+    SessionScope,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::in_page::within_cookie_timeout;
 use super::prepare::{
-    AddMeta, Asked, Flow, LoginAnswer, Step, Stop, merge_redirect_headers, offered,
+    AddMeta, Asked, Flow, LoginAnswer, Offer, Step, Stop, merge_redirect_headers, offered,
 };
 use super::resolve::proxy_url_for;
 use super::web_task::{self, lanes};
-use super::{Control, Ending, Event, Handle, Run, RunningGuard, Shared, lock};
-use crate::file;
+use super::{Control, Ending, Event, Handle, Run, Shared, lock};
+use crate::file::{self, RemoteRangeSlice};
 use crate::intake::Intake;
-use crate::page::{PageEvent, document_headers, headers_for};
-use crate::web::{Route, route};
+use crate::page::{MIN_AUTO_ADOPT_FILE_BYTES, PageEvent, document_headers, headers_for};
+use crate::web::{Container, Route, route};
 use crate::{
-    Error, Expected, Failure, FailureKind, FileSpec, HlsSpec, Kind, Language, OutputKind,
-    OutputSpec, Status, Task, TaskId, WebSpec, curl, naming, special_link, store,
+    AccountWait, AccountWaitTarget, Ask, Error, Expected, Failure, FailureKind, FileSpec, HlsSpec,
+    Kind, Language, OutputKind, OutputSpec, Status, Task, TaskId, WebSpec, curl, naming,
+    special_link, store,
 };
 
 /// 换源输入方式（对应稿 R2 的三种换源入口）。
@@ -199,7 +204,7 @@ pub struct UnconfirmedSource {
 /// [`Handle::replace_source`] 的执行结论。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReplaceOutcome {
-    /// 身份核对一致：已切换为新来源并遵守队列并发名额继续传输（或进入排队）
+    /// 身份核对一致（或因绑定插件账号失效转入账号授权等待态）：返回最新任务快照
     Resumed(Box<Task>),
     /// 无法确认与已下载部分是同一份内容：原任务保持不动，返回具体差异供用户决定另存重下或换一个地址
     Unconfirmed(UnconfirmedSource),
@@ -215,15 +220,12 @@ pub(super) struct UnconfirmedRecord {
     pub is_ephemeral: bool,
 }
 
+/// 「重新下载 · 另存」新建任务时继承原任务的文件名/标题、输出形态与纯音频偏好。
 #[derive(Debug, Clone)]
-pub(super) struct ReplacedBackup {
-    pub old_url: Url,
-    pub old_stored_headers: Vec<(String, String)>,
-    pub old_ephemeral: Option<Vec<(String, String)>>,
-    pub old_failure: Option<Failure>,
-    pub new_url: Url,
-    pub new_effective_headers: Vec<(String, String)>,
-    pub is_ephemeral: bool,
+pub(super) struct RedownloadPreset {
+    pub custom_name: String,
+    pub hls_mode: Option<(OutputKind, bool)>,
+    pub web_mode: Option<(bool, Container)>,
 }
 
 /// 待核对的候选来源。
@@ -249,6 +251,11 @@ struct WebVerifyInput<'a> {
     cookie_headers: Vec<(String, String)>,
     is_ephemeral: bool,
     proxy: &'a Proxy,
+}
+
+enum PluginResolveOutcome {
+    Resolved(ResolveOutput),
+    AccountWait(AccountWait),
 }
 
 impl Handle {
@@ -289,6 +296,22 @@ impl Handle {
         let task = self.shared.task(id)?;
         Ok(self.shared.replaceable_plugin_of(&task))
     }
+}
+
+fn output_kind_of(spec: &OutputSpec) -> OutputKind {
+    match spec {
+        OutputSpec::Mp4(_) => OutputKind::Mp4,
+        OutputSpec::Hls(_) => OutputKind::Hls,
+        OutputSpec::Both { .. } => OutputKind::Both,
+    }
+}
+
+struct PluginReplaceQuery<'a> {
+    plugin_id: &'a str,
+    page_url: &'a Url,
+    cookie_headers: &'a [(String, String)],
+    expected_id: Option<String>,
+    proxy: &'a Proxy,
 }
 
 impl Shared {
@@ -344,7 +367,7 @@ impl Shared {
         id: TaskId,
         at: i64,
     ) -> Result<Task, Error> {
-        let (task, record) = {
+        let (task, record, inherited_account) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
@@ -353,11 +376,22 @@ impl Shared {
             let record = lock(&self.unconfirmed_sources)
                 .remove(&id)
                 .ok_or_else(|| Error::InvalidInput(format!("{id}没有待另存重下的未确认地址")))?;
+            let inherited = if let (Kind::Web(web), Some(bound)) =
+                (&current.spec.kind, current.plugin_account.as_ref())
+            {
+                let tx = store.transaction()?;
+                let alive = store::plugin_accounts(&tx, &web.plugin)?
+                    .iter()
+                    .any(|a| &a.account_id == bound);
+                alive.then(|| bound.clone())
+            } else {
+                None
+            };
             self.events.send(Event::SourceUnconfirmed {
                 id,
                 unconfirmed: None,
             });
-            (current, record)
+            (current, record, inherited)
         };
 
         let primary = task
@@ -370,13 +404,35 @@ impl Shared {
             .parent()
             .ok_or_else(|| Error::InvalidInput(format!("{id}输出路径缺少父目录")))?
             .to_path_buf();
+        let file_name_str = primary
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
         let suggested_filename = matches!(task.spec.kind, Kind::File(_))
-            .then(|| {
-                primary
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
+            .then(|| file_name_str.clone())
             .flatten();
+
+        let preset = match &task.spec.kind {
+            Kind::File(_) => RedownloadPreset {
+                custom_name: file_name_str.unwrap_or_else(|| task.spec.title.clone()),
+                hls_mode: None,
+                web_mode: None,
+            },
+            Kind::Hls(hls) => RedownloadPreset {
+                custom_name: task.spec.title.clone(),
+                hls_mode: Some((output_kind_of(&hls.output), hls.audio_only)),
+                web_mode: None,
+            },
+            Kind::Web(web) => RedownloadPreset {
+                custom_name: task.spec.title.clone(),
+                hls_mode: None,
+                web_mode: Some((web.video.is_none(), web.container)),
+            },
+            _ => RedownloadPreset {
+                custom_name: task.spec.title.clone(),
+                hls_mode: None,
+                web_mode: None,
+            },
+        };
 
         let intake = Intake {
             url: record.url,
@@ -393,6 +449,8 @@ impl Shared {
                 suggested_filename,
                 incognito: record.is_ephemeral,
                 force_auto_number: true,
+                plugin_account: inherited_account,
+                redownload_preset: Some(preset),
             },
         )
         .await
@@ -420,8 +478,6 @@ impl Shared {
             let effective = self.effective_headers(id, &task.spec.headers);
             let ephemeral = self.is_ephemeral(id);
             self.commit(tx, applied)?;
-            // 持 store 锁立即登记运行占位：并发 replace_source / resume / set_headers 报 Error::Running(id)，
-            // pause / discard / close 可经 cancel 实时中断核对，防止未持锁改写正在运行的任务目录。
             let cancel = CancellationToken::new();
             let guard = self.register_with(id, Control::Prepare(cancel.clone()), None);
             (
@@ -489,10 +545,179 @@ impl Shared {
                         )
                         .await;
                 }
+                if is_ephemeral {
+                    return Err(Error::InvalidInput(
+                        "私密窗口任务不在内置网页中打开来源页，请直接粘贴新的下载链接或 curl 命令"
+                            .to_owned(),
+                    ));
+                }
                 self.open_source_page_refresh(flow, task, source_page, proxy)?;
                 Ok(ReplaceOutcome::OpeningPage)
             }
         }
+    }
+
+    /// 换源场景下调用插件 `resolve`（对齐协议第 2 版账号绑定、退登账号宿主内存短路、`CollateralReset` 单次重试与 `AccountRequired` 等待态转换）。
+    async fn resolve_plugin_for_replace(
+        self: &Arc<Self>,
+        flow: &Flow,
+        task: &Task,
+        query: PluginReplaceQuery<'_>,
+    ) -> Result<PluginResolveOutcome, Error> {
+        let PluginReplaceQuery {
+            plugin_id,
+            page_url,
+            cookie_headers,
+            expected_id,
+            proxy,
+        } = query;
+        let mut runner = self
+            .plugins
+            .runner(plugin_id)
+            .ok_or_else(|| Error::InvalidInput(self.plugins.unavailable_reason(plugin_id)))?;
+        if matches!(task.spec.kind, Kind::Web(_)) {
+            tokio::select! {
+                () = flow.cancel.cancelled() => return Err(Error::Core(CoreError::Cancelled)),
+                () = runner.wait_task_settled(task.id.0) => {}
+            }
+        }
+        let is_web_task = matches!(task.spec.kind, Kind::Web(_));
+        let is_account_scoped = runner
+            .plugin()
+            .manifest
+            .session
+            .as_ref()
+            .is_some_and(|s| s.scope == Some(SessionScope::Account));
+
+        let attempt_account = {
+            let mut store = lock(&self.store);
+            let tx = store.transaction()?;
+            if is_web_task && let Some(ref bound) = task.plugin_account {
+                let exists = store::plugin_accounts(&tx, plugin_id)?
+                    .iter()
+                    .any(|a| &a.account_id == bound);
+                if !exists {
+                    // 宿主内存直接短路转入 AccountRequired，严禁调用 runner.resolve 在磁盘复活孤儿账号目录与进程
+                    return Ok(PluginResolveOutcome::AccountWait(AccountWait {
+                        plugin: plugin_id.to_owned(),
+                        reason: AccountReason::Expired,
+                        target: AccountWaitTarget::Specific(bound.clone()),
+                        message: String::new(),
+                        prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                    }));
+                }
+                Some(bound.clone())
+            } else if is_account_scoped {
+                store::default_active_plugin_account(&tx, plugin_id)?
+            } else {
+                None
+            }
+        };
+
+        self.plugins
+            .ensure_runtimes()
+            .await
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let proxy_url =
+            proxy_url_for(proxy, page_url).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let req = ResolveRequest {
+            url: page_url.clone(),
+            cookies: web_task::cookies(page_url, cookie_headers),
+            expected_id,
+            account_id: attempt_account.clone(),
+        };
+
+        let first = runner.resolve(&req, proxy_url.as_ref(), &flow.cancel).await;
+        let resolved = match first {
+            Err(PluginError::CollateralReset(_)) if !flow.cancel.is_cancelled() => {
+                if let Some(refreshed) = self.plugins.runner(plugin_id) {
+                    runner = refreshed;
+                }
+                runner.resolve(&req, proxy_url.as_ref(), &flow.cancel).await
+            }
+            other => other,
+        };
+
+        match resolved {
+            Ok(out) => Ok(PluginResolveOutcome::Resolved(out)),
+            Err(PluginError::Cancelled) => Err(Error::Core(CoreError::Cancelled)),
+            Err(_) if flow.cancel.is_cancelled() => Err(Error::Core(CoreError::Cancelled)),
+            Err(PluginError::AccountRequired {
+                reason: AccountReason::Forbidden,
+                message,
+                ..
+            }) => Err(Error::InvalidInput(if message.trim().is_empty() {
+                "当前登录账号无权访问此内容".to_owned()
+            } else {
+                message
+            })),
+            Err(PluginError::AccountRequired {
+                reason,
+                account_id: _,
+                message,
+            }) if is_web_task => {
+                if reason == AccountReason::Expired
+                    && let Some(ref used) = attempt_account
+                {
+                    let _ =
+                        self.write(|tx| store::mark_plugin_account_expired(tx, plugin_id, used));
+                    self.plugin_changed(plugin_id);
+                }
+                let target = match task.plugin_account.as_ref() {
+                    Some(bound) => AccountWaitTarget::Specific(bound.clone()),
+                    None => AccountWaitTarget::AnyAccount,
+                };
+                let prompt = message
+                    .trim()
+                    .is_empty()
+                    .then_some(crate::AccountWaitPrompt::SignInRequired);
+                Ok(PluginResolveOutcome::AccountWait(AccountWait {
+                    plugin: plugin_id.to_owned(),
+                    reason,
+                    target,
+                    message,
+                    prompt,
+                }))
+            }
+            Err(error) => {
+                if let PluginError::Broken(reason) = &error {
+                    self.plugin_broken(plugin_id, &runner, reason.clone());
+                }
+                Err(Error::InvalidInput(Failure::of_plugin(&error).message))
+            }
+        }
+    }
+
+    fn transition_replace_to_account_wait(
+        self: &Arc<Self>,
+        flow: Flow,
+        wait: AccountWait,
+    ) -> Result<ReplaceOutcome, Error> {
+        let mut store = lock(&self.store);
+        if self.live(&flow).is_err() || lock(&self.discarding).contains(&flow.id) {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+        let Flow { id, guard, .. } = flow;
+        let mut ending = Ending::of(Status::Waiting(Ask::AccountRequired));
+        ending.account_wait = Some(wait.clone());
+        guard.stamp(&mut ending);
+        let saved = self.save_in(&mut store, id, &ending);
+        let waiting_task = match &saved {
+            Ok(t) => t.clone(),
+            Err(_) => self.task_in(&mut store, id)?,
+        };
+        if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+            self.events.send(Event::SourceUnconfirmed {
+                id,
+                unconfirmed: None,
+            });
+        }
+        let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+        lock(&self.offers).insert(id, Asked::account_required(offer.clone(), wait));
+        self.announce_in(&mut store, id, ending, Some(offer), Vec::new(), saved);
+        self.emit_batch_changed_in(&mut store, waiting_task.batch_id);
+        drop(guard);
+        Ok(ReplaceOutcome::Resumed(Box::new(waiting_task)))
     }
 
     async fn replace_via_plugin(
@@ -508,34 +733,27 @@ impl Shared {
             headers: effective_headers,
             is_ephemeral,
         } = direct;
-        let runner = self
-            .plugins
-            .runner(plugin_id)
-            .ok_or_else(|| Error::InvalidInput(self.plugins.unavailable_reason(plugin_id)))?;
-        self.plugins
-            .ensure_runtimes()
-            .await
-            .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
-        let proxy_url =
-            proxy_url_for(proxy, &page_url).map_err(|e| Error::InvalidInput(e.to_string()))?;
-        let req = ResolveRequest {
-            url: page_url.clone(),
-            cookies: web_task::cookies(&page_url, &cookie_headers),
-            expected_id: None,
+        let expected_id = task.spec.web().map(|w| w.video_id.clone());
+        let resolved = match self
+            .resolve_plugin_for_replace(
+                &flow,
+                task,
+                PluginReplaceQuery {
+                    plugin_id,
+                    page_url: &page_url,
+                    cookie_headers: &cookie_headers,
+                    expected_id,
+                    proxy,
+                },
+            )
+            .await?
+        {
+            PluginResolveOutcome::Resolved(out) => out,
+            PluginResolveOutcome::AccountWait(wait) => {
+                return self.transition_replace_to_account_wait(flow, wait);
+            }
         };
-        let resolved = runner
-            .resolve(&req, proxy_url.as_ref(), &flow.cancel)
-            .await
-            .map_err(|error| {
-                if matches!(error, PluginError::Cancelled) || flow.cancel.is_cancelled() {
-                    return Error::Core(CoreError::Cancelled);
-                }
-                if let PluginError::Broken(reason) = &error {
-                    self.plugin_broken(plugin_id, &runner, reason.clone());
-                }
-                Error::InvalidInput(Failure::of_plugin(&error).message)
-            })?;
 
         match (&task.spec.kind, resolved) {
             (Kind::Web(web), ResolveOutput::Media(media)) => {
@@ -573,7 +791,6 @@ impl Shared {
                 .await
             }
             (Kind::File(_) | Kind::Hls(_), ResolveOutput::Media(media)) => {
-                // 若原任务是由单轨媒体/直播直链定下的，尝试在解析格式中找到可由自有引擎下载的匹配协议格式
                 let want_hls = matches!(task.spec.kind, Kind::Hls(_));
                 let picked = media.formats.iter().find(|fmt| {
                     route(fmt) == Route::Own
@@ -645,34 +862,26 @@ impl Shared {
         };
 
         if let Kind::Web(web) = &task.spec.kind {
-            let runner = self
-                .plugins
-                .runner(&web.plugin)
-                .ok_or_else(|| Error::InvalidInput(self.plugins.unavailable_reason(&web.plugin)))?;
-            self.plugins
-                .ensure_runtimes()
-                .await
-                .map_err(|e| Error::InvalidInput(e.to_string()))?;
             let cookie_headers = filter_cookie_headers(&merged_headers)?;
-            let proxy_url = proxy_url_for(proxy, &candidate.url)
-                .map_err(|e| Error::InvalidInput(e.to_string()))?;
-            let req = ResolveRequest {
-                url: candidate.url.clone(),
-                cookies: web_task::cookies(&candidate.url, &cookie_headers),
-                expected_id: None,
+            let resolved = match self
+                .resolve_plugin_for_replace(
+                    &flow,
+                    task,
+                    PluginReplaceQuery {
+                        plugin_id: &web.plugin,
+                        page_url: &candidate.url,
+                        cookie_headers: &cookie_headers,
+                        expected_id: Some(web.video_id.clone()),
+                        proxy,
+                    },
+                )
+                .await?
+            {
+                PluginResolveOutcome::Resolved(out) => out,
+                PluginResolveOutcome::AccountWait(wait) => {
+                    return self.transition_replace_to_account_wait(flow, wait);
+                }
             };
-            let resolved = runner
-                .resolve(&req, proxy_url.as_ref(), &flow.cancel)
-                .await
-                .map_err(|error| {
-                    if matches!(error, PluginError::Cancelled) || flow.cancel.is_cancelled() {
-                        return Error::Core(CoreError::Cancelled);
-                    }
-                    if let PluginError::Broken(reason) = &error {
-                        self.plugin_broken(&web.plugin, &runner, reason.clone());
-                    }
-                    Error::InvalidInput(Failure::of_plugin(&error).message)
-                })?;
             return match resolved {
                 ResolveOutput::Media(media) => {
                     self.verify_and_apply_web_media(WebVerifyInput {
@@ -700,39 +909,36 @@ impl Shared {
         // 若插件报 Unsupported（例如同域 CDN 直链命中了通配主机），无缝回退按直接地址核对。
         if let Ok(ClaimDecision::Plugin(plugin_id)) =
             self.plugins.claims().lookup_sync(&candidate.url)
-            && let Some(runner) = self.plugins.runner(&plugin_id)
-            && self.plugins.ensure_runtimes().await.is_ok()
             && let Ok(cookie_headers) = filter_cookie_headers(&merged_headers)
-            && let Ok(proxy_url) = proxy_url_for(proxy, &candidate.url)
-        {
-            let req = ResolveRequest {
-                url: candidate.url.clone(),
-                cookies: web_task::cookies(&candidate.url, &cookie_headers),
-                expected_id: None,
-            };
-            if let Ok(ResolveOutput::Redirect(redirect)) =
-                runner.resolve(&req, proxy_url.as_ref(), &flow.cancel).await
-                && let Ok(target) = Url::parse(&redirect.url)
-            {
-                let redirected_headers = merge_redirect_headers(
-                    &candidate.url,
-                    &target,
-                    &merged_headers,
-                    &redirect.headers,
-                );
-                return self
-                    .verify_and_apply_direct(
-                        flow,
-                        task,
-                        DirectVerify {
-                            url: target,
-                            headers: redirected_headers,
-                            is_ephemeral,
-                        },
+            && let Ok(PluginResolveOutcome::Resolved(ResolveOutput::Redirect(redirect))) = self
+                .resolve_plugin_for_replace(
+                    &flow,
+                    task,
+                    PluginReplaceQuery {
+                        plugin_id: &plugin_id,
+                        page_url: &candidate.url,
+                        cookie_headers: &cookie_headers,
+                        expected_id: None,
                         proxy,
-                    )
-                    .await;
-            }
+                    },
+                )
+                .await
+            && let Ok(target) = Url::parse(&redirect.url)
+        {
+            let redirected_headers =
+                merge_redirect_headers(&candidate.url, &target, &merged_headers, &redirect.headers);
+            return self
+                .verify_and_apply_direct(
+                    flow,
+                    task,
+                    DirectVerify {
+                        url: target,
+                        headers: redirected_headers,
+                        is_ephemeral,
+                    },
+                    proxy,
+                )
+                .await;
         }
 
         self.verify_and_apply_direct(
@@ -815,7 +1021,6 @@ impl Shared {
                 });
             }
             Resource::Page { content_type } => {
-                // 目标本身是 HTML 文件：按普通无 Range 响应构造元数据继续核对
                 matched_info = Some(FileInfo {
                     url: candidate_url.clone(),
                     length: None,
@@ -833,13 +1038,7 @@ impl Shared {
                 let disguised_html = expect_non_html
                     && (info.content_type.as_deref().is_some_and(file::is_html_mime)
                         || (file::is_ambiguous_mime(info.content_type.as_deref())
-                            && file::sniff_ambiguous_html(
-                                &self.engine,
-                                &source,
-                                &info,
-                                &flow.cancel,
-                            )
-                            .await?));
+                            && file::sniff_ambiguous_html(&source, &info, &flow.cancel).await?));
                 if disguised_html {
                     reasons.push(MismatchItem::HtmlPage {
                         for_playlist: false,
@@ -904,7 +1103,7 @@ impl Shared {
                 }
             }
 
-            // 本地已有已下载字节时，必须向新地址发起首段 Range 请求（前 min(首段已下长度, 64 KiB)）逐字节比对
+            // 本地已有已下载字节时，向新地址发起单次受控 Range 纯内存请求（前 min(首段已下长度, 64 KiB)）逐字节比对
             if reasons.is_empty()
                 && downloaded > 0
                 && let Some((start, local_slice)) = &local.first_slice
@@ -917,18 +1116,39 @@ impl Shared {
                         actual: Some(total_len),
                     });
                 } else {
-                    let remote_slice = file::fetch_remote_range_slice(
-                        &self.engine,
+                    match file::fetch_remote_range_slice(
                         &source,
-                        info,
                         total_len,
                         (*start, local_slice.len()),
-                        &self.verify_scratch_dir,
                         &flow.cancel,
                     )
-                    .await?;
-                    if remote_slice != *local_slice {
-                        reasons.push(MismatchItem::PrefixMismatch);
+                    .await?
+                    {
+                        RemoteRangeSlice::Bytes(remote_slice) => {
+                            if remote_slice != *local_slice {
+                                reasons.push(MismatchItem::PrefixMismatch);
+                            }
+                        }
+                        RemoteRangeSlice::RangeIgnored {
+                            head_is_html: true, ..
+                        } if expect_non_html => {
+                            reasons.push(MismatchItem::HtmlPage {
+                                for_playlist: false,
+                            });
+                        }
+                        RemoteRangeSlice::RangeIgnored { .. } => {
+                            reasons.push(MismatchItem::NoRanges);
+                        }
+                        RemoteRangeSlice::RangeMismatch { actual_total } => {
+                            if actual_total.is_some_and(|t| t != total_len) {
+                                reasons.push(MismatchItem::SizeChanged {
+                                    expected: total_len,
+                                    actual: actual_total,
+                                });
+                            } else {
+                                reasons.push(MismatchItem::NoRanges);
+                            }
+                        }
                     }
                 }
             }
@@ -990,7 +1210,6 @@ impl Shared {
             }
             return Err(Error::Core(CoreError::Cancelled));
         }
-        // 在同一把 store 锁内摘除准备态占位、写库并紧接恢复运行，消除并发缝隙
         drop(flow);
         let updated = match self.write_in(&mut store, |tx| {
             self.stopped(tx, id)?;
@@ -1012,18 +1231,20 @@ impl Shared {
                 return Err(err);
             }
         };
-        let cleared_unconfirmed = lock(&self.unconfirmed_sources).remove(&id).is_some();
-        if cleared_unconfirmed {
+        if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
                 unconfirmed: None,
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
         });
+        self.emit_batch_changed_in(&mut store, batch_id);
         let resumed = self.resume_in(&mut store, id, Run::Resume, false)?;
+        self.emit_batch_changed_in(&mut store, resumed.batch_id);
         Ok(ReplaceOutcome::Resumed(Box::new(resumed)))
     }
 
@@ -1082,16 +1303,8 @@ impl Shared {
             Err(CoreError::Select(_)) => {
                 reasons.push(MismatchItem::TrackMissing);
             }
-            Err(CoreError::Playlist { cause, .. })
-                if *cause == hs_m3u8_core::hls::Malformed::NotAPlaylist =>
-            {
-                // 进一步区分返回的是 HTML 登录页/错误页还是其他损坏格式
-                let mut check_src = source.clone();
-                let is_html = matches!(
-                    file::identify_detecting_406(&self.engine, &mut check_src, &flow.cancel).await,
-                    Ok(Resource::Page { .. })
-                );
-                if is_html {
+            Err(CoreError::Playlist { .. } | CoreError::Mpd { .. }) => {
+                if self.is_playlist_url_html_page(&source, &flow.cancel).await {
                     reasons.push(MismatchItem::HtmlPage { for_playlist: true });
                 } else {
                     reasons.push(MismatchItem::PlanMismatch);
@@ -1101,6 +1314,53 @@ impl Shared {
                 reasons.push(MismatchItem::PlanMismatch);
             }
             Err(other) => return Err(Error::Core(other)),
+        }
+
+        // 本地已存在已落盘分片时，必须在写库前先按新清单复核已落盘分片的字节与计划一致性，严禁先改库后回滚
+        if reasons.is_empty() && downloaded_bytes > 0 {
+            match file::verify_hls_workdir_segments(
+                &self.engine,
+                &work_dir,
+                &source,
+                hls_spec.audio_only,
+                &flow.cancel,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(CoreError::WorkDir { problem, .. }) => match problem {
+                    WorkDirProblem::SourceUnverified => {
+                        reasons.push(MismatchItem::PrefixMismatch);
+                    }
+                    WorkDirProblem::SelectionGone => {
+                        reasons.push(MismatchItem::TrackMissing);
+                    }
+                    WorkDirProblem::PlanChanged
+                    | WorkDirProblem::TracksMismatch
+                    | WorkDirProblem::PreferenceChanged
+                    | WorkDirProblem::KindMismatch { .. }
+                    | WorkDirProblem::Unaligned { .. } => {
+                        reasons.push(MismatchItem::PlanMismatch);
+                    }
+                    other => {
+                        return Err(Error::Core(CoreError::WorkDir {
+                            path: work_dir,
+                            problem: other,
+                        }));
+                    }
+                },
+                Err(CoreError::Select(_)) => {
+                    reasons.push(MismatchItem::TrackMissing);
+                }
+                Err(
+                    CoreError::Playlist { .. }
+                    | CoreError::Mpd { .. }
+                    | CoreError::NotMediaPlaylist { .. },
+                ) => {
+                    reasons.push(MismatchItem::PlanMismatch);
+                }
+                Err(other) => return Err(Error::Core(other)),
+            }
         }
 
         if !reasons.is_empty() {
@@ -1121,22 +1381,8 @@ impl Shared {
             return Err(Error::Core(CoreError::Cancelled));
         }
         drop(flow);
-        let (updated, backup) = self.write_in(&mut store, |tx| {
-            let current = self.stopped(tx, id)?;
-            let old_ephemeral = lock(&self.ephemeral_headers).get(&id).cloned();
-            let old_failure = match &current.status {
-                Status::Failed(f) => Some(f.clone()),
-                _ => None,
-            };
-            let backup = ReplacedBackup {
-                old_url: current.spec.url.clone(),
-                old_stored_headers: current.spec.headers.clone(),
-                old_ephemeral,
-                old_failure,
-                new_url: candidate_url.clone(),
-                new_effective_headers: candidate_headers.clone(),
-                is_ephemeral,
-            };
+        let updated = self.write_in(&mut store, |tx| {
+            self.stopped(tx, id)?;
             let stored_headers = if is_ephemeral {
                 let (safe, secret) = crate::browser::split_sensitive_headers(&candidate_headers);
                 lock(&self.ephemeral_headers).insert(id, secret);
@@ -1145,12 +1391,8 @@ impl Shared {
                 candidate_headers.clone()
             };
             store::replace_media_source(tx, id, &candidate_url, &stored_headers)?;
-            let updated = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
-            Ok((updated, backup))
+            store::get(tx, id)?.ok_or(Error::NotFound(id))
         })?;
-        if downloaded_bytes > 0 {
-            lock(&self.replaced_backups).insert(id, backup);
-        }
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1158,11 +1400,29 @@ impl Shared {
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
         });
+        self.emit_batch_changed_in(&mut store, batch_id);
         let resumed = self.resume_in(&mut store, id, Run::Resume, false)?;
+        self.emit_batch_changed_in(&mut store, resumed.batch_id);
         Ok(ReplaceOutcome::Resumed(Box::new(resumed)))
+    }
+
+    async fn is_playlist_url_html_page(&self, source: &Source, cancel: &CancellationToken) -> bool {
+        let mut check_src = source.clone();
+        match file::identify_detecting_406(&self.engine, &mut check_src, cancel).await {
+            Ok(Resource::Page { .. }) => true,
+            Ok(Resource::File(info)) => {
+                info.content_type.as_deref().is_some_and(file::is_html_mime)
+                    || (file::is_ambiguous_mime(info.content_type.as_deref())
+                        && file::sniff_ambiguous_html(&check_src, &info, cancel)
+                            .await
+                            .unwrap_or(false))
+            }
+            _ => false,
+        }
     }
 
     async fn verify_and_apply_web_media(
@@ -1181,6 +1441,7 @@ impl Shared {
         } = input;
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
+        let verified_dir = self.plugins.home().verified_task_dir(&web.plugin, id.0);
         let mut reasons = Vec::new();
 
         if media.source != web.extractor || media.id != web.video_id {
@@ -1198,6 +1459,13 @@ impl Shared {
         let mut lane_rewrites: Vec<(PathBuf, Url, Option<String>, Option<String>)> = Vec::new();
         if reasons.is_empty() {
             for lane in lanes(web) {
+                let verified_file = lane.file(&verified_dir);
+                if let Ok(meta) = tokio::fs::metadata(&verified_file).await
+                    && meta.is_file()
+                    && lane.key.size.is_none_or(|exp| meta.len() == exp)
+                {
+                    continue;
+                }
                 let finished_file = lane.file(&work_dir);
                 if tokio::fs::try_exists(&finished_file).await.unwrap_or(false) {
                     continue;
@@ -1242,13 +1510,8 @@ impl Shared {
                             Resource::File(info) => {
                                 if info.content_type.as_deref().is_some_and(file::is_html_mime)
                                     || (file::is_ambiguous_mime(info.content_type.as_deref())
-                                        && file::sniff_ambiguous_html(
-                                            &self.engine,
-                                            &src,
-                                            &info,
-                                            &flow.cancel,
-                                        )
-                                        .await?)
+                                        && file::sniff_ambiguous_html(&src, &info, &flow.cancel)
+                                            .await?)
                                 {
                                     reasons.push(MismatchItem::HtmlPage {
                                         for_playlist: false,
@@ -1282,19 +1545,34 @@ impl Shared {
                                         });
                                         break;
                                     }
-                                    let remote_slice = file::fetch_remote_range_slice(
-                                        &self.engine,
+                                    match file::fetch_remote_range_slice(
                                         &src,
-                                        &info,
                                         total_len,
                                         (*start, local_slice.len()),
-                                        &self.verify_scratch_dir,
                                         &flow.cancel,
                                     )
-                                    .await?;
-                                    if remote_slice != *local_slice {
-                                        reasons.push(MismatchItem::PrefixMismatch);
-                                        break;
+                                    .await?
+                                    {
+                                        RemoteRangeSlice::Bytes(remote_slice) => {
+                                            if remote_slice != *local_slice {
+                                                reasons.push(MismatchItem::PrefixMismatch);
+                                                break;
+                                            }
+                                        }
+                                        RemoteRangeSlice::RangeIgnored {
+                                            head_is_html: true,
+                                            ..
+                                        } => {
+                                            reasons.push(MismatchItem::HtmlPage {
+                                                for_playlist: false,
+                                            });
+                                            break;
+                                        }
+                                        RemoteRangeSlice::RangeIgnored { .. }
+                                        | RemoteRangeSlice::RangeMismatch { .. } => {
+                                            reasons.push(MismatchItem::NoRanges);
+                                            break;
+                                        }
                                     }
                                 }
                                 lane_rewrites.push((
@@ -1304,6 +1582,100 @@ impl Shared {
                                     info.last_modified.clone(),
                                 ));
                             }
+                        }
+                    }
+                } else if route(fmt) == Route::Own && fmt.protocol == Protocol::Hls {
+                    let part_dir = work_dir.join(format!("{}.hsdl", lane.role));
+                    let has_hls_progress = matches!(
+                        self.engine.inspect(&part_dir).await?,
+                        Some(Saved::Hls(saved)) if saved.bytes > 0
+                    );
+                    if has_hls_progress {
+                        let fmt_url = Url::parse(&fmt.url).map_err(|e| {
+                            Error::InvalidInput(format!("格式 {} 地址无效：{e}", fmt.id))
+                        })?;
+                        let mut src = Source::new(fmt_url);
+                        src.http.headers.clone_from(&fmt.headers);
+                        if let Some(cookie) = &fmt.cookie {
+                            src.http.headers.push(("Cookie".to_owned(), cookie.clone()));
+                        }
+                        src.http.proxy = proxy.clone();
+                        let probed = flow
+                            .cancel
+                            .run_until_cancelled(self.engine.probe(&src))
+                            .await
+                            .ok_or(CoreError::Cancelled)?;
+                        match probed {
+                            Ok(probe) if probe.live => {
+                                reasons.push(MismatchItem::LiveMismatch {
+                                    expected_live: false,
+                                    actual_live: true,
+                                });
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(CoreError::Select(_)) => {
+                                reasons.push(MismatchItem::TrackMissing);
+                                break;
+                            }
+                            Err(CoreError::Playlist { .. } | CoreError::Mpd { .. }) => {
+                                if self.is_playlist_url_html_page(&src, &flow.cancel).await {
+                                    reasons.push(MismatchItem::HtmlPage { for_playlist: true });
+                                } else {
+                                    reasons.push(MismatchItem::PlanMismatch);
+                                }
+                                break;
+                            }
+                            Err(CoreError::NotMediaPlaylist { .. }) => {
+                                reasons.push(MismatchItem::PlanMismatch);
+                                break;
+                            }
+                            Err(other) => return Err(Error::Core(other)),
+                        }
+                        let audio_only = matches!(lane.streams, Streams::Audio);
+                        match file::verify_hls_workdir_segments(
+                            &self.engine,
+                            &part_dir,
+                            &src,
+                            audio_only,
+                            &flow.cancel,
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(CoreError::WorkDir {
+                                problem: WorkDirProblem::SourceUnverified,
+                                ..
+                            }) => {
+                                reasons.push(MismatchItem::PrefixMismatch);
+                                break;
+                            }
+                            Err(CoreError::WorkDir {
+                                problem: WorkDirProblem::SelectionGone,
+                                ..
+                            })
+                            | Err(CoreError::Select(_)) => {
+                                reasons.push(MismatchItem::TrackMissing);
+                                break;
+                            }
+                            Err(
+                                CoreError::WorkDir {
+                                    problem:
+                                        WorkDirProblem::PlanChanged
+                                        | WorkDirProblem::TracksMismatch
+                                        | WorkDirProblem::PreferenceChanged
+                                        | WorkDirProblem::KindMismatch { .. }
+                                        | WorkDirProblem::Unaligned { .. },
+                                    ..
+                                }
+                                | CoreError::Playlist { .. }
+                                | CoreError::Mpd { .. }
+                                | CoreError::NotMediaPlaylist { .. },
+                            ) => {
+                                reasons.push(MismatchItem::PlanMismatch);
+                                break;
+                            }
+                            Err(other) => return Err(Error::Core(other)),
                         }
                     }
                 }
@@ -1392,10 +1764,13 @@ impl Shared {
             });
         }
         self.events.send(Event::SourceReplaced { id });
+        let batch_id = updated.batch_id;
         self.events.send(Event::Changed {
             task: Box::new(updated),
         });
+        self.emit_batch_changed_in(&mut store, batch_id);
         let resumed = self.resume_in(&mut store, id, Run::Resume, false)?;
+        self.emit_batch_changed_in(&mut store, resumed.batch_id);
         Ok(ReplaceOutcome::Resumed(Box::new(resumed)))
     }
 
@@ -1435,9 +1810,24 @@ impl Shared {
             return 0;
         };
         if let Some(web) = task.spec.web() {
-            return web_task::saved_web(&self.engine, web, work_dir)
-                .await
-                .unwrap_or(0);
+            let verified_dir = self
+                .plugins
+                .home()
+                .verified_task_dir(&web.plugin, task.id.0);
+            let staging_dir = self
+                .plugins
+                .runner(&web.plugin)
+                .map(|r| r.slot_staging_task_dir(task.plugin_account.as_deref(), task.id.0));
+            return web_task::saved_web(
+                &self.engine,
+                web,
+                work_dir,
+                &verified_dir,
+                staging_dir.as_deref(),
+                task.web_saved_bytes,
+            )
+            .await
+            .unwrap_or(task.web_saved_bytes);
         }
         match self.engine.inspect(work_dir).await {
             Ok(Some(Saved::File(saved))) => saved.bytes,
@@ -1464,14 +1854,10 @@ impl Shared {
             .ok_or_else(|| Error::InvalidInput(format!("{}输出路径缺少父目录", task.id)))?
             .to_path_buf();
         let title = task.spec.title.clone();
-        let hls_mode = task.spec.hls().map(|hls| {
-            let kind = match hls.output {
-                OutputSpec::Mp4(_) => OutputKind::Mp4,
-                OutputSpec::Hls(_) => OutputKind::Hls,
-                OutputSpec::Both { .. } => OutputKind::Both,
-            };
-            (kind, hls.audio_only)
-        });
+        let hls_mode = task
+            .spec
+            .hls()
+            .map(|hls| (output_kind_of(&hls.output), hls.audio_only));
         tokio::task::spawn_blocking(move || -> Result<String, Error> {
             if let Some((output_kind, audio_only)) = hls_mode {
                 let (stem, _) =
@@ -1492,77 +1878,6 @@ impl Shared {
         })
         .await
         .expect("计算另存建议文件名不会 panic")
-    }
-
-    /// 当换源后的 HLS 任务在核心启动续传时命中 `SourceUnverified` / `PlanChanged` / `TracksMismatch` / `SelectionGone`
-    /// （已下分片字节或计划核对不通过，核心未改动任务目录），自动回滚回旧地址并转为 `UnconfirmedSource`。
-    pub(super) async fn rollback_hls_replacement(
-        self: &Arc<Self>,
-        id: TaskId,
-        backup: ReplacedBackup,
-        problem: &WorkDirProblem,
-        guard: RunningGuard,
-    ) {
-        let reason = match problem {
-            WorkDirProblem::SourceUnverified => MismatchItem::PrefixMismatch,
-            WorkDirProblem::SelectionGone => MismatchItem::TrackMissing,
-            _ => MismatchItem::PlanMismatch,
-        };
-        let task_snapshot = self.task(id).ok();
-        let (downloaded_bytes, suggested_save_as) = match &task_snapshot {
-            Some(t) => (
-                self.inspected_downloaded_bytes(t).await,
-                self.compute_suggested_save_as(t)
-                    .await
-                    .unwrap_or_else(|_| format!("{} 2.mp4", t.spec.title)),
-            ),
-            None => (0, "video 2.mp4".to_owned()),
-        };
-        let unconfirmed = UnconfirmedSource {
-            reasons: vec![reason],
-            downloaded_bytes,
-            suggested_save_as,
-        };
-
-        {
-            let mut store = lock(&self.store);
-            let restored_status = match backup.old_failure {
-                Some(f) => Status::Failed(f),
-                None => Status::Paused,
-            };
-            let mut ending = Ending::of(restored_status);
-            guard.stamp(&mut ending);
-            let saved = self.write_in(&mut store, |tx| {
-                store::replace_media_source(tx, id, &backup.old_url, &backup.old_stored_headers)?;
-                match &backup.old_ephemeral {
-                    Some(secret) => {
-                        lock(&self.ephemeral_headers).insert(id, secret.clone());
-                    }
-                    None => {
-                        lock(&self.ephemeral_headers).remove(&id);
-                    }
-                }
-                super::save_ending(tx, id, &ending)?;
-                store::get(tx, id)?.ok_or(Error::NotFound(id))
-            });
-            lock(&self.unconfirmed_sources).insert(
-                id,
-                UnconfirmedRecord {
-                    info: unconfirmed.clone(),
-                    url: backup.new_url,
-                    headers: backup.new_effective_headers,
-                    is_ephemeral: backup.is_ephemeral,
-                },
-            );
-            self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
-            self.events.send(Event::SourceUnconfirmed {
-                id,
-                unconfirmed: Some(unconfirmed),
-            });
-            drop(guard);
-        }
-        self.speed.notify();
-        self.drain_queue();
     }
 
     /// 经内置网页打开 `source_page` 重新捕获下载直链、媒体流或完成登录后重取址（复用入口已登记的 `flow` 占位）。
@@ -1618,7 +1933,6 @@ impl Shared {
         let is_ephemeral = self.is_ephemeral(id);
         let existing_effective = self.effective_headers(id, &task.spec.headers);
 
-        // 先让出内置网页名额并清掉网页阶段，但保持 `flow` 在 `self.running` 中的占位贯穿后续身份核对直到落库恢复
         let candidate = {
             let mut store = lock(&self.store);
             if self.live(&flow).is_err() {
@@ -1638,6 +1952,7 @@ impl Shared {
                     let ending = Ending::of(Status::Failed(failure));
                     let saved = self.save_in(&mut store, id, &ending);
                     self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+                    self.emit_batch_changed_in(&mut store, task.batch_id);
                     drop(flow);
                     return;
                 }
@@ -1674,6 +1989,7 @@ impl Shared {
                 let ending = Ending::of(Status::Failed(failure));
                 let saved = self.save_in(&mut store, id, &ending);
                 self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+                self.emit_batch_changed_in(&mut store, task.batch_id);
             }
         }
     }
@@ -1688,6 +2004,23 @@ impl Shared {
         let Some((host, _pace)) = self.pages.host() else {
             return Err(Stop::failed(FailureKind::Other, "当前环境没有内置网页"));
         };
+        let local_file_meta = match (&task.spec.kind, task.work_dir.clone()) {
+            (Kind::File(file_spec), Some(wd)) => {
+                let state = tokio::task::spawn_blocking(move || file::read_local_file_state(&wd))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let known_len = state.recorded_length.or(file_spec.expected.length);
+                let expect_non_html = !file::is_html_expected(
+                    &file_spec.path,
+                    file_spec.expected.content_type.as_deref(),
+                );
+                Some((state.downloaded_bytes, known_len, expect_non_html))
+            }
+            _ => None,
+        };
+
         let order = self.queue_for_page(flow)?;
         let (mut session, since) = loop {
             let since = self.seated(flow, order, false).await?;
@@ -1734,26 +2067,35 @@ impl Shared {
                         break source_page.clone();
                     }
                     Some(PageEvent::Stream(stream)) if want_hls || want_file => {
-                        let path_lower = stream.url.path().to_ascii_lowercase();
-                        let looks_manifest = path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd");
-                        if (want_hls && looks_manifest) || (want_file && !looks_manifest) {
-                            let cookies = within_cookie_timeout(session.page.cookies(&stream.url))
-                                .await
-                                .unwrap_or_default();
-                            drop(session);
-                            let stream_headers = headers_for(&stream, &cookies)
-                                .map(|h| h.headers)
-                                .unwrap_or_default();
-                            let base = self.effective_headers(task.id, &task.spec.headers);
-                            let headers = merge_redirect_headers(
-                                &task.spec.url,
+                        let cookies = within_cookie_timeout(session.page.cookies(&stream.url))
+                            .await
+                            .unwrap_or_default();
+                        let stream_headers = headers_for(&stream, &cookies)
+                            .map(|h| h.headers)
+                            .unwrap_or_default();
+                        let base = self.effective_headers(task.id, &task.spec.headers);
+                        let headers = merge_redirect_headers(
+                            &task.spec.url,
+                            &stream.url,
+                            &base,
+                            &stream_headers,
+                        );
+                        // 后台实测探测该流是否匹配原任务的形态与规格，过滤背景小杂流、贴片广告与无关清晰度子流，避免误关网页
+                        if let Some(matched_headers) = self
+                            .probe_matching_page_stream(
+                                task,
+                                local_file_meta,
                                 &stream.url,
-                                &base,
-                                &stream_headers,
-                            );
+                                headers,
+                                proxy,
+                                &flow.cancel,
+                            )
+                            .await
+                        {
+                            drop(session);
                             return Ok(Candidate {
                                 url: stream.url,
-                                headers,
+                                headers: matched_headers,
                                 headers_complete: true,
                             });
                         }
@@ -1767,17 +2109,37 @@ impl Shared {
                     }
                 },
                 answer = answered.recv() => match answer {
-                    // 用户在网页中完成登录后点击继续：携带新 Cookie 重试任务地址（网页视频用来源页）
                     Some(LoginAnswer::Done) => {
-                        let target = if matches!(task.spec.kind, Kind::Web(_)) {
-                            source_page.clone()
-                        } else {
-                            task.spec.url.clone()
-                        };
-                        break target;
+                        if matches!(task.spec.kind, Kind::Web(_)) || &task.spec.url == source_page {
+                            break source_page.clone();
+                        }
+                        // 原任务 URL 是独立于来源页的一次性过期签名直链/清单：绝不重打旧过期 URL；
+                        // 仅试探携带新 Cookie 访问 source_page 本身是否直接返回目标文件或流媒体清单，若仍是普通网页则保持开页等待用户触发下载或播放
+                        let cookies = within_cookie_timeout(session.page.cookies(source_page))
+                            .await
+                            .unwrap_or_default();
+                        let base = self.effective_headers(task.id, &task.spec.headers);
+                        let headers = document_headers(&base, &cookies);
+                        if let Some(matched_headers) = self
+                            .probe_matching_page_stream(
+                                task,
+                                local_file_meta,
+                                source_page,
+                                headers,
+                                proxy,
+                                &flow.cancel,
+                            )
+                            .await
+                        {
+                            drop(session);
+                            return Ok(Candidate {
+                                url: source_page.clone(),
+                                headers: matched_headers,
+                                headers_complete: true,
+                            });
+                        }
                     }
-                    Some(LoginAnswer::GaveUp) => return Err(Stop::Cancelled),
-                    None => return Err(Stop::Cancelled),
+                    Some(LoginAnswer::GaveUp) | None => return Err(Stop::Cancelled),
                 }
             }
         };
@@ -1796,6 +2158,68 @@ impl Shared {
             headers,
             headers_complete: true,
         })
+    }
+
+    /// 在不关闭内置网页的前提下探测捕获到的流是否真正符合原任务形态（支持无 `.m3u8`/`.mpd` 后缀的清单识别，过滤 `< 5 MiB` 背景杂流与不匹配轨道）。
+    async fn probe_matching_page_stream(
+        &self,
+        task: &Task,
+        local_file_meta: Option<(u64, Option<u64>, bool)>,
+        url: &Url,
+        headers: Vec<(String, String)>,
+        proxy: &Proxy,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<(String, String)>> {
+        let mut src = Source::new(url.clone());
+        src.http.headers = headers;
+        src.http.proxy = proxy.clone();
+        if let Kind::Hls(hls_spec) = &task.spec.kind {
+            src.preference = Preference::from(&hls_spec.preference);
+        }
+        let identified = file::identify_detecting_406(&self.engine, &mut src, cancel)
+            .await
+            .ok()?;
+        match (&task.spec.kind, identified) {
+            (Kind::Hls(hls_spec), Resource::Playlist(probe)) => {
+                let pref = Preference::from(&hls_spec.preference);
+                if probe.live != hls_spec.live || !offered(&probe, &pref) {
+                    return None;
+                }
+                if let Some(prev_total) = task.total
+                    && expected_hls_segments(&probe, hls_spec.audio_only) != prev_total
+                {
+                    return None;
+                }
+                Some(src.http.headers)
+            }
+            (Kind::File(_), Resource::File(info)) => {
+                let (downloaded, known_len, expect_non_html) = local_file_meta?;
+                if expect_non_html
+                    && (info.content_type.as_deref().is_some_and(file::is_html_mime)
+                        || (file::is_ambiguous_mime(info.content_type.as_deref())
+                            && file::sniff_ambiguous_html(&src, &info, cancel)
+                                .await
+                                .unwrap_or(true)))
+                {
+                    return None;
+                }
+                if downloaded > 0 && !info.accepts_ranges {
+                    return None;
+                }
+                match known_len {
+                    Some(exp_len) if info.length != Some(exp_len) => return None,
+                    None if info
+                        .length
+                        .is_none_or(|len| len < MIN_AUTO_ADOPT_FILE_BYTES) =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+                Some(src.http.headers)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1839,7 +2263,7 @@ pub(super) async fn reclassify_expired_file_change(
             }
             if expect_non_html
                 && file::is_ambiguous_mime(info.content_type.as_deref())
-                && file::sniff_ambiguous_html(engine, &source, &info, cancel)
+                && file::sniff_ambiguous_html(&source, &info, cancel)
                     .await
                     .unwrap_or(false)
             {
@@ -1928,22 +2352,24 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
-/// 按 `JobRequest::audio_only` 规则计算 `Probe` 中实际参与下载的分片总数。
+/// 按核心 `resolve.rs:156` 与 `vod/mod.rs:79` 的规则计算 `Probe` 中实际参与下载的音视频分片总数
+/// （扣除 `#EXT-X-GAP` 分片、排除字幕轨，并在 `audio_only` 时正确处理 `muxed_audio`）。
 fn expected_hls_segments(probe: &hs_m3u8_core::Probe, audio_only: bool) -> usize {
-    if audio_only
-        && let Some(master) = &probe.master
-        && !master.selected.audio.is_empty()
-    {
-        let audio_count = master.selected.audio.len();
-        return probe
+    if let Some(master) = &probe.master {
+        let has_variant = !audio_only || master.selected.muxed_audio;
+        let av_count = usize::from(has_variant) + master.selected.audio.len();
+        probe
             .tracks
             .iter()
-            .skip(1)
-            .take(audio_count)
-            .map(|t| t.segments)
-            .sum();
+            .take(av_count)
+            .map(|t| t.segments.saturating_sub(t.gaps))
+            .sum()
+    } else {
+        probe
+            .tracks
+            .first()
+            .map_or(0, |t| t.segments.saturating_sub(t.gaps))
     }
-    probe.tracks.iter().map(|t| t.segments).sum()
 }
 
 /// 以十进制 SI 单位（KB / MB / GB / TB，与桌面端 `format::bytes` 一致）格式化字节数。

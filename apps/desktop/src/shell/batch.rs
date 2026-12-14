@@ -3355,6 +3355,9 @@ impl Shell {
                                                         .and_then(|i| i.text());
                                                     match clip {
                                                         Some(txt) if !txt.trim().is_empty() => {
+                                                            crate::clipboard::mark_consumed(&txt);
+                                                            this.clipboard_monitor
+                                                                .note_manual_paste(&txt);
                                                             this.tasks.update(cx, |tasks, cx| {
                                                                 tasks.apply_curl_to_batch_failed(
                                                                     batch_id, &txt, cx,

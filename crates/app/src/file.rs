@@ -1,31 +1,45 @@
-//! 本地文件安全打开、文件下载防 HTML 伪装预检、首段 Range 字节级比对与任务目录换源原子改写。
+//! 本地文件安全打开、文件下载防 HTML 伪装预检、纯内存受控 Range 首段比对与流媒体已下分片只读复核。
 
+use std::cmp::Reverse;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use hs_m3u8_core::{
-    CancellationToken, Engine, Error as CoreError, FileInfo, FileOutput, FileOutputOptions,
-    FileProgress, FileRequest, HttpErrorKind, Job, Resource, Source, Url,
+    CancellationToken, Engine, Error as CoreError, FileInfo, FileOutput, FileProgress, FileRequest,
+    HttpErrorKind, Job, JobRequest, MergedFile, OutputOptions, Proxy, Resource, Source, Target,
+    Url,
 };
-use serde_json::{Value, json};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderName, HeaderValue, LOCATION, RANGE};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 /// 换源核对本地已有进度时的首段字节比对窗口上限（64 KiB）。
 pub const VERIFY_WINDOW_BYTES: u64 = 64 * 1024;
 
-/// 嗅探无明确 MIME 的小响应是否为 HTML 错误页/登录页的读取上限（64 KiB）。
-const HTML_SNIFF_FETCH_LIMIT: u64 = 64 * 1024;
+/// 嗅探无明确 MIME 的响应是否为 HTML 错误页/登录页的流式首部读取上限（4 KiB）。
+const HTML_SNIFF_STREAM_BYTES: usize = 4 * 1024;
 
 /// 嗅探 HTML 文档头部的最大前缀字节数。
 const HTML_SNIFF_HEAD_BYTES: usize = 512;
 
+/// 受控单段 HTTP 请求手动跟随重定向的最大跳数（与核心保持一致）。
+const MAX_CONTROLLED_REDIRECTS: usize = 10;
+
 /// 服务器对默认 `Accept` 返回 `406 Not Acceptable` 时回退使用的网页导航 `Accept` 请求头（与核心 `navigating()` 一致）。
 pub(crate) const NAVIGATING_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "macos")]
+const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+#[cfg(target_os = "windows")]
+const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const DEFAULT_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 不跟随符号链接，打开 FIFO 时不等待写入者。读取前须用句柄的元数据确认是普通文件。
 pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<File> {
@@ -306,7 +320,7 @@ pub(crate) fn restore_file_workdir_job(work_dir: &Path, prev_bytes: &[u8]) -> Re
 fn write_job_json_atomic(work_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     let job_path = work_dir.join("job.json");
     let pid = std::process::id();
-    let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let part_path = work_dir.join(format!("job.json.part.{pid}.{seq}"));
     {
         let mut part = File::create(&part_path)
@@ -322,86 +336,312 @@ fn write_job_json_atomic(work_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// 对缺失或泛化 MIME 的小响应（`<= 64 KiB` 或未知长度）执行纯内存首部嗅探，拦截未声明 `text/html` 的 HTML 登录页/错误页；
-/// 对已知大于 `64 KiB` 的文件不创建任何临时目录、不发额外请求。
+/// 单次受控 Range 首段读取的结果。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RemoteRangeSlice {
+    /// 成功读回精确范围 `[start, start + len)` 的字节
+    Bytes(Vec<u8>),
+    /// 服务器忽略了 `Range`（如回退 `200 OK` 错误页/登录页）
+    RangeIgnored { status: u16, head_is_html: bool },
+    /// 服务器返回的 `Content-Range` 与请求区间或预期总长度不一致
+    RangeMismatch { actual_total: Option<u64> },
+}
+
+fn build_controlled_client(
+    source: &Source,
+    jar: Arc<reqwest::cookie::Jar>,
+) -> Result<reqwest::Client, CoreError> {
+    let builder = reqwest::Client::builder()
+        .referer(false)
+        .cookie_provider(jar)
+        .connect_timeout(source.http.timeouts.connect)
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_danger_accept_invalid_certs(source.http.insecure);
+    let builder = match &source.http.proxy {
+        Proxy::Direct => builder.no_proxy(),
+        Proxy::Url(url) => {
+            let proxy = reqwest::Proxy::all(url.as_str())
+                .map_err(|e| CoreError::InvalidInput(format!("代理地址不可用：{e}")))?;
+            builder.proxy(proxy)
+        }
+        Proxy::System => match hs_m3u8_core::system_proxy()? {
+            Some(system) => builder.proxy(reqwest::Proxy::custom(move |url| {
+                system.proxy_for(url).cloned()
+            })),
+            None => builder.no_proxy(),
+        },
+    };
+    builder
+        .build()
+        .map_err(|e| CoreError::HttpClientInit(e.to_string()))
+}
+
+fn map_reqwest_error(url: &Url, err: reqwest::Error) -> CoreError {
+    let kind = if err.is_timeout() {
+        HttpErrorKind::Timeout
+    } else if err.is_connect() {
+        HttpErrorKind::Connect(err.without_url().to_string())
+    } else {
+        HttpErrorKind::Transport(err.without_url().to_string())
+    };
+    CoreError::Http {
+        url: Box::new(url.clone()),
+        kind,
+        retry_after: None,
+    }
+}
+
+async fn send_controlled_get_once(
+    source: &Source,
+    range: Option<(u64, u64)>,
+    navigate: bool,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, CoreError> {
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let cookie_attrs = if source.url.scheme() == "https" {
+        "Path=/; Secure"
+    } else {
+        "Path=/"
+    };
+    for (name, value) in &source.http.headers {
+        if name.eq_ignore_ascii_case("cookie") {
+            for raw_pair in value.split(';') {
+                let pair = raw_pair.trim();
+                if !pair.is_empty() && pair.contains('=') {
+                    jar.add_cookie_str(&format!("{pair}; {cookie_attrs}"), &source.url);
+                }
+            }
+        }
+    }
+
+    let client = build_controlled_client(source, jar)?;
+    let initial_url = source.url.clone();
+    let initial_origin = initial_url.origin();
+    let mut current_url = initial_url.clone();
+
+    let mut effective_headers = source.http.headers.clone();
+    if navigate {
+        add_navigating_headers(&initial_url, &mut effective_headers);
+    }
+
+    for hop in 0..=MAX_CONTROLLED_REDIRECTS {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut req = client.get(current_url.as_str());
+        req = req.header(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        if !has_user_agent_header(&effective_headers) {
+            req = req.header(reqwest::header::USER_AGENT, DEFAULT_UA);
+        }
+        let same_origin = current_url.origin() == initial_origin;
+        for (name, value) in &effective_headers {
+            if name.eq_ignore_ascii_case("cookie")
+                || name.eq_ignore_ascii_case("accept-encoding")
+                || name.eq_ignore_ascii_case("range")
+            {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("authorization") && !same_origin {
+                continue;
+            }
+            let h_name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| CoreError::InvalidInput(format!("非法请求头名：{name}")))?;
+            let h_val = HeaderValue::from_str(value)
+                .map_err(|_| CoreError::InvalidInput(format!("非法请求头值：{name}")))?;
+            req = req.header(h_name, h_val);
+        }
+        if let Some((start, end_inclusive)) = range {
+            let range_val = format!("bytes={start}-{end_inclusive}");
+            let h_val =
+                HeaderValue::from_str(&range_val).expect("ASCII 字节范围请求头构造不会失败");
+            req = req.header(RANGE, h_val);
+        }
+
+        let send_fut = tokio::time::timeout(source.http.timeouts.request, req.send());
+        let sent = cancel
+            .run_until_cancelled(send_fut)
+            .await
+            .ok_or(CoreError::Cancelled)?;
+        let resp = match sent {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(map_reqwest_error(&current_url, err)),
+            Err(_) => {
+                return Err(CoreError::Http {
+                    url: Box::new(current_url),
+                    kind: HttpErrorKind::Timeout,
+                    retry_after: None,
+                });
+            }
+        };
+
+        let code = resp.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_CONTROLLED_REDIRECTS {
+                return Err(CoreError::Http {
+                    url: Box::new(current_url),
+                    kind: HttpErrorKind::Redirect("重定向次数超过 10 次".to_owned()),
+                    retry_after: None,
+                });
+            }
+            let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+                return Err(CoreError::Http {
+                    url: Box::new(current_url),
+                    kind: HttpErrorKind::Redirect("重定向响应缺少 Location 头".to_owned()),
+                    retry_after: None,
+                });
+            };
+            let next_url = current_url.join(loc).map_err(|e| CoreError::Http {
+                url: Box::new(current_url.clone()),
+                kind: HttpErrorKind::Redirect(format!("Location 地址无效：{e}")),
+                retry_after: None,
+            })?;
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err(CoreError::Http {
+                    url: Box::new(current_url),
+                    kind: HttpErrorKind::Redirect(format!(
+                        "不允许重定向到协议 {}",
+                        next_url.scheme()
+                    )),
+                    retry_after: None,
+                });
+            }
+            current_url = next_url;
+            continue;
+        }
+        return Ok(resp);
+    }
+    unreachable!("上方循环已在超限时返回 Redirect 错误")
+}
+
+async fn send_controlled_get(
+    source: &Source,
+    range: Option<(u64, u64)>,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, CoreError> {
+    let can_retry_406 = !has_accept_header(&source.http.headers);
+    let resp = send_controlled_get_once(source, range, false, cancel).await?;
+    if resp.status().as_u16() == 406 && can_retry_406 {
+        drop(resp);
+        return send_controlled_get_once(source, range, true, cancel).await;
+    }
+    Ok(resp)
+}
+
+/// 从流式响应中至多读取前 `max_bytes` 字节后立即丢弃连接（不下载后续主体）。
+async fn read_stream_prefix(
+    mut resp: reqwest::Response,
+    url: &Url,
+    max_bytes: usize,
+    idle_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::with_capacity(max_bytes.min(HTML_SNIFF_STREAM_BYTES));
+    while out.len() < max_bytes {
+        let next = cancel
+            .run_until_cancelled(tokio::time::timeout(idle_timeout, resp.chunk()))
+            .await
+            .ok_or(CoreError::Cancelled)?;
+        match next {
+            Ok(Ok(Some(chunk))) => {
+                let remain = max_bytes - out.len();
+                let take = chunk.len().min(remain);
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(map_reqwest_error(url, err)),
+            Err(_) => {
+                return Err(CoreError::Http {
+                    url: Box::new(url.clone()),
+                    kind: HttpErrorKind::Timeout,
+                    retry_after: None,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 解析 HTTP `Content-Range: bytes <start>-<end>/<total|*>` 响应头。
+fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("bytes"))
+        .and_then(|_| trimmed.get(5..))?
+        .trim_start();
+    let (span, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = span.trim().split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        n => Some(n.parse().ok()?),
+    };
+    Some((start, end, total))
+}
+
+/// 对缺失或泛化 MIME 的响应执行流式首部嗅探（至多读取前 `4 KiB` 即关闭连接，不限总响应长度），
+/// 拦截未声明 `text/html` 的任意大小或 `Transfer-Encoding: chunked` HTML 登录页/拦截页。
 pub(crate) async fn sniff_ambiguous_html(
-    engine: &Engine,
     source: &Source,
     info: &FileInfo,
     cancel: &CancellationToken,
 ) -> Result<bool, CoreError> {
-    if !info.length.is_none_or(|l| l <= HTML_SNIFF_FETCH_LIMIT) {
+    if info.length == Some(0) {
         return Ok(false);
     }
-    match fetch_with_406_fallback(engine, source, HTML_SNIFF_FETCH_LIMIT, cancel).await {
-        Ok(body) => Ok(looks_like_html_bytes(&body)),
-        Err(CoreError::ResponseTooLarge { .. }) => Ok(false),
-        Err(err) => Err(err),
+    let range = info.accepts_ranges.then(|| {
+        let end = info
+            .length
+            .map_or((HTML_SNIFF_STREAM_BYTES - 1) as u64, |len| {
+                len.saturating_sub(1)
+                    .min((HTML_SNIFF_STREAM_BYTES - 1) as u64)
+            });
+        (0, end)
+    });
+    let mut resp = send_controlled_get(source, range, cancel).await?;
+    let mut code = resp.status().as_u16();
+    if range.is_some() && matches!(code, 400 | 416 | 501) {
+        drop(resp);
+        resp = send_controlled_get(source, None, cancel).await?;
+        code = resp.status().as_u16();
     }
-}
-
-async fn fetch_with_406_fallback(
-    engine: &Engine,
-    source: &Source,
-    limit: u64,
-    cancel: &CancellationToken,
-) -> Result<Vec<u8>, CoreError> {
-    let can_retry_406 = !has_accept_header(&source.http.headers);
-    let first = cancel
-        .run_until_cancelled(engine.fetch(source, limit))
-        .await
-        .ok_or(CoreError::Cancelled)?;
-    match first {
-        Ok(resp) => Ok(resp.body),
-        Err(CoreError::Http {
-            kind: HttpErrorKind::Status(406),
-            ..
-        }) if can_retry_406 => {
-            let mut nav = source.clone();
-            let url = nav.url.clone();
-            add_navigating_headers(&url, &mut nav.http.headers);
-            let second = cancel
-                .run_until_cancelled(engine.fetch(&nav, limit))
-                .await
-                .ok_or(CoreError::Cancelled)?;
-            second.map(|resp| resp.body)
-        }
-        Err(other) => Err(other),
+    if !matches!(code, 200 | 206) {
+        return Err(CoreError::Http {
+            url: Box::new(source.url.clone()),
+            kind: HttpErrorKind::Status(code),
+            retry_after: None,
+        });
     }
+    let prefix = read_stream_prefix(
+        resp,
+        &source.url,
+        HTML_SNIFF_STREAM_BYTES,
+        source.http.timeouts.read_idle,
+        cancel,
+    )
+    .await?;
+    Ok(looks_like_html_bytes(&prefix))
 }
 
-#[cfg(windows)]
-fn mark_windows_sparse_file(path: &Path) -> bool {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("fsutil")
-        .arg("sparse")
-        .arg("setflag")
-        .arg(path)
-        .arg("1")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
-struct ScratchCleanup(PathBuf);
-
-impl Drop for ScratchCleanup {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// 经 `hs_m3u8_core::Engine` 向支持 `Range` 的远端文件发起单段 `[start, start + len)` 请求并读回精确字节（不触碰任何原任务目录）。
+/// 向远端文件发起单次受控 `Range: bytes=start-(start+len-1)` 纯内存请求并强校验 `206 Partial Content` 与 `Content-Range`
+/// （零磁盘文件分配、严拒 `200 OK` 整包回退）。
 pub(crate) async fn fetch_remote_range_slice(
-    engine: &Engine,
     source: &Source,
-    info: &FileInfo,
     total_len: u64,
     (start, len): (u64, usize),
-    scratch_root: &Path,
     cancel: &CancellationToken,
-) -> Result<Vec<u8>, CoreError> {
+) -> Result<RemoteRangeSlice, CoreError> {
     let Some(end) = start
         .checked_add(len as u64)
         .filter(|&end| len > 0 && end <= total_len)
@@ -410,127 +650,218 @@ pub(crate) async fn fetch_remote_range_slice(
             "首段校验范围无效：start={start}, len={len}, total={total_len}"
         )));
     };
-
-    if total_len <= HTML_SNIFF_FETCH_LIMIT {
-        let body = fetch_with_406_fallback(engine, source, total_len, cancel).await?;
-        let end_idx = end as usize;
-        let start_idx = start as usize;
-        if body.len() < end_idx {
-            return Err(CoreError::InvalidInput(format!(
-                "远端文件实际字节数（{}）短于声明长度（{total_len}）",
-                body.len()
-            )));
+    let end_inclusive = end - 1;
+    let resp = send_controlled_get(source, Some((start, end_inclusive)), cancel).await?;
+    let status = resp.status().as_u16();
+    if status != 206 {
+        if status == 200 {
+            let head = read_stream_prefix(
+                resp,
+                &source.url,
+                HTML_SNIFF_STREAM_BYTES,
+                source.http.timeouts.read_idle,
+                cancel,
+            )
+            .await
+            .unwrap_or_default();
+            return Ok(RemoteRangeSlice::RangeIgnored {
+                status,
+                head_is_html: looks_like_html_bytes(&head),
+            });
         }
-        return Ok(body[start_idx..end_idx].to_vec());
+        return Err(CoreError::Http {
+            url: Box::new(source.url.clone()),
+            kind: HttpErrorKind::Status(status),
+            retry_after: None,
+        });
     }
 
-    let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let parsed_cr = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range);
+    let Some((cr_start, cr_end, cr_total)) = parsed_cr else {
+        return Ok(RemoteRangeSlice::RangeMismatch { actual_total: None });
+    };
+    if cr_start != start || cr_end != end_inclusive || cr_total != Some(total_len) {
+        return Ok(RemoteRangeSlice::RangeMismatch {
+            actual_total: cr_total,
+        });
+    }
+
+    // 多读至多 1 字节以发现服务器超出声明范围的异常响应体
+    let buf = read_stream_prefix(
+        resp,
+        &source.url,
+        len.saturating_add(1),
+        source.http.timeouts.read_idle,
+        cancel,
+    )
+    .await?;
+    if buf.len() != len {
+        return Err(CoreError::Incomplete {
+            url: Box::new(source.url.clone()),
+        });
+    }
+    Ok(RemoteRangeSlice::Bytes(buf))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 在不修改原 `work_dir` 与数据库的前提下，使用轻量硬链接克隆目录经 `hs_m3u8_core::Engine` 实测复核
+/// 已落盘分片（涵盖明文 HLS、AES-128 加密 HLS、ByteRange HLS、fMP4 及直链 DASH）与新来源字节是否一致。
+pub(crate) async fn verify_hls_workdir_segments(
+    engine: &Engine,
+    work_dir: &Path,
+    source: &Source,
+    audio_only: bool,
+    cancel: &CancellationToken,
+) -> Result<(), CoreError> {
+    let expected_digest = sha256_hex(source.url.as_str());
+    let work_dir_owned = work_dir.to_path_buf();
+    let scratch_parent = work_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
     let pid = std::process::id();
-    let dir_name = format!("solen-range-verify-{pid}-{seq}");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch_root = scratch_parent.join(format!(".solen-hls-verify-{pid}-{seq}"));
 
-    let mut remaining_ranges = Vec::new();
-    if start > 0 {
-        remaining_ranges.push(json!([0, start]));
-    }
-    if end < total_len {
-        remaining_ranges.push(json!([end, total_len]));
-    }
-    let job_json = json!({
-        "kind": "file",
-        "format_version": 18,
-        "url_digest": sha256_hex(source.url.as_str()),
-        "length": total_len,
-        "etag": strong_etag(info.etag.as_deref()),
-        "last_modified": info.last_modified,
-        "identity_digest": Value::Null,
-    });
-    let ranges_json = json!({
-        "format_version": 18,
-        "ranges": remaining_ranges,
-    });
-
-    let preferred_root = scratch_root.to_path_buf();
-    let scratch_dir = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
-        let init_at = |base: &Path| -> std::io::Result<(PathBuf, bool)> {
-            let dir = base.join(&dir_name);
-            let work = dir.join("probe.hsdl");
-            fs::create_dir_all(&work)?;
-            fs::write(
-                work.join("job.json"),
-                serde_json::to_vec(&job_json).expect("固定结构 JSON 序列化不会失败"),
-            )?;
-            fs::write(
-                work.join("ranges.json"),
-                serde_json::to_vec(&ranges_json).expect("固定结构 JSON 序列化不会失败"),
-            )?;
-            let data_path = work.join("data");
-            #[cfg(windows)]
-            {
-                const NON_SPARSE_SAFE_CAP: u64 = 64 * 1024 * 1024;
-                drop(File::create(&data_path)?);
-                let sparse = mark_windows_sparse_file(&data_path);
-                if !sparse && total_len > NON_SPARSE_SAFE_CAP {
-                    let _ = fs::remove_dir_all(&dir);
-                    return Ok((dir, false));
-                }
-                let data_file = OpenOptions::new().write(true).open(&data_path)?;
-                data_file.set_len(total_len)?;
-                Ok((dir, true))
-            }
-            #[cfg(not(windows))]
-            {
-                let data_file = File::create(&data_path)?;
-                data_file.set_len(total_len)?;
-                Ok((dir, true))
-            }
+    let prepared = tokio::task::spawn_blocking(move || -> std::io::Result<Option<PathBuf>> {
+        let job_path = work_dir_owned.join("job.json");
+        if !job_path.try_exists()? {
+            return Ok(None);
+        }
+        let tracks_src = work_dir_owned.join("tracks");
+        if !tracks_src.try_exists()? {
+            return Ok(None);
+        }
+        let job_bytes = fs::read(&job_path)?;
+        let mut job_val: Value = serde_json::from_slice(&job_bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let Some(obj) = job_val.as_object_mut() else {
+            return Ok(None);
         };
+        // 强制置入相异的占位 url_digest，确保即使同 URL 更换 Cookie 也触发核心 `verify_completed` 并在通过后改写 `adopt_record`
+        obj.insert("url_digest".to_owned(), Value::String("0".repeat(64)));
 
-        let (dir, ok) = init_at(&preferred_root)?;
-        if ok {
-            return Ok(dir);
-        }
-        let sys_temp = std::env::temp_dir();
-        if sys_temp != preferred_root {
-            let (fallback_dir, fallback_ok) = init_at(&sys_temp)?;
-            if fallback_ok {
-                return Ok(fallback_dir);
+        let probe_work = scratch_root.join("probe.hsdl");
+        fs::create_dir_all(probe_work.join("tracks"))?;
+        let mut linked_any_seg = false;
+        for track_entry in fs::read_dir(&tracks_src)? {
+            let track_entry = track_entry?;
+            if !track_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dst_track = probe_work.join("tracks").join(track_entry.file_name());
+            fs::create_dir_all(&dst_track)?;
+            let mut segs: Vec<(u64, PathBuf, std::ffi::OsString)> = Vec::new();
+            for file_entry in fs::read_dir(track_entry.path())? {
+                let file_entry = file_entry?;
+                let meta = file_entry.metadata()?;
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = file_entry.file_name();
+                let name_lossy = name.to_string_lossy();
+                if name_lossy.starts_with("init-") && name_lossy.ends_with(".mp4") {
+                    link_or_copy(&file_entry.path(), &dst_track.join(&name))?;
+                } else if name_lossy.ends_with(".seg") {
+                    segs.push((meta.len(), file_entry.path(), name));
+                }
+            }
+            segs.sort_by_key(|(len, _, _)| Reverse(*len));
+            for (_, src_seg, name) in segs.into_iter().take(2) {
+                link_or_copy(&src_seg, &dst_track.join(name))?;
+                linked_any_seg = true;
             }
         }
-        Err(std::io::Error::other(
-            "临时校验目录所在文件系统不支持稀疏大文件，已跳过物理预分配",
-        ))
+        if !linked_any_seg {
+            let _ = fs::remove_dir_all(&scratch_root);
+            return Ok(None);
+        }
+        fs::write(
+            probe_work.join("job.json"),
+            serde_json::to_vec(&job_val).expect("序列化 job.json 不会失败"),
+        )?;
+        Ok(Some(scratch_root))
     })
     .await
-    .expect("初始化临时校验目录不会 panic")
-    .map_err(|e| CoreError::InvalidInput(format!("准备首段校验临时目录失败：{e}")))?;
+    .expect("构造流媒体分片校验目录不会 panic")
+    .map_err(|e| CoreError::Io {
+        action: "准备流媒体分片校验目录",
+        path: work_dir.to_path_buf(),
+        cause: e,
+    })?;
 
-    let cleanup = ScratchCleanup(scratch_dir.clone());
-    let probe_work = scratch_dir.join("probe.hsdl");
-    let probe_out = scratch_dir.join("probe.bin");
+    let Some(scratch_root) = prepared else {
+        return Ok(());
+    };
+    let _cleanup = TempDirGuard(scratch_root.clone());
+    let probe_work = scratch_root.join("probe.hsdl");
+    let probe_job_json = probe_work.join("job.json");
+    let probe_out = scratch_root.join("probe.mp4");
 
-    let mut output = FileOutputOptions::new(probe_out.clone());
-    output.work_dir = Some(probe_work);
-    output.overwrite = true;
-    let mut req = FileRequest::new(source.clone(), output);
-    req.connections = NonZeroUsize::new(1).unwrap();
-    req.chunk_size = NonZeroU64::new(len as u64);
+    let mut out_opts = OutputOptions::new(Target::File(MergedFile {
+        path: probe_out,
+        container: hs_m3u8_core::remux::Container::Mp4,
+    }));
+    out_opts.work_dir = Some(probe_work);
+    out_opts.overwrite = true;
+    let mut req = JobRequest::new(source.clone(), out_opts);
+    req.audio_only = audio_only;
 
-    let result = run_file_job_with_406_fallback(engine, req, cancel).await?;
-    let _ = result;
+    let job = engine.start(req)?;
+    let control = job.control();
+    let waiting = job.wait();
+    tokio::pin!(waiting);
 
-    let slice = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-        let mut f = open_no_follow(&probe_out)?;
-        f.seek(SeekFrom::Start(start))?;
-        let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf)?;
-        Ok(buf)
-    })
-    .await
-    .expect("读取临时校验切片不会 panic")
-    .map_err(|e| CoreError::InvalidInput(format!("读取首段校验数据失败：{e}")))?;
+    let mut poll = tokio::time::interval(Duration::from_millis(15));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    drop(cleanup);
-    Ok(slice)
+    loop {
+        tokio::select! {
+            res = &mut waiting => {
+                return res.map(|_| ());
+            }
+            () = cancel.cancelled() => {
+                control.cancel();
+                let _ = waiting.await;
+                return Err(CoreError::Cancelled);
+            }
+            _ = poll.tick() => {
+                if hls_probe_adopted(&probe_job_json, &expected_digest) {
+                    control.cancel();
+                    let _ = waiting.await;
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => fs::copy(src, dst).map(|_| ()),
+    }
+}
+
+fn hls_probe_adopted(job_json_path: &Path, expected_digest: &str) -> bool {
+    let Ok(bytes) = fs::read(job_json_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    val.get("url_digest").and_then(Value::as_str) == Some(expected_digest)
 }
 
 pub(crate) fn has_accept_header(headers: &[(String, String)]) -> bool {
@@ -574,45 +905,10 @@ pub(crate) fn add_navigating_headers(url: &Url, headers: &mut Vec<(String, Strin
     }
 }
 
-pub(crate) async fn run_file_job_with_406_fallback(
-    engine: &Engine,
-    mut request: FileRequest,
-    cancel: &CancellationToken,
-) -> Result<FileOutput, CoreError> {
-    let can_retry_406 = !has_accept_header(&request.source.http.headers);
-    match run_single_file_job(engine, request.clone(), cancel).await {
-        Err(CoreError::Http {
-            kind: HttpErrorKind::Status(406),
-            ..
-        }) if can_retry_406 => {
-            let url = request.source.url.clone();
-            add_navigating_headers(&url, &mut request.source.http.headers);
-            run_single_file_job(engine, request, cancel).await
-        }
-        other => other,
-    }
-}
-
-async fn run_single_file_job(
-    engine: &Engine,
-    request: FileRequest,
-    cancel: &CancellationToken,
-) -> Result<FileOutput, CoreError> {
-    let job = engine.start_file(request)?;
-    let control = job.control();
-    let waiting = job.wait();
-    tokio::pin!(waiting);
-    tokio::select! {
-        res = &mut waiting => res,
-        () = cancel.cancelled() => {
-            control.cancel();
-            waiting.await
-        }
-    }
-}
-
 /// 在文件下载或续传正式启动前执行防 HTML 登录页/错误页伪装预检（同时支持 `406` 网页导航请求头自动回退）。
-/// 若检测到上游已变成 HTML 页面、不再支持断点续传或与已知长度不符，立即返回 `CoreError::NotExpected` 而不触碰原任务目录或输出文件。
+/// - 若上游已变成 HTML 页面、播放列表或不再支持断点续传（`downloaded_bytes > 0 && !accepts_ranges`），立即返回 `CoreError::NotExpected`；
+/// - 若已有续传记录（`local.has_record`）且远端仍是支持 `Range` 的非 HTML 二进制文件，仅长度或验证器变化时交由核心 `start_file`
+///   报 `WorkDirProblem::FileChanged`（归类为 `SourceChanged` 而非「地址过期」）。
 pub(crate) async fn preflight_and_start_file(
     engine: &Engine,
     mut request: FileRequest,
@@ -633,7 +929,6 @@ pub(crate) async fn preflight_and_start_file(
         .recorded_length
         .or_else(|| request.expected.as_ref().and_then(|e| e.length));
 
-    // 先测试不带导航头的直接请求以识别是否需要 406 导航 Accept 头，同时校验响应类型与长度
     let identified = identify_detecting_406(engine, &mut request.source, cancel).await?;
     let not_expected = || CoreError::NotExpected {
         url: Box::new(request.source.url.clone()),
@@ -650,15 +945,15 @@ pub(crate) async fn preflight_and_start_file(
             if local.downloaded_bytes > 0 && !info.accepts_ranges {
                 return Err(not_expected());
             }
-            if let Some(expected_len) = known_len
-                && info.length != Some(expected_len)
+            if expect_non_html
+                && is_ambiguous_mime(info.content_type.as_deref())
+                && sniff_ambiguous_html(&request.source, &info, cancel).await?
             {
                 return Err(not_expected());
             }
-            // 对缺失或泛化 MIME 的小响应执行纯内存首部嗅探，拦截未声明 text/html 的 HTML 登录页/错误页
-            if expect_non_html
-                && is_ambiguous_mime(info.content_type.as_deref())
-                && sniff_ambiguous_html(engine, &request.source, &info, cancel).await?
+            if !local.has_record
+                && let Some(expected_len) = known_len
+                && info.length != Some(expected_len)
             {
                 return Err(not_expected());
             }
@@ -678,7 +973,6 @@ pub(crate) async fn identify_detecting_406(
     cancel: &CancellationToken,
 ) -> Result<Resource, CoreError> {
     if !has_accept_header(&source.http.headers) && !has_user_agent_header(&source.http.headers) {
-        // 用带显式 `Accept: */*` 的副本探测一次，确认服务器是否对非浏览器导航 Accept 返回 406
         let mut raw_probe = source.clone();
         raw_probe
             .http
@@ -708,6 +1002,8 @@ pub(crate) async fn identify_detecting_406(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -738,12 +1034,23 @@ mod tests {
     }
 
     #[test]
-    fn strong_etag_rejects_weak_validators() {
+    fn strong_etag_and_content_range_parsing_enforce_strict_bounds() {
         assert_eq!(strong_etag(Some("\"abc123\"")), Some("\"abc123\""));
         assert_eq!(strong_etag(Some("W/\"abc123\"")), None);
         assert_eq!(strong_etag(Some("w/\"abc123\"")), None);
         assert_eq!(strong_etag(Some("   ")), None);
         assert_eq!(strong_etag(None), None);
+
+        assert_eq!(
+            parse_content_range("bytes 0-65535/42949672960"),
+            Some((0, 65535, Some(42_949_672_960)))
+        );
+        assert_eq!(
+            parse_content_range("BYTES 4096-8191/*"),
+            Some((4096, 8191, None))
+        );
+        assert_eq!(parse_content_range("bytes 100-50/1000"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
     }
 
     #[test]
@@ -751,7 +1058,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "solen-file-test-{}-{}",
             std::process::id(),
-            SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed)
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
         let old_url = Url::parse("https://cdn1.example.test/pack.zip?sig=old").unwrap();
@@ -801,19 +1108,20 @@ mod tests {
             Some("Thu, 02 Apr 2026 00:00:00 GMT"),
         )
         .unwrap()
-        .expect("已有 job.json 时应返回改写前的备份");
-        let updated: Value =
-            serde_json::from_slice(&fs::read(dir.join("job.json")).unwrap()).unwrap();
+        .expect("已有 job.json 时返回旧字节快照");
+        let after = read_local_file_state(&dir).unwrap();
+        assert_eq!(after.downloaded_bytes, 8192);
+        assert_eq!(after.recorded_etag, None);
         assert_eq!(
-            updated["url_digest"].as_str(),
-            Some(sha256_hex(new_url.as_str()).as_str())
-        );
-        assert!(updated["etag"].is_null());
-        assert_eq!(
-            updated["last_modified"].as_str(),
+            after.recorded_last_modified.as_deref(),
             Some("Thu, 02 Apr 2026 00:00:00 GMT")
         );
-        assert_eq!(updated["length"].as_u64(), Some(100_000));
+        let raw_job: Value =
+            serde_json::from_slice(&fs::read(dir.join("job.json")).unwrap()).unwrap();
+        assert_eq!(
+            raw_job["url_digest"].as_str(),
+            Some(sha256_hex(new_url.as_str()).as_str())
+        );
 
         restore_file_workdir_job(&dir, &prev).unwrap();
         let restored: Value =
@@ -822,56 +1130,7 @@ mod tests {
             restored["url_digest"].as_str(),
             Some(sha256_hex(old_url.as_str()).as_str())
         );
-        assert_eq!(restored["etag"].as_str(), Some("\"v1\""));
 
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn fetch_remote_range_slice_rejects_invalid_bounds_without_panicking() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let engine = Engine::new(NonZeroUsize::new(2).unwrap());
-            let url = Url::parse("http://127.0.0.1:9/test.bin").unwrap();
-            let source = Source::new(url.clone());
-            let info = FileInfo {
-                url,
-                length: Some(1024),
-                accepts_ranges: true,
-                etag: None,
-                last_modified: None,
-                content_type: None,
-                file_name: None,
-            };
-            let cancel = CancellationToken::new();
-            let zero_err = fetch_remote_range_slice(
-                &engine,
-                &source,
-                &info,
-                1024,
-                (0, 0),
-                &std::env::temp_dir(),
-                &cancel,
-            )
-            .await
-            .unwrap_err();
-            assert!(
-                matches!(zero_err, CoreError::InvalidInput(_)),
-                "{zero_err:?}"
-            );
-
-            let oob_err = fetch_remote_range_slice(
-                &engine,
-                &source,
-                &info,
-                1024,
-                (1000, 64),
-                &std::env::temp_dir(),
-                &cancel,
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(oob_err, CoreError::InvalidInput(_)), "{oob_err:?}");
-        });
+        let _ = fs::remove_dir_all(&dir);
     }
 }

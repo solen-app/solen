@@ -631,12 +631,10 @@ struct Shared {
     browsing_pages: Mutex<HashSet<TaskId>>,
     /// 换源身份核对未通过时的待决定记录（仅存内存）
     unconfirmed_sources: Mutex<HashMap<TaskId, replace::UnconfirmedRecord>>,
-    /// 流媒体换源续传时用于核心分片字节复核不通过时自动回滚的旧来源备份
-    replaced_backups: Mutex<HashMap<TaskId, replace::ReplacedBackup>>,
     /// 「重新下载 · 另存」新建任务时强制启用自动编号避让的标记集合
     force_auto_number: Mutex<HashSet<TaskId>>,
-    /// 首段 Range 字节比对与 HTML 嗅探使用的临时工作目录根路径
-    verify_scratch_dir: PathBuf,
+    /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
+    redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
 }
 
 /// 一个在做种的任务的控制。
@@ -742,10 +740,6 @@ impl Service {
             .as_deref()
             .map(|dir| dir.join("tmp").join("magnet"))
             .unwrap_or_else(|| std::env::temp_dir().join("solen-magnet"));
-        let verify_scratch_dir = data_root
-            .as_deref()
-            .map(|dir| dir.join("tmp").join("verify"))
-            .unwrap_or_else(|| std::env::temp_dir().join("solen-verify"));
         let public_cache = data_root.map(|dir| dir.join("public_trackers.txt"));
         let shared = Arc::new(Shared {
             engine,
@@ -800,9 +794,8 @@ impl Service {
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
-            replaced_backups: Mutex::new(HashMap::new()),
             force_auto_number: Mutex::new(HashSet::new()),
-            verify_scratch_dir,
+            redownload_presets: Mutex::new(HashMap::new()),
         });
         let service = Service {
             handle: Handle { shared },
@@ -928,8 +921,8 @@ impl Service {
         lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
         lock(&self.shared.unconfirmed_sources).clear();
-        lock(&self.shared.replaced_backups).clear();
         lock(&self.shared.force_auto_number).clear();
+        lock(&self.shared.redownload_presets).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
                 .shared
@@ -1730,24 +1723,29 @@ impl Handle {
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
-        self.shared
-            .change(|tx| {
-                let mut task = self.shared.stopped(tx, id)?;
-                let headerless = task.spec.torrent().is_some()
-                    || task.spec.cloud().is_some()
-                    || intake::torrent_source(&task.spec.url);
-                if headerless {
-                    return Err(Error::InvalidInput(format!("{id}没有请求头")));
-                }
-                if task.spec.web().is_some() {
-                    web_task::check_headers(&headers)?;
-                }
-                task.spec.headers = self
-                    .shared
-                    .persist_headers_respecting_ephemeral(tx, id, headers)?;
-                Ok(task)
-            })
-            .map(|_| ())
+        self.shared.change(|tx| {
+            let mut task = self.shared.stopped(tx, id)?;
+            let headerless = task.spec.torrent().is_some()
+                || task.spec.cloud().is_some()
+                || intake::torrent_source(&task.spec.url);
+            if headerless {
+                return Err(Error::InvalidInput(format!("{id}没有请求头")));
+            }
+            if task.spec.web().is_some() {
+                web_task::check_headers(&headers)?;
+            }
+            task.spec.headers = self
+                .shared
+                .persist_headers_respecting_ephemeral(tx, id, headers)?;
+            Ok(task)
+        })?;
+        if lock(&self.shared.unconfirmed_sources).remove(&id).is_some() {
+            self.shared.events.send(Event::SourceUnconfirmed {
+                id,
+                unconfirmed: None,
+            });
+        }
+        Ok(())
     }
 
     /// 暂停：取消运行中的任务，保留任务目录；停下后状态为 [`Status::Paused`]。排队中的任务（[`Status::Queued`]）立即
@@ -2334,13 +2332,36 @@ impl Shared {
         self.remove_batch_item_ephemeral(item_ids);
     }
 
+    /// 读取另存重下新建任务的定制预设（若有）。
+    pub(super) fn redownload_preset(&self, id: TaskId) -> Option<replace::RedownloadPreset> {
+        lock(&self.redownload_presets).get(&id).cloned()
+    }
+
+    /// 若任务属于某个现存批次，在持 `store` 锁状态下同步广播一次 [`Event::BatchChanged`]。
+    pub(super) fn emit_batch_changed_in(
+        &self,
+        store: &mut Store,
+        batch_id: Option<crate::BatchId>,
+    ) {
+        let Some(bid) = batch_id else {
+            return;
+        };
+        if let Ok(tx) = store.transaction()
+            && let Ok(Some(batch)) = crate::batch_store::get_batch(&tx, bid)
+        {
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch),
+            });
+        }
+    }
+
     /// 清理该任务仅存内存的私密请求头、建议文件名与换源临时状态。
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);
-        lock(&self.replaced_backups).remove(&id);
         lock(&self.force_auto_number).remove(&id);
+        lock(&self.redownload_presets).remove(&id);
     }
 
     /// 持久化任务请求头时遵守私密窗口边界：若该任务是私密任务，仅把非敏感头写进 `tasks.sqlite`，
@@ -4005,6 +4026,12 @@ impl Shared {
                 task.status = Status::Queued;
                 store::set_status(&tx, id, &task.status)?;
                 self.commit(tx, applied)?;
+                if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+                    self.events.send(Event::SourceUnconfirmed {
+                        id,
+                        unconfirmed: None,
+                    });
+                }
                 if lock(&self.offers).remove(&id).is_some() {
                     self.events.send(Event::Stage { id, stage: None });
                 }
@@ -4013,6 +4040,12 @@ impl Shared {
                 });
             } else {
                 self.commit(tx, applied)?;
+                if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+                    self.events.send(Event::SourceUnconfirmed {
+                        id,
+                        unconfirmed: None,
+                    });
+                }
                 if lock(&self.offers).remove(&id).is_some() {
                     self.events.send(Event::Stage { id, stage: None });
                 }
@@ -4045,6 +4078,12 @@ impl Shared {
         }
         // 先发开始了，再登记：这次运行的进度与结束都在这之后
         if committed.is_ok() {
+            if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+                self.events.send(Event::SourceUnconfirmed {
+                    id,
+                    unconfirmed: None,
+                });
+            }
             if lock(&self.offers).remove(&id).is_some() {
                 self.events.send(Event::Stage { id, stage: None });
             }
@@ -4446,38 +4485,12 @@ impl Shared {
             };
             let (status, result, leftovers) = match result {
                 Ok(output) => {
-                    lock(&shared.replaced_backups).remove(&id);
                     shared.events.report_output(id, &output);
                     let result = finished_result(&output, last.duration);
                     (Status::Done, Some(result), output.leftovers)
                 }
                 Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
-                Err(hs_m3u8_core::Error::WorkDir { ref problem, .. })
-                    if matches!(
-                        problem,
-                        hs_m3u8_core::WorkDirProblem::SourceUnverified
-                            | hs_m3u8_core::WorkDirProblem::PlanChanged
-                            | hs_m3u8_core::WorkDirProblem::TracksMismatch
-                            | hs_m3u8_core::WorkDirProblem::SelectionGone
-                    ) =>
-                {
-                    let backup = lock(&shared.replaced_backups).remove(&id);
-                    if let Some(backup) = backup {
-                        shared
-                            .rollback_hls_replacement(id, backup, problem, guard)
-                            .await;
-                        return;
-                    }
-                    (
-                        Status::Failed(Failure::of(&result.unwrap_err())),
-                        None,
-                        Vec::new(),
-                    )
-                }
-                Err(error) => {
-                    lock(&shared.replaced_backups).remove(&id);
-                    (Status::Failed(Failure::of(&error)), None, Vec::new())
-                }
+                Err(error) => (Status::Failed(Failure::of(&error)), None, Vec::new()),
             };
             let ending = Ending {
                 result,

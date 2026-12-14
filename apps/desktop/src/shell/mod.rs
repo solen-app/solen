@@ -412,10 +412,11 @@ impl Shell {
     /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：2 条及以上有效项进入批量预览，
     /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        crate::clipboard::mark_consumed(&text);
         self.clipboard_monitor.note_manual_paste(&text);
         if self
             .clipboard_monitor
-            .was_recently_auto_submitted(&text, Instant::now())
+            .consume_auto_submitted_duplicate(&text, Instant::now())
         {
             self.paste
                 .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
@@ -971,21 +972,29 @@ impl Shell {
         }
         let current = cx.read_from_clipboard().and_then(|item| item.text());
         let own = crate::clipboard::own_digest();
-        let suppressed = self.is_auxiliary_input_active(window, cx);
+        let suppression = self.clipboard_suppression(window, cx);
         let service = self.tasks.read(cx).service().clone();
-        if let Some(downloadable) = self.clipboard_monitor.poll(
+        match self.clipboard_monitor.poll(
             current.as_deref(),
             own.as_deref(),
-            suppressed,
+            suppression,
             Instant::now(),
             |url| service.is_claimed(url),
         ) {
-            self.submit_from_clipboard_monitor(downloadable, window, cx);
+            crate::clipboard::ClipboardPollOutcome::Ignore => {}
+            crate::clipboard::ClipboardPollOutcome::Submit(downloadable) => {
+                self.submit_from_clipboard_monitor(downloadable, window, cx);
+            }
+            crate::clipboard::ClipboardPollOutcome::InvalidCurl(err) => {
+                let reason = crate::i18n::curl_error(&err);
+                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                cx.notify();
+            }
         }
     }
 
     /// 仅当剪贴板监听处于开启状态时，将当前系统剪贴板同步为已见基线（关闭时绝不读取系统剪贴板）。
-    /// 用于关闭设置/插件覆层、请求头面板、弹出层、离开换源舞台或框内剪切清空时，防止辅助态期间的新剪贴板内容在退出瞬间误建单。
+    /// 用于关闭请求头面板、离开换源舞台或框内剪切清空时，防止辅助输入态期间的新剪贴板内容在退出瞬间误建单。
     pub(super) fn sync_clipboard_baseline_if_enabled(&mut self, cx: &mut Context<Self>) {
         if !self.clipboard_monitor.is_enabled() {
             return;
@@ -995,17 +1004,55 @@ impl Shell {
         }
     }
 
-    /// 判断当前是否有应用内辅助输入框、换源舞台或覆层处于活跃状态（避免用户在换源、编辑 cURL 请求头、核对哈希、搜索或设置页操作时被监听抢先建任务）。
-    fn is_auxiliary_input_active(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        let replace_stage_visible = self.replace_input.is_some()
+    /// 判断当前窗口对后台剪贴板监听的抑制形态：
+    /// - 活跃输入框聚焦、换源舞台可见、请求头编辑、舞台插件登录会话或插件页模态框活跃时返回 `ConsumedByInput`（推进基线不自动建单）；
+    /// - 设置页/插件页覆层、退出询问、轻量弹出层或内置网页显示中（未聚焦任何文本输入框）时返回 `DeferredByCover`（暂缓处理而不吞掉外部新复制的未消费链接）。
+    fn clipboard_suppression(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> crate::clipboard::ClipboardSuppression {
+        use crate::clipboard::ClipboardSuppression;
+
+        let replace_stage_visible = self.overlay.is_none()
+            && self.question.is_none()
+            && self.popover.is_none()
+            && self.replace_input.is_some()
             && !self.list.read(cx).is_multi()
             && (!single_column(window) || self.viewing);
-        self.overlay.is_some()
-            || self.question.is_some()
-            || self.popover.is_some()
+        let paste_bar = self.paste.read(cx);
+        let paste_focused_in_active_window =
+            window.is_window_active() && paste_bar.typing(window, cx);
+        let batch_input_active = self.has_open_batch_popup()
+            || self.batch_stage.as_ref().is_some_and(|st| {
+                st.search_input.read(cx).focus_handle(cx).is_focused(window)
+                    || st.naming_input.read(cx).focus_handle(cx).is_focused(window)
+            });
+        let overlay_input_active = match self.overlay.as_ref().map(|open| &open.kind) {
+            Some(Overlay::Plugins(view)) => {
+                view.read(cx).has_active_flow_or_modal()
+                    || window
+                        .focused(cx)
+                        .is_some_and(|fh| fh != self.focus && fh != self.stage_focus)
+            }
+            Some(Overlay::Settings(_)) => window
+                .focused(cx)
+                .is_some_and(|fh| fh != self.focus && fh != self.stage_focus),
+            None => false,
+        };
+        let speed_input_focused = self
+            .speed_popover
+            .as_ref()
+            .is_some_and(|s| s.input.read(cx).focus_handle(cx).is_focused(window));
+
+        if replace_stage_visible
             || self.editing_headers.is_some()
-            || replace_stage_visible
-            || self.paste.read(cx).has_uncommitted_text(cx)
+            || self.stage_login.is_some()
+            || paste_bar.has_uncommitted_text(cx)
+            || paste_focused_in_active_window
+            || batch_input_active
+            || overlay_input_active
+            || speed_input_focused
             || self
                 .search_input
                 .read(cx)
@@ -1019,6 +1066,19 @@ impl Shell {
                 .duplicate_input
                 .as_ref()
                 .is_some_and(|(_, _, input)| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return ClipboardSuppression::ConsumedByInput;
+        }
+
+        if self.question.is_some()
+            || self.overlay.is_some()
+            || self.popover.is_some()
+            || self.web_page(cx).is_some()
+        {
+            return ClipboardSuppression::DeferredByCover;
+        }
+
+        ClipboardSuppression::None
     }
 
     /// 剪贴板提示的链接已是任务了：不再提示。

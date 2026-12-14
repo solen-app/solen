@@ -200,6 +200,11 @@ pub struct PluginsView {
 impl EventEmitter<PluginsEvent> for PluginsView {}
 
 impl PluginsView {
+    /// 当前插件页是否打开了原生登录/浏览交互会话或模态弹窗（供剪贴板监听判断是否应抑制自动建单）。
+    pub(crate) fn has_active_flow_or_modal(&self) -> bool {
+        self.active_flow.is_some() || self.modal.is_some()
+    }
+
     pub fn new(
         tasks: Entity<Tasks>,
         target: Option<PluginTarget>,

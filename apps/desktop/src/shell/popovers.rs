@@ -33,7 +33,6 @@ impl Shell {
     pub(super) fn close_popover(&mut self, cx: &mut Context<Self>) {
         self.popover = None;
         self.speed_popover = None;
-        self.sync_clipboard_baseline_if_enabled(cx);
         cx.notify();
     }
 

@@ -16,13 +16,22 @@ pub struct Heading {
     pub steps: Vec<steps::Item>,
     /// 用户自己打开网页找流时：可用的有几条（一条也没有时还不能往下走）
     pub usable: Option<usize>,
-    /// 登录用的网页：由用户说登录好了或不登录了
+    /// 登录或换源取址用的网页：左侧不给一键删除已下内容的「放弃任务」，改为安全关页
     pub login: bool,
+    /// 是否展示「已登录，继续」按钮（过期签名直链/清单从独立来源页重新取址时需在页内触发下载或播放，不诱导重打旧过期地址）
+    pub can_continue_login: bool,
 }
 
 /// 停在网页上的任务 `row` 的标题一行；`offer` 不是要用户在网页里动手的为 None。
 pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
     let title = &row.task.spec.title;
+    let separate_source_refresh = solen_app::is_expired_download(&row.task)
+        && !matches!(row.task.spec.kind, solen_app::Kind::Web(_))
+        && row
+            .task
+            .spec
+            .openable_source_page()
+            .is_some_and(|page| page != &row.task.spec.url);
     match offer {
         Offer::Page(ask) => Some(Heading {
             title: match ask {
@@ -31,6 +40,11 @@ pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
                     "需要完成人機驗證",
                     "Complete human verification"
                 ),
+                PageAsk::Login if separate_source_refresh => tr!(
+                    "在来源页重新获取下载地址",
+                    "在來源頁重新取得下載位址",
+                    "Refresh download link on source page"
+                ),
                 PageAsk::Login => tr!("需要登录网站", "需要登入網站", "Sign in on the site"),
                 PageAsk::Play => tr!(
                     "需要在网页中播放视频",
@@ -38,10 +52,20 @@ pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
                     "Play the video on the page"
                 ),
             },
-            detail: format!("{title} · {}", format::source(&row.task.spec.url)),
+            detail: format!(
+                "{title} · {}",
+                format::source(
+                    row.task
+                        .spec
+                        .openable_source_page()
+                        .filter(|_| separate_source_refresh)
+                        .unwrap_or(&row.task.spec.url)
+                )
+            ),
             steps: steps::waiting(row, Ask::Page(*ask), &steps::stages(row)),
             usable: None,
             login: *ask == PageAsk::Login,
+            can_continue_login: *ask == PageAsk::Login && !separate_source_refresh,
         }),
         Offer::Browsing(streams) => Some(Heading {
             title: tr!("选择视频流", "選擇影音串流", "Choose stream"),
@@ -49,6 +73,7 @@ pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
             steps: steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
             usable: Some(streams.iter().filter(|one| one.probed.is_ok()).count()),
             login: false,
+            can_continue_login: false,
         }),
         _ => None,
     }

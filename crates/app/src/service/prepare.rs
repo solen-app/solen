@@ -813,6 +813,8 @@ pub(super) struct AddMeta {
     pub suggested_filename: Option<String>,
     pub incognito: bool,
     pub force_auto_number: bool,
+    pub plugin_account: Option<String>,
+    pub redownload_preset: Option<super::replace::RedownloadPreset>,
 }
 
 impl Shared {
@@ -841,6 +843,8 @@ impl Shared {
                 suggested_filename: None,
                 incognito: false,
                 force_auto_number: false,
+                plugin_account: None,
+                redownload_preset: None,
             },
         )
         .await
@@ -873,6 +877,8 @@ impl Shared {
                 suggested_filename,
                 incognito: submission.incognito,
                 force_auto_number: false,
+                plugin_account: None,
+                redownload_preset: None,
             },
         )
         .await
@@ -896,6 +902,8 @@ impl Shared {
             suggested_filename,
             incognito,
             force_auto_number,
+            plugin_account,
+            redownload_preset,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -983,7 +991,7 @@ impl Shared {
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
-                plugin_account: None,
+                plugin_account: plugin_account.as_deref(),
             },
             created_at,
         )?;
@@ -996,6 +1004,9 @@ impl Shared {
         }
         if force_auto_number {
             lock(&self.force_auto_number).insert(id);
+        }
+        if let Some(preset) = redownload_preset {
+            lock(&self.redownload_presets).insert(id, preset);
         }
         match self.begin_flow(tx, applied, task, Entry::Fresh, true) {
             Ok(task) => Ok(task),
@@ -1471,6 +1482,44 @@ impl Shared {
         } else {
             None
         };
+        if rule.is_none()
+            && !settings.confirm_before_start
+            && let Some((preset_output, preset_audio_only)) =
+                self.redownload_preset(task.id).and_then(|p| p.hls_mode)
+        {
+            let several = probe
+                .master
+                .as_ref()
+                .is_some_and(|master| master.variants.len() >= 2);
+            let has_sized_variant = probe
+                .master
+                .as_ref()
+                .is_some_and(|master| master.variants.iter().any(|v| v.resolution.is_some()));
+            if !several || preset_audio_only || (settings.max_height.is_some() && has_sized_variant)
+            {
+                let preference = default_preference(&probe);
+                let cat = if preset_audio_only {
+                    crate::Category::Audio
+                } else {
+                    crate::Category::Video
+                };
+                let folder = categorized(task, folder, settings, cat);
+                let out_kind = if preset_audio_only {
+                    OutputKind::Mp4
+                } else {
+                    preset_output
+                };
+                return Next::Settle(Box::new(hls_draft(
+                    task,
+                    &probe,
+                    preference,
+                    out_kind,
+                    preset_audio_only,
+                    folder,
+                    origin.as_ref(),
+                )));
+            }
+        }
         hls_next_with_rule(task, probe, origin, folder, settings, rule.as_ref())
     }
 
@@ -1804,9 +1853,11 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题
+        // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题；另存重下强制沿用原主名
         let suggested = self.ephemeral_filename(task.id);
-        let name = resolved_file_name(&info, origin.as_ref(), suggested.as_deref());
+        let forced_name = self.redownload_preset(task.id).map(|p| p.custom_name);
+        let name = forced_name
+            .unwrap_or_else(|| resolved_file_name(&info, origin.as_ref(), suggested.as_deref()));
         self.rename(flow, task, &name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
@@ -2166,6 +2217,19 @@ impl Shared {
                 &task, &resolved, chosen, folder,
             ))));
         }
+        if let Some((want_audio_only, _)) = self.redownload_preset(task.id).and_then(|p| p.web_mode)
+            && !settings.confirm_before_start
+            && want_audio_only
+            && let Some(audio_idx) = resolved
+                .choices
+                .iter()
+                .position(|c| c.video.is_none() && c.audio.is_some())
+        {
+            let folder = categorized(&task, folder, settings, crate::Category::Audio);
+            return Ok(Next::Settle(Box::new(web_draft(
+                &task, &resolved, audio_idx, folder,
+            ))));
+        }
         // 仅有 1 档混流视频及由其合成的无损音频提取项时，未开开始前确认也视为单档直接开始
         let single_video_only = resolved.choices.len() == 1
             || (resolved.choices.len() == 2
@@ -2436,6 +2500,39 @@ impl Shared {
         if lock(&self.force_auto_number).remove(&flow.id) {
             draft.auto_number = true;
             draft.overwrite = false;
+        }
+        if let Some(preset) = lock(&self.redownload_presets).remove(&flow.id) {
+            draft.auto_number = true;
+            draft.overwrite = false;
+            if draft.custom_name.is_none() {
+                draft.custom_name = Some(preset.custom_name);
+            }
+            if let (
+                Some((preset_out, preset_ao)),
+                DraftKind::Hls {
+                    output, audio_only, ..
+                },
+            ) = (preset.hls_mode, &mut draft.kind)
+            {
+                if preset_ao {
+                    *audio_only = true;
+                    *output = OutputKind::Mp4;
+                } else if !*audio_only {
+                    *output = preset_out;
+                }
+            }
+            if let (Some((_, want_container)), DraftKind::Web(web)) =
+                (preset.web_mode, &mut draft.kind)
+                && want_container == crate::web::Container::Matroska
+                && web.container == crate::web::Container::Mp4
+            {
+                web.container = crate::web::Container::Matroska;
+                web.ext = if web.video.is_none() {
+                    "mka".to_owned()
+                } else {
+                    "mkv".to_owned()
+                };
+            }
         }
         let original = draft.clone();
         let batch_rule = if self.get(flow.id).is_ok_and(|t| t.batch_id.is_some()) {

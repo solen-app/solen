@@ -122,7 +122,6 @@ impl Shell {
             return;
         } else if self.popover.take().is_some() || self.more.take().is_some() {
             self.speed_popover = None;
-            self.sync_clipboard_baseline_if_enabled(cx);
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
         } else if self.stage_login.is_some() {

@@ -4,7 +4,7 @@
 //! 1. 开关关闭时不轮询、不读取系统剪贴板；
 //! 2. 开启瞬间或启动时已开启，仅记录当前剪贴板摘要基线，不自动提交开启前的陈旧内容；
 //! 3. 应用自身写入剪贴板时同步登记摘要，轮询遇到自写摘要只更新基线、绝不自触发；
-//! 4. 应用内输入框聚焦编辑或用户手动粘贴时推进已见摘要并去重，避免监听与框内粘贴重复触发。
+//! 4. 应用内活跃输入框聚焦或手动粘贴时推进已见摘要并去重，临时覆层/弹出层遮挡时暂缓而不吞掉未消费链接。
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::ClipboardItem;
 use hs_m3u8_core::Url;
 
-/// 自动提交后抑制同内容手动粘贴重复建单的时间窗。
+/// 自动提交后抑制同内容手动粘贴重复建单的最短时间窗。
 const AUTO_SUBMIT_DEDUP_WINDOW: Duration = Duration::from_secs(3);
 
-/// 应用自身最近一次写入系统剪贴板的文本摘要（跨视图共享）。
+/// 应用自身最近一次写入或框内显式消费的系统剪贴板文本摘要（跨视图共享）。
 static OWN_CLIPBOARD_DIGEST: Mutex<Option<String>> = Mutex::new(None);
 
 /// 计算剪贴板文本归一化（去掉首尾空白）后的 SHA-256 摘要；空文本返回 `None`。
@@ -44,12 +44,34 @@ pub fn write_text(text: impl Into<String>, cx: &mut gpui_kit::App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
-/// 读取最近一次应用自写剪贴板的摘要。
+/// 读取最近一次应用自写或框内消费的剪贴板摘要。
 pub fn own_digest() -> Option<String> {
     OWN_CLIPBOARD_DIGEST
         .lock()
         .ok()
         .and_then(|guard| guard.clone())
+}
+
+/// 当前窗口对后台剪贴板监听的抑制形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardSuppression {
+    /// 无抑制，可正常处理新剪贴板内容
+    None,
+    /// 应用内活跃输入框聚焦或处于换源舞台/插件登录态：推进已见基线，不自动建单
+    ConsumedByInput,
+    /// 临时覆层、弹出层、退出确认或内置网页遮挡：对未消费的外部新内容暂缓处理（不推进基线），待遮挡解除后由下一拍处理
+    DeferredByCover,
+}
+
+/// 单次剪贴板轮询结论。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardPollOutcome {
+    /// 无变化、普通文本、已被框内抑制或已暂缓
+    Ignore,
+    /// 识别出可下载内容，自动提交新建任务（多行自动进入批量预览）
+    Submit(String),
+    /// 剪贴板是一条 `curl` 命令但包含不支持的选项（如 POST / `-d` 请求体），向用户明确提示原因
+    InvalidCurl(solen_app::curl::CurlError),
 }
 
 /// 剪贴板监听状态机（与 GPUI 窗口解耦，便于独立单元测试全部边界）。
@@ -58,6 +80,8 @@ pub struct ClipboardMonitor {
     enabled: bool,
     last_seen_digest: Option<String>,
     last_auto_submitted: Option<(String, Instant)>,
+    /// 最近一次由后台监听静默自动建单、尚未被用户手动按粘贴键确认过的摘要（防止用户超过 3s 切回空粘贴栏按 `Cmd+V` 重复建第二单）
+    unacknowledged_auto_digest: Option<String>,
 }
 
 impl ClipboardMonitor {
@@ -73,6 +97,7 @@ impl ClipboardMonitor {
     pub fn enable_with_baseline(&mut self, current_text: Option<&str>) {
         self.enabled = true;
         self.last_seen_digest = current_text.and_then(text_digest);
+        self.unacknowledged_auto_digest = None;
     }
 
     /// 关闭剪贴板监听并清空基线。
@@ -80,6 +105,7 @@ impl ClipboardMonitor {
         self.enabled = false;
         self.last_seen_digest = None;
         self.last_auto_submitted = None;
+        self.unacknowledged_auto_digest = None;
     }
 
     /// 用户在应用内执行了手动粘贴（`Cmd+V` / `Ctrl+V` 或菜单粘贴）：同步推进已见基线，避免随后轮询重复建单。
@@ -89,50 +115,92 @@ impl ClipboardMonitor {
         }
     }
 
-    /// 检查 `text` 是否刚刚已被剪贴板监听在短时间窗内自动提交过（防止用户在自动建单瞬间又按粘贴键重复建单）。
-    pub fn was_recently_auto_submitted(&self, text: &str, now: Instant) -> bool {
+    /// 检查 `text` 是否已被后台剪贴板监听自动提交过（包含 3 秒短窗防抖以及首次切回窗口手动按 `Cmd+V` 的单次去重确认）。
+    pub fn consume_auto_submitted_duplicate(&mut self, text: &str, now: Instant) -> bool {
         let Some(digest) = text_digest(text) else {
             return false;
         };
+        if self.unacknowledged_auto_digest.as_deref() == Some(digest.as_str()) {
+            self.unacknowledged_auto_digest = None;
+            return true;
+        }
         self.last_auto_submitted.as_ref().is_some_and(|(last, at)| {
             *last == digest && now.saturating_duration_since(*at) <= AUTO_SUBMIT_DEDUP_WINDOW
         })
     }
 
     /// 处理一次剪贴板轮询快照：
-    /// - 未开启时始终返回 `None`；
-    /// - 摘要未变化、等于应用自写摘要 `own_clipboard_digest`、或当前有应用内输入框聚焦抑制（`suppressed_by_input`）时，
-    ///   仅更新 `last_seen_digest`，返回 `None`；
-    /// - 新内容属于可下载链接/命令时记录自动提交摘要并返回待提交原文，普通文本静默忽略。
+    /// - 未开启时始终返回 [`ClipboardPollOutcome::Ignore`]；
+    /// - 摘要未变化或等于应用自写/已消费摘要 `own_clipboard_digest` 时推进 `last_seen_digest` 并返回 `Ignore`；
+    /// - `ConsumedByInput` 时推进 `last_seen_digest` 并返回 `Ignore`；
+    /// - `DeferredByCover` 时保持 `last_seen_digest` 不变、暂缓返回 `Ignore`，待遮挡解除后继续识别；
+    /// - `curl` 命令语法或方法不支持时返回 [`ClipboardPollOutcome::InvalidCurl`] 明确报错；
+    /// - 可下载链接/命令记录自动提交摘要并返回 [`ClipboardPollOutcome::Submit`]，普通文本静默忽略。
     pub fn poll(
         &mut self,
         current_text: Option<&str>,
         own_clipboard_digest: Option<&str>,
-        suppressed_by_input: bool,
+        suppression: ClipboardSuppression,
         now: Instant,
         is_claimed: impl Fn(&Url) -> bool,
-    ) -> Option<String> {
+    ) -> ClipboardPollOutcome {
         if !self.enabled {
-            return None;
+            return ClipboardPollOutcome::Ignore;
         }
-        let raw = current_text?;
-        let digest = text_digest(raw)?;
+        let Some(raw) = current_text else {
+            return ClipboardPollOutcome::Ignore;
+        };
+        let Some(digest) = text_digest(raw) else {
+            return ClipboardPollOutcome::Ignore;
+        };
         if self.last_seen_digest.as_deref() == Some(digest.as_str()) {
-            return None;
+            return ClipboardPollOutcome::Ignore;
         }
-        self.last_seen_digest = Some(digest.clone());
-        if own_clipboard_digest == Some(digest.as_str()) || suppressed_by_input {
-            return None;
+        if own_clipboard_digest == Some(digest.as_str()) {
+            self.last_seen_digest = Some(digest);
+            self.unacknowledged_auto_digest = None;
+            return ClipboardPollOutcome::Ignore;
         }
-        let downloadable = extract_downloadable_clipboard(raw, is_claimed)?;
-        self.last_auto_submitted = Some((digest, now));
-        Some(downloadable)
+        match suppression {
+            ClipboardSuppression::ConsumedByInput => {
+                self.last_seen_digest = Some(digest);
+                self.unacknowledged_auto_digest = None;
+                return ClipboardPollOutcome::Ignore;
+            }
+            ClipboardSuppression::DeferredByCover => {
+                return ClipboardPollOutcome::Ignore;
+            }
+            ClipboardSuppression::None => {
+                self.last_seen_digest = Some(digest.clone());
+                self.unacknowledged_auto_digest = None;
+            }
+        }
+
+        let trimmed = raw.trim();
+        if solen_app::curl::is_command(trimmed) {
+            return match solen_app::curl::parse(trimmed) {
+                Ok(parsed) if matches!(parsed.url.scheme(), "http" | "https") => {
+                    self.last_auto_submitted = Some((digest.clone(), now));
+                    self.unacknowledged_auto_digest = Some(digest);
+                    ClipboardPollOutcome::Submit(trimmed.to_owned())
+                }
+                Ok(_) => ClipboardPollOutcome::Ignore,
+                Err(err) => ClipboardPollOutcome::InvalidCurl(err),
+            };
+        }
+
+        let Some(downloadable) = extract_downloadable_clipboard(raw, is_claimed) else {
+            return ClipboardPollOutcome::Ignore;
+        };
+        self.last_auto_submitted = Some((digest.clone(), now));
+        self.unacknowledged_auto_digest = Some(digest);
+        ClipboardPollOutcome::Submit(downloadable)
     }
 }
 
-/// 判定剪贴板文本是否为可自动新建任务的下载输入（与粘贴栏支持范围对齐，普通聊天文字与未认领普通网页静默返回 `None`）：
+/// 判定剪贴板文本是否为可自动新建任务的下载输入（普通聊天文字、未认领普通网页及无协议前缀的裸哈希/密钥静默返回 `None`）：
 /// - 单行或多行 `curl` 命令；
-/// - `magnet:` 链接、40 位十六进制 InfoHash、32 位 Base32 InfoHash；
+/// - 带显式 `magnet:` 前缀的磁力链接（严禁在后台监听中将裸 40 位 hex［Git SHA-1］或 32 位 Base32［2FA TOTP 种子］补全为磁力链接）；
 /// - `thunder://`、`flashget://`、`qqdl://` 专用下载链接；
 /// - 本地 `.torrent` 文件 URL；
 /// - `.m3u8` / `.mpd` / Smooth Streaming 流媒体清单；
@@ -170,7 +238,24 @@ pub fn extract_downloadable_clipboard(
         let Ok(intake) = item else {
             return None;
         };
-        let from_special = matches!(solen_app::special_link::unwrap(raw_line), Some(Ok(_)));
+        let unwrapped_special = match solen_app::special_link::unwrap(raw_line) {
+            Some(Ok(inner)) => Some(inner),
+            Some(Err(_)) => return None,
+            None => None,
+        };
+        let from_special = unwrapped_special.is_some();
+        if intake.url.scheme() == "magnet" {
+            let effective_raw = unwrapped_special
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(raw_line);
+            let has_explicit_magnet_prefix = effective_raw
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"));
+            if !has_explicit_magnet_prefix {
+                return None;
+            }
+        }
         if !is_downloadable_url(&intake.url, from_special, &is_claimed) {
             return None;
         }
@@ -371,11 +456,11 @@ mod tests {
             monitor.poll(
                 Some("https://cdn.example.com/release.zip"),
                 None,
-                false,
+                ClipboardSuppression::None,
                 now,
                 none,
             ),
-            None
+            ClipboardPollOutcome::Ignore
         );
 
         // 开启前剪贴板里已有陈旧下载链接：开启瞬间只记基线，绝不自动提交
@@ -385,11 +470,11 @@ mod tests {
             monitor.poll(
                 Some("https://cdn.example.com/stale.zip"),
                 None,
-                false,
+                ClipboardSuppression::None,
                 now,
                 none,
             ),
-            None
+            ClipboardPollOutcome::Ignore
         );
 
         // 开启后新复制的可下载链接触发一次，且同一内容后续轮询不重复触发
@@ -397,79 +482,152 @@ mod tests {
             monitor.poll(
                 Some("https://cdn.example.com/fresh.zip"),
                 None,
-                false,
+                ClipboardSuppression::None,
                 now,
                 none,
             ),
-            Some("https://cdn.example.com/fresh.zip".to_owned())
+            ClipboardPollOutcome::Submit("https://cdn.example.com/fresh.zip".to_owned())
         );
         assert_eq!(
             monitor.poll(
                 Some("  https://cdn.example.com/fresh.zip \n"),
                 None,
-                false,
+                ClipboardSuppression::None,
                 now + Duration::from_secs(1),
                 none,
             ),
-            None
+            ClipboardPollOutcome::Ignore
         );
     }
 
     #[test]
-    fn own_clipboard_writes_and_focused_inputs_do_not_self_trigger() {
+    fn own_writes_focused_inputs_deferred_covers_and_late_cmd_v_behave_deterministically() {
         let now = Instant::now();
         let none = |_: &Url| false;
         let mut monitor = ClipboardMonitor::new();
         monitor.enable_with_baseline(None);
 
-        // 应用自写剪贴板（如复制链接或 SHA-256 哈希）：有自写摘要匹配时只推进基线，绝不触发
+        // 应用自写剪贴板（如复制链接或 SHA-256 哈希）：只推进基线，绝不自触发
         let own_link = "https://cdn.example.com/copied-from-app.mp4";
         let own = text_digest(own_link);
         assert_eq!(
-            monitor.poll(Some(own_link), own.as_deref(), false, now, none),
-            None
+            monitor.poll(
+                Some(own_link),
+                own.as_deref(),
+                ClipboardSuppression::None,
+                now,
+                none
+            ),
+            ClipboardPollOutcome::Ignore
         );
-        // 下一轮即便不再传 own_digest，因已记入 last_seen_digest 也绝不补触发
-        assert_eq!(monitor.poll(Some(own_link), None, false, now, none), None);
+        assert_eq!(
+            monitor.poll(Some(own_link), None, ClipboardSuppression::None, now, none),
+            ClipboardPollOutcome::Ignore
+        );
 
-        // 应用内辅助输入框（换源框、cURL 框、哈希框、搜索框等）聚焦时：suppressed_by_input=true 抑制自动建任务
+        // 应用内活跃输入框（换源框、cURL 面板、舞台插件登录框等）聚焦时：推进基线不建单，失焦后也不回放
         let for_replace = "https://cdn2.example.com/new-signed.bin?token=2";
-        assert_eq!(monitor.poll(Some(for_replace), None, true, now, none), None);
-        // 失焦后同一剪贴板内容不会再回放触发
         assert_eq!(
-            monitor.poll(Some(for_replace), None, false, now, none),
-            None
+            monitor.poll(
+                Some(for_replace),
+                None,
+                ClipboardSuppression::ConsumedByInput,
+                now,
+                none
+            ),
+            ClipboardPollOutcome::Ignore
+        );
+        assert_eq!(
+            monitor.poll(
+                Some(for_replace),
+                None,
+                ClipboardSuppression::None,
+                now,
+                none
+            ),
+            ClipboardPollOutcome::Ignore
         );
 
-        // 用户手动按粘贴键提交后，轮询也不重复触发
-        let manual = "https://cdn.example.com/manual.iso";
-        monitor.note_manual_paste(manual);
-        assert_eq!(monitor.poll(Some(manual), None, false, now, none), None);
-
-        // 在辅助编辑框粘贴后 <750ms 立即关闭面板：mark_consumed 登记摘要后下一拍轮询不触发重复建单
-        let quick_paste = "https://cdn.example.com/quick-header-paste.zip";
-        mark_consumed(quick_paste);
+        // 打开设置页或限速弹出层遮挡期间（DeferredByCover）：外部新复制的未消费下载链接暂缓而不被吞掉，
+        // 关闭遮挡回到主界面后下一拍正常捕获建单
+        let while_settings_open = "https://cdn.example.com/copied-while-settings-open.dmg";
         assert_eq!(
-            monitor.poll(Some(quick_paste), own_digest().as_deref(), false, now, none),
-            None
+            monitor.poll(
+                Some(while_settings_open),
+                None,
+                ClipboardSuppression::DeferredByCover,
+                now,
+                none
+            ),
+            ClipboardPollOutcome::Ignore
+        );
+        assert_eq!(
+            monitor.poll(
+                Some(while_settings_open),
+                None,
+                ClipboardSuppression::None,
+                now + Duration::from_secs(2),
+                none
+            ),
+            ClipboardPollOutcome::Submit(while_settings_open.to_owned())
         );
 
-        // 自动提交后 3 秒内，was_recently_auto_submitted 为真以阻止粘贴栏重复建单
-        let auto_url = "https://cdn.example.com/auto.dmg";
+        // 即使超过 3 秒后用户切回空聚焦粘贴栏第一次顺手按 Cmd+V，也不会对刚才后台已自动建单的同一剪贴板重复建第 2 单；
+        // 若用户紧接着再按第 2 次 Cmd+V，则正常放行
         assert!(
-            monitor
-                .poll(Some(auto_url), None, false, now, none)
-                .is_some()
+            monitor.consume_auto_submitted_duplicate(
+                while_settings_open,
+                now + Duration::from_secs(12)
+            )
         );
-        assert!(monitor.was_recently_auto_submitted(auto_url, now + Duration::from_secs(1)));
-        assert!(!monitor.was_recently_auto_submitted(auto_url, now + Duration::from_secs(5)));
+        assert!(
+            !monitor.consume_auto_submitted_duplicate(
+                while_settings_open,
+                now + Duration::from_secs(13)
+            )
+        );
+
+        // POST / -d 等不支持的 cURL 命令必须明确返回 InvalidCurl 错误原因，绝不静默吞掉
+        let post_curl = "curl -X POST 'https://a.example/download' -d 'id=1'";
+        assert!(matches!(
+            monitor.poll(Some(post_curl), None, ClipboardSuppression::None, now, none),
+            ClipboardPollOutcome::InvalidCurl(_)
+        ));
     }
 
     #[test]
-    fn recognizes_all_downloadable_clipboard_types_and_ignores_plain_text_or_unclaimed_pages() {
+    fn rejects_bare_40_hex_sha1_and_32_base32_totp_seeds_while_accepting_explicit_magnet() {
         let only_video = |url: &Url| url.host_str() == Some("video.example");
 
-        // 直链、受认领网页、HLS/DASH、magnet、40 位 hex / 32 位 Base32 InfoHash、专用链接、curl、多行链接
+        // 高 1 安全红线：裸 40 位 hex（Git Commit SHA-1 / 令牌）与 32 位 Base32（2FA TOTP 种子密钥）严禁在后台监听中补全为 magnet:
+        assert_eq!(
+            extract_downloadable_clipboard("0d9551382c37a77832db1adf6de9db10247249a3", only_video),
+            None
+        );
+        assert_eq!(
+            extract_downloadable_clipboard("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", only_video),
+            None
+        );
+        assert_eq!(
+            extract_downloadable_clipboard(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\n0d9551382c37a77832db1adf6de9db10247249a3",
+                only_video
+            ),
+            None
+        );
+
+        // 显式 magnet:、.torrent、直链、受认领网页、HLS/DASH、专用链接、cURL 与多行有效链接均正常放行
+        assert!(
+            extract_downloadable_clipboard(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                only_video
+            )
+            .is_some()
+        );
+        assert!(
+            extract_downloadable_clipboard("file:///tmp/ubuntu-24.04.torrent", only_video)
+                .is_some()
+        );
         assert!(
             extract_downloadable_clipboard("https://a.example/archive.tar.gz?sig=1", only_video)
                 .is_some()
@@ -491,21 +649,6 @@ mod tests {
         );
         assert!(
             extract_downloadable_clipboard("https://a.example/dash/manifest.mpd", only_video)
-                .is_some()
-        );
-        assert!(
-            extract_downloadable_clipboard(
-                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
-                only_video
-            )
-            .is_some()
-        );
-        assert!(
-            extract_downloadable_clipboard("0123456789abcdef0123456789abcdef01234567", only_video)
-                .is_some()
-        );
-        assert!(
-            extract_downloadable_clipboard("ABCDEFGHIJKLMNOPQRSTUVWX23456723", only_video)
                 .is_some()
         );
         assert!(

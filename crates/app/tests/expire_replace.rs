@@ -1016,7 +1016,7 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
         ReplaceOutcome::Unconfirmed(ref u) if u.reasons.contains(&MismatchItem::PlanMismatch)
     ));
 
-    // 4. 轨道与分片计划一致，但第 0 片内容被篡改 → 核心启动后复核字节不符，自动回滚回旧地址并发出 SourceUnconfirmed(PrefixMismatch)
+    // 4. 轨道与分片计划一致，但第 0 片内容被篡改 → 写库前同步预核验发现分片字节不符，无副作用直接返回 Unconfirmed(PrefixMismatch)
     while events.try_recv().is_ok() {}
     let out_tampered = rt
         .block_on(service.replace_source(
@@ -1025,28 +1025,22 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
         ))
         .unwrap()
         .unwrap();
-    assert!(matches!(out_tampered, ReplaceOutcome::Resumed(_)));
-    let rolled_back = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                if let Some(Event::SourceUnconfirmed {
-                    id: uid,
-                    unconfirmed: Some(u),
-                }) = events.recv().await
-                    && uid == id
-                {
-                    return u;
-                }
-            }
-        })
-        .await
-        .expect("等待 HLS 分片字节复核回滚事件超时")
-    });
-    assert_eq!(rolled_back.reasons, vec![MismatchItem::PrefixMismatch]);
+    match out_tampered {
+        ReplaceOutcome::Unconfirmed(u) => {
+            assert_eq!(u.reasons, vec![MismatchItem::PrefixMismatch]);
+        }
+        other => panic!("分片字节被篡改必须在写库前直接拦截：{other:?}"),
+    }
     assert_eq!(
         service.task(id).unwrap().spec.url.as_str(),
         format!("{base}/old/master.m3u8")
     );
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(ev, Event::SourceReplaced { id: eid } if eid == id),
+            "核验未通过时严禁提前发出 SourceReplaced"
+        );
+    }
 
     // 5. 换上同一视频的新签名清单 → 核对一致，从已有的 seg0 续传 seg1 并合并出 MP4
     let out_fresh = rt
@@ -1464,4 +1458,695 @@ fn concurrent_replace_source_and_resume_reject_with_running_and_pause_cancels() 
 
     assert_eq!(std::fs::read(downloads.join("old.bin")).unwrap(), payload);
     service.close().unwrap();
+}
+
+/// 回归验证（高 3 + 中 3 + 中 4 + 低 1 + 低 2）：
+/// 1. 超过 64 KiB（80 KiB）且未知长度（chunked）的 `application/octet-stream` 伪装 SPA HTML 登录页被流式 4 KiB 首部嗅探拦截，绝不当成品写出；
+/// 2. 已有续传记录的直链文件在远端被更新为不同大小但仍支持 Range 的非 HTML 新版二进制文件时，继续报 `FailureKind::SourceChanged`（`!is_expired_download`）；
+/// 3. 非网页加密/语法类 `FailureKind::Malformed` 不误判为 `is_expired_download`；
+/// 4. 新地址带 `Content-Disposition` 远端文件名时，`redownload_unconfirmed` 仍优先保持原任务主名自动编号另存；
+/// 5. `set_headers` 更新请求头后自动清除陈旧 `unconfirmed_sources`；
+/// 6. 初始不带任何敏感头的私密窗口任务（`incognito: true`）拒绝在持久化 WebView 打开来源页，且后续粘贴带 `Cookie` 的 cURL 换源时 `tasks.sqlite` 零敏感头落盘。
+#[test]
+fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_boundaries() {
+    let dir = CleanupDir(scratch_dir("review-regressions"));
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let payload_v1 = deterministic_bytes(128 * 1024, 17);
+    let payload_v2 = deterministic_bytes(160 * 1024, 29);
+
+    // 构造 80 KiB（> 64 KiB）带大段内联脚本的 HTML 登录页，并以无 Content-Length 的 chunked 流 + application/octet-stream 返回
+    let mut big_spa_html =
+        String::from("<!DOCTYPE html><html><head><title>SSO Gate</title><script>");
+    while big_spa_html.len() < 80 * 1024 {
+        big_spa_html.push_str("window.__SSO_PADDING__ = '0123456789abcdef0123456789abcdef';\n");
+    }
+    big_spa_html.push_str("</script></head><body>Please sign in</body></html>");
+    let big_spa_bytes = Arc::new(big_spa_html.into_bytes());
+
+    #[derive(Clone)]
+    enum EndpointState {
+        PartialExpire,
+        LargeChunkedOctetHtml,
+        UpdatedBinaryV2,
+    }
+    let endpoint_state = Arc::new(Mutex::new(EndpointState::PartialExpire));
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service(&dir);
+
+    let st_srv = endpoint_state.clone();
+    let v1_srv = Arc::new(payload_v1.clone());
+    let v2_srv = Arc::new(payload_v2.clone());
+    let html_srv = big_spa_bytes.clone();
+
+    let base = rt.block_on(async {
+        let app =
+            axum::Router::new().fallback(move |method: Method, headers: HeaderMap, uri: Uri| {
+                let st = st_srv.lock().unwrap().clone();
+                let v1 = v1_srv.clone();
+                let v2 = v2_srv.clone();
+                let big_html = html_srv.clone();
+                async move {
+                    match uri.path() {
+                        "/app.pkg" => match st {
+                            EndpointState::PartialExpire => serve_expiring_at_offset(
+                                &method,
+                                &headers,
+                                &v1,
+                                "application/octet-stream",
+                                64 * 1024,
+                                StatusCode::GONE,
+                            ),
+                            EndpointState::LargeChunkedOctetHtml => {
+                                if method == Method::HEAD {
+                                    return (
+                                        StatusCode::OK,
+                                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                                        Vec::<u8>::new(),
+                                    )
+                                        .into_response();
+                                }
+                                let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+                                    big_html.chunks(8192).map(|c| Ok(c.to_vec())).collect();
+                                let stream = futures_util::stream::iter(chunks);
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                                    .body(axum::body::Body::from_stream(stream))
+                                    .unwrap()
+                            }
+                            EndpointState::UpdatedBinaryV2 => serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &v2,
+                                "application/octet-stream",
+                                true,
+                            ),
+                        },
+                        "/cdn-with-disposition.pkg" => {
+                            let mut resp = serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &v2,
+                                "application/octet-stream",
+                                true,
+                            );
+                            resp.headers_mut().insert(
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=\"remote-override-name.pkg\""
+                                    .parse()
+                                    .unwrap(),
+                            );
+                            resp
+                        }
+                        "/authed-fresh.pkg" => {
+                            let ok = headers
+                                .get(header::COOKIE)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|c| c.contains("incog_token=topsecret"));
+                            if !ok {
+                                return StatusCode::FORBIDDEN.into_response();
+                            }
+                            serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &v1,
+                                "application/octet-stream",
+                                true,
+                            )
+                        }
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    // 以初始无敏感头的私密窗口交接（incognito: true, headers: 空）创建任务，下完 64 KiB 后过期
+    let id = rt.block_on(async {
+        let sub = BrowserSubmission {
+            browser: BrowserKind::Firefox,
+            url: Url::parse(&format!("{base}/app.pkg")).unwrap(),
+            headers: Vec::new(),
+            folder: downloads.clone(),
+            source_page: Some(Url::parse("https://private.portal.test/releases").unwrap()),
+            filename: Some("installer.pkg".to_owned()),
+            incognito: true,
+            auto_categorize: false,
+        };
+        let task = service.add_from_browser(sub, 100).await.unwrap().unwrap();
+        let ended = wait_ended(&mut events, task.id).await;
+        assert!(matches!(
+            ended,
+            Status::Failed(ref f) if f.kind == FailureKind::Status(410)
+        ));
+        task.id
+    });
+
+    // 1. 私密任务调用 FromSourcePage 必须拒绝在持久化 WebView 打开
+    let page_err = rt
+        .block_on(service.replace_source(id, ReplaceInput::FromSourcePage))
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        page_err.to_string().contains("私密窗口任务"),
+        "{page_err:?}"
+    );
+
+    // 2. 远端切为 80 KiB chunked application/octet-stream SPA HTML 登录页：
+    //    无论继续还是作为换源目标，均须被 4 KiB 流式首部嗅探拦截为 HtmlPage / NotExpected，绝不当成品写出！
+    *endpoint_state.lock().unwrap() = EndpointState::LargeChunkedOctetHtml;
+    let html_replace = rt
+        .block_on(service.replace_source(id, ReplaceInput::Pasted(format!("{base}/app.pkg"))))
+        .unwrap()
+        .unwrap();
+    match html_replace {
+        ReplaceOutcome::Unconfirmed(u) => {
+            assert!(
+                u.reasons.contains(&MismatchItem::HtmlPage {
+                    for_playlist: false
+                }),
+                "80 KiB chunked HTML 登录页必须被识别为网页：{u:?}"
+            );
+        }
+        other => panic!("80 KiB chunked HTML 登录页未被拦截：{other:?}"),
+    }
+
+    // 3. set_headers 修改请求头后自动清除陈旧 unconfirmed_sources
+    service
+        .set_headers(id, vec![("X-Custom".into(), "1".into())])
+        .unwrap();
+    assert!(service.unconfirmed_source(id).is_none());
+
+    // 4. 换入带 Content-Disposition 文件名的异大小地址，点「重新下载 · 另存」仍严格保留原主名 installer 2.pkg
+    let disp_replace = rt
+        .block_on(service.replace_source(
+            id,
+            ReplaceInput::Pasted(format!("{base}/cdn-with-disposition.pkg")),
+        ))
+        .unwrap()
+        .unwrap();
+    match disp_replace {
+        ReplaceOutcome::Unconfirmed(u) => {
+            assert_eq!(u.suggested_save_as, "installer 2.pkg");
+        }
+        other => panic!("{other:?}"),
+    }
+    let redownloaded = rt
+        .block_on(service.redownload_unconfirmed(id, 110))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, redownloaded.id)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(downloads.join("installer 2.pkg")).unwrap(),
+        payload_v2
+    );
+    assert!(!downloads.join("remote-override-name.pkg").exists());
+
+    // 5. 远端固定直链被更新为支持 Range 的新版不同大小二进制文件：直接 resume 报 SourceChanged（非地址过期）
+    *endpoint_state.lock().unwrap() = EndpointState::UpdatedBinaryV2;
+    service.resume(id).unwrap();
+    let st_changed = rt.block_on(wait_ended(&mut events, id));
+    assert!(
+        matches!(st_changed, Status::Failed(ref f) if f.kind == FailureKind::SourceChanged),
+        "支持 Range 的非 HTML 文件大小更新应报 SourceChanged，实际：{st_changed:?}"
+    );
+    assert!(!is_expired_download(&service.task(id).unwrap()));
+
+    // 6. 初始无敏感头的私密任务粘贴带 Cookie 的 cURL 换源续传：成功下完且 SQLite 零 Cookie 持久化
+    let curl_with_secret =
+        format!("curl '{base}/authed-fresh.pkg' -H 'Cookie: incog_token=topsecret'");
+    let resumed_incog = rt
+        .block_on(service.replace_source(id, ReplaceInput::Pasted(curl_with_secret)))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(resumed_incog, ReplaceOutcome::Resumed(_)));
+    let task_snapshot = service.task(id).unwrap();
+    assert!(
+        task_snapshot
+            .spec
+            .headers
+            .iter()
+            .all(|(k, v)| !k.eq_ignore_ascii_case("cookie") && !v.contains("topsecret")),
+        "私密任务换源严禁将敏感 Cookie 暴露在持久化 TaskSpec 中：{:?}",
+        task_snapshot.spec.headers
+    );
+    assert_eq!(rt.block_on(wait_ended(&mut events, id)), Status::Done);
+    assert_eq!(
+        std::fs::read(downloads.join("installer.pkg")).unwrap(),
+        payload_v1
+    );
+    service.close().unwrap();
+    drop(service);
+    drop(events);
+
+    // 直接打开底层 SQLite 文件核验 task.headers 列零敏感凭据残留
+    let conn = rusqlite::Connection::open(dir.join("tasks.sqlite")).unwrap();
+    let leaked_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task WHERE lower(headers) LIKE '%cookie%' OR headers LIKE '%topsecret%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        leaked_count, 0,
+        "tasks.sqlite 中不得写入任何私密任务换源 Cookie"
+    );
+
+    // 7. 核对非网页加密/语法类 FailureKind::Malformed 不误判为地址过期
+    let mut sample_task = task_snapshot;
+    sample_task.work_dir = Some(dir.join("dummy.hsdl"));
+    sample_task.status = Status::Failed(solen_app::Failure {
+        kind: FailureKind::Malformed,
+        message:
+            "数据校验失败（https://a.example/seg0.ts）：解密后填充不合法（key 不对或数据损坏）"
+                .into(),
+    });
+    assert!(!is_expired_download(&sample_task));
+    sample_task.status = Status::Failed(solen_app::Failure {
+        kind: FailureKind::Malformed,
+        message:
+            "解析播放列表 https://a.example/index.m3u8 失败：不是 HLS 播放列表：第一行应为 #EXTM3U"
+                .into(),
+    });
+    assert!(is_expired_download(&sample_task));
+}
+
+/// 回归验证（中 1 + 中 2 + 中 3）：
+/// 1. 含 `#EXT-X-GAP` 分片的 `audio_only` 点播流换源：分片计数准确扣除 `gaps`，换入 XML 错误页（损坏 MPD）归入 `Unconfirmed(PlanMismatch)` 而非抛硬错误；
+/// 2. 对 `Kind::Hls`（自定义标题 + `audio_only: true` `.m4a`）执行 `redownload_unconfirmed` 完整保留标题与纯音频 `.m4a` 输出形态；
+/// 3. `FromSourcePage` 内置网页过滤 `< 5 MiB` 背景小杂流、无视对独立签名 URL 点 `LoggedIn` 重打旧过期地址，直到捕获到匹配流才自动关页续传。
+#[test]
+fn hls_gap_audio_only_redownload_and_source_page_stream_filtering() {
+    let dir = CleanupDir(scratch_dir("hls-gap-and-stream-filter"));
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let fixtures = workspace_root().join("tests/fixtures/media/ts_a");
+    let seg0 = std::fs::read(fixtures.join("seg0.ts")).unwrap();
+    let seg1 = std::fs::read(fixtures.join("seg1.ts")).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service(&dir);
+
+    let seg1_gate = Arc::new(Notify::new());
+    let old_expired = Arc::new(Mutex::new(false));
+    let media_with_gap = "#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:2\n\
+        #EXTINF:1.0,\nseg0.ts\n\
+        #EXT-X-GAP\n#EXTINF:1.0,\ngap.ts\n\
+        #EXTINF:1.0,\nseg1.ts\n\
+        #EXT-X-ENDLIST\n";
+    let media_three_segs = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nseg0.ts\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let xml_access_denied = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><MPD><BrokenTag></MPD>";
+
+    let gate_srv = seg1_gate.clone();
+    let exp_srv = old_expired.clone();
+    let s0 = seg0.clone();
+    let s1 = seg1.clone();
+    let base = rt.block_on(async {
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let path = uri.path().trim_start_matches('/').to_owned();
+            let gate = gate_srv.clone();
+            let expired = exp_srv.clone();
+            let seg0 = s0.clone();
+            let seg1 = s1.clone();
+            async move {
+                if path.starts_with("old/") && *expired.lock().unwrap() {
+                    return StatusCode::GONE.into_response();
+                }
+                if path == "old/seg1.ts" {
+                    gate.notified().await;
+                }
+                match path.as_str() {
+                    "portal-page" => (
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<!DOCTYPE html><html><head><title>Keynote Talk</title></head><body>Audio</body></html>",
+                    )
+                        .into_response(),
+                    "old/audio.m3u8" | "fresh/manifest(format=m3u8-aapl)" => (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        media_with_gap,
+                    )
+                        .into_response(),
+                    "other/podcast_3.m3u8" => (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        media_three_segs,
+                    )
+                        .into_response(),
+                    "bad/broken.mpd" => (
+                        [(header::CONTENT_TYPE, "application/dash+xml")],
+                        xml_access_denied,
+                    )
+                        .into_response(),
+                    "ads/tiny.mp4" => (
+                        [
+                            (header::CONTENT_TYPE, "video/mp4"),
+                            (header::CONTENT_LENGTH, "2048"),
+                        ],
+                        vec![0u8; 2048],
+                    )
+                        .into_response(),
+                    "old/seg0.ts" | "fresh/seg0.ts" | "other/seg0.ts" => {
+                        ([(header::CONTENT_TYPE, "video/mp2t")], seg0).into_response()
+                    }
+                    "old/seg1.ts" | "fresh/seg1.ts" | "other/seg1.ts" => {
+                        ([(header::CONTENT_TYPE, "video/mp2t")], seg1).into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    struct InitialCapturePage {
+        _keep: mpsc::UnboundedSender<PageEvent>,
+    }
+    impl Page for InitialCapturePage {
+        fn cookies(
+            &self,
+            _: &Url,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Cookie>, String>> + Send>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+    struct InitialCaptureHost {
+        old_audio_url: Url,
+    }
+    impl PageHost for InitialCaptureHost {
+        fn open(&self, _: TaskId, _: &Url, _: &Proxy) -> Option<PageSession> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(PageEvent::Verdict(solen_app::Verdict::Page));
+            let _ = tx.send(PageEvent::Title("Keynote Talk".to_owned()));
+            let _ = tx.send(PageEvent::Stream(Box::new(solen_app::page::Stream {
+                url: self.old_audio_url.clone(),
+                frame: None,
+                agent: String::new(),
+                top: None,
+                label: None,
+            })));
+            Some(PageSession {
+                events: rx,
+                page: Box::new(InitialCapturePage { _keep: tx }),
+            })
+        }
+    }
+    service.set_page_host(
+        Arc::new(InitialCaptureHost {
+            old_audio_url: Url::parse(&format!("{base}/old/audio.m3u8")).unwrap(),
+        }),
+        PagePace {
+            decide_within: Duration::from_secs(5),
+            adopt_after: Duration::from_millis(40),
+            play_after: Duration::from_millis(200),
+        },
+    );
+
+    // 开启开始前确认，从来源网页捕获带网页标题 Keynote Talk 的流并选 audio_only: true（定下输出 Keynote Talk.m4a 与 source_page）
+    service.set_confirm_before_start(true).unwrap();
+    let id = rt.block_on(async {
+        let mut pasted = service
+            .paste(&format!("{base}/portal-page"), &downloads, 200)
+            .await
+            .unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(Event::Stage {
+                    id: sid,
+                    stage: Some(stage),
+                }) = events.recv().await
+                    && sid == id
+                    && matches!(*stage, Stage::Asking(Offer::Confirm(_)))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("等待确认阶段超时");
+
+        service
+            .choose(
+                id,
+                Answer::Hls {
+                    preference: hs_m3u8_core::hls::Preference::default(),
+                    output: OutputKind::Mp4,
+                    audio_only: true,
+                    folder: downloads.clone(),
+                },
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(Event::Progress {
+                    id: pid, progress, ..
+                }) = events.recv().await
+                    && pid == id
+                    && progress.segments.done >= 1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("等待第 1 片下载完成超时");
+
+        service.pause(id);
+        seg1_gate.notify_waiters();
+        assert_eq!(wait_ended(&mut events, id).await, Status::Paused);
+        *old_expired.lock().unwrap() = true;
+        service.resume(id).unwrap();
+        let ended = wait_ended(&mut events, id).await;
+        assert!(matches!(
+            ended,
+            Status::Failed(ref f) if f.kind == FailureKind::Status(410)
+        ));
+        id
+    });
+    service.set_confirm_before_start(false).unwrap();
+
+    // 1. 换入损坏 MPD XML → 归入 Unconfirmed(PlanMismatch) 而非抛硬错误，且建议另存为 Keynote Talk 2.m4a
+    let out_mpd = rt
+        .block_on(
+            service.replace_source(id, ReplaceInput::Pasted(format!("{base}/bad/broken.mpd"))),
+        )
+        .unwrap()
+        .unwrap();
+    match out_mpd {
+        ReplaceOutcome::Unconfirmed(u) => {
+            assert_eq!(u.reasons, vec![MismatchItem::PlanMismatch]);
+            assert_eq!(u.suggested_save_as, "Keynote Talk 2.m4a");
+        }
+        other => panic!("损坏 MPD 应归入 Unconfirmed：{other:?}"),
+    }
+
+    // 2. 用 3 片的新音频清单触发 PlanMismatch 未确认后执行「重新下载 · 另存」，验证新任务继承原网页标题与 audio_only 输出 Keynote Talk 2.m4a（不退化为 podcast_3.mp4！）
+    let out_other = rt
+        .block_on(service.replace_source(
+            id,
+            ReplaceInput::Pasted(format!("{base}/other/podcast_3.m3u8")),
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        out_other,
+        ReplaceOutcome::Unconfirmed(ref u)
+            if u.reasons == vec![MismatchItem::PlanMismatch]
+                && u.suggested_save_as == "Keynote Talk 2.m4a"
+    ));
+    let redownloaded_audio = rt
+        .block_on(service.redownload_unconfirmed(id, 205))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, redownloaded_audio.id)),
+        Status::Done
+    );
+    assert!(
+        downloads.join("Keynote Talk 2.m4a").exists(),
+        "另存重下的 HLS 任务必须继承原网页标题与 audio_only 形态输出 Keynote Talk 2.m4a"
+    );
+
+    // 3. 随后对原任务 id 调用 FromSourcePage：验证内置网页忽略 2 KiB 背景小杂流、忽略误点 LoggedIn 重打旧过期 URL，
+    //    直到 180ms 后捕获无 .m3u8 后缀的 Smooth Streaming 清单（含 #EXT-X-GAP 扣减分片数一致）才自动关页续传完成 Keynote Talk.m4a！
+    struct StreamFilterPage {
+        _keep: mpsc::UnboundedSender<PageEvent>,
+    }
+    impl Page for StreamFilterPage {
+        fn cookies(
+            &self,
+            _: &Url,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Cookie>, String>> + Send>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+    struct StreamFilterHost {
+        noise_url: Url,
+        manifest_no_ext_url: Url,
+        tx_slot: Arc<Mutex<Option<mpsc::UnboundedSender<PageEvent>>>>,
+    }
+    impl PageHost for StreamFilterHost {
+        fn open(&self, _: TaskId, _: &Url, _: &Proxy) -> Option<PageSession> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            // 先推送一条 2 KiB 背景小视频杂流：绝不能误关网页！
+            let _ = tx.send(PageEvent::Stream(Box::new(solen_app::page::Stream {
+                url: self.noise_url.clone(),
+                frame: None,
+                agent: String::new(),
+                top: None,
+                label: None,
+            })));
+            *self.tx_slot.lock().unwrap() = Some(tx.clone());
+            let delayed_url = self.manifest_no_ext_url.clone();
+            let slot = self.tx_slot.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(180));
+                if let Some(sender) = slot.lock().unwrap().as_ref() {
+                    let _ = sender.send(PageEvent::Stream(Box::new(solen_app::page::Stream {
+                        url: delayed_url,
+                        frame: None,
+                        agent: String::new(),
+                        top: None,
+                        label: None,
+                    })));
+                }
+            });
+            Some(PageSession {
+                events: rx,
+                page: Box::new(StreamFilterPage { _keep: tx }),
+            })
+        }
+    }
+
+    let tx_slot = Arc::new(Mutex::new(None));
+    service.set_page_host(
+        Arc::new(StreamFilterHost {
+            noise_url: Url::parse(&format!("{base}/ads/tiny.mp4")).unwrap(),
+            manifest_no_ext_url: Url::parse(&format!("{base}/fresh/manifest(format=m3u8-aapl)"))
+                .unwrap(),
+            tx_slot,
+        }),
+        PagePace::default(),
+    );
+
+    let opened = rt
+        .block_on(service.replace_source(id, ReplaceInput::FromSourcePage))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened, ReplaceOutcome::OpeningPage);
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = service.choose(id, Answer::LoggedIn);
+        assert_eq!(wait_ended(&mut events, id).await, Status::Done);
+    });
+    assert!(downloads.join("Keynote Talk.m4a").exists());
+
+    service.close().unwrap();
+}
+
+/// 协议第 2 版衔接回归测试（Rebase 清单 #3）：
+/// 当 `Kind::Web` 任务绑定的 `plugin_account` 已退登（不在 `plugin_account` 表中）时，
+/// 调用 `replace_source` 必须直接在宿主内存短路转入 `Status::Waiting(Ask::AccountRequired)`，
+/// 严禁调用 `runner.resolve` 在磁盘复活孤儿账号目录。
+#[test]
+fn web_replace_short_circuits_to_account_required_when_bound_account_logged_out() {
+    let dir = CleanupDir(scratch_dir("web-logged-out-account"));
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let media_bytes = deterministic_bytes(128 * 1024, 55);
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service_with_example_plugin(&rt, &dir);
+
+    let ok_srv = Arc::new(media_bytes);
+    let base = rt.block_on(async {
+        let app = axum::Router::new().route(
+            "/exp-lane.mp4",
+            axum::routing::any(move |method: Method, headers: HeaderMap| {
+                let data = ok_srv.clone();
+                async move {
+                    serve_expiring_at_offset(
+                        &method,
+                        &headers,
+                        &data,
+                        "video/mp4",
+                        64 * 1024,
+                        StatusCode::GONE,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    let web_url = format!("https://example.test/v/ep9?src={base}/exp-lane.mp4&title=AccountBound");
+    let web_id = rt.block_on(async {
+        let mut pasted = service.paste(&web_url, &downloads, 1).await.unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        assert!(matches!(
+            wait_ended(&mut events, id).await,
+            Status::Failed(_)
+        ));
+        id
+    });
+    service.close().unwrap();
+    drop(service);
+    drop(events);
+
+    {
+        let conn = rusqlite::Connection::open(dir.join("tasks.sqlite")).unwrap();
+        conn.execute(
+            "UPDATE task SET plugin_account = 'orphan-acc' WHERE id = ?1",
+            [web_id.0],
+        )
+        .unwrap();
+    }
+
+    let (service2, _events2) = new_service_with_example_plugin(&rt, &dir);
+    let outcome = rt
+        .block_on(service2.replace_source(web_id, ReplaceInput::ReResolvePlugin))
+        .unwrap()
+        .unwrap();
+    match outcome {
+        ReplaceOutcome::Resumed(updated) => {
+            assert_eq!(
+                updated.status,
+                Status::Waiting(solen_app::Ask::AccountRequired)
+            );
+            assert_eq!(
+                updated.account_wait.as_ref().map(|w| &w.target),
+                Some(&solen_app::AccountWaitTarget::Specific("orphan-acc".into()))
+            );
+        }
+        other => panic!("绑定账号已退登时必须短路转入 AccountRequired：{other:?}"),
+    }
+    let orphan_dir = dir
+        .join("plugins")
+        .join("data")
+        .join("example")
+        .join("accounts")
+        .join("orphan-acc");
+    assert!(
+        !orphan_dir.exists(),
+        "严禁复活已退登账号的孤儿磁盘目录：{}",
+        orphan_dir.display()
+    );
+    service2.close().unwrap();
 }
