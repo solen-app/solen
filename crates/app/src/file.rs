@@ -715,6 +715,12 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HlsVerifyTarget {
+    LocalHls,
+    Merged(hs_m3u8_core::remux::Container),
+}
+
 /// 在不修改原 `work_dir` 与数据库的前提下，使用轻量硬链接克隆目录经 `hs_m3u8_core::Engine` 实测复核
 /// 已落盘分片（涵盖明文 HLS、AES-128 加密 HLS、ByteRange HLS、fMP4 及直链 DASH）与新来源字节是否一致。
 pub(crate) async fn verify_hls_workdir_segments(
@@ -722,6 +728,7 @@ pub(crate) async fn verify_hls_workdir_segments(
     work_dir: &Path,
     source: &Source,
     audio_only: bool,
+    verify_target: HlsVerifyTarget,
     cancel: &CancellationToken,
 ) -> Result<(), CoreError> {
     let expected_digest = sha256_hex(source.url.as_str());
@@ -733,26 +740,28 @@ pub(crate) async fn verify_hls_workdir_segments(
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let scratch_root = scratch_parent.join(format!(".solen-hls-verify-{pid}-{seq}"));
+    let _cleanup = TempDirGuard(scratch_root.clone());
+    let scratch_for_worker = scratch_root.clone();
 
-    let prepared = tokio::task::spawn_blocking(move || -> std::io::Result<Option<PathBuf>> {
+    let has_segments = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         let job_path = work_dir_owned.join("job.json");
         if !job_path.try_exists()? {
-            return Ok(None);
+            return Ok(false);
         }
         let tracks_src = work_dir_owned.join("tracks");
         if !tracks_src.try_exists()? {
-            return Ok(None);
+            return Ok(false);
         }
         let job_bytes = fs::read(&job_path)?;
         let mut job_val: Value = serde_json::from_slice(&job_bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let Some(obj) = job_val.as_object_mut() else {
-            return Ok(None);
+            return Ok(false);
         };
         // 强制置入相异的占位 url_digest，确保即使同 URL 更换 Cookie 也触发核心 `verify_completed` 并在通过后改写 `adopt_record`
         obj.insert("url_digest".to_owned(), Value::String("0".repeat(64)));
 
-        let probe_work = scratch_root.join("probe.hsdl");
+        let probe_work = scratch_for_worker.join("probe.hsdl");
         fs::create_dir_all(probe_work.join("tracks"))?;
         let mut linked_any_seg = false;
         for track_entry in fs::read_dir(&tracks_src)? {
@@ -784,14 +793,13 @@ pub(crate) async fn verify_hls_workdir_segments(
             }
         }
         if !linked_any_seg {
-            let _ = fs::remove_dir_all(&scratch_root);
-            return Ok(None);
+            return Ok(false);
         }
         fs::write(
             probe_work.join("job.json"),
             serde_json::to_vec(&job_val).expect("序列化 job.json 不会失败"),
         )?;
-        Ok(Some(scratch_root))
+        Ok(true)
     })
     .await
     .expect("构造流媒体分片校验目录不会 panic")
@@ -801,18 +809,20 @@ pub(crate) async fn verify_hls_workdir_segments(
         cause: e,
     })?;
 
-    let Some(scratch_root) = prepared else {
+    if !has_segments {
         return Ok(());
-    };
-    let _cleanup = TempDirGuard(scratch_root.clone());
+    }
     let probe_work = scratch_root.join("probe.hsdl");
     let probe_job_json = probe_work.join("job.json");
-    let probe_out = scratch_root.join("probe.mp4");
+    let target = match verify_target {
+        HlsVerifyTarget::LocalHls => Target::Hls(scratch_root.join("probe_hls")),
+        HlsVerifyTarget::Merged(container) => Target::File(MergedFile {
+            path: scratch_root.join("probe.out"),
+            container,
+        }),
+    };
 
-    let mut out_opts = OutputOptions::new(Target::File(MergedFile {
-        path: probe_out,
-        container: hs_m3u8_core::remux::Container::Mp4,
-    }));
+    let mut out_opts = OutputOptions::new(target);
     out_opts.work_dir = Some(probe_work);
     out_opts.overwrite = true;
     let mut req = JobRequest::new(source.clone(), out_opts);
@@ -829,6 +839,9 @@ pub(crate) async fn verify_hls_workdir_segments(
     loop {
         tokio::select! {
             res = &mut waiting => {
+                if hls_probe_adopted(&probe_job_json, &expected_digest) {
+                    return Ok(());
+                }
                 return res.map(|_| ());
             }
             () = cancel.cancelled() => {

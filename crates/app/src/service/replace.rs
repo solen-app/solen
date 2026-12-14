@@ -12,7 +12,7 @@ use hs_m3u8_core::{
 };
 use solen_plugin::{
     AccountReason, ClaimDecision, Live, PluginError, Protocol, ResolveOutput, ResolveRequest,
-    SessionScope,
+    Runner, SessionScope,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -247,6 +247,8 @@ struct WebVerifyInput<'a> {
     task: &'a Task,
     web: &'a WebSpec,
     media: &'a solen_plugin::Media,
+    runner: &'a Arc<Runner>,
+    account_id: Option<&'a str>,
     candidate_page_url: Url,
     cookie_headers: Vec<(String, String)>,
     is_ephemeral: bool,
@@ -254,7 +256,11 @@ struct WebVerifyInput<'a> {
 }
 
 enum PluginResolveOutcome {
-    Resolved(ResolveOutput),
+    Resolved {
+        output: ResolveOutput,
+        runner: Arc<Runner>,
+        account_id: Option<String>,
+    },
     AccountWait(AccountWait),
 }
 
@@ -639,7 +645,11 @@ impl Shared {
         };
 
         match resolved {
-            Ok(out) => Ok(PluginResolveOutcome::Resolved(out)),
+            Ok(output) => Ok(PluginResolveOutcome::Resolved {
+                output,
+                runner,
+                account_id: attempt_account,
+            }),
             Err(PluginError::Cancelled) => Err(Error::Core(CoreError::Cancelled)),
             Err(_) if flow.cancel.is_cancelled() => Err(Error::Core(CoreError::Cancelled)),
             Err(PluginError::AccountRequired {
@@ -735,7 +745,7 @@ impl Shared {
         } = direct;
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
         let expected_id = task.spec.web().map(|w| w.video_id.clone());
-        let resolved = match self
+        let (resolved, runner, account_id) = match self
             .resolve_plugin_for_replace(
                 &flow,
                 task,
@@ -749,7 +759,11 @@ impl Shared {
             )
             .await?
         {
-            PluginResolveOutcome::Resolved(out) => out,
+            PluginResolveOutcome::Resolved {
+                output,
+                runner,
+                account_id,
+            } => (output, runner, account_id),
             PluginResolveOutcome::AccountWait(wait) => {
                 return self.transition_replace_to_account_wait(flow, wait);
             }
@@ -762,6 +776,8 @@ impl Shared {
                     task,
                     web,
                     media: &media,
+                    runner: &runner,
+                    account_id: account_id.as_deref(),
                     candidate_page_url: page_url,
                     cookie_headers,
                     is_ephemeral,
@@ -863,7 +879,7 @@ impl Shared {
 
         if let Kind::Web(web) = &task.spec.kind {
             let cookie_headers = filter_cookie_headers(&merged_headers)?;
-            let resolved = match self
+            let (resolved, runner, account_id) = match self
                 .resolve_plugin_for_replace(
                     &flow,
                     task,
@@ -877,7 +893,11 @@ impl Shared {
                 )
                 .await?
             {
-                PluginResolveOutcome::Resolved(out) => out,
+                PluginResolveOutcome::Resolved {
+                    output,
+                    runner,
+                    account_id,
+                } => (output, runner, account_id),
                 PluginResolveOutcome::AccountWait(wait) => {
                     return self.transition_replace_to_account_wait(flow, wait);
                 }
@@ -889,6 +909,8 @@ impl Shared {
                         task,
                         web,
                         media: &media,
+                        runner: &runner,
+                        account_id: account_id.as_deref(),
                         candidate_page_url: candidate.url,
                         cookie_headers,
                         is_ephemeral,
@@ -910,7 +932,10 @@ impl Shared {
         if let Ok(ClaimDecision::Plugin(plugin_id)) =
             self.plugins.claims().lookup_sync(&candidate.url)
             && let Ok(cookie_headers) = filter_cookie_headers(&merged_headers)
-            && let Ok(PluginResolveOutcome::Resolved(ResolveOutput::Redirect(redirect))) = self
+            && let Ok(PluginResolveOutcome::Resolved {
+                output: ResolveOutput::Redirect(redirect),
+                ..
+            }) = self
                 .resolve_plugin_for_replace(
                     &flow,
                     task,
@@ -1318,11 +1343,18 @@ impl Shared {
 
         // 本地已存在已落盘分片时，必须在写库前先按新清单复核已落盘分片的字节与计划一致性，严禁先改库后回滚
         if reasons.is_empty() && downloaded_bytes > 0 {
+            let verify_target =
+                if matches!(hls_spec.output, OutputSpec::Hls(_)) && !hls_spec.audio_only {
+                    file::HlsVerifyTarget::LocalHls
+                } else {
+                    file::HlsVerifyTarget::Merged(hs_m3u8_core::remux::Container::Mp4)
+                };
             match file::verify_hls_workdir_segments(
                 &self.engine,
                 &work_dir,
                 &source,
                 hls_spec.audio_only,
+                verify_target,
                 &flow.cancel,
             )
             .await
@@ -1425,6 +1457,90 @@ impl Shared {
         }
     }
 
+    async fn verify_web_hls_lane(
+        &self,
+        part_dir: &Path,
+        src: &Source,
+        audio_only: bool,
+        verify_target: file::HlsVerifyTarget,
+        cancel: &CancellationToken,
+    ) -> Result<Option<MismatchItem>, Error> {
+        let probed = cancel
+            .run_until_cancelled(self.engine.probe(src))
+            .await
+            .ok_or(CoreError::Cancelled)?;
+        match probed {
+            Ok(probe) if probe.live => {
+                return Ok(Some(MismatchItem::LiveMismatch {
+                    expected_live: false,
+                    actual_live: true,
+                }));
+            }
+            Ok(_) => {}
+            Err(CoreError::Select(_)) => {
+                return Ok(Some(MismatchItem::TrackMissing));
+            }
+            Err(CoreError::Playlist { .. } | CoreError::Mpd { .. }) => {
+                let item = if self.is_playlist_url_html_page(src, cancel).await {
+                    MismatchItem::HtmlPage { for_playlist: true }
+                } else {
+                    MismatchItem::PlanMismatch
+                };
+                return Ok(Some(item));
+            }
+            Err(CoreError::NotMediaPlaylist { .. }) => {
+                return Ok(Some(MismatchItem::PlanMismatch));
+            }
+            Err(other) => {
+                if let Some(PluginError::Cancelled) = super::hooks::plugin_hook_error(&other) {
+                    return Err(Error::Core(CoreError::Cancelled));
+                }
+                return Err(Error::Core(other));
+            }
+        }
+        match file::verify_hls_workdir_segments(
+            &self.engine,
+            part_dir,
+            src,
+            audio_only,
+            verify_target,
+            cancel,
+        )
+        .await
+        {
+            Ok(()) => Ok(None),
+            Err(CoreError::WorkDir {
+                problem: WorkDirProblem::SourceUnverified,
+                ..
+            }) => Ok(Some(MismatchItem::PrefixMismatch)),
+            Err(CoreError::WorkDir {
+                problem: WorkDirProblem::SelectionGone,
+                ..
+            })
+            | Err(CoreError::Select(_)) => Ok(Some(MismatchItem::TrackMissing)),
+            Err(
+                CoreError::WorkDir {
+                    problem:
+                        WorkDirProblem::PlanChanged
+                        | WorkDirProblem::TracksMismatch
+                        | WorkDirProblem::PreferenceChanged
+                        | WorkDirProblem::KindMismatch { .. }
+                        | WorkDirProblem::Unaligned { .. },
+                    ..
+                }
+                | CoreError::Playlist { .. }
+                | CoreError::Mpd { .. }
+                | CoreError::NotMediaPlaylist { .. },
+            ) => Ok(Some(MismatchItem::PlanMismatch)),
+            Err(other) => {
+                if let Some(PluginError::Cancelled) = super::hooks::plugin_hook_error(&other) {
+                    return Err(Error::Core(CoreError::Cancelled));
+                }
+                Err(Error::Core(other))
+            }
+        }
+    }
+
     async fn verify_and_apply_web_media(
         self: &Arc<Self>,
         input: WebVerifyInput<'_>,
@@ -1434,6 +1550,8 @@ impl Shared {
             task,
             web,
             media,
+            runner,
+            account_id,
             candidate_page_url,
             cookie_headers,
             is_ephemeral,
@@ -1600,82 +1718,46 @@ impl Shared {
                             src.http.headers.push(("Cookie".to_owned(), cookie.clone()));
                         }
                         src.http.proxy = proxy.clone();
-                        let probed = flow
-                            .cancel
-                            .run_until_cancelled(self.engine.probe(&src))
-                            .await
-                            .ok_or(CoreError::Cancelled)?;
-                        match probed {
-                            Ok(probe) if probe.live => {
-                                reasons.push(MismatchItem::LiveMismatch {
-                                    expected_live: false,
-                                    actual_live: true,
-                                });
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(CoreError::Select(_)) => {
-                                reasons.push(MismatchItem::TrackMissing);
-                                break;
-                            }
-                            Err(CoreError::Playlist { .. } | CoreError::Mpd { .. }) => {
-                                if self.is_playlist_url_html_page(&src, &flow.cancel).await {
-                                    reasons.push(MismatchItem::HtmlPage { for_playlist: true });
-                                } else {
-                                    reasons.push(MismatchItem::PlanMismatch);
-                                }
-                                break;
-                            }
-                            Err(CoreError::NotMediaPlaylist { .. }) => {
-                                reasons.push(MismatchItem::PlanMismatch);
-                                break;
-                            }
-                            Err(other) => return Err(Error::Core(other)),
+                        if !fmt.hooks.is_empty() {
+                            self.plugins
+                                .ensure_runtimes()
+                                .await
+                                .map_err(|e| Error::InvalidInput(e.to_string()))?;
                         }
-                        let audio_only = matches!(lane.streams, Streams::Audio);
-                        match file::verify_hls_workdir_segments(
-                            &self.engine,
-                            &part_dir,
-                            &src,
-                            audio_only,
-                            &flow.cancel,
-                        )
-                        .await
-                        {
-                            Ok(()) => {}
-                            Err(CoreError::WorkDir {
-                                problem: WorkDirProblem::SourceUnverified,
-                                ..
-                            }) => {
-                                reasons.push(MismatchItem::PrefixMismatch);
-                                break;
-                            }
-                            Err(CoreError::WorkDir {
-                                problem: WorkDirProblem::SelectionGone,
-                                ..
+                        let hook_guard =
+                            super::hooks::HlsHookGuard::build(super::hooks::HookBuildContext {
+                                page_url: &candidate_page_url,
+                                format: fmt,
+                                runner,
+                                work_dir: &work_dir,
+                                task_id: id,
+                                account_id,
+                                role: lane.role,
+                                runtime: self.runtime.clone(),
+                                parent_cancel: &flow.cancel,
                             })
-                            | Err(CoreError::Select(_)) => {
-                                reasons.push(MismatchItem::TrackMissing);
-                                break;
-                            }
-                            Err(
-                                CoreError::WorkDir {
-                                    problem:
-                                        WorkDirProblem::PlanChanged
-                                        | WorkDirProblem::TracksMismatch
-                                        | WorkDirProblem::PreferenceChanged
-                                        | WorkDirProblem::KindMismatch { .. }
-                                        | WorkDirProblem::Unaligned { .. },
-                                    ..
-                                }
-                                | CoreError::Playlist { .. }
-                                | CoreError::Mpd { .. }
-                                | CoreError::NotMediaPlaylist { .. },
-                            ) => {
-                                reasons.push(MismatchItem::PlanMismatch);
-                                break;
-                            }
-                            Err(other) => return Err(Error::Core(other)),
+                            .await
+                            .map_err(|e| Error::InvalidInput(Failure::of_plugin(&e).message))?;
+                        if let Some(guard) = &hook_guard {
+                            src.hooks = guard.hooks.clone();
+                        }
+                        // 对齐 `web_task.rs`：仅在从混流格式无损提取原音轨时置 `audio_only = true`，纯音频 HLS 分轨保持 `false`
+                        let audio_only = lane.streams == Streams::Audio && fmt.video.maybe();
+                        let lane_check = self
+                            .verify_web_hls_lane(
+                                &part_dir,
+                                &src,
+                                audio_only,
+                                file::HlsVerifyTarget::Merged(web.container.mux()),
+                                &flow.cancel,
+                            )
+                            .await;
+                        if let Some(guard) = hook_guard {
+                            guard.close().await;
+                        }
+                        if let Some(mismatch) = lane_check? {
+                            reasons.push(mismatch);
+                            break;
                         }
                     }
                 }

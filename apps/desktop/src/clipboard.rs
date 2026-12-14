@@ -176,71 +176,98 @@ impl ClipboardMonitor {
             }
         }
 
-        let trimmed = raw.trim();
-        if solen_app::curl::is_command(trimmed) {
-            return match solen_app::curl::parse(trimmed) {
-                Ok(parsed) if matches!(parsed.url.scheme(), "http" | "https") => {
-                    self.last_auto_submitted = Some((digest.clone(), now));
-                    self.unacknowledged_auto_digest = Some(digest);
-                    ClipboardPollOutcome::Submit(trimmed.to_owned())
-                }
-                Ok(_) => ClipboardPollOutcome::Ignore,
-                Err(err) => ClipboardPollOutcome::InvalidCurl(err),
-            };
+        match classify_clipboard_text(raw, is_claimed) {
+            ClipboardClassification::Submit(downloadable) => {
+                self.last_auto_submitted = Some((digest.clone(), now));
+                self.unacknowledged_auto_digest = Some(digest);
+                ClipboardPollOutcome::Submit(downloadable)
+            }
+            ClipboardClassification::InvalidCurl(err) => ClipboardPollOutcome::InvalidCurl(err),
+            ClipboardClassification::Ignore => ClipboardPollOutcome::Ignore,
         }
-
-        let Some(downloadable) = extract_downloadable_clipboard(raw, is_claimed) else {
-            return ClipboardPollOutcome::Ignore;
-        };
-        self.last_auto_submitted = Some((digest.clone(), now));
-        self.unacknowledged_auto_digest = Some(digest);
-        ClipboardPollOutcome::Submit(downloadable)
     }
 }
 
+enum ClipboardClassification {
+    Submit(String),
+    InvalidCurl(solen_app::curl::CurlError),
+    Ignore,
+}
+
 /// 判定剪贴板文本是否为可自动新建任务的下载输入（普通聊天文字、未认领普通网页及无协议前缀的裸哈希/密钥静默返回 `None`）：
-/// - 单行或多行 `curl` 命令；
+/// - 单行、续行多行或多条单行 `curl` 命令（含单行 `curl` 与其他下载链接混排）；
 /// - 带显式 `magnet:` 前缀的磁力链接（严禁在后台监听中将裸 40 位 hex［Git SHA-1］或 32 位 Base32［2FA TOTP 种子］补全为磁力链接）；
 /// - `thunder://`、`flashget://`、`qqdl://` 专用下载链接；
 /// - 本地 `.torrent` 文件 URL；
 /// - `.m3u8` / `.mpd` / Smooth Streaming 流媒体清单；
 /// - 受已安装启用插件认领的网页链接；
 /// - 常见直链下载文件 `http(s)://`（或多行上述可下载链接的组合）。
+#[cfg(test)]
 pub fn extract_downloadable_clipboard(
     text: &str,
     is_claimed: impl Fn(&Url) -> bool,
 ) -> Option<String> {
+    match classify_clipboard_text(text, is_claimed) {
+        ClipboardClassification::Submit(out) => Some(out),
+        ClipboardClassification::InvalidCurl(_) | ClipboardClassification::Ignore => None,
+    }
+}
+
+fn classify_clipboard_text(
+    text: &str,
+    is_claimed: impl Fn(&Url) -> bool,
+) -> ClipboardClassification {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return None;
+        return ClipboardClassification::Ignore;
     }
-    if solen_app::curl::is_command(trimmed) {
-        let parsed = solen_app::curl::parse(trimmed).ok()?;
-        if matches!(parsed.url.scheme(), "http" | "https") {
-            return Some(trimmed.to_owned());
-        }
-        return None;
-    }
-
     let raw_lines: Vec<&str> = trimmed
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
     if raw_lines.is_empty() {
-        return None;
+        return ClipboardClassification::Ignore;
     }
-    let parsed_lines = solen_app::intake::split(trimmed, Path::new("/")).ok()?;
+    if solen_app::curl::is_command(trimmed) {
+        match solen_app::curl::parse(trimmed) {
+            Ok(parsed) if matches!(parsed.url.scheme(), "http" | "https") => {
+                return ClipboardClassification::Submit(trimmed.to_owned());
+            }
+            Ok(_) => return ClipboardClassification::Ignore,
+            // 多行混排（多条单行 curl，或首行单行 curl 紧跟其他链接）时退回按行拆解，与 `intake::split` 保持一致
+            Err(solen_app::curl::CurlError::MultipleCommands) if raw_lines.len() > 1 => {}
+            Err(err) => return ClipboardClassification::InvalidCurl(err),
+        }
+    }
+
+    for &raw_line in &raw_lines {
+        if solen_app::curl::is_command(raw_line)
+            && let Err(err) = solen_app::curl::parse(raw_line)
+        {
+            return ClipboardClassification::InvalidCurl(err);
+        }
+    }
+
+    let Ok(parsed_lines) = solen_app::intake::split(trimmed, Path::new("/")) else {
+        return ClipboardClassification::Ignore;
+    };
     if parsed_lines.len() != raw_lines.len() {
-        return None;
+        return ClipboardClassification::Ignore;
     }
     for (raw_line, item) in raw_lines.into_iter().zip(parsed_lines) {
         let Ok(intake) = item else {
-            return None;
+            return ClipboardClassification::Ignore;
         };
+        if solen_app::curl::is_command(raw_line) {
+            if !matches!(intake.url.scheme(), "http" | "https") {
+                return ClipboardClassification::Ignore;
+            }
+            continue;
+        }
         let unwrapped_special = match solen_app::special_link::unwrap(raw_line) {
             Some(Ok(inner)) => Some(inner),
-            Some(Err(_)) => return None,
+            Some(Err(_)) => return ClipboardClassification::Ignore,
             None => None,
         };
         let from_special = unwrapped_special.is_some();
@@ -253,14 +280,14 @@ pub fn extract_downloadable_clipboard(
                 .get(..7)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"));
             if !has_explicit_magnet_prefix {
-                return None;
+                return ClipboardClassification::Ignore;
             }
         }
         if !is_downloadable_url(&intake.url, from_special, &is_claimed) {
-            return None;
+            return ClipboardClassification::Ignore;
         }
     }
-    Some(trimmed.to_owned())
+    ClipboardClassification::Submit(trimmed.to_owned())
 }
 
 fn is_downloadable_url(
@@ -672,6 +699,49 @@ mod tests {
             )
             .is_some()
         );
+        // 多条单行 curl 命令，以及单行 curl 与直链混排均可正常进入批量预览，不被 MultipleCommands 误拦
+        let two_curls = "curl 'https://a.example/api?id=1' -H 'Cookie: sid=1'\ncurl 'https://a.example/api?id=2' -H 'Cookie: sid=1'";
+        assert_eq!(
+            extract_downloadable_clipboard(two_curls, only_video).as_deref(),
+            Some(two_curls)
+        );
+        let mut mon = ClipboardMonitor::new();
+        mon.enable_with_baseline(None);
+        assert_eq!(
+            mon.poll(
+                Some(two_curls),
+                None,
+                ClipboardSuppression::None,
+                Instant::now(),
+                only_video
+            ),
+            ClipboardPollOutcome::Submit(two_curls.to_owned())
+        );
+        assert!(
+            extract_downloadable_clipboard(
+                "curl 'https://a.example/api?id=1' -H 'Cookie: sid=1'\nhttps://a.example/part2.zip",
+                only_video
+            )
+            .is_some()
+        );
+        // 多行混排中若包含裸 40 位 hex Git SHA-1 仍严格拒绝；包含非法 POST curl 时明确报 InvalidCurl
+        assert!(
+            extract_downloadable_clipboard(
+                "curl 'https://a.example/api?id=1'\n0d9551382c37a77832db1adf6de9db10247249a3",
+                only_video
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            mon.poll(
+                Some("https://a.example/part1.zip\ncurl -X POST 'https://a.example/api'"),
+                None,
+                ClipboardSuppression::None,
+                Instant::now(),
+                only_video
+            ),
+            ClipboardPollOutcome::InvalidCurl(solen_app::curl::CurlError::Method(_))
+        ));
 
         // 普通文本、64 位 SHA-256 哈希串、未认领普通网页、混有普通文字的多行内容均静默忽略
         assert!(extract_downloadable_clipboard("hello world", only_video).is_none());

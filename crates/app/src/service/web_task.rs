@@ -175,7 +175,7 @@ pub(super) fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
 
 impl Container {
     /// 分轨与合并使用相同容器，改用 MKV 后可直接重试未写出的 HLS 分轨。
-    fn mux(self) -> Mux {
+    pub(super) fn mux(self) -> Mux {
         match self {
             Container::Matroska => Mux::Matroska,
             Container::Mp4 | Container::Original => Mux::Mp4,

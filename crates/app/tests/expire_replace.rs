@@ -2150,3 +2150,129 @@ fn web_replace_short_circuits_to_account_required_when_bound_account_logged_out(
     );
     service2.close().unwrap();
 }
+
+#[test]
+fn local_hls_output_target_replace_source_verifies_segments_without_mp4_merge_check() {
+    let dir = CleanupDir(scratch_dir("local-hls-output-replace"));
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+
+    let fixtures = workspace_root().join("tests/fixtures/media/ts_a");
+    let seg0 = std::fs::read(fixtures.join("seg0.ts")).unwrap();
+    let seg1 = std::fs::read(fixtures.join("seg1.ts")).unwrap();
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service(&dir);
+    let old_expired = Arc::new(Mutex::new(false));
+    let seg1_gate = Arc::new(Notify::new());
+
+    let gate_srv = seg1_gate.clone();
+    let exp_srv = old_expired.clone();
+    let base = rt.block_on(async {
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nseg0.ts\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let path = uri.path().trim_start_matches('/').to_owned();
+            let gate = gate_srv.clone();
+            let expired = exp_srv.clone();
+            let seg0 = seg0.clone();
+            let seg1 = seg1.clone();
+            async move {
+                if path.starts_with("old/") && *expired.lock().unwrap() {
+                    return StatusCode::GONE.into_response();
+                }
+                if path == "old/seg1.ts" {
+                    gate.notified().await;
+                }
+                match path.as_str() {
+                    "old/local.m3u8" | "fresh/local.m3u8" => (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        playlist,
+                    )
+                        .into_response(),
+                    "old/seg0.ts" | "fresh/seg0.ts" => (StatusCode::OK, seg0).into_response(),
+                    "old/seg1.ts" | "fresh/seg1.ts" => (StatusCode::OK, seg1).into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    service.set_confirm_before_start(true).unwrap();
+
+    let id = rt.block_on(async {
+        let mut pasted = service
+            .paste(&format!("{base}/old/local.m3u8"), &downloads, 10)
+            .await
+            .unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(Event::Stage {
+                    id: sid,
+                    stage: Some(stage),
+                }) = events.recv().await
+                    && sid == id
+                    && matches!(*stage, Stage::Asking(Offer::Confirm(_)))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("等待确认阶段超时");
+
+        service
+            .choose(
+                id,
+                Answer::Hls {
+                    preference: hs_m3u8_core::hls::Preference::default(),
+                    output: OutputKind::Hls,
+                    audio_only: false,
+                    folder: downloads.clone(),
+                },
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(Event::Progress {
+                    id: pid, progress, ..
+                }) = events.recv().await
+                    && pid == id
+                    && progress.segments.done >= 1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("等待首片完成超时");
+
+        service.pause(id);
+        seg1_gate.notify_waiters();
+        assert_eq!(wait_ended(&mut events, id).await, Status::Paused);
+        *old_expired.lock().unwrap() = true;
+        service.resume(id).unwrap();
+        assert!(matches!(
+            wait_ended(&mut events, id).await,
+            Status::Failed(_)
+        ));
+        id
+    });
+
+    let outcome = rt
+        .block_on(
+            service.replace_source(id, ReplaceInput::Pasted(format!("{base}/fresh/local.m3u8"))),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, ReplaceOutcome::Resumed(_)));
+    let ended = rt.block_on(wait_ended(&mut events, id));
+    assert_eq!(ended, Status::Done);
+    assert!(downloads.join("local").join("index.m3u8").is_file());
+    service.close().unwrap();
+}
