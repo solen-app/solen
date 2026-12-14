@@ -106,6 +106,55 @@ impl Shell {
                 Kind::Primary,
             )
             .size(Size::Large),
+            Act::ReplaceFromSourcePage { primary } => Button::new(
+                "replace-from-page",
+                tr!(
+                    "从来源页重新取址",
+                    "從來源頁重新取址",
+                    "Refresh from source page"
+                ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::ReplaceViaPlugin { name, primary } => Button::new(
+                "replace-via-plugin",
+                tr_format!(
+                    "交给 {name} 重新解析",
+                    "交給 {name} 重新解析",
+                    "Re-resolve with {name}"
+                ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::ReplaceSubmitInput => {
+                let ready = !self.replace_submission(id, cx).trim().is_empty();
+                Button::new(
+                    "replace-submit",
+                    tr!("核对并继续", "核對並繼續", "Verify & resume"),
+                    Kind::Primary,
+                )
+                .size(Size::Large)
+                .disabled(!ready)
+            }
+            Act::ReplaceTryAnother => Button::new(
+                "replace-try-another",
+                tr!("换一个地址", "換一個位址", "Try another link"),
+                Kind::Secondary,
+            ),
+            Act::ReplaceRedownload => Button::new(
+                "replace-redownload",
+                tr!("重新下载 · 另存", "重新下載 · 另存", "Redownload · Save as"),
+                Kind::Warn,
+            )
+            .size(Size::Large),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -165,6 +214,23 @@ impl Shell {
             }),
             Act::DuplicateOverwrite { .. } => {}
             Act::DuplicateRename => self.submit_duplicate_rename(id, cx),
+            Act::ReplaceFromSourcePage { .. } => self.replace_source_with(
+                id,
+                solen_app::ReplaceInput::FromSourcePage,
+                false,
+                window,
+                cx,
+            ),
+            Act::ReplaceViaPlugin { .. } => self.replace_source_with(
+                id,
+                solen_app::ReplaceInput::ReResolvePlugin,
+                false,
+                window,
+                cx,
+            ),
+            Act::ReplaceSubmitInput => self.submit_replace_input(id, window, cx),
+            Act::ReplaceTryAnother => self.try_another_replace_link(id, window, cx),
+            Act::ReplaceRedownload => self.redownload_unconfirmed(id, window, cx),
         }
         cx.notify();
     }

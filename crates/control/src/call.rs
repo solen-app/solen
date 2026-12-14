@@ -21,6 +21,9 @@ pub enum Call {
     Choose(Choose),
     Act(Act),
     SetHeaders(SetHeaders),
+    ReplaceSource(ReplaceSource),
+    RedownloadUnconfirmed(Id),
+    DismissUnconfirmed(Id),
     Reorder(Reorder),
     SetSpeedLimit(SetSpeedLimit),
     Diagnose(Id),
@@ -73,6 +76,9 @@ impl Call {
             "tasks.choose" => Call::Choose(read(params)?),
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
+            "tasks.replaceSource" => Call::ReplaceSource(read(params)?),
+            "tasks.redownloadUnconfirmed" => Call::RedownloadUnconfirmed(read(params)?),
+            "tasks.dismissUnconfirmed" => Call::DismissUnconfirmed(read(params)?),
             "tasks.reorder" => Call::Reorder(read(params)?),
             "tasks.setSpeedLimit" => Call::SetSpeedLimit(read(params)?),
             "tasks.diagnose" => Call::Diagnose(read(params)?),
@@ -285,6 +291,21 @@ pub struct SetHeaders {
     pub headers: Vec<(String, String)>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceSource {
+    pub id: i64,
+    pub source: ReplaceSourceParam,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ReplaceSourceParam {
+    SourcePage {},
+    Plugin {},
+    Paste { text: String },
+}
+
 /// 要改的设置；没写的不动。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -322,6 +343,7 @@ pub struct Patch {
     pub categories: Option<BTreeMap<String, CategoryRulePatch>>,
     pub on_duplicate: Option<DuplicatePolicy>,
     pub checksum: Option<ChecksumMode>,
+    pub clipboard_monitor: Option<bool>,
     pub browser: Option<BrowserPatch>,
 }
 

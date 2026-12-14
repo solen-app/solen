@@ -183,6 +183,11 @@ impl PasteBar {
         self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
+    /// 框里是否有非空未提交的文字（供剪贴板监听判断是否应避让正在编辑的粘贴栏）。
+    pub fn has_uncommitted_text(&self, cx: &gpui_kit::App) -> bool {
+        !self.input.read(cx).value().trim().is_empty()
+    }
+
     /// 在待机页的圆盘下面（高一档）还是在列表一栏顶上。
     pub fn set_standby(&mut self, standby: bool, cx: &mut Context<Self>) {
         if self.standby != standby {

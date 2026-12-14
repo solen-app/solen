@@ -29,13 +29,13 @@ pub use self::quit::Leave;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle,
-    Window, div, px,
+    AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, UniformListScrollHandle, Window, div, px,
 };
 use hs_m3u8_core::Url;
 use solen_app::{BatchId, ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId, curl};
@@ -143,6 +143,14 @@ pub struct Shell {
     /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
     duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
     duplicate_input_sub: Option<Subscription>,
+    /// 过期恢复态的换源输入框、脱敏 cURL 命令记录与错误提示
+    replace_input: Option<(TaskId, Entity<InputState>)>,
+    replace_input_sub: Option<Subscription>,
+    replace_command: Option<(TaskId, SharedString, String)>,
+    replace_error: Option<(TaskId, String)>,
+    /// 剪贴板监听状态机与后台定时轮询任务（未开启时严禁读取系统剪贴板）
+    clipboard_monitor: crate::clipboard::ClipboardMonitor,
+    _clipboard_poll: Option<gpui_kit::Task<()>>,
     /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
@@ -249,37 +257,33 @@ impl Shell {
                 }
             },
         );
-        let activated = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.refresh_clipboard(cx);
-            }
-        });
         let changed = cx.observe(&tasks, |this: &mut Self, _, cx| {
             this.drop_used_clipboard(cx);
             this.drop_stale_picks(cx);
             this.sync_standby(cx);
             cx.notify();
         });
-        let reconfigured =
-            cx.subscribe(
-                &tasks,
-                |this: &mut Self, _, event: &TasksEvent, cx| match event {
-                    TasksEvent::Configured(settings) => {
-                        this.configured = Ok((**settings).clone());
-                        cx.notify();
+        let reconfigured = cx.subscribe_in(
+            &tasks,
+            window,
+            |this: &mut Self, _, event: &TasksEvent, window, cx| match event {
+                TasksEvent::Configured(settings) => {
+                    this.configured = Ok((**settings).clone());
+                    this.sync_clipboard_monitor(window, cx);
+                    cx.notify();
+                }
+                TasksEvent::BatchCreated(id) => {
+                    if this.question.is_none() {
+                        this.select_batch(*id, By::Paste, cx);
                     }
-                    TasksEvent::BatchCreated(id) => {
-                        if this.question.is_none() {
-                            this.select_batch(*id, By::Paste, cx);
-                        }
-                    }
-                    TasksEvent::HandedOver(_)
-                    | TasksEvent::PluginsChanged
-                    | TasksEvent::PluginReposChanged
-                    | TasksEvent::BrowserChanged
-                    | TasksEvent::BrowserUi(_) => {}
-                },
-            );
+                }
+                TasksEvent::HandedOver(_)
+                | TasksEvent::PluginsChanged
+                | TasksEvent::PluginReposChanged
+                | TasksEvent::BrowserChanged
+                | TasksEvent::BrowserUi(_) => {}
+            },
+        );
         let focus = cx.focus_handle();
         // 焦点所在的元素没了（关掉了设置、编辑框）：回到主窗口，粘贴键照样建任务
         let focus_lost = cx.on_focus_lost(window, |this: &mut Self, window, cx| {
@@ -344,6 +348,12 @@ impl Shell {
             checksum_logged: HashMap::new(),
             duplicate_input: None,
             duplicate_input_sub: None,
+            replace_input: None,
+            replace_input_sub: None,
+            replace_command: None,
+            replace_error: None,
+            clipboard_monitor: crate::clipboard::ClipboardMonitor::new(),
+            _clipboard_poll: None,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
             overlay: None,
@@ -374,7 +384,6 @@ impl Shell {
                 typed,
                 searched,
                 picked,
-                activated,
                 changed,
                 reconfigured,
                 focus_lost,
@@ -383,7 +392,7 @@ impl Shell {
                 paged,
             ],
         };
-        shell.refresh_clipboard(cx);
+        shell.sync_clipboard_monitor(window, cx);
         shell.sync_standby(cx);
         if let Some(link) = link {
             shell.submit(link, window, cx);
@@ -402,6 +411,29 @@ impl Shell {
     /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：2 条及以上有效项进入批量预览，
     /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.clipboard_monitor.note_manual_paste(&text);
+        if self
+            .clipboard_monitor
+            .was_recently_auto_submitted(&text, Instant::now())
+        {
+            self.paste
+                .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+            return;
+        }
+        self.submit_internal(text, window, cx);
+    }
+
+    /// 剪贴板监听发现新可下载内容时的自动提交入口（不走手动粘贴的防重复拦截，底层同样汇入 `submit_text` 支持多行进批量预览）。
+    fn submit_from_clipboard_monitor(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_internal(text, window, cx);
+    }
+
+    fn submit_internal(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let submitted = match self
             .tasks
             .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
@@ -599,6 +631,12 @@ impl Shell {
             _ => 0,
         };
         let settings_ref = self.configured.as_ref().ok();
+        let replaceable_plugin = tasks
+            .service()
+            .replaceable_plugin(row.task.id)
+            .ok()
+            .flatten()
+            .map(|(_, name, name_i18n)| crate::i18n::plugin(&name, &name_i18n).to_string());
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
@@ -611,6 +649,7 @@ impl Shell {
             queue_rank: (row.task.status == Status::Queued)
                 .then(|| tasks.queue_rank(row.task.id).unwrap_or(1)),
             checksum_enabled: tasks.settings().checksum != ChecksumMode::Off,
+            replaceable_plugin,
             settings: Some(tasks.settings()),
             other_waiting_for_account,
         };
@@ -634,9 +673,13 @@ impl Shell {
             self.checksum_input_sub = None;
             self.duplicate_input = None;
             self.duplicate_input_sub = None;
+            self.replace_input = None;
+            self.replace_input_sub = None;
+            self.replace_command = None;
+            self.replace_error = None;
             return;
         };
-        let (done_with_checksum, expected_prefill, dup_offer) = {
+        let (done_with_checksum, expected_prefill, dup_offer, expired_idle) = {
             let tasks = self.tasks.read(cx);
             match tasks.row(id) {
                 Some(row) => {
@@ -644,13 +687,15 @@ impl Shell {
                         Some(Offer::Duplicate(offer)) => Some((row.since, offer.suggested.clone())),
                         _ => None,
                     };
+                    let expired = solen_app::is_expired_download(&row.task) && !row.logging_in();
                     (
                         row.task.status == Status::Done && !row.task.checksums.is_empty(),
                         row.task.expected_checksum.clone(),
                         dup,
+                        expired,
                     )
                 }
-                None => (false, None, None),
+                None => (false, None, None, false),
             }
         };
         if done_with_checksum {
@@ -713,6 +758,54 @@ impl Shell {
         } else {
             self.duplicate_input = None;
             self.duplicate_input_sub = None;
+        }
+        if expired_idle {
+            if self
+                .replace_input
+                .as_ref()
+                .is_none_or(|(tid, _)| *tid != id)
+            {
+                let input = cx.new(|cx| {
+                    crate::i18n::input(window, cx, || {
+                        tr!(
+                            "粘贴新链接或 curl 命令，粘贴即核对",
+                            "貼上新連結或 curl 指令，貼上即核對",
+                            "Paste a new link or cURL command to verify"
+                        )
+                    })
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter { .. } => {
+                            this.submit_replace_input(id, window, cx);
+                        }
+                        InputEvent::Change => {
+                            let current = input.read(cx).value();
+                            if this
+                                .replace_command
+                                .as_ref()
+                                .is_some_and(|(tid, shown, _)| *tid != id || *shown != current)
+                            {
+                                this.replace_command = None;
+                            }
+                            this.replace_error = None;
+                            cx.notify();
+                        }
+                        InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    },
+                );
+                self.replace_input = Some((id, input));
+                self.replace_input_sub = Some(sub);
+                self.replace_command = None;
+                self.replace_error = None;
+            }
+        } else {
+            self.replace_input = None;
+            self.replace_input_sub = None;
+            self.replace_command = None;
+            self.replace_error = None;
         }
     }
 
@@ -781,6 +874,7 @@ impl Shell {
             Some(SelectedItem::Task(_)) => from_batch,
             _ => None,
         };
+        self.replace_error = None;
         match by {
             By::Click => self.viewing = true,
             By::Paste if matches!(item, Some(SelectedItem::Batch(_))) => self.viewing = true,
@@ -824,16 +918,91 @@ impl Shell {
         self.tasks.update(cx, |tasks, cx| tasks.tell(text, cx));
     }
 
-    /// 重读剪贴板：是认得的链接（见 [`clipboard_link`]）、还不是任务时记下，提示用它。
-    fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
+    /// 按设置中的 `clipboard_monitor` 同步剪贴板监听：
+    /// - 关闭时停掉后台轮询，绝不读取系统剪贴板；
+    /// - 开启瞬间仅以当前剪贴板摘要作为基线（不自动提交陈旧内容），随后定时轮询新变化。
+    fn sync_clipboard_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = self.tasks.read(cx).settings().clipboard_monitor;
+        if !enabled {
+            self.clipboard_monitor.disable();
+            self._clipboard_poll = None;
+            self.clipboard = None;
+            return;
+        }
+        if self.clipboard_monitor.is_enabled() {
+            return;
+        }
+        let baseline = cx.read_from_clipboard().and_then(|item| item.text());
+        self.clipboard_monitor
+            .enable_with_baseline(baseline.as_deref());
         let service = self.tasks.read(cx).service().clone();
-        self.clipboard = text.and_then(|text| {
+        self.clipboard = baseline.and_then(|text| {
             let url = clipboard_link(&text, |url| service.is_claimed(url))?;
             Some(Clip { text, url })
         });
         self.drop_used_clipboard(cx);
-        cx.notify();
+        self._clipboard_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                let keep_going = this.update_in(cx, |this, window, cx| {
+                    if !this.clipboard_monitor.is_enabled() {
+                        return false;
+                    }
+                    this.poll_clipboard_once(window, cx);
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn poll_clipboard_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.clipboard_monitor.is_enabled() {
+            return;
+        }
+        let current = cx.read_from_clipboard().and_then(|item| item.text());
+        let own = crate::clipboard::own_digest();
+        let suppressed = self.is_auxiliary_input_active(window, cx);
+        let service = self.tasks.read(cx).service().clone();
+        if let Some(downloadable) = self.clipboard_monitor.poll(
+            current.as_deref(),
+            own.as_deref(),
+            suppressed,
+            Instant::now(),
+            |url| service.is_claimed(url),
+        ) {
+            self.submit_from_clipboard_monitor(downloadable, window, cx);
+        }
+    }
+
+    /// 判断当前是否有应用内辅助输入框或覆层处于聚焦/编辑状态（避免用户在换源框、cURL 框、哈希核对框、搜索框或设置页粘贴时被监听抢先建任务）。
+    fn is_auxiliary_input_active(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.overlay.is_some()
+            || self.question.is_some()
+            || self.popover.is_some()
+            || self.editing_headers.is_some()
+            || self.paste.read(cx).has_uncommitted_text(cx)
+            || self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .replace_input
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .checksum_input
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .duplicate_input
+                .as_ref()
+                .is_some_and(|(_, _, input)| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     /// 剪贴板提示的链接已是任务了：不再提示。

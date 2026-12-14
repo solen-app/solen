@@ -4,8 +4,8 @@ use std::num::NonZeroU16;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Div, Entity, ParentElement as _, Styled as _,
-    Subscription, Window, div, px,
+    AppContext as _, Context, Div, Entity, ParentElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 use solen_app::Settings;
 
@@ -223,7 +223,7 @@ impl SettingsView {
                                     Kind::Secondary,
                                 )
                                 .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));
+                                    crate::clipboard::write_text(token.clone(), cx);
                                 }),
                             )
                             .child(

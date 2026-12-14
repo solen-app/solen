@@ -100,6 +100,8 @@ pub enum Message {
     Queued(u32),
     ChecksumMatched(solen_app::ChecksumAlgorithm),
     ChecksumMismatch(solen_app::ChecksumAlgorithm),
+    SourceReplaced,
+    SourceUnconfirmed(String),
     NewSession(u32),
     Seeding,
     SeedSave(String),
@@ -357,6 +359,17 @@ impl Message {
                     "{name} does not match expected value"
                 )
             }
+            Self::SourceReplaced => tr!(
+                "已换源 · 是同一个文件，接着下",
+                "已換源 · 是同一個檔案，接著下",
+                "Source replaced · Same file verified, resuming"
+            )
+            .to_owned(),
+            Self::SourceUnconfirmed(reason) => tr_format!(
+                "无法确认是同一个文件：{reason}",
+                "無法確認是同一個檔案：{reason}",
+                "Cannot confirm same file · {reason}"
+            ),
             Self::NewSession(session) => tr_format!(
                 "与来源衔接中断，开始会话 {session}",
                 "與來源銜接中斷，開始工作階段 {session}",

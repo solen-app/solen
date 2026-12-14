@@ -84,6 +84,8 @@ pub struct Settings {
     pub on_duplicate: DuplicatePolicy,
     /// 单输出文件完成后的哈希校验策略
     pub checksum: ChecksumMode,
+    /// 是否监听系统剪贴板中的下载链接、磁力链接与 curl 命令（默认关闭，关闭时不读取系统剪贴板）
+    pub clipboard_monitor: bool,
     /// 浏览器扩展的自动接管与过滤规则
     pub browser: BrowserSettings,
 }
@@ -138,6 +140,7 @@ impl Default for Settings {
             categories: CategoryRules::default(),
             on_duplicate: DuplicatePolicy::AutoNumber,
             checksum: ChecksumMode::Sha256,
+            clipboard_monitor: false,
             browser: BrowserSettings::default(),
         }
     }

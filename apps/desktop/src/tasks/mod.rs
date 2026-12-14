@@ -152,10 +152,12 @@ impl Tasks {
             Ok(tasks) => (0..)
                 .zip(tasks)
                 .map(|(since, task)| {
+                    let unconfirmed = service.unconfirmed_source(task.id);
                     let mut row = Row::new(task, now, since);
                     if let Ok(Some(stage)) = service.stage(row.task.id) {
                         row.set_preparation(Some(stage));
                     }
+                    row.unconfirmed_source = unconfirmed;
                     row
                 })
                 .collect(),
@@ -565,6 +567,29 @@ impl Tasks {
             }
             Event::BatchRemoved { id } => {
                 self.batches.retain(|b| b.id != id);
+            }
+            Event::SourceReplaced { id } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.replacing_source = false;
+                    row.unconfirmed_source = None;
+                    row.signal(Level::Info, Message::SourceReplaced);
+                }
+            }
+            Event::SourceUnconfirmed { id, unconfirmed } => {
+                if let Some(row) = self.row_mut(id) {
+                    row.replacing_source = false;
+                    if let Some(ref info) = unconfirmed {
+                        let lang = crate::i18n::current();
+                        let summary = info
+                            .reasons
+                            .iter()
+                            .map(|item| item.text(lang))
+                            .collect::<Vec<_>>()
+                            .join(tr!("；", "；", "; "));
+                        row.signal(Level::Warn, Message::SourceUnconfirmed(summary));
+                    }
+                    row.unconfirmed_source = unconfirmed;
+                }
             }
         }
         cx.notify();
@@ -1100,6 +1125,20 @@ impl Tasks {
             .set_checksum(mode)
             .map_err(|error| crate::i18n::error(&error))?;
         self.settings.checksum = mode;
+        cx.notify();
+        Ok(())
+    }
+
+    /// 开关剪贴板监听（默认关闭）。
+    pub fn set_clipboard_monitor(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.service
+            .set_clipboard_monitor(enabled)
+            .map_err(|error| crate::i18n::error(&error))?;
+        self.settings.clipboard_monitor = enabled;
         cx.notify();
         Ok(())
     }

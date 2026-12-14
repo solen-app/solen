@@ -182,6 +182,7 @@ impl Shell {
             choosing,
             duplicate,
             show_checksum,
+            expired_recovery,
             acts,
         } = scene;
         let id = row.task.id;
@@ -303,6 +304,9 @@ impl Shell {
         }
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
+        }
+        if expired_recovery {
+            content.push(self.expired_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
             let columns = if layout.single { 2 } else { stats.len() };
@@ -934,6 +938,139 @@ impl Shell {
                         .children(extras),
                 )
             })
+    }
+
+    /// 过期恢复态（稿 R2）的未确认差异警告面板与换源输入框。
+    fn expired_recovery_section(&self, row: &Row, cx: &Context<Self>) -> Div {
+        let id = row.task.id;
+        let mut section = div().flex().flex_col().gap(px(12.));
+        if let Some(unconfirmed) = &row.unconfirmed_source {
+            let lang = crate::i18n::current();
+            let reasons = unconfirmed.reasons.iter().map(|item| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(div().pt(px(7.)).child(widgets::dot(theme::warn(), 5.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(theme::ink())
+                            .child(item.text(lang)),
+                    )
+            });
+            let save_as = &unconfirmed.suggested_save_as;
+            let footer_note = if unconfirmed.downloaded_bytes > 0 {
+                let kept = format::bytes(unconfirmed.downloaded_bytes);
+                tr_format!(
+                    "已下的 {kept} 保留。重新下载另存为 {save_as}，不删已下的部分。",
+                    "已下的 {kept} 保留。重新下載另存為 {save_as}，不刪已下的部分。",
+                    "Kept {kept}. Redownloading saves as {save_as} without deleting existing data."
+                )
+            } else {
+                tr_format!(
+                    "重新下载将另存为 {save_as}，原任务保持不变。",
+                    "重新下載將另存為 {save_as}，原任務保持不變。",
+                    "Redownloading saves as {save_as} and leaves this task untouched."
+                )
+            };
+            section = section.child(
+                div()
+                    .p(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(widgets::CONTAINER_RADIUS))
+                    .border_1()
+                    .border_color(theme::alpha(theme::warn(), 0.28))
+                    .bg(theme::alpha(theme::warn(), 0.06))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::warn())
+                            .child(tr!(
+                                "无法确认是同一个文件",
+                                "無法確認是同一個檔案",
+                                "Cannot confirm this is the same file"
+                            )),
+                    )
+                    .child(div().flex().flex_col().gap(px(4.)).children(reasons))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme::ink_3())
+                            .child(footer_note),
+                    ),
+            );
+        }
+
+        if let Some((_, input)) = self.replace_input.as_ref().filter(|(tid, _)| *tid == id) {
+            let label = if row.unconfirmed_source.is_some() {
+                tr!("换一个地址", "換一個位址", "Try another link")
+            } else {
+                tr!("粘贴新地址", "貼上新位址", "Paste new link")
+            };
+            let has_text = !self.replace_submission(id, cx).trim().is_empty();
+            let shell_weak = cx.entity().downgrade();
+            let input_clone = input.clone();
+            section =
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .text_color(theme::ink_3())
+                                .child(label),
+                        )
+                        .child(widgets::input_frame().flex_1().child(
+                            Input::new(input).appearance(false).on_paste(
+                                move |item, window, cx| {
+                                    let Some(text) = item
+                                        .text()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .filter(|_| widgets::pastes_over(&input_clone, cx))
+                                    else {
+                                        return false;
+                                    };
+                                    shell_weak
+                                        .update(cx, |this, cx| {
+                                            this.paste_into_replace_input(id, text, window, cx);
+                                        })
+                                        .is_ok()
+                                },
+                            ),
+                        ))
+                        .when(has_text && row.idle(), |line| {
+                            line.child(
+                                Button::new(
+                                    "replace-inline-verify",
+                                    tr!("核对", "核對", "Verify"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.submit_replace_input(id, window, cx);
+                                    },
+                                )),
+                            )
+                        }),
+                );
+        }
+
+        if let Some((_, reason)) = self.replace_error.as_ref().filter(|(tid, _)| *tid == id) {
+            section = section.child(widgets::error_text(reason.clone()).text_size(px(12.)));
+        }
+        section
     }
 
     /// 完成页的单文件哈希与实时核对区域（稿 R1）。

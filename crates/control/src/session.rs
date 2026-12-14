@@ -96,12 +96,12 @@ pub async fn run(
             biased;
             Some((id, result)) = working.next() => {
                 let before = events.len();
-                answer(&queue, &mut events, id.as_ref(), result, before)
+                answer(&queue, &mut events, &context.handle, id.as_ref(), result, before)
             }
             _ = stopped.wait_for(|stopped| *stopped) => break,
             _ = &mut writer => return,
             event = events.recv() => match event {
-                Some(event) => forward(&queue, &event),
+                Some(event) => forward(&queue, &event, effective_language(&context.handle)),
                 None => break,
             },
             message = incoming.next(), if reading => match message {
@@ -195,8 +195,8 @@ async fn write(mut sink: SplitSink<WebSocket, Message>, queue: Arc<Queue>) {
     let _closed = sink.close().await;
 }
 
-fn forward(queue: &Queue, event: &solen_app::Event) -> Result<(), Full> {
-    match wire::event(event) {
+fn forward(queue: &Queue, event: &solen_app::Event, lang: solen_app::Language) -> Result<(), Full> {
+    match wire::event(event, lang) {
         Notice::Progress(id, params) => {
             queue.progress(id, rpc::notification("task.progress", &params))
         }
@@ -213,15 +213,17 @@ fn forward(queue: &Queue, event: &solen_app::Event) -> Result<(), Full> {
 fn answer(
     queue: &Queue,
     events: &mut Events,
+    handle: &Handle,
     id: Option<&Value>,
     result: Result<Value, Fault>,
     before: usize,
 ) -> Result<(), Full> {
+    let lang = effective_language(handle);
     for _ in 0..before {
         let event = events
             .try_recv()
             .expect("只有这里取事件，数过的都还在队列里");
-        forward(queue, &event)?;
+        forward(queue, &event, lang)?;
     }
     if let Some(id) = id {
         queue.reply(rpc::reply(id, result));
@@ -252,16 +254,37 @@ fn receive(
     match done {
         Ok(Done::Now(value)) => {
             let before = events.len();
-            answer(queue, events, id.as_ref(), Ok(value), before)
+            answer(
+                queue,
+                events,
+                &context.handle,
+                id.as_ref(),
+                Ok(value),
+                before,
+            )
         }
-        Ok(Done::Snapshot(value, before)) => answer(queue, events, id.as_ref(), Ok(value), before),
+        Ok(Done::Snapshot(value, before)) => answer(
+            queue,
+            events,
+            &context.handle,
+            id.as_ref(),
+            Ok(value),
+            before,
+        ),
         Ok(Done::Later(result)) => {
             working.push(async move { (id, result.await) }.boxed());
             Ok(())
         }
         Err(fault) => {
             let before = events.len();
-            answer(queue, events, id.as_ref(), Err(fault), before)
+            answer(
+                queue,
+                events,
+                &context.handle,
+                id.as_ref(),
+                Err(fault),
+                before,
+            )
         }
     }
 }
@@ -293,17 +316,19 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
     let handle = &context.handle;
     Ok(match call {
         Call::List => {
+            let lang = effective_language(handle);
             let (tasks, before) = handle.snapshot(events)?;
-            let tasks: Vec<Value> = tasks.iter().map(wire::snapshot).collect();
+            let tasks: Vec<Value> = tasks.iter().map(|s| wire::snapshot(s, lang)).collect();
             Done::Snapshot(json!({ "tasks": tasks }), before)
         }
         Call::Get(call::Id { id }) => {
+            let lang = effective_language(handle);
             let (tasks, before) = handle.snapshot(events)?;
             let task = tasks
                 .iter()
                 .find(|snapshot| snapshot.task.id == TaskId(id))
                 .ok_or(Error::NotFound(TaskId(id)))?;
-            Done::Snapshot(json!({ "task": wire::snapshot(task) }), before)
+            Done::Snapshot(json!({ "task": wire::snapshot(task, lang) }), before)
         }
         Call::Paste(call::Paste { text, folder }) => paste(context, &text, folder)?,
         Call::Choose(call::Choose { id, answer }) => {
@@ -320,6 +345,32 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             } else {
                 handle.set_headers(id, headers)?;
             }
+            Done::Now(json!({}))
+        }
+        Call::ReplaceSource(call::ReplaceSource { id, source }) => {
+            let lang = effective_language(handle);
+            let input = match source {
+                call::ReplaceSourceParam::SourcePage {} => solen_app::ReplaceInput::FromSourcePage,
+                call::ReplaceSourceParam::Plugin {} => solen_app::ReplaceInput::ReResolvePlugin,
+                call::ReplaceSourceParam::Paste { text } => solen_app::ReplaceInput::Pasted(text),
+            };
+            later(handle.replace_source(TaskId(id), input), move |outcome| {
+                wire::replace_outcome(&outcome, lang)
+            })
+        }
+        Call::RedownloadUnconfirmed(call::Id { id }) => {
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_secs()).ok())
+                .ok_or_else(|| Fault::internal("系统时间不对"))?;
+            later(
+                handle.redownload_unconfirmed(TaskId(id), at),
+                |new_task| json!({ "id": new_task.id.0 }),
+            )
+        }
+        Call::DismissUnconfirmed(call::Id { id }) => {
+            handle.dismiss_unconfirmed(TaskId(id))?;
             Done::Now(json!({}))
         }
         Call::Reorder(call::Reorder { id, before }) => {
@@ -973,6 +1024,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         categories,
         on_duplicate,
         checksum,
+        clipboard_monitor,
         browser,
     } = patch;
     let proxy = match proxy.as_deref() {
@@ -1083,6 +1135,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         categories.map(Setting::Categories),
         on_duplicate.map(Setting::OnDuplicate),
         checksum.map(Setting::Checksum),
+        clipboard_monitor.map(Setting::ClipboardMonitor),
         browser.map(Setting::Browser),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)

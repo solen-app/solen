@@ -118,11 +118,11 @@ impl Stop {
 }
 
 /// 一路：任务记着的格式、它在任务目录里的名字与合并时取的流。
-struct Lane<'a> {
-    key: &'a FormatKey,
+pub(super) struct Lane<'a> {
+    pub(super) key: &'a FormatKey,
     /// `video`、`audio`；只有一路时为 `media`
-    role: &'static str,
-    streams: Streams,
+    pub(super) role: &'static str,
+    pub(super) streams: Streams,
 }
 
 impl Lane<'_> {
@@ -138,14 +138,14 @@ impl Lane<'_> {
 
     /// 这一路下完的文件：`<路>.<扩展名>`（扩展名新建时校验过，只有字母与数字；没有时为 `bin`）。在即这一路下完了：
     /// 核心与插件都是写完才装上。
-    fn file(&self, work_dir: &Path) -> PathBuf {
+    pub(super) fn file(&self, work_dir: &Path) -> PathBuf {
         let ext = self.key.ext.as_deref().unwrap_or("bin");
         work_dir.join(format!("{}.{ext}", self.role))
     }
 }
 
 /// 任务的各路：视频与另配的音频，或只有一路。
-fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
+pub(super) fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
     match (&spec.video, &spec.audio) {
         (Some(video), Some(audio)) => vec![
             Lane {
@@ -1060,10 +1060,21 @@ impl Shared {
         ctx: Ctx<'_>,
         reporter: Reporter,
     ) -> Result<u64, Stop> {
-        let job = self
-            .engine
-            .start_file(request)
-            .map_err(|error| Stop::core(&error))?;
+        let part_dir = request
+            .output
+            .work_dir
+            .clone()
+            .expect("网页视频分轨总有独立任务目录");
+        let job = crate::file::preflight_and_start_file(
+            &self.engine,
+            request,
+            &part_dir,
+            true,
+            &self.verify_scratch_dir,
+            ctx.cancel,
+        )
+        .await
+        .map_err(|error| Stop::core(&error))?;
         let control = job.control();
         let finished = CancellationToken::new();
         let speed = self.speed.clone();

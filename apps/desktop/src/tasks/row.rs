@@ -113,6 +113,10 @@ pub struct Row {
     pub file_name: String,
     /// 点了继续、还在读任务目录：操作都不可用
     pub resuming: bool,
+    /// 正在后台核对替换的新下载来源：操作都不可用
+    pub replacing_source: bool,
+    /// 换源身份核对未通过时的差异快照；换源通过、放弃未确认或重新开始运行时清掉
+    pub unconfirmed_source: Option<solen_app::UnconfirmedSource>,
     /// 正在放弃（不论由谁放弃）：操作都不可用
     pub discarding: bool,
     /// 正在从列表移除（做种的先停下）：操作都不可用
@@ -178,6 +182,8 @@ impl Row {
             signals,
             file_name,
             resuming: false,
+            replacing_source: false,
+            unconfirmed_source: None,
             discarding: false,
             forgetting: false,
             breaks: Breaks::default(),
@@ -228,9 +234,9 @@ impl Row {
             )
     }
 
-    /// 能不能操作：正在继续、放弃或从列表移除时不能。
+    /// 能不能操作：正在继续、换源核对、放弃或从列表移除时不能。
     pub fn idle(&self) -> bool {
-        !self.resuming && !self.discarding && !self.forgetting
+        !self.resuming && !self.replacing_source && !self.discarding && !self.forgetting
     }
 
     /// 已录（直播）或已下（点播）的第 0 条轨时长：运行中按进度，停下的按任务目录里读到的；都没有时为 0。
@@ -271,6 +277,8 @@ impl Row {
         self.torrent_progress = None;
         self.cloud_progress = None;
         self.web_progress = None;
+        self.replacing_source = false;
+        self.unconfirmed_source = None;
         self.rate = Rate::new(now, baseline);
     }
 

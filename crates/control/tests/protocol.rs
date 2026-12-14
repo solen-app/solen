@@ -1733,3 +1733,230 @@ if __name__ == "__main__":
     service.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clipboard_monitor_setting_and_expired_source_replacement_rpcs_work_end_to_end() {
+    let rig = Rig::new();
+    let payload: Vec<u8> = (0..128 * 1024u32)
+        .map(|i| (i.wrapping_mul(1_103_515_245) >> 16) as u8)
+        .collect();
+    let bigger: Vec<u8> = (0..160 * 1024u32)
+        .map(|i| (i.wrapping_mul(1_103_515_245) >> 16) as u8)
+        .collect();
+
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+
+        // 1. clipboardMonitor 默认 false，可通过 settings.set 持久化读写
+        let initial_settings = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(initial_settings["clipboardMonitor"], false);
+        client
+            .call("settings.set", json!({ "clipboardMonitor": true }))
+            .await
+            .unwrap();
+        let updated_settings = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(updated_settings["clipboardMonitor"], true);
+        client
+            .call("settings.set", json!({ "clipboardMonitor": false }))
+            .await
+            .unwrap();
+        let reset_settings = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(reset_settings["clipboardMonitor"], false);
+
+        // 2. 启动带 Range 支持的测试 HTTP 服务：/old.bin 在发完前 72 KiB 后对后续分段请求返回 403 模拟中途签名过期
+        let p_old = Arc::new(payload.clone());
+        let p_fresh = Arc::new(payload.clone());
+        let p_big = Arc::new(bigger.clone());
+
+        let range_reply = |headers: axum::http::HeaderMap, data: &[u8], cap: Option<usize>| {
+            let total = data.len();
+            if let Some(r) = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("bytes="))
+                && let Some((s, e)) = r.split_once('-')
+                && let Ok(start) = s.trim().parse::<usize>()
+                && start < total
+            {
+                if let Some(cutoff) = cap
+                    && start >= cutoff
+                {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                let max_end = cap.map_or(total - 1, |c| c.min(total) - 1);
+                let end = if e.trim().is_empty() {
+                    max_end
+                } else {
+                    e.trim().parse::<usize>().unwrap_or(max_end).min(max_end)
+                };
+                let slice = data[start..=end].to_vec();
+                return (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                        (header::ACCEPT_RANGES, "bytes".to_owned()),
+                        (
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        ),
+                        (header::CONTENT_LENGTH, slice.len().to_string()),
+                    ],
+                    slice,
+                )
+                    .into_response();
+            }
+            (
+                axum::http::StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::ACCEPT_RANGES, "bytes".to_owned()),
+                    (header::CONTENT_LENGTH, total.to_string()),
+                ],
+                data.to_vec(),
+            )
+                .into_response()
+        };
+
+        let router = axum::Router::new()
+            .route(
+                "/old.bin",
+                axum::routing::any(
+                    move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                        let data = p_old.clone();
+                        async move {
+                            if method == axum::http::Method::HEAD {
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    [
+                                        (
+                                            header::CONTENT_TYPE,
+                                            "application/octet-stream".to_owned(),
+                                        ),
+                                        (header::ACCEPT_RANGES, "bytes".to_owned()),
+                                        (header::CONTENT_LENGTH, data.len().to_string()),
+                                    ],
+                                    Vec::<u8>::new(),
+                                )
+                                    .into_response();
+                            }
+                            range_reply(headers, &data, Some(72 * 1024))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/big.bin",
+                axum::routing::any(move |headers: axum::http::HeaderMap| {
+                    let d = p_big.clone();
+                    async move { range_reply(headers, &d, None) }
+                }),
+            )
+            .route(
+                "/fresh.bin",
+                axum::routing::any(move |headers: axum::http::HeaderMap| {
+                    let d = p_fresh.clone();
+                    async move { range_reply(headers, &d, None) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{addr}/old.bin") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "failed"
+            })
+            .await;
+
+        let got_expired = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(got_expired["task"]["expired"], true);
+
+        // 3. 提交异大小新地址 → unconfirmed + dismissUnconfirmed + redownloadUnconfirmed
+        let unconfirmed_res = client
+            .call(
+                "tasks.replaceSource",
+                json!({
+                    "id": id,
+                    "source": { "kind": "paste", "text": format!("http://{addr}/big.bin") }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed_res["outcome"], "unconfirmed");
+        assert_eq!(
+            unconfirmed_res["unconfirmedSource"]["reasons"][0]["code"],
+            "size-changed"
+        );
+        assert_eq!(
+            unconfirmed_res["unconfirmedSource"]["suggestedSaveAs"],
+            "old 2.bin"
+        );
+
+        let snap_with_unconfirmed = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert!(snap_with_unconfirmed["task"]["unconfirmedSource"].is_object());
+
+        client
+            .call("tasks.dismissUnconfirmed", json!({ "id": id }))
+            .await
+            .unwrap();
+        let snap_dismissed = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert!(snap_dismissed["task"]["unconfirmedSource"].is_null());
+
+        // 再次提交异大小并调用 redownloadUnconfirmed 另存重下
+        client
+            .call(
+                "tasks.replaceSource",
+                json!({
+                    "id": id,
+                    "source": { "kind": "paste", "text": format!("http://{addr}/big.bin") }
+                }),
+            )
+            .await
+            .unwrap();
+        let redown = client
+            .call("tasks.redownloadUnconfirmed", json!({ "id": id }))
+            .await
+            .unwrap();
+        let new_id = redown["id"].as_i64().unwrap();
+        assert_ne!(new_id, id);
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == new_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 4. 原任务换上一致的新签名地址 → resumed + task.sourceReplaced + 续传完成
+        let resumed_res = client
+            .call(
+                "tasks.replaceSource",
+                json!({
+                    "id": id,
+                    "source": { "kind": "paste", "text": format!("http://{addr}/fresh.bin") }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed_res["outcome"], "resumed");
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        let got_done = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        let final_path = PathBuf::from(got_done["task"]["outputs"][0].as_str().unwrap());
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    });
+}

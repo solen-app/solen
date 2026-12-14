@@ -440,6 +440,7 @@ impl Render for SettingsView {
                 self.render_categorize(cx),
                 self.render_on_duplicate(cx),
                 self.render_checksum(cx),
+                self.render_clipboard_monitor(cx),
                 self.render_confirm(cx),
                 self.render_preference(cx),
                 self.render_max_height(cx),

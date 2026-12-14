@@ -3,9 +3,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{
-    ClipboardItem, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div, px,
-};
+use gpui_kit::{Context, Div, IntoElement as _, ParentElement as _, Styled as _, div, px};
 
 use super::{SettingsView, row};
 use crate::updates::UpdateState;
@@ -154,9 +152,7 @@ impl SettingsView {
                                 Kind::Primary,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    command.to_owned(),
-                                ));
+                                crate::clipboard::write_text(command.to_owned(), cx);
                                 this.tasks.update(cx, |tasks, cx| {
                                     tasks.tell(
                                         tr_format!(

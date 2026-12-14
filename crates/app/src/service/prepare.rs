@@ -506,7 +506,7 @@ fn default_preference(probe: &Probe) -> Preference {
 }
 
 /// 只接受本次探测提供的画质与所属音轨。未指定画质时按探测的默认画质核对音频组。
-fn offered(probe: &Probe, preference: &Preference) -> bool {
+pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
     if preference.subtitles != Renditions::None {
         return false;
     }
@@ -806,12 +806,13 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
 }
 
 /// 内部建任务时的来源与隐私元数据。
-struct AddMeta {
-    auto_categorize: bool,
-    source_page: Option<Url>,
-    source_browser: Option<crate::BrowserKind>,
-    suggested_filename: Option<String>,
-    incognito: bool,
+pub(super) struct AddMeta {
+    pub auto_categorize: bool,
+    pub source_page: Option<Url>,
+    pub source_browser: Option<crate::BrowserKind>,
+    pub suggested_filename: Option<String>,
+    pub incognito: bool,
+    pub force_auto_number: bool,
 }
 
 impl Shared {
@@ -839,6 +840,7 @@ impl Shared {
                 source_browser: None,
                 suggested_filename: None,
                 incognito: false,
+                force_auto_number: false,
             },
         )
         .await
@@ -870,12 +872,13 @@ impl Shared {
                 source_browser: Some(submission.browser),
                 suggested_filename,
                 incognito: submission.incognito,
+                force_auto_number: false,
             },
         )
         .await
     }
 
-    async fn add_internal(
+    pub(super) async fn add_internal(
         self: &Arc<Self>,
         intake: Intake,
         created_at: i64,
@@ -892,6 +895,7 @@ impl Shared {
             source_browser,
             suggested_filename,
             incognito,
+            force_auto_number,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -989,6 +993,9 @@ impl Shared {
         }
         if let Some(name) = suggested_filename {
             lock(&self.ephemeral_filenames).insert(id, name);
+        }
+        if force_auto_number {
+            lock(&self.force_auto_number).insert(id);
         }
         match self.begin_flow(tx, applied, task, Entry::Fresh, true) {
             Ok(task) => Ok(task),
@@ -2420,8 +2427,16 @@ impl Shared {
     }
 
     /// 都定了：照 `draft` 取名、定任务目录，把任务定下并开始（或进入排队）；命中重名询问时返回 `Ok(Some(Asked))`。
-    async fn settle(self: &Arc<Self>, flow: &Flow, draft: Draft) -> Result<Option<Asked>, Stop> {
+    async fn settle(
+        self: &Arc<Self>,
+        flow: &Flow,
+        mut draft: Draft,
+    ) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
+        if lock(&self.force_auto_number).remove(&flow.id) {
+            draft.auto_number = true;
+            draft.overwrite = false;
+        }
         let original = draft.clone();
         let batch_rule = if self.get(flow.id).is_ok_and(|t| t.batch_id.is_some()) {
             self.batch_rule(flow.id).map_err(|e| Stop::of(&e))?

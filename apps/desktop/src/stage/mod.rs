@@ -36,7 +36,7 @@ use solen_app::{Kind, Offer, Seeding, Stage, Status};
 use solen_scene::Mode;
 
 pub use self::acts::{Act, Rank};
-use self::acts::{DISCARD, planned};
+use self::acts::{DISCARD, expired_acts, planned};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::files::FileLine;
@@ -73,6 +73,8 @@ pub struct Scene {
     pub duplicate: Option<solen_app::DuplicateOffer>,
     /// 完成页是否显示单文件哈希与核对区域
     pub show_checksum: bool,
+    /// 是否处于下载地址过期恢复态（稿 R2：渲染换源输入框与未确认差异警告框）
+    pub expired_recovery: bool,
     /// 操作一行，从左到右；主操作在最右
     pub acts: Vec<Act>,
 }
@@ -140,6 +142,7 @@ impl Scene {
             choosing: None,
             duplicate: None,
             show_checksum: false,
+            expired_recovery: false,
             acts: Vec::new(),
         }
     }
@@ -167,6 +170,8 @@ pub struct Around<'a> {
     pub queue_rank: Option<u32>,
     /// 完成后是否启用了校验
     pub checksum_enabled: bool,
+    /// 当前任务可重新解析的已装启用插件显示名（稿 R2 换源入口）
+    pub replaceable_plugin: Option<String>,
     /// 当前设置（用于按类型分目录计算默认保存位置）
     pub settings: Option<&'a solen_app::Settings>,
     /// 其他等待同一插件与相同账号目标的任务数（`Ask::AccountRequired` 舞台提示 `K`）
@@ -214,7 +219,11 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         Status::Done => done::scene(row, around),
     };
     if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) && offer(row).is_none() {
-        scene.acts = planned(row, around.plugin_installable);
+        scene.acts = if scene.expired_recovery {
+            expired_acts(row, around.replaceable_plugin.as_deref())
+        } else {
+            planned(row, around.plugin_installable)
+        };
     }
     if row.discarding {
         scene.readout.state = tr!("放弃中", "放棄中", "Discarding").into();
@@ -334,6 +343,7 @@ mod testing {
             max_concurrent: solen_app::Settings::default().max_concurrent,
             queue_rank: None,
             checksum_enabled: true,
+            replaceable_plugin: None,
             settings: None,
             other_waiting_for_account: 0,
         }

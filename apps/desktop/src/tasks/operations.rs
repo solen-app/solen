@@ -1166,4 +1166,137 @@ impl Tasks {
         cx.notify();
         saved
     }
+
+    /// 为过期或停着的任务核对并替换下载来源（[`solen_app::Handle::replace_source`]）。
+    pub fn replace_source(
+        &mut self,
+        id: TaskId,
+        input: solen_app::ReplaceInput,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<solen_app::ReplaceOutcome, String>>, String> {
+        if self.quitting() {
+            return Err(tr!(
+                "正在退出，无法换源",
+                "正在結束，無法換源",
+                "Cannot replace source while quitting"
+            )
+            .to_owned());
+        }
+        let Some(row) = self.row_mut(id) else {
+            return Err(tr!("找不到该任务", "找不到該任務", "Task not found").to_owned());
+        };
+        if !row.idle() {
+            return Err(tr!(
+                "任务正在处理中，请稍候",
+                "任務正在處理中，請稍候",
+                "Task is busy"
+            )
+            .to_owned());
+        }
+        row.replacing_source = true;
+        let handle = self.service.replace_source(id, input);
+        let (reply, rx) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let outcome = match handle.await {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(error)) => Err(refusal(error)),
+                Err(join) => Err(tr_format!(
+                    "核对新地址时出错：{join}",
+                    "核對新位址時出錯：{join}",
+                    "Could not verify the new link. {join}"
+                )),
+            };
+            let _gone = this.update(cx, |this, cx| {
+                if let Some(row) = this.row_mut(id) {
+                    row.replacing_source = false;
+                }
+                cx.notify();
+            });
+            let _unread = reply.send(outcome);
+        })
+        .detach();
+        cx.notify();
+        Ok(rx)
+    }
+
+    /// 换源核对未通过时选择「重新下载 · 另存」：保留原任务全部已下载数据，自动编号另存为新任务。
+    pub fn redownload_unconfirmed(
+        &mut self,
+        id: TaskId,
+        cx: &mut Context<Self>,
+    ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
+        if self.quitting() {
+            return Err(tr!(
+                "正在退出，无法新建任务",
+                "正在結束，無法新建任務",
+                "Cannot add tasks while quitting"
+            )
+            .to_owned());
+        }
+        let at = now_seconds()?;
+        let Some(row) = self.row_mut(id) else {
+            return Err(tr!("找不到该任务", "找不到該任務", "Task not found").to_owned());
+        };
+        if !row.idle() {
+            return Err(tr!(
+                "任务正在处理中，请稍候",
+                "任務正在處理中，請稍候",
+                "Task is busy"
+            )
+            .to_owned());
+        }
+        row.replacing_source = true;
+        let title = self.title(id);
+        let handle = self.service.redownload_unconfirmed(id, at);
+        let (reply, rx) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let result = match handle.await {
+                Ok(Ok(created)) => Ok(created.id),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "新建另存任务时出错：{join}",
+                    "新建另存任務時出錯：{join}",
+                    "Could not start redownload. {join}"
+                )),
+            };
+            let _gone = this.update(cx, |this, cx| {
+                if let Some(row) = this.row_mut(id) {
+                    row.replacing_source = false;
+                }
+                if let Err(ref reason) = result {
+                    this.add_notice(tr_format!(
+                        "「{title}」另存重新下载失败：{reason}",
+                        "「{title}」另存重新下載失敗：{reason}",
+                        "Could not redownload “{title}”. {reason}"
+                    ));
+                }
+                cx.notify();
+            });
+            let _unread = reply.send(result);
+        })
+        .detach();
+        cx.notify();
+        Ok(rx)
+    }
+
+    /// 清除未确认换源状态（对应「换一个地址」），原任务与已下数据不变。
+    pub fn dismiss_unconfirmed(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        match self.service.dismiss_unconfirmed(id) {
+            Ok(()) => {
+                if let Some(row) = self.row_mut(id) {
+                    row.unconfirmed_source = None;
+                }
+            }
+            Err(error) => {
+                let title = self.title(id);
+                self.add_notice(tr_format!(
+                    "重置「{title}」的换源状态失败：{}",
+                    "重設「{title}」的換源狀態失敗：{}",
+                    "Could not clear source state for “{title}”. {}",
+                    crate::i18n::error(&error)
+                ));
+            }
+        }
+        cx.notify();
+    }
 }

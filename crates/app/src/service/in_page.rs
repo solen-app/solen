@@ -577,6 +577,7 @@ impl Watch<'_> {
                 }
             }
             PageEvent::Stream(stream) => self.add(*stream),
+            PageEvent::Download(_) => {}
             PageEvent::Title(title) => {
                 let title = naming::clean_title(&title);
                 let fresh = !title.is_empty() && self.title.as_deref() != Some(title.as_str());
