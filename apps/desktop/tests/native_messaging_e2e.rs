@@ -7,6 +7,7 @@
 //! 3. 主程序桥接监听器在线时，经本机鉴权 IPC（Unix domain socket / Windows named pipe + CSPRNG 令牌）完成
 //!    `hello` / `get_rules` / `download` 往返，stdin EOF 后优雅退出码 0。
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,8 +24,13 @@ fn temp_env_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 按当前平台构造隔离环境与对应的 `<data_dir>/browser-bridge.json` 路径，避免触碰本机真实数据目录。
-fn isolated_env(root: &Path) -> (Vec<(&'static str, PathBuf)>, PathBuf) {
+/// 按当前平台构造隔离运行环境（可执行文件路径、环境变量、对应的 `<data_dir>/browser-bridge.json` 路径），
+/// 避免触碰本机真实数据目录。
+///
+/// Windows 上 `dirs::data_local_dir()` 读取 Win32 Known Folder（不随 `LOCALAPPDATA` 环境变量变化），
+/// 因此在临时目录放置 `solen.exe` 与同级 `data/` 目录，直接按 Windows 便携数据目录规则隔离并同步验证便携路径。
+fn isolated_env(root: &Path) -> (PathBuf, Vec<(&'static str, OsString)>, PathBuf) {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_solen"));
     #[cfg(target_os = "macos")]
     {
         let home = root.join("home");
@@ -34,7 +40,7 @@ fn isolated_env(root: &Path) -> (Vec<(&'static str, PathBuf)>, PathBuf) {
             .join("Application Support")
             .join("solen")
             .join("browser-bridge.json");
-        (vec![("HOME", home)], bridge)
+        (bin, vec![("HOME", home.into_os_string())], bridge)
     }
     #[cfg(target_os = "linux")]
     {
@@ -43,16 +49,36 @@ fn isolated_env(root: &Path) -> (Vec<(&'static str, PathBuf)>, PathBuf) {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&xdg).unwrap();
         let bridge = xdg.join("solen").join("browser-bridge.json");
-        (vec![("HOME", home), ("XDG_DATA_HOME", xdg)], bridge)
+        (
+            bin,
+            vec![
+                ("HOME", home.into_os_string()),
+                ("XDG_DATA_HOME", xdg.into_os_string()),
+            ],
+            bridge,
+        )
     }
     #[cfg(target_os = "windows")]
     {
-        let local = root.join("local");
-        let roaming = root.join("roaming");
-        std::fs::create_dir_all(&local).unwrap();
-        std::fs::create_dir_all(&roaming).unwrap();
-        let bridge = local.join("solen").join("browser-bridge.json");
-        (vec![("LOCALAPPDATA", local), ("APPDATA", roaming)], bridge)
+        let app_dir = root.join("app");
+        let data_dir = app_dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let portable_exe = app_dir.join("solen.exe");
+        if std::fs::hard_link(&bin, &portable_exe).is_err() {
+            std::fs::copy(&bin, &portable_exe).unwrap();
+        }
+        let mut envs = Vec::new();
+        if let Some(bin_dir) = bin.parent() {
+            let mut paths = vec![bin_dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                envs.push(("PATH", joined));
+            }
+        }
+        let bridge = data_dir.join("browser-bridge.json");
+        (portable_exe, envs, bridge)
     }
 }
 
@@ -77,10 +103,9 @@ fn read_frame(r: &mut impl Read) -> Value {
 #[test]
 fn chromium_invocation_offline_reports_not_running_without_stdout_noise() {
     let root = temp_env_dir("chrome-offline");
-    let (envs, _bridge_file) = isolated_env(&root);
-    let bin = env!("CARGO_BIN_EXE_solen");
+    let (bin, envs, _bridge_file) = isolated_env(&root);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     cmd.arg(format!(
         "chrome-extension://{}/",
         solen_app::CHROMIUM_EXTENSION_ID
@@ -137,7 +162,7 @@ fn chromium_invocation_offline_reports_not_running_without_stdout_noise() {
 #[test]
 fn firefox_invocation_forwards_requests_through_authenticated_bridge() {
     let root = temp_env_dir("firefox-online");
-    let (envs, bridge_file) = isolated_env(&root);
+    let (bin, envs, bridge_file) = isolated_env(&root);
     let (mut rx, listener) = solen_instance::listen_bridge(&bridge_file).unwrap();
 
     // 模拟运行中的 Solen 主实例处理 2 条桥接请求
@@ -179,9 +204,8 @@ fn firefox_invocation_forwards_requests_through_authenticated_bridge() {
         });
     });
 
-    let bin = env!("CARGO_BIN_EXE_solen");
     let manifest_arg = root.join("org.solenapp.solen.json");
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     cmd.arg(&manifest_arg)
         .arg(solen_app::FIREFOX_EXTENSION_ID)
         .stdin(Stdio::piped())
