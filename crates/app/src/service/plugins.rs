@@ -2648,6 +2648,9 @@ impl Handle {
             Ok(())
         })?;
         if !enabled {
+            let _ = self
+                .shared
+                .mark_plugin_preview_batches_for_reprobe(id, None, false);
             let shared = self.shared.clone();
             let plugin_id = id.to_owned();
             let _entered = self.runtime().enter();
@@ -2656,8 +2659,8 @@ impl Handle {
                 if let Some(runner) = old_runner {
                     runner.stop_workers().await;
                 }
+                shared.restore_batch_probers();
             });
-            self.shared.refresh_plugin_preview_batches(id, None, false);
         } else {
             self.shared.retire_runner(old_runner);
             self.shared.refresh_plugin_preview_batches(id, None, true);
@@ -2707,7 +2710,9 @@ impl Handle {
         };
         self.shared
             .fail_account_waiting_tasks_for_uninstalled_plugin(id);
-        self.shared.refresh_plugin_preview_batches(id, None, false);
+        let _ = self
+            .shared
+            .mark_plugin_preview_batches_for_reprobe(id, None, false);
         for other in other_changed {
             if other != id {
                 self.shared.plugin_changed(&other);
@@ -2726,6 +2731,7 @@ impl Handle {
                 drop(runner);
             }
             shared.plugins.home.remove(&id).await;
+            shared.restore_batch_probers();
             let _ = done_tx.send(true);
         });
         Ok(())

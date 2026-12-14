@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use crate::batch::{
     Batch, BatchDuplicate, BatchId, BatchItem, BatchItemId, BatchItemOverride, BatchMediaKind,
     BatchPhase, BatchPreferences, BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule,
-    MergedBasis, reconcile_preview_batch,
+    MergedBasis,
 };
 use crate::web::Preference as WebPreference;
 use crate::{Error, Task, TaskId};
@@ -657,6 +657,9 @@ pub(crate) fn reconcile_previews_referencing_task(
     deleted_id: TaskId,
     remaining_tasks: &[Task],
     discarding: &HashSet<TaskId>,
+    ephemeral_item_headers: &std::collections::HashMap<BatchItemId, Vec<(String, String)>>,
+    ephemeral_task_headers: &std::collections::HashMap<TaskId, Vec<(String, String)>>,
+    scope_for: impl Fn(&Batch) -> std::collections::HashMap<BatchItemId, Option<String>>,
 ) -> Result<Vec<Batch>, Error> {
     let all = list_batches(tx)?;
     let mut updated = Vec::new();
@@ -674,8 +677,16 @@ pub(crate) fn reconcile_previews_referencing_task(
         if !references_deleted {
             continue;
         }
-        let removed = reconcile_preview_batch(&mut batch, remaining_tasks, discarding);
-        save_reconciled_preview(tx, &batch, &removed)?;
+        let scopes = scope_for(&batch);
+        let outcome = crate::batch::reconcile_preview_batch_with_ephemeral(
+            &mut batch,
+            remaining_tasks,
+            discarding,
+            ephemeral_item_headers,
+            ephemeral_task_headers,
+            &scopes,
+        );
+        save_reconciled_preview(tx, &batch, &outcome.removed_ids)?;
         updated.push(batch);
     }
     Ok(updated)

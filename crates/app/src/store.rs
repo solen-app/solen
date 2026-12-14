@@ -920,7 +920,7 @@ fn add_torrent_proxy(tx: &Transaction<'_>) -> Result<(), Error> {
 ///   `cloud-quota`、`cloud-failed`、`cloud-api`、`integrity`。其余约束不变。
 /// - 云离线任务的文件（`cloud_file`，见 [`crate::CloudFile`]）：按任务与序号（列出时的次序，从 0 起），路径不重复；
 ///   下完（`done`）的一定已取回到输出位置（`fetched`）。不用外键：迁移在事务里跑，关不了外键检查，之后重建任务表时
-///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete_with_batch_cleanup`] 一起删。
+///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete_with_batch_cleanup_with`] 一起删。
 /// - 网盘账号（`cloud_account`，见 [`solen_cloud::pikpak::Account`]）：每个网盘至多一个。
 fn rebuild_with_cloud(tx: &Transaction<'_>) -> Result<(), Error> {
     let counter = task_counter(tx)?;
@@ -3157,10 +3157,27 @@ pub fn delete(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
 }
 
 /// 删除任务并同步清理批次条目关联：若所属已开始批次变为空壳则删除并返回 `removed_batch`，若仍存活或有预览批次引用该任务则一并更新并返回 `changed_batches`。
+#[cfg(test)]
 pub(crate) fn delete_with_batch_cleanup(
     tx: &Transaction<'_>,
     id: TaskId,
     discarding: &std::collections::HashSet<TaskId>,
+) -> Result<TaskDeleteBatchEffects, Error> {
+    let empty_items = std::collections::HashMap::new();
+    let empty_tasks = std::collections::HashMap::new();
+    delete_with_batch_cleanup_with(tx, id, discarding, &empty_items, &empty_tasks, |_| {
+        std::collections::HashMap::new()
+    })
+}
+
+/// 带仅内存私密头与条目级插件账号作用域的删任务批次联动清理。
+pub(crate) fn delete_with_batch_cleanup_with(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    discarding: &std::collections::HashSet<TaskId>,
+    ephemeral_item_headers: &std::collections::HashMap<crate::BatchItemId, Vec<(String, String)>>,
+    ephemeral_task_headers: &std::collections::HashMap<TaskId, Vec<(String, String)>>,
+    scope_for: impl Fn(&crate::Batch) -> std::collections::HashMap<crate::BatchItemId, Option<String>>,
 ) -> Result<TaskDeleteBatchEffects, Error> {
     let parent_batch = crate::batch_store::detach_task_from_batch_items(tx, id)?;
     tx.execute("DELETE FROM cloud_file WHERE task_id = ?1", [id.0])?;
@@ -3187,6 +3204,9 @@ pub(crate) fn delete_with_batch_cleanup(
         id,
         &remaining_tasks,
         discarding,
+        ephemeral_item_headers,
+        ephemeral_task_headers,
+        scope_for,
     )?;
     changed_batches.extend(reconciled_previews);
     Ok(TaskDeleteBatchEffects {

@@ -386,7 +386,10 @@ impl Shared {
     }
 
     /// 计算预览批次中归属来源插件认领条目的条目级认证作用域表（外链与非插件批次不入表，防止误跳过其他插件已有任务）。
-    fn batch_item_account_scopes(&self, batch: &Batch) -> HashMap<BatchItemId, Option<String>> {
+    pub(super) fn batch_item_account_scopes(
+        &self,
+        batch: &Batch,
+    ) -> HashMap<BatchItemId, Option<String>> {
         let BatchSource::Plugin {
             plugin_id,
             account_id,
@@ -543,147 +546,157 @@ impl Shared {
         account_id: Option<&str>,
         only_attention: bool,
     ) {
-        let to_reprobe: Vec<BatchId> = {
-            let mut store = lock(&self.store);
-            if self.closed.load(Ordering::Relaxed) {
-                return;
+        let to_reprobe =
+            self.mark_plugin_preview_batches_for_reprobe(plugin_id, account_id, only_attention);
+        for id in to_reprobe {
+            self.spawn_batch_prober(id);
+        }
+    }
+
+    /// 仅将受影响的 `Previewing` 批次条目置为 `Probing` 并取消旧 prober（不立即启动新探测），
+    /// 供停用/卸载插件在同步阶段立即标脏，待后台 `stop_plugin_activity` / `stop_workers` / `home.remove` 完成后由 `restore_batch_probers` 统一拉起。
+    pub(super) fn mark_plugin_preview_batches_for_reprobe(
+        &self,
+        plugin_id: &str,
+        account_id: Option<&str>,
+        only_attention: bool,
+    ) -> Vec<BatchId> {
+        let mut store = lock(&self.store);
+        if self.closed.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Ok(tx) = store.transaction() else {
+            return Vec::new();
+        };
+        let Ok(applied) = self.apply_unsaved(&tx) else {
+            return Vec::new();
+        };
+        let Ok(all_batches) = batch_store::list_batches(&tx) else {
+            return Vec::new();
+        };
+        let mut changed_batches: Vec<Batch> = Vec::new();
+        for mut batch in all_batches {
+            if batch.phase != BatchPhase::Previewing {
+                continue;
             }
-            let Ok(tx) = store.transaction() else {
-                return;
+            let matches_source = match &batch.source {
+                BatchSource::Plugin {
+                    plugin_id: src_pid,
+                    account_id: src_acc,
+                    ..
+                } if src_pid == plugin_id => match account_id {
+                    Some(acc) => src_acc.as_deref() == Some(acc),
+                    None => true,
+                },
+                _ => false,
             };
-            let Ok(applied) = self.apply_unsaved(&tx) else {
-                return;
-            };
-            let Ok(all_batches) = batch_store::list_batches(&tx) else {
-                return;
-            };
-            let mut changed_batches: Vec<Batch> = Vec::new();
-            for mut batch in all_batches {
-                if batch.phase != BatchPhase::Previewing {
+            let has_matching_attention = only_attention
+                && batch.items.iter().any(|item| match &item.probe_state {
+                    BatchProbeState::NeedsAttention {
+                        attention:
+                            BatchAttention::LoginRequired {
+                                plugin_id: Some(p), ..
+                            },
+                    } if p == plugin_id => match (&batch.source, account_id) {
+                        (
+                            BatchSource::Plugin {
+                                plugin_id: src_pid,
+                                account_id: Some(bound),
+                                ..
+                            },
+                            Some(acc),
+                        ) if src_pid == plugin_id => bound == acc,
+                        _ => true,
+                    },
+                    BatchProbeState::NeedsAttention {
+                        attention: BatchAttention::PluginMissing { plugin_id: p, .. },
+                    } if p == plugin_id && account_id.is_none() => true,
+                    BatchProbeState::NeedsAttention { .. }
+                        if matches_source && account_id.is_none() =>
+                    {
+                        true
+                    }
+                    _ => false,
+                });
+            if !matches_source && !has_matching_attention {
+                continue;
+            }
+            let mut touched = false;
+            for item in &mut batch.items {
+                if item.url.is_none() {
                     continue;
                 }
-                let matches_source = match &batch.source {
-                    BatchSource::Plugin {
-                        plugin_id: src_pid,
-                        account_id: src_acc,
-                        ..
-                    } if src_pid == plugin_id => match account_id {
-                        Some(acc) => src_acc.as_deref() == Some(acc),
-                        None => true,
-                    },
-                    _ => false,
-                };
-                let has_matching_attention = only_attention
-                    && batch.items.iter().any(|item| match &item.probe_state {
+                let unusable_recoverable = matches!(
+                    &item.probe_state,
+                    BatchProbeState::Unusable {
+                        reason: BatchUnusable::DeadLink { .. }
+                    }
+                ) && matches_source
+                    && account_id.is_none()
+                    && only_attention;
+                if matches!(item.probe_state, BatchProbeState::Unusable { .. })
+                    && !unusable_recoverable
+                {
+                    continue;
+                }
+                let should_reset = if only_attention {
+                    match &item.probe_state {
                         BatchProbeState::NeedsAttention {
                             attention:
                                 BatchAttention::LoginRequired {
                                     plugin_id: Some(p), ..
                                 },
-                        } if p == plugin_id => match (&batch.source, account_id) {
-                            (
-                                BatchSource::Plugin {
-                                    plugin_id: src_pid,
-                                    account_id: Some(bound),
-                                    ..
-                                },
-                                Some(acc),
-                            ) if src_pid == plugin_id => bound == acc,
-                            _ => true,
-                        },
+                        } => p == plugin_id,
                         BatchProbeState::NeedsAttention {
                             attention: BatchAttention::PluginMissing { plugin_id: p, .. },
-                        } if p == plugin_id && account_id.is_none() => true,
+                        } => p == plugin_id && account_id.is_none(),
                         BatchProbeState::NeedsAttention { .. }
                             if matches_source && account_id.is_none() =>
                         {
                             true
                         }
+                        BatchProbeState::Ready
+                            if matches_source
+                                && account_id.is_none()
+                                && item.media_kind == BatchMediaKind::WebPage =>
+                        {
+                            true
+                        }
+                        _ if unusable_recoverable => true,
                         _ => false,
-                    });
-                if !matches_source && !has_matching_attention {
-                    continue;
-                }
-                let mut touched = false;
-                for item in &mut batch.items {
-                    if item.url.is_none() {
-                        continue;
                     }
-                    let unusable_recoverable = matches!(
-                        &item.probe_state,
-                        BatchProbeState::Unusable {
-                            reason: BatchUnusable::DeadLink { .. }
-                        }
-                    ) && matches_source
-                        && account_id.is_none()
-                        && only_attention;
-                    if matches!(item.probe_state, BatchProbeState::Unusable { .. })
-                        && !unusable_recoverable
-                    {
-                        continue;
+                } else {
+                    true
+                };
+                if should_reset {
+                    if unusable_recoverable && !item.user_toggled {
+                        item.checked = true;
                     }
-                    let should_reset = if only_attention {
-                        match &item.probe_state {
-                            BatchProbeState::NeedsAttention {
-                                attention:
-                                    BatchAttention::LoginRequired {
-                                        plugin_id: Some(p), ..
-                                    },
-                            } => p == plugin_id,
-                            BatchProbeState::NeedsAttention {
-                                attention: BatchAttention::PluginMissing { plugin_id: p, .. },
-                            } => p == plugin_id && account_id.is_none(),
-                            BatchProbeState::NeedsAttention { .. }
-                                if matches_source && account_id.is_none() =>
-                            {
-                                true
-                            }
-                            BatchProbeState::Ready
-                                if matches_source
-                                    && account_id.is_none()
-                                    && item.media_kind == BatchMediaKind::WebPage =>
-                            {
-                                true
-                            }
-                            _ if unusable_recoverable => true,
-                            _ => false,
-                        }
-                    } else {
-                        true
-                    };
-                    if should_reset {
-                        if unusable_recoverable && !item.user_toggled {
-                            item.checked = true;
-                        }
-                        item.probe_state = BatchProbeState::Probing;
-                        touched = true;
-                    }
-                }
-                if touched {
-                    self.cancel_batch_prober(batch.id);
-                    if batch_store::save_reconciled_preview(&tx, &batch, &[]).is_ok() {
-                        changed_batches.push(batch);
-                    }
+                    item.probe_state = BatchProbeState::Probing;
+                    touched = true;
                 }
             }
-            if changed_batches.is_empty() {
-                return;
+            if touched {
+                self.cancel_batch_prober(batch.id);
+                if batch_store::save_reconciled_preview(&tx, &batch, &[]).is_ok() {
+                    changed_batches.push(batch);
+                }
             }
-            if self.commit(tx, applied).is_err() {
-                return;
-            }
-            let mut ids = Vec::with_capacity(changed_batches.len());
-            for batch in changed_batches {
-                ids.push(batch.id);
-                self.events.send(Event::BatchChanged {
-                    batch: Box::new(batch),
-                });
-            }
-            ids
-        };
-        for id in to_reprobe {
-            self.spawn_batch_prober(id);
         }
+        if changed_batches.is_empty() {
+            return Vec::new();
+        }
+        if self.commit(tx, applied).is_err() {
+            return Vec::new();
+        }
+        let mut ids = Vec::with_capacity(changed_batches.len());
+        for batch in changed_batches {
+            ids.push(batch.id);
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch),
+            });
+        }
+        ids
     }
 
     pub(super) fn create_batch(self: &Arc<Self>, draft: BatchDraft) -> Result<Batch, Error> {
