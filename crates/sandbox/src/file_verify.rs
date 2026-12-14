@@ -585,4 +585,112 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_reparse_point_without_following() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use std::ptr;
+
+        const FILE_SHARE_READ_WRITE_DEL: u32 = 0x0000_0007;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn DeviceIoControl(
+                device: *mut core::ffi::c_void,
+                io_control_code: u32,
+                in_buffer: *const core::ffi::c_void,
+                in_buffer_size: u32,
+                out_buffer: *mut core::ffi::c_void,
+                out_buffer_size: u32,
+                bytes_returned: *mut u32,
+                overlapped: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+
+        let dir = temp_dir("win-reparse");
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("secret.bin"), b"SECRET").unwrap();
+
+        // 在任意普通非管理员 Windows 上用无特权 IO_REPARSE_TAG_MOUNT_POINT 构造真实 NTFS 重解析点，
+        // 核验 open_verified_regular_file / canonicalize_existing_dir_no_reparse / verify_no_reparse_under 均准确识别并拒绝。
+        let junction = dir.join("junc");
+        std::fs::create_dir_all(&junction).unwrap();
+        let abs_victim = std::fs::canonicalize(&victim).unwrap();
+        let victim_str = abs_victim.to_string_lossy();
+        let clean_victim = victim_str.strip_prefix(r"\\?\").unwrap_or(&victim_str);
+        let subst_str = format!(r"\??\{clean_victim}");
+        let mut subst_u16: Vec<u16> = OsStr::new(&subst_str).encode_wide().collect();
+        subst_u16.push(0);
+        let mut print_u16: Vec<u16> = OsStr::new(clean_victim).encode_wide().collect();
+        print_u16.push(0);
+
+        let subst_bytes = (subst_u16.len() - 1) * 2;
+        let print_bytes = (print_u16.len() - 1) * 2;
+        let path_buf_len = subst_u16.len() * 2 + print_u16.len() * 2;
+        let data_len = 8 + path_buf_len;
+        let mut rdb: Vec<u8> = Vec::with_capacity(8 + data_len);
+        rdb.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        rdb.extend_from_slice(&(data_len as u16).to_le_bytes());
+        rdb.extend_from_slice(&0u16.to_le_bytes());
+        rdb.extend_from_slice(&0u16.to_le_bytes());
+        rdb.extend_from_slice(&(subst_bytes as u16).to_le_bytes());
+        rdb.extend_from_slice(&((subst_bytes + 2) as u16).to_le_bytes());
+        rdb.extend_from_slice(&(print_bytes as u16).to_le_bytes());
+        for u in &subst_u16 {
+            rdb.extend_from_slice(&u.to_le_bytes());
+        }
+        for u in &print_u16 {
+            rdb.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let handle_file = OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ_WRITE_DEL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&junction)
+            .unwrap();
+        let mut returned: u32 = 0;
+        let raw_h = handle_file.as_raw_handle();
+        // SAFETY: `raw_h` 为独占刚打开的测试重解析点目录句柄，`rdb` 构造完整合法的 `REPARSE_DATA_BUFFER`。
+        let ok = unsafe {
+            DeviceIoControl(
+                raw_h,
+                FSCTL_SET_REPARSE_POINT,
+                rdb.as_ptr().cast(),
+                rdb.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "设置测试 NTFS Junction 失败：{}",
+            io::Error::last_os_error()
+        );
+        drop(handle_file);
+
+        let err = open_verified_regular_file(&junction).unwrap_err();
+        let problem = err
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<VerifiedFileProblem>());
+        assert_eq!(problem, Some(&VerifiedFileProblem::SymlinkOrReparsePoint));
+        assert!(canonicalize_existing_dir_no_reparse(&junction).is_err());
+        assert!(verify_no_reparse_under(&dir, &junction.join("secret.bin")).is_err());
+        assert!(verify_dir_tree_no_reparse(&dir).is_err());
+
+        let _ = std::fs::remove_dir(&junction);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

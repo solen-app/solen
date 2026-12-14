@@ -1458,7 +1458,11 @@ def on_download(_ctx, req):
     if target.exists() or target.is_symlink():
         target.unlink()
     if mode == "symlink":
-        os.symlink(OUTSIDE, target)
+        try:
+            os.symlink(OUTSIDE, target)
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            fail("other", f"SYMLINK_BLOCKED_BY_SANDBOX:{{winerr}}:{{exc}}")
         return {{}}
     if mode == "hardlink":
         twin = dest_dir / "twin.keep"
@@ -1624,6 +1628,16 @@ if __name__ == "__main__":
             .unwrap()
             .id;
         match rt.block_on(wait_task_terminal(&service, &mut events, tid)) {
+            Status::Failed(f) if evil == "symlink" && cfg!(windows) => {
+                // Windows 在未开启开发者模式下，受限令牌会剥离 SeCreateSymbolicLinkPrivilege 直接内核拦截 os.symlink（WinError 1314）；
+                // 若环境允许无特权创建 symlink，则继续流至宿主 verified/ 句柄核验并返回 FailureKind::Integrity。
+                let kernel_blocked = f.kind == FailureKind::WebExtract
+                    && f.message.contains("SYMLINK_BLOCKED_BY_SANDBOX:");
+                assert!(
+                    f.kind == FailureKind::Integrity || kernel_blocked,
+                    "Windows 下 symlink 必须被沙盒内核剥权拦截或被宿主 verified/ 句柄核验拦截，实际：{f:?}"
+                );
+            }
             Status::Failed(f) => assert_eq!(
                 f.kind,
                 FailureKind::Integrity,
