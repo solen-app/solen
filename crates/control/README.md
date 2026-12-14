@@ -40,7 +40,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
-| `plugins.list` | | `{ plugins, sites }` |
+| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries` 及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
 | `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
 | `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
 | `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
@@ -58,6 +58,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugins.options` | `id`，`key` | `{ options }`：`choice` 设置项的可选项 |
 | `plugins.setSetting` | `id`，`key`，`value` | |
 | `plugins.setSite` | `host`，`plugin` | |
+| `plugins.setDefaultAccount` | `id`，`accountId` | 将已登录账号设为该插件的默认账号（仅作用于此后新打开的 `browse` 与新建未绑定任务） |
+| `plugins.logout` | `id`，`accountId` | 退出登录并清除该账号的本地会话目录（正在使用该账号的任务停入 `account-required` 并清零未核验暂存进度） |
 | `browser.status` | | `{ minExtensionVersion, browsers }`：已安装浏览器的 Native Messaging 注册与扩展连接状态 |
 | `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, browsers }` |
 | `batches.list` | | `{ batches }`：全部批次（预览中与已开始） |
@@ -75,7 +77,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
 - `settings.get` / `settings.set` 同时包含队列、文件、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）。
-- 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）、`renamedFrom`（自动编号避开重名时的原文件名或 `null`）与 `batchId`（所属批次编号或 `null`）。
+- 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）、`pluginAccount`（绑定的插件账号编号或 `null`）、`webSavedBytes`（网页任务低频持久化已下字节数）及 `batchId`（所属批次编号或 `null`）。
 - `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 保持逐行直接新建单任务；`batches.paste` 在拆出 2 条及以上有效链接时先进入批量预览（夹杂的无效行以「无法下载」留在预览列表中）。
 - 批次对象 `batch` 包含 `id`、`title`、`source`（`kind: "paste" \| "text-file" \| "torrents" \| "plugin" \| "extension"`）、`phase`（`"previewing"` 或 `"active"`）、`originalCount`、`mergedDuplicateCount`、`showsVideoPreferences`、`previewFirstFileName`、`createdAt`、`startedAt`、`preferences` 与 `items`。每个条目 `items[]` 包含 `id`、`ordinal`、`title`、`rawText`、`mergedLines`、`mergedBasis`、`url`、`headers`、`checked`、`canCheck`、`mediaKind`（`"unknown" \| "file" \| "hls" \| "dash" \| "web-video" \| "web-page" \| "torrent" \| "cloud"`）、`probeState`（`state` 为 `"probing"`、`"ready"`、`"needs-attention"` 或 `"unusable"`）、`meta`（含 `exactSize`、`duration` 毫秒、`selectedVideoKey`、`hasVideo`、`contentId` 等 camelCase 字段）、`duplicate`（`kind` 为 `"none"`、`"existing-task"` 或 `"suspected"`）、`overrides`（`maxHeight` 为 `"inherit"`、`null` 或正整数，另有 `audioOnly`、`customName`）、`hasOverrides` 与 `taskId`（开始下载后指向对应的子任务编号）。找不到批次时与找不到任务共用错误码 `4`（`"not-found"`，`parameters` 携带 `batch`）。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
@@ -101,6 +103,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
 | `page`（其余） | 在应用的网页中操作，不用回答 |
 | `duplicate` | `{ kind: "duplicate", mode: "auto-number" \| "overwrite" \| "rename", name? }`（`offer` 含 `folder`、`name`、`suggested`、`canOverwrite`；`mode: "rename"` 时 `name` 必填） |
+| `account-required` | 在桌面应用的插件原生登录界面完成授权，不经 `tasks.choose` 提交认证输入（`offer` 仅含非敏感插件与等待目标摘要 `{ plugin, name, name_i18n, version, reason, target, message, notice }`，不广播 `login` 交互视图或二维码原文） |
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 

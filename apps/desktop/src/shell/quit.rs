@@ -271,8 +271,16 @@ impl Shell {
         }
     }
 
-    /// 窗口没了：还在问的算取消。
+    /// 窗口没了：还在问的算取消；若舞台上有活跃登录流则通知服务释放。
     pub(super) fn released(&mut self, cx: &mut gpui_kit::App) {
+        if let Some(prev) = self.stage_login.take() {
+            drop(
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .cancel_plugin_login(&prev.plugin_id, Some(&prev.flow_id)),
+            );
+        }
         if self.question.take().is_some() {
             self.tasks.update(cx, |tasks, _| tasks.stay());
         }

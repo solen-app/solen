@@ -151,9 +151,26 @@ impl Shared {
         }
         for change in changes {
             match change {
-                Setting::Proxy(_) => self.proxy_changed.notify_one(),
+                Setting::Proxy(ref proxy) => {
+                    self.proxy_changed.notify_one();
+                    for (plugin_id, runner) in self.plugins.active_runners() {
+                        if runner.is_multiplex() {
+                            let probe = self.plugins.probe_url_for_proxy(&plugin_id);
+                            if let Ok(resolved) = super::resolve::proxy_url_for(proxy, &probe) {
+                                self.runtime.spawn(async move {
+                                    runner
+                                        .update_control(Some(resolved.as_ref()), None, None)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                }
                 Setting::Seeding(seeding) => {
                     self.seeding.send_replace(seeding);
+                }
+                Setting::Language(language) => {
+                    self.language.send_replace(language);
                 }
                 Setting::UploadLimit(limit) => self.bt.set_upload_limit(limit),
                 Setting::TorrentProxy(proxy) => {
@@ -180,7 +197,6 @@ impl Shared {
                 // 用到时读存储里的，或在上面生效了
                 Setting::Folder(_)
                 | Setting::Theme(_)
-                | Setting::Language(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebPreference(_)
                 | Setting::MaxHeight(_)

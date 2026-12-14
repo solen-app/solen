@@ -5,8 +5,8 @@ use solen_app::{Action, Ask, Offer, PageAsk, Status};
 use solen_scene::Mode;
 
 use super::{
-    Act, Around, Big, DISCARD, Pick, Picks, Rank, Readout, Scene, choose_files, choose_quality,
-    choose_stream, components, confirm, duplicate, page, steps,
+    Act, Around, Big, DISCARD, Pick, Picks, Rank, Readout, Scene, account_required, choose_files,
+    choose_quality, choose_stream, components, confirm, duplicate, page, steps,
 };
 use crate::tasks::Row;
 use crate::{format, theme};
@@ -88,6 +88,7 @@ pub(super) fn scene(row: &Row, offer: &Offer, picks: &Picks, around: &Around<'_>
         Offer::Confirm(recognized) => confirm::scene(row, recognized, picks, around),
         Offer::Components(offer) => components::scene(row, offer),
         Offer::Duplicate(offer) => duplicate::scene(row, offer),
+        Offer::AccountRequired(offer) => account_required::scene(row, offer, around),
         Offer::Page(_) | Offer::Browsing(_) => page::folded(row, offer),
     }
 }
@@ -104,6 +105,7 @@ pub(super) fn stale(row: &Row) -> Scene {
         Ask::Confirm => tr!("开始前确认", "開始前確認", "Confirm before starting"),
         Ask::Components => tr!("安装插件", "安裝外掛", "Install plugin"),
         Ask::Duplicate => tr!("重名处理", "重名處理", "File exists"),
+        Ask::AccountRequired => tr!("需要登录", "需要登入", "Sign-in required"),
         Ask::Page(PageAsk::Challenge) => tr!("人机验证", "人機驗證", "Verification"),
         Ask::Page(PageAsk::Login) => tr!("登录网站", "登入網站", "Sign in to site"),
         Ask::Page(PageAsk::Play) => tr!("播放视频", "播放影片", "Play video"),

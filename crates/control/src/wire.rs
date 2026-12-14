@@ -93,6 +93,8 @@ pub fn task(task: &Task) -> Value {
         "speedLimit": task.speed_limit,
         "overwrite": task.overwrite,
         "renamedFrom": task.renamed_from,
+        "pluginAccount": task.plugin_account,
+        "webSavedBytes": task.web_saved_bytes,
         "checksums": {
             "sha256": task.checksums.sha256,
             "md5": task.checksums.md5,
@@ -262,6 +264,33 @@ fn offer(offer: &Offer) -> Value {
             "suggested": offer.suggested,
             "canOverwrite": offer.can_overwrite,
         }),
+        Offer::AccountRequired(offer) => {
+            let reason = match offer.reason {
+                solen_app::plugin::AccountReason::Missing => "missing",
+                solen_app::plugin::AccountReason::Expired => "expired",
+                solen_app::plugin::AccountReason::Forbidden => "forbidden",
+            };
+            let target = match &offer.target {
+                solen_app::AccountWaitTarget::AnyAccount => json!({ "kind": "any-account" }),
+                solen_app::AccountWaitTarget::Specific(account_id) => {
+                    json!({ "kind": "specific", "accountId": account_id })
+                }
+                solen_app::AccountWaitTarget::OtherAccount(rejected) => {
+                    json!({ "kind": "other-account", "rejected": rejected })
+                }
+            };
+            json!({
+                "kind": "account-required",
+                "plugin": offer.plugin,
+                "name": offer.name,
+                "name_i18n": offer.name_i18n,
+                "version": offer.version,
+                "reason": reason,
+                "target": target,
+                "message": offer.message,
+                "notice": offer.notice,
+            })
+        }
     }
 }
 
@@ -1196,10 +1225,41 @@ fn available_update(available: &Available) -> Value {
 }
 
 pub fn plugin_info(info: &PluginInfo) -> Value {
+    let ui_entries: Vec<Value> = info
+        .ui_entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "key": entry.key,
+                "op": match entry.op {
+                    solen_app::plugin::UiEntryOp::Browse => "browse",
+                },
+                "label": entry.label,
+                "label_i18n": entry.label_i18n,
+            })
+        })
+        .collect();
+    let accounts: Vec<Value> = info
+        .accounts
+        .iter()
+        .map(|acc| {
+            json!({
+                "accountId": acc.account_id,
+                "name": acc.name,
+                "handle": acc.handle,
+                "detail": acc.detail,
+                "detail_i18n": acc.detail_i18n,
+                "isDefault": acc.is_default,
+                "state": acc.state.code(),
+                "loggedInAt": acc.logged_in_at,
+            })
+        })
+        .collect();
     json!({
         "id": info.id,
         "name": info.name,
         "version": info.version,
+        "protocol": info.protocol,
         "name_i18n": info.name_i18n,
         "description": info.description,
         "description_i18n": info.description_i18n,
@@ -1212,6 +1272,8 @@ pub fn plugin_info(info: &PluginInfo) -> Value {
         "isolation": info.isolation.map(isolation),
         "ops": info.ops,
         "permissions": info.permissions,
+        "uiEntries": ui_entries,
+        "accounts": accounts,
         "settings": info.settings.iter().map(setting_value).collect::<Vec<_>>(),
         "update": info.update.as_ref().map(available_update),
     })

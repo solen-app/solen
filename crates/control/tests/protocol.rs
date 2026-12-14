@@ -1396,3 +1396,340 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
         }
     });
 }
+
+#[test]
+fn protocol_v2_accounts_and_account_required_confidentiality_over_ws() {
+    let dir =
+        std::env::temp_dir().join(format!("solen-control-v2-accounts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dist = workspace.join("third_party/runtime/dist");
+    let env_text = std::fs::read_to_string(dist.join("bundle.env")).unwrap();
+    let get = |key: &str| {
+        env_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap()
+            .to_owned()
+    };
+    let qjs = get("QUICKJS_FILE");
+    let bundle = solen_app::plugin::Bundle {
+        python: solen_app::plugin::Bundled {
+            id: get("PYTHON_ID"),
+            bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+            executable: get("PYTHON_EXECUTABLE"),
+        },
+        quickjs: solen_app::plugin::Bundled {
+            id: get("QUICKJS_ID"),
+            bytes: std::fs::read(dist.join(&qjs)).unwrap().into(),
+            executable: qjs,
+        },
+    };
+
+    let rt = Runtime::new().unwrap();
+    let media_addr = rt.block_on(async {
+        let router = axum::Router::new().route(
+            "/a.mp4",
+            axum::routing::get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "video/mp4")],
+                    b"ctrl-v2-mp4-data".to_vec(),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        addr
+    });
+
+    let pdir = dir.join("v2-plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "ctrl-v2",
+            "name": "控制协议二版样例",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "login", "logout", "browse"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["ctrlv2.test"] }],
+            "ui": {
+                "version": 1,
+                "entries": [{
+                    "key": "releases",
+                    "op": "browse",
+                    "label": "浏览资源",
+                    "label_i18n": { "en": "Browse assets" }
+                }]
+            },
+            "session": { "mode": "multiplex", "scope": "account" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("main.py"),
+        format!(
+            r#"from pathlib import Path
+from solen_plugin import Plugin, fail
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    acc = req.get("account_id")
+    if not acc:
+        fail("account_required", "请先登录账号", reason="missing")
+    return {{"media": {{"id": "m1", "title": f"Item-{{acc}}", "formats": [
+        {{"id": "f1", "url": "http://{media_addr}/a.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
+    ]}}}}
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    ev = req.get("event")
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "扫码或填码",
+            "blocks": [
+                {{"type": "qr", "payload": "https://auth.ctrlv2.test/qr/SECRET_QR_PAYLOAD_DO_NOT_BROADCAST", "expires_in": 60, "poll_ms": 5000}},
+                {{"type": "form", "fields": [
+                    {{"key": "uid", "type": "text", "label": "账号编号", "value": "", "required": True}},
+                    {{"key": "pw", "type": "password", "label": "口令", "required": True}},
+                ]}}
+            ],
+            "actions": [{{"id": "go", "label": "登录", "send": ["uid", "pw"]}}]
+        }}}}
+    if ev == "poll":
+        return {{"pending": True}}
+    if ev == "submit":
+        vals = req.get("values") or {{}}
+        uid = str(vals.get("uid") or "u1")
+        return {{"account": {{"id": uid, "name": f"User {{uid}}", "handle": f"@{{uid}}", "detail": "Pro"}}}}
+    return {{"cancelled": True}}
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+@plugin.on("browse")
+def on_browse(_ctx, _req):
+    return {{"cancelled": True}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        ),
+    )
+    .unwrap();
+
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig {
+            update_every: None,
+            ..solen_app::PluginConfig::official(dir.join("plugins"), Some(bundle))
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    let token = new_token().unwrap();
+    let options = Options {
+        port: 0,
+        token: token.clone(),
+        folder: dir.join("downloads"),
+        file: dir.join("control.json"),
+    };
+    let server =
+        Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+
+    rt.block_on(async {
+        let mut client = Client::connect(&format!("ws://127.0.0.1:{}/v1", server.port())).await;
+        client
+            .call("auth", json!({ "token": token }))
+            .await
+            .unwrap();
+
+        client
+            .call(
+                "plugins.install",
+                json!({
+                    "id": "ctrl-v2",
+                    "from": { "kind": "local", "dir": pdir },
+                }),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let listed = client.call("plugins.list", json!({})).await.unwrap();
+                if !listed["plugins"].as_array().unwrap().is_empty() {
+                    let st = &listed["plugins"][0]["state"];
+                    if st["kind"] == "ready" {
+                        assert_eq!(listed["plugins"][0]["protocol"], 2);
+                        assert_eq!(listed["plugins"][0]["uiEntries"][0]["key"], "releases");
+                        assert_eq!(listed["plugins"][0]["accounts"], json!([]));
+                        break;
+                    }
+                    assert!(
+                        st["kind"] == "installing" || st["kind"] == "updating",
+                        "插件安装失败：{listed}"
+                    );
+                }
+                client
+                    .until(|method, params| method == "plugin.changed" && params["id"] == "ctrl-v2")
+                    .await;
+            }
+        })
+        .await
+        .expect("等待插件安装超时");
+
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": "https://ctrlv2.test/item/1" }),
+            )
+            .await
+            .unwrap();
+        let tid = pasted["lines"][0]["id"].as_i64().unwrap();
+        let asked = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.until(|method, params| {
+                method == "task.stage"
+                    && params["id"] == tid
+                    && params["stage"]["kind"] == "asking"
+            }),
+        )
+        .await
+        .expect("等待 account-required stage 超时");
+        assert_eq!(asked["stage"]["offer"]["kind"], "account-required");
+        assert_eq!(asked["stage"]["offer"]["plugin"], "ctrl-v2");
+        assert_eq!(asked["stage"]["offer"]["reason"], "missing");
+
+        // 控制协议严禁接受鉴权提交（tasks.choose 必须拒绝）
+        assert!(
+            client
+                .call(
+                    "tasks.choose",
+                    json!({ "id": tid, "answer": { "kind": "account-required", "password": "secret" } }),
+                )
+                .await
+                .is_err()
+        );
+
+        // 宿主内部跑两次 login 登录 u1 与 u2，检查首个账号登录后任务自动继续完成，且控制协议通知绝不泄露二维码载荷与口令
+        for uid in ["u1", "u2"] {
+            let mut rx = service.open_plugin_login("ctrl-v2", true).unwrap();
+            let flow_id = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match &rx.borrow().phase {
+                        solen_app::PluginFlowPhase::Showing { view, .. } => {
+                            assert_eq!(view.rev, 1);
+                            break rx.borrow().flow_id.clone();
+                        }
+                        solen_app::PluginFlowPhase::Failed { message, .. } => {
+                            panic!("打开登录失败：{message}");
+                        }
+                        _ => {}
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("等待 open_plugin_login 首屏超时");
+            let mut values = std::collections::BTreeMap::new();
+            values.insert("uid".to_owned(), serde_json::json!(uid));
+            values.insert(
+                "pw".to_owned(),
+                serde_json::json!("SECRET_PW_DO_NOT_BROADCAST"),
+            );
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                service.submit_plugin_login("ctrl-v2", &flow_id, "go", values),
+            )
+            .await
+            .expect("等待 submit_plugin_login 超时")
+            .unwrap()
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if matches!(
+                        rx.borrow().phase,
+                        solen_app::PluginFlowPhase::LoginDone { .. }
+                    ) {
+                        break;
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("等待 LoginDone 超时");
+        }
+
+        let listed = client.call("plugins.list", json!({})).await.unwrap();
+        let accounts = listed["plugins"][0]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+
+        // 等待 u1 登录后自动唤醒的 tid 下载完成
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.until(|method, params| {
+                method == "task.ended" && params["id"] == tid && params["status"]["kind"] == "done"
+            }),
+        )
+        .await
+        .expect("等待 tid 自动恢复下载完成超时");
+        let serialized_notices = serde_json::to_string(&client.notices).unwrap();
+        assert!(!serialized_notices.contains("SECRET_QR_PAYLOAD_DO_NOT_BROADCAST"));
+        assert!(!serialized_notices.contains("SECRET_PW_DO_NOT_BROADCAST"));
+        assert!(!serde_json::to_string(&listed).unwrap().contains("SECRET_"));
+
+        client
+            .call(
+                "plugins.setDefaultAccount",
+                json!({ "id": "ctrl-v2", "accountId": "u1" }),
+            )
+            .await
+            .unwrap();
+        let after_def = client.call("plugins.list", json!({})).await.unwrap();
+        let u1 = after_def["plugins"][0]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["accountId"] == "u1")
+            .unwrap();
+        assert_eq!(u1["isDefault"], true);
+
+        client
+            .call(
+                "plugins.logout",
+                json!({ "id": "ctrl-v2", "accountId": "u1" }),
+            )
+            .await
+            .unwrap();
+        let after_logout = client.call("plugins.list", json!({})).await.unwrap();
+        let remaining = after_logout["plugins"][0]["accounts"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["accountId"], "u2");
+        assert_eq!(remaining[0]["isDefault"], true);
+    });
+
+    drop(server);
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

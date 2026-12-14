@@ -391,6 +391,8 @@ impl Plugins {
         rows: Vec<PluginRow>,
         sites: BTreeMap<String, String>,
         extra_repos: Vec<PluginRepoRow>,
+        initial_proxy: &Proxy,
+        initial_speed_limit: Option<u64>,
     ) -> Result<Plugins, Error> {
         let home = Home::with_compat(config.root, config.bundle, config.host_compat);
         let mut entries = BTreeMap::new();
@@ -409,9 +411,14 @@ impl Plugins {
                 .as_ref()
                 .map_or_else(|| row.id.clone(), |plugin| plugin.manifest.name.clone());
             let runner = match (&plugin, &row.installed) {
-                (Some(plugin), Some(slot)) if row.enabled => {
-                    runner_for(&home, plugin.clone(), &slot.dir, &row.settings)
-                }
+                (Some(plugin), Some(slot)) if row.enabled => runner_for(
+                    &home,
+                    plugin.clone(),
+                    &slot.dir,
+                    &row.settings,
+                    initial_proxy,
+                    initial_speed_limit,
+                ),
                 _ => None,
             };
             entries.insert(
@@ -515,6 +522,57 @@ impl Plugins {
     /// 当前宿主的插件兼容能力。
     pub(super) fn host_compat(&self) -> &HostCompat {
         self.home.compat()
+    }
+
+    /// 插件根目录管理器。
+    pub(super) fn home(&self) -> &Home {
+        &self.home
+    }
+
+    /// 所有当前启用且运行正常的插件 `(plugin_id, Runner)` 列表（供动态控制广播使用）。
+    pub(super) fn active_runners(&self) -> Vec<(String, Arc<Runner>)> {
+        let registry = lock(&self.registry);
+        registry
+            .entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.state, PluginState::Broken(_)))
+            .filter_map(|(id, entry)| Some((id.clone(), entry.runner.clone()?)))
+            .collect()
+    }
+
+    /// 插件 `id` 用于系统代理探测的基准网址：取首个非拒绝、非 `any_host` 认领规则中的基准主机，否则回退 `https://example.com/`。
+    pub(super) fn probe_url_for_proxy(&self, id: &str) -> Url {
+        let registry = lock(&self.registry);
+        if let Some(plugin) = registry.entries.get(id).and_then(|e| e.plugin.as_ref())
+            && let Some(url) = probe_url_of_rules(&plugin.rules)
+        {
+            return url;
+        }
+        Url::parse("https://example.com/").expect("固定合法地址")
+    }
+
+    /// 插件 `id` 的展示与安装来源摘要 `(name, name_i18n, version, source, commit)`。
+    pub(super) fn source_summary(
+        &self,
+        id: &str,
+    ) -> (
+        String,
+        solen_plugin::Translations,
+        Option<String>,
+        Option<PluginSource>,
+        Option<String>,
+    ) {
+        let registry = lock(&self.registry);
+        match registry.entries.get(id) {
+            Some(entry) => (
+                entry.name.clone(),
+                entry.name_i18n.clone(),
+                entry.installed().map(|s| s.version.clone()),
+                entry.row.as_ref().map(|r| r.source.clone()),
+                entry.row.as_ref().and_then(|r| r.commit.clone()),
+            ),
+            None => (id.to_owned(), Default::default(), None, None, None),
+        }
     }
 
     /// 返回指定仓库的索引拉取单飞锁。
@@ -640,15 +698,48 @@ impl Plugins {
     }
 }
 
+fn probe_url_of_rules(rules: &[ClaimRule]) -> Option<Url> {
+    for rule in rules {
+        if rule.refuse.is_some() || rule.any_host {
+            continue;
+        }
+        for host in &rule.hosts {
+            let domain = match host {
+                HostPattern::Exact(h) | HostPattern::Subdomains(h) => h.as_str(),
+            };
+            if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn initial_proxy_string(proxy: &Proxy, rules: &[ClaimRule]) -> String {
+    let probe = probe_url_of_rules(rules)
+        .unwrap_or_else(|| Url::parse("https://example.com/").expect("固定合法地址"));
+    super::resolve::proxy_url_for(proxy, &probe)
+        .ok()
+        .flatten()
+        .map_or_else(String::new, |url| url.to_string())
+}
+
 /// 插件 `plugin`（装在版本目录 `slot`）照设置 `settings` 的进程管理器；应用不发布的平台为 None。
 fn runner_for(
     home: &Home,
     plugin: LoadedPlugin,
     slot: &str,
     settings: &BTreeMap<String, serde_json::Value>,
+    proxy: &Proxy,
+    initial_speed_limit: Option<u64>,
 ) -> Option<Arc<Runner>> {
+    let proxy_str = initial_proxy_string(proxy, &plugin.rules);
     home.runner_config(plugin, slot, settings.clone(), EXTRACT_TIMEOUT)
-        .map(|config| Arc::new(Runner::new(config)))
+        .map(|mut config| {
+            config.initial_proxy = proxy_str;
+            config.initial_speed_limit = initial_speed_limit;
+            Arc::new(Runner::new(config))
+        })
 }
 
 /// 经核心的文件下载（应用的代理、续传）下载插件包与依赖库。
@@ -733,7 +824,7 @@ struct Installed {
 
 impl Shared {
     /// 插件 `id` 的记录或状态变了：发 [`Event::Plugin`] 并让等着的准备看一眼。
-    fn plugin_changed(&self, id: &str) {
+    pub(super) fn plugin_changed(&self, id: &str) {
         self.plugins.bump();
         self.events.send(Event::Plugin { id: id.to_owned() });
     }
@@ -1465,6 +1556,7 @@ impl Shared {
                     accept,
                 },
             )
+            .await
         };
         if committed.is_err()
             && let Err(error) = tokio::task::spawn_blocking(move || {
@@ -1542,7 +1634,12 @@ impl Shared {
 
     /// 把装好的 `installed` 写进存储：在用的换成它，之前在用的成为上一版（重装同一版时上一版照旧），换成别的版本时
     /// 不再跳过什么；重合主机照确认的与默认的定下。都在一个事务里，不变量不成立时什么也不写。
-    fn commit_install(&self, id: &str, job_id: u64, installed: Installed) -> Result<(), Error> {
+    async fn commit_install(
+        self: &Arc<Self>,
+        id: &str,
+        job_id: u64,
+        installed: Installed,
+    ) -> Result<(), Error> {
         let Installed {
             plugin,
             slot,
@@ -1595,12 +1692,20 @@ impl Shared {
             let claims =
                 registry.claims_of(Some((id, row.enabled.then_some(plugin.rules.as_slice()))));
             let (sites, index) = registry.plan_sites(&claims, &chosen, Some(id))?;
-            self.write_in(&mut store, |tx| {
+            let app_settings = self.write_in(&mut store, |tx| {
                 store::put_plugin(tx, &row)?;
-                store::set_site_plugins(tx, &sites)
+                store::set_site_plugins(tx, &sites)?;
+                store::settings(tx)
             })?;
             let runner = if row.enabled {
-                runner_for(&self.plugins.home, plugin.clone(), &slot.dir, &row.settings)
+                runner_for(
+                    &self.plugins.home,
+                    plugin.clone(),
+                    &slot.dir,
+                    &row.settings,
+                    &app_settings.proxy,
+                    app_settings.download_limit.map(std::num::NonZeroU64::get),
+                )
             } else {
                 None
             };
@@ -1611,13 +1716,12 @@ impl Shared {
             entry.incompatible = false;
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
-            entry.state = PluginState::Ready;
             registry.sites = sites;
             registry.claims = Arc::new(index);
             let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
-        self.retire_runner(old_runner);
+        self.retire_replaced_version_runner(id, old_runner).await;
         for other in other_changed {
             if other != id {
                 self.plugin_changed(&other);
@@ -1700,9 +1804,10 @@ impl Shared {
             let claims =
                 registry.claims_of(Some((id, row.enabled.then_some(plugin.rules.as_slice()))));
             let (sites, index) = registry.plan_sites(&claims, &BTreeMap::new(), Some(id))?;
-            self.write_in(&mut store, |tx| {
+            let app_settings = self.write_in(&mut store, |tx| {
                 store::put_plugin(tx, &row)?;
-                store::set_site_plugins(tx, &sites)
+                store::set_site_plugins(tx, &sites)?;
+                store::settings(tx)
             })?;
             let runner = if row.enabled {
                 runner_for(
@@ -1710,6 +1815,8 @@ impl Shared {
                     plugin.clone(),
                     &previous.dir,
                     &row.settings,
+                    &app_settings.proxy,
+                    app_settings.download_limit.map(std::num::NonZeroU64::get),
                 )
             } else {
                 None
@@ -1721,13 +1828,12 @@ impl Shared {
             entry.incompatible = false;
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
-            entry.state = PluginState::Ready;
             registry.sites = sites;
             registry.claims = Arc::new(index);
             let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
-        self.retire_runner(old_runner);
+        self.retire_replaced_version_runner(id, old_runner).await;
         for other in other_changed {
             if other != id {
                 self.plugin_changed(&other);
@@ -1754,7 +1860,9 @@ impl Shared {
             }
             let before = entry.job.take().map(|job| job.before);
             match done {
-                Ok(()) => {}
+                Ok(()) => {
+                    entry.state = PluginState::Ready;
+                }
                 Err(_) if cancel.is_cancelled() => {
                     entry.state = before.unwrap_or(PluginState::Pending);
                 }
@@ -1829,7 +1937,43 @@ impl Shared {
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
                 Err(_) => return,
             };
-            self.plugins.home.sweep(keep, digests).await;
+            let (valid_accounts, active_task_ids) = {
+                let mut store = lock(&self.store);
+                match store.transaction() {
+                    Ok(tx) => {
+                        let acc_map = store::all_plugin_accounts(&tx).ok().map(|map| {
+                            map.into_iter()
+                                .map(|(pid, list)| {
+                                    (
+                                        pid,
+                                        list.into_iter()
+                                            .map(|item| item.account_id)
+                                            .collect::<BTreeSet<String>>(),
+                                    )
+                                })
+                                .collect::<BTreeMap<String, BTreeSet<String>>>()
+                        });
+                        let active_ids = store::list(&tx).ok().map(|tasks| {
+                            tasks
+                                .into_iter()
+                                .filter(|t| {
+                                    !matches!(
+                                        t.status,
+                                        crate::Status::Done | crate::Status::DiscardUnfinished
+                                    )
+                                })
+                                .map(|t| t.id.0)
+                                .collect::<BTreeSet<i64>>()
+                        });
+                        (acc_map, active_ids)
+                    }
+                    Err(_) => (None, None),
+                }
+            };
+            self.plugins
+                .home
+                .sweep_runtime_state(keep, digests, valid_accounts, active_task_ids)
+                .await;
         }
         let pending: Vec<(String, PluginSource)> = {
             let registry = lock(&self.plugins.registry);
@@ -2030,12 +2174,13 @@ impl Shared {
             let claims = registry.claims_of(Some((id, effective)));
             let (sites, index) = registry.plan_sites(&claims, chosen, favored)?;
             let removed = row.is_none();
-            self.write_in(&mut store, |tx| {
+            let app_settings = self.write_in(&mut store, |tx| {
                 match &row {
                     Some(row) => store::put_plugin(tx, row)?,
                     None => store::delete_plugin(tx, id)?,
                 }
-                store::set_site_plugins(tx, &sites)
+                store::set_site_plugins(tx, &sites)?;
+                store::settings(tx)
             })?;
             let old_runner = if removed {
                 if let Some(mut entry) = registry.entries.remove(id) {
@@ -2062,9 +2207,14 @@ impl Shared {
                     None
                 } else {
                     let next_runner = match (&entry.plugin, &row.installed) {
-                        (Some(plugin), Some(slot)) if row.enabled => {
-                            runner_for(home, plugin.clone(), &slot.dir, &row.settings)
-                        }
+                        (Some(plugin), Some(slot)) if row.enabled => runner_for(
+                            home,
+                            plugin.clone(),
+                            &slot.dir,
+                            &row.settings,
+                            &app_settings.proxy,
+                            app_settings.download_limit.map(std::num::NonZeroU64::get),
+                        ),
                         _ => None,
                     };
                     std::mem::replace(&mut entry.runner, next_runner)
@@ -2226,11 +2376,19 @@ impl Handle {
 
     /// 装上的与等着装的插件，与这次运行里没装成的（还没记进存储）。
     pub fn plugins(&self) -> Vec<PluginInfo> {
+        let mut accounts_map = {
+            let mut store = lock(&self.shared.store);
+            store
+                .transaction()
+                .ok()
+                .and_then(|tx| store::all_plugin_accounts(&tx).ok())
+                .unwrap_or_default()
+        };
         let registry = lock(&self.shared.plugins.registry);
         registry
             .entries
             .iter()
-            .map(|(id, entry)| info(id, entry))
+            .map(|(id, entry)| info(id, entry, accounts_map.remove(id).unwrap_or_default()))
             .collect()
     }
 
@@ -2449,7 +2607,19 @@ impl Handle {
             row.enabled = enabled;
             Ok(())
         })?;
-        self.shared.retire_runner(old_runner);
+        if !enabled {
+            let shared = self.shared.clone();
+            let plugin_id = id.to_owned();
+            let _entered = self.runtime().enter();
+            self.shared.tracker.spawn(async move {
+                shared.stop_plugin_activity(&plugin_id).await;
+                if let Some(runner) = old_runner {
+                    runner.stop_workers().await;
+                }
+            });
+        } else {
+            self.shared.retire_runner(old_runner);
+        }
         self.shared.plugin_changed(id);
         Ok(())
     }
@@ -2493,6 +2663,8 @@ impl Handle {
             let prev_removing = registry.removing.insert(id.to_owned(), done_rx);
             (old_runner, cancelled_job, prev_removing, other_changed)
         };
+        self.shared
+            .fail_account_waiting_tasks_for_uninstalled_plugin(id);
         for other in other_changed {
             if other != id {
                 self.shared.plugin_changed(&other);
@@ -2505,8 +2677,8 @@ impl Handle {
             let _not_sweeping = shared.plugins.sweeping.read().await;
             wait_done(prev_removing).await;
             wait_done(cancelled_job).await;
+            shared.stop_plugin_activity(&id).await;
             if let Some(runner) = old_runner {
-                runner.wait_idle().await;
                 runner.stop_workers().await;
                 drop(runner);
             }
@@ -3130,7 +3302,7 @@ fn check_tag(tag: &str) -> Result<(), Error> {
 }
 
 /// 给界面与控制协议的插件 `id` 的信息。
-fn info(id: &str, entry: &Entry) -> PluginInfo {
+fn info(id: &str, entry: &Entry, accounts: Vec<crate::plugins::PluginAccountInfo>) -> PluginInfo {
     let manifest = entry.plugin.as_ref().map(|plugin| &plugin.manifest);
     let row = entry.row.as_ref();
     let settings = manifest.map_or_else(Vec::new, |manifest| {
@@ -3176,6 +3348,7 @@ fn info(id: &str, entry: &Entry) -> PluginInfo {
     }
     PluginInfo {
         id: id.to_owned(),
+        protocol: manifest.map_or(1, |m| m.protocol),
         name: entry.name.clone(),
         name_i18n: entry.name_i18n.clone(),
         author: manifest.and_then(|manifest| manifest.author.clone()),
@@ -3204,6 +3377,11 @@ fn info(id: &str, entry: &Entry) -> PluginInfo {
         hosts,
         any_host,
         settings,
+        ui_entries: manifest
+            .and_then(|m| m.ui.as_ref())
+            .map(|ui| ui.entries.clone())
+            .unwrap_or_default(),
+        accounts,
         update: entry.update.clone(),
     }
 }
@@ -3309,9 +3487,10 @@ fn verify_release_matches_staged(
         ))
         .into());
     }
-    if release.ui_version.is_some() {
+    if manifest.ui_version() != release.ui_version {
         return Err(InstallError::Package(format!(
-            "索引声明了界面协议第 {:?} 版，与包内清单不符",
+            "包里的界面协议版本（{:?}）与索引里的（{:?}）不符",
+            manifest.ui_version(),
             release.ui_version
         ))
         .into());

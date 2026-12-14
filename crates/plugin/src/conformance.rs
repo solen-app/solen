@@ -12,6 +12,7 @@ use url::Url;
 use crate::claims::{ClaimDecision, ClaimIndex, PluginClaims};
 use crate::compat::SolenVersion;
 use crate::manifest::{LoadedPlugin, Op, RuntimeKind, SettingKind};
+use crate::multiplex::SlotGateRegistry;
 use crate::protocol::HelloAck;
 use crate::runner::{Runner, RunnerConfig};
 
@@ -119,6 +120,9 @@ pub async fn run_check(options: &CheckOptions) -> Result<CheckReport, String> {
         sdk_dir,
         settings: BTreeMap::new(),
         timeout: options.timeout,
+        slot_gates: std::sync::Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
     });
 
     let result = check_with_runner(&runner, &plugin, &index, options).await;
@@ -243,7 +247,7 @@ async fn check_with_runner(
         package_version: ack.package_version,
         protocol: plugin.manifest.protocol,
         min_solen_version: plugin.manifest.min_solen_version,
-        ui_version: None,
+        ui_version: plugin.manifest.ui_version(),
         legacy_compatible: plugin.manifest.is_legacy_compatible(),
         isolated: isolation.is_isolated(),
         isolation: isolation.to_string(),

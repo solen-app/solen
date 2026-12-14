@@ -16,6 +16,8 @@ use crate::web::{Choice, Freshness, Preference, choices, pick_preferred};
 pub struct Resolved {
     /// 解析出该结果的插件编号
     pub plugin: String,
+    /// 本次解析所用并核对成功的插件账号编号（匿名解析成功时为 None）
+    pub account_id: Option<String>,
     pub media: Media,
     /// 见 [`crate::web::choices`]；没有能下的格式时为空
     pub choices: Vec<Choice>,
@@ -52,14 +54,14 @@ pub(super) fn outdated(error: &PluginError) -> bool {
 }
 
 impl Shared {
-    /// 经插件 `plugin` 的进程管理器 `runner` 解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可
+    /// 经插件进程管理器 `runner` 解析网页地址 `url`（带上请求头 `headers` 里的 Cookie，发往网页所在的可
     /// 注册域名），返回媒体格式选项、重定向目标或播放列表条目。Cookie 的请求头不合要求时报 [`Error::InvalidInput`]。
     pub(super) fn resolving_with(
         self: &Arc<Self>,
-        plugin: &str,
         runner: Arc<Runner>,
         url: Url,
         headers: &[(String, String)],
+        account_id: Option<String>,
         cancel: CancellationToken,
         (preference, max_height): (Preference, Option<NonZeroU32>),
     ) -> Result<impl Future<Output = Result<PluginResolved, PluginError>> + Send + use<>, Error>
@@ -78,8 +80,9 @@ impl Shared {
             cookies: super::web_task::cookies(&url, &cookies),
             url,
             expected_id: None,
+            account_id: account_id.clone(),
         };
-        let (shared, plugin) = (self.clone(), plugin.to_owned());
+        let (shared, plugin) = (self.clone(), runner.plugin().manifest.id.clone());
         Ok(async move {
             let proxy_url = proxy_url_for(&proxy, &request.url)?;
             let once = |runner: Arc<Runner>| {
@@ -92,14 +95,19 @@ impl Shared {
                 );
                 async move {
                     shared.plugins.ensure_runtimes().await?;
-                    runner
-                        .resolve(&request, proxy_url.as_ref(), &cancel)
-                        .await
-                        .inspect_err(|error| {
-                            if let PluginError::Broken(reason) = error {
-                                shared.plugin_broken(&plugin, &runner, reason.clone());
-                            }
-                        })
+                    let first = runner.resolve(&request, proxy_url.as_ref(), &cancel).await;
+                    let retried = match first {
+                        // 同进程因其他卡死请求被强杀连带重置时，在新进程上自动透明重试 1 次
+                        Err(PluginError::CollateralReset(_)) if !cancel.is_cancelled() => {
+                            runner.resolve(&request, proxy_url.as_ref(), &cancel).await
+                        }
+                        other => other,
+                    };
+                    retried.inspect_err(|error| {
+                        if let PluginError::Broken(reason) = error {
+                            shared.plugin_broken(&plugin, &runner, reason.clone());
+                        }
+                    })
                 }
             };
             let output = match once(runner.clone()).await {
@@ -116,7 +124,7 @@ impl Shared {
                 ResolveOutput::Media(media) if media.incomplete => media,
                 output => {
                     return Ok(into_plugin_resolved(
-                        plugin, output, preference, max_height, None,
+                        plugin, account_id, output, preference, max_height, None,
                     ));
                 }
             };
@@ -125,6 +133,7 @@ impl Shared {
                 let output = ResolveOutput::Media(media);
                 return Ok(into_plugin_resolved(
                     plugin,
+                    account_id,
                     output,
                     preference,
                     max_height,
@@ -135,7 +144,7 @@ impl Shared {
             let freshness = matches!(&output, ResolveOutput::Media(media) if media.incomplete)
                 .then_some(freshness);
             Ok(into_plugin_resolved(
-                plugin, output, preference, max_height, freshness,
+                plugin, account_id, output, preference, max_height, freshness,
             ))
         })
     }
@@ -143,6 +152,7 @@ impl Shared {
 
 fn into_plugin_resolved(
     plugin: String,
+    account_id: Option<String>,
     output: ResolveOutput,
     preference: Preference,
     max_height: Option<NonZeroU32>,
@@ -154,6 +164,7 @@ fn into_plugin_resolved(
             let preferred = pick_preferred(&found, max_height);
             PluginResolved::Media(Box::new(Resolved {
                 plugin,
+                account_id,
                 media: *media,
                 choices: found,
                 preferred,

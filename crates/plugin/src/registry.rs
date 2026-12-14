@@ -728,6 +728,12 @@ fn parse_v2(bytes: &[u8], host: &HostCompat) -> Result<Index, ManifestError> {
                         rel.version
                     ))));
                 }
+                if rel.protocol < 2 && rel.ui_version.is_some() {
+                    return Err(at(ManifestError(format!(
+                        "渠道 {channel} 版本 {} 的 protocol < 2 禁止声明 ui_version",
+                        rel.version
+                    ))));
+                }
                 if (rel.protocol >= 2 || rel.ui_version.is_some())
                     && rel.min_solen_version.is_none()
                 {
@@ -923,16 +929,7 @@ fn validate_release_basics(
 }
 
 fn parse_op(raw: &str) -> Option<Op> {
-    match raw {
-        "resolve" => Some(Op::Resolve),
-        "download" => Some(Op::Download),
-        "claim" => Some(Op::Claim),
-        "options" => Some(Op::Options),
-        "key" => Some(Op::Key),
-        "segment" => Some(Op::Segment),
-        "search" => Some(Op::Search),
-        _ => None,
-    }
+    Op::parse_known(raw)
 }
 
 fn parse_runtime(raw: &str) -> Option<RuntimeKind> {
@@ -944,11 +941,7 @@ fn parse_runtime(raw: &str) -> Option<RuntimeKind> {
 }
 
 fn parse_permission(raw: &str) -> Option<Permission> {
-    match raw {
-        "browser-cookies" => Some(Permission::BrowserCookies),
-        "any-host" => Some(Permission::AnyHost),
-        _ => None,
-    }
+    Permission::parse_known(raw)
 }
 
 #[cfg(test)]
@@ -1325,7 +1318,7 @@ mod tests {
                         "size": 10,
                         "sha256": "a".repeat(64),
                         "updated_at": 100,
-                        "protocol": 1,
+                        "protocol": 2,
                         "min_solen_version": "0.7.0",
                         "ui_version": 2,
                         "ops": ["resolve"],
@@ -1335,7 +1328,11 @@ mod tests {
                 }
             }]
         });
-        let host = host_070();
+        let host = HostCompat {
+            protocols: vec![1, 2],
+            ui_versions: vec![1],
+            ..host_070()
+        };
         let parsed = Index::parse_for_host(doc.to_string().as_bytes(), &host).unwrap();
         let listing = parsed.get("ui-only").unwrap();
         assert_eq!(
@@ -1344,7 +1341,7 @@ mod tests {
                 latest_version: "1.0.0".to_owned(),
                 reason: IncompatReason::UiVersion {
                     required: 2,
-                    supported: vec![],
+                    supported: vec![1],
                 },
             })
         );

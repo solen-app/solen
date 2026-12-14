@@ -1979,7 +1979,7 @@ def on_options(_ctx, _req):
 def resolve(ctx, _req):
     if ctx.settings.get("browser") != "chrome:/Users/u/Profile 1":
         fail("other", f"browser 设置未迁移成功：{{ctx.settings!r}}")
-    return {{"media": {{"id": "leg1", "title": "LegacyPaused", "formats": [
+    return {{"media": {{"source": "LegacyExt", "id": "leg1", "title": "LegacyPaused", "formats": [
         {{"id": "mp4", "url": "{base}/v.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
     ]}}}}
 if __name__ == "__main__":
@@ -3444,10 +3444,10 @@ if __name__ == "__main__":
         ],
     );
 
-    // GitHub 不兼容源码包（要求 ui.version = 2，min_solen_version = 0.7.0）
+    // GitHub 不兼容源码包（协议 2，要求 ui.version = 2，min_solen_version = 0.7.0）
     let gh_commit = "a".repeat(40);
     let manifest_gh_ui = serde_json::json!({
-        "protocol": 1,
+        "protocol": 2,
         "id": "compat-demo",
         "min_solen_version": "0.7.0",
         "name": "界面不兼容",
@@ -3664,7 +3664,7 @@ if __name__ == "__main__":
                         "size": zip_110.len(),
                         "sha256": sha_110,
                         "updated_at": 250,
-                        "protocol": 1,
+                        "protocol": 2,
                         "min_solen_version": "0.7.0",
                         "ui_version": 2,
                         "ops": ["resolve"],
@@ -3686,8 +3686,8 @@ if __name__ == "__main__":
 
     let host_070 = HostCompat {
         solen_version: SolenVersion::new(0, 7, 0),
-        protocols: vec![1],
-        ui_versions: vec![],
+        protocols: vec![1, 2],
+        ui_versions: vec![1],
         runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
     };
     let host_071 = HostCompat {

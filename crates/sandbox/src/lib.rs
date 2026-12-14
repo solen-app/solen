@@ -9,7 +9,10 @@
 //!
 //! 当 [`support()`] 返回 [`Support::Supported`] 时，[`apply`] 挂载失败一律作为硬错误返回，绝不静默退回无隔离运行。
 
+mod file_verify;
 mod python;
+
+pub use file_verify::{VerifiedFileProblem, open_verified_regular_file};
 
 #[cfg(target_os = "linux")]
 mod linux;

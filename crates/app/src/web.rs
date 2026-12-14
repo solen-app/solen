@@ -163,6 +163,16 @@ impl Choice {
             (_, height) => height,
         }
     }
+
+    /// 是否为显式无音视频轨的单文件通用资产选项（`video: "none", audio: "none"`）。
+    pub fn is_generic_asset(&self) -> bool {
+        self.video_codec.is_none()
+            && self.audio_codec.is_none()
+            && self.video.as_ref().is_some_and(|key| {
+                matches!(key.video, Track::Absent) && matches!(key.audio, Track::Absent)
+            })
+            && self.audio.is_none()
+    }
 }
 
 /// 按画质上限从 `choices`（已按清晰度降序排好，末尾可为只要音频）中选出默认推荐下标（规则同核心
@@ -269,6 +279,11 @@ pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
         found.push(choice_of(audio, None));
     } else if let Some(extracted) = extractable_audio(&with_video, preference) {
         found.push(extracted);
+    }
+    for asset in usable.iter().copied().filter(|format| {
+        matches!(format.video, Track::Absent) && matches!(format.audio, Track::Absent)
+    }) {
+        found.push(generic_asset_choice(asset));
     }
     found
 }
@@ -432,6 +447,23 @@ fn extractable_audio(with_video: &[&Format], preference: Preference) -> Option<C
         ext,
         dynamic_range: None,
     })
+}
+
+/// 显式声明无音视频轨（`video: "none", audio: "none"`）的单文件通用资产选项：保持原始扩展名与 `Container::Original`。
+fn generic_asset_choice(asset: &Format) -> Choice {
+    Choice {
+        video: Some(asset.key()),
+        audio: None,
+        width: None,
+        height: None,
+        fps: None,
+        video_codec: None,
+        audio_codec: None,
+        size: asset.size,
+        container: Container::Original,
+        ext: asset.ext.clone().unwrap_or_else(|| "bin".to_owned()),
+        dynamic_range: None,
+    }
 }
 
 /// 由视频（或只要音频时的音频）`main` 与另配的音频 `audio` 组成的选项。
@@ -881,5 +913,30 @@ mod tests {
         let qual = choices(&info(vec![opus, aac]), Preference::Quality);
         assert_eq!(qual[0].audio.as_ref().map(|k| k.id.as_str()), Some("251"));
         assert_eq!(qual[0].ext, "opus");
+    }
+
+    /// 显式无音视频轨（`video: "none", audio: "none"`）的单文件通用资产生成 `Container::Original` 选项，无音频轨。
+    #[test]
+    fn explicit_trackless_single_file_assets_yield_original_choices() {
+        let mut archive = format("rel-zip", Some("none"), Some("none"), None, 0.0);
+        archive.ext = Some("zip".to_owned());
+        archive.download = DownloadBy::Plugin;
+        archive.size = Some(Size {
+            bytes: 4096,
+            exact: true,
+        });
+        let found = choices(&info(vec![archive]), Preference::Compatible);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_generic_asset());
+        assert_eq!(found[0].container, Container::Original);
+        assert_eq!(found[0].ext, "zip");
+        assert_eq!(found[0].video_codec, None);
+        assert_eq!(found[0].audio_codec, None);
+        assert_eq!(found[0].height, None);
+        assert_eq!(found[0].audio, None);
+        assert_eq!(
+            found[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("rel-zip")
+        );
     }
 }

@@ -45,6 +45,8 @@ pub enum Call {
     PluginOptions(PluginSettingKey),
     SetPluginSetting(SetPluginSetting),
     SetPluginSite(SetPluginSite),
+    SetPluginDefaultAccount(PluginAccountParam),
+    LogoutPluginAccount(PluginAccountParam),
     BrowserStatus,
     BrowserRegister(BrowserRegister),
     Batches,
@@ -95,6 +97,8 @@ impl Call {
             "plugins.options" => Call::PluginOptions(read(params)?),
             "plugins.setSetting" => Call::SetPluginSetting(read(params)?),
             "plugins.setSite" => Call::SetPluginSite(read(params)?),
+            "plugins.setDefaultAccount" => Call::SetPluginDefaultAccount(read(params)?),
+            "plugins.logout" => Call::LogoutPluginAccount(read(params)?),
             "browser.status" => read::<Nothing>(params).map(|_| Call::BrowserStatus)?,
             "browser.register" => Call::BrowserRegister(read(params)?),
             "batches.list" => read::<Nothing>(params).map(|_| Call::Batches)?,
@@ -566,6 +570,13 @@ mod tests {
 pub struct SetPluginSite {
     pub host: String,
     pub plugin: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginAccountParam {
+    pub id: String,
+    pub account_id: String,
 }
 
 #[derive(Debug, Deserialize)]

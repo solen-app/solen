@@ -15,6 +15,7 @@ mod multi;
 mod notices;
 mod operations;
 mod paste;
+mod plugin_login;
 mod popovers;
 mod quit;
 mod skeleton;
@@ -185,6 +186,9 @@ pub struct Shell {
     batch_stage: Option<batch::BatchStageState>,
     /// 从批次舞台或「等你处理」浮出行进入子任务舞台时记住的父批次编号（供左上 `‹ 批次名` 返回）
     return_to_batch: Option<BatchId>,
+    /// 舞台当前挂载的单飞插件 `login` 交互状态（稿 `L4`）
+    stage_login: Option<plugin_login::StageLoginState>,
+    _flow_listener: gpui_kit::Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -312,6 +316,18 @@ impl Shell {
                 }
             }
         });
+        let mut flow_gen = tasks.read(cx).service().subscribe_plugin_flows();
+        let flow_listener = cx.spawn_in(window, async move |this, cx| {
+            while flow_gen.changed().await.is_ok() {
+                let alive = this.update_in(cx, |this, window, cx| {
+                    this.sync_stage_plugin_login(window, cx);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         let configured = read_settings(&tasks, cx);
         let mut shell = Shell {
             tasks,
@@ -352,6 +368,8 @@ impl Shell {
             folded: None,
             batch_stage: None,
             return_to_batch: None,
+            stage_login: None,
+            _flow_listener: flow_listener,
             _subscriptions: vec![
                 typed,
                 searched,
@@ -559,6 +577,16 @@ impl Shell {
                 (installable, cookie_settings)
             })
             .unwrap_or((false, false));
+        let other_waiting_for_account = match stage::offer(row) {
+            Some(Offer::AccountRequired(offer)) => {
+                tasks.service().count_other_tasks_waiting_for_account(
+                    &offer.plugin,
+                    &offer.target,
+                    Some(row.task.id),
+                )
+            }
+            _ => 0,
+        };
         let settings_ref = self.configured.as_ref().ok();
         let around = stage::Around {
             now,
@@ -573,6 +601,7 @@ impl Shell {
                 .then(|| tasks.queue_rank(row.task.id).unwrap_or(1)),
             checksum_enabled: tasks.settings().checksum != ChecksumMode::Off,
             settings: Some(tasks.settings()),
+            other_waiting_for_account,
         };
         Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
     }
@@ -860,11 +889,39 @@ impl Shell {
         }
     }
 
+    /// 卸载插件覆层前同步擦除其中的敏感输入框，并回收无当前舞台等待任务接管的后台 `login` / `browse` 会话。
+    fn cleanup_closing_overlay(
+        &self,
+        open: &OpenOverlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Overlay::Plugins(view) = &open.kind else {
+            return;
+        };
+        let keep_plugin = {
+            let tasks = self.tasks.read(cx);
+            self.selected_row(tasks, cx).and_then(|row| {
+                if !row.idle() {
+                    return None;
+                }
+                match stage::offer(row) {
+                    Some(Offer::AccountRequired(offer)) => Some(offer.plugin.clone()),
+                    _ => None,
+                }
+            })
+        };
+        view.update(cx, |v, cx| {
+            v.cleanup_before_close(keep_plugin.as_deref(), window, cx);
+        });
+    }
+
     /// 关上设置页或插件页，焦点回到打开之前的地方；没开着时什么也不做。
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.overlay.take() else {
             return;
         };
+        self.cleanup_closing_overlay(&open, window, cx);
         match &open.before {
             Some(before) => before.focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -909,10 +966,13 @@ impl Shell {
                 return;
             }
         };
-        let before = self
-            .overlay
-            .as_ref()
-            .map_or_else(|| window.focused(cx), |open| open.before.clone());
+        let before = match self.overlay.take() {
+            Some(prev) => {
+                self.cleanup_closing_overlay(&prev, window, cx);
+                prev.before
+            }
+            None => window.focused(cx),
+        };
         let home = self.home.clone();
         let (tasks, updates) = (self.tasks.clone(), self.updates.clone());
         let view = cx.new(|cx| SettingsView::new(tasks, updates, home, settings, window, cx));
@@ -968,6 +1028,9 @@ impl Shell {
             window,
             |this: &mut Self, _, event: &PluginsEvent, window, cx| match event {
                 PluginsEvent::Dismissed => this.close_overlay(window, cx),
+                PluginsEvent::BrowseFinished(outcome) => {
+                    this.finish_plugin_browse(outcome.clone(), window, cx);
+                }
             },
         );
         self.overlay = Some(OpenOverlay {
@@ -1001,6 +1064,45 @@ impl Shell {
         self.tasks
             .update(cx, |tasks, cx| tasks.refresh_browser_statuses(cx));
         self.open_settings_at(Section::Browser, window, cx);
+    }
+
+    /// 插件 `browse` 返回候选条目：关闭插件页覆层，批量新建准备任务并在主窗口选中第一条任务。
+    fn finish_plugin_browse(
+        &mut self,
+        outcome: solen_app::BrowseOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        let receiver = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.create_from_browse(outcome, cx))
+        {
+            Ok(rx) => rx,
+            Err(reason) => {
+                self.tell(reason, cx);
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(pasted) = receiver.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                for refusal in &pasted.refused {
+                    this.tell(format!("{} · {}", refusal.reason, refusal.text), cx);
+                }
+                let target = pasted
+                    .created
+                    .first()
+                    .copied()
+                    .or_else(|| pasted.refused.iter().find_map(|r| r.existing));
+                if let Some(id) = target {
+                    this.select(id, By::Paste, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 打开设置（已开着时照旧）并换到 `section` 这一组。
@@ -1051,6 +1153,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_stage_inputs(window, cx);
         self.sync_batch_stage(window, cx);
+        self.sync_stage_plugin_login(window, cx);
         let now = Instant::now();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -1091,14 +1194,18 @@ impl Render for Shell {
             let batch_clone = self.tasks.read(cx).batch(bid).cloned();
             batch_clone.map(|batch| self.render_batch_stage(&batch, layout, now, cx))
         } else {
-            self.selected_row(self.tasks.read(cx), cx)
-                .and_then(|row| match (web, scene) {
+            self.selected_row(self.tasks.read(cx), cx).and_then(|row| {
+                if let Some(offer) = self.active_stage_account_offer(row) {
+                    return Some(self.render_stage_plugin_login(row, offer, layout, now, cx));
+                }
+                match (web, scene) {
                     (Some((_, heading)), _) => {
                         Some(self.render_web_page(row, heading, placed, layout, cx))
                     }
                     (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
                     (None, None) => None,
-                })
+                }
+            })
         };
         let body = if let Some(open) = &self.overlay {
             let content = match &open.kind {

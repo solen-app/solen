@@ -1,6 +1,6 @@
-//! 插件进程生命周期管理：启动引导、`hello` 握手与自检、常驻解析池、轻量查询槽与独占下载进程。
+//! 插件进程生命周期管理：启动引导、`hello` 握手与自检、协议 1 无状态进程池、协议 2 全双工多路复用槽与交互会话 `FlowSession`。
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,32 +16,46 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::manifest::{Isolation, LoadedPlugin, Op, PROTOCOL_VERSION, Permission, RuntimeKind};
+use crate::manifest::{
+    Isolation, LoadedPlugin, Op, PROTOCOL_V2, PROTOCOL_VERSION, Permission, RuntimeKind,
+    SessionMode, SessionScope, UiEntryOp,
+};
+use crate::multiplex::{
+    BEST_EFFORT_OP_TIMEOUT, CLAIM_TIMEOUT, CallOptions, CallTimeout, FLOW_CANCEL_TIMEOUT,
+    FLOW_OPEN_TIMEOUT, FLOW_POLL_TIMEOUT, FLOW_SUBMIT_TIMEOUT, IntermediateEvent,
+    MultiplexFlowLease, MultiplexProc, MultiplexSpawnSpec, OPTIONS_TIMEOUT, SessionRole,
+    SlotGateRegistry, SlotKey, V2HelloParams, build_v2_hello, force_kill_child,
+    shutdown_single_process, slot_paths_and_role, validate_hello_ack,
+};
 use crate::protocol::{
     ClaimAnswer, CookieReason, DownloadBy, DownloadRequest, FormatKey, HelloAck, HookKind,
     KEY_RAW_LIMIT, KeyRequest, OptionItem, PluginError, ResolveOutput, ResolveRequest,
     SegmentRequest, WireError, WireResolveOk, format_key_wire,
 };
+use crate::ui::{
+    BrowseStep, LoginStep, UiView, account_dir_key, parse_browse_step, parse_login_step,
+    validate_account_id, validate_ui_key,
+};
 
 /// 随应用分发的 Python 辅助与引导模块源码。
 pub const PYTHON_SDK: &str = include_str!("solen_plugin.py");
 
-/// 单个插件同时运行的最大常驻 `resolve` 进程数。
+/// 单个无状态插件同时运行的最大常驻 `resolve` 进程数。
 pub const WORKERS: usize = 2;
 /// 标准错误输出保留的末尾字节数。
-const STDERR_TAIL: usize = 8192;
+pub(crate) const STDERR_TAIL: usize = 8192;
 /// 单行协议消息的最大字节数（64 MiB）。
-const REPLY_LIMIT: usize = 64 << 20;
+pub(crate) const REPLY_LIMIT: usize = 64 << 20;
 /// `hello` 握手与自检的最长等待时间。
-const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 /// 声明了 `browser-cookies` 权限的插件在发出首个 `stage` 前的最长等待时间（等待钥匙串或密钥环授权）。
 const COOKIE_WAIT: Duration = Duration::from_secs(3 * 60);
 /// 交由插件执行 `download` 时允许无进度输出的最长时间。
 const STALL: Duration = Duration::from_secs(5 * 60);
 /// 进程退出后等待读取完标准错误管道的时限。
-const STDERR_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// 发送强制终止信号后等待进程退出的时限。
-const STOP_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// 创建 [`Runner`] 所需的运行环境配置。
 #[derive(Debug, Clone)]
@@ -51,7 +65,7 @@ pub struct RunnerConfig {
     pub runtimes: BTreeMap<RuntimeKind, PathBuf>,
     /// 插件第三方 Python 依赖目录（`pip --target` 装出的目录）；无依赖时为 `None`。
     pub site_dir: Option<PathBuf>,
-    /// 插件专属可读写数据目录（同时作为子进程工作目录）。
+    /// 插件专属可读写数据目录（无状态与 `scope: "plugin"` 直接使用，`scope: "account"` 按槽划分子目录）。
     pub data_dir: PathBuf,
     /// 插件专属缓存目录。
     pub cache_dir: PathBuf,
@@ -59,38 +73,70 @@ pub struct RunnerConfig {
     pub sdk_dir: PathBuf,
     /// 用户保存的插件设置项值（缺省项自动按清单默认值填充）。
     pub settings: BTreeMap<String, serde_json::Value>,
-    /// 单次 `resolve`、`claim`、`options` 的超时时间。
+    /// 单次 `resolve` 的常规超时时间。
     pub timeout: Duration,
+    /// 服务层跨 `Runner` 代际全局共享的槽位生命周期互斥锁表。
+    pub slot_gates: Arc<SlotGateRegistry>,
+    /// 协议 2 子进程启动握手 `hello.proxy` 初始代理 URL（直连为空字符串）。
+    pub initial_proxy: String,
+    /// 协议 2 子进程启动握手 `hello.speed_limit` 初始限速（字节/秒）。
+    pub initial_speed_limit: Option<u64>,
 }
 
-/// 一个已通过 `hello` 握手的常驻插件子进程。
+/// 一个已通过 `hello` 握手的单请求插件子进程（无状态模式或 `hello_check` 使用）。
 struct Worker {
+    protocol: u32,
+    suppress_stderr: bool,
     child: Option<Child>,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<String>>,
-    reading: tokio::task::JoinHandle<()>,
+    reading: Option<tokio::task::JoinHandle<()>>,
     next_id: u64,
+    shared_dir_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl Worker {
-    /// 终止进程及其整个进程组/进程树并等待退出（至多 [`STOP_WAIT`]），确保文件句柄已释放。
+    /// 停止进程（协议 >= 2 先发 3 秒 `op: "shutdown"`，逾时再强杀进程组并等待至多 [`STOP_WAIT`]）。
     async fn stop(mut self) {
-        let Some(pid) = self.child.as_ref().and_then(Child::id) else {
+        let dir_guard = self.shared_dir_guard.take();
+        let Some(mut child) = self.child.take() else {
+            drop(dir_guard);
             return;
         };
-        let killed = tokio::process::Command::from(killer(pid)).status().await;
-        if !killed.is_ok_and(|status| status.success())
-            && let Some(child) = self.child.as_mut()
+        if self.protocol >= PROTOCOL_V2
+            && let (Some(stdin), Some(stdout)) = (self.stdin.take(), self.stdout.take())
         {
-            let _signalled = child.start_kill();
+            let _ = shutdown_single_process(stdin, stdout, &mut child, self.next_id).await;
+            drop(dir_guard);
+            return;
         }
-        if let Some(child) = self.child.as_mut()
-            && tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok()
-        {
-            self.child = None;
-        }
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        force_kill_child(&mut child).await;
+        drop(dir_guard);
+    }
+
+    /// 供协议 >= 2 的 `hello_check` / `plugin-check` 使用：严格校验 `shutdown` 收到 `ok` 且子进程以退出码 0 正常结束。
+    async fn stop_strict(mut self) -> Result<(), String> {
+        let dir_guard = self.shared_dir_guard.take();
+        let Some(mut child) = self.child.take() else {
+            drop(dir_guard);
+            return Ok(());
+        };
+        let res = if self.protocol >= PROTOCOL_V2 {
+            let stdin = self.stdin.take().expect("worker stdin 存在");
+            let stdout = self.stdout.take().expect("worker stdout 存在");
+            shutdown_single_process(stdin, stdout, &mut child, self.next_id).await
+        } else {
+            drop(self.stdin.take());
+            drop(self.stdout.take());
+            force_kill_child(&mut child).await;
+            Ok(())
+        };
+        drop(dir_guard);
+        res
     }
 
     fn alive(&mut self) -> bool {
@@ -102,15 +148,19 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let dir_guard = self.shared_dir_guard.take();
         let Some(child) = self.child.take() else {
+            drop(dir_guard);
             return;
         };
         let Some(pid) = child.id() else {
+            drop(dir_guard);
             return;
         };
         let mut child = child;
         if tokio::runtime::Handle::try_current().is_ok() {
             let handle = tokio::spawn(async move {
+                let _keep_dir = dir_guard;
                 let killed = tokio::process::Command::from(killer(pid)).status().await;
                 if !killed.is_ok_and(|status| status.success()) {
                     let _signalled = child.start_kill();
@@ -126,11 +176,12 @@ impl Drop for Worker {
                 let _signalled = child.start_kill();
             }
             let _exited = child.wait();
+            drop(dir_guard);
         }
     }
 }
 
-fn killer(pid: u32) -> std::process::Command {
+pub(crate) fn killer(pid: u32) -> std::process::Command {
     #[cfg(unix)]
     let mut cmd = {
         let mut cmd = std::process::Command::new("kill");
@@ -150,6 +201,14 @@ fn killer(pid: u32) -> std::process::Command {
     cmd
 }
 
+#[derive(Clone)]
+struct RunnerControlState {
+    proxy: String,
+    process_speed_limit: Option<u64>,
+    slot_speed_limits: BTreeMap<SlotKey, Option<u64>>,
+    task_limits: BTreeMap<i64, Option<u64>>,
+}
+
 /// 单个插件的进程管理器。
 pub struct Runner {
     config: RunnerConfig,
@@ -157,18 +216,24 @@ pub struct Runner {
     idle: Mutex<VecDeque<Worker>>,
     slots: Semaphore,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-    /// 专供 `claim`、`options` 等快速无网络请求使用的独立进程槽，不被耗时解析阻塞。
+    /// 无状态模式专供 `claim`、`options` 使用的快速槽。
     quick: tokio::sync::Mutex<Option<Worker>>,
+    /// 协议 2 `multiplex` 模式下按槽复用的常驻进程表。
+    multiplex_slots: tokio::sync::Mutex<HashMap<SlotKey, Arc<MultiplexProc>>>,
+    /// 记录本 `Runner` 曾拉起的全部 `MultiplexProc`（含排干中尚未退出的实例），供 `wait_task_settled` 与 `stop_workers` 追踪。
+    tracked_multiplex: Mutex<Vec<Weak<MultiplexProc>>>,
+    /// 运行期最新代理与限速快照（用于新拉起槽的 `hello` 及运行中槽的 `op: "control"` 广播）。
+    control_state: Mutex<RunnerControlState>,
     /// 活跃的 HLS 回调会话（以弱引用追踪，供 `wait_idle` / `stop_workers` 统一排干与回收）。
     hooks: Mutex<Vec<Weak<HookSessionInner>>>,
     /// 插件正在卸载或服务正在关闭时取消，立即中止活跃回调并禁止拉起新回调进程。
     closing: CancellationToken,
-    /// 插件已热换为新运行器（如版本更新、回退或设置修改）：不再把归还的常驻子进程留进空闲池，但允许在途任务与 `HookSession` 自然完成。
+    /// 插件已热换为新运行器：不再留存空闲子进程，允许在途任务自然收尾后退场。
     retired: AtomicBool,
 }
 
 impl Runner {
-    /// 创建插件运行器（子进程在首次请求时按需启动；相对路径按当前工作目录规整为绝对路径，不受子进程切换 `data_dir` 影响）。
+    /// 创建插件运行器（子进程在首次请求时按需启动；相对路径规整为绝对路径）。
     pub fn new(mut config: RunnerConfig) -> Self {
         let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
         config.plugin.dir = abs(config.plugin.dir);
@@ -183,6 +248,12 @@ impl Runner {
         config.sdk_dir = abs(config.sdk_dir);
 
         let effective_settings = config.plugin.manifest.effective_settings(&config.settings);
+        let control_state = RunnerControlState {
+            proxy: config.initial_proxy.clone(),
+            process_speed_limit: config.initial_speed_limit,
+            slot_speed_limits: BTreeMap::new(),
+            task_limits: BTreeMap::new(),
+        };
         Runner {
             config,
             effective_settings,
@@ -190,6 +261,9 @@ impl Runner {
             slots: Semaphore::new(WORKERS),
             dying: Arc::new(Mutex::new(Vec::new())),
             quick: tokio::sync::Mutex::new(None),
+            multiplex_slots: tokio::sync::Mutex::new(HashMap::new()),
+            tracked_multiplex: Mutex::new(Vec::new()),
+            control_state: Mutex::new(control_state),
             hooks: Mutex::new(Vec::new()),
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
@@ -208,12 +282,198 @@ impl Runner {
         &self.config
     }
 
+    pub fn is_multiplex(&self) -> bool {
+        self.config.plugin.manifest.effective_session().0 == SessionMode::Multiplex
+    }
+
+    pub fn session_scope(&self) -> SessionScope {
+        self.config
+            .plugin
+            .manifest
+            .effective_session()
+            .1
+            .unwrap_or(SessionScope::Plugin)
+    }
+
     /// 该插件在当前机器上的子进程隔离状态。
     pub fn isolation(&self) -> Isolation {
         self.config.plugin.manifest.isolation()
     }
 
-    /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）；卸载插件或关闭服务前调用。
+    /// 返回指定业务请求（带可选 `account_id`）所属的常驻进程槽位键。
+    pub fn business_slot_key_for(&self, account_id: Option<&str>) -> SlotKey {
+        self.business_slot_key(account_id)
+    }
+
+    /// 计算 `multiplex` 下载在所属槽沙盒缓存目录下的每任务专属暂存目录 `<proc_cache_dir>/staging/task-<task_id>`。
+    pub fn slot_staging_task_dir(&self, account_id: Option<&str>, task_id: i64) -> PathBuf {
+        let scope = self.session_scope();
+        let slot_key = self.business_slot_key(account_id);
+        let (_, slot_cache_dir, _) = slot_paths_and_role(
+            scope,
+            &self.config.data_dir,
+            &self.config.cache_dir,
+            &slot_key,
+        );
+        slot_cache_dir
+            .join("staging")
+            .join(format!("task-{task_id}"))
+    }
+
+    /// 等待给定 `task_id` 在此插件跨代际所有常驻子进程上的阻塞 I/O 完全收尾（或进程已退出）。
+    pub async fn wait_task_settled(&self, task_id: i64) {
+        self.config
+            .slot_gates
+            .wait_task_settled(self.id(), task_id)
+            .await;
+        let procs = self.active_tracked_multiplex();
+        for proc in procs {
+            proc.wait_task_settled(task_id).await;
+        }
+    }
+
+    /// 动态更新代理地址与限速分配器配额，并向所有存活的 `multiplex` 进程实时推送 `op: "control"`。
+    pub async fn update_control(
+        &self,
+        proxy: Option<Option<&Url>>,
+        process_speed_limit: Option<Option<u64>>,
+        task_limits: Option<&BTreeMap<i64, Option<u64>>>,
+    ) {
+        let proxy_wire = proxy.map(|opt| opt.map_or_else(String::new, Url::to_string));
+        let snapshot_tasks = {
+            let mut st = self.control_state.lock().expect("control_state 锁不会中毒");
+            if let Some(ref p) = proxy_wire {
+                st.proxy.clone_from(p);
+            }
+            if let Some(limit) = process_speed_limit {
+                st.process_speed_limit = limit;
+                st.slot_speed_limits.clear();
+            }
+            if let Some(tasks) = task_limits {
+                st.task_limits = tasks.clone();
+            }
+            task_limits.map(|_| st.task_limits.clone())
+        };
+
+        if !self.is_multiplex() {
+            return;
+        }
+        let procs = self.active_tracked_multiplex();
+        let mut join_set = tokio::task::JoinSet::new();
+        for proc in procs {
+            let p = proxy_wire.clone();
+            let tasks = snapshot_tasks.clone();
+            join_set.spawn(async move {
+                let _ = proc
+                    .push_control(p.as_deref(), process_speed_limit, tasks.as_ref())
+                    .await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
+    /// 按单常驻子进程槽位精细更新并推送进程级速率配额（避免多账号并发时总配额被重复放大 `N` 倍）。
+    pub async fn update_slot_speed_limits(
+        &self,
+        slot_limits: &BTreeMap<SlotKey, Option<u64>>,
+        default_process_limit: Option<u64>,
+    ) {
+        {
+            let mut st = self.control_state.lock().expect("control_state 锁不会中毒");
+            st.process_speed_limit = default_process_limit;
+            st.slot_speed_limits = slot_limits.clone();
+        }
+        if !self.is_multiplex() {
+            return;
+        }
+        let procs = self.active_tracked_multiplex();
+        let mut join_set = tokio::task::JoinSet::new();
+        for proc in procs {
+            let limit = slot_limits
+                .get(proc.slot_key())
+                .copied()
+                .unwrap_or(default_process_limit);
+            join_set.spawn(async move {
+                let _ = proc.push_control(None, Some(limit), None).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
+    /// 关停指定账号的常驻多路复用子进程并等待跨代际槽锁彻底释放（供退登与同号重登目录替换前调用）。
+    pub async fn shutdown_account_slot(&self, account_id: &str) {
+        let key = SlotKey::Account(account_dir_key(account_id));
+        let taken = self.multiplex_slots.lock().await.remove(&key);
+        if let Some(proc) = taken {
+            proc.shutdown_now().await;
+        }
+        let _guard = self.config.slot_gates.evict_and_lock(self.id(), key).await;
+    }
+
+    /// 在不废止当前运行器的前提下，优雅回收无状态空闲进程池中的子进程（供无状态插件 `logout` 后清理残留进程）。
+    pub async fn drain_idle_stateless(&self) {
+        self.drain_idle_pools().await;
+    }
+
+    /// 非 `account` 作用域插件退登最后一个账号时：先优雅关停当前空闲的共享目录子进程（含 `PluginShared`、`Quick` 与无状态空闲池），
+    /// 随后仅在获得跨代际独占写守卫（确认此刻无任何存活子进程持有根 `data_dir` / `cache_dir`）时物理清扫 `data_dir` 与非 `staging/` 的 `cache_dir`。
+    pub async fn purge_shared_dirs_if_idle(&self) -> bool {
+        if self.is_multiplex() {
+            let idle_procs = {
+                let mut slots = self.multiplex_slots.lock().await;
+                let shared_busy = slots
+                    .get(&SlotKey::PluginShared)
+                    .is_some_and(|p| !p.is_idle_now());
+                let quick_busy = slots.get(&SlotKey::Quick).is_some_and(|p| !p.is_idle_now());
+                if shared_busy || quick_busy {
+                    return false;
+                }
+                let mut removed = Vec::new();
+                if let Some(p) = slots.remove(&SlotKey::PluginShared) {
+                    removed.push(p);
+                }
+                if let Some(q) = slots.remove(&SlotKey::Quick) {
+                    removed.push(q);
+                }
+                removed
+            };
+            for proc in idle_procs {
+                proc.shutdown_now().await;
+            }
+        } else {
+            self.drain_idle_pools().await;
+        }
+
+        let Some(write_guard) = self
+            .config
+            .slot_gates
+            .try_acquire_shared_dir_write(self.id())
+        else {
+            return false;
+        };
+        let data_dir = self.config.data_dir.clone();
+        let cache_dir = self.config.cache_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(&data_dir);
+            if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy() != "staging" {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            let _ = std::fs::remove_dir_all(&path);
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        drop(write_guard);
+        true
+    }
+
+    /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）。
     pub async fn wait_idle(&self) {
         self.retired.store(true, Ordering::Release);
         self.closing.cancel();
@@ -222,21 +482,74 @@ impl Runner {
             drop(all);
         }
         self.close_active_hooks().await;
+        self.shutdown_all_multiplex().await;
     }
 
-    /// 热换运行器后回收空闲子进程：停止当前闲置的 `quick` 与 `resolve` 子进程，后续在途请求归还的子进程也将直接停止；
-    /// 不打断仍在使用旧运行器的在途下载与活跃 [`HookSession`]（它们随任务结束自然关闭）。
+    /// 热换运行器后回收空闲子进程：无状态空闲池立即停止；`multiplex` 常驻槽转入排干态（空闲即退，在途请求完成后自动优雅退出）。
     pub async fn retire_idle_workers(&self) {
         self.retired.store(true, Ordering::Release);
+        let multiplex_list: Vec<Arc<MultiplexProc>> = self
+            .multiplex_slots
+            .lock()
+            .await
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for proc in multiplex_list {
+            proc.mark_draining();
+        }
         self.drain_idle_pools().await;
     }
 
-    /// 停止所有解析进程、快速查询进程与活跃回调会话，并等待已终止进程退出释放文件锁（供卸载插件或服务退出使用）。
+    /// 并发停止所有解析进程、快速查询进程、多路复用常驻进程与活跃回调会话，并等待内核句柄与文件锁释放。
     pub async fn stop_workers(&self) {
         self.retired.store(true, Ordering::Release);
         self.closing.cancel();
-        self.close_active_hooks().await;
-        self.drain_idle_pools().await;
+        let (_, _, ()) = tokio::join!(
+            self.close_active_hooks(),
+            self.shutdown_all_multiplex(),
+            self.drain_idle_pools(),
+        );
+    }
+
+    async fn shutdown_all_multiplex(&self) {
+        let from_map: Vec<Arc<MultiplexProc>> = self
+            .multiplex_slots
+            .lock()
+            .await
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        let mut all = self.active_tracked_multiplex();
+        for p in from_map {
+            if !all.iter().any(|existing| Arc::ptr_eq(existing, &p)) {
+                all.push(p);
+            }
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for proc in all {
+            set.spawn(async move {
+                proc.shutdown_now().await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    fn active_tracked_multiplex(&self) -> Vec<Arc<MultiplexProc>> {
+        let mut tracked = self
+            .tracked_multiplex
+            .lock()
+            .expect("tracked_multiplex 锁不会中毒");
+        let mut out = Vec::new();
+        tracked.retain(|weak| {
+            if let Some(strong) = weak.upgrade() {
+                out.push(strong);
+                true
+            } else {
+                false
+            }
+        });
+        out
     }
 
     async fn drain_idle_pools(&self) {
@@ -249,9 +562,14 @@ impl Runner {
             .expect("idle 锁不会中毒")
             .drain(..)
             .collect();
+        let mut set = tokio::task::JoinSet::new();
         for worker in idle {
-            worker.stop().await;
+            set.spawn(async move {
+                worker.stop().await;
+            });
         }
+        while set.join_next().await.is_some() {}
+
         let dying: Vec<tokio::task::JoinHandle<()>> = self
             .dying
             .lock()
@@ -274,10 +592,16 @@ impl Runner {
         }
     }
 
-    /// 独立启动一次插件进程完成 `hello` 握手与自检后立即关闭进程，返回插件报告的握手信息。
+    /// 独立启动一次插件进程完成 `hello` 握手与自检后立即优雅关闭（协议 2 以 `role: "quick"` 启动并严格核对 `shutdown` 以退出码 0 结束）。
     pub async fn hello_check(&self, cancel: &CancellationToken) -> Result<HelloAck, PluginError> {
-        let (worker, ack) = self.spawn_and_greet(&[], cancel).await?;
-        worker.stop().await;
+        let (worker, ack) = self
+            .spawn_and_greet_role(&[], SessionRole::Quick, false, &self.dying, cancel)
+            .await?;
+        if self.config.plugin.manifest.protocol >= PROTOCOL_V2 {
+            worker.stop_strict().await.map_err(PluginError::Broken)?;
+        } else {
+            worker.stop().await;
+        }
         Ok(ack)
     }
 
@@ -288,15 +612,28 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<ClaimAnswer, PluginError> {
         self.ensure_op(Op::Claim)?;
-        let req = serde_json::json!({
-            "op": "claim",
-            "url": url.as_str(),
-        });
-        let ok = self.call_quick(req, cancel).await?;
         #[derive(Deserialize)]
         struct ClaimOk {
             claim: ClaimAnswer,
         }
+        let req = serde_json::json!({
+            "op": "claim",
+            "url": url.as_str(),
+        });
+        let limit = self.config.timeout.min(CLAIM_TIMEOUT);
+        let ok = if self.is_multiplex() {
+            self.call_multiplex_json(
+                SlotKey::Quick,
+                None,
+                req,
+                CallOptions::standard(CallTimeout::Fixed(limit), false),
+                true,
+                cancel,
+            )
+            .await?
+        } else {
+            self.call_quick(req, limit, cancel).await?
+        };
         serde_json::from_value::<ClaimOk>(ok)
             .map(|res| res.claim)
             .map_err(|error| PluginError::Crashed(format!("claim 响应格式错误：{error}")))
@@ -309,18 +646,377 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<Vec<OptionItem>, PluginError> {
         self.ensure_op(Op::Options)?;
-        let req = serde_json::json!({
-            "op": "options",
-            "key": key,
-        });
-        let ok = self.call_quick(req, cancel).await?;
         #[derive(Deserialize)]
         struct OptionsOk {
             options: Vec<OptionItem>,
         }
+        let req = serde_json::json!({
+            "op": "options",
+            "key": key,
+        });
+        let limit = self.config.timeout.min(OPTIONS_TIMEOUT);
+        let ok = if self.is_multiplex() {
+            let slot_key = match self.session_scope() {
+                SessionScope::Plugin => SlotKey::PluginShared,
+                SessionScope::Account => SlotKey::Quick,
+            };
+            self.call_multiplex_json(
+                slot_key,
+                None,
+                req,
+                CallOptions::standard(CallTimeout::Fixed(limit), false),
+                true,
+                cancel,
+            )
+            .await?
+        } else {
+            self.call_quick(req, limit, cancel).await?
+        };
         serde_json::from_value::<OptionsOk>(ok)
             .map(|res| res.options)
             .map_err(|error| PluginError::Crashed(format!("options 响应格式错误：{error}")))
+    }
+
+    /// 尽最大努力通知插件吊销指定账号的服务端会话（5 秒限时）。
+    pub async fn logout(
+        &self,
+        account_id: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<(), PluginError> {
+        self.ensure_op(Op::Logout)?;
+        if let Some(acc) = account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let direct = proxy_url.is_empty();
+        let req = serde_json::json!({
+            "op": "logout",
+            "account_id": account_id,
+            "proxy": proxy_url,
+        });
+        let ok = if self.is_multiplex() {
+            let slot_key = self.business_slot_key(account_id);
+            self.call_multiplex_json(
+                slot_key,
+                account_id,
+                req,
+                CallOptions::standard(CallTimeout::Fixed(BEST_EFFORT_OP_TIMEOUT), false),
+                direct,
+                cancel,
+            )
+            .await?
+        } else {
+            self.call_quick(req, BEST_EFFORT_OP_TIMEOUT, cancel).await?
+        };
+        if ok.is_object() {
+            Ok(())
+        } else {
+            Err(PluginError::Crashed(
+                "logout 响应的 ok 须为 JSON 对象".to_owned(),
+            ))
+        }
+    }
+
+    /// 放弃未完成任务后尽最大努力通知插件清理其内部缓存块（5 秒限时）。
+    pub async fn cleanup(
+        &self,
+        url: &Url,
+        account_id: Option<&str>,
+        media_id: &str,
+        format_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), PluginError> {
+        self.ensure_op(Op::Cleanup)?;
+        if let Some(acc) = account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
+        let req = serde_json::json!({
+            "op": "cleanup",
+            "url": url.as_str(),
+            "account_id": account_id,
+            "media_id": media_id,
+            "format_id": format_id,
+        });
+        let ok = if self.is_multiplex() {
+            let slot_key = self.business_slot_key(account_id);
+            self.call_multiplex_json(
+                slot_key,
+                account_id,
+                req,
+                CallOptions::standard(CallTimeout::Fixed(BEST_EFFORT_OP_TIMEOUT), false),
+                true,
+                cancel,
+            )
+            .await?
+        } else {
+            self.call_quick(req, BEST_EFFORT_OP_TIMEOUT, cancel).await?
+        };
+        if ok.is_object() {
+            Ok(())
+        } else {
+            Err(PluginError::Crashed(
+                "cleanup 响应的 ok 须为 JSON 对象".to_owned(),
+            ))
+        }
+    }
+
+    /// 打开一次分步 `login` 会话（30 秒 `open` 限时，`stderr` 全程屏蔽）。
+    pub async fn open_login(
+        self: &Arc<Self>,
+        flow: &str,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<(FlowSession, LoginStep), PluginError> {
+        self.ensure_op(Op::Login)?;
+        if self.config.plugin.manifest.protocol < PROTOCOL_V2 {
+            return Err(PluginError::Unsupported(format!(
+                "插件 {} 为协议第 1 版，不支持原生 login 会话",
+                self.id()
+            )));
+        }
+        validate_ui_key(flow, "flow").map_err(PluginError::Other)?;
+        if self.closing.is_cancelled() || self.slots.is_closed() {
+            return Err(PluginError::Replacing);
+        }
+
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let direct = proxy_url.is_empty();
+        let req = serde_json::json!({
+            "op": "login",
+            "flow": flow,
+            "event": "open",
+            "proxy": proxy_url,
+        });
+
+        let (mut session, raw_len, ok_val) = if self.is_multiplex() {
+            let ephemeral = self.session_scope() == SessionScope::Account;
+            let proc = if ephemeral {
+                let (proc, _) = self
+                    .spawn_multiplex_instance(SlotKey::Login(flow.to_owned()), None, cancel)
+                    .await?;
+                proc
+            } else {
+                self.get_or_spawn_multiplex(SlotKey::PluginShared, None, cancel)
+                    .await?
+            };
+            let lease = match proc.acquire_flow_lease() {
+                Ok(lease) => lease,
+                Err(err) => {
+                    if ephemeral {
+                        proc.shutdown_now().await;
+                    }
+                    return Err(err);
+                }
+            };
+            let reply = match proc
+                .call(
+                    req,
+                    CallOptions::standard(CallTimeout::Fixed(FLOW_OPEN_TIMEOUT), true),
+                    |_| {},
+                    cancel,
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    drop(lease);
+                    if ephemeral {
+                        proc.shutdown_now().await;
+                    } else if matches!(err, PluginError::TimedOut(_)) && proc.is_usable() {
+                        send_best_effort_flow_cancel_multiplex(&proc, Op::Login, flow, 0).await;
+                    }
+                    return Err(err);
+                }
+            };
+            let ok = match (reply.ok, reply.error) {
+                (Some(ok), None) => ok,
+                (None, Some(err)) => {
+                    drop(lease);
+                    if ephemeral {
+                        proc.shutdown_now().await;
+                    }
+                    return Err(self.sanitize_wire_error(err, direct));
+                }
+                _ => {
+                    drop(lease);
+                    if ephemeral {
+                        proc.shutdown_now().await;
+                    }
+                    return Err(PluginError::Crashed(
+                        "login 响应须恰好包含 ok 或 error 之一".to_owned(),
+                    ));
+                }
+            };
+            let sess = FlowSession {
+                runner: self.clone(),
+                op: Op::Login,
+                flow: flow.to_owned(),
+                current_rev: 0,
+                current_view: None,
+                finished: false,
+                ephemeral_login: ephemeral,
+                direct,
+                backend: FlowBackend::Multiplex(Some(lease)),
+            };
+            (sess, reply.raw_line.len(), ok)
+        } else {
+            let (mut worker, _) = self
+                .spawn_and_greet_role(&[], SessionRole::Worker, true, &self.dying, cancel)
+                .await?;
+            let (raw_len, ok) = self
+                .call_stateless_flow_step(&mut worker, req, FLOW_OPEN_TIMEOUT, direct, true, cancel)
+                .await?;
+            let sess = FlowSession {
+                runner: self.clone(),
+                op: Op::Login,
+                flow: flow.to_owned(),
+                current_rev: 0,
+                current_view: None,
+                finished: false,
+                ephemeral_login: false,
+                direct,
+                backend: FlowBackend::Stateless(Some(Box::new(worker))),
+            };
+            (sess, raw_len, ok)
+        };
+
+        match parse_login_step(raw_len, ok_val, 0, false) {
+            Ok(step) => {
+                session.apply_login_step(&step).await;
+                Ok((session, step))
+            }
+            Err(violation) => {
+                session.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
+    }
+
+    /// 打开一次分步 `browse` 会话（30 秒 `open` 限时）。
+    pub async fn open_browse(
+        self: &Arc<Self>,
+        flow: &str,
+        entry: &str,
+        account_id: Option<&str>,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<(FlowSession, BrowseStep), PluginError> {
+        self.ensure_op(Op::Browse)?;
+        if self.config.plugin.manifest.protocol < PROTOCOL_V2 {
+            return Err(PluginError::Unsupported(format!(
+                "插件 {} 为协议第 1 版，不支持原生 browse 会话",
+                self.id()
+            )));
+        }
+        validate_ui_key(flow, "flow").map_err(PluginError::Other)?;
+        validate_ui_key(entry, "entry").map_err(PluginError::Other)?;
+        let declared_entry = self.config.plugin.manifest.ui.as_ref().is_some_and(|ui| {
+            ui.entries
+                .iter()
+                .any(|e| e.key == entry && e.op == UiEntryOp::Browse)
+        });
+        if !declared_entry {
+            return Err(PluginError::Unsupported(format!(
+                "插件 {} 未声明 browse 入口 {entry}",
+                self.id()
+            )));
+        }
+        if let Some(acc) = account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
+        if self.closing.is_cancelled() || self.slots.is_closed() {
+            return Err(PluginError::Replacing);
+        }
+
+        let proxy_url = proxy.map_or_else(String::new, Url::to_string);
+        let direct = proxy_url.is_empty();
+        let req = serde_json::json!({
+            "op": "browse",
+            "flow": flow,
+            "event": "open",
+            "entry": entry,
+            "account_id": account_id,
+            "proxy": proxy_url,
+        });
+
+        let (mut session, raw_len, ok_val) = if self.is_multiplex() {
+            let slot_key = self.business_slot_key(account_id);
+            let (proc, lease, reply) = self
+                .open_flow_on_multiplex(slot_key, account_id, Op::Browse, flow, req, cancel)
+                .await?;
+            let ok = match (reply.ok, reply.error) {
+                (Some(ok), None) => ok,
+                (None, Some(err)) => {
+                    drop(lease);
+                    return Err(self.sanitize_wire_error(err, direct));
+                }
+                _ => {
+                    drop(lease);
+                    proc.force_kill_due_to(None, "browse 响应缺少 ok 与 error")
+                        .await;
+                    return Err(PluginError::Crashed(
+                        "browse 响应须恰好包含 ok 或 error 之一".to_owned(),
+                    ));
+                }
+            };
+            let sess = FlowSession {
+                runner: self.clone(),
+                op: Op::Browse,
+                flow: flow.to_owned(),
+                current_rev: 0,
+                current_view: None,
+                finished: false,
+                ephemeral_login: false,
+                direct,
+                backend: FlowBackend::Multiplex(Some(lease)),
+            };
+            (sess, reply.raw_line.len(), ok)
+        } else {
+            let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
+            let alive = idle.and_then(|mut w| w.alive().then_some(w));
+            let mut worker = match alive {
+                Some(w) => w,
+                None => {
+                    self.spawn_and_greet_role(&[], SessionRole::Worker, false, &self.dying, cancel)
+                        .await?
+                        .0
+                }
+            };
+            let (raw_len, ok) = self
+                .call_stateless_flow_step(
+                    &mut worker,
+                    req,
+                    FLOW_OPEN_TIMEOUT,
+                    direct,
+                    false,
+                    cancel,
+                )
+                .await?;
+            let sess = FlowSession {
+                runner: self.clone(),
+                op: Op::Browse,
+                flow: flow.to_owned(),
+                current_rev: 0,
+                current_view: None,
+                finished: false,
+                ephemeral_login: false,
+                direct,
+                backend: FlowBackend::Stateless(Some(Box::new(worker))),
+            };
+            (sess, raw_len, ok)
+        };
+
+        match parse_browse_step(raw_len, ok_val, 0) {
+            Ok(step) => {
+                session.apply_browse_step(&step).await;
+                Ok((session, step))
+            }
+            Err(violation) => {
+                session.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
     }
 
     /// 经可选的代理地址 `proxy`（`None` 为直连）调用插件的 `resolve` 操作解析网址。
@@ -331,8 +1027,57 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<ResolveOutput, PluginError> {
         self.ensure_op(Op::Resolve)?;
+        if let Some(acc) = &request.account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
         let direct = proxy_url.is_empty();
+        let has_browser_perm = self
+            .config
+            .plugin
+            .manifest
+            .permissions
+            .contains(&Permission::BrowserCookies);
+
+        let mut payload = serde_json::json!({
+            "op": "resolve",
+            "url": request.url.as_str(),
+            "proxy": proxy_url,
+            "cookies": request.cookies,
+            "site": site_of(&request.url),
+            "expected_id": request.expected_id,
+        });
+        if self.config.plugin.manifest.protocol >= PROTOCOL_V2 {
+            payload.as_object_mut().expect("JSON 对象").insert(
+                "account_id".to_owned(),
+                request
+                    .account_id
+                    .as_deref()
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+        }
+
+        if self.is_multiplex() {
+            if self.closing.is_cancelled() || self.slots.is_closed() {
+                return Err(PluginError::Replacing);
+            }
+            let slot_key = self.business_slot_key(request.account_id.as_deref());
+            let timeout_policy = CallTimeout::Resolve {
+                normal: self.config.timeout,
+                cookie_wait: has_browser_perm.then_some(COOKIE_WAIT),
+            };
+            let raw_ok = self
+                .call_multiplex_json(
+                    slot_key,
+                    request.account_id.as_deref(),
+                    payload,
+                    CallOptions::standard(timeout_policy, false),
+                    direct,
+                    cancel,
+                )
+                .await?;
+            return self.validate_resolve_ok(raw_ok, None).await;
+        }
 
         let _slot = tokio::select! {
             slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
@@ -347,28 +1092,19 @@ impl Runner {
 
         let id = worker.next_id;
         worker.next_id += 1;
-        let payload = serde_json::json!({
-            "id": id,
-            "op": "resolve",
-            "url": request.url.as_str(),
-            "proxy": proxy_url,
-            "cookies": request.cookies,
-            "site": site_of(&request.url),
-            "expected_id": request.expected_id,
-        });
+        payload
+            .as_object_mut()
+            .expect("JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
 
-        let has_browser_perm = self
-            .config
-            .plugin
-            .manifest
-            .permissions
-            .contains(&Permission::BrowserCookies);
         let mut deadline = tokio::time::Instant::now() + self.config.timeout;
         let mut waiting_cookies = false;
 
         if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
-            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
-            return Err(PluginError::Crashed(with_stderr(&reason, &worker)));
+            await_worker_stderr(&mut worker).await;
+            let detail = with_stderr(&reason, &worker);
+            worker.stop().await;
+            return Err(PluginError::Crashed(detail));
         }
 
         let (envelope, worker) = loop {
@@ -401,83 +1137,14 @@ impl Runner {
         };
 
         match (envelope.ok, envelope.error) {
-            (Some(raw_ok), None) => {
-                let wire: WireResolveOk = match serde_json::from_value(raw_ok) {
-                    Ok(wire) => wire,
-                    Err(error) => {
-                        let detail =
-                            with_stderr(&format!("resolve 响应解析失败：{error}"), &worker);
-                        worker.stop().await;
-                        return Err(PluginError::Crashed(detail));
-                    }
-                };
-                let output = match wire.into_output(self.id()) {
-                    Ok(output) => output,
-                    Err(msg) => {
-                        let detail = with_stderr(&msg, &worker);
-                        worker.stop().await;
-                        return Err(PluginError::Crashed(detail));
-                    }
-                };
-                if let ResolveOutput::Media(media) = &output {
-                    let ops = &self.config.plugin.manifest.ops;
-                    if !ops.contains(&Op::Download)
-                        && media
-                            .formats
-                            .iter()
-                            .any(|fmt| fmt.download == DownloadBy::Plugin)
-                    {
-                        worker.stop().await;
-                        return Err(PluginError::Crashed(format!(
-                            "插件 {} 返回了 download: \"plugin\" 的格式，但清单 ops 未声明 download",
-                            self.id()
-                        )));
-                    }
-                    if !ops.contains(&Op::Key)
-                        && media
-                            .formats
-                            .iter()
-                            .any(|fmt| fmt.hooks.contains(&HookKind::Key))
-                    {
-                        worker.stop().await;
-                        return Err(PluginError::Crashed(format!(
-                            "插件 {} 返回了 hooks 含 key 的格式，但清单 ops 未声明 key",
-                            self.id()
-                        )));
-                    }
-                    if !ops.contains(&Op::Segment)
-                        && media
-                            .formats
-                            .iter()
-                            .any(|fmt| fmt.hooks.contains(&HookKind::Segment))
-                    {
-                        worker.stop().await;
-                        return Err(PluginError::Crashed(format!(
-                            "插件 {} 返回了 hooks 含 segment 的格式，但清单 ops 未声明 segment",
-                            self.id()
-                        )));
-                    }
-                }
-                if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
-                    worker.stop().await;
-                } else {
-                    self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
-                }
-
-                if let ResolveOutput::Media(media) = &output
-                    && media.incomplete
-                {
-                    self.check_runtimes_present()?;
-                }
-                Ok(output)
-            }
+            (Some(raw_ok), None) => self.validate_resolve_ok(raw_ok, Some(worker)).await,
             (None, Some(err)) => {
                 if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
                     worker.stop().await;
                 } else {
                     self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
                 }
-                Err(err.into_plugin_error(direct))
+                Err(self.sanitize_wire_error(err, direct))
             }
             _ => {
                 let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
@@ -487,9 +1154,100 @@ impl Runner {
         }
     }
 
-    /// 另起独占插件进程把 `format` 指定的格式下载到 `output`（`proxy` 为 `None` 表示直连），进度回调 `(bytes, total)`。
+    async fn validate_resolve_ok(
+        &self,
+        raw_ok: serde_json::Value,
+        worker: Option<Worker>,
+    ) -> Result<ResolveOutput, PluginError> {
+        let decorate = |msg: &str, w: &Option<Worker>| -> String {
+            match w {
+                Some(worker) => with_stderr(msg, worker),
+                None => msg.to_owned(),
+            }
+        };
+        let wire: WireResolveOk = match serde_json::from_value(raw_ok) {
+            Ok(wire) => wire,
+            Err(error) => {
+                let detail = decorate(&format!("resolve 响应解析失败：{error}"), &worker);
+                if let Some(w) = worker {
+                    w.stop().await;
+                }
+                return Err(PluginError::Crashed(detail));
+            }
+        };
+        let output = match wire.into_output(self.id()) {
+            Ok(output) => output,
+            Err(msg) => {
+                let detail = decorate(&msg, &worker);
+                if let Some(w) = worker {
+                    w.stop().await;
+                }
+                return Err(PluginError::Crashed(detail));
+            }
+        };
+        if let ResolveOutput::Media(media) = &output {
+            let ops = &self.config.plugin.manifest.ops;
+            if !ops.contains(&Op::Download)
+                && media
+                    .formats
+                    .iter()
+                    .any(|fmt| fmt.download == DownloadBy::Plugin)
+            {
+                if let Some(w) = worker {
+                    w.stop().await;
+                }
+                return Err(PluginError::Crashed(format!(
+                    "插件 {} 返回了 download: \"plugin\" 的格式，但清单 ops 未声明 download",
+                    self.id()
+                )));
+            }
+            if !ops.contains(&Op::Key)
+                && media
+                    .formats
+                    .iter()
+                    .any(|fmt| fmt.hooks.contains(&HookKind::Key))
+            {
+                if let Some(w) = worker {
+                    w.stop().await;
+                }
+                return Err(PluginError::Crashed(format!(
+                    "插件 {} 返回了 hooks 含 key 的格式，但清单 ops 未声明 key",
+                    self.id()
+                )));
+            }
+            if !ops.contains(&Op::Segment)
+                && media
+                    .formats
+                    .iter()
+                    .any(|fmt| fmt.hooks.contains(&HookKind::Segment))
+            {
+                if let Some(w) = worker {
+                    w.stop().await;
+                }
+                return Err(PluginError::Crashed(format!(
+                    "插件 {} 返回了 hooks 含 segment 的格式，但清单 ops 未声明 segment",
+                    self.id()
+                )));
+            }
+        }
+        if let Some(worker) = worker {
+            if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
+                worker.stop().await;
+            } else {
+                self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
+            }
+        }
+        if let ResolveOutput::Media(media) = &output
+            && media.incomplete
+        {
+            self.check_runtimes_present()?;
+        }
+        Ok(output)
+    }
+
+    /// 把 `format` 指定的格式下载到 `output`（`proxy` 为 `None` 表示直连），进度回调 `(bytes, total)`。
     ///
-    /// `output` 的文件名须仅含安全字符（不含 `$`、`~`、路径分隔符），结束、出错或取消后均等待整个进程组退出释放文件句柄。
+    /// 无状态模式另起独占子进程并在结束时终止进程组；`multiplex` 模式在对应常驻槽内全双工写出暂存文件并支持请求级协作取消与动态调速。
     pub async fn download(
         &self,
         request: &DownloadRequest,
@@ -500,6 +1258,9 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<(), PluginError> {
         self.ensure_op(Op::Download)?;
+        if let Some(acc) = &request.account_id {
+            validate_account_id(acc).map_err(PluginError::Other)?;
+        }
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
         let direct = proxy_url.is_empty();
         let (Some(dir), Some(raw_name)) = (output.parent(), output.file_name()) else {
@@ -525,14 +1286,12 @@ impl Runner {
             )));
         }
 
+        std::fs::create_dir_all(dir).map_err(|err| {
+            PluginError::Disk(format!("创建下载暂存目录 {} 失败：{err}", dir.display()))
+        })?;
         let abs_dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let (mut worker, _) = self
-            .spawn_and_greet(std::slice::from_ref(&abs_dir), cancel)
-            .await?;
-        let id = worker.next_id;
-        worker.next_id += 1;
-        let payload = serde_json::json!({
-            "id": id,
+
+        let mut payload = serde_json::json!({
             "op": "download",
             "url": request.url.as_str(),
             "format": format_key_wire(format),
@@ -542,9 +1301,68 @@ impl Runner {
             "cookies": request.cookies,
             "site": site_of(&request.url),
         });
+        if self.config.plugin.manifest.protocol >= PROTOCOL_V2 {
+            let obj = payload.as_object_mut().expect("JSON 对象");
+            obj.insert(
+                "account_id".to_owned(),
+                request
+                    .account_id
+                    .as_deref()
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+            obj.insert(
+                "media_id".to_owned(),
+                serde_json::Value::String(request.media_id.clone()),
+            );
+            obj.insert(
+                "speed_limit".to_owned(),
+                request
+                    .speed_limit
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+        }
+
+        if self.is_multiplex() {
+            if self.closing.is_cancelled() || self.slots.is_closed() {
+                return Err(PluginError::Replacing);
+            }
+            let slot_key = self.business_slot_key(request.account_id.as_deref());
+            let dl_opts = CallOptions {
+                timeout_policy: CallTimeout::Stall(STALL),
+                task_id: request.task_id,
+                download_speed_limit: request.speed_limit,
+                is_download: true,
+                suppress_stderr: false,
+                allow_when_draining: false,
+            };
+            let _ok = self
+                .call_multiplex_streaming(
+                    (slot_key, request.account_id.as_deref(), direct),
+                    payload,
+                    dl_opts,
+                    |ev| {
+                        if let IntermediateEvent::Progress { bytes, total } = ev {
+                            progress(bytes, total);
+                        }
+                    },
+                    cancel,
+                )
+                .await?;
+            return Ok(());
+        }
+
+        let (mut worker, _) = self
+            .spawn_and_greet(std::slice::from_ref(&abs_dir), cancel)
+            .await?;
+        let id = worker.next_id;
+        worker.next_id += 1;
+        payload
+            .as_object_mut()
+            .expect("JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
 
         if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
-            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            await_worker_stderr(&mut worker).await;
             let err = PluginError::Crashed(with_stderr(&reason, &worker));
             worker.stop().await;
             return Err(err);
@@ -555,7 +1373,7 @@ impl Runner {
             let line = match waited {
                 Waited::Line(Ok(line)) => line,
                 Waited::Line(Err(reason)) => {
-                    let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+                    await_worker_stderr(&mut worker).await;
                     break Err(PluginError::Crashed(with_stderr(&reason, &worker)));
                 }
                 Waited::TimedOut => break Err(PluginError::TimedOut(STALL.as_secs())),
@@ -588,7 +1406,7 @@ impl Runner {
             }
             match (env.ok, env.error) {
                 (Some(_), None) => break Ok(()),
-                (None, Some(err)) => break Err(err.into_plugin_error(direct)),
+                (None, Some(err)) => break Err(self.sanitize_wire_error(err, direct)),
                 _ => {
                     break Err(PluginError::Crashed(with_stderr(
                         "download 最终响应须包含 ok 或 error",
@@ -603,10 +1421,16 @@ impl Runner {
     }
 
     /// 创建一次 HLS 下载专属的回调会话，用于复用子进程处理 `key` / `segment` 回调。
-    ///
-    /// 若该次下载启用 `segment` 回调，传入用于中转分片的专属临时目录 `work_dir`（沙盒仅额外放行该目录，不暴露任务目录中的其余文件）；
-    /// 仅启用 `key` 回调时传 `None`。下载结束或取消后应调用 [`HookSession::close`] 等待子进程退出释放句柄。
     pub fn hook_session(self: &Arc<Self>, work_dir: Option<&Path>) -> HookSession {
+        self.hook_session_for_account(work_dir, None)
+    }
+
+    /// 创建绑定可选 `account_id` 的 HLS 回调会话（`multiplex` 模式下直接复用对应常驻槽进程，不争用账号排他文件锁）。
+    pub fn hook_session_for_account(
+        self: &Arc<Self>,
+        work_dir: Option<&Path>,
+        account_id: Option<&str>,
+    ) -> HookSession {
         let work_dir = work_dir.map(|dir| {
             std::fs::canonicalize(dir)
                 .or_else(|_| std::path::absolute(dir))
@@ -614,6 +1438,7 @@ impl Runner {
         });
         let inner = Arc::new(HookSessionInner {
             runner: self.clone(),
+            account_id: account_id.map(str::to_owned),
             work_dir,
             idle: Mutex::new(VecDeque::new()),
             slots: Semaphore::new(WORKERS),
@@ -630,9 +1455,286 @@ impl Runner {
         HookSession { inner }
     }
 
+    fn business_slot_key(&self, account_id: Option<&str>) -> SlotKey {
+        match self.session_scope() {
+            SessionScope::Plugin => SlotKey::PluginShared,
+            SessionScope::Account => match account_id {
+                Some(acc) => SlotKey::Account(account_dir_key(acc)),
+                None => SlotKey::Anonymous,
+            },
+        }
+    }
+
+    fn sanitize_wire_error(&self, err: WireError, direct: bool) -> PluginError {
+        let mapped = err.into_plugin_error(direct);
+        if matches!(mapped, PluginError::AccountRequired { .. })
+            && !self.config.plugin.manifest.ops.contains(&Op::Login)
+        {
+            return PluginError::Crashed(format!(
+                "插件 {} 返回了 account_required 错误，但清单 ops 未声明 login",
+                self.id()
+            ));
+        }
+        mapped
+    }
+
+    async fn get_or_spawn_multiplex(
+        &self,
+        slot_key: SlotKey,
+        account_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<MultiplexProc>, PluginError> {
+        if self.closing.is_cancelled() || self.retired.load(Ordering::Acquire) {
+            return Err(PluginError::Replacing);
+        }
+        let mut map = self.multiplex_slots.lock().await;
+        if let Some(existing) = map.get(&slot_key)
+            && existing.is_usable()
+        {
+            return Ok(existing.clone());
+        }
+        map.remove(&slot_key);
+        let (proc, _) = self
+            .spawn_multiplex_instance(slot_key.clone(), account_id, cancel)
+            .await?;
+        map.insert(slot_key, proc.clone());
+        Ok(proc)
+    }
+
+    async fn spawn_multiplex_instance(
+        &self,
+        slot_key: SlotKey,
+        account_id: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Arc<MultiplexProc>, HelloAck), PluginError> {
+        let (initial_proxy, initial_speed_limit) = {
+            let st = self.control_state.lock().expect("control_state 锁不会中毒");
+            let limit = st
+                .slot_speed_limits
+                .get(&slot_key)
+                .copied()
+                .unwrap_or(st.process_speed_limit);
+            (st.proxy.clone(), limit)
+        };
+        let spec = MultiplexSpawnSpec {
+            plugin: self.config.plugin.clone(),
+            slot_key,
+            account_id: account_id.map(str::to_owned),
+            runtimes: self.config.runtimes.clone(),
+            site_dir: self.config.site_dir.clone(),
+            base_data_dir: self.config.data_dir.clone(),
+            base_cache_dir: self.config.cache_dir.clone(),
+            sdk_dir: self.config.sdk_dir.clone(),
+            effective_settings: self.effective_settings.clone(),
+            initial_proxy,
+            initial_speed_limit,
+            slot_gates: self.config.slot_gates.clone(),
+        };
+        let (proc, ack) = MultiplexProc::spawn(spec, cancel).await?;
+        let mut tracked = self
+            .tracked_multiplex
+            .lock()
+            .expect("tracked_multiplex 锁不会中毒");
+        tracked.retain(|w| w.strong_count() > 0);
+        tracked.push(Arc::downgrade(&proc));
+        Ok((proc, ack))
+    }
+
+    async fn open_flow_on_multiplex(
+        &self,
+        slot_key: SlotKey,
+        account_id: Option<&str>,
+        op: Op,
+        flow: &str,
+        req: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            Arc<MultiplexProc>,
+            MultiplexFlowLease,
+            crate::multiplex::TerminalReply,
+        ),
+        PluginError,
+    > {
+        let mut attempt = 0u8;
+        loop {
+            let proc = self
+                .get_or_spawn_multiplex(slot_key.clone(), account_id, cancel)
+                .await?;
+            let Ok(lease) = proc.acquire_flow_lease() else {
+                attempt += 1;
+                if attempt > 1 {
+                    return Err(PluginError::Replacing);
+                }
+                continue;
+            };
+            match proc
+                .call(
+                    req.clone(),
+                    CallOptions::standard(CallTimeout::Fixed(FLOW_OPEN_TIMEOUT), op == Op::Login),
+                    |_| {},
+                    cancel,
+                )
+                .await
+            {
+                Ok(reply) => return Ok((proc, lease, reply)),
+                Err(PluginError::Replacing)
+                    if attempt == 0
+                        && !self.closing.is_cancelled()
+                        && !self.retired.load(Ordering::Acquire) =>
+                {
+                    attempt += 1;
+                    drop(lease);
+                    continue;
+                }
+                Err(err) => {
+                    drop(lease);
+                    if matches!(err, PluginError::TimedOut(_)) && proc.is_usable() {
+                        send_best_effort_flow_cancel_multiplex(&proc, op, flow, 0).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    async fn call_multiplex_json(
+        &self,
+        slot_key: SlotKey,
+        account_id: Option<&str>,
+        payload: serde_json::Value,
+        options: CallOptions,
+        direct: bool,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, PluginError> {
+        self.call_multiplex_streaming(
+            (slot_key, account_id, direct),
+            payload,
+            options,
+            |_| {},
+            cancel,
+        )
+        .await
+    }
+
+    async fn call_multiplex_streaming(
+        &self,
+        route: (SlotKey, Option<&str>, bool),
+        payload: serde_json::Value,
+        options: CallOptions,
+        mut on_intermediate: impl FnMut(IntermediateEvent),
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, PluginError> {
+        let (slot_key, account_id, direct) = route;
+        let mut attempt = 0u8;
+        let reply = loop {
+            let proc = self
+                .get_or_spawn_multiplex(slot_key.clone(), account_id, cancel)
+                .await?;
+            match proc
+                .call(payload.clone(), options, &mut on_intermediate, cancel)
+                .await
+            {
+                Ok(reply) => break reply,
+                Err(PluginError::Replacing)
+                    if attempt == 0
+                        && !self.closing.is_cancelled()
+                        && !self.retired.load(Ordering::Acquire) =>
+                {
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        match (reply.ok, reply.error) {
+            (Some(ok), None) => Ok(ok),
+            (None, Some(err)) => Err(self.sanitize_wire_error(err, direct)),
+            _ => Err(PluginError::Crashed(
+                "响应须恰好包含 ok 或 error 之一".to_owned(),
+            )),
+        }
+    }
+
+    async fn call_stateless_flow_step(
+        &self,
+        worker: &mut Worker,
+        mut req_obj: serde_json::Value,
+        limit: Duration,
+        direct: bool,
+        suppress_stderr: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(usize, serde_json::Value), PluginError> {
+        let id = worker.next_id;
+        worker.next_id += 1;
+        req_obj
+            .as_object_mut()
+            .expect("JSON 对象")
+            .insert("id".to_owned(), serde_json::Value::from(id));
+        if let Err(reason) = send_line(worker, &req_obj.to_string()).await {
+            await_worker_stderr(worker).await;
+            let detail = if suppress_stderr {
+                reason
+            } else {
+                with_stderr(&reason, worker)
+            };
+            return Err(PluginError::Crashed(detail));
+        }
+
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let waited = wait_line(worker, remaining, cancel).await;
+            let line = match waited {
+                Waited::Line(Ok(line)) => line,
+                Waited::Line(Err(reason)) => {
+                    await_worker_stderr(worker).await;
+                    let detail = if suppress_stderr {
+                        reason
+                    } else {
+                        with_stderr(&reason, worker)
+                    };
+                    return Err(PluginError::Crashed(detail));
+                }
+                Waited::TimedOut => return Err(PluginError::TimedOut(limit.as_secs())),
+                Waited::Cancelled => return Err(PluginError::Cancelled),
+            };
+            let raw_len = line.len();
+            let env: Envelope = serde_json::from_str(&line).map_err(|err| {
+                let msg = format!("响应不是合法的协议 JSON：{err}");
+                PluginError::Crashed(if suppress_stderr {
+                    msg
+                } else {
+                    with_stderr(&msg, worker)
+                })
+            })?;
+            if env.id != id {
+                return Err(PluginError::Crashed(format!(
+                    "响应编号 {} 与请求编号 {id} 不一致",
+                    env.id
+                )));
+            }
+            if env.ok.is_none()
+                && env.error.is_none()
+                && (env.stage.is_some() || env.progress.is_some())
+            {
+                continue;
+            }
+            return match (env.ok, env.error) {
+                (Some(ok), None) => Ok((raw_len, ok)),
+                (None, Some(err)) => Err(self.sanitize_wire_error(err, direct)),
+                _ => Err(PluginError::Crashed(
+                    "交互响应须恰好包含 ok 或 error 之一".to_owned(),
+                )),
+            };
+        }
+    }
+
     async fn call_quick(
         &self,
         mut req_obj: serde_json::Value,
+        limit: Duration,
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value, PluginError> {
         let mut slot = tokio::select! {
@@ -645,7 +1747,11 @@ impl Runner {
         let alive = slot.take().and_then(|mut w| w.alive().then_some(w));
         let mut worker = match alive {
             Some(w) => w,
-            None => self.spawn_and_greet(&[], cancel).await?.0,
+            None => {
+                self.spawn_and_greet_role(&[], SessionRole::Quick, false, &self.dying, cancel)
+                    .await?
+                    .0
+            }
         };
         let id = worker.next_id;
         worker.next_id += 1;
@@ -655,13 +1761,13 @@ impl Runner {
             .insert("id".to_owned(), serde_json::Value::from(id));
 
         if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
-            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
             return Err(PluginError::Crashed(detail));
         }
-        let timeout_secs = self.config.timeout.as_secs();
-        let (env, worker) = recv_final_envelope(worker, id, self.config.timeout, cancel, || {
+        let timeout_secs = limit.as_secs();
+        let (env, worker) = recv_final_envelope(worker, id, limit, cancel, || {
             PluginError::TimedOut(timeout_secs)
         })
         .await?;
@@ -680,7 +1786,7 @@ impl Runner {
                 } else {
                     *slot = Some(worker);
                 }
-                Err(err.into_plugin_error(true))
+                Err(self.sanitize_wire_error(err, true))
             }
             _ => {
                 let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
@@ -722,8 +1828,14 @@ impl Runner {
         extra_rw_dirs: &[PathBuf],
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
-        self.spawn_and_greet_with_dying(extra_rw_dirs, &self.dying, cancel)
-            .await
+        self.spawn_and_greet_role(
+            extra_rw_dirs,
+            SessionRole::Worker,
+            false,
+            &self.dying,
+            cancel,
+        )
+        .await
     }
 
     async fn spawn_and_greet_with_dying(
@@ -732,8 +1844,55 @@ impl Runner {
         dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
+        self.spawn_and_greet_role(extra_rw_dirs, SessionRole::Worker, false, dying, cancel)
+            .await
+    }
+
+    async fn spawn_and_greet_role(
+        &self,
+        extra_rw_dirs: &[PathBuf],
+        role: SessionRole,
+        suppress_stderr: bool,
+        dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+        cancel: &CancellationToken,
+    ) -> Result<(Worker, HelloAck), PluginError> {
         self.check_runtimes_present()?;
-        let (sdk_path, tmp_dir) = self.prepare_dirs_and_sdk()?;
+        let protocol = self.config.plugin.manifest.protocol;
+        let (mode, raw_scope) = self.config.plugin.manifest.effective_session();
+        let scope = raw_scope.unwrap_or(SessionScope::Plugin);
+        let (proc_data_dir, proc_cache_dir) = if protocol >= PROTOCOL_V2
+            && scope == SessionScope::Account
+        {
+            let slot_key = match role {
+                SessionRole::Quick => SlotKey::Quick,
+                SessionRole::Anonymous => SlotKey::Anonymous,
+                SessionRole::Login | SessionRole::Account | SessionRole::Worker => SlotKey::Quick,
+            };
+            let (d, c, _) = slot_paths_and_role(
+                scope,
+                &self.config.data_dir,
+                &self.config.cache_dir,
+                &slot_key,
+            );
+            (d, c)
+        } else {
+            (self.config.data_dir.clone(), self.config.cache_dir.clone())
+        };
+
+        let uses_root_shared_dir = proc_data_dir == self.config.data_dir;
+        let shared_dir_guard = if uses_root_shared_dir {
+            Some(
+                self.config
+                    .slot_gates
+                    .acquire_shared_dir_read(self.id(), cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let (sdk_path, tmp_dir) =
+            prepare_dirs_and_sdk_at(&proc_data_dir, &proc_cache_dir, &self.config.sdk_dir)?;
         let python = self
             .config
             .runtimes
@@ -744,7 +1903,7 @@ impl Runner {
         #[cfg(unix)]
         command.process_group(0);
         command
-            .current_dir(&self.config.data_dir)
+            .current_dir(&proc_data_dir)
             .env("TMPDIR", &tmp_dir)
             .env("TEMP", &tmp_dir)
             .env("TMP", &tmp_dir)
@@ -761,7 +1920,11 @@ impl Runner {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(if suppress_stderr {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .kill_on_drop(true);
 
         let mut effective_python = python.clone();
@@ -780,7 +1943,13 @@ impl Runner {
                 command.env_remove(name);
             }
             if solen_sandbox::support().is_supported() {
-                let policy = self.build_sandbox_policy(python, &sdk_path, extra_rw_dirs)?;
+                let policy = self.build_sandbox_policy_at(
+                    python,
+                    &sdk_path,
+                    &proc_data_dir,
+                    &proc_cache_dir,
+                    extra_rw_dirs,
+                )?;
                 effective_python = policy.effective_program(python);
                 solen_sandbox::apply(&mut command, &policy)
                     .map_err(|err| PluginError::Broken(format!("配置插件沙盒失败：{err}")))?;
@@ -790,35 +1959,42 @@ impl Runner {
         let mut child = command.spawn().map_err(classify_spawn_error)?;
         let stdin = child.stdin.take().expect("stdin 已设为 piped");
         let stdout = BufReader::new(child.stdout.take().expect("stdout 已设为 piped"));
-        let mut stderr_pipe = child.stderr.take().expect("stderr 已设为 piped");
         let stderr = Arc::new(Mutex::new(String::new()));
-        let tail = stderr.clone();
-        let reading = tokio::spawn(async move {
-            let mut buffer = vec![0u8; 4096];
-            while let Ok(read) = stderr_pipe.read(&mut buffer).await {
-                if read == 0 {
-                    break;
+        let reading = if suppress_stderr {
+            None
+        } else {
+            let mut stderr_pipe = child.stderr.take().expect("stderr 已设为 piped");
+            let tail = stderr.clone();
+            Some(tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                while let Ok(read) = stderr_pipe.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    let mut tail = tail.lock().expect("stderr 锁不会中毒");
+                    tail.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    if tail.len() > STDERR_TAIL {
+                        let cut = tail.len() - STDERR_TAIL;
+                        let cut = (cut..tail.len())
+                            .find(|index| tail.is_char_boundary(*index))
+                            .unwrap_or(tail.len());
+                        tail.drain(..cut);
+                    }
                 }
-                let mut tail = tail.lock().expect("stderr 锁不会中毒");
-                tail.push_str(&String::from_utf8_lossy(&buffer[..read]));
-                if tail.len() > STDERR_TAIL {
-                    let cut = tail.len() - STDERR_TAIL;
-                    let cut = (cut..tail.len())
-                        .find(|index| tail.is_char_boundary(*index))
-                        .unwrap_or(tail.len());
-                    tail.drain(..cut);
-                }
-            }
-        });
+            }))
+        };
 
         let mut worker = Worker {
+            protocol,
+            suppress_stderr,
             child: Some(child),
             dying: dying.clone(),
-            stdin,
-            stdout,
+            stdin: Some(stdin),
+            stdout: Some(stdout),
             stderr,
             reading,
             next_id: 1,
+            shared_dir_guard,
         };
 
         let runtimes_wire: BTreeMap<&str, String> = self
@@ -837,18 +2013,37 @@ impl Runner {
             })
             .collect();
 
-        let hello = serde_json::json!({
-            "id": 0,
-            "op": "hello",
-            "protocol": PROTOCOL_VERSION,
-            "runtimes": runtimes_wire,
-            "data_dir": self.config.data_dir.to_string_lossy(),
-            "cache_dir": self.config.cache_dir.to_string_lossy(),
-            "settings": self.effective_settings,
-        });
+        let hello = if protocol >= PROTOCOL_V2 {
+            let (proxy, speed_limit) = {
+                let st = self.control_state.lock().expect("control_state 锁不会中毒");
+                (st.proxy.clone(), st.process_speed_limit)
+            };
+            build_v2_hello(&V2HelloParams {
+                session_mode: mode,
+                session_scope: scope,
+                role,
+                account_id: None,
+                runtimes_wire: &runtimes_wire,
+                data_dir: &proc_data_dir,
+                cache_dir: &proc_cache_dir,
+                settings: &self.effective_settings,
+                proxy: &proxy,
+                speed_limit,
+            })
+        } else {
+            serde_json::json!({
+                "id": 0,
+                "op": "hello",
+                "protocol": PROTOCOL_VERSION,
+                "runtimes": runtimes_wire,
+                "data_dir": proc_data_dir.to_string_lossy(),
+                "cache_dir": proc_cache_dir.to_string_lossy(),
+                "settings": self.effective_settings,
+            })
+        };
 
         if let Err(reason) = send_line(&mut worker, &hello.to_string()).await {
-            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
             return Err(PluginError::Broken(detail));
@@ -887,47 +2082,20 @@ impl Runner {
             }
         };
 
-        let manifest = &self.config.plugin.manifest;
-        if ack.id != manifest.id || ack.version != manifest.version {
+        if let Err(problem) = validate_hello_ack(&self.config.plugin.manifest, &ack) {
             worker.stop().await;
-            return Err(PluginError::Broken(format!(
-                "hello 返回的身份（{} {}）与清单（{} {}）不一致",
-                ack.id, ack.version, manifest.id, manifest.version
-            )));
-        }
-        let implemented: BTreeSet<Op> = ack.ops.iter().copied().collect();
-        for required in &manifest.ops {
-            if !implemented.contains(required) {
-                worker.stop().await;
-                return Err(PluginError::Broken(format!(
-                    "清单声明了操作 {required}，但插件 hello 未实现它"
-                )));
-            }
+            return Err(PluginError::Broken(problem));
         }
 
         Ok((worker, ack))
     }
 
-    fn prepare_dirs_and_sdk(&self) -> Result<(PathBuf, PathBuf), PluginError> {
-        let tmp_dir = self.config.cache_dir.join("tmp");
-        for dir in [
-            &self.config.data_dir,
-            &self.config.cache_dir,
-            &tmp_dir,
-            &self.config.sdk_dir,
-        ] {
-            std::fs::create_dir_all(dir).map_err(|error| {
-                PluginError::Broken(format!("创建目录 {} 失败：{error}", dir.display()))
-            })?;
-        }
-        let sdk = materialize_sdk(&self.config.sdk_dir)?;
-        Ok((sdk, tmp_dir))
-    }
-
-    fn build_sandbox_policy(
+    fn build_sandbox_policy_at(
         &self,
         python: &Path,
         sdk_path: &Path,
+        data_dir: &Path,
+        cache_dir: &Path,
         extra_rw_dirs: &[PathBuf],
     ) -> Result<solen_sandbox::Policy, PluginError> {
         let mut policy = solen_sandbox::Policy::new();
@@ -956,8 +2124,8 @@ impl Runner {
             policy.allow_read_map_dir(site_dir);
         }
         policy
-            .allow_read_write_dir(&self.config.data_dir)
-            .allow_read_write_dir(&self.config.cache_dir);
+            .allow_read_write_dir(data_dir)
+            .allow_read_write_dir(cache_dir);
         for dir in extra_rw_dirs {
             policy.allow_read_write_dir(dir);
         }
@@ -965,13 +2133,469 @@ impl Runner {
     }
 }
 
-/// 一次 HLS 下载专属的回调进程池，复用至多 [`WORKERS`] 个带专属沙盒目录权限的子进程处理 `key` 与 `segment`。
+fn prepare_dirs_and_sdk_at(
+    data_dir: &Path,
+    cache_dir: &Path,
+    sdk_dir: &Path,
+) -> Result<(PathBuf, PathBuf), PluginError> {
+    let tmp_dir = cache_dir.join("tmp");
+    for dir in [data_dir, cache_dir, &tmp_dir, sdk_dir] {
+        std::fs::create_dir_all(dir).map_err(|error| {
+            PluginError::Broken(format!("创建目录 {} 失败：{error}", dir.display()))
+        })?;
+    }
+    let sdk = materialize_sdk(sdk_dir)?;
+    Ok((sdk, tmp_dir))
+}
+
+enum FlowBackend {
+    Multiplex(Option<MultiplexFlowLease>),
+    Stateless(Option<Box<Worker>>),
+}
+
+/// 绑定在同一插件子进程上的分步交互会话（`login` 或 `browse`）。
+///
+/// 对 `scope: "account"` 的 `login` 临时槽会话，一旦进入 `LoginStep::Account` 终态、出错或取消，
+/// 会话立即优雅关停临时子进程并等待句柄释放，确保调用方可随即原子移交或清理 `ephemeral/<flow>`。
+pub struct FlowSession {
+    runner: Arc<Runner>,
+    op: Op,
+    flow: String,
+    current_rev: u32,
+    current_view: Option<UiView>,
+    finished: bool,
+    ephemeral_login: bool,
+    direct: bool,
+    backend: FlowBackend,
+}
+
+impl FlowSession {
+    pub fn flow(&self) -> &str {
+        &self.flow
+    }
+
+    pub fn op(&self) -> Op {
+        self.op
+    }
+
+    pub fn current_rev(&self) -> u32 {
+        self.current_rev
+    }
+
+    pub fn current_view(&self) -> Option<&UiView> {
+        self.current_view.as_ref()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// 校验并提交 `login` 当前视图的动作（仅提交 `action.send` 列出的输入键，60 秒限时）。
+    pub async fn submit_login(
+        &mut self,
+        action: &str,
+        raw_inputs: &BTreeMap<String, serde_json::Value>,
+        cancel: &CancellationToken,
+    ) -> Result<LoginStep, PluginError> {
+        if self.op != Op::Login || self.finished {
+            return Err(PluginError::Other("login 会话已结束".to_owned()));
+        }
+        let view = self
+            .current_view
+            .as_ref()
+            .ok_or_else(|| PluginError::Other("login 会话当前没有可提交的视图".to_owned()))?;
+        let values = view
+            .prepare_submission(action, raw_inputs)
+            .map_err(|err| PluginError::Other(err.message))?;
+        let req = serde_json::json!({
+            "op": "login",
+            "flow": self.flow,
+            "rev": self.current_rev,
+            "event": "submit",
+            "action": action,
+            "values": values,
+        });
+        let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
+        match parse_login_step(raw_len, ok, self.current_rev, false) {
+            Ok(step) => {
+                self.apply_login_step(&step).await;
+                Ok(step)
+            }
+            Err(violation) => {
+                self.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
+    }
+
+    /// 轮询 `login` 当前视图的二维码状态（15 秒限时，仅当前视图包含 `qr` 块时可调用）。
+    pub async fn poll_login(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<LoginStep, PluginError> {
+        if self.op != Op::Login || self.finished {
+            return Err(PluginError::Other("login 会话已结束".to_owned()));
+        }
+        let has_qr = self
+            .current_view
+            .as_ref()
+            .is_some_and(|v| v.qr_block().is_some());
+        if !has_qr {
+            return Err(PluginError::Other(
+                "当前 login 视图不含二维码，无法发起 poll".to_owned(),
+            ));
+        }
+        let req = serde_json::json!({
+            "op": "login",
+            "flow": self.flow,
+            "rev": self.current_rev,
+            "event": "poll",
+        });
+        let (raw_len, ok) = self.call_step(req, FLOW_POLL_TIMEOUT, cancel).await?;
+        match parse_login_step(raw_len, ok, self.current_rev, true) {
+            Ok(step) => {
+                self.apply_login_step(&step).await;
+                Ok(step)
+            }
+            Err(violation) => {
+                self.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
+    }
+
+    /// 校验并提交 `browse` 当前视图的动作（60 秒限时）。
+    pub async fn submit_browse(
+        &mut self,
+        action: &str,
+        raw_inputs: &BTreeMap<String, serde_json::Value>,
+        cancel: &CancellationToken,
+    ) -> Result<BrowseStep, PluginError> {
+        if self.op != Op::Browse || self.finished {
+            return Err(PluginError::Other("browse 会话已结束".to_owned()));
+        }
+        let view = self
+            .current_view
+            .as_ref()
+            .ok_or_else(|| PluginError::Other("browse 会话当前没有可提交的视图".to_owned()))?;
+        let values = view
+            .prepare_submission(action, raw_inputs)
+            .map_err(|err| PluginError::Other(err.message))?;
+        let req = serde_json::json!({
+            "op": "browse",
+            "flow": self.flow,
+            "rev": self.current_rev,
+            "event": "submit",
+            "action": action,
+            "values": values,
+        });
+        let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
+        match parse_browse_step(raw_len, ok, self.current_rev) {
+            Ok(step) => {
+                self.apply_browse_step(&step).await;
+                Ok(step)
+            }
+            Err(violation) => {
+                self.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
+    }
+
+    /// 幂等取消交互会话：发送 `event: "cancel"`（5 秒确认限时），若为 `login` 临时槽则随即优雅关停临时子进程。
+    pub async fn cancel(mut self) -> Result<(), PluginError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.current_view = None;
+        let cancel_req = serde_json::json!({
+            "op": self.op.as_str(),
+            "flow": self.flow,
+            "event": "cancel",
+            "rev": self.current_rev,
+        });
+
+        match &mut self.backend {
+            FlowBackend::Multiplex(lease_opt) => {
+                let Some(lease) = lease_opt.take() else {
+                    return Ok(());
+                };
+                let proc = lease.proc().clone();
+                let was_reset = lease.is_reset();
+                drop(lease);
+                if was_reset {
+                    if self.ephemeral_login {
+                        proc.shutdown_now().await;
+                    }
+                    return Ok(());
+                }
+                let res = proc
+                    .call_control_frame(cancel_req, FLOW_CANCEL_TIMEOUT, self.op == Op::Login)
+                    .await;
+                if self.ephemeral_login {
+                    proc.shutdown_now().await;
+                }
+                match res {
+                    Ok(reply) if reply.ok.is_some() && reply.error.is_none() => Ok(()),
+                    Ok(reply) => {
+                        if let Some(err) = reply.error {
+                            Err(self.runner.sanitize_wire_error(err, self.direct))
+                        } else {
+                            Err(PluginError::Crashed("cancel 响应格式错误".to_owned()))
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            FlowBackend::Stateless(worker_opt) => {
+                let Some(mut worker) = worker_opt.take() else {
+                    return Ok(());
+                };
+                let step = self
+                    .runner
+                    .call_stateless_flow_step(
+                        &mut worker,
+                        cancel_req,
+                        FLOW_CANCEL_TIMEOUT,
+                        self.direct,
+                        self.op == Op::Login,
+                        &CancellationToken::new(),
+                    )
+                    .await;
+                if self.op == Op::Login
+                    || step.is_err()
+                    || self.runner.retired.load(Ordering::Acquire)
+                    || self.runner.closing.is_cancelled()
+                {
+                    (*worker).stop().await;
+                } else {
+                    self.runner
+                        .idle
+                        .lock()
+                        .expect("idle 锁不会中毒")
+                        .push_back(*worker);
+                }
+                step.map(|_| ())
+            }
+        }
+    }
+
+    async fn call_step(
+        &mut self,
+        req: serde_json::Value,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<(usize, serde_json::Value), PluginError> {
+        let suppress_stderr = self.op == Op::Login;
+        match &mut self.backend {
+            FlowBackend::Multiplex(lease_opt) => {
+                let Some(lease) = lease_opt.as_ref() else {
+                    return Err(PluginError::Other("会话已关闭".to_owned()));
+                };
+                if lease.is_reset() {
+                    self.finished = true;
+                    let proc = lease.proc().clone();
+                    *lease_opt = None;
+                    if self.ephemeral_login {
+                        proc.shutdown_now().await;
+                    }
+                    return Err(PluginError::CollateralReset(
+                        "插件进程已重置，请重新打开".to_owned(),
+                    ));
+                }
+                let proc = lease.proc().clone();
+                let mut step_opts =
+                    CallOptions::standard(CallTimeout::Fixed(timeout), suppress_stderr);
+                step_opts.allow_when_draining = true;
+                match proc.call(req, step_opts, |_| {}, cancel).await {
+                    Ok(reply) => match (reply.ok, reply.error) {
+                        (Some(ok), None) => Ok((reply.raw_line.len(), ok)),
+                        (None, Some(err)) => {
+                            self.terminate_on_error().await;
+                            Err(self.runner.sanitize_wire_error(err, self.direct))
+                        }
+                        _ => {
+                            self.terminate_on_error().await;
+                            Err(PluginError::Crashed(
+                                "交互响应须恰好包含 ok 或 error 之一".to_owned(),
+                            ))
+                        }
+                    },
+                    Err(err) => {
+                        let rev = self.current_rev;
+                        let flow = self.flow.clone();
+                        let op = self.op;
+                        let ephemeral = self.ephemeral_login;
+                        self.finished = true;
+                        self.current_view = None;
+                        *lease_opt = None;
+                        if ephemeral {
+                            proc.shutdown_now().await;
+                        } else if matches!(err, PluginError::TimedOut(_)) && proc.is_usable() {
+                            send_best_effort_flow_cancel_multiplex(&proc, op, &flow, rev).await;
+                        }
+                        Err(err)
+                    }
+                }
+            }
+            FlowBackend::Stateless(worker_opt) => {
+                let Some(mut worker) = worker_opt.take() else {
+                    return Err(PluginError::Other("会话已关闭".to_owned()));
+                };
+                match self
+                    .runner
+                    .call_stateless_flow_step(
+                        &mut worker,
+                        req,
+                        timeout,
+                        self.direct,
+                        suppress_stderr,
+                        cancel,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        *worker_opt = Some(worker);
+                        Ok(res)
+                    }
+                    Err(err) => {
+                        self.finished = true;
+                        self.current_view = None;
+                        (*worker).stop().await;
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn apply_login_step(&mut self, step: &LoginStep) {
+        match step {
+            LoginStep::View(view) => {
+                self.current_rev = view.rev;
+                self.current_view = Some(view.clone());
+            }
+            LoginStep::Pending => {}
+            LoginStep::Account(_) => {
+                self.finished = true;
+                self.current_view = None;
+                self.finish_backend_cleanly().await;
+            }
+        }
+    }
+
+    async fn apply_browse_step(&mut self, step: &BrowseStep) {
+        match step {
+            BrowseStep::View(view) => {
+                self.current_rev = view.rev;
+                self.current_view = Some(view.clone());
+            }
+            BrowseStep::Entries(_) => {
+                self.finished = true;
+                self.current_view = None;
+                self.finish_backend_cleanly().await;
+            }
+        }
+    }
+
+    async fn finish_backend_cleanly(&mut self) {
+        match &mut self.backend {
+            FlowBackend::Multiplex(lease_opt) => {
+                if let Some(lease) = lease_opt.take() {
+                    let proc = lease.proc().clone();
+                    drop(lease);
+                    if self.ephemeral_login {
+                        proc.shutdown_now().await;
+                    }
+                }
+            }
+            FlowBackend::Stateless(worker_opt) => {
+                if let Some(worker) = worker_opt.take() {
+                    if self.op == Op::Login
+                        || self.runner.retired.load(Ordering::Acquire)
+                        || self.runner.closing.is_cancelled()
+                    {
+                        (*worker).stop().await;
+                    } else {
+                        self.runner
+                            .idle
+                            .lock()
+                            .expect("idle 锁不会中毒")
+                            .push_back(*worker);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn terminate_on_error(&mut self) {
+        self.finished = true;
+        self.current_view = None;
+        match &mut self.backend {
+            FlowBackend::Multiplex(lease_opt) => {
+                if let Some(lease) = lease_opt.take() {
+                    let proc = lease.proc().clone();
+                    drop(lease);
+                    if self.ephemeral_login {
+                        proc.shutdown_now().await;
+                    }
+                }
+            }
+            FlowBackend::Stateless(worker_opt) => {
+                if let Some(worker) = worker_opt.take() {
+                    (*worker).stop().await;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FlowSession {
+    fn drop(&mut self) {
+        if self.ephemeral_login
+            && let FlowBackend::Multiplex(lease_opt) = &mut self.backend
+            && let Some(lease) = lease_opt.take()
+        {
+            let proc = lease.proc().clone();
+            drop(lease);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let handle = tokio::spawn(async move {
+                    proc.shutdown_now().await;
+                });
+                let mut dying = self.runner.dying.lock().expect("dying 锁不会中毒");
+                dying.retain(|t| !t.is_finished());
+                dying.push(handle);
+            }
+        }
+    }
+}
+
+async fn send_best_effort_flow_cancel_multiplex(
+    proc: &MultiplexProc,
+    op: Op,
+    flow: &str,
+    rev: u32,
+) {
+    let payload = serde_json::json!({
+        "op": op.as_str(),
+        "flow": flow,
+        "event": "cancel",
+        "rev": rev,
+    });
+    let _ = proc
+        .call_control_frame(payload, FLOW_CANCEL_TIMEOUT, op == Op::Login)
+        .await;
+}
+
+/// 一次 HLS 下载专属的回调进程池（或 `multiplex` 常驻槽转发器），处理 `key` 与 `segment`。
 pub struct HookSession {
     inner: Arc<HookSessionInner>,
 }
 
 struct HookSessionInner {
     runner: Arc<Runner>,
+    account_id: Option<String>,
     work_dir: Option<PathBuf>,
     idle: Mutex<VecDeque<Worker>>,
     slots: Semaphore,
@@ -998,7 +2622,7 @@ impl HookSession {
         self.inner.segment(request, cancel).await
     }
 
-    /// 等待在途回调结束、关闭会话并停止所有回调子进程，确保文件句柄已释放。
+    /// 等待在途回调结束、关闭会话并停止所有独占回调子进程。
     pub async fn close(&self) {
         self.inner.close().await;
     }
@@ -1018,13 +2642,21 @@ impl HookSessionInner {
             )));
         }
         let raw_b64 = base64::engine::general_purpose::STANDARD.encode(request.raw);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "op": "key",
             "url": request.url.as_str(),
             "key_url": request.key_url.as_str(),
             "raw": raw_b64,
             "iv": request.iv,
         });
+        if self.runner.config.plugin.manifest.protocol >= PROTOCOL_V2 {
+            payload.as_object_mut().expect("JSON 对象").insert(
+                "account_id".to_owned(),
+                self.account_id
+                    .as_deref()
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+        }
         self.call_and_parse(payload, cancel, |ok| {
             #[derive(Deserialize)]
             struct KeyOk {
@@ -1061,7 +2693,7 @@ impl HookSessionInner {
         })?;
         let input = resolve_in_work_dir(&work_dir_canon, request.input, true)?;
         let output = resolve_in_work_dir(&work_dir_canon, request.output, false)?;
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "op": "segment",
             "url": request.url.as_str(),
             "segment_url": request.segment_url.as_str(),
@@ -1070,6 +2702,14 @@ impl HookSessionInner {
             "input": input.to_string_lossy(),
             "output": output.to_string_lossy(),
         });
+        if self.runner.config.plugin.manifest.protocol >= PROTOCOL_V2 {
+            payload.as_object_mut().expect("JSON 对象").insert(
+                "account_id".to_owned(),
+                self.account_id
+                    .as_deref()
+                    .map_or(serde_json::Value::Null, serde_json::Value::from),
+            );
+        }
         self.call_and_parse(payload, cancel, |ok| {
             if ok.is_object() {
                 Ok(())
@@ -1115,6 +2755,27 @@ impl HookSessionInner {
         if self.runner.closing.is_cancelled() || self.runner.slots.is_closed() {
             return Err(PluginError::Replacing);
         }
+        if self.runner.is_multiplex() {
+            let _slot = tokio::select! {
+                slot = self.slots.acquire() => slot.map_err(|_| PluginError::Replacing)?,
+                () = self.runner.closing.cancelled() => return Err(PluginError::Replacing),
+                () = cancel.cancelled() => return Err(PluginError::Cancelled),
+            };
+            let slot_key = self.runner.business_slot_key(self.account_id.as_deref());
+            let ok = self
+                .runner
+                .call_multiplex_json(
+                    slot_key,
+                    self.account_id.as_deref(),
+                    req_obj,
+                    CallOptions::standard(CallTimeout::Fixed(self.runner.config.timeout), false),
+                    true,
+                    cancel,
+                )
+                .await?;
+            return parse(ok).map_err(PluginError::Crashed);
+        }
+
         let _slot = tokio::select! {
             slot = self.slots.acquire() => slot.map_err(|_| {
                 if self.runner.closing.is_cancelled() || self.runner.slots.is_closed() {
@@ -1160,7 +2821,7 @@ impl HookSessionInner {
             .insert("id".to_owned(), serde_json::Value::from(id));
 
         if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
-            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
             return Err(PluginError::Crashed(detail));
@@ -1204,7 +2865,7 @@ impl HookSessionInner {
                 } else {
                     self.idle.lock().expect("idle 锁不会中毒").push_back(worker);
                 }
-                Err(err.into_plugin_error(true))
+                Err(self.runner.sanitize_wire_error(err, true))
             }
             _ => {
                 let detail = with_stderr("响应须恰好包含 ok 或 error 之一", &worker);
@@ -1268,8 +2929,6 @@ fn resolve_in_work_dir(
 }
 
 /// 将内嵌的 `solen_plugin.py` 原子写出为 `<sdk_dir>/sdk-<hash>/solen_plugin.py` 并返回其路径。
-///
-/// 按内容哈希单独建子目录：加入 `sys.path` 时不会把 `sdk_dir` 下的其他文件暴露给模块导入，且应用升级时不会覆盖在跑进程正读取的脚本。
 pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
     let mut hasher = Sha256::new();
     hasher.update(PYTHON_SDK.as_bytes());
@@ -1300,7 +2959,6 @@ pub fn materialize_sdk(sdk_dir: &Path) -> Result<PathBuf, PluginError> {
     })?;
     if let Err(error) = std::fs::rename(&temp, &target) {
         let _ = std::fs::remove_file(&temp);
-        // 目录名含 PYTHON_SDK 的 SHA-256 且只由写完的临时文件改名而来；Windows 上并发线程已先放置并被子进程打开时改名会被拒
         if !target.is_file() {
             return Err(PluginError::Broken(format!(
                 "放置辅助模块 {} 失败：{error}",
@@ -1326,7 +2984,7 @@ pub fn clean_command(program: &Path) -> tokio::process::Command {
     command
 }
 
-fn classify_spawn_error(error: std::io::Error) -> PluginError {
+pub(crate) fn classify_spawn_error(error: std::io::Error) -> PluginError {
     let unusable: &[i32] = if cfg!(windows) {
         &[193, 216, 225, 226]
     } else {
@@ -1379,13 +3037,15 @@ enum Waited {
 }
 
 async fn send_line(worker: &mut Worker, line: &str) -> Result<(), String> {
-    worker
+    let stdin = worker
         .stdin
+        .as_mut()
+        .ok_or_else(|| "子进程标准输入已关闭".to_owned())?;
+    stdin
         .write_all(format!("{line}\n").as_bytes())
         .await
         .map_err(|error| format!("写入请求失败：{error}"))?;
-    worker
-        .stdin
+    stdin
         .flush()
         .await
         .map_err(|error| format!("刷新请求失败：{error}"))
@@ -1402,8 +3062,12 @@ async fn wait_line(worker: &mut Worker, limit: Duration, cancel: &CancellationTo
 }
 
 async fn read_line(worker: &mut Worker) -> Result<String, String> {
+    let stdout = worker
+        .stdout
+        .as_mut()
+        .ok_or_else(|| "子进程标准输出已关闭".to_owned())?;
     let mut reply = String::new();
-    let read = (&mut worker.stdout)
+    let read = stdout
         .take(REPLY_LIMIT as u64)
         .read_line(&mut reply)
         .await
@@ -1415,6 +3079,12 @@ async fn read_line(worker: &mut Worker) -> Result<String, String> {
         return Err(format!("单行响应超过 {REPLY_LIMIT} 字节"));
     }
     Ok(reply)
+}
+
+async fn await_worker_stderr(worker: &mut Worker) {
+    if let Some(reading) = worker.reading.as_mut() {
+        let _ = tokio::time::timeout(STDERR_WAIT, reading).await;
+    }
 }
 
 async fn recv_final_envelope(
@@ -1449,7 +3119,7 @@ async fn parse_envelope(
     let line = match waited {
         Waited::Line(Ok(line)) => line,
         Waited::Line(Err(reason)) => {
-            let _read = tokio::time::timeout(STDERR_WAIT, &mut worker.reading).await;
+            await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
             return Err(PluginError::Crashed(detail));
@@ -1482,6 +3152,9 @@ async fn parse_envelope(
 }
 
 fn with_stderr(reason: &str, worker: &Worker) -> String {
+    if worker.suppress_stderr {
+        return reason.to_owned();
+    }
     let tail = worker.stderr.lock().expect("stderr 锁不会中毒").clone();
     let tail = tail.trim();
     if tail.is_empty() {

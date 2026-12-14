@@ -67,9 +67,11 @@ pub use page::{
     Verdict,
 };
 pub use plugins::{
-    Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
-    PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
-    SettingValue, SiteChoice, parse_github_repository,
+    Accept, AccountMismatchNotice, AccountOffer, Available, BrowseEntryItem, BrowseOutcome,
+    DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginAccountInfo, PluginAccountState,
+    PluginFlowPhase, PluginFlowSnapshot, PluginInfo, PluginOffer, PluginRepo, PluginSource,
+    PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch, SettingValue, SiteChoice,
+    parse_github_repository,
 };
 pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
@@ -87,9 +89,9 @@ pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
 pub use task::{
-    Ask, CloudFile, CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind,
-    OutputKind, OutputSpec, PageAsk, PendingSpec, Status, Task, TaskId, TaskSpec, TorrentSpec,
-    WebSpec,
+    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
+    Expected, FileSpec, Finished, HlsSpec, Kind, OutputKind, OutputSpec, PageAsk, PendingSpec,
+    Status, Task, TaskId, TaskSpec, TorrentSpec, WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

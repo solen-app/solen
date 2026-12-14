@@ -1,6 +1,7 @@
 //! 舞台：选中任务的样子。每个状态一个模块，给出同一个骨架要填的东西（[`Scene`]）：盘内读数、日冕代表的状态、步骤条、
 //! 内容区与操作。各模块只读任务的一行，不碰窗口；骨架怎么排、操作接到哪里在 `crate::shell` 的 stage。
 
+mod account_required;
 mod acts;
 mod choose;
 mod choose_files;
@@ -168,6 +169,8 @@ pub struct Around<'a> {
     pub checksum_enabled: bool,
     /// 当前设置（用于按类型分目录计算默认保存位置）
     pub settings: Option<&'a solen_app::Settings>,
+    /// 其他等待同一插件与相同账号目标的任务数（`Ask::AccountRequired` 舞台提示 `K`）
+    pub other_waiting_for_account: usize,
 }
 
 /// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
@@ -248,8 +251,11 @@ pub fn offer(row: &Row) -> Option<&Offer> {
 }
 
 /// 等用户的任务 `row` 对可选项 `offer` 的默认选择：开启按类型分目录且未显式指定目录时预填归入后的目录。
+/// 已定稿任务（如 `Kind::Web` 因账号失效进入 `Ask::AccountRequired`）直接沿用任务自身的保存目录。
 pub fn default_picks(row: &Row, offer: &Offer, settings: Option<&solen_app::Settings>) -> Picks {
-    let pending = row.task.spec.pending().expect("等用户的任务都还没定下");
+    let Some(pending) = row.task.spec.pending() else {
+        return Picks::new(offer, row.since, crate::tasks::folder(&row.task.spec));
+    };
     let mut folder = pending.folder.clone();
     if pending.auto_categorize
         && let Some(settings) = settings
@@ -306,6 +312,11 @@ fn tone() -> Hsla {
     crate::theme::accent()
 }
 
+/// 供舞台紧凑登录面板（`L4`）生成底部的步骤条。
+pub fn steps_for_account_required(row: &Row) -> Vec<(SharedString, Step)> {
+    steps::waiting(row, solen_app::Ask::AccountRequired, &steps::stages(row))
+}
+
 /// 各状态的测试共用的。
 #[cfg(test)]
 mod testing {
@@ -324,6 +335,7 @@ mod testing {
             queue_rank: None,
             checksum_enabled: true,
             settings: None,
+            other_waiting_for_account: 0,
         }
     }
 

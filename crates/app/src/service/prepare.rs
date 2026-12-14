@@ -14,7 +14,7 @@
 //! 格式的选画质，是直播的取它的 HLS 格式交给自己的引擎录；要登录的开登录用的网页；它不支持这个网址、给的是播放列表或没有
 //! 能下的格式时到网页里找流；装坏了时停下等用户重装。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -37,9 +37,10 @@ use crate::store::{self, NewPending};
 use crate::task::{Draft, DraftKind, WebDraft};
 use crate::web::{Route, no_choice_reason, route};
 use crate::{
-    Accept, Ask, CloudProvider, Error, Expected, Failure, FailureKind, MetadataProgress,
-    OfferState, OutputKind, PageAsk, PluginOffer, PluginState, Settings, Status, Task, TaskId,
-    TaskSpec, TorrentInfo, maybe_a_page, naming, torrent,
+    Accept, AccountOffer, AccountWait, AccountWaitTarget, Ask, CloudProvider, Error, Expected,
+    Failure, FailureKind, MetadataProgress, OfferState, OutputKind, PageAsk, PluginAccountState,
+    PluginOffer, PluginState, Settings, Status, Task, TaskId, TorrentInfo, maybe_a_page, naming,
+    torrent,
 };
 
 /// 种子文件的链接最多取回多少字节：再大的不当种子，按普通文件下。
@@ -133,6 +134,8 @@ pub enum Offer {
     Browsing(Vec<StreamOption>),
     /// 目标目录已有同名文件（设置「重名时 = 询问」），等用户选另存、覆盖或改名
     Duplicate(DuplicateOffer),
+    /// 插件要求登录或重登账号后才能继续访问（仅含非敏感插件与等待目标摘要，不含交互表单或二维码）
+    AccountRequired(AccountOffer),
 }
 
 /// 网页里找到的一条流。
@@ -168,6 +171,7 @@ impl Offer {
             Offer::Page(ask) => Ask::Page(*ask),
             Offer::Browsing(_) => Ask::Page(PageAsk::Play),
             Offer::Duplicate(_) => Ask::Duplicate,
+            Offer::AccountRequired(_) => Ask::AccountRequired,
         }
     }
 }
@@ -243,6 +247,8 @@ pub(super) struct Asked {
     pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
     /// [`Offer::Duplicate`] 时保留已准备好的草稿，用户决定后直接按该草稿定下
     pending_draft: Option<Box<Draft>>,
+    /// [`Offer::AccountRequired`] 时随状态落盘持久化的等待插件与目标条件
+    pub account_wait: Option<AccountWait>,
 }
 
 /// 用户对登录用的网页的回答。
@@ -279,6 +285,15 @@ impl Asked {
             streams: Vec::new(),
             login: None,
             pending_draft: None,
+            account_wait: None,
+        }
+    }
+
+    /// 停在插件账号登录等待态的可选项与等待目标。
+    pub fn account_required(offer: Offer, wait: AccountWait) -> Asked {
+        Asked {
+            account_wait: Some(wait),
+            ..Asked::plain(offer)
         }
     }
 
@@ -329,6 +344,7 @@ impl Asked {
             streams,
             login: None,
             pending_draft: None,
+            account_wait: None,
         }
     }
 }
@@ -592,6 +608,7 @@ fn hls_draft(
         overwrite: false,
         auto_number: false,
         custom_name: None,
+        plugin_account: None,
         kind: DraftKind::Hls {
             title: origin.and_then(|origin| origin.title.clone()),
             preference,
@@ -722,6 +739,7 @@ fn file_draft(
         overwrite: false,
         auto_number: false,
         custom_name: None,
+        plugin_account: None,
         kind: DraftKind::File {
             name: Some(resolved_file_name(info, origin, suggested)),
             expected: Expected::from(info),
@@ -757,6 +775,7 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
         overwrite: false,
         auto_number: false,
         custom_name: None,
+        plugin_account: resolved.account_id.clone(),
         kind: DraftKind::Web(Box::new(WebDraft {
             plugin: resolved.plugin.clone(),
             title: resolved.media.title.clone(),
@@ -781,6 +800,7 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
         overwrite: false,
         auto_number: false,
         custom_name: None,
+        plugin_account: None,
         kind: DraftKind::Torrent { resume, wanted },
     }
 }
@@ -959,6 +979,7 @@ impl Shared {
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
+                plugin_account: None,
             },
             created_at,
         )?;
@@ -1082,6 +1103,33 @@ impl Shared {
             let asked = asked.ok_or_else(|| {
                 Error::InvalidInput(format!("{id}的可选项已不在，要先继续、重新准备"))
             })?;
+            if task.spec.pending().is_none() {
+                match (&asked.offer, answer) {
+                    (Offer::AccountRequired(_), Answer::Headers(headers)) => {
+                        for (name, value) in &headers {
+                            check_option_header(name, value).map_err(Error::InvalidInput)?;
+                        }
+                        if task.spec.web().is_some() {
+                            super::web_task::check_headers(&headers)?;
+                        }
+                        let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
+                        self.commit(tx, applied)?;
+                        drop(offers);
+                        if lock(&self.offers).remove(&id).is_some() {
+                            self.events.send(Event::Stage { id, stage: None });
+                        }
+                        return self.resume_in(&mut store, id, Run::Resume, false);
+                    }
+                    (Offer::AccountRequired(_), _) => {
+                        return Err(Error::InvalidInput(
+                            "请通过插件原生登录入口完成账号授权".to_owned(),
+                        ));
+                    }
+                    _ => {
+                        return Err(Error::InvalidInput(format!("{id}没有在等准备选择")));
+                    }
+                }
+            }
             let entry = self.entry_for(&tx, &mut task, asked, answer)?;
             if matches!(entry, Entry::Page) {
                 lock(&self.browsing_pages).insert(id);
@@ -1135,6 +1183,7 @@ impl Shared {
             overwrite: false,
             auto_number: false,
             custom_name: None,
+            plugin_account: None,
             kind: DraftKind::Cloud { provider },
         };
         self.begin_flow(tx, applied, task, Entry::Settle(Box::new(draft)), false)
@@ -1161,8 +1210,8 @@ impl Shared {
         }
     }
 
-    /// 启动时：在等选文件的任务（[`Ask::Files`]）存着种子的续传数据，由它得出可选项，各发一次 [`Event::Stage`]。读
-    /// 不出的（存储出错、续传数据认不出）照没有可选项处理：继续时重新准备，那时报出。
+    /// 启动时：在等选文件的任务（[`Ask::Files`]）存着种子的续传数据、在等插件账号登录的任务（[`Ask::AccountRequired`]）
+    /// 存着等待目标，各由存储恢复可选项并发一次 [`Event::Stage`]。读不出的照没有可选项处理。
     pub(super) fn restore_offers(self: &Arc<Self>) {
         let shared = self.clone();
         let _entered = self.runtime.enter();
@@ -1175,11 +1224,43 @@ impl Shared {
                         resumes.push((id, resume));
                     }
                 }
-                Ok((pikpak, resumes))
+                let mut account_waits = Vec::new();
+                for id in store::waiting_for(tx, Ask::AccountRequired)? {
+                    if let Some(task) = store::get(tx, id)?
+                        && let Some(wait) = task.account_wait
+                    {
+                        account_waits.push((id, wait));
+                    }
+                }
+                Ok((pikpak, resumes, account_waits))
             });
-            let Ok((pikpak, resumes)) = stored else {
+            let Ok((pikpak, resumes, account_waits)) = stored else {
                 return;
             };
+            for (id, wait) in account_waits {
+                let offer = Offer::AccountRequired(shared.build_account_offer(&wait, None));
+                let mut store = lock(&shared.store);
+                let waiting = store
+                    .transaction()
+                    .and_then(|tx| store::get(&tx, id))
+                    .is_ok_and(|task| {
+                        task.is_some_and(|t| t.status == Status::Waiting(Ask::AccountRequired))
+                    });
+                if !waiting || lock(&shared.running).contains_key(&id) {
+                    continue;
+                }
+                lock(&shared.offers).insert(
+                    id,
+                    Asked {
+                        account_wait: Some(wait),
+                        ..Asked::plain(offer.clone())
+                    },
+                );
+                shared.events.send(Event::Stage {
+                    id,
+                    stage: Some(Box::new(Stage::Asking(offer))),
+                });
+            }
             for (id, resume) in resumes {
                 let info = tokio::task::spawn_blocking(move || TorrentInfo::of(&resume))
                     .await
@@ -1297,7 +1378,8 @@ impl Shared {
             Err(Stop::Failed(failure)) => (Status::Failed(failure), None),
             Err(Stop::Cancelled | Stop::Lapsed) => (Status::Paused, None),
         };
-        let ending = Ending::of(status);
+        let mut ending = Ending::of(status);
+        ending.account_wait = asked.as_ref().and_then(|a| a.account_wait.clone());
         let saved = self.save_in(&mut store, id, &ending);
         let offer = asked.map(|asked| {
             let offer = asked.offer.clone();
@@ -1750,6 +1832,10 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
+        let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
+        let mut rejected_accounts: Vec<String> = Vec::new();
+        let mut tried_anonymous = false;
+        let mut fallback_to_other_active = false;
         let output = loop {
             if self.plugins.state(&plugin).is_some_and(|s| s.busy()) {
                 self.wait_plugin(flow, &plugin).await;
@@ -1765,6 +1851,77 @@ impl Shared {
                     self.plugins.unavailable_reason(&plugin),
                 ));
             };
+            let accounts = self
+                .write(|tx| store::plugin_accounts(tx, &plugin))
+                .map_err(|error| Stop::of(&error))?;
+            if let Some(bound) = task.plugin_account.as_ref()
+                && !accounts.iter().any(|a| &a.account_id == bound)
+            {
+                let wait = AccountWait {
+                    plugin: plugin.clone(),
+                    reason: solen_plugin::AccountReason::Expired,
+                    target: AccountWaitTarget::Specific(bound.clone()),
+                    message: String::new(),
+                    prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                };
+                let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                return Ok(Next::ask(Asked::account_required(offer, wait)));
+            }
+            let attempt_account = if let Some(bound) = task.plugin_account.as_ref()
+                && !tried_accounts.contains(bound)
+            {
+                Some(bound.clone())
+            } else {
+                let default_active = accounts
+                    .iter()
+                    .find(|a| {
+                        a.is_default
+                            && a.state == PluginAccountState::Active
+                            && !tried_accounts.contains(&a.account_id)
+                    })
+                    .map(|a| a.account_id.clone());
+                if fallback_to_other_active {
+                    default_active.or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| {
+                                a.state == PluginAccountState::Active
+                                    && !tried_accounts.contains(&a.account_id)
+                            })
+                            .map(|a| a.account_id.clone())
+                    })
+                } else {
+                    // 5.4.2：新建未绑定任务首次解析仅使用当前 active 的默认账号；无有效默认账号时首轮先在匿名槽（None）尝试
+                    default_active
+                }
+            };
+            if attempt_account.is_none() && (!rejected_accounts.is_empty() || tried_anonymous) {
+                let (reason, target, prompt) = if !rejected_accounts.is_empty() {
+                    (
+                        solen_plugin::AccountReason::Forbidden,
+                        AccountWaitTarget::OtherAccount(rejected_accounts),
+                        crate::AccountWaitPrompt::OtherAuthorizedAccountRequired,
+                    )
+                } else {
+                    (
+                        solen_plugin::AccountReason::Missing,
+                        AccountWaitTarget::AnyAccount,
+                        crate::AccountWaitPrompt::SignInRequired,
+                    )
+                };
+                let wait = AccountWait {
+                    plugin: plugin.clone(),
+                    reason,
+                    target,
+                    message: String::new(),
+                    prompt: Some(prompt),
+                };
+                let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                return Ok(Next::ask(Asked::account_required(offer, wait)));
+            }
+            if attempt_account.is_none() {
+                tried_anonymous = true;
+            }
             self.step(
                 flow,
                 Step::Resolving {
@@ -1774,10 +1931,10 @@ impl Shared {
             let effective = self.effective_headers(task.id, &task.spec.headers);
             let resolving = self
                 .resolving_with(
-                    &plugin,
                     runner,
                     task.spec.url.clone(),
                     &effective,
+                    attempt_account.clone(),
                     flow.cancel.clone(),
                     (settings.web_preference, settings.max_height),
                 )
@@ -1804,6 +1961,102 @@ impl Shared {
                     return Ok(Next::ask(Asked::plain(Offer::Components(
                         self.broken_offer(&plugin, reason),
                     ))));
+                }
+                Err(PluginError::AccountRequired {
+                    reason,
+                    account_id: _,
+                    message,
+                }) => {
+                    // 严格以宿主本轮实际传入的 attempt_account 为准，禁止不可信插件返回的 account_id 破坏轮转收敛性
+                    let used = attempt_account;
+                    if let Some(ref acc) = used {
+                        tried_accounts.insert(acc.clone());
+                    }
+                    let has_untried_active = || -> Result<bool, Stop> {
+                        Ok(self
+                            .write(|tx| store::plugin_accounts(tx, &plugin))
+                            .map_err(|error| Stop::of(&error))?
+                            .into_iter()
+                            .any(|a| {
+                                a.state == PluginAccountState::Active
+                                    && !tried_accounts.contains(&a.account_id)
+                            }))
+                    };
+                    let target = match reason {
+                        solen_plugin::AccountReason::Missing => {
+                            if let Some(ref acc) = used
+                                && task.plugin_account.as_deref() == Some(acc.as_str())
+                            {
+                                AccountWaitTarget::Specific(acc.clone())
+                            } else if used.is_none() && has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            } else {
+                                AccountWaitTarget::AnyAccount
+                            }
+                        }
+                        solen_plugin::AccountReason::Expired => {
+                            if let Some(acc) = used {
+                                self.write(|tx| {
+                                    store::mark_plugin_account_expired(tx, &plugin, &acc)
+                                })
+                                .map_err(|error| Stop::of(&error))?;
+                                self.plugin_changed(&plugin);
+                                if task.plugin_account.as_deref() == Some(acc.as_str()) {
+                                    AccountWaitTarget::Specific(acc)
+                                } else if has_untried_active()? {
+                                    fallback_to_other_active = true;
+                                    continue;
+                                } else {
+                                    AccountWaitTarget::AnyAccount
+                                }
+                            } else if has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            } else {
+                                AccountWaitTarget::AnyAccount
+                            }
+                        }
+                        solen_plugin::AccountReason::Forbidden => {
+                            if let Some(acc) = used
+                                && !rejected_accounts.iter().any(|r| r == &acc)
+                            {
+                                rejected_accounts.push(acc);
+                            }
+                            if task.plugin_account.is_some() {
+                                self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                                    .map_err(|error| Stop::of(&error))?;
+                                task.plugin_account = None;
+                            }
+                            // 5.5：若插件下还有尚未尝试过的 active 账号，自动继续轮询尝试；全部无权才停在 OtherAccount / AnyAccount
+                            if has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            }
+                            if rejected_accounts.is_empty() {
+                                AccountWaitTarget::AnyAccount
+                            } else {
+                                AccountWaitTarget::OtherAccount(rejected_accounts)
+                            }
+                        }
+                    };
+                    let prompt = message.trim().is_empty().then_some(match &target {
+                        AccountWaitTarget::OtherAccount(_) => {
+                            crate::AccountWaitPrompt::OtherAuthorizedAccountRequired
+                        }
+                        AccountWaitTarget::AnyAccount | AccountWaitTarget::Specific(_) => {
+                            crate::AccountWaitPrompt::SignInRequired
+                        }
+                    });
+                    let wait = AccountWait {
+                        plugin: plugin.clone(),
+                        reason,
+                        target,
+                        message,
+                        prompt,
+                    };
+                    let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                    return Ok(Next::ask(Asked::account_required(offer, wait)));
                 }
                 Err(error @ PluginError::Login(_)) => {
                     let failure = Failure::of_plugin(&error);
@@ -1897,7 +2150,11 @@ impl Shared {
             && (single_video_only || (settings.max_height.is_some() && has_sized_video));
         Ok(if auto_pick {
             let option = &resolved.choices[resolved.preferred];
-            let cat = if option.video.is_none() && option.audio.is_some() {
+            let cat = if option.is_generic_asset() {
+                settings
+                    .categories
+                    .classify_file(&format!("asset.{}", option.ext))
+            } else if option.video.is_none() && option.audio.is_some() {
                 crate::Category::Audio
             } else {
                 crate::Category::Video
@@ -2146,13 +2403,9 @@ impl Shared {
             None
         };
         let settled = self
-            .establish(
-                draft,
-                batch_rule.as_ref(),
-                |spec, work_dir, resume, overwrite, renamed_from| {
-                    self.settle_and_start(flow, spec, work_dir, resume, overwrite, renamed_from)
-                },
-            )
+            .establish(draft, batch_rule.as_ref(), |established| {
+                self.settle_and_start(flow, established)
+            })
             .await;
         match settled {
             Ok(super::EstablishOutcome::Settled) => Ok(None),
@@ -2162,6 +2415,7 @@ impl Shared {
                 streams: Vec::new(),
                 login: None,
                 pending_draft: Some(Box::new(original)),
+                account_wait: None,
             })),
             Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
             Err(error) => Err(Stop::of(&error)),
@@ -2172,12 +2426,16 @@ impl Shared {
     fn settle_and_start(
         self: &Arc<Self>,
         flow: &Flow,
-        spec: &TaskSpec,
-        work_dir: Option<PathBuf>,
-        resume: Option<Vec<u8>>,
-        overwrite: bool,
-        renamed_from: Option<&str>,
+        established: super::Established<'_>,
     ) -> Result<Task, Error> {
+        let super::Established {
+            spec,
+            work_dir,
+            resume,
+            overwrite,
+            renamed_from,
+            plugin_account,
+        } = established;
         let id = flow.id;
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed)
@@ -2202,6 +2460,7 @@ impl Shared {
                 queued,
                 overwrite,
                 renamed_from,
+                plugin_account,
             },
         )?;
         let task = store::get(&tx, id)?.expect("同一事务里刚定下的行读得到");
@@ -2273,6 +2532,11 @@ impl Shared {
                 }
                 task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
                 return Ok(Entry::Fresh);
+            }
+            (Offer::AccountRequired(_), _) => {
+                return Err(Error::InvalidInput(
+                    "请通过插件原生登录入口完成账号授权".to_owned(),
+                ));
             }
             (Offer::Components(offer), Answer::Install) => {
                 return Ok(Entry::Install(Box::new(offer.clone())));

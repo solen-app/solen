@@ -55,11 +55,22 @@ impl Shell {
                 "view-plugin",
                 if *settings {
                     tr!("插件设置", "外掛設定", "Plugin settings")
+                } else if matches!(
+                    crate::stage::offer(row),
+                    Some(solen_app::Offer::AccountRequired(_))
+                ) {
+                    tr!("打开插件详情", "開啟外掛詳情", "Plugin details")
                 } else {
                     tr!("查看", "查看", "View")
                 },
                 Kind::Text,
             ),
+            Act::PluginLogin { .. } => Button::new(
+                "plugin-stage-login",
+                tr!("登录", "登入", "Sign in"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
             Act::OpenPage => Button::new(
                 "open-page",
                 tr!("打开网页", "開啟網頁", "Open page"),
@@ -128,6 +139,7 @@ impl Shell {
                 id: plugin_id,
                 settings,
             } => self.open_plugins_at(plugin_id, settings, window, cx),
+            Act::PluginLogin { plugin } => self.open_stage_plugin_login(plugin, window, cx),
             Act::OpenPage => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::OpenPage, cx);

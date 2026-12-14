@@ -1,0 +1,2454 @@
+//! 协议第 2 版双复验来源端到端集成测试（覆盖 `plugin-ui.md` 7.1 第 1–3 条与 7.2 节）：
+//! 1. 类 TDLib 有状态 `scope: "account"` 多路复用插件：排他文件锁（`flock`）跨代际零重叠、扫码串行 `poll` ->
+//!    两步验证 `password`（保留首尾空格与错误重试）、单飞登录合并唤醒、两步身份核对（`WebGone` / `WebChanged`）、
+//!    同进程全双工并发下载与单条 `op: "cancel"` 隔离、`op: "control"` 动态调速与切代理、5 步 `logout` 及存储零敏感残留。
+//! 2. `github-releases` 第二复验来源插件：`send: []` 登录方式无副作用切换、`browse` 多控件筛选与同插件 URL 账号继承
+//!    （跨域名剥离）、显式无音视频轨单文件通用归档资产下载、`verified/` 同句柄防软硬链接/篡改大小核验、以及 `OutputTaken`
+//!    与 `AutoNumber` 零重下恢复。
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::Query;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use hs_m3u8_core::{Proxy, Url};
+use solen_app::plugin::{Bundle, Bundled};
+use solen_app::{
+    Accept, AccountWaitTarget, Ask, DuplicatePolicy, Event, Events, FailureKind, GitHub,
+    InstallFrom, Offer, PluginAccountState, PluginConfig, PluginFlowPhase, PluginState, Service,
+    Stage, Status, Store, TaskId, TorrentNetwork,
+};
+use tokio::runtime::Runtime;
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn runtime_bundle() -> Bundle {
+    static BUNDLE: std::sync::OnceLock<Bundle> = std::sync::OnceLock::new();
+    BUNDLE
+        .get_or_init(|| {
+            let dist = workspace_root().join("third_party/runtime/dist");
+            let env = std::fs::read_to_string(dist.join("bundle.env"))
+                .expect("缺少 third_party/runtime/dist/bundle.env，请先运行 make runtime");
+            let get = |key: &str| {
+                env.lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                    .unwrap_or_else(|| panic!("bundle.env 缺少 {key}"))
+                    .to_owned()
+            };
+            let quickjs = get("QUICKJS_FILE");
+            Bundle {
+                python: Bundled {
+                    id: get("PYTHON_ID"),
+                    bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+                    executable: get("PYTHON_EXECUTABLE"),
+                },
+                quickjs: Bundled {
+                    id: get("QUICKJS_ID"),
+                    bytes: std::fs::read(dist.join(&quickjs)).unwrap().into(),
+                    executable: quickjs,
+                },
+            }
+        })
+        .clone()
+}
+
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _removed = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_dir(name: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!(
+        "solen-app-plugins-v2-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDir(dir)
+}
+
+fn wait_plugin_ready(rt: &Runtime, service: &Service, events: &mut Events, id: &str) {
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(info) = service.plugins().into_iter().find(|p| p.id == id) {
+                    match info.state {
+                        PluginState::Ready => return,
+                        PluginState::Installing(_) | PluginState::Updating(_) => {}
+                        other => panic!("插件 {id} 安装失败：{other:?}"),
+                    }
+                }
+                if events.recv().await.is_none() {
+                    panic!("事件通道已关闭");
+                }
+            }
+        })
+        .await
+        .expect("等待插件就绪超时");
+    });
+}
+
+fn open_service_and_install(
+    rt: &Runtime,
+    dir: &Path,
+    index_url: &str,
+    plugins: Vec<(&str, PathBuf)>,
+) -> (Service, Events) {
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(index_url).unwrap(),
+            repo_index_base: None,
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+    for (id, path) in plugins {
+        let inspection = rt
+            .block_on(service.inspect_plugin(InstallFrom::Local(path.clone())))
+            .unwrap()
+            .unwrap();
+        service
+            .install_plugin(
+                id,
+                InstallFrom::Local(path),
+                Accept {
+                    permissions: inspection.permissions,
+                    sites: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        wait_plugin_ready(rt, &service, &mut events, id);
+    }
+    (service, events)
+}
+
+async fn wait_task_waiting_account(service: &Service, events: &mut Events, id: TaskId) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(task) = service.task(id)
+                && task.status == Status::Waiting(Ask::AccountRequired)
+                && matches!(
+                    service.stage(id),
+                    Ok(Some(Stage::Asking(Offer::AccountRequired(_))))
+                )
+            {
+                return;
+            }
+            if events.recv().await.is_none() {
+                panic!("事件通道已关闭");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待任务 {id:?} 进入 AccountRequired 超时"));
+}
+
+async fn wait_task_terminal(service: &Service, events: &mut Events, id: TaskId) -> Status {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(task) = service.task(id)
+                && matches!(
+                    task.status,
+                    Status::Done | Status::Failed(_) | Status::Paused
+                )
+            {
+                return task.status;
+            }
+            match events.recv().await {
+                Some(Event::Ended {
+                    id: at, unsaved, ..
+                }) if at == id => {
+                    assert!(unsaved.is_none(), "状态未落库：{unsaved:?}");
+                }
+                Some(_) => {}
+                None => panic!("事件通道已关闭"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待任务 {id:?} 结束超时"))
+}
+
+#[test]
+fn stateful_multiplex_plugin_flock_qr_2fa_recovery_concurrency_cancel_control_and_logout() {
+    let dir = test_dir("td-stateful");
+    let out_dir = dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    #[derive(Default)]
+    struct MockTdServer {
+        qr_scanned: AtomicBool,
+        acc2_expired: AtomicBool,
+        tamper_mode: Mutex<String>,
+        observed_controls: Mutex<Vec<serde_json::Value>>,
+        slow_a_started: AtomicBool,
+        stuck_a_started: AtomicBool,
+        survivor_b_started: AtomicBool,
+    }
+    let mock = Arc::new(MockTdServer::default());
+    let media_payload_1 = vec![0x41u8; 48 * 1024];
+    let media_payload_2 = vec![0x42u8; 64 * 1024];
+    let slow_payload = vec![0x5Au8; 96 * 1024];
+
+    let base = {
+        let m_qr = mock.clone();
+        let m_state = mock.clone();
+        let m_ctrl = mock.clone();
+        let m_slow = mock.clone();
+        let m_stuck = mock.clone();
+        let m_surv = mock.clone();
+        let p1 = media_payload_1.clone();
+        let p2 = media_payload_2.clone();
+        let pslow = slow_payload.clone();
+        rt.block_on(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/index-v2.json",
+                    get(|| async {
+                        r#"{"version":2,"repository":"solen-app/plugins","generated_at":1,"plugins":[]}"#
+                    }),
+                )
+                .route(
+                    "/qr_status",
+                    get(move || {
+                        let scanned = m_qr.qr_scanned.load(Ordering::SeqCst);
+                        async move { serde_json::json!({ "scanned": scanned }).to_string() }
+                    }),
+                )
+                .route(
+                    "/meta",
+                    get(move |Query(q): Query<BTreeMap<String, String>>| {
+                        let item = q.get("item").cloned().unwrap_or_default();
+                        let acc = q.get("acc").cloned().unwrap_or_default();
+                        let expired = m_state.acc2_expired.load(Ordering::SeqCst);
+                        let tamper = m_state.tamper_mode.lock().unwrap().clone();
+                        async move {
+                            if acc == "acc-2" && expired {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    serde_json::json!({ "expired": true }).to_string(),
+                                );
+                            }
+                            let mut vid = format!("vid-{item}");
+                            let mut source = "TdChannel".to_owned();
+                            let mut size = match item.as_str() {
+                                "2" => 64 * 1024u64,
+                                "slow_a" | "slow_b" | "stuck_a" | "survivor_b" => 96 * 1024u64,
+                                _ => 48 * 1024u64,
+                            };
+                            if item == "acc2-gone" && tamper == "gone" {
+                                vid = "vid-hijacked".to_owned();
+                            } else if item == "acc2-src" && tamper == "source" {
+                                source = "OtherExtractor".to_owned();
+                            } else if item == "acc2-size" && tamper == "size" {
+                                size += 1024;
+                            }
+                            (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "source": source,
+                                    "id": vid,
+                                    "title": format!("Msg-{item}"),
+                                    "size": size,
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/control_log",
+                    post(move |body: String| {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                            m_ctrl.observed_controls.lock().unwrap().push(v);
+                        }
+                        async { StatusCode::OK }
+                    }),
+                )
+                .route(
+                    "/blob/1",
+                    get(move || {
+                        let b = p1.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/blob/2",
+                    get(move || {
+                        let b = p2.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/blob/slow_a",
+                    get({
+                        let ps = pslow.clone();
+                        move || {
+                            m_slow.slow_a_started.store(true, Ordering::SeqCst);
+                            let b = ps.clone();
+                            async move { b }
+                        }
+                    }),
+                )
+                .route(
+                    "/blob/slow_b",
+                    get({
+                        let ps = pslow.clone();
+                        move || {
+                            let b = ps.clone();
+                            async move { b }
+                        }
+                    }),
+                )
+                .route(
+                    "/blob/stuck_a",
+                    get({
+                        let ps = pslow.clone();
+                        move || {
+                            m_stuck.stuck_a_started.store(true, Ordering::SeqCst);
+                            let b = ps.clone();
+                            async move { b }
+                        }
+                    }),
+                )
+                .route(
+                    "/blob/survivor_b",
+                    get({
+                        let ps = pslow;
+                        move || {
+                            m_surv.survivor_b_started.store(true, Ordering::SeqCst);
+                            let b = ps.clone();
+                            async move { b }
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        })
+    };
+
+    let pdir = dir.join("src-td-mock");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "td-media",
+            "name": "即时消息视频",
+            "name_i18n": { "zh-Hant": "即時訊息影片", "en": "Messenger Video" },
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "download", "login", "logout", "browse", "cleanup"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["tdmock.test"] }],
+            "settings": [
+                { "key": "save_note", "title": "附注", "type": "bool", "default": false }
+            ],
+            "ui": {
+                "version": 1,
+                "entries": [
+                    { "key": "saved", "op": "browse", "label": "收藏夹", "label_i18n": { "en": "Saved" } }
+                ]
+            },
+            "session": { "mode": "multiplex", "scope": "account" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let py_code = format!(
+        r#"from __future__ import annotations
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+BASE = "{base}"
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+_lock_fh = None
+_saved_data_dir: Path | None = None
+_flows: dict[str, dict[str, object]] = {{}}
+
+
+@plugin.on_hello
+def on_hello(ctx):
+    global _lock_fh, _saved_data_dir
+    role = ctx.session_role
+    data_dir = Path(ctx.data_dir)
+    _saved_data_dir = data_dir
+    if role in ("login", "account"):
+        data_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = data_dir / "td.binlog.lock"
+        fh = open(lock_path, "a+", encoding="utf-8")
+        if fcntl is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                fail("broken", f"排他会话锁冲突（旧进程未退净即拉起新进程）：{{exc}}")
+        _lock_fh = fh
+        if role == "account":
+            marker = data_dir / "session.bin"
+            if not marker.exists():
+                fail("account_required", "本地会话文件不存在", reason="expired")
+    return None
+
+
+@plugin.on_control
+def on_control(update):
+    payload = json.dumps({{
+        "proxy": update.proxy,
+        "global_limit": update.speed_limit,
+    }}).encode("utf-8")
+    req = urllib.request.Request(f"{{BASE}}/control_log", data=payload, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=2).read()
+    except Exception:
+        pass
+
+
+@plugin.on_shutdown
+def on_shutdown():
+    global _lock_fh
+    if _lock_fh is not None:
+        if _saved_data_dir is not None:
+            try:
+                (_saved_data_dir / "clean_shutdown.marker").write_text("ok", encoding="utf-8")
+            except Exception:
+                pass
+        if fcntl is not None:
+            try:
+                fcntl.flock(_lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            _lock_fh.close()
+        except Exception:
+            pass
+        _lock_fh = None
+
+
+@plugin.on("login")
+def on_login(ctx, req):
+    sys.stderr.write("SECRET_LOGIN_STDERR_9900\n")
+    sys.stderr.flush()
+    flow = str(req["flow"])
+    ev = str(req["event"])
+    if ev == "cancel":
+        _flows.pop(flow, None)
+        return {{"cancelled": True}}
+    if ev == "open":
+        _flows[flow] = {{"rev": 1, "mode": "qr"}}
+        # 写入一个临时旧缓存文件，后续用于验证同账号重登清理非 staging 缓存
+        cdir = Path(ctx.cache_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "ephemeral_cache.tmp").write_text("temp", encoding="utf-8")
+        return {{"view": {{
+            "rev": 1,
+            "title": "扫码登录",
+            "title_i18n": {{"en": "QR Sign-In"}},
+            "blocks": [
+                {{"type": "note", "text": "请使用手机客户端扫码确认"}},
+                {{
+                    "type": "qr",
+                    "payload": "https://auth.tdmock.test/v2/qr?token=SECRET_QR_TOKEN_7788_MULTI_BLOCK_URL",
+                    "expires_in": 60,
+                    "poll_ms": 1000,
+                }}
+            ],
+            "actions": [
+                {{"id": "manual", "label": "直接输入账号", "send": []}}
+            ]
+        }}}}
+    st = _flows.get(flow)
+    if st is None:
+        fail("other", "未知 flow")
+    if ev == "poll":
+        raw = urllib.request.urlopen(f"{{BASE}}/qr_status", timeout=3).read()
+        scanned = json.loads(raw.decode("utf-8")).get("scanned", False)
+        if not scanned:
+            return {{"pending": True}}
+        st["rev"] = 2
+        st["mode"] = "2fa"
+        return {{"view": {{
+            "rev": 2,
+            "title": "两步验证",
+            "blocks": [
+                {{"type": "note", "text": "已扫码，请输入两步验证密码（首尾空格受保护）"}},
+                {{"type": "form", "fields": [
+                    {{"key": "who", "type": "text", "label": "账号标识", "value": "acc-1", "required": True}},
+                    {{"key": "pw", "type": "password", "label": "两步验证密码", "required": True}},
+                ]}}
+            ],
+            "actions": [{{"id": "verify", "label": "验证", "send": ["who", "pw"]}}]
+        }}}}
+    if ev == "submit":
+        act = str(req.get("action") or "")
+        vals = req.get("values") or {{}}
+        if act == "manual":
+            rev = int(st["rev"]) + 1
+            st["rev"] = rev
+            return {{"view": {{
+                "rev": rev,
+                "title": "账号口令登录",
+                "blocks": [
+                    {{"type": "form", "fields": [
+                        {{"key": "who", "type": "text", "label": "账号标识", "value": "acc-2", "required": True}},
+                        {{"key": "pw", "type": "password", "label": "两步验证密码", "required": True}},
+                    ]}}
+                ],
+                "actions": [{{"id": "verify", "label": "登录", "send": ["who", "pw"]}}]
+            }}}}
+        pw = vals.get("pw")
+        who = str(vals.get("who") or "acc-1")
+        if pw != "  S3cret Pass!  ":
+            rev = int(st["rev"]) + 1
+            st["rev"] = rev
+            return {{"view": {{
+                "rev": rev,
+                "title": "两步验证",
+                "blocks": [
+                    {{"type": "note", "tone": "error", "text": "密码错误，请重新输入"}},
+                    {{"type": "form", "fields": [
+                        {{"key": "who", "type": "text", "label": "账号标识", "value": who, "required": True}},
+                        {{"key": "pw", "type": "password", "label": "两步验证密码", "required": True}},
+                    ]}}
+                ],
+                "actions": [{{"id": "verify", "label": "验证", "send": ["who", "pw"]}}]
+            }}}}
+        ddir = Path(ctx.data_dir)
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / "session.bin").write_text(f"TD_SECRET_SESSION_BIN:{{who}}", encoding="utf-8")
+        _flows.pop(flow, None)
+        return {{"account": {{
+            "id": who,
+            "name": f"演示 {{who}}",
+            "handle": f"@{{who}}",
+            "detail": "云端正常",
+        }}}}
+    fail("unsupported", ev)
+
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+
+@plugin.on("cleanup")
+def on_cleanup(_ctx, _req):
+    return {{}}
+
+
+@plugin.on("browse")
+def on_browse(_ctx, _req):
+    return {{"cancelled": True}}
+
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    url = str(req["url"])
+    acc = req.get("account_id")
+    parsed = urllib.parse.urlsplit(url)
+    item = parsed.path.strip("/").split("/")[-1]
+    if not acc:
+        fail("account_required", "需要登录账号后访问受限频道", reason="missing")
+    if item == "forbidden_item" and acc == "acc-1":
+        fail("account_required", "当前账号未加入该私有群组", reason="forbidden", account_id=acc)
+    try:
+        q = urllib.parse.urlencode({{"item": item, "acc": acc}})
+        raw = urllib.request.urlopen(f"{{BASE}}/meta?{{q}}", timeout=3).read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            fail("account_required", "会话已失效，请重新登录", reason="expired", account_id=acc)
+        raise
+    meta = json.loads(raw.decode("utf-8"))
+    if "stuck_a" in item:
+        blob = "stuck_a"
+    elif "survivor_b" in item:
+        blob = "survivor_b"
+    elif "slow_a" in item:
+        blob = "slow_a"
+    elif "slow_b" in item:
+        blob = "slow_b"
+    elif item == "2":
+        blob = "2"
+    else:
+        blob = "1"
+    return {{"media": {{
+        "source": meta["source"],
+        "id": meta["id"],
+        "title": meta["title"],
+        "formats": [{{
+            "id": "orig",
+            "url": f"{{BASE}}/blob/{{blob}}",
+            "protocol": "http",
+            "ext": "mp4",
+            "video": "avc1",
+            "audio": "mp4a",
+            "size": {{"bytes": meta["size"], "exact": True}},
+            "download": "plugin",
+        }}]
+    }}}}
+
+
+@plugin.on("download")
+def on_download(ctx, req):
+    url = str(req["url"])
+    acc = req.get("account_id")
+    if not acc:
+        fail("account_required", "下载缺少账号", reason="missing")
+    dest_dir = Path(str(req["dir"]))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_file = dest_dir / str(req["name"])
+    part_file = dest_dir / (str(req["name"]) + ".part")
+    if "stuck_a" in url:
+        blob = "stuck_a"
+        # 模拟底层 C 库取消回调死锁超过 5 秒控制确认上限，触发宿主两阶段升级强杀进程组
+        ctx.on_cancel(lambda: time.sleep(8.0))
+    elif "survivor_b" in url:
+        blob = "survivor_b"
+    elif "slow_a" in url:
+        blob = "slow_a"
+    elif "slow_b" in url:
+        blob = "slow_b"
+    elif url.endswith("/2"):
+        blob = "2"
+    else:
+        blob = "1"
+    data = urllib.request.urlopen(f"{{BASE}}/blob/{{blob}}", timeout=5).read()
+    is_slow_a = blob in ("slow_a", "stuck_a")
+    is_slow_b = blob in ("slow_b", "survivor_b")
+    written = part_file.stat().st_size if part_file.exists() else 0
+    chunk = 8192
+    mode = "ab" if written > 0 else "wb"
+    with open(part_file, mode) as fh:
+        while written < len(data):
+            ctx.check_cancelled()
+            piece = data[written:written + chunk]
+            fh.write(piece)
+            fh.flush()
+            written += len(piece)
+            ctx.throttle(len(piece))
+            ctx.progress(written, len(data))
+            if is_slow_a:
+                for _ in range(25):
+                    ctx.check_cancelled()
+                    time.sleep(0.05)
+            elif is_slow_b:
+                time.sleep(0.04)
+    part_file.replace(out_file)
+    return {{}}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    std::fs::write(pdir.join("main.py"), py_code).unwrap();
+
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        &format!("{base}/index-v2.json"),
+        vec![("td-media", pdir.clone())],
+    );
+
+    // 1. 粘贴两条未登录受限消息 -> 均停在 Ask::AccountRequired(AnyAccount)
+    let lines = rt
+        .block_on(service.paste(
+            "https://tdmock.test/msg/1\nhttps://tdmock.test/msg/2",
+            &out_dir,
+            1000,
+        ))
+        .unwrap();
+    let t1 = lines[0].as_ref().unwrap().id;
+    let t2 = lines[1].as_ref().unwrap().id;
+    rt.block_on(wait_task_waiting_account(&service, &mut events, t1));
+    rt.block_on(wait_task_waiting_account(&service, &mut events, t2));
+    assert_eq!(
+        service.count_other_tasks_waiting_for_account(
+            "td-media",
+            &AccountWaitTarget::AnyAccount,
+            Some(t1)
+        ),
+        1
+    );
+
+    // 2. 从任务舞台打开单飞 login（from_plugin_detail = false）；再以 from_plugin_detail = true 打开确认挂载同一 flow
+    let mut login_rx = service.open_plugin_login("td-media", false).unwrap();
+    let login_rx_dup = service.open_plugin_login("td-media", true).unwrap();
+    let flow_id = rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &login_rx.borrow().phase {
+                assert_eq!(view.rev, 1);
+                break login_rx.borrow().flow_id.clone();
+            }
+            login_rx.changed().await.unwrap();
+        }
+    });
+    assert_eq!(login_rx_dup.borrow().flow_id, flow_id);
+
+    // 3. 模拟手机扫码完成 -> 宿主串行 poll 自动推进到 rev == 2 两步验证
+    mock.qr_scanned.store(true, Ordering::SeqCst);
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let PluginFlowPhase::Showing { view, .. } = &login_rx.borrow().phase
+                    && view.rev == 2
+                {
+                    break;
+                }
+                login_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("等待二维码 poll 推进到 rev=2 超时");
+    });
+
+    // 4. 提交错误密码 -> 推进到 rev == 3 错误提示；再提交含首尾空格的正确密码 -> 登录完成并自动唤醒 t1、t2 下载！
+    let mut wrong_vals = BTreeMap::new();
+    wrong_vals.insert("who".to_owned(), serde_json::json!("acc-1"));
+    wrong_vals.insert("pw".to_owned(), serde_json::json!("wrong-pw"));
+    rt.block_on(service.submit_plugin_login("td-media", &flow_id, "verify", wrong_vals))
+        .unwrap()
+        .unwrap();
+    rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &login_rx.borrow().phase
+                && view.rev == 3
+            {
+                break;
+            }
+            login_rx.changed().await.unwrap();
+        }
+    });
+
+    let mut right_vals = BTreeMap::new();
+    right_vals.insert("who".to_owned(), serde_json::json!("acc-1"));
+    right_vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
+    rt.block_on(service.submit_plugin_login("td-media", &flow_id, "verify", right_vals))
+        .unwrap()
+        .unwrap();
+    rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::LoginDone {
+                account,
+                resumed_tasks,
+            } = &login_rx.borrow().phase
+            {
+                assert_eq!(account.id, "acc-1");
+                assert_eq!(*resumed_tasks, 2);
+                break;
+            }
+            login_rx.changed().await.unwrap();
+        }
+    });
+
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, t1)),
+        Status::Done
+    );
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, t2)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("Msg-1.mp4")).unwrap(),
+        media_payload_1
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("Msg-2.mp4")).unwrap(),
+        media_payload_2
+    );
+
+    // 5. 测试 reason: "forbidden" -> 任务停在 OtherAccount(["acc-1"])；从插件详情登录 acc-2 后自动设为默认并唤醒该任务
+    let t_forbid = rt
+        .block_on(service.paste("https://tdmock.test/msg/forbidden_item", &out_dir, 1005))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(wait_task_waiting_account(&service, &mut events, t_forbid));
+    assert_eq!(
+        service.task(t_forbid).unwrap().account_wait.unwrap().target,
+        AccountWaitTarget::OtherAccount(vec!["acc-1".to_owned()])
+    );
+
+    // 从插件详情登录 acc-2（from_plugin_detail = true -> acc-2 成为默认账号）
+    let mut rx2 = service.open_plugin_login("td-media", true).unwrap();
+    let flow2 = rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &rx2.borrow().phase
+                && view.rev == 1
+            {
+                break rx2.borrow().flow_id.clone();
+            }
+            rx2.changed().await.unwrap();
+        }
+    });
+    rt.block_on(service.submit_plugin_login("td-media", &flow2, "manual", BTreeMap::new()))
+        .unwrap()
+        .unwrap();
+    rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &rx2.borrow().phase
+                && view.rev == 2
+            {
+                break;
+            }
+            rx2.changed().await.unwrap();
+        }
+    });
+    let mut acc2_vals = BTreeMap::new();
+    acc2_vals.insert("who".to_owned(), serde_json::json!("acc-2"));
+    acc2_vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
+    rt.block_on(service.submit_plugin_login("td-media", &flow2, "verify", acc2_vals))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, t_forbid)),
+        Status::Done
+    );
+    let accounts = service.plugin_accounts("td-media").unwrap();
+    assert_eq!(accounts.len(), 2);
+    assert!(
+        accounts
+            .iter()
+            .find(|a| a.account_id == "acc-2")
+            .unwrap()
+            .is_default
+    );
+
+    // 6. 两步身份核对：开启 confirm_before_start，趁 acc-2 仍为 Active 先解析好三条任务停在 WebQuality，
+    //    随后分段模拟 acc-2 过期定稿入队，并验证重登时篡改 video_id -> WebGone、未篡改 -> Done、篡改精确 size -> WebChanged。
+    service.set_confirm_before_start(true).unwrap();
+    let prepare_acc2_web_quality = |slug: &str, events: &mut Events| -> TaskId {
+        let tid = rt
+            .block_on(service.paste(&format!("https://tdmock.test/msg/{slug}"), &out_dir, 1010))
+            .unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .id;
+        rt.block_on(async {
+            loop {
+                if matches!(
+                    service.stage(tid),
+                    Ok(Some(Stage::Asking(Offer::WebQuality(_))))
+                ) {
+                    break;
+                }
+                events.recv().await.unwrap();
+            }
+        });
+        tid
+    };
+    let t_gone = prepare_acc2_web_quality("acc2-gone", &mut events);
+    let t_ok = prepare_acc2_web_quality("acc2-ok", &mut events);
+    let t_size_bad = prepare_acc2_web_quality("acc2-size", &mut events);
+    service.set_confirm_before_start(false).unwrap();
+
+    mock.acc2_expired.store(true, Ordering::SeqCst);
+    for tid in [t_gone, t_ok] {
+        service
+            .choose(
+                tid,
+                solen_app::Answer::Web {
+                    choice: 0,
+                    folder: out_dir.clone(),
+                },
+            )
+            .unwrap();
+        rt.block_on(wait_task_waiting_account(&service, &mut events, tid));
+    }
+    mock.acc2_expired.store(false, Ordering::SeqCst);
+    assert_eq!(
+        service
+            .plugin_accounts("td-media")
+            .unwrap()
+            .into_iter()
+            .find(|a| a.account_id == "acc-2")
+            .unwrap()
+            .state,
+        PluginAccountState::Expired
+    );
+
+    // 重登 acc-1（同账号重登三步 .bak 替换）：绑定 Specific("acc-2") 的任务绝不被误唤醒！
+    let relogin_account = |who: &str, service: &Service| {
+        let mut rx = service.open_plugin_login("td-media", false).unwrap();
+        let fid = rt.block_on(async {
+            loop {
+                if let PluginFlowPhase::Showing { view, .. } = &rx.borrow().phase
+                    && view.rev == 1
+                {
+                    break rx.borrow().flow_id.clone();
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+        rt.block_on(service.submit_plugin_login("td-media", &fid, "manual", BTreeMap::new()))
+            .unwrap()
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                if let PluginFlowPhase::Showing { view, .. } = &rx.borrow().phase
+                    && view.rev == 2
+                {
+                    break;
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+        let mut vals = BTreeMap::new();
+        vals.insert("who".to_owned(), serde_json::json!(who));
+        vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
+        rt.block_on(service.submit_plugin_login("td-media", &fid, "verify", vals))
+            .unwrap()
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                if matches!(rx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
+                    break;
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+    };
+    relogin_account("acc-1", &service);
+    assert_eq!(
+        service.task(t_gone).unwrap().status,
+        Status::Waiting(Ask::AccountRequired)
+    );
+
+    // 篡改 video_id 并重登 acc-2 -> t_gone 报 WebGone，同批未篡改的 t_ok 正常完成！
+    *mock.tamper_mode.lock().unwrap() = "gone".to_owned();
+    relogin_account("acc-2", &service);
+    match rt.block_on(wait_task_terminal(&service, &mut events, t_gone)) {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::WebGone),
+        other => panic!("篡改 video_id 应报 WebGone：{other:?}"),
+    }
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, t_ok)),
+        Status::Done
+    );
+
+    // 再测篡改精确 FormatKey.size -> 报 WebChanged
+    mock.acc2_expired.store(true, Ordering::SeqCst);
+    service
+        .choose(
+            t_size_bad,
+            solen_app::Answer::Web {
+                choice: 0,
+                folder: out_dir.clone(),
+            },
+        )
+        .unwrap();
+    rt.block_on(wait_task_waiting_account(&service, &mut events, t_size_bad));
+    mock.acc2_expired.store(false, Ordering::SeqCst);
+    *mock.tamper_mode.lock().unwrap() = "size".to_owned();
+    relogin_account("acc-2", &service);
+    match rt.block_on(wait_task_terminal(&service, &mut events, t_size_bad)) {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::WebChanged),
+        other => panic!("篡改精确 FormatKey.size 应报 WebChanged：{other:?}"),
+    }
+    *mock.tamper_mode.lock().unwrap() = String::new();
+
+    // 7. 切默认账号回 acc-1，在同一常驻进程内并发执行 slow_a 与 slow_b：测试 op: "control" 动态限速与单条 op: "cancel" 不伤兄弟下载
+    service
+        .set_default_plugin_account("td-media", "acc-1")
+        .unwrap();
+    let slow_lines = rt
+        .block_on(service.paste(
+            "https://tdmock.test/msg/slow_a\nhttps://tdmock.test/msg/slow_b",
+            &out_dir,
+            1020,
+        ))
+        .unwrap();
+    let tid_slow_a = slow_lines[0].as_ref().unwrap().id;
+    let tid_slow_b = slow_lines[1].as_ref().unwrap().id;
+    rt.block_on(async {
+        for _ in 0..100 {
+            if mock.slow_a_started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(mock.slow_a_started.load(Ordering::SeqCst));
+    });
+
+    // 动态调整全局下载限速 -> 推送 op: "control"
+    service
+        .set_download_limit(Some(NonZeroU64::new(5_000_000).unwrap()))
+        .unwrap();
+    // 暂停 slow_a -> 发出 op: "cancel" 单条取消，同进程内的 slow_b 继续完成！
+    service.pause(tid_slow_a);
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_slow_a)),
+        Status::Paused
+    );
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_slow_b)),
+        Status::Done
+    );
+    assert!(!mock.observed_controls.lock().unwrap().is_empty());
+
+    // 7b. 两阶段取消升级强杀进程组 + 同槽并发兄弟下载 CollateralReset 自动重拉新进程断点续传（无 flock 冲突）
+    let crash_lines = rt
+        .block_on(service.paste(
+            "https://tdmock.test/msg/stuck_a\nhttps://tdmock.test/msg/survivor_b",
+            &out_dir,
+            1025,
+        ))
+        .unwrap();
+    let tid_stuck_a = crash_lines[0].as_ref().unwrap().id;
+    let tid_survivor_b = crash_lines[1].as_ref().unwrap().id;
+    rt.block_on(async {
+        for _ in 0..100 {
+            if mock.stuck_a_started.load(Ordering::SeqCst)
+                && mock.survivor_b_started.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(mock.stuck_a_started.load(Ordering::SeqCst));
+        assert!(mock.survivor_b_started.load(Ordering::SeqCst));
+    });
+    // 暂停 stuck_a：其 on_cancel 阻塞超过 5 秒，宿主升级强杀进程组；stuck_a 进入 Paused，survivor_b 经 CollateralReset 自动拉起新进程续传完成！
+    service.pause(tid_stuck_a);
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_stuck_a)),
+        Status::Paused
+    );
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_survivor_b)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("Msg-survivor_b.mp4")).unwrap(),
+        slow_payload
+    );
+
+    // 修改插件设置触发热换 Runner -> 验证跨代际全局槽锁不发生排他锁冲突
+    service
+        .set_plugin_setting("td-media", "save_note", serde_json::Value::Bool(true))
+        .unwrap();
+
+    // 8. 5 步退登 acc-1：清除 accounts/<acct_key> 目录，并将未完成任务 slow_a 的持久化 web_saved_bytes 归零
+    let acct1_key = solen_plugin::account_dir_key("acc-1");
+    let acct1_data_dir = dir
+        .join("plugins/installed/td-media/data/accounts")
+        .join(&acct1_key);
+    assert!(acct1_data_dir.exists());
+    rt.block_on(service.logout_plugin_account("td-media", "acc-1"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !acct1_data_dir.exists(),
+        "退登后账号专属数据目录必须物理删除"
+    );
+    assert_eq!(service.task(tid_slow_a).unwrap().web_saved_bytes, 0);
+
+    // 高 2 + 低 1：切换至英文界面，对绑定了已退登账号 acc-1 的已定稿 Web 任务与预绑定 Pending 任务调用继续：
+    // 宿主必须在内存中直接短路停在 Specific("acc-1")，严禁在磁盘重建孤儿账号目录或退化为 AnyAccount，且提示为英文
+    service
+        .configure(vec![solen_app::Setting::Language(Some(
+            solen_app::Language::English,
+        ))])
+        .unwrap();
+    service.resume(tid_slow_a).unwrap();
+    rt.block_on(wait_task_waiting_account(&service, &mut events, tid_slow_a));
+    assert!(
+        !acct1_data_dir.exists(),
+        "对已退登绑定账号的任务点继续严禁在磁盘复活孤儿账号槽目录"
+    );
+    match service.stage(tid_slow_a).unwrap() {
+        Some(Stage::Asking(Offer::AccountRequired(offer))) => {
+            assert_eq!(
+                offer.target,
+                AccountWaitTarget::Specific("acc-1".to_owned())
+            );
+            assert!(
+                offer.message.contains("signed out"),
+                "英文语言下宿主兜底提示应渲染英文而非简中：{}",
+                offer.message
+            );
+        }
+        other => panic!("预期 AccountRequired 舞台：{other:?}"),
+    }
+
+    let browse_orphan = solen_app::BrowseOutcome {
+        plugin_id: "td-media".to_owned(),
+        account_id: Some("acc-1".to_owned()),
+        entries: vec![solen_app::BrowseEntryItem {
+            url: Url::parse("https://tdmock.test/c/orphan/99").unwrap(),
+            id: Some("99".to_owned()),
+            title: Some("OrphanBound".to_owned()),
+            duration: None,
+            size: None,
+            inherited_account_id: Some("acc-1".to_owned()),
+        }],
+    };
+    let tid_orphan_pending = rt
+        .block_on(service.create_tasks_from_browse(browse_orphan, &out_dir, 1099))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(wait_task_waiting_account(
+        &service,
+        &mut events,
+        tid_orphan_pending,
+    ));
+    assert!(
+        !acct1_data_dir.exists(),
+        "预绑定已退登账号的 Pending 任务解析必须短路，严禁创建孤儿账号槽目录"
+    );
+    assert_eq!(
+        service
+            .task(tid_orphan_pending)
+            .unwrap()
+            .account_wait
+            .unwrap()
+            .target,
+        AccountWaitTarget::Specific("acc-1".to_owned()),
+        "预绑定账号的 Pending 任务严禁退化为 AnyAccount"
+    );
+
+    service.close().unwrap();
+
+    // 9. 保密边界硬核断言：检查 tasks.sqlite 原始字节中零明文残留
+    let sqlite_raw = std::fs::read(dir.join("tasks.sqlite")).unwrap();
+    let sqlite_lossy = String::from_utf8_lossy(&sqlite_raw);
+    for secret in [
+        "SECRET_QR_TOKEN_7788",
+        "S3cret Pass!",
+        "SECRET_LOGIN_STDERR_9900",
+        "TD_SECRET_SESSION_BIN",
+    ] {
+        assert!(
+            !sqlite_lossy.contains(secret),
+            "tasks.sqlite 不得残留敏感凭据或登录 stderr：{secret}"
+        );
+    }
+}
+
+#[test]
+fn github_releases_like_plugin_browse_inheritance_trackless_assets_verified_toctou_and_duplicate_recovery()
+ {
+    let dir = test_dir("gh-releases");
+    let out_dir = dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let zip_bytes = b"PK\x03\x04-simulated-release-asset-archive-v1.0.0-payload".to_vec();
+    let ext_pdf_bytes = b"%PDF-1.7-external-documentation-asset".to_vec();
+    let zip_downloads = Arc::new(AtomicUsize::new(0));
+    let hold_download = Arc::new(AtomicBool::new(false));
+    let download_entered = Arc::new(tokio::sync::Notify::new());
+    let release_download = Arc::new(tokio::sync::Notify::new());
+
+    let base = {
+        let zb = zip_bytes.clone();
+        let pb = ext_pdf_bytes.clone();
+        let zd = zip_downloads.clone();
+        let hold = hold_download.clone();
+        let entered = download_entered.clone();
+        let release = release_download.clone();
+        rt.block_on(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/index-v2.json",
+                    get(|| async {
+                        r#"{"version":2,"repository":"solen-app/plugins","generated_at":1,"plugins":[]}"#
+                    }),
+                )
+                .route(
+                    "/asset.zip",
+                    get(move || {
+                        zd.fetch_add(1, Ordering::SeqCst);
+                        let b = zb.clone();
+                        let should_hold = hold.load(Ordering::SeqCst);
+                        let ent = entered.clone();
+                        let rel = release.clone();
+                        async move {
+                            if should_hold {
+                                ent.notify_waiters();
+                                rel.notified().await;
+                            }
+                            ([("content-type", "application/octet-stream")], b)
+                        }
+                    }),
+                )
+                .route(
+                    "/external-clip.mp4",
+                    get(move || {
+                        let b = pb.clone();
+                        async move { ([("content-type", "video/mp4")], b) }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        })
+    };
+
+    let pdir = dir.join("src-gh-releases");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "github-releases",
+            "name": "GitHub Releases",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "download", "login", "logout", "browse"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["ghrel.test"] }],
+            "ui": {
+                "version": 1,
+                "entries": [
+                    { "key": "repo_releases", "op": "browse", "label": "浏览仓库发行版" },
+                    { "key": "starred", "op": "browse", "label": "已星标仓库资产" }
+                ]
+            },
+            "session": { "mode": "multiplex", "scope": "account" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let outside_secret = dir.join("outside-secret.txt");
+    std::fs::write(&outside_secret, b"HOST_PRIVATE_SECRET_FILE").unwrap();
+
+    let py_code = format!(
+        r#"from __future__ import annotations
+import os
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+BASE = "{base}"
+OUTSIDE = {outside:?}
+ZIP_LEN = {zip_len}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+_login_rev: dict[str, int] = {{}}
+_browse_rev: dict[str, int] = {{}}
+
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    flow = str(req["flow"])
+    ev = str(req["event"])
+    if ev == "cancel":
+        _login_rev.pop(flow, None)
+        return {{"cancelled": True}}
+    if ev == "open":
+        _login_rev[flow] = 1
+        return {{"view": {{
+            "rev": 1,
+            "title": "GitHub 设备码授权",
+            "blocks": [
+                {{"type": "note", "text": "扫描设备授权码，或切换为个人访问令牌（PAT）"}},
+                {{"type": "qr", "payload": "https://github.com/login/device?code=ABCD-1234", "expires_in": 120, "poll_ms": 5000}},
+            ],
+            "actions": [
+                {{"id": "use_pat", "label": "改用令牌登录", "send": []}}
+            ]
+        }}}}
+    if ev == "poll":
+        return {{"pending": True}}
+    if ev == "submit":
+        act = str(req.get("action") or "")
+        if act == "use_pat":
+            _login_rev[flow] = 2
+            return {{"view": {{
+                "rev": 2,
+                "title": "输入个人访问令牌",
+                "blocks": [
+                    {{"type": "form", "fields": [
+                        {{"key": "pat", "type": "password", "label": "Personal Access Token", "required": True}}
+                    ]}}
+                ],
+                "actions": [{{"id": "auth", "label": "验证并登录", "send": ["pat"]}}]
+            }}}}
+        vals = req.get("values") or {{}}
+        if vals.get("pat") != "ghp_secret_pat_token":
+            fail("other", "无效令牌")
+        _login_rev.pop(flow, None)
+        return {{"account": {{
+            "id": "gh-42",
+            "name": "Octocat",
+            "handle": "@octocat",
+            "detail": "API 4999/5000",
+        }}}}
+    fail("unsupported", ev)
+
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+
+@plugin.on("browse")
+def on_browse(_ctx, req):
+    flow = str(req["flow"])
+    ev = str(req["event"])
+    if ev == "cancel":
+        _browse_rev.pop(flow, None)
+        return {{"cancelled": True}}
+    if ev == "open":
+        acc = req.get("account_id")
+        if acc != "gh-42":
+            fail("account_required", "浏览私有仓库需先登录", reason="missing")
+        _browse_rev[flow] = 1
+        return {{"view": {{
+            "rev": 1,
+            "title": "筛选发行版资产",
+            "blocks": [
+                {{
+                    "type": "list",
+                    "key": "tag",
+                    "label": "发行版本",
+                    "value": "v1.0.0",
+                    "items": [
+                        {{"id": "v1.0.0", "title": "v1.0.0 正式版", "detail": "2 个资产"}},
+                        {{"id": "v0.9.0-rc1", "title": "v0.9.0-rc1", "detail": "预发布"}}
+                    ]
+                }},
+                {{
+                    "type": "form",
+                    "fields": [
+                        {{"key": "kw", "type": "text", "label": "关键词", "value": "archive", "required": False}},
+                        {{
+                            "key": "plat",
+                            "type": "enum",
+                            "label": "平台",
+                            "value": "all",
+                            "options": [
+                                {{"value": "all", "label": "全部"}},
+                                {{"value": "macos", "label": "macOS"}}
+                            ]
+                        }},
+                        {{"key": "pre", "type": "bool", "label": "包含预发布", "value": False}}
+                    ]
+                }}
+            ],
+            "actions": [
+                {{"id": "fetch", "label": "获取资产列表", "send": ["tag", "kw", "plat", "pre"]}}
+            ]
+        }}}}
+    if ev == "submit":
+        vals = req.get("values") or {{}}
+        tag = vals.get("tag")
+        kw = vals.get("kw")
+        _browse_rev.pop(flow, None)
+        return {{"entries": [
+            {{
+                "url": f"https://ghrel.test/private/{{kw}}-{{tag}}.zip",
+                "id": f"rel-{{tag}}",
+                "title": f"Solen-{{tag}}-universal",
+                "size": ZIP_LEN,
+            }},
+            {{
+                "url": f"{{BASE}}/external-clip.mp4",
+                "title": "DemoPreview.mp4",
+            }}
+        ]}}
+    fail("unsupported", ev)
+
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    url = str(req["url"])
+    acc = req.get("account_id")
+    parsed = urllib.parse.urlsplit(url)
+    name = parsed.path.strip("/").split("/")[-1]
+    if parsed.path.startswith("/private/") and acc != "gh-42":
+        fail("account_required", "私有仓库资产需要 gh-42 授权", reason="missing")
+    mode = urllib.parse.parse_qs(parsed.query).get("evil", ["normal"])[0]
+    return {{"media": {{
+        "source": "GitHubRelease",
+        "id": f"asset-{{name}}-{{mode}}",
+        "title": name.replace(".zip", ""),
+        "formats": [{{
+            "id": mode,
+            "url": f"{{BASE}}/asset.zip",
+            "protocol": "http",
+            "ext": "zip",
+            "video": "none",
+            "audio": "none",
+            "size": {{"bytes": ZIP_LEN, "exact": True}},
+            "download": "plugin",
+        }}]
+    }}}}
+
+
+@plugin.on("download")
+def on_download(_ctx, req):
+    fmt = req["format"]
+    mode = str(fmt["id"])
+    dest_dir = Path(str(req["dir"]))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / str(req["name"])
+    if target.exists() or target.is_symlink():
+        target.unlink()
+    if mode == "symlink":
+        os.symlink(OUTSIDE, target)
+        return {{}}
+    if mode == "hardlink":
+        twin = dest_dir / "twin.keep"
+        twin.write_bytes(b"x" * ZIP_LEN)
+        os.link(twin, target)
+        return {{}}
+    if mode == "wrongsize":
+        target.write_bytes(b"short")
+        return {{}}
+    data = urllib.request.urlopen(f"{{BASE}}/asset.zip", timeout=5).read()
+    target.write_bytes(data)
+    return {{}}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+        outside = outside_secret.to_string_lossy(),
+        zip_len = zip_bytes.len()
+    );
+    std::fs::write(pdir.join("main.py"), py_code).unwrap();
+
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        &format!("{base}/index-v2.json"),
+        vec![("github-releases", pdir.clone())],
+    );
+
+    // 1. send: [] 无副作用从 Device QR 切换到 PAT 令牌表单并完成登录
+    let mut lrx = service.open_plugin_login("github-releases", true).unwrap();
+    let lflow = rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &lrx.borrow().phase
+                && view.rev == 1
+            {
+                break lrx.borrow().flow_id.clone();
+            }
+            lrx.changed().await.unwrap();
+        }
+    });
+    rt.block_on(service.submit_plugin_login("github-releases", &lflow, "use_pat", BTreeMap::new()))
+        .unwrap()
+        .unwrap();
+    rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &lrx.borrow().phase
+                && view.rev == 2
+            {
+                break;
+            }
+            lrx.changed().await.unwrap();
+        }
+    });
+    let mut pat_vals = BTreeMap::new();
+    pat_vals.insert("pat".to_owned(), serde_json::json!("ghp_secret_pat_token"));
+    rt.block_on(service.submit_plugin_login("github-releases", &lflow, "auth", pat_vals))
+        .unwrap()
+        .unwrap();
+    rt.block_on(async {
+        loop {
+            if matches!(lrx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
+                break;
+            }
+            lrx.changed().await.unwrap();
+        }
+    });
+
+    // 2. browse 多控件筛选 -> 验证同插件 URL 继承 gh-42，跨主机外部 URL 剥离账号（inherited_account_id == None）
+    let mut brx = service
+        .open_plugin_browse("github-releases", "repo_releases")
+        .unwrap();
+    let bflow = rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::Showing { view, .. } = &brx.borrow().phase
+                && view.rev == 1
+            {
+                break brx.borrow().flow_id.clone();
+            }
+            brx.changed().await.unwrap();
+        }
+    });
+    let mut bvals = BTreeMap::new();
+    bvals.insert("tag".to_owned(), serde_json::json!("v1.0.0"));
+    bvals.insert("kw".to_owned(), serde_json::json!("archive"));
+    bvals.insert("plat".to_owned(), serde_json::json!("macos"));
+    bvals.insert("pre".to_owned(), serde_json::json!(false));
+    rt.block_on(service.submit_plugin_browse(&bflow, "fetch", bvals))
+        .unwrap()
+        .unwrap();
+    let outcome = rt.block_on(async {
+        loop {
+            if let PluginFlowPhase::BrowseDone(out) = &brx.borrow().phase {
+                break out.clone();
+            }
+            brx.changed().await.unwrap();
+        }
+    });
+    assert_eq!(outcome.entries.len(), 2);
+    assert_eq!(
+        outcome.entries[0].inherited_account_id.as_deref(),
+        Some("gh-42"),
+        "同插件认领的私有资产 URL 必须继承当前 browse 的账号"
+    );
+    assert_eq!(
+        outcome.entries[1].inherited_account_id, None,
+        "不由该插件认领的跨主机外部 URL 严禁继承账号"
+    );
+
+    let created = rt
+        .block_on(service.create_tasks_from_browse(outcome, &out_dir, 2000))
+        .unwrap();
+    let tid_zip = created[0].as_ref().unwrap().id;
+    let tid_pdf = created[1].as_ref().unwrap().id;
+    assert_eq!(
+        service.task(tid_zip).unwrap().plugin_account.as_deref(),
+        Some("gh-42")
+    );
+    assert_eq!(service.task(tid_pdf).unwrap().plugin_account, None);
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_zip)),
+        Status::Done
+    );
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_pdf)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("archive-v1.0.0.zip")).unwrap(),
+        zip_bytes
+    );
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if service
+                    .task(tid_zip)
+                    .unwrap()
+                    .checksums
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|h| !h.is_empty())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("单文件无音视频轨通用资产落盘后应在 5s 内完成 SHA-256 校验");
+    });
+
+    // 3. verified/ 防 TOCTOU 与符号链接 / 硬链接（nlink > 1）/ 篡改大小逃逸拦截
+    for evil in ["symlink", "hardlink", "wrongsize"] {
+        let url = format!("https://ghrel.test/private/evil-{evil}.zip?evil={evil}");
+        let tid = rt.block_on(service.paste(&url, &out_dir, 2010)).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .id;
+        match rt.block_on(wait_task_terminal(&service, &mut events, tid)) {
+            Status::Failed(f) => assert_eq!(
+                f.kind,
+                FailureKind::Integrity,
+                "{evil} 必须被宿主私有 verified/ 句柄级核验拦截"
+            ),
+            other => panic!("{evil} 未被拦截：{other:?}"),
+        }
+        assert!(!out_dir.join(format!("evil-{evil}.zip")).exists());
+    }
+
+    // 4. OutputTaken 保留 verified/ 成品零重下秒级恢复 + AutoNumber 自动编号重名策略
+    service.set_confirm_before_start(false).unwrap();
+    service.set_on_duplicate(DuplicatePolicy::Ask).unwrap();
+    hold_download.store(true, Ordering::SeqCst);
+    let downloads_before = zip_downloads.load(Ordering::SeqCst);
+    let entered_fut = download_entered.notified();
+    let tid_dup = rt
+        .block_on(service.paste("https://ghrel.test/private/dup-item.zip", &out_dir, 2020))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    // 等待任务已完成定稿（无重名）并真实进入插件下载请求，再于目标目录写入外部同名冲突文件后放行落盘
+    rt.block_on(entered_fut);
+    let conflict_path = out_dir.join("dup-item.zip");
+    std::fs::write(&conflict_path, b"EXISTING_USER_FILE_DO_NOT_CLOBBER").unwrap();
+    hold_download.store(false, Ordering::SeqCst);
+    release_download.notify_waiters();
+    match rt.block_on(wait_task_terminal(&service, &mut events, tid_dup)) {
+        Status::Failed(f) => assert_eq!(f.kind, FailureKind::OutputTaken),
+        other => panic!("外部同名文件冲突在 Ask 策略下应报 OutputTaken：{other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(&conflict_path).unwrap(),
+        b"EXISTING_USER_FILE_DO_NOT_CLOBBER",
+        "严禁破坏保存位置已有同名文件"
+    );
+    let downloads_after_first = zip_downloads.load(Ordering::SeqCst);
+    assert_eq!(downloads_after_first, downloads_before + 1);
+
+    // 移走外部冲突文件后调用 resume -> 直接复用 verified/task-<id>/ 已核验成品落盘，网络下载次数零增长！
+    std::fs::remove_file(&conflict_path).unwrap();
+    service.resume(tid_dup).unwrap();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_dup)),
+        Status::Done
+    );
+    assert_eq!(
+        zip_downloads.load(Ordering::SeqCst),
+        downloads_after_first,
+        "OutputTaken 恢复必须复用 verified/ 已核验文件，不得重新联网下载"
+    );
+    assert_eq!(std::fs::read(&conflict_path).unwrap(), zip_bytes);
+
+    // 再测 AutoNumber 策略：已定稿任务落盘前遇到新占用的外部同名文件时自动编号并记录 renamed_from
+    service
+        .set_on_duplicate(DuplicatePolicy::AutoNumber)
+        .unwrap();
+    hold_download.store(true, Ordering::SeqCst);
+    let entered_auto = download_entered.notified();
+    let tid_auto = rt
+        .block_on(service.paste("https://ghrel.test/private/autonum.zip", &out_dir, 2030))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_auto);
+    let auto_conflict = out_dir.join("autonum.zip");
+    std::fs::write(&auto_conflict, b"KEEP_ORIGINAL").unwrap();
+    hold_download.store(false, Ordering::SeqCst);
+    release_download.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_auto)),
+        Status::Done
+    );
+    assert_eq!(std::fs::read(&auto_conflict).unwrap(), b"KEEP_ORIGINAL");
+    let final_task = service.task(tid_auto).unwrap();
+    assert_eq!(final_task.renamed_from.as_deref(), Some("autonum.zip"));
+    let numbered_path = &final_task.spec.web().unwrap().path;
+    assert_ne!(numbered_path, &auto_conflict);
+    assert_eq!(std::fs::read(numbered_path).unwrap(), zip_bytes);
+
+    // 5. 同卷覆盖（DuplicateChoice::Overwrite）崩溃安全 .tmp 原子替换落盘
+    service.set_confirm_before_start(false).unwrap();
+    service.set_on_duplicate(DuplicatePolicy::Ask).unwrap();
+    let overwrite_target = out_dir.join("overwrite-me.zip");
+    std::fs::write(&overwrite_target, b"OLD_VERSION_TO_BE_ATOMICALY_REPLACED").unwrap();
+    let tid_ov = rt
+        .block_on(service.paste(
+            "https://ghrel.test/private/overwrite-me.zip",
+            &out_dir,
+            2040,
+        ))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(async {
+        loop {
+            if matches!(
+                service.stage(tid_ov),
+                Ok(Some(Stage::Asking(Offer::Duplicate(_))))
+            ) {
+                break;
+            }
+            events.recv().await.unwrap();
+        }
+    });
+    service
+        .choose(
+            tid_ov,
+            solen_app::Answer::Duplicate(solen_app::DuplicateChoice::Overwrite),
+        )
+        .unwrap();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_ov)),
+        Status::Done
+    );
+    assert_eq!(std::fs::read(&overwrite_target).unwrap(), zip_bytes);
+
+    service.close().unwrap();
+}
+
+#[test]
+fn account_forbidden_rotation_relogin_resume_fd_isolation_and_hot_upgrade() {
+    let dir = test_dir("vault-review-regressions");
+    let out_dir = dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let payload_v1 = b"VAULT_CLEAN_IMMUTABLE_PAYLOAD_0123456789ABCDEF".to_vec();
+    let hold_dl = Arc::new(AtomicBool::new(false));
+    let dl_entered = Arc::new(tokio::sync::Notify::new());
+    let dl_release = Arc::new(tokio::sync::Notify::new());
+    let entered_mids = Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::<String>::new(),
+    ));
+
+    let base = {
+        let body = payload_v1.clone();
+        let hold = hold_dl.clone();
+        let entered = dl_entered.clone();
+        let release = dl_release.clone();
+        let mids = entered_mids.clone();
+        rt.block_on(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/index-v2.json",
+                    get(|| async {
+                        r#"{"version":2,"repository":"solen-app/plugins","generated_at":1,"plugins":[]}"#
+                    }),
+                )
+                .route(
+                    "/hold-state",
+                    get({
+                        let h = hold.clone();
+                        let e = entered.clone();
+                        let mids = mids.clone();
+                        move |uri: axum::http::Uri| {
+                            let h = h.clone();
+                            let e = e.clone();
+                            let mids = mids.clone();
+                            async move {
+                                if let Some(mid) =
+                                    uri.query().and_then(|q| q.strip_prefix("mid="))
+                                    && !mid.is_empty()
+                                {
+                                    mids.lock().unwrap().insert(mid.to_owned());
+                                }
+                                e.notify_waiters();
+                                if h.load(Ordering::SeqCst) {
+                                    "hold"
+                                } else {
+                                    "go"
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/blob.bin",
+                    get(move || {
+                        let b = body.clone();
+                        let _ = &release;
+                        async move { b }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        })
+    };
+
+    // 1. 构造 scope: "plugin" + multiplex（持排他 flock）的 vault-mux v1.0.0 与 v1.1.0，以及 stateless-auth
+    let write_vault_plugin = |ver: &str| -> PathBuf {
+        let pdir = dir.join(format!("pkg-vault-{ver}"));
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            serde_json::json!({
+                "protocol": 2,
+                "min_solen_version": "0.7.0",
+                "id": "vault-mux",
+                "name": "金库多路复用测试",
+                "version": ver,
+                "entry": "main.py",
+                "ops": ["resolve", "download", "login", "logout"],
+                "runtimes": ["python"],
+                "claims": [{ "hosts": ["vault.test"] }],
+                "ui": { "version": 1 },
+                "session": { "mode": "multiplex", "scope": "plugin" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.py"),
+            format!(
+                r#"from __future__ import annotations
+import os
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+BASE = {base:?}
+PAYLOAD_LEN = {plen}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+_lock_fh = None
+_leaked_fds: list[int] = []
+
+
+@plugin.on_hello
+def on_hello(ctx):
+    global _lock_fh
+    if fcntl is not None and ctx.session_role != "quick":
+        data_path = Path(ctx.data_dir)
+        data_path.mkdir(parents=True, exist_ok=True)
+        fh = open(data_path / "exclusive.lock", "a+b")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            fail("lock_conflict", "plugin scope data_dir 发生排他锁重叠")
+        _lock_fh = fh
+
+
+@plugin.on_shutdown
+def on_shutdown():
+    global _lock_fh
+    for fd in list(_leaked_fds):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _leaked_fds.clear()
+    if _lock_fh is not None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(_lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            _lock_fh.close()
+            _lock_fh = None
+
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    ev = str(req["event"])
+    if ev == "cancel":
+        return {{"cancelled": True}}
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "登录金库",
+            "blocks": [{{"type": "form", "fields": [
+                {{"key": "uid", "type": "text", "label": "账号", "value": "", "required": True}}
+            ]}}],
+            "actions": [{{"id": "ok", "label": "登录", "send": ["uid"]}}]
+        }}}}
+    if ev == "submit":
+        uid = str(req["values"]["uid"]).strip()
+        return {{"account": {{"id": uid, "name": f"User-{{uid}}"}}}}
+    fail("unsupported", ev)
+
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    # 尝试篡改此前已返回 download ok 的残留可写文件描述符
+    for fd in list(_leaked_fds):
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"CORRUPTED_BY_SURVIVING_MULTIPLEX_CHILD_FD!!")
+        except OSError:
+            pass
+    url = str(req["url"])
+    acct = req.get("account_id")
+    if "vip-only.bin" in url or "vip-after-exp.bin" in url:
+        if acct is None:
+            fail("account_required", "需要登录", reason="missing")
+        if acct != "acc-2":
+            # 故意返回与实际传入账号不一致的 account_id，验证宿主严格按 attempt_account 推进轮转不死循环
+            fail("account_required", "当前账号无权访问 VIP 资源", reason="forbidden", account_id="stale-bogus-id")
+    elif "expire-acc1.bin" in url:
+        if acct == "acc-1":
+            fail("account_required", "acc-1 会话已过期", reason="expired")
+        if acct is None:
+            fail("account_required", "需要登录", reason="missing")
+    elif "public.bin" in url:
+        # 匿名可读；若被错误绑定了非默认账号，则在标题与文件名中暴露出来
+        tag = "anon" if acct is None else f"leaked-{{acct}}"
+        return {{"media": {{
+            "source": "vault",
+            "id": f"pub-{{tag}}",
+            "title": f"pub-{{tag}}",
+            "formats": [{{
+                "id": "raw",
+                "ext": "zip",
+                "url": url,
+                "video": "none",
+                "audio": "none",
+                "protocol": "http",
+                "download": "plugin",
+                "size": {{"bytes": PAYLOAD_LEN, "exact": True}},
+            }}],
+        }}}}
+    stem = url.rsplit("/", 1)[-1].replace(".bin", "")
+    return {{"media": {{
+        "source": "vault",
+        "id": stem,
+        "title": stem,
+        "formats": [{{
+            "id": "raw",
+            "ext": "zip",
+            "url": url,
+            "video": "none",
+            "audio": "none",
+            "protocol": "http",
+            "download": "plugin",
+            "size": {{"bytes": PAYLOAD_LEN, "exact": True}},
+        }}],
+    }}}}
+
+
+def _open_shared_leaked_fd(path: str) -> int:
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        generic_rw = 0x80000000 | 0x40000000
+        share_all = 0x00000001 | 0x00000002 | 0x00000004
+        create_always = 2
+        attr_normal = 0x80
+        invalid = ctypes.c_void_p(-1).value
+        handle = kernel32.CreateFileW(path, generic_rw, share_all, None, create_always, attr_normal, None)
+        if handle is None or handle == invalid:
+            raise OSError(ctypes.get_last_error(), "CreateFileW failed")
+        return msvcrt.open_osfhandle(handle, os.O_RDWR)
+    return os.open(path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+
+
+@plugin.on("download")
+def on_download(ctx, req):
+    import time
+    dest = Path(str(req["dir"])) / str(req["name"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        ctx.check_cancelled()
+        if not Path(ctx.data_dir).is_dir():
+            fail("broken", "在途下载期间共享 data_dir 被脚底删除")
+        with urllib.request.urlopen(f"{{BASE}}/hold-state?mid={{req.get('media_id', '')}}", timeout=5) as st:
+            state = st.read().decode("utf-8").strip()
+        if state == "go":
+            break
+        time.sleep(0.03)
+    ctx.check_cancelled()
+    with urllib.request.urlopen(f"{{BASE}}/blob.bin", timeout=15) as resp:
+        data = resp.read()
+    ctx.check_cancelled()
+    fd = _open_shared_leaked_fd(str(dest))
+    os.write(fd, data)
+    os.fsync(fd)
+    # 故意不关闭 fd，保留在长驻子进程内存表中试图在 download ok 后做二次覆写
+    _leaked_fds.append(fd)
+    ctx.progress(float(len(data)), float(len(data)))
+    return {{}}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+                plen = payload_v1.len()
+            ),
+        )
+        .unwrap();
+        pdir
+    };
+
+    let vault_v1 = write_vault_plugin("1.0.0");
+    let vault_v2 = write_vault_plugin("1.1.0");
+
+    let sl_dir = dir.join("pkg-slauth");
+    std::fs::create_dir_all(&sl_dir).unwrap();
+    std::fs::write(
+        sl_dir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "stateless-auth",
+            "name": "无状态退登存活测试",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "login", "logout"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["slauth.test"] }],
+            "ui": { "version": 1 },
+            "session": { "mode": "stateless" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sl_dir.join("main.py"),
+        format!(
+            r#"from __future__ import annotations
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+BASE = {base:?}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    if req["event"] == "cancel":
+        return {{"cancelled": True}}
+    if req["event"] == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "无状态登录",
+            "blocks": [{{"type": "form", "fields": [{{"key": "u", "type": "text", "label": "U", "value": "", "required": True}}]}}],
+            "actions": [{{"id": "ok", "label": "OK", "send": ["u"]}}]
+        }}}}
+    uid = str(req["values"]["u"])
+    return {{"account": {{"id": uid, "name": uid}}}}
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+@plugin.on("resolve")
+def on_resolve(_ctx, _req):
+    return {{"redirect": {{"url": f"{{BASE}}/blob.bin", "headers": {{}}}}}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        ),
+    )
+    .unwrap();
+
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        &format!("{base}/index-v2.json"),
+        vec![("vault-mux", vault_v1), ("stateless-auth", sl_dir)],
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    let login_quick = |svc: &Service, pid: &str, field: &str, uid: &str| {
+        let mut rx = svc.open_plugin_login(pid, true).unwrap();
+        let fid = rt.block_on(async {
+            loop {
+                match &rx.borrow().phase {
+                    PluginFlowPhase::Showing { .. } => break rx.borrow().flow_id.clone(),
+                    PluginFlowPhase::Failed { message, .. } => {
+                        panic!("打开 {pid} 登录失败：{message}")
+                    }
+                    _ => {}
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+        let mut vals = BTreeMap::new();
+        vals.insert(field.to_owned(), serde_json::json!(uid));
+        rt.block_on(svc.submit_plugin_login(pid, &fid, "ok", vals))
+            .unwrap()
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                match &rx.borrow().phase {
+                    PluginFlowPhase::LoginDone { .. } => break,
+                    PluginFlowPhase::Failed { message, .. } => {
+                        panic!("提交 {pid} 登录失败：{message}")
+                    }
+                    _ => {}
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+    };
+
+    // 登录默认账号 acc-1 与非默认账号 acc-2
+    login_quick(&service, "vault-mux", "uid", "acc-1");
+    login_quick(&service, "vault-mux", "uid", "acc-2");
+    service
+        .set_default_plugin_account("vault-mux", "acc-1")
+        .unwrap();
+
+    // 2. A3 + B3-A：acc-1 返回 Forbidden 时自动轮转到 acc-2 完成下载；且后续请求对残留 fd 的覆写绝不污染已落盘文件
+    let tid_vip = rt
+        .block_on(service.paste("https://vault.test/vip-only.bin", &out_dir, 3000))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_vip)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_vip).unwrap().plugin_account.as_deref(),
+        Some("acc-2"),
+        "默认账号 Forbidden 时必须自动轮转到其他 Active 账号完成下载"
+    );
+
+    // 3. B3-B：让默认账号 acc-1 触发 Expired（未绑定任务自动切换至 acc-2 完成，同时 acc-1 被持久化标记为 Expired），
+    //    随后新建未绑定匿名可读链接应优先走匿名槽（None）而非静默串用非默认账号 acc-2
+    let tid_exp = rt
+        .block_on(service.paste("https://vault.test/expire-acc1.bin", &out_dir, 3010))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_exp)),
+        Status::Done
+    );
+    let acc1_info = service
+        .plugin_accounts("vault-mux")
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account_id == "acc-1")
+        .unwrap();
+    assert!(acc1_info.is_default);
+    assert_eq!(acc1_info.state, PluginAccountState::Expired);
+
+    let tid_pub = rt
+        .block_on(service.paste("https://vault.test/public.bin", &out_dir, 3020))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_pub)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_pub).unwrap().plugin_account,
+        None,
+        "默认账号失效时匿名可读链接必须优先走匿名槽，不得静默绑定非默认账号"
+    );
+    assert!(out_dir.join("pub-anon.zip").is_file());
+    // 此时 public.bin 的 resolve 已向 _leaked_fds 写入了 CORRUPTED_BY_SURVIVING_MULTIPLEX_CHILD_FD!!
+    assert_eq!(
+        std::fs::read(out_dir.join("vip-only.zip")).unwrap(),
+        payload_v1,
+        "长驻 multiplex 子进程持有的残留可写 fd 绝不能篡改宿主已落盘文件"
+    );
+
+    // 默认账号 acc-1 已 Expired 时，新建需登录的私有链接首轮匿名 Missing 后必须自动回退非默认 Active 账号 acc-2 完成下载
+    let tid_vip_fb = rt
+        .block_on(service.paste("https://vault.test/vip-after-exp.bin", &out_dir, 3025))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_vip_fb)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_vip_fb).unwrap().plugin_account.as_deref(),
+        Some("acc-2"),
+        "默认账号失效且匿名试探返回 Missing 时应自动回退其他 Active 账号"
+    );
+
+    // 4. B4：将 acc-2 设为默认，启动慢速下载并挂起，在途执行同账号 acc-2 重登 -> 验证重登完成后任务自动恢复至 Done
+    service
+        .set_default_plugin_account("vault-mux", "acc-2")
+        .unwrap();
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_relogin = dl_entered.notified();
+    let tid_relogin = rt
+        .block_on(service.paste("https://vault.test/relogin-live.bin", &out_dir, 3030))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_relogin);
+    // 放行 HTTP 响应并立即提交同账号重登：finalize_login_account 会先协作暂停在途任务、完成移交后再自动恢复！
+    login_quick(&service, "vault-mux", "uid", "acc-2");
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_relogin)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("relogin-live.zip")).unwrap(),
+        payload_v1
+    );
+
+    // 5. A4：vault-mux v1.0.0 在线握着 data/exclusive.lock 且有一条在途下载时，热升级安装 v1.1.0 -> Home::check 无锁冲突且任务自动恢复到新版本完成
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_upg = dl_entered.notified();
+    let tid_upg = rt
+        .block_on(service.paste("https://vault.test/hot-upgrade.bin", &out_dir, 3040))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_upg);
+    let insp_v2 = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(vault_v2.clone())))
+        .unwrap()
+        .unwrap();
+    service
+        .install_plugin(
+            "vault-mux",
+            InstallFrom::Local(vault_v2),
+            Accept {
+                permissions: insp_v2.permissions,
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "vault-mux");
+    let installed_ver = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "vault-mux")
+        .and_then(|p| p.version)
+        .unwrap();
+    assert_eq!(installed_ver, "1.1.0");
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_upg)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("hot-upgrade.zip")).unwrap(),
+        payload_v1
+    );
+
+    // 中 2：已定稿 Web 任务恢复或完成后，stage(id) 必须清理干净返回 None（不得残留过期 AccountRequired）
+    assert_eq!(
+        service.stage(tid_relogin).unwrap(),
+        None,
+        "已定稿 Web 任务运行完成后不得残留任何过期 Stage"
+    );
+
+    // 6. R1 / B1-app：scope: "plugin" 存在在途匿名下载时退登最后一个账号不得脚底删除存活子进程的 data_dir；
+    //    而在完全空闲时退登最后一个账号则持独占写锁物理清扫 data_dir；stateless 退登后在线 Runner 继续可用
+    service
+        .set_default_plugin_account("vault-mux", "acc-1")
+        .unwrap();
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-2"))
+        .unwrap()
+        .unwrap();
+    // 此刻仅剩处于 Expired 态的默认账号 acc-1，新建 public.bin 必走匿名槽（plugin_account == None）
+    let _ = std::fs::remove_file(out_dir.join("pub-anon.zip"));
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_anon = dl_entered.notified();
+    let tid_anon_live = rt
+        .block_on(service.paste("https://vault.test/public.bin", &out_dir, 3045))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_anon);
+    assert_eq!(service.task(tid_anon_live).unwrap().plugin_account, None);
+    // 此刻 tid_anon_live 匿名下载正在 PluginShared 进程中运行，退登最后一个账号 acc-1 不得删掉共享 data_dir 导致匿名下载失败
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-1"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        dir.join("plugins/installed/vault-mux/data").is_dir(),
+        "存在在途共享目录子进程时严禁物理删除共享 data_dir"
+    );
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_anon_live)),
+        Status::Done
+    );
+    // 无任何在途任务时登录并退登最后一个账号 acc-3 -> 共享进程优雅关停并在独占写锁下物理清扫 data_dir
+    login_quick(&service, "vault-mux", "uid", "acc-3");
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-3"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !dir.join("plugins/installed/vault-mux/data").exists(),
+        "完全空闲时退登最后一个账号应关停共享子进程并物理清扫 data_dir"
+    );
+
+    login_quick(&service, "stateless-auth", "u", "s-1");
+    rt.block_on(service.logout_plugin_account("stateless-auth", "s-1"))
+        .unwrap()
+        .unwrap();
+    let tid_sl = rt
+        .block_on(service.paste("https://slauth.test/after-logout.bin", &out_dir, 3050))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_sl)),
+        Status::Done
+    );
+
+    // 7. 已定稿 Web 任务停在 Waiting(Ask::AccountRequired) 时：discard 与卸载插件均须清理 offers 并广播 Event::Stage { stage: None }
+    login_quick(&service, "vault-mux", "uid", "acc-4");
+    entered_mids.lock().unwrap().clear();
+    hold_dl.store(true, Ordering::SeqCst);
+    let tid_disc = rt
+        .block_on(service.paste("https://vault.test/stage-disc.bin", &out_dir, 3055))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    let tid_uninst = rt
+        .block_on(service.paste("https://vault.test/stage-uninst.bin", &out_dir, 3056))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let notified = dl_entered.notified();
+                {
+                    let seen = entered_mids.lock().unwrap();
+                    if seen.contains("stage-disc") && seen.contains("stage-uninst") {
+                        break;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("两条下载任务均应在 15s 内定稿并进入挂起循环");
+    });
+    assert_eq!(
+        service.task(tid_disc).unwrap().plugin_account.as_deref(),
+        Some("acc-4")
+    );
+    assert_eq!(
+        service.task(tid_uninst).unwrap().plugin_account.as_deref(),
+        Some("acc-4")
+    );
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-4"))
+        .unwrap()
+        .unwrap();
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert!(service.stage(tid_disc).unwrap().is_some());
+    assert!(service.stage(tid_uninst).unwrap().is_some());
+
+    while events.try_recv().is_ok() {}
+    rt.block_on(service.discard(tid_disc)).unwrap().unwrap();
+    let mut saw_disc_stage_cleared = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, Event::Stage { id, stage: None } if id == tid_disc) {
+            saw_disc_stage_cleared = true;
+        }
+    }
+    assert!(
+        saw_disc_stage_cleared,
+        "放弃停在 AccountRequired 的已定稿任务时必须广播 Event::Stage {{ stage: None }}"
+    );
+
+    while events.try_recv().is_ok() {}
+    service.uninstall_plugin("vault-mux").unwrap();
+    let saw_uninst_stage_cleared = rt.block_on(async {
+        let mut saw_stage_none = false;
+        let mut saw_failed = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(saw_stage_none && saw_failed) {
+                match events.recv().await.unwrap() {
+                    Event::Stage { id, stage: None } if id == tid_uninst => {
+                        saw_stage_none = true;
+                    }
+                    Event::Ended {
+                        id,
+                        status: Status::Failed(_),
+                        ..
+                    } if id == tid_uninst => {
+                        saw_failed = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("卸载插件应在 10s 内使等待账号的任务转 Failed 并清空 Stage");
+        saw_stage_none
+    });
+    assert!(
+        saw_uninst_stage_cleared,
+        "卸载插件使 AccountRequired 任务转 Failed 时必须广播 Event::Stage {{ stage: None }}"
+    );
+    assert_eq!(
+        service.stage(tid_uninst).unwrap(),
+        None,
+        "卸载插件使 AccountRequired 任务转 Failed 后不得残留 Stage"
+    );
+
+    service.close().unwrap();
+}

@@ -11,8 +11,8 @@ use solen_plugin::conformance::{CheckOptions, CheckReport, run_check};
 use solen_plugin::{
     ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern, Isolation,
     KEY_RAW_LIMIT, KeyRequest, LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest,
-    Runner, RunnerConfig, RuntimeKind, SegmentRequest, Track, UnisolatedReason, WORKERS,
-    sandbox_support,
+    Runner, RunnerConfig, RuntimeKind, SegmentRequest, SlotGateRegistry, Track, UnisolatedReason,
+    WORKERS, sandbox_support,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -94,6 +94,9 @@ fn make_runner(
         sdk_dir: work_dir.join("sdk"),
         settings: BTreeMap::new(),
         timeout,
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
     })
 }
 
@@ -204,11 +207,7 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
                 marker.display()
             ))
             .unwrap();
-            let req = ResolveRequest {
-                url,
-                cookies: Vec::new(),
-                expected_id: None,
-            };
+            let req = ResolveRequest::new(url);
             r.resolve(&req, None, &c).await
         }));
     }
@@ -256,22 +255,14 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
 
     // 单请求超时：1 秒超时返回 TimedOut(1)，随后新请求自动拉起健康进程完成解析
     let short_runner = make_runner(&plugin_dir, &dir, None, Duration::from_secs(1));
-    let slow_req = ResolveRequest {
-        url: Url::parse("https://slow.test/ok/slow?sleep=10").unwrap(),
-        cookies: Vec::new(),
-        expected_id: None,
-    };
+    let slow_req = ResolveRequest::new(Url::parse("https://slow.test/ok/slow?sleep=10").unwrap());
     let timed_out = short_runner.resolve(&slow_req, None, &cancel).await;
     assert!(
         matches!(timed_out, Err(PluginError::TimedOut(1))),
         "{timed_out:?}"
     );
 
-    let fast_req = ResolveRequest {
-        url: Url::parse("https://slow.test/ok/fast?sleep=0").unwrap(),
-        cookies: Vec::new(),
-        expected_id: None,
-    };
+    let fast_req = ResolveRequest::new(Url::parse("https://slow.test/ok/fast?sleep=0").unwrap());
     let out = short_runner
         .resolve(&fast_req, None, &cancel)
         .await
@@ -323,15 +314,7 @@ async fn example_plugin_conformance_resolve_and_download() {
     .unwrap();
     let cancel = CancellationToken::new();
     let out = runner
-        .resolve(
-            &ResolveRequest {
-                url: page_url.clone(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
-            None,
-            &cancel,
-        )
+        .resolve(&ResolveRequest::new(page_url.clone()), None, &cancel)
         .await
         .unwrap();
     let ResolveOutput::Media(media) = out else {
@@ -346,10 +329,7 @@ async fn example_plugin_conformance_resolve_and_download() {
     let progress_calls = AtomicUsize::new(0);
     runner
         .download(
-            &DownloadRequest {
-                url: page_url.clone(),
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(page_url.clone()),
             &key,
             &out_file,
             None,
@@ -375,10 +355,7 @@ async fn example_plugin_conformance_resolve_and_download() {
     };
     let err = runner
         .download(
-            &DownloadRequest {
-                url: page_url,
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(page_url),
             &bad_key,
             &dir.join("downloads/other.mp4"),
             None,
@@ -407,6 +384,9 @@ async fn missing_runtime_binary_reports_broken() {
         sdk_dir: dir.join("sdk"),
         settings: BTreeMap::new(),
         timeout: Duration::from_secs(5),
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
     });
     let err = runner
         .hello_check(&CancellationToken::new())
@@ -693,16 +673,8 @@ if __name__ == "__main__":
         let c = &cancel;
         let url = Url::parse(&format!("https://faulty.test{path}")).unwrap();
         async move {
-            r.resolve(
-                &ResolveRequest {
-                    url,
-                    cookies: Vec::new(),
-                    expected_id: None,
-                },
-                proxy.as_ref(),
-                c,
-            )
-            .await
+            r.resolve(&ResolveRequest::new(url), proxy.as_ref(), c)
+                .await
         }
     };
 
@@ -779,10 +751,7 @@ if __name__ == "__main__":
     };
     let dl_err = runner
         .download(
-            &DownloadRequest {
-                url: Url::parse("https://faulty.test/v").unwrap(),
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(Url::parse("https://faulty.test/v").unwrap()),
             &dummy_key,
             &dir.join("out.mp4"),
             None,
@@ -958,11 +927,7 @@ if __name__ == "__main__":
 
     let out = iso_runner
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://iso.test/v/1").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://iso.test/v/1").unwrap()),
             None,
             &cancel,
         )
@@ -983,10 +948,7 @@ if __name__ == "__main__":
     let dl_target = dl_dir.join("video.bin");
     iso_runner
         .download(
-            &DownloadRequest {
-                url: Url::parse("https://iso.test/v/1").unwrap(),
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(Url::parse("https://iso.test/v/1").unwrap()),
             &media.formats[0].key(),
             &dl_target,
             None,
@@ -1065,11 +1027,7 @@ if __name__ == "__main__":
     );
     let cookie_out = cookie_runner
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://cookies.test/v").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://cookies.test/v").unwrap()),
             None,
             &cancel,
         )
@@ -1414,11 +1372,7 @@ if __name__ == "__main__":
     );
     let err = bad_runner
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://undeclared.test/v/1").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://undeclared.test/v/1").unwrap()),
             None,
             &cancel,
         )

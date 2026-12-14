@@ -107,9 +107,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
     let headers = has_headers(task);
     match &task.status {
         Status::Preparing => only(&[Action::Pause, Action::Discard]),
-        Status::Waiting(_) => {
+        Status::Waiting(ask) => {
             let mut actions = Vec::new();
-            if !situation.offered {
+            if !situation.offered || *ask == crate::Ask::AccountRequired {
                 actions.push(Action::Resume);
             }
             if headers {
@@ -176,11 +176,16 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 输出里有能播放的视频：HLS 任务写出的 MP4、网页视频。
+/// 输出里有能播放的音视频：HLS 任务写出的 MP4、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
 fn playable(task: &Task) -> bool {
     match &task.spec.kind {
         Kind::Hls(hls) => matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Both { .. }),
-        Kind::Web(_) => true,
+        Kind::Web(web) => {
+            web.video
+                .as_ref()
+                .is_some_and(|key| key.video.maybe() || key.audio.maybe())
+                || web.audio.as_ref().is_some_and(|key| key.audio.maybe())
+        }
         Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
     }
 }
@@ -455,6 +460,9 @@ mod tests {
             checksums: crate::Checksums::default(),
             expected_checksum: None,
             batch_id: None,
+            plugin_account: None,
+            account_wait: None,
+            web_saved_bytes: 0,
         }
     }
 

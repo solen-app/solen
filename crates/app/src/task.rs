@@ -50,6 +50,8 @@ pub(crate) struct Draft {
     pub auto_number: bool,
     /// 用户在重名询问中指定的自定义文件名/主名
     pub custom_name: Option<String>,
+    /// 网页视频任务定稿时固化绑定的插件账号 ID
+    pub plugin_account: Option<String>,
     pub kind: DraftKind,
 }
 
@@ -412,6 +414,8 @@ pub enum Ask {
     Components,
     /// 目标位置已有同名文件（设置「重名时 = 询问」），等用户选择另存为、覆盖或改名
     Duplicate,
+    /// 插件返回 `account_required`，等待原生登录对应插件账号后核对恢复
+    AccountRequired,
 }
 
 /// 要用户在网页里做什么。
@@ -438,6 +442,7 @@ impl Ask {
             Ask::Page(PageAsk::Play) => "page-play",
             Ask::Components => "components",
             Ask::Duplicate => "duplicate",
+            Ask::AccountRequired => "account-required",
         }
     }
 
@@ -453,13 +458,14 @@ impl Ask {
             "page-play" => Ask::Page(PageAsk::Play),
             "components" => Ask::Components,
             "duplicate" => Ask::Duplicate,
+            "account-required" => Ask::AccountRequired,
             _ => return None,
         })
     }
 
     /// 全部取值：存储的测试逐个写入读回。
     #[cfg(test)]
-    pub(crate) const EVERY: [Ask; 9] = [
+    pub(crate) const EVERY: [Ask; 10] = [
         Ask::Quality,
         Ask::Files,
         Ask::Stream,
@@ -469,7 +475,85 @@ impl Ask {
         Ask::Page(PageAsk::Play),
         Ask::Components,
         Ask::Duplicate,
+        Ask::AccountRequired,
     ];
+}
+
+/// 因 `account_required` 暂停的任务等待哪种插件账号授权。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum AccountWaitTarget {
+    /// 尚未登录任何账号，任意新登录的有效账号均可尝试恢复。
+    AnyAccount,
+    /// 已绑定特定账号（会话过期或已退出登录），仅当重新登录同一 `account_id` 时恢复。
+    Specific(String),
+    /// 列表中的账号均无目标资源访问权限（`forbidden`），需登录不在列表中的其他账号。
+    OtherAccount(Vec<String>),
+}
+
+impl AccountWaitTarget {
+    /// 判断新登录的 `account_id` 是否满足该等待目标。
+    pub fn matches(&self, account_id: &str) -> bool {
+        match self {
+            AccountWaitTarget::AnyAccount => true,
+            AccountWaitTarget::Specific(expected) => expected == account_id,
+            AccountWaitTarget::OtherAccount(rejected) => {
+                !rejected.iter().any(|item| item == account_id)
+            }
+        }
+    }
+}
+
+/// 宿主侧合成的账号等待兜底提示种类（按生效语言渲染简/繁/英文案，避免硬编码单语种穿透）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AccountWaitPrompt {
+    /// 匿名访问需要登录任意插件账号。
+    SignInRequired,
+    /// 当前已登录账号均无权访问（`Forbidden`），需要登录其他有权账号。
+    OtherAuthorizedAccountRequired,
+    /// 任务绑定的原账号已退出登录，需要重新登录该原账号。
+    BoundAccountLoggedOut,
+}
+
+impl AccountWaitPrompt {
+    pub const fn text(self, lang: crate::Language) -> &'static str {
+        match (self, lang) {
+            (Self::SignInRequired, crate::Language::Hans) => "此内容需要登录插件账号后才能访问",
+            (Self::SignInRequired, crate::Language::Hant) => "此內容需要登入外掛帳號後才能存取",
+            (Self::SignInRequired, crate::Language::English) => {
+                "Sign in to a plugin account to access this content."
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::Hans) => {
+                "当前已登录账号无权访问此内容，请登录其他有权访问的账号"
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::Hant) => {
+                "目前已登入帳號無權存取此內容，請登入其他有權存取的帳號"
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::English) => {
+                "Signed-in accounts cannot access this content. Sign in with another authorized account."
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::Hans) => {
+                "原绑定账号已退出登录，请重新登录该账号后继续"
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::Hant) => {
+                "原綁定帳號已登出，請重新登入該帳號後繼續"
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::English) => {
+                "The bound account was signed out. Sign in to that account again to continue."
+            }
+        }
+    }
+}
+
+/// 因 `account_required` 暂停任务的跨重启持久化等待上下文。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountWait {
+    pub plugin: String,
+    pub reason: solen_plugin::AccountReason,
+    pub target: AccountWaitTarget,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<AccountWaitPrompt>,
 }
 
 /// 存储里的一个任务。
@@ -513,6 +597,12 @@ pub struct Task {
     pub expected_checksum: Option<String>,
     /// 所属的批次编号；单独新建的任务为 None
     pub batch_id: Option<crate::BatchId>,
+    /// 固化绑定的插件账号 ID（退登删除账号记录后仍保留原值供 `Specific` 核对）
+    pub plugin_account: Option<String>,
+    /// 当且仅当状态为 `Status::Waiting(Ask::AccountRequired)` 时持有的等待授权上下文
+    pub account_wait: Option<AccountWait>,
+    /// 网页视频任务低频持久化的已下载字节数（暂停、失败、`account_required` 或关闭落盘时写入，退登时归零）
+    pub web_saved_bytes: u64,
 }
 
 /// 完成时写出的结果，供之后显示。

@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use hs_m3u8_core::Url;
 use solen_plugin::{
-    HostOverlap, HostPattern, Index, InstallProgress, Isolation, Op, Permission, SettingDef,
+    AccountMeta, AccountReason, HostOverlap, HostPattern, Index, InstallProgress, Isolation, Op,
+    Permission, SettingDef, UiEntry, UiView,
 };
 
-use crate::Error;
+use crate::{AccountWaitTarget, Error};
 
 /// 默认的插件仓库（`<所有者>/<仓库>`）。
 pub const DEFAULT_REPOSITORY: &str = "solen-app/plugins";
@@ -179,10 +180,49 @@ pub struct SettingValue {
     pub value: serde_json::Value,
 }
 
+/// 插件已登录账号的本地状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginAccountState {
+    Active,
+    Expired,
+}
+
+impl PluginAccountState {
+    pub fn code(self) -> &'static str {
+        match self {
+            PluginAccountState::Active => "active",
+            PluginAccountState::Expired => "expired",
+        }
+    }
+
+    pub(crate) fn parse(code: &str) -> Option<Self> {
+        match code {
+            "active" => Some(PluginAccountState::Active),
+            "expired" => Some(PluginAccountState::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// 插件在 `plugin_account` 表中持久化的非敏感账号元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginAccountInfo {
+    pub account_id: String,
+    pub name: String,
+    pub handle: Option<String>,
+    pub detail: Option<String>,
+    pub detail_i18n: solen_plugin::Translations,
+    pub is_default: bool,
+    pub state: PluginAccountState,
+    pub logged_in_at: i64,
+}
+
 /// 一个装上（或等着装）的插件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {
     pub id: String,
+    /// 清单声明的协议版本（未安装时默认 1）
+    pub protocol: u32,
     /// 清单的名字；还没装上时为索引里的，索引里也没有时为编号
     pub name: String,
     pub name_i18n: solen_plugin::Translations,
@@ -213,6 +253,10 @@ pub struct PluginInfo {
     /// 是否有非拒绝的任意主机认领规则（`any_host: true`）
     pub any_host: bool,
     pub settings: Vec<SettingValue>,
+    /// 清单 `ui.entries` 声明的附加浏览入口
+    pub ui_entries: Vec<UiEntry>,
+    /// 已登录的账号列表（只读非敏感元数据）
+    pub accounts: Vec<PluginAccountInfo>,
     /// 渠道上的新版（只对仓库的插件，取到过索引时）
     pub update: Option<Available>,
 }
@@ -300,4 +344,147 @@ pub struct SiteChoice {
     pub chosen: String,
     /// 覆盖该模式的所有已启用插件编号
     pub plugins: Vec<String>,
+}
+
+/// 登录了不匹配等待目标的其他账号时的结构化附加提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountMismatchNotice {
+    /// 任务绑定了特定账号 `expected_id`，刚刚登录的是 `logged_in_name`。
+    BoundToSpecific {
+        logged_in_name: String,
+        expected_id: String,
+    },
+    /// 刚刚登录的 `logged_in_name` 无权访问此内容，需登录其他有权账号。
+    AccountForbidden { logged_in_name: String },
+}
+
+impl AccountMismatchNotice {
+    pub fn format(&self, lang: crate::Language) -> String {
+        match (self, lang) {
+            (
+                Self::BoundToSpecific {
+                    logged_in_name,
+                    expected_id,
+                },
+                crate::Language::Hans,
+            ) => format!(
+                "已登录 {logged_in_name}，但此任务绑定账号 {expected_id}，请登录原账号后继续"
+            ),
+            (
+                Self::BoundToSpecific {
+                    logged_in_name,
+                    expected_id,
+                },
+                crate::Language::Hant,
+            ) => format!(
+                "已登入 {logged_in_name}，但此任務綁定帳號 {expected_id}，請登入原帳號後繼續"
+            ),
+            (
+                Self::BoundToSpecific {
+                    logged_in_name,
+                    expected_id,
+                },
+                crate::Language::English,
+            ) => format!(
+                "Signed in as {logged_in_name}, but this task is bound to account {expected_id}. Sign in to the original account to continue."
+            ),
+            (Self::AccountForbidden { logged_in_name }, crate::Language::Hans) => {
+                format!("账号 {logged_in_name} 无权访问此内容，请登录有权访问的其他账号")
+            }
+            (Self::AccountForbidden { logged_in_name }, crate::Language::Hant) => {
+                format!("帳號 {logged_in_name} 無權存取此內容，請登入有權存取的其他帳號")
+            }
+            (Self::AccountForbidden { logged_in_name }, crate::Language::English) => format!(
+                "Account {logged_in_name} cannot access this content. Sign in with another authorized account."
+            ),
+        }
+    }
+}
+
+/// 任务因 `account_required` 暂停等待插件账号登录时的非敏感状态摘要（[`crate::Offer::AccountRequired`]）。
+///
+/// 不包含任何交互视图、二维码 `payload` 或输入字段，可安全用于舞台引导与跨重启恢复。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountOffer {
+    pub plugin: String,
+    pub name: String,
+    pub name_i18n: solen_plugin::Translations,
+    pub version: Option<String>,
+    pub source: Option<PluginSource>,
+    pub commit: Option<String>,
+    pub reason: AccountReason,
+    pub target: AccountWaitTarget,
+    pub message: String,
+    pub prompt: Option<crate::AccountWaitPrompt>,
+    /// 最近一次登录了其他不匹配账号时的附加提示（按生效语言格式化的文本，供控制协议等直接使用）。
+    pub notice: Option<String>,
+    /// 结构化不匹配原因（供桌面端在运行期动态切换语言时即时重绘三语文案）。
+    pub mismatch: Option<Box<AccountMismatchNotice>>,
+}
+
+/// 原生插件交互会话（`login` 或 `browse`）在桌面端本地渲染器中的实时快照。
+///
+/// 仅经进程内 [`crate::Handle`] 专属订阅通道暴露给原生界面，绝不写入存储、日志或远程控制协议事件流。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginFlowSnapshot {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_name_i18n: solen_plugin::Translations,
+    pub plugin_version: Option<String>,
+    pub plugin_source: Option<PluginSource>,
+    pub plugin_commit: Option<String>,
+    /// `browse` 在多账号插件下附注当前选用的默认账号显示名；`login` 为 None。
+    pub account_label: Option<String>,
+    pub flow_id: String,
+    pub phase: PluginFlowPhase,
+}
+
+/// 原生插件交互会话当前所处阶段。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginFlowPhase {
+    /// 正在向插件发起 `event: "open"` 等待首屏。
+    Opening,
+    /// 正在展示一步声明式视图。
+    Showing {
+        view: UiView,
+        /// 非空表示正在提交该动作编号，防止重复提交。
+        busy_action: Option<String>,
+        /// 视图含 `qr` 块时在本机的单调到期时刻。
+        qr_expires_at: Option<std::time::Instant>,
+        /// 二维码有效秒数已归零（宿主立即隐藏二维码并停止后台 `poll`）。
+        qr_expired: bool,
+        /// 本地必填项校验未通过时的即时提示。
+        inline_error: Option<String>,
+    },
+    /// 会话因网络、插件报错、协议违例或请求超时中止。
+    Failed { message: String, timed_out: bool },
+    /// `login` 成功完成：返回账号非敏感元数据及本次自动匹配恢复的任务数。
+    LoginDone {
+        account: AccountMeta,
+        resumed_tasks: usize,
+    },
+    /// `browse` 成功完成：返回经宿主校验认领归属后的候选条目列表。
+    BrowseDone(BrowseOutcome),
+    /// 会话已取消（`timed_out` 为真表示 `event: "cancel"` 5 秒超时触发了进程组回收）。
+    Cancelled { timed_out: bool },
+}
+
+/// `browse` 返回并经宿主校验过认领归属的单条候选下载项。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowseEntryItem {
+    pub url: Url,
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub duration: Option<f64>,
+    pub size: Option<u64>,
+    /// 仅当 `url` 仍由发起本次 `browse` 的同一插件认领时继承本次 `account_id`，其余恒为 `None`。
+    pub inherited_account_id: Option<String>,
+}
+
+/// 一次 `browse` 交互完成后的宿主侧结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowseOutcome {
+    pub plugin_id: String,
+    pub account_id: Option<String>,
+    pub entries: Vec<BrowseEntryItem>,
 }

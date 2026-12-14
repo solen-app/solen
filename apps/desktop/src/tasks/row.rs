@@ -632,6 +632,9 @@ pub mod sample {
             checksums: solen_app::Checksums::default(),
             expected_checksum: None,
             batch_id: None,
+            plugin_account: None,
+            account_wait: None,
+            web_saved_bytes: 0,
         };
         Row::new(task, Instant::now(), 0)
     }
