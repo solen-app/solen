@@ -479,6 +479,7 @@ impl Shell {
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.editing_headers = None;
+                                        this.sync_clipboard_baseline_if_enabled(cx);
                                         cx.notify();
                                     },
                                 )),
@@ -943,7 +944,7 @@ impl Shell {
     /// 过期恢复态（稿 R2）的未确认差异警告面板与换源输入框。
     fn expired_recovery_section(&self, row: &Row, cx: &Context<Self>) -> Div {
         let id = row.task.id;
-        let mut section = div().flex().flex_col().gap(px(12.));
+        let mut section = div().flex().flex_col().gap(px(10.));
         if let Some(unconfirmed) = &row.unconfirmed_source {
             let lang = crate::i18n::current();
             let reasons = unconfirmed.reasons.iter().map(|item| {
@@ -957,7 +958,7 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(13.))
-                            .line_height(px(20.))
+                            .line_height(px(19.))
                             .text_color(theme::ink())
                             .child(item.text(lang)),
                     )
@@ -979,13 +980,14 @@ impl Shell {
             };
             section = section.child(
                 div()
-                    .p(px(14.))
+                    .py(px(12.))
+                    .px(px(16.))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .rounded(px(widgets::CONTAINER_RADIUS))
                     .border_1()
-                    .border_color(theme::alpha(theme::warn(), 0.28))
+                    .border_color(theme::alpha(theme::warn(), 0.35))
                     .bg(theme::alpha(theme::warn(), 0.06))
                     .child(
                         div()
@@ -998,11 +1000,11 @@ impl Shell {
                                 "Cannot confirm this is the same file"
                             )),
                     )
-                    .child(div().flex().flex_col().gap(px(4.)).children(reasons))
+                    .child(div().flex().flex_col().gap(px(3.)).children(reasons))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .line_height(px(18.))
+                            .line_height(px(17.))
                             .text_color(theme::ink_3())
                             .child(footer_note),
                     ),
@@ -1034,8 +1036,11 @@ impl Shell {
                         .child(widgets::input_frame().flex_1().child(
                             Input::new(input).appearance(false).on_paste(
                                 move |item, window, cx| {
-                                    let Some(text) = item
-                                        .text()
+                                    let raw = item.text();
+                                    if let Some(raw) = &raw {
+                                        crate::clipboard::mark_consumed(raw);
+                                    }
+                                    let Some(text) = raw
                                         .filter(|t| !t.trim().is_empty())
                                         .filter(|_| widgets::pastes_over(&input_clone, cx))
                                     else {

@@ -134,6 +134,7 @@ impl Shell {
             .update(cx, |tasks, cx| tasks.set_headers(id, headers, resume, cx));
         if saved {
             self.editing_headers = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         }
         cx.notify();
     }
@@ -158,6 +159,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::clipboard::mark_consumed(&raw);
         self.clipboard_monitor.note_manual_paste(&raw);
         if let Some((_, input)) = self
             .replace_input
@@ -196,6 +198,8 @@ impl Shell {
         if text.trim().is_empty() {
             return;
         }
+        crate::clipboard::mark_consumed(&text);
+        self.clipboard_monitor.note_manual_paste(&text);
         self.replace_source_with(id, ReplaceInput::Pasted(text), true, window, cx);
     }
 

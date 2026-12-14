@@ -134,6 +134,7 @@ impl Shell {
             tasks.choose(id, Answer::Headers(headers), cx)
         }) {
             self.editing_headers = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         }
         cx.notify();
     }

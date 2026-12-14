@@ -1313,3 +1313,155 @@ fn source_page_refresh_captures_fresh_download_url_and_resumes() {
 
     service.close().unwrap();
 }
+
+/// 并发互斥与取消回归测试：
+/// 慢速 `replace_source` 核对在途时，第二次 `replace_source` 与 `resume` 均立即返回 `Error::Running(id)`，
+/// 调用 `pause(id)` 可实时取消在途核对且不触碰本地已下载的 64 KiB 进度，取消收尾后重新换源正常续传完成。
+#[test]
+fn concurrent_replace_source_and_resume_reject_with_running_and_pause_cancels() {
+    let dir = CleanupDir(scratch_dir("concurrent-replace"));
+    let downloads = dir.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let payload = deterministic_bytes(160 * 1024, 99);
+
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service(&dir);
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let payload_srv = Arc::new(payload.clone());
+    let entered_srv = entered.clone();
+    let release_srv = release.clone();
+
+    let base = rt.block_on(async {
+        let app = axum::Router::new()
+            .route(
+                "/old.bin",
+                axum::routing::any({
+                    let body = payload_srv.clone();
+                    move |method: Method, headers: HeaderMap| {
+                        let body = body.clone();
+                        async move {
+                            serve_expiring_at_offset(
+                                &method,
+                                &headers,
+                                &body,
+                                "application/octet-stream",
+                                64 * 1024,
+                                StatusCode::GONE,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/slow-new.bin",
+                axum::routing::any({
+                    let body = payload_srv.clone();
+                    move |method: Method, headers: HeaderMap| {
+                        let body = body.clone();
+                        let entered = entered_srv.clone();
+                        let release = release_srv.clone();
+                        async move {
+                            entered.notify_waiters();
+                            release.notified().await;
+                            serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &body,
+                                "application/octet-stream",
+                                true,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/fast-new.bin",
+                axum::routing::any({
+                    let body = payload_srv.clone();
+                    move |method: Method, headers: HeaderMap| {
+                        let body = body.clone();
+                        async move {
+                            serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &body,
+                                "application/octet-stream",
+                                true,
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    let id = rt.block_on(async {
+        let mut pasted = service
+            .paste(&format!("{base}/old.bin"), &downloads, 10)
+            .await
+            .unwrap();
+        let id = pasted.remove(0).unwrap().id;
+        assert!(matches!(
+            wait_ended(&mut events, id).await,
+            Status::Failed(_)
+        ));
+        id
+    });
+
+    rt.block_on(async {
+        let waiter = entered.notified();
+        let slow_handle =
+            service.replace_source(id, ReplaceInput::Pasted(format!("{base}/slow-new.bin")));
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("慢速换源应已进入探测并持有运行占位");
+
+        // 并发第二次换源与 resume 均须报 Error::Running(id)
+        let second = service
+            .replace_source(id, ReplaceInput::Pasted(format!("{base}/fast-new.bin")))
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, Err(solen_app::Error::Running(rid)) if rid == id),
+            "并发换源未互斥：{second:?}"
+        );
+        let resume_err = service.resume(id).unwrap_err();
+        assert!(
+            matches!(resume_err, solen_app::Error::Running(rid) if rid == id),
+            "换源在途 resume 未互斥：{resume_err:?}"
+        );
+
+        // 调用 pause 立即取消在途慢速换源
+        service.pause(id);
+        let slow_res = tokio::time::timeout(Duration::from_secs(5), slow_handle)
+            .await
+            .expect("pause 应立即取消慢速换源")
+            .unwrap();
+        assert!(slow_res.is_err(), "取消后的换源不应成功：{slow_res:?}");
+        release.notify_waiters();
+
+        // 已下载 64 KiB 进度与旧地址均完好无损
+        let saved = match service.inspect(id).await.unwrap().unwrap() {
+            Some(Saved::File(s)) => s.bytes,
+            other => panic!("已下进度异常：{other:?}"),
+        };
+        assert_eq!(saved, 64 * 1024);
+
+        // 随后正常换源可续传直至完成
+        let fast_out = service
+            .replace_source(id, ReplaceInput::Pasted(format!("{base}/fast-new.bin")))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(fast_out, ReplaceOutcome::Resumed(_)));
+        assert_eq!(wait_ended(&mut events, id).await, Status::Done);
+    });
+
+    assert_eq!(std::fs::read(downloads.join("old.bin")).unwrap(), payload);
+    service.close().unwrap();
+}

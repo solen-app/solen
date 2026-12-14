@@ -99,6 +99,7 @@ impl HeadersEditor {
 
     /// 加入 curl 命令 `text` 里的全部请求头；加不进去时原因显示在输入框下面，返回 false。
     pub fn paste_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        crate::clipboard::mark_consumed(text);
         cx.notify();
         if curl::is_command(text) {
             return self.add(text);
@@ -245,7 +246,11 @@ impl Render for HeadersEditor {
                     let editor = cx.entity().downgrade();
                     let input = self.input.clone();
                     move |item, window, cx| {
-                        let Some(text) = item.text().filter(|text| {
+                        let raw = item.text();
+                        if let Some(raw) = &raw {
+                            crate::clipboard::mark_consumed(raw);
+                        }
+                        let Some(text) = raw.filter(|text| {
                             curl::is_command(text) && widgets::pastes_over(&input, cx)
                         }) else {
                             return false;

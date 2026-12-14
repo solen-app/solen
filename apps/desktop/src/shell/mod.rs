@@ -222,6 +222,7 @@ impl Shell {
                 PasteEvent::Submit(text) => this.submit(text.clone(), window, cx),
                 PasteEvent::SubmitPaths(paths) => this.submit_paths(paths.clone(), window, cx),
                 PasteEvent::UseClipboard => this.use_clipboard(window, cx),
+                PasteEvent::Cleared => this.sync_clipboard_baseline_if_enabled(cx),
             },
         );
         let list = cx.new(|cx| TaskList::new(tasks.clone(), cx));
@@ -865,6 +866,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_aux = self.editing_headers.is_some() || self.replace_input.is_some();
         self.confirm_discard = None;
         self.more = None;
         self.editing_headers = None;
@@ -875,6 +877,9 @@ impl Shell {
             _ => None,
         };
         self.replace_error = None;
+        if had_aux {
+            self.sync_clipboard_baseline_if_enabled(cx);
+        }
         match by {
             By::Click => self.viewing = true,
             By::Paste if matches!(item, Some(SelectedItem::Batch(_))) => self.viewing = true,
@@ -979,22 +984,33 @@ impl Shell {
         }
     }
 
-    /// 判断当前是否有应用内辅助输入框或覆层处于聚焦/编辑状态（避免用户在换源框、cURL 框、哈希核对框、搜索框或设置页粘贴时被监听抢先建任务）。
+    /// 仅当剪贴板监听处于开启状态时，将当前系统剪贴板同步为已见基线（关闭时绝不读取系统剪贴板）。
+    /// 用于关闭设置/插件覆层、请求头面板、弹出层、离开换源舞台或框内剪切清空时，防止辅助态期间的新剪贴板内容在退出瞬间误建单。
+    pub(super) fn sync_clipboard_baseline_if_enabled(&mut self, cx: &mut Context<Self>) {
+        if !self.clipboard_monitor.is_enabled() {
+            return;
+        }
+        if let Some(current) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.clipboard_monitor.note_manual_paste(&current);
+        }
+    }
+
+    /// 判断当前是否有应用内辅助输入框、换源舞台或覆层处于活跃状态（避免用户在换源、编辑 cURL 请求头、核对哈希、搜索或设置页操作时被监听抢先建任务）。
     fn is_auxiliary_input_active(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        let replace_stage_visible = self.replace_input.is_some()
+            && !self.list.read(cx).is_multi()
+            && (!single_column(window) || self.viewing);
         self.overlay.is_some()
             || self.question.is_some()
             || self.popover.is_some()
             || self.editing_headers.is_some()
+            || replace_stage_visible
             || self.paste.read(cx).has_uncommitted_text(cx)
             || self
                 .search_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
-            || self
-                .replace_input
-                .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
             || self
                 .checksum_input
                 .as_ref()

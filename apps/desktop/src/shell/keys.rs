@@ -122,6 +122,7 @@ impl Shell {
             return;
         } else if self.popover.take().is_some() || self.more.take().is_some() {
             self.speed_popover = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
         } else if self.stage_login.is_some() {
@@ -132,7 +133,7 @@ impl Shell {
             self.confirm_multi_remove = false;
             self.list.update(cx, |list, cx| list.clear_multi(cx));
         } else if self.editing_headers.take().is_some() {
-            // 已关闭请求头编辑面板
+            self.sync_clipboard_baseline_if_enabled(cx);
         } else if let Some(tid) = self.selected(cx)
             && let Some((bid, _)) = self.active_parent_batch(tid, cx)
         {

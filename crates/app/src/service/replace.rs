@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::in_page::within_cookie_timeout;
 use super::prepare::{
-    AddMeta, Asked, Flow, LoginAnswer, Stage, Step, Stop, merge_redirect_headers, offered,
+    AddMeta, Asked, Flow, LoginAnswer, Step, Stop, merge_redirect_headers, offered,
 };
 use super::resolve::proxy_url_for;
 use super::web_task::{self, lanes};
@@ -28,10 +28,6 @@ use crate::{
     Error, Expected, Failure, FailureKind, FileSpec, HlsSpec, Kind, Language, OutputKind,
     OutputSpec, Status, Task, TaskId, WebSpec, curl, naming, special_link, store,
 };
-
-/// 嗅探无明确 MIME 的小响应是否为 HTML 错误页/登录页的读取上限（64 KiB）。
-const HTML_SNIFF_LIMIT: u64 = 64 * 1024;
-const HTML_SNIFF_HEAD: usize = 512;
 
 /// 换源输入方式（对应稿 R2 的三种换源入口）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +234,14 @@ struct Candidate {
     headers_complete: bool,
 }
 
+struct DirectVerify {
+    url: Url,
+    headers: Vec<(String, String)>,
+    is_ephemeral: bool,
+}
+
 struct WebVerifyInput<'a> {
+    flow: Flow,
     task: &'a Task,
     web: &'a WebSpec,
     media: &'a solen_plugin::Media,
@@ -400,13 +403,13 @@ impl Shared {
         id: TaskId,
         input: ReplaceInput,
     ) -> Result<ReplaceOutcome, Error> {
-        let (task, proxy, effective_headers, is_ephemeral) = {
+        let (flow, task, proxy, effective_headers, is_ephemeral) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
             }
             let tx = store.transaction()?;
-            let _ = self.apply_unsaved(&tx)?;
+            let applied = self.apply_unsaved(&tx)?;
             let task = self.stopped(&tx, id)?;
             if !is_replaceable_spec(&task.spec, task.work_dir.as_deref()) {
                 return Err(Error::InvalidInput(format!(
@@ -416,13 +419,25 @@ impl Shared {
             let proxy = store::settings(&tx)?.proxy;
             let effective = self.effective_headers(id, &task.spec.headers);
             let ephemeral = self.is_ephemeral(id);
-            (task, proxy, effective, ephemeral)
+            self.commit(tx, applied)?;
+            // 持 store 锁立即登记运行占位：并发 replace_source / resume / set_headers 报 Error::Running(id)，
+            // pause / discard / close 可经 cancel 实时中断核对，防止未持锁改写正在运行的任务目录。
+            let cancel = CancellationToken::new();
+            let guard = self.register_with(id, Control::Prepare(cancel.clone()), None);
+            (
+                Flow { id, cancel, guard },
+                task,
+                proxy,
+                effective,
+                ephemeral,
+            )
         };
 
         match input {
             ReplaceInput::Pasted(raw) => {
                 let candidate = parse_pasted_candidate(&raw)?;
                 self.verify_and_apply_candidate(
+                    flow,
                     &task,
                     candidate,
                     &effective_headers,
@@ -441,11 +456,14 @@ impl Shared {
                     .cloned()
                     .unwrap_or_else(|| task.spec.url.clone());
                 self.replace_via_plugin(
+                    flow,
                     &task,
                     &plugin_id,
-                    target_url,
-                    effective_headers,
-                    is_ephemeral,
+                    DirectVerify {
+                        url: target_url,
+                        headers: effective_headers,
+                        is_ephemeral,
+                    },
                     &proxy,
                 )
                 .await
@@ -459,16 +477,19 @@ impl Shared {
                 if let Some((plugin_id, _, _)) = self.replaceable_plugin_of(&task) {
                     return self
                         .replace_via_plugin(
+                            flow,
                             &task,
                             &plugin_id,
-                            source_page,
-                            effective_headers,
-                            is_ephemeral,
+                            DirectVerify {
+                                url: source_page,
+                                headers: effective_headers,
+                                is_ephemeral,
+                            },
                             &proxy,
                         )
                         .await;
                 }
-                self.open_source_page_refresh(id, source_page)?;
+                self.open_source_page_refresh(flow, task, source_page, proxy)?;
                 Ok(ReplaceOutcome::OpeningPage)
             }
         }
@@ -476,13 +497,17 @@ impl Shared {
 
     async fn replace_via_plugin(
         self: &Arc<Self>,
+        flow: Flow,
         task: &Task,
         plugin_id: &str,
-        page_url: Url,
-        effective_headers: Vec<(String, String)>,
-        is_ephemeral: bool,
+        direct: DirectVerify,
         proxy: &Proxy,
     ) -> Result<ReplaceOutcome, Error> {
+        let DirectVerify {
+            url: page_url,
+            headers: effective_headers,
+            is_ephemeral,
+        } = direct;
         let runner = self
             .plugins
             .runner(plugin_id)
@@ -494,16 +519,18 @@ impl Shared {
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
         let proxy_url =
             proxy_url_for(proxy, &page_url).map_err(|e| Error::InvalidInput(e.to_string()))?;
-        let cancel = CancellationToken::new();
         let req = ResolveRequest {
             url: page_url.clone(),
             cookies: web_task::cookies(&page_url, &cookie_headers),
             expected_id: None,
         };
         let resolved = runner
-            .resolve(&req, proxy_url.as_ref(), &cancel)
+            .resolve(&req, proxy_url.as_ref(), &flow.cancel)
             .await
             .map_err(|error| {
+                if matches!(error, PluginError::Cancelled) || flow.cancel.is_cancelled() {
+                    return Error::Core(CoreError::Cancelled);
+                }
                 if let PluginError::Broken(reason) = &error {
                     self.plugin_broken(plugin_id, &runner, reason.clone());
                 }
@@ -513,6 +540,7 @@ impl Shared {
         match (&task.spec.kind, resolved) {
             (Kind::Web(web), ResolveOutput::Media(media)) => {
                 self.verify_and_apply_web_media(WebVerifyInput {
+                    flow,
                     task,
                     web,
                     media: &media,
@@ -532,8 +560,17 @@ impl Shared {
                     &effective_headers,
                     &redirect.headers,
                 );
-                self.verify_and_apply_direct(task, target, merged, is_ephemeral, proxy)
-                    .await
+                self.verify_and_apply_direct(
+                    flow,
+                    task,
+                    DirectVerify {
+                        url: target,
+                        headers: merged,
+                        is_ephemeral,
+                    },
+                    proxy,
+                )
+                .await
             }
             (Kind::File(_) | Kind::Hls(_), ResolveOutput::Media(media)) => {
                 // 若原任务是由单轨媒体/直播直链定下的，尝试在解析格式中找到可由自有引擎下载的匹配协议格式
@@ -562,8 +599,17 @@ impl Shared {
                 if let Some(cookie) = &fmt.cookie {
                     headers.push(("Cookie".to_owned(), cookie.clone()));
                 }
-                self.verify_and_apply_direct(task, target, headers, is_ephemeral, proxy)
-                    .await
+                self.verify_and_apply_direct(
+                    flow,
+                    task,
+                    DirectVerify {
+                        url: target,
+                        headers,
+                        is_ephemeral,
+                    },
+                    proxy,
+                )
+                .await
             }
             (_, ResolveOutput::Entries(_)) => Err(Error::InvalidInput(
                 "新地址解析出多集播放列表，请提供单个视频或文件的地址".to_owned(),
@@ -577,6 +623,7 @@ impl Shared {
 
     async fn verify_and_apply_candidate(
         self: &Arc<Self>,
+        flow: Flow,
         task: &Task,
         candidate: Candidate,
         existing_effective: &[(String, String)],
@@ -609,16 +656,18 @@ impl Shared {
             let cookie_headers = filter_cookie_headers(&merged_headers)?;
             let proxy_url = proxy_url_for(proxy, &candidate.url)
                 .map_err(|e| Error::InvalidInput(e.to_string()))?;
-            let cancel = CancellationToken::new();
             let req = ResolveRequest {
                 url: candidate.url.clone(),
                 cookies: web_task::cookies(&candidate.url, &cookie_headers),
                 expected_id: None,
             };
             let resolved = runner
-                .resolve(&req, proxy_url.as_ref(), &cancel)
+                .resolve(&req, proxy_url.as_ref(), &flow.cancel)
                 .await
                 .map_err(|error| {
+                    if matches!(error, PluginError::Cancelled) || flow.cancel.is_cancelled() {
+                        return Error::Core(CoreError::Cancelled);
+                    }
                     if let PluginError::Broken(reason) = &error {
                         self.plugin_broken(&web.plugin, &runner, reason.clone());
                     }
@@ -627,6 +676,7 @@ impl Shared {
             return match resolved {
                 ResolveOutput::Media(media) => {
                     self.verify_and_apply_web_media(WebVerifyInput {
+                        flow,
                         task,
                         web,
                         media: &media,
@@ -655,14 +705,13 @@ impl Shared {
             && let Ok(cookie_headers) = filter_cookie_headers(&merged_headers)
             && let Ok(proxy_url) = proxy_url_for(proxy, &candidate.url)
         {
-            let cancel = CancellationToken::new();
             let req = ResolveRequest {
                 url: candidate.url.clone(),
                 cookies: web_task::cookies(&candidate.url, &cookie_headers),
                 expected_id: None,
             };
             if let Ok(ResolveOutput::Redirect(redirect)) =
-                runner.resolve(&req, proxy_url.as_ref(), &cancel).await
+                runner.resolve(&req, proxy_url.as_ref(), &flow.cancel).await
                 && let Ok(target) = Url::parse(&redirect.url)
             {
                 let redirected_headers = merge_redirect_headers(
@@ -672,48 +721,51 @@ impl Shared {
                     &redirect.headers,
                 );
                 return self
-                    .verify_and_apply_direct(task, target, redirected_headers, is_ephemeral, proxy)
+                    .verify_and_apply_direct(
+                        flow,
+                        task,
+                        DirectVerify {
+                            url: target,
+                            headers: redirected_headers,
+                            is_ephemeral,
+                        },
+                        proxy,
+                    )
                     .await;
             }
         }
 
-        self.verify_and_apply_direct(task, candidate.url, merged_headers, is_ephemeral, proxy)
-            .await
+        self.verify_and_apply_direct(
+            flow,
+            task,
+            DirectVerify {
+                url: candidate.url,
+                headers: merged_headers,
+                is_ephemeral,
+            },
+            proxy,
+        )
+        .await
     }
 
     async fn verify_and_apply_direct(
         self: &Arc<Self>,
+        flow: Flow,
         task: &Task,
-        candidate_url: Url,
-        candidate_headers: Vec<(String, String)>,
-        is_ephemeral: bool,
+        direct: DirectVerify,
         proxy: &Proxy,
     ) -> Result<ReplaceOutcome, Error> {
-        for (name, value) in &candidate_headers {
+        for (name, value) in &direct.headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
         match &task.spec.kind {
             Kind::File(file_spec) => {
-                self.verify_and_apply_file(
-                    task,
-                    file_spec,
-                    candidate_url,
-                    candidate_headers,
-                    is_ephemeral,
-                    proxy,
-                )
-                .await
+                self.verify_and_apply_file(flow, task, file_spec, direct, proxy)
+                    .await
             }
             Kind::Hls(hls_spec) => {
-                self.verify_and_apply_hls(
-                    task,
-                    hls_spec,
-                    candidate_url,
-                    candidate_headers,
-                    is_ephemeral,
-                    proxy,
-                )
-                .await
+                self.verify_and_apply_hls(flow, task, hls_spec, direct, proxy)
+                    .await
             }
             _ => Err(Error::InvalidInput(format!("{}不支持直链换源", task.id))),
         }
@@ -721,13 +773,17 @@ impl Shared {
 
     async fn verify_and_apply_file(
         self: &Arc<Self>,
+        flow: Flow,
         task: &Task,
         file_spec: &FileSpec,
-        candidate_url: Url,
-        candidate_headers: Vec<(String, String)>,
-        is_ephemeral: bool,
+        direct: DirectVerify,
         proxy: &Proxy,
     ) -> Result<ReplaceOutcome, Error> {
+        let DirectVerify {
+            url: candidate_url,
+            headers: candidate_headers,
+            is_ephemeral,
+        } = direct;
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
         let work_dir_read = work_dir.clone();
@@ -745,8 +801,8 @@ impl Shared {
         let mut source = Source::new(candidate_url.clone());
         source.http.headers = candidate_headers;
         source.http.proxy = proxy.clone();
-        let cancel = CancellationToken::new();
-        let identified = file::identify_detecting_406(&self.engine, &mut source, &cancel).await?;
+        let identified =
+            file::identify_detecting_406(&self.engine, &mut source, &flow.cancel).await?;
         let resolved_headers = source.http.headers.clone();
 
         let mut reasons = Vec::new();
@@ -777,7 +833,13 @@ impl Shared {
                 let disguised_html = expect_non_html
                     && (info.content_type.as_deref().is_some_and(file::is_html_mime)
                         || (file::is_ambiguous_mime(info.content_type.as_deref())
-                            && self.sniff_is_html(&source, &info, &cancel).await?));
+                            && file::sniff_ambiguous_html(
+                                &self.engine,
+                                &source,
+                                &info,
+                                &flow.cancel,
+                            )
+                            .await?));
                 if disguised_html {
                     reasons.push(MismatchItem::HtmlPage {
                         for_playlist: false,
@@ -848,18 +910,26 @@ impl Shared {
                 && let Some((start, local_slice)) = &local.first_slice
                 && let Some(total_len) = info.length
             {
-                let remote_slice = file::fetch_remote_range_slice(
-                    &self.engine,
-                    &source,
-                    info,
-                    total_len,
-                    (*start, local_slice.len()),
-                    &self.verify_scratch_dir,
-                    &cancel,
-                )
-                .await?;
-                if remote_slice != *local_slice {
-                    reasons.push(MismatchItem::PrefixMismatch);
+                let required_end = start.saturating_add(local_slice.len() as u64);
+                if downloaded > total_len || required_end > total_len {
+                    reasons.push(MismatchItem::SizeChanged {
+                        expected: downloaded.max(required_end),
+                        actual: Some(total_len),
+                    });
+                } else {
+                    let remote_slice = file::fetch_remote_range_slice(
+                        &self.engine,
+                        &source,
+                        info,
+                        total_len,
+                        (*start, local_slice.len()),
+                        &self.verify_scratch_dir,
+                        &flow.cancel,
+                    )
+                    .await?;
+                    if remote_slice != *local_slice {
+                        reasons.push(MismatchItem::PrefixMismatch);
+                    }
                 }
             }
         }
@@ -887,12 +957,16 @@ impl Shared {
             return Ok(ReplaceOutcome::Unconfirmed(unconfirmed));
         }
 
+        if flow.cancel.is_cancelled() || !self.current(id, &flow.guard) {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+
         let info = matched_info.expect("无差异时必有探测到的文件信息");
         let new_etag = info.etag.clone();
         let new_lm = info.last_modified.clone();
         let url_for_workdir = candidate_url.clone();
         let work_dir_write = work_dir.clone();
-        if local.has_record {
+        let prev_job_bytes = if local.has_record {
             tokio::task::spawn_blocking(move || {
                 file::rewrite_file_workdir_source(
                     &work_dir_write,
@@ -903,12 +977,22 @@ impl Shared {
             })
             .await
             .expect("原子改写任务目录来源不会 panic")
-            .map_err(Error::InvalidInput)?;
-        }
+            .map_err(Error::InvalidInput)?
+        } else {
+            None
+        };
 
         let new_expected = Expected::from(&info);
         let mut store = lock(&self.store);
-        let updated = self.write_in(&mut store, |tx| {
+        if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
+            if let Some(prev) = prev_job_bytes {
+                let _ = file::restore_file_workdir_job(&work_dir, &prev);
+            }
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+        // 在同一把 store 锁内摘除准备态占位、写库并紧接恢复运行，消除并发缝隙
+        drop(flow);
+        let updated = match self.write_in(&mut store, |tx| {
             self.stopped(tx, id)?;
             let stored_headers = if is_ephemeral {
                 let (safe, secret) = crate::browser::split_sensitive_headers(&resolved_headers);
@@ -919,7 +1003,15 @@ impl Shared {
             };
             store::replace_file_source(tx, id, &candidate_url, &stored_headers, &new_expected)?;
             store::get(tx, id)?.ok_or(Error::NotFound(id))
-        })?;
+        }) {
+            Ok(updated) => updated,
+            Err(err) => {
+                if let Some(prev) = prev_job_bytes {
+                    let _ = file::restore_file_workdir_job(&work_dir, &prev);
+                }
+                return Err(err);
+            }
+        };
         let cleared_unconfirmed = lock(&self.unconfirmed_sources).remove(&id).is_some();
         if cleared_unconfirmed {
             self.events.send(Event::SourceUnconfirmed {
@@ -937,13 +1029,17 @@ impl Shared {
 
     async fn verify_and_apply_hls(
         self: &Arc<Self>,
+        flow: Flow,
         task: &Task,
         hls_spec: &HlsSpec,
-        candidate_url: Url,
-        candidate_headers: Vec<(String, String)>,
-        is_ephemeral: bool,
+        direct: DirectVerify,
         proxy: &Proxy,
     ) -> Result<ReplaceOutcome, Error> {
+        let DirectVerify {
+            url: candidate_url,
+            headers: candidate_headers,
+            is_ephemeral,
+        } = direct;
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
         let saved_hls = match self.engine.inspect(&work_dir).await? {
@@ -958,8 +1054,14 @@ impl Shared {
         source.http.proxy = proxy.clone();
         source.preference = pref.clone();
 
+        let probed = flow
+            .cancel
+            .run_until_cancelled(self.engine.probe(&source))
+            .await
+            .ok_or(CoreError::Cancelled)?;
+
         let mut reasons = Vec::new();
-        match self.engine.probe(&source).await {
+        match probed {
             Ok(probe) => {
                 if probe.live != hls_spec.live {
                     reasons.push(MismatchItem::LiveMismatch {
@@ -984,10 +1086,9 @@ impl Shared {
                 if *cause == hs_m3u8_core::hls::Malformed::NotAPlaylist =>
             {
                 // 进一步区分返回的是 HTML 登录页/错误页还是其他损坏格式
-                let cancel = CancellationToken::new();
                 let mut check_src = source.clone();
                 let is_html = matches!(
-                    file::identify_detecting_406(&self.engine, &mut check_src, &cancel).await,
+                    file::identify_detecting_406(&self.engine, &mut check_src, &flow.cancel).await,
                     Ok(Resource::Page { .. })
                 );
                 if is_html {
@@ -1016,6 +1117,10 @@ impl Shared {
         }
 
         let mut store = lock(&self.store);
+        if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+        drop(flow);
         let (updated, backup) = self.write_in(&mut store, |tx| {
             let current = self.stopped(tx, id)?;
             let old_ephemeral = lock(&self.ephemeral_headers).get(&id).cloned();
@@ -1065,6 +1170,7 @@ impl Shared {
         input: WebVerifyInput<'_>,
     ) -> Result<ReplaceOutcome, Error> {
         let WebVerifyInput {
+            flow,
             task,
             web,
             media,
@@ -1091,7 +1197,6 @@ impl Shared {
 
         let mut lane_rewrites: Vec<(PathBuf, Url, Option<String>, Option<String>)> = Vec::new();
         if reasons.is_empty() {
-            let cancel = CancellationToken::new();
             for lane in lanes(web) {
                 let finished_file = lane.file(&work_dir);
                 if tokio::fs::try_exists(&finished_file).await.unwrap_or(false) {
@@ -1121,7 +1226,8 @@ impl Shared {
                         }
                         src.http.proxy = proxy.clone();
                         let identified =
-                            file::identify_detecting_406(&self.engine, &mut src, &cancel).await?;
+                            file::identify_detecting_406(&self.engine, &mut src, &flow.cancel)
+                                .await?;
                         match identified {
                             Resource::Page { .. } => {
                                 reasons.push(MismatchItem::HtmlPage {
@@ -1136,7 +1242,13 @@ impl Shared {
                             Resource::File(info) => {
                                 if info.content_type.as_deref().is_some_and(file::is_html_mime)
                                     || (file::is_ambiguous_mime(info.content_type.as_deref())
-                                        && self.sniff_is_html(&src, &info, &cancel).await?)
+                                        && file::sniff_ambiguous_html(
+                                            &self.engine,
+                                            &src,
+                                            &info,
+                                            &flow.cancel,
+                                        )
+                                        .await?)
                                 {
                                     reasons.push(MismatchItem::HtmlPage {
                                         for_playlist: false,
@@ -1159,6 +1271,17 @@ impl Shared {
                                 if let Some((start, local_slice)) = &local.first_slice
                                     && let Some(total_len) = info.length
                                 {
+                                    let required_end =
+                                        start.saturating_add(local_slice.len() as u64);
+                                    if local.downloaded_bytes > total_len
+                                        || required_end > total_len
+                                    {
+                                        reasons.push(MismatchItem::SizeChanged {
+                                            expected: local.downloaded_bytes.max(required_end),
+                                            actual: Some(total_len),
+                                        });
+                                        break;
+                                    }
                                     let remote_slice = file::fetch_remote_range_slice(
                                         &self.engine,
                                         &src,
@@ -1166,7 +1289,7 @@ impl Shared {
                                         total_len,
                                         (*start, local_slice.len()),
                                         &self.verify_scratch_dir,
-                                        &cancel,
+                                        &flow.cancel,
                                     )
                                     .await?;
                                     if remote_slice != *local_slice {
@@ -1201,25 +1324,48 @@ impl Shared {
             return Ok(ReplaceOutcome::Unconfirmed(unconfirmed));
         }
 
-        if !lane_rewrites.is_empty() {
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if flow.cancel.is_cancelled() || !self.current(id, &flow.guard) {
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+
+        let lane_backups = if !lane_rewrites.is_empty() {
+            tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+                let mut backups = Vec::new();
                 for (part_dir, fmt_url, etag, lm) in lane_rewrites {
-                    file::rewrite_file_workdir_source(
+                    match file::rewrite_file_workdir_source(
                         &part_dir,
                         &fmt_url,
                         etag.as_deref(),
                         lm.as_deref(),
-                    )?;
+                    ) {
+                        Ok(Some(prev)) => backups.push((part_dir, prev)),
+                        Ok(None) => {}
+                        Err(err) => {
+                            for (dir, prev) in backups {
+                                let _ = file::restore_file_workdir_job(&dir, &prev);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                Ok(())
+                Ok(backups)
             })
             .await
             .expect("更新网页视频分轨记录不会 panic")
-            .map_err(Error::InvalidInput)?;
-        }
+            .map_err(Error::InvalidInput)?
+        } else {
+            Vec::new()
+        };
 
         let mut store = lock(&self.store);
-        let updated = self.write_in(&mut store, |tx| {
+        if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
+            for (dir, prev) in lane_backups {
+                let _ = file::restore_file_workdir_job(&dir, &prev);
+            }
+            return Err(Error::Core(CoreError::Cancelled));
+        }
+        drop(flow);
+        let updated = match self.write_in(&mut store, |tx| {
             self.stopped(tx, id)?;
             let stored_headers = if is_ephemeral {
                 let (safe, secret) = crate::browser::split_sensitive_headers(&cookie_headers);
@@ -1230,7 +1376,15 @@ impl Shared {
             };
             store::replace_media_source(tx, id, &canonical_page, &stored_headers)?;
             store::get(tx, id)?.ok_or(Error::NotFound(id))
-        })?;
+        }) {
+            Ok(updated) => updated,
+            Err(err) => {
+                for (dir, prev) in lane_backups {
+                    let _ = file::restore_file_workdir_job(&dir, &prev);
+                }
+                return Err(err);
+            }
+        };
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1243,42 +1397,6 @@ impl Shared {
         });
         let resumed = self.resume_in(&mut store, id, Run::Resume, false)?;
         Ok(ReplaceOutcome::Resumed(Box::new(resumed)))
-    }
-
-    async fn sniff_is_html(
-        &self,
-        source: &Source,
-        info: &FileInfo,
-        cancel: &CancellationToken,
-    ) -> Result<bool, Error> {
-        if info.accepts_ranges
-            && let Some(total) = info.length.filter(|&l| l > 0)
-        {
-            let take = total.min(HTML_SNIFF_HEAD as u64) as usize;
-            let head = file::fetch_remote_range_slice(
-                &self.engine,
-                source,
-                info,
-                total,
-                (0, take),
-                &self.verify_scratch_dir,
-                cancel,
-            )
-            .await?;
-            return Ok(file::looks_like_html_bytes(&head));
-        }
-        if info.length.is_none_or(|l| l <= HTML_SNIFF_LIMIT) {
-            let fetched = cancel
-                .run_until_cancelled(self.engine.fetch(source, HTML_SNIFF_LIMIT))
-                .await
-                .ok_or(CoreError::Cancelled)?;
-            match fetched {
-                Ok(resp) => return Ok(file::looks_like_html_bytes(&resp.body)),
-                Err(CoreError::ResponseTooLarge { .. }) => return Ok(false),
-                Err(err) => return Err(Error::Core(err)),
-            }
-        }
-        Ok(false)
     }
 
     async fn build_unconfirmed(
@@ -1447,40 +1565,37 @@ impl Shared {
         self.drain_queue();
     }
 
-    /// 经内置网页打开 `source_page` 重新捕获下载直链、媒体流或完成登录后重取址。
+    /// 经内置网页打开 `source_page` 重新捕获下载直链、媒体流或完成登录后重取址（复用入口已登记的 `flow` 占位）。
     fn open_source_page_refresh(
         self: &Arc<Self>,
-        id: TaskId,
+        flow: Flow,
+        task: Task,
         source_page: Url,
+        proxy: Proxy,
     ) -> Result<(), Error> {
-        let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(Error::Closed);
+        {
+            let _store = lock(&self.store);
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if self.live(&flow).is_err() {
+                return Err(Error::Core(CoreError::Cancelled));
+            }
+            if self.pages.host().is_none() {
+                return Err(Error::InvalidInput(
+                    "当前环境没有内置网页，请直接粘贴新链接或 curl 命令".to_owned(),
+                ));
+            }
+            let step = Step::PageQueued {
+                ahead: 0,
+                away: false,
+            };
+            self.step_in(&flow, step);
         }
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        let task = self.stopped(&tx, id)?;
-        if self.pages.host().is_none() {
-            return Err(Error::InvalidInput(
-                "当前环境没有内置网页，请直接粘贴新链接或 curl 命令".to_owned(),
-            ));
-        }
-        let proxy = store::settings(&tx)?.proxy;
-        self.commit(tx, applied)?;
-        let cancel = CancellationToken::new();
-        let step = Step::PageQueued {
-            ahead: 0,
-            away: false,
-        };
-        let guard = self.register_with(id, Control::Prepare(cancel.clone()), Some(step.clone()));
-        self.events.send(Event::Stage {
-            id,
-            stage: Some(Box::new(Stage::Working(step))),
-        });
         let shared = self.clone();
         self.tracker.spawn(async move {
             shared
-                .run_source_page_refresh(Flow { id, cancel, guard }, task, source_page, proxy)
+                .run_source_page_refresh(flow, task, source_page, proxy)
                 .await;
         });
         Ok(())
@@ -1503,19 +1618,22 @@ impl Shared {
         let is_ephemeral = self.is_ephemeral(id);
         let existing_effective = self.effective_headers(id, &task.spec.headers);
 
-        // 先释放准备态的网页会话与阶段，再进入换源身份核对（核对通过时由 resume_in 正式登记运行）
+        // 先让出内置网页名额并清掉网页阶段，但保持 `flow` 在 `self.running` 中的占位贯穿后续身份核对直到落库恢复
         let candidate = {
             let mut store = lock(&self.store);
             if self.live(&flow).is_err() {
+                drop(flow);
                 return;
             }
             lock(&self.offers).remove(&id);
+            let seat = lock(&self.running).get_mut(&id).and_then(|running| {
+                running.step = None;
+                running.seat.take()
+            });
+            drop(seat);
             self.events.send(Event::Stage { id, stage: None });
             match captured {
-                Ok(cand) => {
-                    drop(flow);
-                    cand
-                }
+                Ok(cand) => cand,
                 Err(Stop::Failed(failure)) => {
                     let ending = Ending::of(Status::Failed(failure));
                     let saved = self.save_in(&mut store, id, &ending);
@@ -1531,9 +1649,19 @@ impl Shared {
         };
 
         if let Err(error) = self
-            .verify_and_apply_candidate(&task, candidate, &existing_effective, is_ephemeral, &proxy)
+            .verify_and_apply_candidate(
+                flow,
+                &task,
+                candidate,
+                &existing_effective,
+                is_ephemeral,
+                &proxy,
+            )
             .await
         {
+            if matches!(error, Error::Core(CoreError::Cancelled)) {
+                return;
+            }
             let mut store = lock(&self.store);
             if !lock(&self.running).contains_key(&id) {
                 let failure = match &error {
@@ -1677,7 +1805,6 @@ pub(super) async fn reclassify_expired_file_change(
     engine: &hs_m3u8_core::Engine,
     mut source: Source,
     expect_non_html: bool,
-    scratch_root: &Path,
     cancel: &CancellationToken,
     original_error: CoreError,
 ) -> CoreError {
@@ -1712,23 +1839,11 @@ pub(super) async fn reclassify_expired_file_change(
             }
             if expect_non_html
                 && file::is_ambiguous_mime(info.content_type.as_deref())
-                && let Some(total) = info.length.filter(|&l| l > 0)
+                && file::sniff_ambiguous_html(engine, &source, &info, cancel)
+                    .await
+                    .unwrap_or(false)
             {
-                let take = total.min(HTML_SNIFF_HEAD as u64) as usize;
-                if let Ok(head) = file::fetch_remote_range_slice(
-                    engine,
-                    &source,
-                    &info,
-                    total,
-                    (0, take),
-                    scratch_root,
-                    cancel,
-                )
-                .await
-                    && file::looks_like_html_bytes(&head)
-                {
-                    return not_expected();
-                }
+                return not_expected();
             }
             original_error
         }

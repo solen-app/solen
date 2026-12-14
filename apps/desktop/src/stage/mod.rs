@@ -205,7 +205,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
                 unreachable!("还没定下的任务只在准备、等用户、暂停与失败里，定下了才运行")
             }
         },
-        Status::Failed(_) if row.logging_in() => match &row.preparation {
+        Status::Paused | Status::Failed(_) if row.logging_in() => match &row.preparation {
             Some(Stage::Asking(offer @ (Offer::Page(_) | Offer::Browsing(_)))) => {
                 page::folded(row, offer)
             }
@@ -254,7 +254,9 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
 pub fn offer(row: &Row) -> Option<&Offer> {
     match (&row.task.status, &row.preparation) {
         (Status::Waiting(_), Some(Stage::Asking(offer))) => Some(offer),
-        (Status::Failed(_), Some(Stage::Asking(offer))) if row.logging_in() => Some(offer),
+        (Status::Paused | Status::Failed(_), Some(Stage::Asking(offer))) if row.logging_in() => {
+            Some(offer)
+        }
         _ => None,
     }
 }

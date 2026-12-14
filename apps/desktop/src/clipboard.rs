@@ -28,14 +28,19 @@ pub fn text_digest(text: &str) -> Option<String> {
     Some(solen_app::sha256_hex(trimmed.as_bytes()))
 }
 
-/// 应用内写入系统剪贴板的统一入口：先登记自写文本摘要，再写入系统剪贴板，防止剪贴板监听自触发。
-pub fn write_text(text: impl Into<String>, cx: &mut gpui_kit::App) {
-    let text = text.into();
-    if let Some(digest) = text_digest(&text)
+/// 登记一段已在应用内输入框粘贴或提交消费的剪贴板文本摘要，防止面板/覆层关闭后轮询误触发自动建单。
+pub fn mark_consumed(text: &str) {
+    if let Some(digest) = text_digest(text)
         && let Ok(mut guard) = OWN_CLIPBOARD_DIGEST.lock()
     {
         *guard = Some(digest);
     }
+}
+
+/// 应用内写入系统剪贴板的统一入口：先登记自写文本摘要，再写入系统剪贴板，防止剪贴板监听自触发。
+pub fn write_text(text: impl Into<String>, cx: &mut gpui_kit::App) {
+    let text = text.into();
+    mark_consumed(&text);
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
@@ -440,6 +445,14 @@ mod tests {
         let manual = "https://cdn.example.com/manual.iso";
         monitor.note_manual_paste(manual);
         assert_eq!(monitor.poll(Some(manual), None, false, now, none), None);
+
+        // 在辅助编辑框粘贴后 <750ms 立即关闭面板：mark_consumed 登记摘要后下一拍轮询不触发重复建单
+        let quick_paste = "https://cdn.example.com/quick-header-paste.zip";
+        mark_consumed(quick_paste);
+        assert_eq!(
+            monitor.poll(Some(quick_paste), own_digest().as_deref(), false, now, none),
+            None
+        );
 
         // 自动提交后 3 秒内，was_recently_auto_submitted 为真以阻止粘贴栏重复建单
         let auto_url = "https://cdn.example.com/auto.dmg";

@@ -1070,7 +1070,6 @@ impl Shared {
             request,
             &part_dir,
             true,
-            &self.verify_scratch_dir,
             ctx.cancel,
         )
         .await

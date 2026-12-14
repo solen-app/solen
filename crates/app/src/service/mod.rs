@@ -3742,7 +3742,6 @@ impl Shared {
         let engine = self.engine.clone();
         let events = self.events.clone();
         let speed = self.speed.clone();
-        let scratch_root = self.verify_scratch_dir.clone();
         let work = Box::pin({
             let cancel = cancel.clone();
             async move {
@@ -3753,7 +3752,6 @@ impl Shared {
                     request,
                     &work_dir,
                     expect_non_html,
-                    &scratch_root,
                     &cancel,
                 )
                 .await?;
@@ -3798,7 +3796,6 @@ impl Shared {
                         &engine,
                         source_for_recheck,
                         expect_non_html,
-                        &scratch_root,
                         &cancel,
                         err,
                     )

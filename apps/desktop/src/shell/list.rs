@@ -1370,7 +1370,7 @@ fn pages_open(rows: &[Row]) -> usize {
                 (&row.task.status, &row.preparation),
                 (Status::Preparing, Some(Stage::Working(Step::Page { .. })))
                     | (Status::Waiting(Ask::Page(_)), Some(_))
-                    | (Status::Failed(_), Some(Stage::Asking(_)))
+                    | (Status::Paused | Status::Failed(_), Some(Stage::Asking(_)))
             )
         })
         .count()
@@ -1779,6 +1779,10 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Opti
                 right: text(
                     if row.resuming {
                         tr!("正在继续", "正在繼續", "Resuming")
+                    } else if row.replacing_source {
+                        tr!("核对中", "核對中", "Verifying")
+                    } else if row.logging_in() {
+                        tr!("取址中", "取址中", "Refreshing")
                     } else {
                         tr!("已暂停", "已暫停", "Paused")
                     }

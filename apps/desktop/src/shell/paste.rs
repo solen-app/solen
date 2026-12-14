@@ -35,6 +35,8 @@ pub enum PasteEvent {
     SubmitPaths(Vec<std::path::PathBuf>),
     /// 框里空着时按了回车（有剪贴板提示时用它）
     UseClipboard,
+    /// 用户通过编辑或剪切将原本非空的输入框清空（供已开启的剪贴板监听同步基线，防止 `Cmd+X` 剪切误触发建单）
+    Cleared,
 }
 
 pub struct PasteBar {
@@ -47,6 +49,8 @@ pub struct PasteBar {
     problems: Vec<String>,
     /// 在待机页的圆盘下面（高一档）
     standby: bool,
+    /// 上一次观察到框内是否有非空白文字
+    had_text: bool,
     _typed: Subscription,
 }
 
@@ -78,6 +82,12 @@ impl PasteBar {
                 InputEvent::Change => {
                     this.problems.clear();
                     this.command = None;
+                    let now_has_text = !this.input.read(cx).value().trim().is_empty();
+                    let cleared = this.had_text && !now_has_text;
+                    this.had_text = now_has_text;
+                    if cleared {
+                        cx.emit(PasteEvent::Cleared);
+                    }
                     cx.notify();
                 }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
@@ -90,6 +100,7 @@ impl PasteBar {
             command: None,
             problems: Vec::new(),
             standby: false,
+            had_text: false,
             _typed: typed,
         }
     }
@@ -169,6 +180,7 @@ impl PasteBar {
     }
 
     fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.had_text = !text.trim().is_empty();
         self.input
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.command = None;
@@ -339,13 +351,16 @@ impl Render for PasteBar {
                         let bar = cx.entity().downgrade();
                         let input = self.input.clone();
                         move |item, _, cx| {
-                            let Some(text) = item
-                                .text()
-                                .filter(|text| !text.trim().is_empty())
-                                .filter(|_| widgets::pastes_over(&input, cx))
+                            let raw = item.text();
+                            let Some(text) =
+                                raw.as_ref().filter(|text| !text.trim().is_empty()).cloned()
                             else {
                                 return false;
                             };
+                            if !widgets::pastes_over(&input, cx) {
+                                crate::clipboard::mark_consumed(&text);
+                                return false;
+                            }
                             // 视图已释放时照常粘贴进框
                             bar.update(cx, |_, cx| cx.emit(PasteEvent::Submit(text)))
                                 .is_ok()

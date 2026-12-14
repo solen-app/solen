@@ -91,12 +91,15 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             None,
         ),
     };
-    let mut cells = if row.task.status == Status::DiscardUnfinished {
+    let cells = if row.task.status == Status::DiscardUnfinished
+        || (expired && row.unconfirmed_source.is_some())
+    {
         Vec::new()
     } else {
-        kept.cells
+        let mut cells = kept.cells;
+        cells.push(stats::saved_to(row, around));
+        cells
     };
-    cells.push(stats::saved_to(row, around));
     Scene {
         stats: cells,
         notes,
