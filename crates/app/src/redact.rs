@@ -210,7 +210,8 @@ pub fn redact_path(path: &Path, home: Option<&Path>) -> String {
         if rel.as_os_str().is_empty() {
             return "~".to_owned();
         }
-        return format!("~/{}", redact_text(&rel.to_string_lossy()));
+        let normalized = rel.to_string_lossy().replace('\\', "/");
+        return format!("~/{}", redact_text(&normalized));
     }
     redact_text(&path.to_string_lossy())
 }
@@ -317,15 +318,21 @@ where
     }
 }
 
-/// 将文本中出现的用户主目录路径（原写法与斜杠写法）替换为 `~`。
+/// 将文本中出现的用户主目录路径（原写法、正斜杠写法与 JSON 转义写法）替换为 `~`。
 fn redact_home_in_text(input: &str, home: &Path) -> Option<String> {
     let raw_home = home.to_string_lossy();
-    let trimmed = raw_home.trim_end_matches(['/', '\\']);
+    let base = raw_home
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw_home.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw_home.into_owned());
+    let trimmed = base.trim_end_matches(['/', '\\']);
     if trimmed.len() < 3 {
         return None;
     }
     let mut needles = vec![trimmed.to_owned()];
     if trimmed.contains('\\') {
+        needles.push(trimmed.replace('\\', r"\\"));
         needles.push(trimmed.replace('\\', "/"));
     }
     if let Ok(url) = Url::from_directory_path(home) {

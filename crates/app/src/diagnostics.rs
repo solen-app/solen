@@ -805,8 +805,7 @@ fn detect_os_version() -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        let os = std::env::var("OS").unwrap_or_else(|_| "Windows".to_owned());
-        os
+        std::env::var("OS").unwrap_or_else(|_| "Windows".to_owned())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
