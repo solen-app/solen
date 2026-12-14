@@ -904,19 +904,13 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                     field_els.push(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(12.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .text_color(theme::ink())
-                                                    .child(lbl),
-                                            )
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(widgets::caption(lbl))
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .gap(px(6.))
+                                                    .gap(px(8.))
                                                     .child(widgets::chip(
                                                         SharedString::from(format!(
                                                             "flow-bool-on-{b_idx}-{f_idx}"

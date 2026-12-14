@@ -1107,6 +1107,7 @@ impl PluginsView {
                         .child(
                             widgets::input_frame()
                                 .flex_1()
+                                .min_w(px(200.))
                                 .max_w(px(360.))
                                 .px(px(8.))
                                 .child(Input::new(input).appearance(false)),
@@ -1145,7 +1146,7 @@ impl PluginsView {
                             widgets::input_frame()
                                 .flex_1()
                                 .min_w(px(200.))
-                                .max_w(px(320.))
+                                .max_w(px(360.))
                                 .px(px(8.))
                                 .child(Input::new(input).appearance(false)),
                         )
@@ -1743,6 +1744,7 @@ impl PluginsView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(theme::alpha(theme::bg(), 0.78))
             .flex()
             .flex_col()
             .child(top_bar)
@@ -1764,6 +1766,7 @@ impl PluginsView {
             .child(
                 div()
                     .flex_none()
+                    .bg(theme::alpha(theme::bg(), 0.94))
                     .px(px(pad_x))
                     .pb(px(18.))
                     .flex()

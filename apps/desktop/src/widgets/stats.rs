@@ -14,9 +14,9 @@ pub struct Stat {
     value: SharedString,
     /// 小一号写在数后面的单位（`MB/s`、`/ 8`）
     unit: Option<SharedString>,
-    /// 读数是一段文字（保存位置、代理）：字小一号，放不下时截断
+    /// 读数是一段文字（保存位置、代理）：字小一号，放不下时截断或按 `wrap` 换行
     plain: bool,
-    /// 文字读数放不下时折行完整显示（用于插件详情的安全隔离机制与未隔离原因）
+    /// 允许文字读数自然换行而不截断（用于插件详情的安全隔离状态与英文长能力摘要）
     wrap: bool,
     /// 最近一段时间的速度（字节每秒，旧的在前）
     history: Option<Vec<f64>>,
@@ -46,7 +46,7 @@ impl Stat {
         }
     }
 
-    /// 文字读数放不下时折行完整展示，不做单行省略截断。
+    /// 允许文字读数自然换行，避免插件详情的长隔离说明或英文能力摘要被省略号截断。
     pub fn wrap(mut self) -> Stat {
         self.wrap = true;
         self
@@ -156,27 +156,15 @@ fn render_stats(
         }))
 }
 
-/// 读数：数 20 号，单位 12 号；文字 15 号，默认与数同高且放不下时截断，`wrap` 时折行完整展示。
+/// 读数：数 20 号，单位 12 号；文字 15 号，与数同高。默认放不下时截断，`wrap` 为真时允许自然换行。
 fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: bool) -> Div {
-    if wrap {
-        return div()
-            .mt(px(4.))
-            .min_h(px(26.))
-            .flex()
-            .items_center()
-            .text_size(px(if plain { 15. } else { 20. }))
-            .line_height(px(22.))
-            .child(div().min_w_0().child(value).children(unit.map(|unit| {
-                div()
-                    .ml(px(4.))
-                    .text_size(px(12.))
-                    .text_color(theme::ink_2())
-                    .child(unit)
-            })));
-    }
-    div()
+    let text_el = if wrap {
+        div().min_w_0().line_height(px(20.)).child(value)
+    } else {
+        div().min_w_0().truncate().child(value)
+    };
+    let box_el = div()
         .mt(px(4.))
-        .h(px(26.))
         .flex()
         .items_center()
         .text_size(px(if plain { 15. } else { 20. }))
@@ -185,7 +173,7 @@ fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: boo
                 .min_w_0()
                 .flex()
                 .items_baseline()
-                .child(div().min_w_0().truncate().child(value))
+                .child(text_el)
                 .children(unit.map(|unit| {
                     div()
                         .flex_none()
@@ -194,7 +182,12 @@ fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: boo
                         .text_color(theme::ink_2())
                         .child(unit)
                 })),
-        )
+        );
+    if wrap {
+        box_el.min_h(px(26.))
+    } else {
+        box_el.h(px(26.))
+    }
 }
 
 /// 折线的高。
