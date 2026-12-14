@@ -41,7 +41,9 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 progress: kept.share.filter(|share| *share > 0.),
             },
             Step::Stopped,
-            Some(expired_trouble(row, around)),
+            row.unconfirmed_source
+                .is_none()
+                .then(|| expired_trouble(row, around)),
         ),
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
@@ -141,15 +143,10 @@ fn expired_kept_line(row: &Row, fallback: &str) -> String {
     fallback.to_owned()
 }
 
-/// 过期恢复态（稿 R2）的标题与指引说明。
+/// 过期恢复态（稿 R2）待换源时的标题与指引说明。
 fn expired_trouble(row: &Row, around: &Around<'_>) -> Trouble {
-    let advice = if row.unconfirmed_source.is_some() {
-        tr!(
-            "新地址与已下载部分核对不一致；已下内容完整保留，可另存重新下载或换一个地址",
-            "新位址與已下載部分核對不一致；已下內容完整保留，可另存重新下載或換一個位址",
-            "The new link does not match your downloaded data. Existing progress is untouched."
-        )
-    } else if row.task.spec.openable_source_page().is_some() || around.replaceable_plugin.is_some()
+    let advice = if row.task.spec.openable_source_page().is_some()
+        || around.replaceable_plugin.is_some()
     {
         tr!(
             "从原来源重新获取，或粘贴新的下载链接 / curl 命令；核对是同一份内容后从已下载处接着下",

@@ -382,9 +382,11 @@ impl Shell {
             Mode::Seeding { .. } => theme::deep(),
             _ => theme::accent(),
         };
+        let compact_unconfirmed = expired_recovery && row.unconfirmed_source.is_some();
+        let below_disc_gap = if compact_unconfirmed { 16. } else { BELOW_DISC };
         let below_top = match at {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
-            DiscAt::Stage { .. } => center.1 + reach + BELOW_DISC,
+            DiscAt::Stage { .. } => center.1 + reach + below_disc_gap,
         };
         let below = div()
             .absolute()
@@ -395,7 +397,7 @@ impl Shell {
             .flex()
             .flex_col()
             .justify_end()
-            .gap(px(20.))
+            .gap(px(if compact_unconfirmed { 12. } else { 20. }))
             .child(widgets::steps(steps, now).flex_none())
             .when(!content.is_empty(), |below| {
                 below.child(
@@ -944,21 +946,19 @@ impl Shell {
     /// 过期恢复态（稿 R2）的未确认差异警告面板与换源输入框。
     fn expired_recovery_section(&self, row: &Row, cx: &Context<Self>) -> Div {
         let id = row.task.id;
-        let mut section = div().flex().flex_col().gap(px(10.));
+        let mut section = div().flex().flex_col().gap(px(8.));
         if let Some(unconfirmed) = &row.unconfirmed_source {
             let lang = crate::i18n::current();
             let reasons = unconfirmed.reasons.iter().map(|item| {
                 div()
                     .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(div().pt(px(7.)).child(widgets::dot(theme::warn(), 5.)))
+                    .items_center()
+                    .gap(px(6.))
+                    .child(widgets::dot(theme::warn(), 5.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .text_size(px(13.))
-                            .line_height(px(19.))
+                            .line_height(px(18.))
                             .text_color(theme::ink())
                             .child(item.text(lang)),
                     )
@@ -978,37 +978,79 @@ impl Shell {
                     "Redownloading saves as {save_as} and leaves this task untouched."
                 )
             };
-            section = section.child(
-                div()
-                    .py(px(12.))
-                    .px(px(16.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .rounded(px(widgets::CONTAINER_RADIUS))
-                    .border_1()
-                    .border_color(theme::alpha(theme::warn(), 0.35))
-                    .bg(theme::alpha(theme::warn(), 0.06))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::warn())
-                            .child(tr!(
-                                "无法确认是同一个文件",
-                                "無法確認是同一個檔案",
-                                "Cannot confirm this is the same file"
-                            )),
-                    )
-                    .child(div().flex().flex_col().gap(px(3.)).children(reasons))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(theme::ink_3())
-                            .child(footer_note),
-                    ),
-            );
+            section = section
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(16.))
+                                .line_height(px(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr!(
+                                    "下载地址已过期",
+                                    "下載位址已過期",
+                                    "Download link expired"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .text_color(theme::ink_2())
+                                .child(tr!(
+                                    "新地址核对结果：",
+                                    "新位址核對結果：",
+                                    "Verification of new link:"
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .py(px(10.))
+                        .px(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .rounded(px(widgets::CONTAINER_RADIUS))
+                        .border_1()
+                        .border_color(theme::alpha(theme::warn(), 0.35))
+                        .bg(theme::alpha(theme::warn(), 0.06))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::warn())
+                                .child(tr!(
+                                    "无法确认是同一个文件",
+                                    "無法確認是同一個檔案",
+                                    "Cannot confirm this is the same file"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(20.))
+                                .gap_y(px(3.))
+                                .children(reasons),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(theme::ink_3())
+                                .child(footer_note),
+                        ),
+                );
         }
 
         if let Some((_, input)) = self.replace_input.as_ref().filter(|(tid, _)| *tid == id) {
