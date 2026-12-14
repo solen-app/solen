@@ -208,7 +208,11 @@ impl Shell {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
                 Act::Start { ready, .. } => *ready,
-                Act::ShowPage | Act::DuplicateAutoNumber(_) | Act::PluginLogin { .. } => true,
+                Act::ShowPage
+                | Act::DuplicateAutoNumber(_)
+                | Act::PluginLogin { .. }
+                | Act::OpenDiskAccessSettings { primary: true }
+                | Act::RecheckDiskAccess => true,
                 _ => false,
             })
         });

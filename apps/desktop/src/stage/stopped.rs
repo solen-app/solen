@@ -47,6 +47,11 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         ),
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
+            let line = if line.is_empty() && failure.kind == FailureKind::WebCookiesDenied {
+                tr!("尚未开始下载", "尚未開始下載", "Download has not started").to_owned()
+            } else {
+                line
+            };
             (
                 Readout {
                     state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
@@ -163,7 +168,7 @@ fn expired_trouble(row: &Row, around: &Around<'_>) -> Trouble {
     Trouble {
         reason: tr!("下载地址已过期", "下載位址已過期", "Download link expired"),
         advice: advice.to_owned(),
-        cookies: false,
+        warning: None,
         plugin: None,
     }
 }
@@ -211,28 +216,73 @@ fn trouble(
         )),
         _ => text.advice,
     };
-    let plugin = match (&row.task.spec.kind, failure.kind) {
-        (Kind::Web(web), FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied) => {
-            Some((web.plugin.clone(), true))
+    let macos_cookies_denied =
+        cfg!(target_os = "macos") && failure.kind == FailureKind::WebCookiesDenied;
+    let plugin = if macos_cookies_denied {
+        // macOS 失败页 D3 已将「打开插件设置」纳入底部操作栏 / 「更多」菜单
+        None
+    } else {
+        match (&row.task.spec.kind, failure.kind) {
+            (Kind::Web(web), FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied) => {
+                Some((web.plugin.clone(), true))
+            }
+            (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
+                Some((web.plugin.clone(), true))
+            }
+            (Kind::Web(web), FailureKind::Plugin | FailureKind::WebExtract) => {
+                Some((web.plugin.clone(), false))
+            }
+            _ => None,
         }
-        (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
-            Some((web.plugin.clone(), true))
-        }
-        (Kind::Web(web), FailureKind::Plugin | FailureKind::WebExtract) => {
-            Some((web.plugin.clone(), false))
-        }
-        _ => None,
+    };
+    let warning = if macos_cookies_denied {
+        around
+            .disk_access
+            .recheck_denied
+            .as_deref()
+            .map(|reason| {
+                let reason = if reason.is_empty() {
+                    failure.message.as_str()
+                } else {
+                    reason
+                }
+                .trim_end_matches(['.', '。']);
+                if around.disk_access.needs_relaunch {
+                    tr_format!(
+                        "仍无法读取：{reason}。若已在系统设置中打开开关，需要重新打开 Solen 才能生效。",
+                        "仍無法讀取：{reason}。若已在系統設定中開啟開關，需要重新開啟 Solen 才能生效。",
+                        "Still denied: {reason}. If you turned on the switch in System Settings, reopen Solen for it to take effect."
+                    )
+                } else {
+                    tr_format!(
+                        "仍无法读取：{reason}",
+                        "仍無法讀取：{reason}",
+                        "Still denied: {reason}"
+                    )
+                }
+            })
+    } else {
+        None
     };
     Trouble {
         reason: text.reason,
-        advice: match failure.kind {
-            FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &failure.message),
-            FailureKind::WebCookiesDenied => {
-                cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
+        advice: if macos_cookies_denied {
+            tr!(
+                "macOS 要求为 Solen 打开「完全磁盘访问权限」。授权对象是 Solen 整个应用，范围超出浏览器数据。",
+                "macOS 要求為 Solen 開啟「完整磁碟存取權」。授權對象是 Solen 整個應用程式，範圍超出瀏覽器資料。",
+                "macOS requires Full Disk Access for Solen. Permission applies to Solen as a whole and reaches beyond browser data."
+            )
+            .to_owned()
+        } else {
+            match failure.kind {
+                FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &failure.message),
+                FailureKind::WebCookiesDenied => {
+                    cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
+                }
+                _ => advice.map_or_else(|| failure.message.clone(), str::to_owned),
             }
-            _ => advice.map_or_else(|| failure.message.clone(), str::to_owned),
         },
-        cookies: failure.kind == FailureKind::WebCookiesDenied,
+        warning,
         plugin,
     }
 }
@@ -536,5 +586,32 @@ mod tests {
         let seen = scene(&paused, &around());
         assert_eq!(number(&seen), "00:40");
         assert_eq!(seen.readout.line, "已录 · 4.0 MB");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cookies_denied_shows_scope_explanation_and_recheck_warning() {
+        let denied = Failure {
+            kind: FailureKind::WebCookiesDenied,
+            message: "系统拒绝访问 Chrome 的数据目录".into(),
+        };
+        let failed = row(Status::Failed(denied), false, None);
+        let mut ctx = around();
+        let initial = scene(&failed, &ctx).trouble.unwrap();
+        assert_eq!(initial.reason, "没有权限读取浏览器的登录信息");
+        assert!(initial.advice.contains("完全磁盘访问权限"));
+        assert!(initial.advice.contains("范围超出浏览器数据"));
+        assert!(initial.warning.is_none());
+        assert!(initial.plugin.is_none());
+
+        ctx.disk_access = crate::disk_access::TaskGuideState {
+            opened: true,
+            recheck_denied: Some("系统拒绝访问 Chrome 的数据目录".into()),
+            needs_relaunch: true,
+        };
+        let rechecked = scene(&failed, &ctx).trouble.unwrap();
+        let warning = rechecked.warning.unwrap();
+        assert!(warning.contains("仍无法读取：系统拒绝访问 Chrome 的数据目录"));
+        assert!(warning.contains("重新打开 Solen"));
     }
 }

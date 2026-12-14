@@ -129,6 +129,7 @@ fn configured(settings: &Settings, cx: &mut App) {
     if changed || theme::current() != settings.theme {
         theme::set(settings.theme);
         Tray::appearance_changed(&tasks, cx);
+        crate::disk_access::DiskAccessGuide::appearance_changed(cx);
         cx.refresh_windows();
     }
     if let Some(route) = WebRoute::existing(cx) {
@@ -184,6 +185,11 @@ pub fn show(
         cx.global_mut::<MainWindow>().open = Some((*handle, shell.downgrade()));
     }
     Some(opened)
+}
+
+/// 主窗口带到前面（关着时重新打开）并选中任务 `id`。
+pub fn show_and_select(id: solen_app::TaskId, cx: &mut App) {
+    with_shell(cx, |shell, _, cx| shell.select(id, By::Click, cx));
 }
 
 /// 点托盘或程序坞要回到窗口：开着时带到前面，关着时重新打开。开不了时提示原因（下次窗口打开时看得到）。

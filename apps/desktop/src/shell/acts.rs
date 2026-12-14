@@ -33,6 +33,9 @@ impl Shell {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
             Act::More(actions) => return self.more(row, actions.clone(), cx),
+            Act::DiskAccessMore { plugin, relaunch } => {
+                return self.disk_access_more(row, plugin.clone(), *relaunch, cx);
+            }
             Act::Offload => Button::new(
                 "offload",
                 tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
@@ -54,7 +57,7 @@ impl Shell {
             Act::ViewPlugin { settings, .. } => Button::new(
                 "view-plugin",
                 if *settings {
-                    tr!("插件设置", "外掛設定", "Plugin settings")
+                    tr!("打开插件设置", "開啟外掛設定", "Open plugin settings")
                 } else if matches!(
                     crate::stage::offer(row),
                     Some(solen_app::Offer::AccountRequired(_))
@@ -155,6 +158,40 @@ impl Shell {
                 Kind::Warn,
             )
             .size(Size::Large),
+            Act::OpenDiskAccessSettings { primary } => Button::new(
+                "open-disk-access-settings",
+                tr!("打开系统设置", "開啟系統設定", "Open System Settings"),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::RecheckDiskAccess => Button::new(
+                "recheck-disk-access",
+                tr!("重新检查并继续", "重新檢查並繼續", "Check again & continue"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
+            Act::RelaunchForDiskAccess => Button::new(
+                "relaunch-disk-access",
+                tr!("重新打开 Solen", "重新開啟 Solen", "Reopen Solen"),
+                Kind::Secondary,
+            ),
+            Act::SwitchToBuiltinLogin { rank } => Button::new(
+                "switch-builtin-login",
+                tr!(
+                    "改用内置网页登录",
+                    "改用內建網頁登入",
+                    "Sign in with built-in browser"
+                ),
+                match rank {
+                    Rank::Primary => Kind::Primary,
+                    Rank::Secondary => Kind::Secondary,
+                    Rank::Minor => Kind::Text,
+                },
+            ),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -231,6 +268,29 @@ impl Shell {
             Act::ReplaceSubmitInput => self.submit_replace_input(id, window, cx),
             Act::ReplaceTryAnother => self.try_another_replace_link(id, window, cx),
             Act::ReplaceRedownload => self.redownload_unconfirmed(id, window, cx),
+            Act::OpenDiskAccessSettings { .. } => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::open_for_task(id, cx);
+            }
+            Act::RecheckDiskAccess => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::recheck_task(id, cx);
+            }
+            Act::RelaunchForDiskAccess => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::relaunch_for_task(id, cx);
+            }
+            Act::SwitchToBuiltinLogin { .. } => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::switch_task_to_login(id, cx);
+            }
+            Act::DiskAccessMore { .. } => {
+                self.more = if self.more == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
         }
         cx.notify();
     }
@@ -270,6 +330,99 @@ impl Shell {
                                 .into_iter()
                                 .map(|action| self.action(row, action, Rank::Minor, cx)),
                         ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// macOS「完全磁盘访问权限」失败页（稿 D3）的「更多 ▾」弹出菜单：
+    /// 收纳「改用内置网页登录」、「打开插件设置」（如有）及需重开时的「重新打开 Solen」。
+    fn disk_access_more(
+        &self,
+        row: &Row,
+        plugin: Option<String>,
+        relaunch: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = row.task.id;
+        let open = self.more == Some(id);
+        let toggle = Act::DiskAccessMore {
+            plugin: plugin.clone(),
+            relaunch,
+        };
+        let mut items: Vec<AnyElement> = vec![
+            Button::new(
+                "more-builtin-login",
+                tr!(
+                    "改用内置网页登录",
+                    "改用內建網頁登入",
+                    "Sign in with built-in browser"
+                ),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.run(
+                    id,
+                    Act::SwitchToBuiltinLogin { rank: Rank::Minor },
+                    window,
+                    cx,
+                );
+            }))
+            .into_any_element(),
+        ];
+        if let Some(plugin_id) = plugin {
+            items.push(
+                Button::new(
+                    "more-plugin-settings",
+                    tr!("打开插件设置", "開啟外掛設定", "Plugin settings"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.more = None;
+                    this.open_plugins_at(plugin_id.clone(), true, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+        if relaunch {
+            items.push(
+                Button::new(
+                    "more-relaunch-solen",
+                    tr!("重新打开 Solen", "重新開啟 Solen", "Reopen Solen"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run(id, Act::RelaunchForDiskAccess, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+        div()
+            .relative()
+            .child(
+                Button::new("more", tr!("更多 ▾", "更多 ▾", "More ▾"), Kind::Text).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.run(id, toggle.clone(), window, cx)
+                    }),
+                ),
+            )
+            .when(open, |more| {
+                more.child(
+                    div()
+                        .id("more-actions")
+                        .occlude()
+                        .absolute()
+                        .right_0()
+                        .bottom(px(44.))
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .rounded(px(CONTAINER_RADIUS))
+                        .bg(theme::bg())
+                        .border_1()
+                        .border_color(theme::outline())
+                        .children(items),
                 )
             })
             .into_any_element()

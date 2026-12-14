@@ -219,10 +219,10 @@ impl Row {
         signals::push(&mut self.signals, Some(at), level, message);
     }
 
-    /// 定下的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
-    /// 正要继续。任务的状态仍是失败。
+    /// 失败或暂停的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，
+    /// 或登录好了正要继续。任务的状态仍是失败或暂停。
     pub fn logging_in(&self) -> bool {
-        self.task.spec.pending().is_none() && self.preparation.is_some()
+        matches!(self.task.status, Status::Paused | Status::Failed(_)) && self.preparation.is_some()
     }
 
     /// 等用户处理：停下等用户、失败、放弃没做完。

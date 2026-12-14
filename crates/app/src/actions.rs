@@ -215,11 +215,16 @@ fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, head
         | Kind::Web(_) => Instead::Nothing,
     };
     let mut plan = stopped_plan(failure, live, task.write_only, headers, instead);
-    let login = failure == Some(FailureKind::WebLogin)
-        && situation.pages
-        && matches!(task.spec.kind, Kind::Web(_));
+    let login = situation.pages
+        && ((failure == Some(FailureKind::WebLogin) && matches!(task.spec.kind, Kind::Web(_)))
+            || (failure == Some(FailureKind::WebCookiesDenied)
+                && matches!(task.spec.kind, Kind::Web(_) | Kind::Pending(_))));
     if login {
-        plan.actions.insert(0, Action::OpenPage);
+        if failure == Some(FailureKind::WebLogin) {
+            plan.actions.insert(0, Action::OpenPage);
+        } else if !plan.actions.contains(&Action::OpenPage) {
+            plan.actions.push(Action::OpenPage);
+        }
     }
     let install_plugin = failure == Some(FailureKind::Plugin)
         && situation.plugin_installable
@@ -581,6 +586,10 @@ mod tests {
         assert_eq!(
             of(&failed(FailureKind::Network), false, false),
             [Resume, EditHeaders, Discard]
+        );
+        assert_eq!(
+            of(&failed(FailureKind::WebCookiesDenied), false, false),
+            [Resume, EditHeaders, OpenPage, Discard]
         );
 
         let web_failed = task(

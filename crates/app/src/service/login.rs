@@ -197,12 +197,22 @@ impl Shared {
         let applied = self.apply_unsaved(&tx)?;
         let task = self.stopped(&tx, id)?;
         let failure = match (&task.spec.kind, &task.status) {
-            (Kind::Web(_), Status::Failed(failure)) if failure.kind == FailureKind::WebLogin => {
+            (Kind::Web(_), Status::Failed(failure))
+                if matches!(
+                    failure.kind,
+                    FailureKind::WebLogin | FailureKind::WebCookiesDenied
+                ) =>
+            {
+                failure.clone()
+            }
+            (Kind::Pending(_), Status::Failed(failure))
+                if failure.kind == FailureKind::WebCookiesDenied =>
+            {
                 failure.clone()
             }
             _ => {
                 return Err(Error::InvalidInput(format!(
-                    "{id}不是因网站要求登录而失败的网页视频任务"
+                    "{id}不是因网站要求登录或浏览器登录信息被拒而失败的网页视频任务"
                 )));
             }
         };

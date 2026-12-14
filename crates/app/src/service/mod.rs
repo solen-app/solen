@@ -2670,7 +2670,7 @@ impl Shared {
             _ => live && task.total.is_none(),
         };
         let offered = lock(&self.offers).contains_key(&task.id);
-        let logging_in = task.spec.pending().is_none()
+        let logging_in = matches!(task.status, Status::Paused | Status::Failed(_))
             && matches!(
                 lock(&self.running)
                     .get(&task.id)

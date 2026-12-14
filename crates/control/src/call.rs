@@ -65,6 +65,7 @@ pub enum Call {
     ExportDiagnostics(ExportDiagnostics),
     Info,
     Quit(Quit),
+    DiskAccessGuide(DiskAccessGuide),
 }
 
 impl Call {
@@ -121,6 +122,7 @@ impl Call {
             "diagnostics.export" => Call::ExportDiagnostics(read(params)?),
             "app.info" => read::<Nothing>(params).map(|_| Call::Info)?,
             "app.quit" => Call::Quit(read(params)?),
+            "app.diskAccessGuide" => Call::DiskAccessGuide(read(params)?),
             method => return Err(Fault::unknown_method(method)),
         })
     }
@@ -723,4 +725,25 @@ pub enum BatchAction {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportDiagnostics {
     pub path: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskAccessGuide {
+    #[serde(default)]
+    pub action: DiskAccessGuideOp,
+    pub task_id: Option<i64>,
+    pub open_system_settings: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskAccessGuideOp {
+    #[default]
+    Status,
+    Open,
+    Close,
+    Recheck,
+    SwitchToLogin,
+    Relaunch,
 }

@@ -478,6 +478,14 @@ pub const INSTALLED_BEFORE_RESTART: bool = cfg!(target_os = "macos");
 pub struct Restart(Command);
 
 impl Restart {
+    /// 构造「等本进程退出后重新打开当前应用」的重启指令（供 macOS 授权生效等需重开应用的场景）。
+    ///
+    /// macOS 下在 `.app` 包内运行时由 `open` 拉起当前 `.app`（使新进程获得最新 TCC 授权）；
+    /// 非 `.app` 裸二进制开发态则拉起当前可执行文件，并沿用 `control_port`（若有）。
+    pub fn relaunch_current(control_port: Option<u16>) -> Result<Restart, Error> {
+        platform::relaunch_current(control_port)
+    }
+
     /// 起等待的进程（独立于本进程，本进程退出后照样运行）：等本进程退出后打开新版本（Windows 先装）。只在为重启而退出、
     /// 且退出已不可撤回时调用（Windows 上不在注销、关机等别的退出里装：安装可能被系统中途结束）；起不来时报
     /// [`Error::Update`]。
@@ -715,6 +723,48 @@ mod platform {
             .arg(super::failure_file(dir));
         Ok(Restart(command))
     }
+
+    pub(super) fn relaunch_current(control_port: Option<u16>) -> Result<Restart, Error> {
+        let mut command = Command::new("/bin/sh");
+        if let Some(bundle) = bundle() {
+            if let Some(port) = control_port {
+                command
+                    .arg("-c")
+                    .arg("/usr/bin/caffeinate -w \"$1\"; /usr/bin/open -n \"$2\" --args --control-port \"$3\"")
+                    .arg("solen-relaunch")
+                    .arg(std::process::id().to_string())
+                    .arg(bundle)
+                    .arg(port.to_string());
+            } else {
+                command
+                    .arg("-c")
+                    .arg("/usr/bin/caffeinate -w \"$1\"; /usr/bin/open -n \"$2\"")
+                    .arg("solen-relaunch")
+                    .arg(std::process::id().to_string())
+                    .arg(bundle);
+            }
+            return Ok(Restart(command));
+        }
+        let exe = std::env::current_exe()
+            .map_err(|error| Error::Update(format!("找不到当前程序的位置：{error}")))?;
+        if let Some(port) = control_port {
+            command
+                .arg("-c")
+                .arg("/usr/bin/caffeinate -w \"$1\"; exec \"$2\" --control-port \"$3\"")
+                .arg("solen-relaunch")
+                .arg(std::process::id().to_string())
+                .arg(exe)
+                .arg(port.to_string());
+        } else {
+            command
+                .arg("-c")
+                .arg("/usr/bin/caffeinate -w \"$1\"; exec \"$2\"")
+                .arg("solen-relaunch")
+                .arg(std::process::id().to_string())
+                .arg(exe);
+        }
+        Ok(Restart(command))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -776,6 +826,10 @@ mod platform {
             .creation_flags(DETACHED);
         Ok(Restart(command))
     }
+
+    pub(super) fn relaunch_current(_control_port: Option<u16>) -> Result<Restart, Error> {
+        Err(Error::Update("此平台无需自动重开当前应用".to_owned()))
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -797,6 +851,10 @@ mod platform {
         Err(Error::Update(
             "此平台不支持自动更新，请到下载页下载新版本".to_owned(),
         ))
+    }
+
+    pub(super) fn relaunch_current(_control_port: Option<u16>) -> Result<Restart, Error> {
+        Err(Error::Update("此平台无需自动重开当前应用".to_owned()))
     }
 }
 

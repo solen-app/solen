@@ -321,6 +321,7 @@ fn main() {
                     let update_dir = data_dir.update();
                     let control_file = data_dir.control();
                     let bridge_file = data_dir.browser_bridge();
+                    let relaunch_retry_file = data_dir.relaunch_retry();
                     let data_dir_root = data_dir.root.clone();
                     let portable = data_dir.portable;
                     let migration_notice = data_dir.notice.clone();
@@ -335,6 +336,12 @@ fn main() {
                             cx,
                         )
                     });
+                    disk_access::DiskAccessGuide::install(
+                        tasks.clone(),
+                        relaunch_retry_file,
+                        control_port,
+                        cx,
+                    );
                     main_window::install(tasks.clone(), pages, updates, cx);
                     Control::install(tasks.clone(), control_file, control_port, portable, cx);
                     native_messaging::BrowserBridge::install(
@@ -371,6 +378,7 @@ fn main() {
                     main_window::show(link, cx)
                         .expect("任务状态刚装上")
                         .expect("开不了窗口");
+                    disk_access::DiskAccessGuide::consume_relaunch_retry(cx);
                 }
                 Err(failure) => {
                     cx.set_quit_mode(QuitMode::LastWindowClosed);

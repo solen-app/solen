@@ -102,6 +102,9 @@ pub enum Message {
     ChecksumMismatch(solen_app::ChecksumAlgorithm),
     SourceReplaced,
     SourceUnconfirmed(String),
+    OpenedDiskAccessSettings,
+    DiskAccessRecheckDenied,
+    DiskAccessAutoRetried,
     NewSession(u32),
     Seeding,
     SeedSave(String),
@@ -370,6 +373,24 @@ impl Message {
                 "無法確認是同一個檔案：{reason}",
                 "Cannot confirm same file · {reason}"
             ),
+            Self::OpenedDiskAccessSettings => tr!(
+                "已打开系统设置 · 完全磁盘访问权限",
+                "已開啟系統設定 · 完整磁碟存取權",
+                "Opened System Settings · Full Disk Access"
+            )
+            .to_owned(),
+            Self::DiskAccessRecheckDenied => tr!(
+                "重新检查 · 仍被拒绝",
+                "重新檢查 · 仍被拒絕",
+                "Rechecked · Still denied"
+            )
+            .to_owned(),
+            Self::DiskAccessAutoRetried => tr!(
+                "重新打开后自动重新检查",
+                "重新開啟後自動重新檢查",
+                "Automatically rechecked after reopening"
+            )
+            .to_owned(),
             Self::NewSession(session) => tr_format!(
                 "与来源衔接中断，开始会话 {session}",
                 "與來源銜接中斷，開始工作階段 {session}",

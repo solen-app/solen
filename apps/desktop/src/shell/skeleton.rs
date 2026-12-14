@@ -27,7 +27,7 @@ use crate::stage::{
 use crate::tasks::{Row, resume_label};
 use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward, ring};
-use crate::{disk_access, format, theme};
+use crate::{format, theme};
 
 /// 列表一栏右边到舞台的内容的间距、舞台的内容离窗口右边多远；单栏时离窗口左右两边多远。
 const STAGE_GAP: f32 = 44.;
@@ -889,14 +889,9 @@ impl Shell {
             )
     }
 
-    /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮，与插件相关的失败另给打开插件页的入口。
+    /// 失败的原因与怎么办；与插件相关的失败另给打开插件页的入口。
     fn trouble_section(&self, trouble: Trouble, cx: &Context<Self>) -> Div {
         let mut extras: Vec<AnyElement> = Vec::new();
-        if trouble.cookies
-            && let Some(button) = disk_access::button()
-        {
-            extras.push(button.into_any_element());
-        }
         if let Some((plugin_id, settings)) = trouble.plugin {
             let label = if settings {
                 tr!("打开插件设置", "開啟外掛設定", "Plugin settings")
@@ -930,6 +925,15 @@ impl Shell {
                     .text_color(theme::ink_2())
                     .child(trouble.advice),
             )
+            .when_some(trouble.warning, |section, warning| {
+                section.child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(theme::warn())
+                        .child(warning),
+                )
+            })
             .when(!extras.is_empty(), |section| {
                 section.child(
                     div()

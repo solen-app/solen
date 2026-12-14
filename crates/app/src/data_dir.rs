@@ -94,6 +94,78 @@ impl DataDir {
     pub fn browser_bridge(&self) -> PathBuf {
         self.root.join("browser-bridge.json")
     }
+
+    /// 重开应用后自动重试一次读取权限失败任务的标记文件（`<root>/relaunch-retry.json`，启动消费后立即删除）。
+    pub fn relaunch_retry(&self) -> PathBuf {
+        self.root.join("relaunch-retry.json")
+    }
+}
+
+/// 持久化重开应用后待自动重试一次的任务编号（原子替换，仅当前用户可读写）。
+pub fn write_relaunch_retry(path: &Path, task_id: crate::TaskId) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("无法创建数据目录：{error}"))?;
+    }
+    let body = serde_json::json!({
+        "task_id": task_id.0,
+        "reason": "full-disk-access",
+    })
+    .to_string();
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let write_result = (|| -> io::Result<()> {
+        let mut options = File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        use std::io::Write as _;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _cleaned = fs::remove_file(&tmp);
+        return Err(format!("无法写入重启重试标记：{error}"));
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _cleaned = fs::remove_file(&tmp);
+        return Err(format!("无法保存重启重试标记：{error}"));
+    }
+    Ok(())
+}
+
+/// 删除未消费的重启重试标记文件；文件不存在视为成功。
+pub fn clear_relaunch_retry(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("无法清理重启重试标记：{error}")),
+    }
+}
+
+/// 启动时一次性读取并立即删除重启重试标记；文件不存在返回 `Ok(None)`。
+/// 无论内容是否有效都会先删除文件，避免损坏文件在后续启动中重复触发。
+pub fn take_relaunch_retry(path: &Path) -> Result<Option<crate::TaskId>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            let _cleaned = fs::remove_file(path);
+            return Err(format!("无法读取重启重试标记：{error}"));
+        }
+    };
+    let _cleaned = fs::remove_file(path);
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|error| format!("重启重试标记格式无效：{error}"))?;
+    let id = value
+        .get("task_id")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| "重启重试标记缺少有效任务编号".to_owned())?;
+    Ok(Some(crate::TaskId(id)))
 }
 
 /// 非 Windows 平台：沿用系统应用数据目录下的 `solen`，首次启动迁移同级旧版 `hs-dlx` 数据。
@@ -309,6 +381,7 @@ fn migrate_directory(
                 | "tasks.sqlite.instance"
                 | "control.json"
                 | "browser-bridge.json"
+                | "relaunch-retry.json"
                 | MIGRATING_LOCK
         ) {
             continue;
@@ -370,6 +443,7 @@ fn migrate_directory(
         "tasks.sqlite.instance",
         "control.json",
         "browser-bridge.json",
+        "relaunch-retry.json",
         MIGRATING_LOCK,
     ] {
         let path = src.join(ignored);
@@ -518,6 +592,31 @@ mod tests {
         assert_eq!(resolved.webview(), base.join("solen/webview"));
         assert!(resolve_unix(None).is_none());
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn relaunch_retry_round_trips_and_consumes_once() {
+        let dir = temp_dir("relaunch-retry");
+        let path = DataDir {
+            root: dir.clone(),
+            portable: false,
+            notice: None,
+        }
+        .relaunch_retry();
+        assert_eq!(take_relaunch_retry(&path), Ok(None));
+        write_relaunch_retry(&path, crate::TaskId(42)).unwrap();
+        assert_eq!(take_relaunch_retry(&path), Ok(Some(crate::TaskId(42))));
+        // 二次读取为空，防止重启循环
+        assert_eq!(take_relaunch_retry(&path), Ok(None));
+        // 损坏文件读取报错的同时立即清理，避免卡死下次启动
+        fs::write(&path, b"{not-json").unwrap();
+        assert!(take_relaunch_retry(&path).is_err());
+        assert!(!path.exists());
+        // 取消重启时主动清理
+        write_relaunch_retry(&path, crate::TaskId(7)).unwrap();
+        clear_relaunch_retry(&path).unwrap();
+        assert_eq!(take_relaunch_retry(&path), Ok(None));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

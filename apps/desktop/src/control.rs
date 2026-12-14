@@ -7,17 +7,25 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 use solen_app::Handle;
-use solen_control::{Host, Options, Quitting, Server};
+use solen_control::{
+    DiskAccessGuideAction, DiskAccessGuideStatus, Host, Options, Quitting, Server,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::tasks::{Departure, Quit, Tasks};
 
 /// 外部程序要退出应用：有任务在运行时也退出，与答复的一端。
 type QuitRequest = (bool, oneshot::Sender<Quitting>);
+/// 外部程序查询或驱动 macOS 权限引导悬浮窗的请求。
+type GuideRequest = (
+    DiskAccessGuideAction,
+    oneshot::Sender<Result<DiskAccessGuideStatus, String>>,
+);
 
-/// 把退出的请求交给界面线程，并向诊断包导出提供宿主运行信息。
+/// 把退出的请求与权限引导请求交给界面线程，并向诊断包导出提供宿主运行信息。
 struct Exit {
     quit: mpsc::UnboundedSender<QuitRequest>,
+    guide: mpsc::UnboundedSender<GuideRequest>,
     portable: bool,
 }
 
@@ -26,6 +34,15 @@ impl Host for Exit {
         let (reply, receiver) = oneshot::channel();
         // 应用已在退出、没人收时答复的一端随之释放，请求方得到错误
         let _leaving = self.quit.send((force, reply));
+        receiver
+    }
+
+    fn disk_access_guide(
+        &self,
+        action: DiskAccessGuideAction,
+    ) -> oneshot::Receiver<Result<DiskAccessGuideStatus, String>> {
+        let (reply, receiver) = oneshot::channel();
+        let _leaving = self.guide.send((action, reply));
         receiver
     }
 
@@ -58,6 +75,7 @@ pub struct Control {
     connected: usize,
     _connected: Task<()>,
     _quitting: Task<()>,
+    _guiding: Task<()>,
     _closing: Subscription,
 }
 
@@ -77,6 +95,7 @@ impl Control {
     ) {
         let control = cx.new(|cx| {
             let (sender, mut requests) = mpsc::unbounded_channel::<QuitRequest>();
+            let (guide_tx, mut guide_rx) = mpsc::unbounded_channel::<GuideRequest>();
             let quitting = cx.spawn(async move |this, cx| {
                 while let Some((force, reply)) = requests.recv().await {
                     let asked = this.update(cx, |this: &mut Control, cx| {
@@ -84,6 +103,18 @@ impl Control {
                             .update(cx, |tasks, cx| quit(tasks, force, reply, cx))
                     });
                     if asked.is_err() {
+                        break;
+                    }
+                }
+            });
+            let guiding = cx.spawn(async move |this, cx| {
+                while let Some((action, reply)) = guide_rx.recv().await {
+                    let alive = this.update(cx, |_, cx| {
+                        let outcome =
+                            crate::disk_access::DiskAccessGuide::handle_control(action, cx);
+                        let _gone = reply.send(outcome);
+                    });
+                    if alive.is_err() {
                         break;
                     }
                 }
@@ -97,6 +128,7 @@ impl Control {
                 tasks,
                 host: Arc::new(Exit {
                     quit: sender,
+                    guide: guide_tx,
                     portable,
                 }),
                 file,
@@ -105,6 +137,7 @@ impl Control {
                 connected: 0,
                 _connected: Task::ready(()),
                 _quitting: quitting,
+                _guiding: guiding,
                 _closing: closing,
             }
         });
