@@ -56,7 +56,10 @@ impl Shell {
     pub(super) fn key_context(&self) -> &'static str {
         if self.question.is_some() {
             LEAVING
-        } else if self.overlay.is_some() || self.popover.is_some() || self.editing_headers.is_some()
+        } else if self.overlay.is_some()
+            || self.popover.is_some()
+            || self.editing_headers.is_some()
+            || self.has_open_batch_popup()
         {
             SHELL
         } else {

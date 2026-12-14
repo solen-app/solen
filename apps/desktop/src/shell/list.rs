@@ -380,8 +380,11 @@ impl TaskList {
         self.select_with_origin(SelectedItem::Batch(id), None, by, cx);
     }
 
-    /// 从批次舞台下钻进入子任务 `id` 的舞台（保留 `from_batch` 供左上 `‹ 批次名` 返回）。
+    /// 从批次舞台下钻进入子任务 `id` 的舞台（保留 `from_batch` 供左上 `‹ 批次名` 返回；已删除的任务忽略）。
     pub fn drill_into_task(&mut self, id: TaskId, batch_id: BatchId, cx: &mut Context<Self>) {
+        if self.tasks.read(cx).row(id).is_none() {
+            return;
+        }
         self.select_with_origin(SelectedItem::Task(id), Some(batch_id), By::Click, cx);
     }
 
@@ -567,7 +570,7 @@ impl TaskList {
     fn sync(&mut self, cx: &mut Context<Self>) {
         let (entries, spinning_needed, keep_folded_task) = {
             let tasks = self.tasks.read(cx);
-            let q = self.search.trim().to_ascii_lowercase();
+            let q = self.search.trim().to_lowercase();
             let entries = arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q);
             let preparing = tasks
                 .rows()
@@ -1078,10 +1081,10 @@ fn matches_search(row: &Row, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    row.task.spec.title.to_ascii_lowercase().contains(query)
-        || row.file_name.to_ascii_lowercase().contains(query)
+    row.task.spec.title.to_lowercase().contains(query)
+        || row.file_name.to_lowercase().contains(query)
         || format::task_source(&row.task.spec)
-            .to_ascii_lowercase()
+            .to_lowercase()
             .contains(query)
 }
 
@@ -1605,20 +1608,36 @@ fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
                 },
             }
         }
-        Group::Queued => BatchLook {
-            mark: Mark::Batch(progress, theme::ink_3()),
-            detail: tr_format!(
+        Group::Queued => {
+            let need = waiting_cnt + failed_cnt;
+            let base = tr_format!(
                 "{done} / {total} 完成 · {queued} 排队中",
                 "{done} / {total} 完成 · {queued} 排隊中",
                 "{done} / {total} done · {queued} queued"
-            ),
-            warn_tail: None,
-            right: Right::Text {
-                main: tr!("排队中", "排隊中", "Queued").to_owned(),
-                sub: None,
-                color: theme::ink_2(),
-            },
-        },
+            );
+            let (detail, warn_tail) = if need > 0 {
+                (
+                    format!("{base} · "),
+                    Some(tr_format!(
+                        "{need} 个等你",
+                        "{need} 個等你",
+                        "{need} waiting"
+                    )),
+                )
+            } else {
+                (base, None)
+            };
+            BatchLook {
+                mark: Mark::Batch(progress, theme::ink_3()),
+                detail,
+                warn_tail,
+                right: Right::Text {
+                    main: tr!("排队中", "排隊中", "Queued").to_owned(),
+                    sub: None,
+                    color: theme::ink_2(),
+                },
+            }
+        }
         Group::Paused => {
             let need = waiting_cnt + failed_cnt;
             let base = tr_format!(

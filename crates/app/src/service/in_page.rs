@@ -237,6 +237,47 @@ impl Shared {
         Ok(())
     }
 
+    /// 内置网页因名额空闲让位（`Stop::Lapsed`）被关闭前，将非空会话 Cookie 合并写回任务请求头，防止重启网页会话丢失已输一半的会话状态。
+    pub(super) fn stash_yielded_page_cookies(&self, flow: &Flow, cookies: &[Cookie]) {
+        let mut store = lock(&self.store);
+        if self.live(flow).is_err() {
+            return;
+        }
+        let id = flow.id;
+        let updated = self.write_in(&mut store, |tx| {
+            let Some(mut task) = store::get(tx, id)? else {
+                return Ok(None);
+            };
+            if crate::intake::torrent_source(&task.spec.url)
+                || matches!(
+                    task.spec.kind,
+                    crate::Kind::Torrent(_) | crate::Kind::Cloud(_)
+                )
+            {
+                return Ok(None);
+            }
+            let base_headers = self.effective_headers(id, &task.spec.headers);
+            let merged = crate::page::merge_cookies(&base_headers, cookies);
+            if merged == base_headers {
+                return Ok(None);
+            }
+            if matches!(task.spec.kind, crate::Kind::Web(_))
+                && super::web_task::check_headers(&merged).is_err()
+            {
+                return Ok(None);
+            }
+            let stored = self.persist_headers_respecting_ephemeral(tx, id, merged)?;
+            let emit = stored != task.spec.headers;
+            task.spec.headers = stored;
+            Ok(emit.then_some(task))
+        });
+        if let Ok(Some(task)) = updated {
+            self.events.send(Event::Changed {
+                task: Box::new(task),
+            });
+        }
+    }
+
     /// 这一轮不再用网页：让出位子，步骤记为 `step`（[`Step::Page`] 只在占着名额时报）。
     pub(super) fn leave_page(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
         let _store = lock(&self.store);
@@ -389,8 +430,18 @@ impl Shared {
 }
 
 impl Watch<'_> {
-    /// 看着网页，直到离开它（见 [`Left`]）或这一轮没走成。停下等用户期间若后面有任务排队等网页名额，关闭当前网页并
-    /// 以 [`Stop::Lapsed`] 让出名额，原任务状态保持 `Waiting` 以便稍后直接继续。
+    async fn yield_with_stashed_cookies(&mut self) -> Stop {
+        if let Ok(cookies) =
+            within_cookie_timeout(self.session.page.cookies(&self.task.spec.url)).await
+            && !cookies.is_empty()
+        {
+            self.shared.stash_yielded_page_cookies(self.flow, &cookies);
+        }
+        Stop::Lapsed
+    }
+
+    /// 看着网页，直到离开它（见 [`Left`]）或这一轮没走成。停下等用户期间若后面有任务排队等网页名额，暂存当前非空会话 Cookie、
+    /// 关闭当前网页并以 [`Stop::Lapsed`] 让出名额，原任务状态保持 `Waiting` 以便稍后直接继续。
     async fn run(mut self) -> Result<Left, Stop> {
         let mut pages_changed = self.shared.pages.subscribe();
         if self.browsing {
@@ -399,7 +450,7 @@ impl Watch<'_> {
         loop {
             pages_changed.borrow_and_update();
             if self.asking.is_some() && self.shared.pages.should_yield(self.order) {
-                return Err(Stop::Lapsed);
+                return Err(self.yield_with_stashed_cookies().await);
             }
             let now = Instant::now();
             if !self.browsing
@@ -414,7 +465,7 @@ impl Watch<'_> {
             if self.asking.is_none() {
                 self.shared.step(self.flow, self.step());
             } else if self.shared.pages.should_yield(self.order) {
-                return Err(Stop::Lapsed);
+                return Err(self.yield_with_stashed_cookies().await);
             }
             // 已过的时限在上面看过了，要等别的事才会变
             let wake = [self.decide_by, self.play_by, self.adopt_at]

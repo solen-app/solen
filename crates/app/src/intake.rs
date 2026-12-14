@@ -104,8 +104,10 @@ pub fn split_paths(
             .map(str::to_ascii_lowercase);
         match ext.as_deref() {
             Some("txt") => {
-                let content = std::fs::read_to_string(path).map_err(|err| {
-                    Error::InvalidInput(format!("无法读取文本文件 {}：{err}", path.display()))
+                let content = std::fs::read_to_string(path).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Read,
+                    path: path.clone(),
+                    cause,
                 })?;
                 let text_lines: Vec<&str> = content
                     .lines()

@@ -171,11 +171,13 @@ impl BatchStageState {
         );
         let initial_tpl = batch.preferences.naming_template.clone();
         let naming_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(tr!(
-                "如 {序号} {标题}（留空保持原名）",
-                "如 {序号} {标题}（留空保持原名）",
-                "e.g. {index} {title} (blank keeps original)"
-            ));
+            let mut state = crate::i18n::input(window, cx, || {
+                tr!(
+                    "如 {序号} {标题}（留空保持原名）",
+                    "如 {序號} {標題}（留空保持原名）",
+                    "e.g. {index} {title} (blank keeps original)"
+                )
+            });
             if !initial_tpl.is_empty() {
                 state.set_value(initial_tpl.clone(), window, cx);
             }
@@ -243,36 +245,131 @@ impl Shell {
             self.batch_stage = Some(BatchStageState::new(&batch, window, cx));
         }
         if let Some(st) = &mut self.batch_stage {
-            if batch.phase == BatchPhase::Previewing
-                && st.naming_synced != batch.preferences.naming_template
-                && !st.naming_input.read(cx).focus_handle(cx).is_focused(window)
-            {
-                let next_tpl = batch.preferences.naming_template.clone();
-                st.naming_synced.clone_from(&next_tpl);
-                st.naming_input
-                    .update(cx, |input, cx| input.set_value(next_tpl, window, cx));
+            if batch.phase == BatchPhase::Previewing {
+                if st.naming_synced != batch.preferences.naming_template
+                    && !st.naming_input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    let next_tpl = batch.preferences.naming_template.clone();
+                    st.naming_synced.clone_from(&next_tpl);
+                    st.naming_input
+                        .update(cx, |input, cx| input.set_value(next_tpl, window, cx));
+                }
+                let tab_cnt = match st.preview_tab {
+                    PreviewTab::All => batch.items.len(),
+                    PreviewTab::Ready => batch
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.probe_state, BatchProbeState::Ready))
+                        .count(),
+                    PreviewTab::Probing => batch
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.probe_state, BatchProbeState::Probing))
+                        .count(),
+                    PreviewTab::NeedsAttention => batch
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.probe_state, BatchProbeState::NeedsAttention { .. }))
+                        .count(),
+                    PreviewTab::Merged => batch
+                        .items
+                        .iter()
+                        .filter(|i| i.merged_lines.len() > 1)
+                        .count(),
+                    PreviewTab::Existing => batch
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.duplicate, BatchDuplicate::ExistingTask { .. }))
+                        .count(),
+                    PreviewTab::Suspected => batch
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.duplicate, BatchDuplicate::Suspected { .. }))
+                        .count(),
+                    PreviewTab::Unusable => batch
+                        .items
+                        .iter()
+                        .filter(|i| matches!(i.probe_state, BatchProbeState::Unusable { .. }))
+                        .count(),
+                };
+                if st.preview_tab != PreviewTab::All && tab_cnt == 0 {
+                    st.preview_tab = PreviewTab::All;
+                }
+                let vis_len = filtered_preview_indices(&batch, st, cx).len();
+                st.focused_index = if vis_len == 0 {
+                    0
+                } else {
+                    st.focused_index.min(vis_len - 1)
+                };
             }
-            if batch.phase == BatchPhase::Active && !st.auto_switched_failed_tab {
+            if batch.phase == BatchPhase::Active {
                 let tasks = self.tasks.read(cx);
                 let members: Vec<&Row> = tasks
                     .rows()
                     .iter()
                     .filter(|r| r.task.batch_id == Some(batch_id))
                     .collect();
-                let only_failed_left = !members.is_empty()
-                    && batch_group(&batch, &members) == Group::Waiting
-                    && members
-                        .iter()
-                        .any(|r| matches!(r.task.status, Status::Failed(_)))
-                    && !members
-                        .iter()
-                        .any(|r| matches!(r.task.status, Status::Waiting(_)));
-                if only_failed_left {
-                    st.active_tab = ActiveTab::Failed;
-                    st.auto_switched_failed_tab = true;
+                if !st.auto_switched_failed_tab {
+                    let only_failed_left = !members.is_empty()
+                        && batch_group(&batch, &members) == Group::Waiting
+                        && members
+                            .iter()
+                            .any(|r| matches!(r.task.status, Status::Failed(_)))
+                        && !members
+                            .iter()
+                            .any(|r| matches!(r.task.status, Status::Waiting(_)));
+                    if only_failed_left {
+                        st.active_tab = ActiveTab::Failed;
+                        st.auto_switched_failed_tab = true;
+                    }
+                }
+                if st.active_tab != ActiveTab::All {
+                    let tab_cnt = match st.active_tab {
+                        ActiveTab::All => members.len(),
+                        ActiveTab::Waiting => members
+                            .iter()
+                            .filter(|r| {
+                                matches!(
+                                    r.task.status,
+                                    Status::Waiting(_) | Status::DiscardUnfinished
+                                )
+                            })
+                            .count(),
+                        ActiveTab::Running => members
+                            .iter()
+                            .filter(|r| {
+                                matches!(r.task.status, Status::Running | Status::Preparing)
+                            })
+                            .count(),
+                        ActiveTab::Queued => members
+                            .iter()
+                            .filter(|r| r.task.status == Status::Queued)
+                            .count(),
+                        ActiveTab::Done => members
+                            .iter()
+                            .filter(|r| r.task.status == Status::Done)
+                            .count(),
+                        ActiveTab::Failed => members
+                            .iter()
+                            .filter(|r| matches!(r.task.status, Status::Failed(_)))
+                            .count(),
+                    };
+                    if tab_cnt == 0 {
+                        st.active_tab = ActiveTab::All;
+                    }
                 }
             }
         }
+    }
+
+    /// 批次舞台当前是否正打开了二级弹出浮层、行内标题编辑或放弃确认（打开时键盘上下文收紧为 `SHELL`，阻断 Enter/Space/方向键穿透）。
+    pub(super) fn has_open_batch_popup(&self) -> bool {
+        self.batch_stage.as_ref().is_some_and(|st| {
+            st.override_editor.is_some()
+                || st.dropdown.is_some()
+                || st.editing_title.is_some()
+                || st.confirm_discard
+        })
     }
 
     /// 批次舞台是否有打开的二级弹出层或行内编辑，按 Esc 时优先收起（返回 true 表示已消费 Esc）。
@@ -312,6 +409,21 @@ impl Shell {
         if !st.search_input.read(cx).value().is_empty() {
             st.search_input
                 .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            cx.notify();
+            return true;
+        }
+        if st.active_search_open {
+            st.active_search_open = false;
+            cx.notify();
+            return true;
+        }
+        if st.narrow_filter_open {
+            st.narrow_filter_open = false;
+            cx.notify();
+            return true;
+        }
+        if st.narrow_prefs_open {
+            st.narrow_prefs_open = false;
             cx.notify();
             return true;
         }
@@ -585,10 +697,25 @@ impl Shell {
                 {
                     this.commit_naming_template_if_dirty(batch_id, cx);
                     let folder = paths.swap_remove(0);
+                    let default_folder = this.tasks.read(cx).folder().clone();
+                    let is_default = match (
+                        std::path::absolute(&folder),
+                        std::path::absolute(&default_folder),
+                    ) {
+                        (Ok(a), Ok(b)) => {
+                            if cfg!(any(target_os = "macos", windows)) {
+                                a.to_string_lossy().to_lowercase()
+                                    == b.to_string_lossy().to_lowercase()
+                            } else {
+                                a == b
+                            }
+                        }
+                        _ => folder == default_folder,
+                    };
                     let next_prefs = this.tasks.read(cx).batch(batch_id).map(|b| {
                         let mut p = b.preferences.clone();
                         p.folder = folder;
-                        p.auto_categorize = false;
+                        p.auto_categorize = is_default;
                         p
                     });
                     if let Some(prefs) = next_prefs {
@@ -628,11 +755,13 @@ impl Shell {
             return;
         }
         let input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(tr!(
-                "留空跟随批量命名规则",
-                "留空跟隨批次命名規則",
-                "Blank uses batch naming rule"
-            ));
+            let mut state = crate::i18n::input(window, cx, || {
+                tr!(
+                    "留空跟随批量命名规则",
+                    "留空跟隨批次命名規則",
+                    "Blank uses batch naming rule"
+                )
+            });
             if !current_custom.is_empty() {
                 state.set_value(current_custom, window, cx);
             }
@@ -1461,8 +1590,9 @@ impl Shell {
                             .border_color(theme::alpha(theme::ink(), 0.06))
                             .when(focused, |r| r.bg(theme::wash()))
                             .hover(|s| s.bg(theme::wash()))
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let _ = shell_focus.update(cx, |this, cx| {
+                                    this.stage_focus.focus(window, cx);
                                     if let Some(s) = &mut this.batch_stage {
                                         s.focused_index = vis_i;
                                     }
@@ -1485,9 +1615,10 @@ impl Shell {
                                     .w(px(18.))
                                     .flex_none()
                                     .when(can_check, |c| {
-                                        c.cursor_pointer().on_click(move |_, _, cx| {
+                                        c.cursor_pointer().on_click(move |_, window, cx| {
                                             cx.stop_propagation();
                                             let _ = shell_check.update(cx, |this, cx| {
+                                                this.stage_focus.focus(window, cx);
                                                 if let Some(s) = &mut this.batch_stage {
                                                     s.focused_index = vis_i;
                                                 }
@@ -2954,7 +3085,7 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Div {
         let batch_id = batch.id;
-        let query = st.search_input.read(cx).value().trim().to_ascii_lowercase();
+        let query = st.search_input.read(cx).value().trim().to_lowercase();
         let tasks = self.tasks.read(cx);
 
         let mut filtered: Vec<&Row> = members
@@ -2978,10 +3109,10 @@ impl Shell {
                 };
                 tab_ok
                     && (query.is_empty()
-                        || row.task.spec.title.to_ascii_lowercase().contains(&query)
-                        || row.file_name.to_ascii_lowercase().contains(&query)
+                        || row.task.spec.title.to_lowercase().contains(&query)
+                        || row.file_name.to_lowercase().contains(&query)
                         || format::source(&row.task.spec.url)
-                            .to_ascii_lowercase()
+                            .to_lowercase()
                             .contains(&query))
             })
             .collect();
@@ -3033,7 +3164,45 @@ impl Shell {
                         f_txt.reason
                     )
                 };
-                let action = if kind.headers_likely_missing() {
+                let action = if kind == FailureKind::Plugin {
+                    let mut plugin_ids: Vec<&str> = Vec::new();
+                    for r in &bucket {
+                        if let Some(web) = r.task.spec.web()
+                            && !plugin_ids.contains(&web.plugin.as_str())
+                        {
+                            plugin_ids.push(web.plugin.as_str());
+                        }
+                    }
+                    let label = if plugin_ids.len() == 1 {
+                        let pid = plugin_ids[0];
+                        let found = tasks
+                            .service()
+                            .plugins()
+                            .into_iter()
+                            .find(|info| info.id == pid);
+                        match found {
+                            Some(info) => tr_format!(
+                                "重装 {} 并重试",
+                                "重裝 {} 並重試",
+                                "Reinstall {} & retry",
+                                crate::i18n::plugin(&info.name, &info.name_i18n)
+                            ),
+                            None => tr_format!(
+                                "安装 {pid} 并重试",
+                                "安裝 {pid} 並重試",
+                                "Install {pid} & retry"
+                            ),
+                        }
+                    } else {
+                        tr!(
+                            "重装插件并重试",
+                            "重裝外掛並重試",
+                            "Reinstall plugins & retry"
+                        )
+                        .to_owned()
+                    };
+                    FailedGroupAction::InstallPlugin(label)
+                } else if kind.headers_likely_missing() {
                     FailedGroupAction::PasteCurl
                 } else if kind.retry_helps() {
                     FailedGroupAction::Retry(kind)
@@ -3120,14 +3289,15 @@ impl Shell {
                     .map(|idx| match &rows_rc[idx] {
                         ActiveVirtualRow::FailureHeader { title, action } => {
                             let shell_act = shell.clone();
-                            let action = *action;
-                            let btn_label = match action {
+                            let action = action.clone();
+                            let btn_label = match &action {
                                 FailedGroupAction::PasteCurl => tr!(
                                     "粘贴 curl 并重试",
                                     "貼上 curl 並重試",
                                     "Paste cURL & retry"
                                 )
                                 .to_owned(),
+                                FailedGroupAction::InstallPlugin(label) => label.clone(),
                                 FailedGroupAction::Retry(_) => {
                                     tr!("重试", "重試", "Retry").to_owned()
                                 }
@@ -3189,6 +3359,13 @@ impl Shell {
                                                             cx,
                                                         ),
                                                     }
+                                                }
+                                                FailedGroupAction::InstallPlugin(_) => {
+                                                    this.tasks.update(cx, |tasks, cx| {
+                                                        tasks.reinstall_batch_failed_plugins(
+                                                            batch_id, cx,
+                                                        );
+                                                    });
                                                 }
                                                 FailedGroupAction::Retry(k) => {
                                                     this.tasks.update(cx, |tasks, cx| {
@@ -3409,9 +3586,10 @@ struct PreviewRowData {
     existing_task: Option<TaskId>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum FailedGroupAction {
     PasteCurl,
+    InstallPlugin(String),
     Retry(FailureKind),
     Discard(FailureKind, usize),
 }
@@ -3453,7 +3631,7 @@ enum ActiveVirtualRow {
 }
 
 fn filtered_preview_indices(batch: &Batch, st: &BatchStageState, cx: &gpui_kit::App) -> Vec<usize> {
-    let q = st.search_input.read(cx).value().trim().to_ascii_lowercase();
+    let q = st.search_input.read(cx).value().trim().to_lowercase();
     let min_bytes = st.min_size.min_bytes();
     let mut indices: Vec<usize> = batch
         .items
@@ -3495,8 +3673,8 @@ fn filtered_preview_indices(batch: &Batch, st: &BatchStageState, cx: &gpui_kit::
                 return false;
             }
             if !q.is_empty() {
-                let hit = item.display_title().to_ascii_lowercase().contains(&q)
-                    || item.raw_text.to_ascii_lowercase().contains(&q);
+                let hit = item.display_title().to_lowercase().contains(&q)
+                    || item.raw_text.to_lowercase().contains(&q);
                 if !hit {
                     return false;
                 }

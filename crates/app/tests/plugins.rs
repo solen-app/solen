@@ -281,6 +281,66 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
         }
         other => panic!("file:// 重定向应以 Plugin 失败：{other:?}"),
     }
+
+    // 6. 批量预览后台探测处理 PluginResolved::Redirect：
+    //    - 跨站跳转剥离原 cURL 的 Cookie 与 Authorization，并携带插件附加 X-Token 探测成功；
+    //    - 自重定向环不重入插件认领，不会无界递归占死探测信号量；
+    //    - 非法 file:// 重定向直接判为 Unusable 且不可勾选。
+    let batch_redirect_input = [
+        format!(
+            "curl 'https://example.test/jump/b1?to={base}/protected.mp4&header=X-Token:pass123' \
+             -H 'Cookie: sid=secret' -H 'Authorization: Bearer secret-tok'"
+        ),
+        "https://example.test/jump/b2?to=https://example.test/jump/b2".to_owned(),
+        "https://example.test/jump/b3?to=file:///etc/passwd".to_owned(),
+    ]
+    .join("\n");
+    let solen_app::SubmitOutcome::Batch(redir_batch) = rt
+        .block_on(service.submit_text(
+            &batch_redirect_input,
+            Some("插件重定向预览".to_owned()),
+            solen_app::BatchSource::Paste,
+            &out_dir,
+            true,
+            100,
+        ))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("3 条链接应进入批量预览");
+    };
+    let probed_redir = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let b = service.batch(redir_batch.id).unwrap();
+            if b.items
+                .iter()
+                .all(|i| !matches!(i.probe_state, solen_app::BatchProbeState::Probing))
+            {
+                return b;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    });
+    assert_eq!(
+        probed_redir.items[0].probe_state,
+        solen_app::BatchProbeState::Ready,
+        "跨源重定向剥离 Cookie/Authorization 后 /protected.mp4 探测应就绪"
+    );
+    assert_eq!(
+        probed_redir.items[0].media_kind,
+        solen_app::BatchMediaKind::File
+    );
+    assert!(matches!(
+        probed_redir.items[2].probe_state,
+        solen_app::BatchProbeState::Unusable { .. }
+    ));
+    assert!(!probed_redir.items[2].can_check());
+    let _ = rt
+        .block_on(service.discard_batch(redir_batch.id))
+        .unwrap()
+        .unwrap();
 }
 
 fn write_simple_plugin(parent: &Path, id: &str, host: &str, media_url: &str) -> PathBuf {

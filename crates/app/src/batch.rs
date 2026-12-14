@@ -331,8 +331,10 @@ impl BatchItem {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(clean_title)
+            .filter(|s| !s.is_empty())
         {
-            return clean_title(custom);
+            return custom;
         }
         if let Some(title) = self
             .meta
@@ -560,13 +562,7 @@ pub fn apply_naming_template(
     }
     let width = total.max(index_1_based).max(1).to_string().len().max(2);
     let seq = format!("{:0width$}", index_1_based.max(1), width = width);
-    let expanded = trimmed
-        .replace("{序号}", &seq)
-        .replace("{index}", &seq)
-        .replace("{标题}", &fallback)
-        .replace("{title}", &fallback)
-        .replace("{主机}", host)
-        .replace("{host}", host);
+    let expanded = expand_naming_tokens(trimmed, &seq, &fallback, host);
     let cleaned = clean_title(&expanded);
     if cleaned.is_empty() {
         fallback
@@ -575,19 +571,56 @@ pub fn apply_naming_template(
     }
 }
 
+/// 单遍扫描解析 `{...}` 命名占位符，同时兼容简中、繁中与英文写法，避免链式 `.replace` 将原标题中的字面量花括号二次替换。
+fn expand_naming_tokens(template: &str, seq: &str, title: &str, host: &str) -> String {
+    let mut out = String::with_capacity(template.len() + title.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let token = after_open[..close].trim();
+        if token == "序号" || token == "序號" || token.eq_ignore_ascii_case("index") {
+            out.push_str(seq);
+        } else if token == "标题" || token == "標題" || token.eq_ignore_ascii_case("title") {
+            out.push_str(title);
+        } else if token == "来源"
+            || token == "來源"
+            || token.eq_ignore_ascii_case("source")
+            || token == "主机"
+            || token == "主機"
+            || token.eq_ignore_ascii_case("host")
+        {
+            out.push_str(host);
+        } else {
+            out.push('{');
+            out.push_str(&after_open[..close]);
+            out.push('}');
+        }
+        rest = &after_open[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 预览批次在当前偏好下的第一条已勾选项最终输出文件名（含扩展名，供偏好区实时显示如 `001 Aerial-Mountains-1080p.mp4`）。
 pub fn preview_first_file_name(batch: &Batch) -> Option<String> {
     let checked_count = batch.items.iter().filter(|i| i.checked).count();
     let first = batch.items.iter().find(|i| i.checked)?;
     let audio_only = first.overrides.effective_audio_only(&batch.preferences);
-    let raw_title = if let Some(custom) = first
+    let custom_cleaned = first
         .overrides
         .custom_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        clean_title(custom)
+        .map(clean_title)
+        .filter(|s| !s.is_empty());
+    let raw_title = if let Some(custom) = custom_cleaned {
+        custom
     } else {
         let base = first.display_title();
         let host = first
@@ -759,15 +792,20 @@ fn url_origin_key(url: &Url) -> String {
     }
 }
 
-/// 提取可用于同源确定去重的强 `ETag`：
-/// - 严格限定 HTTP/HTTPS 的 `(scheme, host, port)` 同源组合；
-/// - 严格排除 `W/` 或 `w/` 弱校验器及空串。
-pub fn strong_origin_etag(url: &Url, etag: Option<&str>) -> Option<RawContentId> {
+/// 提取 HTTP/HTTPS URL 的标准源标识（`scheme://host[:port]`，省略默认 80/443 端口），非 HTTP(S) 或缺主机时返回 `None`。
+pub fn http_origin_key(url: &Url) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     url.host_str()?;
-    let origin = url_origin_key(url);
+    Some(url_origin_key(url))
+}
+
+/// 按给定源标识 `origin` 提取强 `ETag`（严格排除 `W/` 或 `w/` 弱校验器及空串）。
+pub fn strong_origin_etag_for_origin(origin: &str, etag: Option<&str>) -> Option<RawContentId> {
+    if origin.is_empty() {
+        return None;
+    }
     let raw = etag?.trim();
     if raw
         .as_bytes()
@@ -785,9 +823,17 @@ pub fn strong_origin_etag(url: &Url, etag: Option<&str>) -> Option<RawContentId>
         return None;
     }
     Some(RawContentId::StrongEtag {
-        origin,
+        origin: origin.to_owned(),
         etag: unquoted.to_owned(),
     })
+}
+
+/// 提取可用于同源确定去重的强 `ETag`：
+/// - 严格限定 HTTP/HTTPS 的 `(scheme, host, port)` 同源组合；
+/// - 严格排除 `W/` 或 `w/` 弱校验器及空串。
+pub fn strong_origin_etag(url: &Url, etag: Option<&str>) -> Option<RawContentId> {
+    let origin = http_origin_key(url)?;
+    strong_origin_etag_for_origin(&origin, etag)
 }
 
 /// 规范化请求身份键（去掉 URL `#fragment`；磁力链接按 `btih` 归一；请求头按小写名排序），并附带所选轨道身份。
@@ -949,7 +995,13 @@ impl ExistingTaskIndex {
                         track: EffectiveTrack::Whole,
                     })
                     .or_insert((task.id, true));
-            } else if let Some(hash) = magnet_info_hash(&task.spec.url) {
+            } else if let Some(hash) = task
+                .spec
+                .pending()
+                .and_then(|p| p.torrent_info_hash.as_deref())
+                .map(str::to_ascii_lowercase)
+                .or_else(|| magnet_info_hash(&task.spec.url))
+            {
                 let locked = task.spec.pending().is_some();
                 idx.by_torrent
                     .entry(hash.clone())
@@ -996,11 +1048,20 @@ impl ExistingTaskIndex {
                     .or_insert((task.id, false));
             }
 
-            // 4. 直链文件同源强 ETag 与同名同大小
+            // 4. 直链文件同源强 ETag 与同名同大小（优先按颁发响应头的实际落地源 etag_origin 对齐跨源 302 跳转）
             if let Kind::File(file) = &task.spec.kind {
-                if let Some(raw_etag) =
-                    strong_origin_etag(&task.spec.url, file.expected.etag.as_deref())
-                {
+                let effective_origin = file
+                    .expected
+                    .etag_origin
+                    .clone()
+                    .unwrap_or_else(|| origin_key.clone());
+                let raw_etag = match file.expected.etag_origin.as_deref() {
+                    Some(etag_orig) => {
+                        strong_origin_etag_for_origin(etag_orig, file.expected.etag.as_deref())
+                    }
+                    None => strong_origin_etag(&task.spec.url, file.expected.etag.as_deref()),
+                };
+                if let Some(raw_etag) = raw_etag {
                     idx.by_content
                         .entry(ContentIdentity {
                             raw: raw_etag,
@@ -1018,7 +1079,7 @@ impl ExistingTaskIndex {
                 {
                     idx.by_name_size
                         .entry(ns)
-                        .or_insert((task.id, origin_key.clone()));
+                        .or_insert((task.id, effective_origin));
                 }
             } else if let Some(res) = &task.result
                 && res.bytes > 0
@@ -1149,7 +1210,17 @@ pub fn reconcile_preview_batch(
                     rep.user_toggled = true;
                 }
             }
-            if let (Some(dst_url), Some(src_url)) = (rep.url.as_mut(), item.url.as_ref())
+            let upgrade_magnet_to_torrent_file =
+                rep.url.as_ref().is_some_and(|u| u.scheme() == "magnet")
+                    && item.url.as_ref().is_some_and(|u| u.scheme() == "file");
+            if upgrade_magnet_to_torrent_file {
+                // 先磁力后本机 `.torrent` 合并：升级为本机 `.torrent` 的 file: 地址并继承精确大小，不把磁力 `&tr=` 混入以保护 `priv=1` 私有种子
+                rep.url = item.url.take();
+                if item.meta.size.is_some() {
+                    rep.meta.size = item.meta.size;
+                    rep.meta.exact_size = item.meta.exact_size;
+                }
+            } else if let (Some(dst_url), Some(src_url)) = (rep.url.as_mut(), item.url.as_ref())
                 && dst_url.scheme() == "magnet"
                 && src_url.scheme() == "magnet"
             {
@@ -1473,6 +1544,7 @@ mod tests {
                         length: Some(9_600_000_000),
                         accepts_ranges: true,
                         etag: Some(r#""etag-a""#.to_owned()),
+                        etag_origin: None,
                         last_modified: None,
                         content_type: None,
                     },
@@ -1615,7 +1687,41 @@ mod tests {
             apply_naming_template("{index}-{title}", 7, 12, "第一集", "v.test"),
             "07-第一集"
         );
+        assert_eq!(
+            apply_naming_template("{序号} [{来源}] {标题}", 3, 10, "讲座", "edu.test"),
+            "03 [edu.test] 讲座"
+        );
+        assert_eq!(
+            apply_naming_template("{序號} [{來源}] {標題}", 3, 10, "講座", "edu.test"),
+            "03 [edu.test] 講座"
+        );
+        // 单遍扫描：原标题中自带 `{host}` 或 `{来源}` 字面量时绝不得被二次替换为站点域名
+        assert_eq!(
+            apply_naming_template("{序号} {标题}", 1, 5, "Lesson {host} {来源}", "evil.test"),
+            "01 Lesson {host} {来源}"
+        );
         assert_eq!(apply_naming_template("", 1, 100, "原名", "v.test"), "原名");
+
+        // preview_first_file_name 在单条 custom_name 清洗为空（如 "..."）时自动回退批量命名模板，绝不拼出 ".mp4"
+        let mut item = make_item(1, 0, "https://vod.example.test/lesson.m3u8");
+        item.media_kind = BatchMediaKind::Hls;
+        item.meta.title = Some("Intro".to_owned());
+        item.overrides.custom_name = Some("...".to_owned());
+        let batch = Batch {
+            id: BatchId(9),
+            title: "预览名回退".to_owned(),
+            source: BatchSource::Paste,
+            phase: BatchPhase::Previewing,
+            preferences: sample_prefs(),
+            original_count: 1,
+            created_at: 1,
+            started_at: None,
+            items: vec![item],
+        };
+        assert_eq!(
+            preview_first_file_name(&batch).as_deref(),
+            Some("01 Intro.mp4")
+        );
     }
 
     #[test]
@@ -1702,6 +1808,7 @@ mod tests {
                 url: hls_url.clone(),
                 headers: Vec::new(),
                 source_page: None,
+                source_browser: None,
                 kind: Kind::Hls(crate::HlsSpec {
                     preference: pref_720.clone(),
                     output: crate::OutputSpec::Mp4(PathBuf::from("/dl/Show.mp4")),

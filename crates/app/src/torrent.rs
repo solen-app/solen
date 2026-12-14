@@ -1587,9 +1587,34 @@ pub(crate) struct Ended {
     pub seeder: Option<Seeder>,
 }
 
-/// 下完了、要接着做种的种子：还在会话里，由它的异步任务接着管。
+/// 下完了、要接着做种的种子：还在会话里，由它的异步任务接着管；若未启动做种即被放弃或释放，自动从会话中移除种子句柄（保留已下载文件）。
 pub(crate) struct Seeder {
-    owner: Owner,
+    owner: Option<Owner>,
+}
+
+impl Seeder {
+    fn new(owner: Owner) -> Self {
+        Self { owner: Some(owner) }
+    }
+
+    fn take_owner(mut self) -> Owner {
+        self.owner.take().expect("Seeder 只取出一次 Owner")
+    }
+
+    /// 放弃进入做种：从 BT 会话移除该种子并等待移除完成，保留磁盘已下载文件。
+    pub(crate) async fn abort(mut self) {
+        if let Some(mut owner) = self.owner.take() {
+            let _removed = owner.remove(Removal::Keep).await;
+        }
+    }
+}
+
+impl Drop for Seeder {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let _removed = owner.session().remove(&owner.id, Removal::Keep);
+        }
+    }
 }
 
 /// 运行一个 BT 任务：由续传数据 `resume`（`trusted` 见 [`Resume::trusted`]）加入种子 `info_hash`，下到 `save_path`，进度
@@ -1690,7 +1715,7 @@ pub(crate) async fn run(
             return Ended {
                 outcome: Outcome::Finished(wanted),
                 resume,
-                seeder: Some(Seeder { owner }),
+                seeder: Some(Seeder::new(owner)),
             };
         };
         // 写盘出错：已下的不一定都在磁盘上，不做种，照下面停下时出错处理（移除时出的错不盖过它）
@@ -1774,7 +1799,7 @@ pub(crate) async fn start_seeding(
         let mut hidden = false;
         hide_if_exists(&part, &mut hidden);
     }
-    Ok(Seeder { owner })
+    Ok(Seeder::new(owner))
 }
 
 /// 做种，进度（阶段为校验或 [`TorrentPhase::Seeding`]）交给 `each`，文件齐全时每 [`SAVE_INTERVAL`] 存一次进度（续传数据
@@ -1788,7 +1813,7 @@ pub(crate) async fn seed(
     mut each: impl FnMut(TorrentProgress),
     mut save: impl FnMut(Result<Resume, String>),
 ) -> Seeded {
-    let mut owner = seeder.owner;
+    let mut owner = seeder.take_owner();
     let mut public = owner.supplement(public_wanted(&owner));
     let mut ticks = tokio::time::interval(STATUS_INTERVAL);
     let mut saves =
@@ -2521,5 +2546,70 @@ mod tests {
         assert!(!engine.take_manual_dht_lsd_slot(&id, t0 + Duration::from_secs(14)));
         assert!(engine.take_manual_dht_lsd_slot(&id, t0 + Duration::from_secs(15)));
         bt.close().unwrap();
+    }
+
+    #[test]
+    fn aborted_or_dropped_seeder_removes_torrent_handle_from_session() {
+        let dir = std::env::temp_dir().join(format!("solen-seeder-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("payload.bin");
+        std::fs::write(&src, vec![7_u8; 32 * 1024]).unwrap();
+        let torrent_bytes = solen_torrent::create_torrent(
+            src.to_str().unwrap(),
+            &solen_torrent::CreateOptions {
+                piece_size: 16 * 1024,
+                v1_only: true,
+                private_torrent: true,
+                tracker: String::new(),
+            },
+        )
+        .unwrap();
+        let resume = torrent_from_file(&torrent_bytes).unwrap();
+        let info = TorrentInfo::of(&resume).unwrap();
+        let res = Resume {
+            data: resume,
+            trusted: false,
+        };
+
+        let bt = Bt::new(
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            None,
+            None,
+            None,
+            Vec::new(),
+            dir.join("probe"),
+            None,
+        );
+        let (engine, _) = bt
+            .engine(SessionState {
+                port: None,
+                dht: Vec::new(),
+                dht_populated: false,
+            })
+            .unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. 显式 abort().await 立即从会话移除种子句柄，紧接着同一 info_hash 可再次加入
+            let seeder1 = start_seeding(engine.clone(), &info.info_hash, &res, &dir)
+                .await
+                .unwrap();
+            seeder1.abort().await;
+
+            // 2. 直接 drop(seeder) 亦触发 Drop 兜底从会话移除，等待 settled 后再次加入成功
+            let seeder2 = start_seeding(engine.clone(), &info.info_hash, &res, &dir)
+                .await
+                .unwrap();
+            drop(seeder2);
+
+            let seeder3 = start_seeding(engine.clone(), &info.info_hash, &res, &dir)
+                .await
+                .unwrap();
+            seeder3.abort().await;
+        });
+        bt.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

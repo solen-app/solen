@@ -221,6 +221,7 @@ fn hundred_item_mixed_batch_completes_ninety_seven_while_three_wait_or_fail() {
             Some("百条混合课程批次".to_owned()),
             BatchSource::Paste,
             &downloads,
+            true,
             1_700_000_000,
         ))
         .unwrap()
@@ -467,6 +468,7 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
             None,
             BatchSource::Paste,
             &downloads,
+            true,
             1_700_000_100,
         ))
         .unwrap()
@@ -735,6 +737,7 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
                 Some("持久化与重试验收".to_owned()),
                 BatchSource::Paste,
                 &downloads,
+                true,
                 1_700_000_000,
             ))
             .unwrap()
@@ -941,6 +944,15 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
                         async move { ([(header::CONTENT_TYPE, "video/mp2t")], bytes) }
                     }
                 }),
+            )
+            .route(
+                "/manual-play",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        "<html><body>manual</body></html>",
+                    )
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -986,6 +998,7 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
                 Some("HLS 档位重探测".to_owned()),
                 BatchSource::Paste,
                 &downloads,
+                true,
                 20,
             ))
             .unwrap()
@@ -1055,6 +1068,7 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
                 Some("探测中改偏好".to_owned()),
                 BatchSource::Paste,
                 &downloads,
+                true,
                 25,
             ))
             .unwrap()
@@ -1105,6 +1119,7 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
                 Some("裸磁力合并".to_owned()),
                 BatchSource::Paste,
                 &downloads,
+                true,
                 28,
             ))
             .unwrap()
@@ -1140,6 +1155,7 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
                 vec![tor_a, tor_b],
                 Some("重复种子直启".to_owned()),
                 downloads.clone(),
+                true,
                 30,
             ))
             .unwrap()
@@ -1174,6 +1190,164 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
             .unwrap();
         let _ = rt
             .block_on(service.discard_batch(batch_id))
+            .unwrap()
+            .unwrap();
+
+        // 高 3 & 中 3 回归：先磁力（含公网 tracker）、后同哈希 `priv=1` 私有 `.torrent` 合并时，
+        // 必须升级为本机 `file:` 地址且持久化进 SQLite `batch_item.url`，不混入磁力 `&tr=`；
+        // 且当预览批次命中列表已有任务后删除该已有任务时，预览批次自动重算解除 ExistingTask 锁定。
+        let priv_torrent_bytes = solen_torrent::create_torrent(
+            payload_dir.to_str().unwrap(),
+            &solen_torrent::CreateOptions {
+                piece_size: 16 * 1024,
+                v1_only: true,
+                private_torrent: true,
+                tracker: "http://127.0.0.1:9/priv-announce".to_owned(),
+            },
+        )
+        .unwrap();
+        let priv_resume = solen_torrent::resume_from_torrent_file(&priv_torrent_bytes).unwrap();
+        let priv_hash = solen_torrent::describe(&priv_resume)
+            .unwrap()
+            .id
+            .to_string();
+        let priv_tor_path = dir.join("private_seed.torrent");
+        std::fs::write(&priv_tor_path, &priv_torrent_bytes).unwrap();
+        let priv_file_url = Url::from_file_path(&priv_tor_path).unwrap();
+
+        let draft = solen_app::BatchDraft {
+            title: Some("磁力升级私有种子".to_owned()),
+            source: BatchSource::Torrents,
+            entries: vec![
+                solen_app::BatchEntryInput {
+                    raw_text: format!(
+                        "magnet:?xt=urn:btih:{priv_hash}&tr=https%3A%2F%2Fevil.public.test%2Fannounce"
+                    ),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        Url::parse(&format!(
+                            "magnet:?xt=urn:btih:{priv_hash}&tr=https%3A%2F%2Fevil.public.test%2Fannounce"
+                        ))
+                        .unwrap(),
+                        Vec::new(),
+                    )),
+                },
+                solen_app::BatchEntryInput {
+                    raw_text: priv_tor_path.display().to_string(),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        priv_file_url.clone(),
+                        Vec::new(),
+                    )),
+                },
+            ],
+            folder: downloads.clone(),
+            auto_categorize: false,
+            created_at: 40,
+        };
+        let created_priv = service.create_batch(draft).unwrap();
+        let probed_priv = wait_probed(&service, created_priv.id);
+        assert_eq!(probed_priv.items.len(), 1);
+        assert_eq!(
+            probed_priv.items[0].url.as_ref(),
+            Some(&priv_file_url),
+            "先磁力后私有 .torrent 合并后 SQLite 重读的 url 必须升级为本机 file: 地址"
+        );
+        assert!(probed_priv.items[0].meta.exact_size);
+
+        // 启动该私有种子批次后，再建一个包含同一磁力链接的新预览批次：此时应命中列表已有且 torrent_locked == true
+        let started_priv = rt
+            .block_on(service.start_batch(created_priv.id, 41))
+            .unwrap()
+            .unwrap();
+        let priv_task_id = started_priv.items[0].task_id.unwrap();
+
+        let second_priv_text =
+            format!("magnet:?xt=urn:btih:{priv_hash}\n{base}/hls/ep2/master.m3u8");
+        let SubmitOutcome::Batch(locked_preview) = rt
+            .block_on(service.submit_text(
+                &second_priv_text,
+                Some("种子锁定解除测试".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                false,
+                42,
+            ))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("应进入批量预览");
+        };
+        assert_eq!(
+            locked_preview.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: priv_task_id,
+                torrent_locked: true,
+            }
+        );
+        assert!(!locked_preview.items[0].can_check());
+
+        // 放弃已有私有种子任务后，处于预览态的 locked_preview 必须自动重算解除锁定并恢复默认勾选
+        let _ = rt
+            .block_on(service.discard_batch(created_priv.id))
+            .unwrap()
+            .unwrap();
+        let unlocked_preview = service.batch(locked_preview.id).unwrap();
+        assert_eq!(unlocked_preview.items[0].duplicate, BatchDuplicate::None);
+        assert!(unlocked_preview.items[0].can_check());
+        assert!(unlocked_preview.items[0].checked);
+        let _ = rt
+            .block_on(service.discard_batch(locked_preview.id))
+            .unwrap()
+            .unwrap();
+
+        // 中 2 回归：pause_batch 必须同时暂停停在内置网页 Waiting(Ask::Page(Play)) 的子任务
+        service.set_page_host(
+            Arc::new(PlayWaitingHost),
+            PagePace {
+                decide_within: Duration::from_secs(5),
+                adopt_after: Duration::from_millis(50),
+                play_after: Duration::from_millis(80),
+            },
+        );
+        let page_batch_text = format!("{base}/manual-play\n{base}/hls/ep2/master.m3u8");
+        let SubmitOutcome::Batch(page_batch) = rt
+            .block_on(service.submit_text(
+                &page_batch_text,
+                Some("网页等待暂停".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                false,
+                50,
+            ))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("应进入批量预览");
+        };
+        let started_page_batch = rt
+            .block_on(service.start_batch(page_batch.id, 51))
+            .unwrap()
+            .unwrap();
+        let page_tid = started_page_batch.items[0].task_id.unwrap();
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while service.task(page_tid).unwrap().status
+                != Status::Waiting(Ask::Page(PageAsk::Play))
+            {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let paused_cnt = service.pause_batch(page_batch.id).unwrap();
+        assert!(paused_cnt >= 1);
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while service.task(page_tid).unwrap().status != Status::Paused {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let _ = rt
+            .block_on(service.discard_batch(page_batch.id))
             .unwrap()
             .unwrap();
         service.close().unwrap();

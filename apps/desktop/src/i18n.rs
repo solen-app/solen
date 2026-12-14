@@ -190,6 +190,49 @@ pub fn error(err: &solen_app::Error) -> String {
                 id.0
             );
         }
+        E::Batch(problem) => {
+            use solen_app::BatchError as B;
+            return match problem {
+                B::AlreadyStarted(id) => tr_format!(
+                    "批次 {} 已开始下载",
+                    "批次 {} 已開始下載",
+                    "Batch {} has already started",
+                    id.0
+                ),
+                B::ItemNotFound { batch, item } => tr_format!(
+                    "批次 {} 中没有条目 {}",
+                    "批次 {} 中沒有項目 {}",
+                    "Item {} was not found in batch {}",
+                    if current() == Language::English {
+                        item.0
+                    } else {
+                        batch.0
+                    },
+                    if current() == Language::English {
+                        batch.0
+                    } else {
+                        item.0
+                    }
+                ),
+                B::NothingChecked => tr!(
+                    "请至少勾选一项可下载的内容",
+                    "請至少勾選一項可下載的內容",
+                    "Select at least one downloadable item"
+                )
+                .to_owned(),
+                B::NoMatchingCurlTarget => tr!(
+                    "本批没有与该 cURL 命令同源且需要补充请求头的失败项目",
+                    "本批沒有與該 cURL 指令同源且需要補充請求標頭的失敗項目",
+                    "No failed item in this batch matches the cURL origin"
+                )
+                .to_owned(),
+                B::InvalidTorrentSource(detail) => tr_format!(
+                    "种子文件或磁力链接无效：{detail}",
+                    "種子檔案或磁力連結無效：{detail}",
+                    "Invalid torrent or magnet link: {detail}"
+                ),
+            };
+        }
         E::Running(id) => {
             return tr_format!(
                 "任务 {} 正在运行",

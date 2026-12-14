@@ -65,11 +65,11 @@ solen --control-port 0    # 0 为由系统分配端口
 | `batches.paste` | `text`，`title?`，`folder?` | 有效链接 ≤ 1 条时为 `{ kind: "single", lines }`，≥ 2 条时进入批量预览 `{ kind: "batch", batch }` |
 | `batches.importPaths` | `paths`，`title?`，`folder?` | 导入 `.txt` 或多个 `.torrent` 文件，分流规则与结果同 `batches.paste` |
 | `batches.rename` | `id`，`title` | `{ batch }` |
-| `batches.setPreferences` | `id`，`maxHeight?`，`webPreference?`，`audioOnly?`，`folder?`，`autoCategorize?`，`namingTemplate?` | `{ batch }` |
-| `batches.setChecked` | `id`，`itemIds`，`checked` | `{ batch }` |
-| `batches.setItemOverride` | `id`，`itemId`，`maxHeight?`（正整数、`null` 或 `"inherit"`），`audioOnly?`，`customName?` | `{ batch }` |
-| `batches.start` | `id` | `{ batch }`：按预览顺序将已勾选项连续排入队列并套用批次偏好与命名模板 |
-| `batches.act` | `id`，`action`，`failureKind?`（同 `status.reason`，如 `"network"` 或 `"status:403"`），`curl?` | `discard` 为 `{ leftovers }`，其余（`pause` / `resume` / `move-to-front` / `retry-failed` / `apply-curl` / `discard-failed-group`）为 `{ count }` |
+| `batches.setPreferences` | `id`，`maxHeight?`，`webPreference?`，`audioOnly?`，`folder?`，`autoCategorize?`，`namingTemplate?` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.setChecked` | `id`，`itemIds`，`checked` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.setItemOverride` | `id`，`itemId`，`maxHeight?`（正整数、`null` 或 `"inherit"`），`audioOnly?`，`customName?` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.start` | `id` | `{ batch }`（仅限 `"previewing"` 阶段）：按预览顺序将已勾选项连续排入队列并套用批次偏好与命名模板 |
+| `batches.act` | `id`，`action`，`failureKind?`（同 `status.reason`，如 `"network"` 或 `"status:403"`），`curl?` | `discard` 为 `{ leftovers }`，其余（`pause` / `resume` / `move-to-front` / `retry-failed` / `install-plugin` / `apply-curl` / `discard-failed-group`）为 `{ count }` |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
 
@@ -77,7 +77,7 @@ solen --control-port 0    # 0 为由系统分配端口
 - `settings.get` / `settings.set` 同时包含队列、文件、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）。
 - 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）、`renamedFrom`（自动编号避开重名时的原文件名或 `null`）与 `batchId`（所属批次编号或 `null`）。
 - `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 保持逐行直接新建单任务；`batches.paste` 在拆出 2 条及以上有效链接时先进入批量预览（夹杂的无效行以「无法下载」留在预览列表中）。
-- 批次对象 `batch` 包含 `id`、`title`、`source`（`kind: "paste" \| "text-file" \| "torrents" \| "plugin" \| "extension"`）、`phase`（`"previewing"` 或 `"active"`）、`originalCount`、`mergedDuplicateCount`、`showsVideoPreferences`、`previewFirstFileName`、`preferences` 与 `items`。每个条目 `items[]` 的 `mediaKind`（`"unknown" \| "file" \| "hls" \| "dash" \| "web-video" \| "web-page" \| "torrent" \| "cloud"`）、`probeState.state`（`"probing"`、`"ready"`、`"needs-attention"` 或 `"unusable"`）、`duplicate.kind`（`"none"`、`"existing-task"` 或 `"suspected"`）、`meta`（含 `exactSize`、`duration` 毫秒、`selectedVideoKey`、`hasVideo`、`contentId` 等 camelCase 字段）与 `overrides`（`maxHeight` 为 `"inherit"`、`null` 或正整数，另有 `audioOnly`、`customName`）均遵循 camelCase 字段名与 kebab-case 取值，`taskId` 在开始下载后指向对应的子任务编号。
+- 批次对象 `batch` 包含 `id`、`title`、`source`（`kind: "paste" \| "text-file" \| "torrents" \| "plugin" \| "extension"`）、`phase`（`"previewing"` 或 `"active"`）、`originalCount`、`mergedDuplicateCount`、`showsVideoPreferences`、`previewFirstFileName`、`createdAt`、`startedAt`、`preferences` 与 `items`。每个条目 `items[]` 包含 `id`、`ordinal`、`title`、`rawText`、`mergedLines`、`mergedBasis`、`url`、`headers`、`checked`、`canCheck`、`mediaKind`（`"unknown" \| "file" \| "hls" \| "dash" \| "web-video" \| "web-page" \| "torrent" \| "cloud"`）、`probeState`（`state` 为 `"probing"`、`"ready"`、`"needs-attention"` 或 `"unusable"`）、`meta`（含 `exactSize`、`duration` 毫秒、`selectedVideoKey`、`hasVideo`、`contentId` 等 camelCase 字段）、`duplicate`（`kind` 为 `"none"`、`"existing-task"` 或 `"suspected"`）、`overrides`（`maxHeight` 为 `"inherit"`、`null` 或正整数，另有 `audioOnly`、`customName`）、`hasOverrides` 与 `taskId`（开始下载后指向对应的子任务编号）。找不到批次时与找不到任务共用错误码 `4`（`"not-found"`，`parameters` 携带 `batch`）。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 

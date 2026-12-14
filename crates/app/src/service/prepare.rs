@@ -1082,7 +1082,13 @@ impl Shared {
             let asked = asked.ok_or_else(|| {
                 Error::InvalidInput(format!("{id}的可选项已不在，要先继续、重新准备"))
             })?;
-            self.entry_for(&tx, &mut task, asked, answer)?
+            let entry = self.entry_for(&tx, &mut task, asked, answer)?;
+            if matches!(entry, Entry::Page) {
+                lock(&self.browsing_pages).insert(id);
+            } else {
+                lock(&self.browsing_pages).remove(&id);
+            }
+            entry
         };
         self.begin_flow(tx, applied, task, entry, false)
     }
@@ -2408,7 +2414,7 @@ impl Shared {
 
 /// 将插件重定向给出的请求头并入任务原有的请求头：原有的 `Authorization` 仅在同源时保留，原有的 `Cookie` 仅在同站时保留，
 /// 同名项不区分大小写替换为插件显式给出的新值。
-fn merge_redirect_headers(
+pub(super) fn merge_redirect_headers(
     from: &Url,
     to: &Url,
     base: &[(String, String)],

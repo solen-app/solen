@@ -642,11 +642,17 @@ fn batch_paste(
     title: Option<String>,
     folder: Option<PathBuf>,
 ) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let job = context
-        .handle
-        .submit_text(text, title, BatchSource::Paste, &folder, at);
+    let job = context.handle.submit_text(
+        text,
+        title,
+        BatchSource::Paste,
+        &folder,
+        auto_categorize,
+        at,
+    );
     Ok(later(job, format_submit_outcome))
 }
 
@@ -656,9 +662,12 @@ fn batch_import_paths(
     title: Option<String>,
     folder: Option<PathBuf>,
 ) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let job = context.handle.submit_paths(paths, title, folder, at);
+    let job = context
+        .handle
+        .submit_paths(paths, title, folder, auto_categorize, at);
     Ok(later(job, format_submit_outcome))
 }
 
@@ -741,6 +750,10 @@ fn batch_act(handle: &Handle, act: call::BatchAct) -> Result<Done, Fault> {
                 None => None,
             };
             let count = handle.retry_batch_failed(id, only)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::InstallPlugin => {
+            let count = handle.reinstall_batch_failed_plugins(id)?;
             Done::Now(json!({ "count": count }))
         }
         call::BatchAction::ApplyCurl => {

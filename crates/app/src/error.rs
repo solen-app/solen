@@ -58,11 +58,30 @@ pub enum RepositoryError {
     Limit(usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BatchError {
+    #[error("{0}已开始下载")]
+    AlreadyStarted(crate::BatchId),
+    #[error("{batch}中没有条目 {}", .item.0)]
+    ItemNotFound {
+        batch: crate::BatchId,
+        item: crate::BatchItemId,
+    },
+    #[error("请至少勾选一项可下载的内容")]
+    NothingChecked,
+    #[error("本批没有与该 cURL 命令同源且需补充请求头的失败条目")]
+    NoMatchingCurlTarget,
+    #[error("种子文件或磁力链接无效：{0}")]
+    InvalidTorrentSource(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// 调用方给的值不合要求（如没法存的选轨偏好、不是 UTF-8 的输出路径）
     #[error("参数不合要求：{0}")]
     InvalidInput(String),
+    #[error(transparent)]
+    Batch(#[from] BatchError),
     #[error("保存目录应为绝对路径：{}", .0.display())]
     RelativeFolder(std::path::PathBuf),
     #[error("内置网页同时开 {} 到 {} 个：{}", crate::Settings::WEB_PAGES.start(), crate::Settings::WEB_PAGES.end(), .0)]

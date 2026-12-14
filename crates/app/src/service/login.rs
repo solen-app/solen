@@ -105,6 +105,11 @@ impl Shared {
         loop {
             pages_changed.borrow_and_update();
             if self.pages.should_yield(order) {
+                if let Ok(cookies) = within_cookie_timeout(session.page.cookies(url)).await
+                    && !cookies.is_empty()
+                {
+                    self.stash_yielded_page_cookies(flow, &cookies);
+                }
                 return Err(Stop::Lapsed);
             }
             tokio::select! {

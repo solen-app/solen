@@ -578,6 +578,8 @@ struct Shared {
     batch_probe_permits: Arc<tokio::sync::Semaphore>,
     /// 准备阶段（HTTP `identify` 与插件 `resolve`）的并发许可信号量，防止大批量任务同时派生过多子进程
     prepare_permits: Arc<tokio::sync::Semaphore>,
+    /// 由选流页（`Answer::OpenPage`）主动进入内置网页浏览找流的任务，空闲让位或暂停后继续时保持 `Entry::Page`
+    browsing_pages: Mutex<HashSet<TaskId>>,
 }
 
 /// 一个在做种的任务的控制。
@@ -713,6 +715,7 @@ impl Service {
                 batches::BATCH_PROBE_CONCURRENCY,
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            browsing_pages: Mutex::new(HashSet::new()),
         });
         let service = Service {
             handle: Handle { shared },
@@ -1636,8 +1639,14 @@ impl Handle {
             return;
         }
         if let Ok(task) = self.shared.task_in(&mut store, id)
-            && task.status == Status::Queued
+            && matches!(
+                task.status,
+                Status::Queued | Status::Waiting(crate::Ask::Page(_))
+            )
         {
+            if lock(&self.shared.offers).remove(&id).is_some() {
+                self.shared.events.send(Event::Stage { id, stage: None });
+            }
             let ending = Ending::of(Status::Paused);
             let saved = self.shared.save_in(&mut store, id, &ending);
             self.shared
@@ -1867,20 +1876,19 @@ async fn run_discard(
     // 还没定下的任务磁盘上没有东西（取种子信息加进会话的种子已随那一轮准备停下而移除）
     let pending = {
         let mut store = lock(&shared.store);
-        let (pending, emptied) = shared.write_in(&mut store, |tx| {
+        let discarding = lock(&shared.discarding).clone();
+        let (pending, effects) = shared.write_in(&mut store, |tx| {
             let task = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
             if task.spec.pending().is_none() {
                 return Ok((false, None));
             }
-            let emptied = store::delete_with_batch_cleanup(tx, id)?;
-            Ok((true, emptied))
+            let effects = store::delete_with_batch_cleanup(tx, id, &discarding)?;
+            Ok((true, Some(effects)))
         })?;
         if pending {
             lock(&shared.offers).remove(&id);
-            shared.clear_ephemeral(id);
-            shared.events.send(Event::Removed { id });
-            if let Some(batch_id) = emptied {
-                shared.events.send(Event::BatchRemoved { id: batch_id });
+            if let Some(effects) = effects {
+                shared.emit_task_deleted(id, effects);
             }
         }
         pending
@@ -2061,16 +2069,29 @@ impl Shared {
         Ok(task)
     }
 
-    /// 删掉任务 `id` 的记录，在 `store` 锁内发 [`Event::Removed`]（若所属批次随之变空则同步发 [`Event::BatchRemoved`]）。
+    /// 删掉任务 `id` 的记录，在 `store` 锁内同步发出 [`Event::Removed`] 及关联批次的 [`Event::BatchRemoved`] / [`Event::BatchChanged`]。
     fn remove(&self, id: TaskId) -> Result<(), Error> {
         let mut store = lock(&self.store);
-        let emptied = self.write_in(&mut store, |tx| store::delete_with_batch_cleanup(tx, id))?;
+        let discarding = lock(&self.discarding).clone();
+        let effects = self.write_in(&mut store, |tx| {
+            store::delete_with_batch_cleanup(tx, id, &discarding)
+        })?;
+        self.emit_task_deleted(id, effects);
+        Ok(())
+    }
+
+    fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
+        lock(&self.browsing_pages).remove(&id);
         self.events.send(Event::Removed { id });
-        if let Some(batch_id) = emptied {
+        if let Some(batch_id) = effects.removed_batch {
             self.events.send(Event::BatchRemoved { id: batch_id });
         }
-        Ok(())
+        for batch in effects.changed_batches {
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch),
+            });
+        }
     }
 
     /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（同名时以内存敏感头为准）。
@@ -2690,7 +2711,9 @@ impl Shared {
             if !active_done_seeding {
                 drop(store);
                 self.tracker.spawn(async move {
-                    let _dropped = started.await;
+                    if let Ok(seeder) = started.await {
+                        seeder.abort().await;
+                    }
                 });
                 return;
             }
@@ -2805,7 +2828,8 @@ impl Shared {
 
     fn forget_inner(&self, id: TaskId, allow_discarding: bool) -> Result<(), Error> {
         let mut store = lock(&self.store);
-        let (part, emptied) = self.write_in(&mut store, |tx| {
+        let discarding_snapshot = lock(&self.discarding).clone();
+        let (part, effects) = self.write_in(&mut store, |tx| {
             if lock(&self.running).contains_key(&id) {
                 return Err(Error::Running(id));
             }
@@ -2828,17 +2852,13 @@ impl Shared {
                 Some(spec) => Some((torrent_folder(spec), store::torrent_resume(tx, id)?.data)),
                 None => None,
             };
-            let emptied = store::delete_with_batch_cleanup(tx, id)?;
-            Ok((part, emptied))
+            let effects = store::delete_with_batch_cleanup(tx, id, &discarding_snapshot)?;
+            Ok((part, effects))
         })?;
         if let Some(cancel) = lock(&self.checksums).remove(&id) {
             cancel.cancel();
         }
-        self.clear_ephemeral(id);
-        self.events.send(Event::Removed { id });
-        if let Some(batch_id) = emptied {
-            self.events.send(Event::BatchRemoved { id: batch_id });
-        }
+        self.emit_task_deleted(id, effects);
         drop(store);
         if let Some((folder, resume)) = part {
             self.forget_part_file(folder, resume);
@@ -3651,14 +3671,20 @@ impl Shared {
                     "只有排队中的任务可以立即开始".to_owned(),
                 ));
             }
+            let entry = if lock(&self.browsing_pages).contains(&id) {
+                prepare::Entry::Page
+            } else {
+                prepare::Entry::Fresh
+            };
             return match run {
-                Run::Resume => self.begin_flow(tx, applied, task, prepare::Entry::Fresh, false),
+                Run::Resume => self.begin_flow(tx, applied, task, entry, false),
                 Run::WriteRecorded => Err(Error::NotHls(id)),
                 Run::InstallPlugin => {
                     Err(Error::InvalidInput(format!("{id}不是已定下的网页视频任务")))
                 }
             };
         }
+        lock(&self.browsing_pages).remove(&id);
         if bypass_queue && task.status != Status::Queued {
             return Err(Error::InvalidInput(
                 "只有排队中的任务可以立即开始".to_owned(),

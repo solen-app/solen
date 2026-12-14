@@ -271,7 +271,9 @@ impl Shell {
                     }
                     TasksEvent::HandedOver(_)
                     | TasksEvent::PluginsChanged
-                    | TasksEvent::PluginReposChanged => {}
+                    | TasksEvent::PluginReposChanged
+                    | TasksEvent::BrowserChanged
+                    | TasksEvent::BrowserUi(_) => {}
                 },
             );
         let focus = cx.focus_handle();
@@ -618,11 +620,9 @@ impl Shell {
                 .is_none_or(|(tid, _)| *tid != id)
             {
                 let input = cx.new(|cx| {
-                    let mut state = InputState::new(window, cx).placeholder(tr!(
-                        "粘贴期望值核对",
-                        "貼上期望值核對",
-                        "Paste hash to verify"
-                    ));
+                    let mut state = crate::i18n::input(window, cx, || {
+                        tr!("粘贴期望值核对", "貼上期望值核對", "Paste hash to verify")
+                    });
                     if let Some(prefill) = expected_prefill {
                         state.set_value(prefill, window, cx);
                     }
@@ -652,11 +652,9 @@ impl Shell {
                 .is_none_or(|(tid, s, _)| *tid != id || *s != since)
             {
                 let input = cx.new(|cx| {
-                    let mut state = InputState::new(window, cx).placeholder(tr!(
-                        "输入新文件名",
-                        "輸入新檔案名稱",
-                        "Enter new file name"
-                    ));
+                    let mut state = crate::i18n::input(window, cx, || {
+                        tr!("输入新文件名", "輸入新檔案名稱", "Enter new file name")
+                    });
                     state.set_value(suggested, window, cx);
                     state
                 });
@@ -751,6 +749,15 @@ impl Shell {
         }
         if matches!(by, By::Click | By::Paste) {
             self.close_overlay(window, cx);
+            if let Some(SelectedItem::Batch(bid)) = item
+                && self
+                    .tasks
+                    .read(cx)
+                    .batch(bid)
+                    .is_some_and(|b| b.phase == solen_app::BatchPhase::Previewing)
+            {
+                self.stage_focus.focus(window, cx);
+            }
             let id = match item {
                 Some(SelectedItem::Task(tid)) => Some(tid),
                 _ => None,

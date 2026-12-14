@@ -122,6 +122,7 @@ impl Tasks {
             Some(default_title),
             BatchSource::Paste,
             &self.folder,
+            true,
             at,
         );
         let whole = text.trim().to_owned();
@@ -189,7 +190,7 @@ impl Tasks {
         let (reply, submitted) = oneshot::channel();
         let handle = self
             .service
-            .submit_paths(paths, default_title, self.folder.clone(), at);
+            .submit_paths(paths, default_title, self.folder.clone(), true, at);
         cx.background_executor()
             .spawn(async move {
                 let outcome = match handle.await {
@@ -416,6 +417,21 @@ impl Tasks {
         cx.notify();
     }
 
+    pub fn reinstall_batch_failed_plugins(&mut self, id: BatchId, cx: &mut Context<Self>) {
+        if self.quitting() {
+            return;
+        }
+        if let Err(error) = self.service.reinstall_batch_failed_plugins(id) {
+            self.add_notice(tr_format!(
+                "安装插件并重试失败：{}",
+                "安裝外掛並重試失敗：{}",
+                "Could not install plugin and retry. {}",
+                crate::i18n::error(&error)
+            ));
+        }
+        cx.notify();
+    }
+
     pub fn apply_curl_to_batch_failed(
         &mut self,
         id: BatchId,
@@ -471,7 +487,7 @@ impl Tasks {
                             .iter()
                             .map(ToString::to_string)
                             .collect::<Vec<_>>()
-                            .join("、");
+                            .join(tr!("、", "、", ", "));
                         this.add_notice(tr_format!(
                             "批次已放弃，以下临时内容未能删除：{list}",
                             "批次已放棄，以下暫存內容未能刪除：{list}",

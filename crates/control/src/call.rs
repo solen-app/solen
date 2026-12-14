@@ -678,6 +678,7 @@ pub enum BatchAction {
     Resume,
     MoveToFront,
     RetryFailed,
+    InstallPlugin,
     ApplyCurl,
     DiscardFailedGroup,
     Discard,

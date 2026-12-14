@@ -1250,6 +1250,79 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
         assert_eq!(reset_item["overrides"]["maxHeight"], "inherit");
         assert!(reset_item["overrides"]["customName"].is_null());
 
+        // 中 3 回归：查询不存在的批次应返回标准错误码 4 ("not-found") 且 parameters 携带 batch 编号
+        let req_id = client.send("batches.get", json!({ "id": 999_999 })).await;
+        let missing_resp = loop {
+            let msg = client.receive().await.unwrap();
+            if msg["id"] == req_id {
+                break msg;
+            }
+        };
+        assert_eq!(missing_resp["error"]["code"], 4);
+        assert_eq!(missing_resp["error"]["message"], "not-found");
+        assert_eq!(
+            missing_resp["error"]["data"]["parameters"]["batch"],
+            999_999
+        );
+
+        // 高 4 回归：在 settings.folder 保持默认未改写时，
+        // 1) 省略 folder 调用 batches.paste 应记录 autoCategorize = true（即使此刻全局 categorize = false 亦不静态清零）；
+        // 2) 开启全局 categorize = true 后显式传入自定义 folder 调用 batches.paste，应记录 autoCategorize = false。
+        client
+            .call("settings.set", json!({ "categorize": false }))
+            .await
+            .unwrap();
+        let default_dir_batch = client
+            .call(
+                "batches.paste",
+                json!({
+                    "text": format!("http://{addr}/one.bin\nhttp://{addr}/two.bin"),
+                    "title": "默认目录批次",
+                }),
+            )
+            .await
+            .unwrap();
+        let def_bid = default_dir_batch["batch"]["id"].as_i64().unwrap();
+        assert_eq!(
+            default_dir_batch["batch"]["preferences"]["autoCategorize"],
+            true
+        );
+        client
+            .call("batches.act", json!({ "id": def_bid, "action": "discard" }))
+            .await
+            .unwrap();
+
+        client
+            .call("settings.set", json!({ "categorize": true }))
+            .await
+            .unwrap();
+        let custom_dir = rig.dir.join("explicit-custom-out");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let explicit_dir_batch = client
+            .call(
+                "batches.paste",
+                json!({
+                    "text": format!("http://{addr}/one.bin\nhttp://{addr}/two.bin"),
+                    "title": "显式目录批次",
+                    "folder": custom_dir,
+                }),
+            )
+            .await
+            .unwrap();
+        let exp_bid = explicit_dir_batch["batch"]["id"].as_i64().unwrap();
+        assert_eq!(
+            explicit_dir_batch["batch"]["preferences"]["autoCategorize"],
+            false
+        );
+        client
+            .call("batches.act", json!({ "id": exp_bid, "action": "discard" }))
+            .await
+            .unwrap();
+        client
+            .call("settings.set", json!({ "categorize": false }))
+            .await
+            .unwrap();
+
         let updated = client
             .call(
                 "batches.setPreferences",

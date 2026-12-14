@@ -80,8 +80,35 @@ pub fn task_title(url: &Url, title: Option<&str>) -> String {
         .unwrap_or_else(|| title_of(url))
 }
 
-/// 把 `text` 整理成能当文件主名的标题：文件名里不能出现的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，超过 200
-/// 字节时在字符边界截断（给编号与后缀留出文件名上限 255 字节的余量）。可能为空。
+/// 判断主名（或带扩展名时首个 `.` 之前的主名段）是否大小写不敏感命中 Windows 保留设备名。
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(|c: char| c.is_whitespace());
+    if base.is_empty() {
+        return false;
+    }
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    if base.len() == 4
+        && let Some(digit) = base.as_bytes().get(3)
+        && matches!(digit, b'1'..=b'9')
+        && (base[..3].eq_ignore_ascii_case("COM") || base[..3].eq_ignore_ascii_case("LPT"))
+    {
+        return true;
+    }
+    false
+}
+
+/// 把 `text` 整理成能当文件主名的标题：文件名里不能出现的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，对命中
+/// Windows 保留设备名的主名加 `_` 前缀转义，超过 200 字节时在字符边界截断（给编号与后缀留出文件名上限 255 字节的余量）。可能为空。
 pub(crate) fn clean_title(text: &str) -> String {
     let clean: String = text
         .chars()
@@ -94,9 +121,16 @@ pub(crate) fn clean_title(text: &str) -> String {
         })
         .collect();
     let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    truncate(trimmed, STEM_LIMIT)
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
-        .to_owned()
+    let capped =
+        truncate(trimmed, STEM_LIMIT).trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if is_windows_reserved_device_name(capped) {
+        let escaped = format!("_{capped}");
+        truncate(&escaped, STEM_LIMIT)
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+            .to_owned()
+    } else {
+        capped.to_owned()
+    }
 }
 
 /// `text` 的前缀，不超过 `limit` 字节、落在字符边界上。
@@ -727,6 +761,14 @@ mod tests {
         );
         assert_eq!(title("https://a.example/movie/manifest.mpd"), "movie");
         assert_eq!(title("https://a.example/clip.MPD"), "clip");
+        // Windows 保留设备名大小写不敏感加下划线前缀转义，非保留前缀如 console / COM10 不受影响
+        assert_eq!(clean_title("CON"), "_CON");
+        assert_eq!(clean_title("nul"), "_nul");
+        assert_eq!(clean_title("com1"), "_com1");
+        assert_eq!(clean_title("LPT9"), "_LPT9");
+        assert_eq!(clean_title("aux.mp4"), "_aux.mp4");
+        assert_eq!(clean_title("console"), "console");
+        assert_eq!(clean_title("COM10"), "COM10");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
