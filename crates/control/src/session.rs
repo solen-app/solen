@@ -662,6 +662,46 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .boxed(),
             )
         }
+        Call::DiskAccessGuide(req) => {
+            let action = match req.action {
+                call::DiskAccessGuideOp::Status => crate::DiskAccessGuideAction::Status,
+                call::DiskAccessGuideOp::Open => {
+                    let Some(id) = req.task_id else {
+                        return Err(Fault::invalid_params("action 为 open 时必须提供 taskId"));
+                    };
+                    crate::DiskAccessGuideAction::Open {
+                        task: TaskId(id),
+                        open_system_settings: req.open_system_settings.unwrap_or(true),
+                    }
+                }
+                call::DiskAccessGuideOp::Close => crate::DiskAccessGuideAction::Close,
+                call::DiskAccessGuideOp::Recheck => crate::DiskAccessGuideAction::Recheck,
+                call::DiskAccessGuideOp::SwitchToLogin => {
+                    crate::DiskAccessGuideAction::SwitchToLogin
+                }
+                call::DiskAccessGuideOp::Relaunch => crate::DiskAccessGuideAction::Relaunch,
+            };
+            let reply = context.host.disk_access_guide(action);
+            Done::Later(
+                async move {
+                    match reply.await {
+                        Ok(Ok(status)) => Ok(json!({
+                            "supported": status.supported,
+                            "open": status.open,
+                            "taskId": status.task_id.map(|id| id.0),
+                            "needsRelaunch": status.needs_relaunch,
+                            "deniedReason": status.denied_reason,
+                            "draggableAppPath": status.draggable_app_path,
+                            "openedSystemSettings": status.opened_system_settings,
+                            "windowNumber": status.window_number,
+                        })),
+                        Ok(Err(reason)) => Err(Fault::invalid_params(reason)),
+                        Err(_) => Err(Fault::internal("应用没有回应引导悬浮窗请求")),
+                    }
+                }
+                .boxed(),
+            )
+        }
     })
 }
 

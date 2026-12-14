@@ -36,7 +36,7 @@ use solen_app::{Kind, Offer, Seeding, Stage, Status};
 use solen_scene::Mode;
 
 pub use self::acts::{Act, Rank};
-use self::acts::{DISCARD, expired_acts, planned};
+use self::acts::{DISCARD, disk_access_acts, expired_acts, planned};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::files::FileLine;
@@ -119,8 +119,8 @@ impl Note {
 pub struct Trouble {
     pub reason: &'static str,
     pub advice: String,
-    /// 没能从浏览器读出 Cookie：缺权限时另给打开系统设置的按钮
-    pub cookies: bool,
+    /// 重新检查后仍被拒绝时的警告说明（显示在说明下方，警告色）
+    pub warning: Option<String>,
     /// 关联插件的跳转入口：`(插件编号, 是否直接定位到插件设置)`
     pub plugin: Option<(String, bool)>,
 }
@@ -176,6 +176,10 @@ pub struct Around<'a> {
     pub settings: Option<&'a solen_app::Settings>,
     /// 其他等待同一插件与相同账号目标的任务数（`Ask::AccountRequired` 舞台提示 `K`）
     pub other_waiting_for_account: usize,
+    /// 当前任务在 macOS「完全磁盘访问权限」引导中的状态快照（稿 `D3`）
+    pub disk_access: crate::disk_access::TaskGuideState,
+    /// 当前 `WebCookiesDenied` 任务关联的插件编号（供失败页「打开插件设置」）
+    pub cookies_denied_plugin: Option<String>,
 }
 
 /// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
@@ -219,8 +223,16 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         Status::Done => done::scene(row, around),
     };
     if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) && offer(row).is_none() {
+        let macos_cookies_denied = cfg!(target_os = "macos")
+            && !row.logging_in()
+            && matches!(
+                &row.task.status,
+                Status::Failed(failure) if failure.kind == solen_app::FailureKind::WebCookiesDenied
+            );
         scene.acts = if scene.expired_recovery {
             expired_acts(row, around.replaceable_plugin.as_deref())
+        } else if macos_cookies_denied {
+            disk_access_acts(&around.disk_access, around.cookies_denied_plugin.clone())
         } else {
             planned(row, around.plugin_installable)
         };
@@ -348,6 +360,8 @@ mod testing {
             replaceable_plugin: None,
             settings: None,
             other_waiting_for_account: 0,
+            disk_access: crate::disk_access::TaskGuideState::default(),
+            cookies_denied_plugin: None,
         }
     }
 

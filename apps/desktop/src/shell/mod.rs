@@ -381,17 +381,23 @@ impl Shell {
             return_to_batch: None,
             stage_login: None,
             _flow_listener: flow_listener,
-            _subscriptions: vec![
-                typed,
-                searched,
-                picked,
-                changed,
-                reconfigured,
-                focus_lost,
-                released,
-                updated,
-                paged,
-            ],
+            _subscriptions: {
+                let mut subs = vec![
+                    typed,
+                    searched,
+                    picked,
+                    changed,
+                    reconfigured,
+                    focus_lost,
+                    released,
+                    updated,
+                    paged,
+                ];
+                if let Some(guide) = crate::disk_access::DiskAccessGuide::try_get(cx) {
+                    subs.push(cx.observe(&guide, |_, _, cx| cx.notify()));
+                }
+                subs
+            },
         };
         shell.sync_clipboard_monitor(window, cx);
         shell.sync_standby(cx);
@@ -639,6 +645,9 @@ impl Shell {
             .ok()
             .flatten()
             .map(|(_, name, name_i18n)| crate::i18n::plugin(&name, &name_i18n).to_string());
+        let disk_access = crate::disk_access::DiskAccessGuide::task_state(row.task.id, cx);
+        let cookies_denied_plugin =
+            crate::disk_access::DiskAccessGuide::denied_plugin_id(tasks, row.task.id);
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
@@ -654,6 +663,8 @@ impl Shell {
             replaceable_plugin,
             settings: Some(tasks.settings()),
             other_waiting_for_account,
+            disk_access,
+            cookies_denied_plugin,
         };
         Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
     }

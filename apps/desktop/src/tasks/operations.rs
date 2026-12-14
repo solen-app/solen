@@ -621,6 +621,20 @@ impl Tasks {
         self.service.stop(id);
     }
 
+    /// 在任务 `id` 的信号时间线上追加一条事件记录并刷新视图。
+    pub fn record_signal(
+        &mut self,
+        id: TaskId,
+        level: Level,
+        message: Message,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self.row_mut(id) {
+            row.signal(level, message);
+            cx.notify();
+        }
+    }
+
     /// 任务不在运行时：暂停与失败的读一次任务目录（BT 为存着的续传数据），完成的查一次输出在不在；放弃中的什么也不做
     /// （目录正在删）。
     pub(super) fn after_stop(&mut self, id: TaskId, cx: &mut Context<Self>) {

@@ -59,6 +59,23 @@ pub enum Act {
     ReplaceRedownload,
     /// 过期恢复核对未通过：清除未确认记录，换一个地址重试
     ReplaceTryAnother,
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：打开系统设置并显示原生悬浮窗
+    OpenDiskAccessSettings {
+        primary: bool,
+    },
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：按原任务重新检查并继续
+    RecheckDiskAccess,
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：重新打开 Solen 并在重开后自动重试一次
+    RelaunchForDiskAccess,
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：改用内置网页登录
+    SwitchToBuiltinLogin {
+        rank: Rank,
+    },
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：「更多 ▾」菜单（收纳改用内置网页登录、打开插件设置与重开入口）
+    DiskAccessMore {
+        plugin: Option<String>,
+        relaunch: bool,
+    },
 }
 
 /// 一个操作画得多重。
@@ -123,6 +140,33 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
         };
         Act::Do(action, rank)
     }));
+    acts
+}
+
+/// macOS「完全磁盘访问权限」失败页（稿 `D3`）的操作排布：
+/// - 未点过「打开系统设置」：`[放弃任务, (打开插件设置)?, 改用内置网页登录, 打开系统设置(主)]`；
+/// - 点过「打开系统设置」：`[放弃任务, 更多 ▾(改用内置网页登录、打开插件设置、需重开时含重新打开 Solen), 打开系统设置(次), 重新检查并继续(主)]`。
+pub(super) fn disk_access_acts(
+    state: &crate::disk_access::TaskGuideState,
+    plugin: Option<String>,
+) -> Vec<Act> {
+    let mut acts = vec![DISCARD];
+    if state.opened {
+        acts.push(Act::DiskAccessMore {
+            plugin,
+            relaunch: state.needs_relaunch,
+        });
+        acts.push(Act::OpenDiskAccessSettings { primary: false });
+        acts.push(Act::RecheckDiskAccess);
+    } else {
+        if let Some(id) = plugin {
+            acts.push(Act::ViewPlugin { id, settings: true });
+        }
+        acts.push(Act::SwitchToBuiltinLogin {
+            rank: Rank::Secondary,
+        });
+        acts.push(Act::OpenDiskAccessSettings { primary: true });
+    }
     acts
 }
 
@@ -250,6 +294,42 @@ mod tests {
                     primary: false,
                 },
                 Act::ReplaceFromSourcePage { primary: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn disk_access_acts_promote_recheck_after_opening_system_settings() {
+        let initial = crate::disk_access::TaskGuideState::default();
+        assert_eq!(
+            disk_access_acts(&initial, Some("demo".into())),
+            [
+                DISCARD,
+                Act::ViewPlugin {
+                    id: "demo".into(),
+                    settings: true,
+                },
+                Act::SwitchToBuiltinLogin {
+                    rank: Rank::Secondary,
+                },
+                Act::OpenDiskAccessSettings { primary: true },
+            ]
+        );
+        let opened = crate::disk_access::TaskGuideState {
+            opened: true,
+            recheck_denied: Some("系统拒绝访问 Chrome 数据目录".into()),
+            needs_relaunch: true,
+        };
+        assert_eq!(
+            disk_access_acts(&opened, Some("demo".into())),
+            [
+                DISCARD,
+                Act::DiskAccessMore {
+                    plugin: Some("demo".into()),
+                    relaunch: true,
+                },
+                Act::OpenDiskAccessSettings { primary: false },
+                Act::RecheckDiskAccess,
             ]
         );
     }

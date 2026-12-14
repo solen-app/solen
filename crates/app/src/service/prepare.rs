@@ -1110,8 +1110,8 @@ impl Shared {
                         .map_err(|_| Error::InvalidInput(format!("{id}的登录用的网页已不在")))?;
                     return Ok(task);
                 }
-                // 定下的任务到网页里登录：这一轮在运行表里，别的回答同别的操作一样报在运行
-                if task.spec.pending().is_none() {
+                // 失败态任务到网页里登录：这一轮在运行表里，别的回答同别的操作一样报在运行
+                if !matches!(task.status, Status::Waiting(_)) {
                     return Err(Error::Running(id));
                 }
             }

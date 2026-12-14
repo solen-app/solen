@@ -960,6 +960,211 @@ fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
     assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
 }
 
+/// 浏览器登录信息被拒（`web-cookies-denied`）后，任务（含尚在准备阶段的 `Pending` 与已定稿的 `Web`）
+/// 均可通过 `open_page` 转入内置网页登录，拿到网页 Cookie 并入请求头后自动继续。
+#[test]
+fn web_cookies_denied_task_can_switch_to_builtin_login_and_resume() {
+    use axum::http::StatusCode;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = test_dir("cookies-denied-login");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let allowed = Arc::new(AtomicBool::new(false));
+    let base = runtime.block_on(async {
+        let (a, _) = samples();
+        let gate_page = allowed.clone();
+        let gate_seg = allowed.clone();
+        let gate_seg2 = allowed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                get(|| async { r#"{"version":1,"plugins":{}}"# }),
+            )
+            .route(
+                "/page",
+                get(move || async move {
+                    if gate_page.load(Ordering::SeqCst) {
+                        Html(
+                            "<html><head><title>两路</title></head><body><video>\
+                             <source src=\"/a.ts\" type=\"video/mp2t\"></video></body></html>",
+                        )
+                        .into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/file.bin",
+                get(move || async move {
+                    if gate_seg.load(Ordering::SeqCst) {
+                        (
+                            [
+                                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                                (
+                                    axum::http::header::CONTENT_DISPOSITION,
+                                    "attachment; filename=\"file.bin\"",
+                                ),
+                            ],
+                            vec![0xABu8; 2048],
+                        )
+                            .into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/a.ts",
+                get(move || async move {
+                    if gate_seg2.load(Ordering::SeqCst) {
+                        a.clone().into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+    let plugins_root = dir.join("plugins");
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&plugins_root, &mut store);
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(plugins_root, base.join("index.json").unwrap()),
+    );
+    let folder = dir.join("out");
+    std::fs::create_dir_all(&folder).unwrap();
+    let denied = Status::Failed(Failure {
+        kind: FailureKind::WebCookiesDenied,
+        message: "系统拒绝访问 Chrome 数据目录".to_owned(),
+    });
+
+    // 1. 准备阶段（Pending）以 WebCookiesDenied 停下，改用内置网页登录并保留/合并 Cookie 后自动继续下载完成
+    async fn timed<F: Future>(fut: F, label: &'static str) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(3), fut)
+            .await
+            .unwrap_or_else(|_| panic!("timeout at {label}"))
+    }
+    let pending_id = runtime
+        .block_on(service.paste(base.join("file.bin").unwrap().as_str(), &folder, 1))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap()
+        .id;
+    service.pause(pending_id);
+    let _ = runtime.block_on(timed(
+        ended(&mut events, pending_id),
+        "initial pending paused",
+    ));
+    service
+        .handle
+        .shared
+        .write(|tx| store::set_status(tx, pending_id, &denied))
+        .unwrap();
+
+    let open = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(LoginHost {
+        pages: Mutex::new(Vec::new()),
+        open: open.clone(),
+        cookies: vec![crate::page::Cookie {
+            name: "sid".to_owned(),
+            value: "from-builtin".to_owned(),
+            cross_site: false,
+        }],
+    });
+    service.set_page_host(host, PagePace::default());
+    assert!(
+        service
+            .actions(pending_id)
+            .unwrap()
+            .actions
+            .contains(&Action::OpenPage)
+    );
+
+    let asking = Stage::Asking(Offer::Page(crate::PageAsk::Login));
+    service.open_page(pending_id).unwrap();
+    runtime.block_on(timed(
+        staged(&mut events, pending_id, Some(&asking)),
+        "pending asking 1",
+    ));
+    assert_eq!(open.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        service.actions(pending_id).unwrap().actions,
+        [Action::Pause, Action::Discard]
+    );
+    assert!(matches!(
+        service.choose(pending_id, Answer::Headers(Vec::new())),
+        Err(Error::Running(_))
+    ));
+    service.choose(pending_id, Answer::SkipLogin).unwrap();
+    assert_eq!(
+        runtime.block_on(timed(ended(&mut events, pending_id), "pending skip login")),
+        denied
+    );
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+
+    service.open_page(pending_id).unwrap();
+    runtime.block_on(timed(
+        staged(&mut events, pending_id, Some(&asking)),
+        "pending asking 2",
+    ));
+    allowed.store(true, Ordering::SeqCst);
+    service.choose(pending_id, Answer::LoggedIn).unwrap();
+    // 登录拿到 Cookie 后自动回到准备流程并持久化了 Cookie 请求头
+    let after = runtime.block_on(timed(ended(&mut events, pending_id), "pending after login"));
+    assert_eq!(after, Status::Done);
+    assert_eq!(
+        service.task(pending_id).unwrap().spec.headers,
+        [("Cookie".to_owned(), "sid=from-builtin".to_owned())]
+    );
+
+    // 2. 已定稿（Web）任务以 WebCookiesDenied 停下，同样支持转入内置网页登录并继续下载完成
+    allowed.store(false, Ordering::SeqCst);
+    let web_id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.join("web"),
+            Some(key("0")),
+            None,
+            Container::Original,
+            "ts",
+        ),
+    );
+    let _ = runtime.block_on(timed(ended(&mut events, web_id), "initial web ended"));
+    service
+        .handle
+        .shared
+        .write(|tx| store::set_status(tx, web_id, &denied))
+        .unwrap();
+    assert!(
+        service
+            .actions(web_id)
+            .unwrap()
+            .actions
+            .contains(&Action::OpenPage)
+    );
+    service.open_page(web_id).unwrap();
+    runtime.block_on(timed(
+        staged(&mut events, web_id, Some(&asking)),
+        "web asking",
+    ));
+    allowed.store(true, Ordering::SeqCst);
+    service.choose(web_id, Answer::LoggedIn).unwrap();
+    assert_eq!(
+        runtime.block_on(timed(ended(&mut events, web_id), "web after login")),
+        Status::Done
+    );
+}
+
 /// 网页视频从混流格式无损提取原音轨：仅保留音频流写出 `.m4a`，返回时长且无视频分辨率。
 #[test]
 fn single_muxed_web_format_extracts_audio_only_to_m4a() {
