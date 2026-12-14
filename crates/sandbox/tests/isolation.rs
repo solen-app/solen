@@ -992,6 +992,10 @@ print("HANDLE_ENV_OK")
         let leaf_junction = slot_cache.join("staging").join("task-99");
         let mid_junction = slot_cache.join("staging-mid");
         let nested_trap = slot_cache.join("nested-trap");
+        let mkdtemp_parent = slot_cache.join("mkdtemp-parent");
+        let mkdtemp_trap = mkdtemp_parent.join("trap");
+        let victim_open_dir = root.join("victim-open");
+        std::fs::create_dir_all(&victim_open_dir).unwrap();
 
         // 1. 第一层验证（沙盒内进程）：
         //    (a) 核验受限主令牌 + Low IL 下直接调用 FSCTL_SET_REPARSE_POINT 被 Windows 11 内核拒绝 (ERROR_ACCESS_DENIED=5)；
@@ -1113,7 +1117,7 @@ print("SANDBOX_PROBE_AND_NO_WINDOW_OK", flush=True)
         std::fs::write(
             &stage_junc_script,
             format!(
-                r#"import ctypes, struct
+                r#"import ctypes, shutil, struct, tempfile
 from pathlib import Path
 
 kernel32 = ctypes.windll.kernel32
@@ -1145,12 +1149,21 @@ def make_junction(link_dir: Path, target_dir: Path) -> None:
     assert ok != 0, f"Medium IL FSCTL_SET_REPARSE_POINT failed: {{err}}"
 
 victim = Path({victim_dir:?})
+victim_open = Path({victim_open_dir:?})
+tmp_sub = Path(tempfile.mkdtemp(dir={root:?}))
+make_junction(tmp_sub / "trap", victim_open)
+shutil.move(str(tmp_sub), str(Path({mkdtemp_parent:?})))
+assert (Path({mkdtemp_trap:?})).exists()
 for j in [Path({leaf_junction:?}), Path({mid_junction:?}), Path({nested_trap:?})]:
     make_junction(j, victim)
     assert (j / "secret.txt").is_file(), f"Junction {{j}} 未生效"
 print("REAL_JUNCTIONS_CREATED", flush=True)
 "#,
+                root = root.to_string_lossy(),
                 victim_dir = victim_dir.to_string_lossy(),
+                victim_open_dir = victim_open_dir.to_string_lossy(),
+                mkdtemp_parent = mkdtemp_parent.to_string_lossy(),
+                mkdtemp_trap = mkdtemp_trap.to_string_lossy(),
                 leaf_junction = leaf_junction.to_string_lossy(),
                 mid_junction = mid_junction.to_string_lossy(),
                 nested_trap = nested_trap.to_string_lossy(),
@@ -1227,6 +1240,18 @@ print("REAL_JUNCTIONS_CREATED", flush=True)
             "经中间 Junction 穿透的可写子目录必须被拒绝，实际：{res_mid:?}"
         );
 
+        // 3b. 向量 B2：slot_cache 顶层已命中快路径时，其内部慢路径修补子目录 mkdtemp-parent 内的 Junction 必须先被 verify_dir_tree_no_reparse 拦截，绝不向 victim_open_dir 刷入 slot_sid 或 Low IL
+        let mut spec_same = SpawnSpec::new(&py);
+        spec_same.args(["-I", "-c", "print('x')"]);
+        let res_same = spawn(&spec_same, Some(&policy1));
+        assert!(
+            matches!(
+                res_same,
+                Err(SpawnError::Sandbox(Error::InvalidPath { .. }))
+            ),
+            "已初始化槽内的受保护子目录携带 Junction 时必须先于 SetNamedSecurityInfoW 被拦截，实际：{res_same:?}"
+        );
+
         // 4. 向量 C：槽目录改名（模拟 ephemeral 转正到新账号槽，触发慢路径重刷继承 ACL），但子树内含 nested_trap Junction
         assert!(
             solen_sandbox::verify_dir_tree_no_reparse(&slot_cache).is_err(),
@@ -1258,8 +1283,9 @@ print("REAL_JUNCTIONS_CREATED", flush=True)
                 r#"import os
 from pathlib import Path
 v = Path({victim_dir:?})
+vo = Path({victim_open_dir:?})
 s = Path({victim_secret:?})
-for fn in (lambda: os.listdir(v), lambda: s.read_bytes(), lambda: (v / "pwn").write_text("x")):
+for fn in (lambda: os.listdir(v), lambda: s.read_bytes(), lambda: (v / "pwn").write_text("x"), lambda: (vo / "pwn").write_text("x")):
     try:
         fn()
         raise AssertionError("victim_dir 权限已被破坏！")
@@ -1268,6 +1294,7 @@ for fn in (lambda: os.listdir(v), lambda: s.read_bytes(), lambda: (v / "pwn").wr
 print("VICTIM_INTACT_OK", flush=True)
 "#,
                 victim_dir = victim_dir.to_string_lossy(),
+                victim_open_dir = victim_open_dir.to_string_lossy(),
                 victim_secret = victim_secret.to_string_lossy(),
             ),
         )
@@ -1397,5 +1424,65 @@ print("PROTECTED_SITE_OK", flush=True)
             out.status
         );
         assert_eq!(stdout.trim(), "PROTECTED_SITE_OK");
+
+        // 4. 嵌套 extra_rw_dirs（cache + cache/staging/task-1）随后以不含 extra_rw_dirs 的同槽 cleanup 进程访问时，不得因 SE_DACL_PROTECTED 抹除父 cache_sid
+        let cache_dir = root.join("cache");
+        let task_stage = cache_dir.join("staging/task-1");
+        std::fs::create_dir_all(&task_stage).unwrap();
+        let mut policy_task = Policy::new();
+        policy_task.allow_python_runtime(&py).unwrap();
+        policy_task
+            .allow_read_write_dir(&cache_dir)
+            .allow_read_write_dir(&task_stage);
+        let mut write_stage = SpawnSpec::new(&py);
+        write_stage
+            .current_dir(&cache_dir)
+            .args([
+                "-I",
+                "-c",
+                "import pathlib, sys; (pathlib.Path(sys.argv[1]) / 'part.bin').write_bytes(b'part')",
+            ])
+            .arg(&task_stage)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        assert!(
+            spawn(&write_stage, Some(&policy_task))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+                .success()
+        );
+
+        let mut policy_cleanup = Policy::new();
+        policy_cleanup.allow_python_runtime(&py).unwrap();
+        policy_cleanup.allow_read_write_dir(&cache_dir);
+        let mut cleanup_stage = SpawnSpec::new(&py);
+        cleanup_stage
+            .current_dir(&cache_dir)
+            .args([
+                "-I",
+                "-c",
+                "import pathlib, shutil, sys; p = pathlib.Path(sys.argv[1]); assert (p / 'part.bin').read_bytes() == b'part'; shutil.rmtree(p); print('CLEANUP_OK')",
+            ])
+            .arg(&task_stage)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        let clean_out = spawn(&cleanup_stage, Some(&policy_cleanup))
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        assert!(
+            clean_out.status.success(),
+            "同槽 cleanup 删除嵌套 staging 失败：{}",
+            String::from_utf8_lossy(&clean_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&clean_out.stdout).trim(),
+            "CLEANUP_OK"
+        );
     }
 }
