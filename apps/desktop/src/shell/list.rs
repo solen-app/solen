@@ -4,13 +4,14 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div, list,
-    px,
+    AnyElement, AppContext as _, Bounds, ClickEvent, Context, Entity, EventEmitter, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas, div,
+    list, point, px, size,
 };
 use solen_app::{
-    Ask, CloudProgress, Kind, Offer, PageAsk, Stage, Status, Step, TaskId, TorrentPhase,
+    Ask, Batch, BatchId, BatchMediaKind, BatchPhase, BatchProbeState, CloudProgress, Kind, Offer,
+    PageAsk, Stage, Status, Step, TaskId, TorrentPhase,
 };
 
 use crate::tasks::{Amount, FileAmount, Row, Tasks, finished_text};
@@ -123,6 +124,24 @@ impl KindFilter {
             KindFilter::Cloud => matches!(row.task.spec.kind, Kind::Cloud(_)),
         }
     }
+
+    fn matches_batch(self, batch: &Batch, members: &[&Row]) -> bool {
+        if self == KindFilter::All {
+            return true;
+        }
+        if batch.phase == BatchPhase::Previewing {
+            batch.items.iter().any(|item| match self {
+                KindFilter::All => true,
+                KindFilter::File => item.media_kind == BatchMediaKind::File,
+                KindFilter::Video => item.media_kind.uses_video_preferences() && !item.meta.live,
+                KindFilter::Live => item.meta.live,
+                KindFilter::Torrent => item.media_kind == BatchMediaKind::Torrent,
+                KindFilter::Cloud => false,
+            })
+        } else {
+            members.iter().any(|row| self.matches(row))
+        }
+    }
 }
 
 /// 排队行拖动时的负载。
@@ -148,12 +167,34 @@ impl Render for DragGhost {
     }
 }
 
-/// 列表的一行：组标题（组与里面的任务数）、一个任务，或排队组末尾的拖放区。
+/// 列表当前选中的对象（单任务或整个批次）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum SelectedItem {
+    Task(TaskId),
+    Batch(BatchId),
+}
+
+/// 列表的一行：组标题（组与里面的任务/批次数）、一个批次、一个任务（`from_batch` 表示由后台运行中的批次浮出到「等你处理」或搜索结果的单条），或排队组末尾的拖放区。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Entry {
     Group(Group, usize),
-    Task(TaskId, Group),
+    Batch(BatchId, Group),
+    Task {
+        id: TaskId,
+        group: Group,
+        from_batch: Option<BatchId>,
+    },
     QueueTail,
+}
+
+impl Entry {
+    fn selectable(self) -> Option<SelectedItem> {
+        match self {
+            Entry::Batch(id, _) => Some(SelectedItem::Batch(id)),
+            Entry::Task { id, .. } => Some(SelectedItem::Task(id)),
+            Entry::Group(..) | Entry::QueueTail => None,
+        }
+    }
 }
 
 /// 选中怎么换的。
@@ -171,8 +212,12 @@ pub enum By {
 
 /// 列表告诉窗口的。
 pub enum ListEvent {
-    /// 选中换了；没有任务时 `id` 为 None
-    Selected { id: Option<TaskId>, by: By },
+    /// 选中换了；`from_batch` 非空表示点的是从批次浮出的单条任务（单任务舞台左上显示 `‹ 批次名` 返回）
+    Selected {
+        item: Option<SelectedItem>,
+        from_batch: Option<BatchId>,
+        by: By,
+    },
     /// 多选集合发生变化
     SelectionChanged,
     /// 点击「排队中」组标题右侧的「同时 N 个 ▾」
@@ -184,7 +229,7 @@ pub struct TaskList {
     /// 按显示的顺序
     entries: Vec<Entry>,
     state: ListState,
-    selected: Option<TaskId>,
+    selected: Option<SelectedItem>,
     /// 多选集合（数量 >= 2 时进入多选模式；按选中或列表顺序维护）
     multi: Vec<TaskId>,
     /// Shift 连选锚点
@@ -193,8 +238,8 @@ pub struct TaskList {
     search: String,
     /// 类型筛选
     kind_filter: KindFilter,
-    /// 要选中、还没加进列表的任务（粘贴的结果可能比任务的事件先到）：加进来时选中它
-    wanted: Option<(TaskId, By)>,
+    /// 要选中、还没加进列表的对象（粘贴的结果可能比事件先到）：加进来时选中它
+    wanted: Option<(SelectedItem, By)>,
     /// 有准备中的行时让小弧转动的定时器；没有时为 None
     spinning: Option<Task<()>>,
     /// 小弧从哪一刻开始转
@@ -224,12 +269,26 @@ impl TaskList {
             _tasks: observing,
         };
         list.sync(cx);
-        list.selected = list.first_task();
-        list.anchor = list.selected;
+        list.selected = list.first_selectable();
+        list.anchor = list.selected();
         list
     }
 
     pub fn selected(&self) -> Option<TaskId> {
+        match self.selected {
+            Some(SelectedItem::Task(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn selected_batch(&self) -> Option<BatchId> {
+        match self.selected {
+            Some(SelectedItem::Batch(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn selected_item(&self) -> Option<SelectedItem> {
         self.selected
     }
 
@@ -243,7 +302,7 @@ impl TaskList {
         self.entries
             .iter()
             .filter_map(|entry| match entry {
-                Entry::Task(id, _) if self.multi.contains(id) => Some(*id),
+                Entry::Task { id, .. } if self.multi.contains(id) => Some(*id),
                 _ => None,
             })
             .collect()
@@ -265,14 +324,14 @@ impl TaskList {
             .entries
             .iter()
             .filter_map(|entry| match entry {
-                Entry::Task(id, _) => Some(*id),
-                Entry::Group(..) | Entry::QueueTail => None,
+                Entry::Task { id, .. } => Some(*id),
+                Entry::Group(..) | Entry::Batch(..) | Entry::QueueTail => None,
             })
             .collect();
         if all.len() >= 2 {
             self.multi = all;
             if self.selected.is_none() {
-                self.selected = self.multi.first().copied();
+                self.selected = self.multi.first().copied().map(SelectedItem::Task);
             }
             cx.emit(ListEvent::SelectionChanged);
             cx.notify();
@@ -303,35 +362,99 @@ impl TaskList {
         &self.search
     }
 
-    /// 当前可见的任务总数（搜索与类型筛选之后）。
+    /// 当前可见的任务与批次行数（搜索与类型筛选之后）。
     pub fn visible_task_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| matches!(entry, Entry::Task(..)))
+            .filter(|entry| matches!(entry, Entry::Task { .. } | Entry::Batch(..)))
             .count()
     }
 
-    /// 选中任务 `id` 并滚到看得见；它还不在列表里时等它加进来再选。
+    /// 选中任务 `id` 并滚到看得见；若该任务折叠在所属批次内（不在当前展开行里），也直接切换到该任务并记下所属批次以便返回。
     pub fn select(&mut self, id: TaskId, by: By, cx: &mut Context<Self>) {
-        let Some(index) = self.index_of(id) else {
-            self.wanted = Some((id, by));
+        self.select_with_origin(SelectedItem::Task(id), None, by, cx);
+    }
+
+    /// 选中批次 `id` 并滚到看得见。
+    pub fn select_batch(&mut self, id: BatchId, by: By, cx: &mut Context<Self>) {
+        self.select_with_origin(SelectedItem::Batch(id), None, by, cx);
+    }
+
+    /// 从批次舞台下钻进入子任务 `id` 的舞台（保留 `from_batch` 供左上 `‹ 批次名` 返回；已删除的任务忽略）。
+    pub fn drill_into_task(&mut self, id: TaskId, batch_id: BatchId, cx: &mut Context<Self>) {
+        if self.tasks.read(cx).row(id).is_none() {
             return;
-        };
+        }
+        self.select_with_origin(SelectedItem::Task(id), Some(batch_id), By::Click, cx);
+    }
+
+    fn select_with_origin(
+        &mut self,
+        target: SelectedItem,
+        explicit_batch: Option<BatchId>,
+        by: By,
+        cx: &mut Context<Self>,
+    ) {
+        let index_and_batch = self.index_of_item(target);
+        if index_and_batch.is_none() {
+            // 若是已存在于 Tasks 中但此刻折叠在批次里的子任务，允许直接作为舞台当前选中项
+            if let SelectedItem::Task(tid) = target
+                && let Some(row) = self.tasks.read(cx).row(tid)
+            {
+                let from_batch = explicit_batch.or(row.task.batch_id);
+                let had_multi = !self.multi.is_empty();
+                self.multi.clear();
+                self.wanted = None;
+                self.selected = Some(target);
+                self.anchor = Some(tid);
+                if let Some(bid) = from_batch
+                    && let Some((b_idx, _)) = self.index_of_item(SelectedItem::Batch(bid))
+                {
+                    self.state.scroll_to_reveal_item(b_idx);
+                }
+                if had_multi {
+                    cx.emit(ListEvent::SelectionChanged);
+                }
+                cx.emit(ListEvent::Selected {
+                    item: Some(target),
+                    from_batch,
+                    by,
+                });
+                cx.notify();
+                return;
+            }
+            self.wanted = Some((target, by));
+            return;
+        }
+        let (index, entry_batch) = index_and_batch.expect("上方已判断存在");
+        let from_batch = explicit_batch.or(entry_batch);
         let had_multi = !self.multi.is_empty();
         self.multi.clear();
         self.wanted = None;
         self.state.scroll_to_reveal_item(index);
-        self.selected = Some(id);
-        self.anchor = Some(id);
+        self.selected = Some(target);
+        if let SelectedItem::Task(tid) = target {
+            self.anchor = Some(tid);
+        }
         if had_multi {
             cx.emit(ListEvent::SelectionChanged);
         }
-        cx.emit(ListEvent::Selected { id: Some(id), by });
+        cx.emit(ListEvent::Selected {
+            item: Some(target),
+            from_batch,
+            by,
+        });
         cx.notify();
     }
 
-    /// 处理点击行：⌘/Ctrl 逐个加减，Shift 按当前可见列表连选，普通点击单选。
-    fn click_row(&mut self, id: TaskId, event: &ClickEvent, cx: &mut Context<Self>) {
+    /// 处理点击任务行：⌘/Ctrl 逐个加减，Shift 按当前可见列表连选，普通点击单选。
+    fn click_row(
+        &mut self,
+        id: TaskId,
+        from_batch: Option<BatchId>,
+        event: &ClickEvent,
+        cx: &mut Context<Self>,
+    ) {
         let mods = event.modifiers();
         let toggle = if cfg!(target_os = "macos") {
             mods.platform
@@ -339,12 +462,12 @@ impl TaskList {
             mods.control
         };
         if toggle {
-            if self.multi.is_empty() && self.selected == Some(id) {
+            if self.multi.is_empty() && self.selected == Some(SelectedItem::Task(id)) {
                 return;
             }
             let prev_selected = self.selected;
             if self.multi.is_empty()
-                && let Some(prev) = self.selected
+                && let Some(SelectedItem::Task(prev)) = self.selected
             {
                 self.multi.push(prev);
             }
@@ -352,18 +475,19 @@ impl TaskList {
                 self.multi.remove(pos);
                 if self.multi.len() == 1 {
                     let remain = self.multi.remove(0);
-                    self.selected = Some(remain);
+                    self.selected = Some(SelectedItem::Task(remain));
                     self.anchor = Some(remain);
                 }
             } else {
                 self.multi.push(id);
-                self.selected = Some(id);
+                self.selected = Some(SelectedItem::Task(id));
                 self.anchor = Some(id);
             }
             cx.emit(ListEvent::SelectionChanged);
             if !self.is_multi() && self.selected != prev_selected {
                 cx.emit(ListEvent::Selected {
-                    id: self.selected,
+                    item: self.selected,
+                    from_batch: None,
                     by: By::List,
                 });
             }
@@ -373,11 +497,11 @@ impl TaskList {
                 .entries
                 .iter()
                 .filter_map(|e| match e {
-                    Entry::Task(tid, _) => Some(*tid),
-                    Entry::Group(..) | Entry::QueueTail => None,
+                    Entry::Task { id: tid, .. } => Some(*tid),
+                    Entry::Group(..) | Entry::Batch(..) | Entry::QueueTail => None,
                 })
                 .collect();
-            let anchor = self.anchor.or(self.selected).unwrap_or(id);
+            let anchor = self.anchor.or(self.selected()).unwrap_or(id);
             let a = visible.iter().position(|x| *x == anchor);
             let b = visible.iter().position(|x| *x == id);
             if let (Some(a), Some(b)) = (a, b) {
@@ -385,70 +509,94 @@ impl TaskList {
                 let range: Vec<TaskId> = visible[lo..=hi].to_vec();
                 if range.len() >= 2 {
                     self.multi = range;
-                    self.selected = Some(id);
+                    self.selected = Some(SelectedItem::Task(id));
                     cx.emit(ListEvent::SelectionChanged);
                     cx.notify();
                     return;
                 }
             }
-            self.select(id, By::Click, cx);
+            self.select_with_origin(SelectedItem::Task(id), from_batch, By::Click, cx);
         } else {
-            self.select(id, By::Click, cx);
+            self.select_with_origin(SelectedItem::Task(id), from_batch, By::Click, cx);
         }
     }
 
-    /// 换到列表里的下一个任务（`down` 为 false 时上一个）；已在头尾时不动。
+    /// 换到列表里的下一个可选行（`down` 为 false 时上一个）；已在头尾时不动。
     pub fn step(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some(at) = self.selected.and_then(|id| self.index_of(id)) else {
+        let Some((at, _)) = self.selected.and_then(|item| self.index_of_item(item)) else {
             return;
         };
-        let task = |entry: &Entry| match entry {
-            Entry::Task(id, _) => Some(*id),
+        let pick = |entry: &Entry| match *entry {
+            Entry::Batch(id, _) => Some((SelectedItem::Batch(id), None)),
+            Entry::Task { id, from_batch, .. } => Some((SelectedItem::Task(id), from_batch)),
             Entry::Group(..) | Entry::QueueTail => None,
         };
         let next = if down {
-            self.entries[at + 1..].iter().find_map(task)
+            self.entries[at + 1..].iter().find_map(pick)
         } else {
-            self.entries[..at].iter().rev().find_map(task)
+            self.entries[..at].iter().rev().find_map(pick)
         };
-        if let Some(id) = next {
-            self.select(id, By::Key, cx);
+        if let Some((target, from_batch)) = next {
+            self.select_with_origin(target, from_batch, By::Key, cx);
         }
     }
 
-    fn index_of(&self, id: TaskId) -> Option<usize> {
+    fn index_of_item(&self, target: SelectedItem) -> Option<(usize, Option<BatchId>)> {
         self.entries
             .iter()
-            .position(|entry| matches!(entry, Entry::Task(at, _) if *at == id))
+            .enumerate()
+            .find_map(|(idx, entry)| match (*entry, target) {
+                (Entry::Batch(bid, _), SelectedItem::Batch(want)) if bid == want => {
+                    Some((idx, None))
+                }
+                (
+                    Entry::Task {
+                        id: tid,
+                        from_batch,
+                        ..
+                    },
+                    SelectedItem::Task(want),
+                ) if tid == want => Some((idx, from_batch)),
+                _ => None,
+            })
     }
 
-    fn first_task(&self) -> Option<TaskId> {
-        self.entries.iter().find_map(|entry| match entry {
-            Entry::Task(id, _) => Some(*id),
-            Entry::Group(..) | Entry::QueueTail => None,
-        })
+    fn first_selectable(&self) -> Option<SelectedItem> {
+        self.entries.iter().find_map(|entry| entry.selectable())
     }
 
-    /// 任务变了：重排各行，只把变了的一段告诉虚拟列表（滚动位置不动）；选中的任务不在了时换一个；有准备中的行时
+    /// 任务或批次变了：重排各行，只把变了的一段告诉虚拟列表（滚动位置不动）；选中的项不在了时换一个；有准备中或探测中的行时
     /// 让小弧转起来。
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let filtered: Vec<&Row> = {
+        let (entries, spinning_needed, keep_folded_task) = {
             let tasks = self.tasks.read(cx);
-            let q = self.search.trim().to_ascii_lowercase();
-            tasks
+            let q = self.search.trim().to_lowercase();
+            let entries = arrange_all(tasks.rows(), tasks.batches(), self.kind_filter, &q);
+            let preparing = tasks
                 .rows()
                 .iter()
-                .filter(|row| self.kind_filter.matches(row) && matches_search(row, &q))
-                .collect()
+                .any(|row| row.task.status == Status::Preparing)
+                || tasks.batches().iter().any(|b| {
+                    b.phase == BatchPhase::Previewing
+                        && b.items
+                            .iter()
+                            .any(|i| matches!(i.probe_state, BatchProbeState::Probing))
+                });
+            let keep_folded = match self.selected {
+                Some(SelectedItem::Task(tid)) => {
+                    tasks.row(tid).is_some_and(|r| r.task.batch_id.is_some())
+                }
+                _ => false,
+            };
+            (entries, preparing, keep_folded)
         };
-        let entries = arrange_refs(&filtered);
         let old = std::mem::replace(&mut self.entries, entries);
         // 清理已不在当前列表中的多选项
         let before_multi = self.multi.len();
         self.multi.retain(|id| {
             self.entries
                 .iter()
-                .any(|e| matches!(e, Entry::Task(at, _) if at == id))
+                .any(|e| matches!(e, Entry::Task { id: at, .. } if at == id))
         });
         if self.multi.len() == 1 {
             self.multi.clear();
@@ -473,35 +621,39 @@ impl TaskList {
                 self.entries.len() - prefix - suffix,
             );
         }
-        if let Some((id, by)) = self.wanted
-            && self.index_of(id).is_some()
+        if let Some((target, by)) = self.wanted
+            && self.index_of_item(target).is_some()
         {
-            self.select(id, by, cx);
-        } else if let Some(id) = self.selected
-            && self.index_of(id).is_none()
+            self.select_with_origin(target, None, by, cx);
+        } else if let Some(current) = self.selected
+            && self.index_of_item(current).is_none()
+            && !keep_folded_task
         {
-            self.selected = successor(&old, &self.entries, id);
+            self.selected = successor_item(&old, &self.entries, current);
+            let from_batch = self
+                .selected
+                .and_then(|item| self.index_of_item(item))
+                .and_then(|(_, b)| b);
             cx.emit(ListEvent::Selected {
-                id: self.selected,
+                item: self.selected,
+                from_batch,
                 by: By::List,
             });
         } else if self.selected.is_none() {
-            // 别处建的任务（没有选中的时候）：选中列表里的第一个
-            self.selected = self.first_task();
+            self.selected = self.first_selectable();
             if self.selected.is_some() {
+                let from_batch = self
+                    .selected
+                    .and_then(|item| self.index_of_item(item))
+                    .and_then(|(_, b)| b);
                 cx.emit(ListEvent::Selected {
-                    id: self.selected,
+                    item: self.selected,
+                    from_batch,
                     by: By::List,
                 });
             }
         }
-        let preparing = self
-            .tasks
-            .read(cx)
-            .rows()
-            .iter()
-            .any(|row| row.task.status == Status::Preparing);
-        if !preparing || cx.reduce_motion() {
+        if !spinning_needed || cx.reduce_motion() {
             self.spinning = None;
         } else if self.spinning.is_none() {
             self.spin_since = Instant::now();
@@ -533,7 +685,33 @@ impl TaskList {
                 self.render_group_title(group, count, index == 0, max_concurrent, cx)
                     .into_any_element()
             }
-            Entry::Task(id, group) => {
+            Entry::Batch(batch_id, group) => {
+                let tasks = self.tasks.read(cx);
+                let Some(batch) = tasks.batch(batch_id) else {
+                    return div().into_any_element();
+                };
+                let members: Vec<&Row> = tasks
+                    .rows()
+                    .iter()
+                    .filter(|r| r.task.batch_id == Some(batch_id))
+                    .collect();
+                let now = Instant::now();
+                let look = batch_look(batch, &members, now);
+                let selected =
+                    !self.is_multi() && self.selected == Some(SelectedItem::Batch(batch_id));
+                let shown = Shown {
+                    selected,
+                    beside: selected && !super::single_column(window),
+                    spin: self.spin_since.elapsed().as_secs_f32() / SEEK_TURN.as_secs_f32(),
+                };
+                self.render_batch_row(batch, group, look, shown, cx)
+                    .into_any_element()
+            }
+            Entry::Task {
+                id,
+                group,
+                from_batch,
+            } => {
                 let tasks = self.tasks.read(cx);
                 let Some(row) = tasks.row(id) else {
                     unreachable!("各行随任务的变化重排，列表里的任务都在");
@@ -541,24 +719,29 @@ impl TaskList {
                 let now = Instant::now();
                 let pages = pages_open(tasks.rows());
                 let rank = (group == Group::Queued).then(|| tasks.queue_rank(id).unwrap_or(1));
-                let look = look(
+                let mut look = look(
                     row,
                     now,
                     clock::unix_now(),
                     (pages, tasks.web_pages()),
                     rank,
                 );
+                if let Some(bid) = from_batch
+                    && let Some(batch) = tasks.batch(bid)
+                {
+                    look.detail = format!("{} · {}", batch.title, look.detail);
+                }
                 let selected = if self.is_multi() {
                     self.multi.contains(&id)
                 } else {
-                    self.selected == Some(id)
+                    self.selected == Some(SelectedItem::Task(id))
                 };
                 let shown = Shown {
                     selected,
                     beside: selected && !self.is_multi() && !super::single_column(window),
                     spin: self.spin_since.elapsed().as_secs_f32() / SEEK_TURN.as_secs_f32(),
                 };
-                self.render_row(row, group, look, shown, cx)
+                self.render_row(row, group, from_batch, look, shown, cx)
                     .into_any_element()
             }
             Entry::QueueTail => self.render_queue_tail(cx).into_any_element(),
@@ -580,10 +763,124 @@ impl TaskList {
             }))
     }
 
+    fn render_batch_row(
+        &self,
+        batch: &Batch,
+        group: Group,
+        look: BatchLook,
+        shown: Shown,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let Shown {
+            selected,
+            beside,
+            spin,
+        } = shown;
+        let id = batch.id;
+        let color = if group == Group::Waiting {
+            theme::warn()
+        } else {
+            theme::accent()
+        };
+        let item = div()
+            .id(("batch", id.0 as u64))
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .px(px(14.))
+            .rounded(px(widgets::CONTROL_RADIUS))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_batch(id, By::Click, cx);
+            }));
+        let item = if selected {
+            widgets::lit(item, Toward::Right, color)
+        } else {
+            item.border_1()
+                .border_color(gpui_kit::transparent_black())
+                .hover(|s| s.bg(theme::wash()))
+        };
+        let right = match look.right {
+            Right::Ask(label) if beside => div()
+                .text_size(px(13.))
+                .text_color(theme::warn())
+                .child(label)
+                .into_any_element(),
+            Right::Ask(label) => Button::new(("batch-ask", id.0 as u64), label, ButtonKind::Warn)
+                .size(Size::Small)
+                .into_any_element(),
+            Right::Text { main, sub, color } => div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.))
+                .text_size(px(13.))
+                .text_color(color)
+                .whitespace_nowrap()
+                .child(main)
+                .children(sub.map(|sub| {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::ink_3())
+                        .child(sub)
+                }))
+                .into_any_element(),
+            Right::None => div().into_any_element(),
+        };
+        div().pb(px(ROW_GAP)).child(
+            item.child(mark(look.mark, spin))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(batch.title.clone()),
+                        )
+                        .child({
+                            let mut sub_line =
+                                div().flex().items_center().min_w_0().text_size(px(12.));
+                            if let Some(warn_tail) = look.warn_tail {
+                                sub_line = sub_line
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(theme::ink_2())
+                                            .child(look.detail),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(theme::warn())
+                                            .child(warn_tail),
+                                    );
+                            } else {
+                                sub_line = sub_line.child(
+                                    div()
+                                        .truncate()
+                                        .text_color(theme::ink_2())
+                                        .child(look.detail),
+                                );
+                            }
+                            sub_line
+                        }),
+                )
+                .child(div().flex_none().child(right)),
+        )
+    }
+
     fn render_row(
         &self,
         row: &Row,
         group: Group,
+        from_batch: Option<BatchId>,
         look: Look,
         shown: Shown,
         cx: &Context<Self>,
@@ -610,7 +907,9 @@ impl TaskList {
             .px(px(14.))
             .rounded(px(widgets::CONTROL_RADIUS))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, event, _, cx| this.click_row(id, event, cx)));
+            .on_click(cx.listener(move |this, event, _, cx| {
+                this.click_row(id, from_batch, event, cx);
+            }));
         let item = if group == Group::Queued {
             let drag_title = row.task.spec.title.clone();
             item.on_drag(DraggedQueued(id), move |_, _, _, cx| {
@@ -782,43 +1081,174 @@ fn matches_search(row: &Row, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    row.task.spec.title.to_ascii_lowercase().contains(query)
-        || row.file_name.to_ascii_lowercase().contains(query)
+    row.task.spec.title.to_lowercase().contains(query)
+        || row.file_name.to_lowercase().contains(query)
         || format::task_source(&row.task.spec)
-            .to_ascii_lowercase()
+            .to_lowercase()
             .contains(query)
 }
 
-/// 按组、组内按各自的顺序排好的各行（见 [`Group`]）。
-fn arrange(rows: &[Row]) -> Vec<Entry> {
-    let refs: Vec<&Row> = rows.iter().collect();
-    arrange_refs(&refs)
+/// 计算已开始或预览态批次此刻所属的列表分组。
+pub(super) fn batch_group(batch: &Batch, members: &[&Row]) -> Group {
+    if batch.phase == BatchPhase::Previewing {
+        return Group::Waiting;
+    }
+    if members.is_empty() {
+        return Group::Done;
+    }
+    if members.iter().all(|r| r.task.status == Status::Done) {
+        return Group::Done;
+    }
+    let has_running = members
+        .iter()
+        .any(|r| r.discarding || matches!(r.task.status, Status::Running | Status::Preparing));
+    let has_queued = members.iter().any(|r| r.task.status == Status::Queued);
+    let has_paused = members.iter().any(|r| r.task.status == Status::Paused);
+    let has_need = members.iter().any(|r| r.needs_user());
+    // 其余条目都完成、只剩需要处理的失败或询问项（无运行、排队或已暂停项）时，批次行整体移入「等你处理」（稿 B3）
+    if !has_running && !has_queued && !has_paused && has_need {
+        return Group::Waiting;
+    }
+    if has_running {
+        Group::Active
+    } else if has_queued {
+        Group::Queued
+    } else {
+        Group::Paused
+    }
 }
 
-fn arrange_refs(rows: &[&Row]) -> Vec<Entry> {
-    let mut groups: [Vec<&Row>; 5] = Default::default();
-    for row in rows {
-        let at = match Group::of(row) {
-            Group::Waiting => 0,
-            Group::Active => 1,
-            Group::Queued => 2,
-            Group::Paused => 3,
-            Group::Done => 4,
-        };
-        groups[at].push(row);
+/// 按组、组内按各自的顺序排好的各行（见 [`Group`]），不含批次时使用。
+fn arrange(rows: &[Row]) -> Vec<Entry> {
+    arrange_all(rows, &[], KindFilter::All, "")
+}
+
+/// 同时对独立任务与批次（含「等你处理」单条浮出联动及搜索匹配展开）分组排序。
+fn arrange_all(all_rows: &[Row], batches: &[Batch], filter: KindFilter, query: &str) -> Vec<Entry> {
+    #[derive(Clone, Copy)]
+    enum BucketItem<'a> {
+        Task {
+            row: &'a Row,
+            from_batch: Option<BatchId>,
+        },
+        Batch {
+            batch: &'a Batch,
+            min_queue_pos: i64,
+            latest_done: Option<i64>,
+            latest_since: u64,
+        },
     }
-    // 各行本来按新建先后；排序是稳定的，相同的保持新建先后
-    groups[0].sort_by_key(|row| std::cmp::Reverse(row.since));
-    groups[2].sort_by_key(|row| (row.task.queue_pos, row.task.id.0));
-    groups[4].sort_by_key(|row| {
-        (
+
+    let mut groups: [Vec<BucketItem<'_>>; 5] = Default::default();
+    let idx_of = |g: Group| match g {
+        Group::Waiting => 0,
+        Group::Active => 1,
+        Group::Queued => 2,
+        Group::Paused => 3,
+        Group::Done => 4,
+    };
+
+    // 1. 先处理批次及其子任务
+    for batch in batches {
+        let members: Vec<&Row> = all_rows
+            .iter()
+            .filter(|r| r.task.batch_id == Some(batch.id))
+            .collect();
+        let b_group = batch_group(batch, &members);
+        let batch_matches_query = query.is_empty()
+            || batch.title.to_ascii_lowercase().contains(query)
+            || (batch.phase == BatchPhase::Previewing
+                && batch.items.iter().any(|item| {
+                    item.display_title().to_ascii_lowercase().contains(query)
+                        || item.raw_text.to_ascii_lowercase().contains(query)
+                }));
+        if filter.matches_batch(batch, &members) && batch_matches_query {
+            let min_queue_pos = members
+                .iter()
+                .filter(|r| r.task.status == Status::Queued)
+                .map(|r| r.task.queue_pos)
+                .min()
+                .unwrap_or(i64::MAX);
+            let latest_done = members.iter().filter_map(|r| r.task.finished_at).max();
+            let latest_since = members
+                .iter()
+                .map(|r| r.since)
+                .max()
+                .unwrap_or(batch.created_at.max(0) as u64);
+            groups[idx_of(b_group)].push(BucketItem::Batch {
+                batch,
+                min_queue_pos,
+                latest_done,
+                latest_since,
+            });
+        }
+
+        // 当批次本身不在「等你处理」组时，其需要用户处理的子任务同时单独浮出在「等你处理」组（稿 B2）；
+        // 搜索非空时，命中搜索词的子任务也在对应分组中浮出以便直接定位。
+        for row in &members {
+            if !filter.matches(row) {
+                continue;
+            }
+            let r_group = Group::of(row);
+            let float_waiting = b_group != Group::Waiting && r_group == Group::Waiting;
+            let float_search = !query.is_empty() && matches_search(row, query);
+            if (float_waiting && matches_search(row, query)) || float_search {
+                groups[idx_of(r_group)].push(BucketItem::Task {
+                    row,
+                    from_batch: Some(batch.id),
+                });
+            }
+        }
+    }
+
+    // 2. 处理不属于任何现存批次的独立任务
+    for row in all_rows {
+        if row
+            .task
+            .batch_id
+            .is_some_and(|bid| batches.iter().any(|b| b.id == bid))
+        {
+            continue;
+        }
+        if !filter.matches(row) || !matches_search(row, query) {
+            continue;
+        }
+        let g = Group::of(row);
+        groups[idx_of(g)].push(BucketItem::Task {
+            row,
+            from_batch: None,
+        });
+    }
+
+    // 3. 各组内部排序
+    groups[0].sort_by_key(|item| {
+        let since = match item {
+            BucketItem::Task { row, .. } => row.since,
+            BucketItem::Batch { latest_since, .. } => *latest_since,
+        };
+        std::cmp::Reverse(since)
+    });
+    groups[2].sort_by_key(|item| match item {
+        BucketItem::Task { row, .. } => (row.task.queue_pos, row.task.id.0),
+        BucketItem::Batch {
+            batch,
+            min_queue_pos,
+            ..
+        } => (*min_queue_pos, batch.id.0),
+    });
+    groups[4].sort_by_key(|item| match item {
+        BucketItem::Task { row, .. } => (
             !row.task.seeding,
             row.task.finished_at.is_none(),
             std::cmp::Reverse(row.task.finished_at),
-        )
+        ),
+        BucketItem::Batch { latest_done, .. } => {
+            (true, latest_done.is_none(), std::cmp::Reverse(*latest_done))
+        }
     });
+
     let mut entries = Vec::new();
-    for (group, rows) in [
+    for (group, bucket) in [
         Group::Waiting,
         Group::Active,
         Group::Queued,
@@ -828,12 +1258,25 @@ fn arrange_refs(rows: &[&Row]) -> Vec<Entry> {
     .into_iter()
     .zip(groups)
     {
-        if rows.is_empty() {
+        if bucket.is_empty() {
             continue;
         }
-        entries.push(Entry::Group(group, rows.len()));
-        entries.extend(rows.iter().map(|row| Entry::Task(row.task.id, group)));
-        if group == Group::Queued && rows.len() >= 2 {
+        entries.push(Entry::Group(group, bucket.len()));
+        for item in &bucket {
+            match *item {
+                BucketItem::Batch { batch, .. } => entries.push(Entry::Batch(batch.id, group)),
+                BucketItem::Task { row, from_batch } => entries.push(Entry::Task {
+                    id: row.task.id,
+                    group,
+                    from_batch,
+                }),
+            }
+        }
+        let queued_tasks = bucket
+            .iter()
+            .filter(|i| matches!(i, BucketItem::Task { .. }))
+            .count();
+        if group == Group::Queued && queued_tasks >= 2 {
             entries.push(Entry::QueueTail);
         }
     }
@@ -843,7 +1286,12 @@ fn arrange_refs(rows: &[&Row]) -> Vec<Entry> {
 /// 等你处理的任务与要做的事，按列表里的顺序。
 pub fn waiting(rows: &[Row]) -> impl Iterator<Item = (&Row, String)> {
     arrange(rows).into_iter().filter_map(|entry| {
-        let Entry::Task(id, Group::Waiting) = entry else {
+        let Entry::Task {
+            id,
+            group: Group::Waiting,
+            ..
+        } = entry
+        else {
             return None;
         };
         let row = rows.iter().find(|row| row.task.id == id)?;
@@ -864,37 +1312,50 @@ fn offer(row: &Row) -> Option<&Offer> {
     }
 }
 
-/// 选中的任务 `gone` 不在了（放弃、移除）时换选哪个：原来同组里它后面还在的第一个，没有时为它前面还在的最近一个；
-/// 组里都不在了时为「进行中」的第一个，再没有时为列表里的第一个。`old` 为它还在时的各行，`new` 为现在的。
+#[cfg(test)]
 fn successor(old: &[Entry], new: &[Entry], gone: TaskId) -> Option<TaskId> {
-    let present = |id: &TaskId| {
-        new.iter()
-            .any(|entry| matches!(entry, Entry::Task(at, _) if at == id))
+    match successor_item(old, new, SelectedItem::Task(gone)) {
+        Some(SelectedItem::Task(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// 选中的对象 `gone` 不在了（放弃、移除）时换选哪个：原来同组里它后面还在的第一个，没有时为它前面还在的最近一个；
+/// 组里都不在了时为「进行中」的第一个，再没有时为列表里的第一个。
+fn successor_item(old: &[Entry], new: &[Entry], gone: SelectedItem) -> Option<SelectedItem> {
+    let entry_group = |entry: &Entry| match *entry {
+        Entry::Batch(id, g) => Some((SelectedItem::Batch(id), g)),
+        Entry::Task { id, group, .. } => Some((SelectedItem::Task(id), group)),
+        Entry::Group(..) | Entry::QueueTail => None,
     };
-    let in_group = |group: Group| -> Vec<TaskId> {
+    let present = |item: &SelectedItem| {
+        new.iter()
+            .any(|entry| entry.selectable().as_ref() == Some(item))
+    };
+    let in_group = |group: Group| -> Vec<SelectedItem> {
         old.iter()
-            .filter_map(|entry| match entry {
-                Entry::Task(id, at) if *at == group => Some(*id),
+            .filter_map(|entry| match entry_group(entry) {
+                Some((item, at)) if at == group => Some(item),
                 _ => None,
             })
             .collect()
     };
-    let group = old.iter().find_map(|entry| match entry {
-        Entry::Task(id, group) if *id == gone => Some(*group),
+    let group = old.iter().find_map(|entry| match entry_group(entry) {
+        Some((item, g)) if item == gone => Some(g),
         _ => None,
     });
     if let Some(group) = group {
         let siblings = in_group(group);
-        let at = siblings.iter().position(|id| *id == gone).unwrap_or(0);
-        let after = siblings[at..].iter().find(|id| present(id));
-        let before = siblings[..at].iter().rev().find(|id| present(id));
-        if let Some(id) = after.or(before) {
-            return Some(*id);
+        let at = siblings.iter().position(|item| *item == gone).unwrap_or(0);
+        let after = siblings[at..].iter().find(|item| present(item));
+        let before = siblings[..at].iter().rev().find(|item| present(item));
+        if let Some(item) = after.or(before) {
+            return Some(*item);
         }
     }
     let first_in = |group: Option<Group>| {
-        new.iter().find_map(|entry| match entry {
-            Entry::Task(id, at) if group.is_none_or(|group| *at == group) => Some(*id),
+        new.iter().find_map(|entry| match entry_group(entry) {
+            Some((item, at)) if group.is_none_or(|g| at == g) => Some(item),
             _ => None,
         })
     };
@@ -930,6 +1391,10 @@ enum Mark {
     Live,
     /// 整圈：完成为灰，做种为 `deep`
     Full(Hsla),
+    /// 批次预览等你确认：两道同心警告虚线环加圆点（稿 B1 `M.batchNeed`）
+    BatchNeed,
+    /// 批次已开始：外层细环 + 内层进度环（稿 B2 / B3 `M.batch`）
+    Batch(f32, Hsla),
 }
 
 /// 行的右边一栏。
@@ -954,6 +1419,257 @@ struct Look {
     right: Right,
 }
 
+/// 批次行的样子：第二行末尾可选单独着警告色的待处理或失败计数（见 `0.7.0.md` 2.4）。
+#[derive(Debug, Clone, PartialEq)]
+struct BatchLook {
+    mark: Mark,
+    detail: String,
+    warn_tail: Option<String>,
+    right: Right,
+}
+
+fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
+    if batch.phase == BatchPhase::Previewing {
+        let total = batch.items.len();
+        let done_probing = batch
+            .items
+            .iter()
+            .filter(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+            .count();
+        let detail = if done_probing < total {
+            tr_format!(
+                "{total} 条 · 探测中 {done_probing} / {total}",
+                "{total} 條 · 探測中 {done_probing} / {total}",
+                "{total} items · Probing {done_probing} / {total}"
+            )
+        } else {
+            let checked = batch.items.iter().filter(|i| i.checked).count();
+            tr_format!(
+                "{total} 条 · 已勾选 {checked} 项",
+                "{total} 條 · 已勾選 {checked} 項",
+                "{total} items · {checked} checked"
+            )
+        };
+        return BatchLook {
+            mark: Mark::BatchNeed,
+            detail,
+            warn_tail: None,
+            right: Right::Ask(tr!("确认", "確認", "Confirm")),
+        };
+    }
+
+    let total = members.len();
+    let mut done = 0usize;
+    let mut running = 0usize;
+    let mut queued = 0usize;
+    let mut waiting_cnt = 0usize;
+    let mut failed_cnt = 0usize;
+    let mut total_rate = 0.0f64;
+    let mut total_bytes = 0u64;
+    let mut done_bytes = 0u64;
+    let mut shares = Vec::new();
+
+    for row in members {
+        match &row.task.status {
+            Status::Done => done += 1,
+            Status::Running | Status::Preparing => {
+                running += 1;
+                total_rate += row.rate.bytes_per_second(now);
+                if let Some(sh) = row.progress_share() {
+                    shares.push(sh);
+                }
+            }
+            Status::Queued => queued += 1,
+            Status::Waiting(_) | Status::DiscardUnfinished => waiting_cnt += 1,
+            Status::Failed(_) => failed_cnt += 1,
+            Status::Paused => {}
+        }
+        if row.task.status == Status::Done
+            && let Some(res) = &row.task.result
+        {
+            done_bytes += res.bytes;
+            total_bytes += res.bytes;
+        } else if let Some(a) = FileAmount::of(row) {
+            done_bytes += a.bytes;
+            total_bytes += a.total.unwrap_or(a.bytes);
+        } else if let Some(a) = Amount::of(row) {
+            done_bytes += a.bytes;
+            total_bytes += a.bytes;
+        } else if let Some(res) = &row.task.result {
+            done_bytes += res.bytes;
+            total_bytes += res.bytes;
+        }
+    }
+
+    let progress = if total == 0 {
+        1.0
+    } else {
+        let partial: f32 = shares.iter().sum();
+        ((done as f32 + partial) / total as f32).clamp(0.0, 1.0)
+    };
+    let group = batch_group(batch, members);
+
+    match group {
+        Group::Done => {
+            let mut detail =
+                tr_format!("{total} 项已完成", "{total} 項已完成", "{total} completed");
+            if done_bytes > 0 {
+                detail = format!("{detail} · {}", format::bytes(done_bytes));
+            }
+            let latest = members
+                .iter()
+                .filter_map(|r| r.task.finished_at)
+                .max()
+                .and_then(clock::day);
+            BatchLook {
+                mark: Mark::Batch(1.0, theme::alpha(theme::ink(), 0.34)),
+                detail,
+                warn_tail: None,
+                right: latest.map_or(Right::None, |main| Right::Text {
+                    main,
+                    sub: None,
+                    color: theme::ink_2(),
+                }),
+            }
+        }
+        Group::Waiting => {
+            let need_part = if failed_cnt > 0 && waiting_cnt == 0 {
+                tr_format!(
+                    "{failed_cnt} 项失败",
+                    "{failed_cnt} 項失敗",
+                    "{failed_cnt} failed"
+                )
+            } else {
+                let n = failed_cnt + waiting_cnt;
+                tr_format!("{n} 个等你", "{n} 個等你", "{n} waiting")
+            };
+            let right_main = if failed_cnt > 0 && waiting_cnt == 0 {
+                tr_format!(
+                    "失败 {failed_cnt}",
+                    "失敗 {failed_cnt}",
+                    "Failed {failed_cnt}"
+                )
+            } else {
+                tr_format!("等你 {}", "等你 {}", "Waiting {}", failed_cnt + waiting_cnt)
+            };
+            BatchLook {
+                mark: Mark::Batch(progress.max(0.04), theme::warn()),
+                detail: tr_format!(
+                    "{done} / {total} 完成 · ",
+                    "{done} / {total} 完成 · ",
+                    "{done} / {total} done · "
+                ),
+                warn_tail: Some(need_part),
+                right: Right::Text {
+                    main: right_main,
+                    sub: None,
+                    color: theme::warn(),
+                },
+            }
+        }
+        Group::Active => {
+            let mut parts = vec![tr_format!(
+                "{done} / {total} 完成",
+                "{done} / {total} 完成",
+                "{done} / {total} done"
+            )];
+            if running > 0 {
+                parts.push(tr_format!(
+                    "{running} 下载中",
+                    "{running} 下載中",
+                    "{running} active"
+                ));
+            }
+            let need = waiting_cnt + failed_cnt;
+            let (detail, warn_tail) = if need > 0 {
+                (
+                    format!("{} · ", parts.join(" · ")),
+                    Some(tr_format!(
+                        "{need} 个等你",
+                        "{need} 個等你",
+                        "{need} waiting"
+                    )),
+                )
+            } else {
+                (parts.join(" · "), None)
+            };
+            let eta = (total_rate > 0.0 && total_bytes > done_bytes).then(|| {
+                let left = Duration::from_secs_f64((total_bytes - done_bytes) as f64 / total_rate);
+                tr_format!("剩 {}", "剩 {}", "{} left", format::duration(left))
+            });
+            BatchLook {
+                mark: Mark::Batch(progress.max(0.05), theme::accent()),
+                detail,
+                warn_tail,
+                right: Right::Text {
+                    main: format!("{}/s", format::bytes(total_rate as u64)),
+                    sub: eta,
+                    color: theme::ink(),
+                },
+            }
+        }
+        Group::Queued => {
+            let need = waiting_cnt + failed_cnt;
+            let base = tr_format!(
+                "{done} / {total} 完成 · {queued} 排队中",
+                "{done} / {total} 完成 · {queued} 排隊中",
+                "{done} / {total} done · {queued} queued"
+            );
+            let (detail, warn_tail) = if need > 0 {
+                (
+                    format!("{base} · "),
+                    Some(tr_format!(
+                        "{need} 个等你",
+                        "{need} 個等你",
+                        "{need} waiting"
+                    )),
+                )
+            } else {
+                (base, None)
+            };
+            BatchLook {
+                mark: Mark::Batch(progress, theme::ink_3()),
+                detail,
+                warn_tail,
+                right: Right::Text {
+                    main: tr!("排队中", "排隊中", "Queued").to_owned(),
+                    sub: None,
+                    color: theme::ink_2(),
+                },
+            }
+        }
+        Group::Paused => {
+            let need = waiting_cnt + failed_cnt;
+            let base = tr_format!(
+                "{done} / {total} 完成 · 已暂停",
+                "{done} / {total} 完成 · 已暫停",
+                "{done} / {total} done · Paused"
+            );
+            let (detail, warn_tail) = if need > 0 {
+                (
+                    format!("{base} · "),
+                    Some(tr_format!(
+                        "{need} 个等你",
+                        "{need} 個等你",
+                        "{need} waiting"
+                    )),
+                )
+            } else {
+                (base, None)
+            };
+            BatchLook {
+                mark: Mark::Batch(progress, theme::alpha(theme::ink(), 0.5)),
+                detail,
+                warn_tail,
+                right: Right::Text {
+                    main: tr!("已暂停", "已暫停", "Paused").to_owned(),
+                    sub: None,
+                    color: theme::ink_2(),
+                },
+            }
+        }
+    }
+}
 /// 任务 `row` 在列表里的样子；`now` 为算速度的时刻，`unix` 为此刻的 Unix 秒，`pages` 为开着的内置网页数与上限。
 fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Option<u32>) -> Look {
     let source = format::task_source(&row.task.spec);
@@ -1451,12 +2167,59 @@ fn mark(mark: Mark, spin: f32) -> impl IntoElement {
             .border_color(theme::live())
             .child(widgets::dot(theme::live(), 8.))
             .into_any_element(),
+        Mark::BatchNeed => frame
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border(px(1.))
+            .border_dashed()
+            .border_color(theme::alpha(theme::warn(), 0.75))
+            .child(
+                div()
+                    .size(px(MARK - 9.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border(px(1.8))
+                    .border_dashed()
+                    .border_color(theme::alpha(theme::warn(), 0.95))
+                    .child(widgets::dot(theme::warn(), 5.)),
+            )
+            .into_any_element(),
+        Mark::Batch(fraction, color) => {
+            let outer = theme::alpha(theme::ink(), 0.24);
+            frame
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            widgets::ring::arc(bounds, 1., 0., 1., outer, window);
+                            let inset = px(4.2);
+                            let inner = Bounds::new(
+                                point(bounds.origin.x + inset, bounds.origin.y + inset),
+                                size(
+                                    bounds.size.width - inset * 2.,
+                                    bounds.size.height - inset * 2.,
+                                ),
+                            );
+                            widgets::ring::arc(inner, 2.4, 0., 1., track, window);
+                            widgets::ring::arc(inner, 2.4, 0., fraction, color, window);
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        }
         Mark::Seeking | Mark::Progress(..) | Mark::Full(_) => {
             let (from, span, color) = match mark {
                 Mark::Seeking => (spin, SEEK_SPAN, theme::accent()),
                 Mark::Progress(fraction, color) => (0., fraction, color),
                 Mark::Full(color) => (0., 1., color),
-                Mark::Needs | Mark::Live | Mark::Queued => unreachable!("上面三支已处理"),
+                Mark::Needs | Mark::Live | Mark::Queued | Mark::BatchNeed | Mark::Batch(..) => {
+                    unreachable!("上面分支已处理")
+                }
             };
             frame
                 .child(
@@ -1516,7 +2279,11 @@ mod tests {
             seeding,
             row(9, Status::Preparing, 0),
         ];
-        let task = |id, group| Entry::Task(TaskId(id), group);
+        let task = |id, group| Entry::Task {
+            id: TaskId(id),
+            group,
+            from_batch: None,
+        };
         assert_eq!(
             arrange(&rows),
             vec![
@@ -1601,5 +2368,115 @@ mod tests {
         let seen = look(&forbidden, now, 0, (0, 2), None);
         assert_eq!(seen.detail, "a.example · 服务器拒绝了请求");
         assert!(matches!(seen.right, Right::Text { main, .. } if main == "403"));
+    }
+
+    /// 批次在后台进行时，需要处理的子任务同时浮出到「等你处理」；其余项都完成后只剩失败项时，批次行整体移入「等你处理」且不再重复单独列出子任务。
+    #[test]
+    fn batches_float_waiting_children_while_active_and_move_to_waiting_when_stopped() {
+        use solen_app::web::Preference;
+        use solen_app::{BatchPreferences, BatchSource};
+        use std::path::PathBuf;
+
+        let prefs = BatchPreferences {
+            max_height: None,
+            web_preference: Preference::Quality,
+            audio_only: false,
+            folder: PathBuf::from("/dl"),
+            auto_categorize: true,
+            naming_template: String::new(),
+        };
+        let preview = Batch {
+            id: BatchId(10),
+            title: "预览批次".into(),
+            source: BatchSource::Paste,
+            phase: BatchPhase::Previewing,
+            preferences: prefs.clone(),
+            original_count: 2,
+            created_at: 100,
+            started_at: None,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            arrange_all(&[], &[preview], KindFilter::All, ""),
+            vec![
+                Entry::Group(Group::Waiting, 1),
+                Entry::Batch(BatchId(10), Group::Waiting),
+            ]
+        );
+
+        let active_batch = Batch {
+            id: BatchId(20),
+            title: "进行中批次".into(),
+            source: BatchSource::Paste,
+            phase: BatchPhase::Active,
+            preferences: prefs,
+            original_count: 3,
+            created_at: 200,
+            started_at: Some(210),
+            items: Vec::new(),
+        };
+        let mut r_run = row(1, Status::Running, 1);
+        r_run.task.batch_id = Some(BatchId(20));
+        let mut r_wait = row(2, Status::Waiting(Ask::Quality), 5);
+        r_wait.task.batch_id = Some(BatchId(20));
+        let mut r_done = row(3, Status::Done, 2);
+        r_done.task.batch_id = Some(BatchId(20));
+
+        // 还有项在下载中：批次归入「进行中」，等你处理的子任务单独浮出在「等你处理」
+        assert_eq!(
+            arrange_all(
+                &[r_run, r_wait, r_done],
+                std::slice::from_ref(&active_batch),
+                KindFilter::All,
+                "",
+            ),
+            vec![
+                Entry::Group(Group::Waiting, 1),
+                Entry::Task {
+                    id: TaskId(2),
+                    group: Group::Waiting,
+                    from_batch: Some(BatchId(20)),
+                },
+                Entry::Group(Group::Active, 1),
+                Entry::Batch(BatchId(20), Group::Active),
+            ]
+        );
+
+        // 整批暂停且含失败项时：批次行必须留在「已暂停」，失败子项浮出到「等你处理」
+        let mut r_paused = row(5, Status::Paused, 3);
+        r_paused.task.batch_id = Some(BatchId(20));
+        let mut r_fail_while_paused = row(6, failed(), 9);
+        r_fail_while_paused.task.batch_id = Some(BatchId(20));
+        assert_eq!(
+            arrange_all(
+                &[r_paused, r_fail_while_paused],
+                std::slice::from_ref(&active_batch),
+                KindFilter::All,
+                "",
+            ),
+            vec![
+                Entry::Group(Group::Waiting, 1),
+                Entry::Task {
+                    id: TaskId(6),
+                    group: Group::Waiting,
+                    from_batch: Some(BatchId(20)),
+                },
+                Entry::Group(Group::Paused, 1),
+                Entry::Batch(BatchId(20), Group::Paused),
+            ]
+        );
+
+        // 其余项都已完成，只剩失败项：批次自身移入「等你处理」，子任务不再单独重复列出（稿 B3）
+        let mut r_done2 = row(3, Status::Done, 2);
+        r_done2.task.batch_id = Some(BatchId(20));
+        let mut r_fail = row(4, failed(), 8);
+        r_fail.task.batch_id = Some(BatchId(20));
+        assert_eq!(
+            arrange_all(&[r_done2, r_fail], &[active_batch], KindFilter::All, ""),
+            vec![
+                Entry::Group(Group::Waiting, 1),
+                Entry::Batch(BatchId(20), Group::Waiting),
+            ]
+        );
     }
 }

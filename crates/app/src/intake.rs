@@ -6,8 +6,8 @@ use hs_m3u8_core::Url;
 
 use crate::{Error, curl, special_link};
 
-/// 一次粘贴最多多少行（空行不算）。
-pub const MAX_LINES: usize = 50;
+/// 一次粘贴或导入最多多少行（空行不算）。
+pub const MAX_LINES: usize = 2000;
 
 /// 一次粘贴或其中一行无法解析。保留失败类别与行数供各端显示。
 #[derive(Debug, thiserror::Error)]
@@ -48,18 +48,10 @@ pub struct Rejected {
     pub reason: Box<Error>,
 }
 
-/// 把粘贴的文字 `text` 拆成要建的任务，都存到 `folder`：整段是 curl 命令时为一条（带上命令里的请求头）；否则每个
-/// 非空行一条，某一行不是链接时只那一行不收。没有非空行、超过 [`MAX_LINES`] 行、或 curl 命令拆不出时整段不收
-/// （[`Error::Intake`]）。
+/// 把粘贴的文字 `text` 拆成要建的任务，都存到 `folder`：整段是一条 curl 命令时按一条拆（带上命令里的请求头）；否则每个
+/// 非空行一条（支持单行链接、磁力链接、种子地址、专用链接或单行 curl 命令混排），某一行不合法时只那一行不收。没有非空行、
+/// 超过 [`MAX_LINES`] 行、或单条 curl 命令本身拆不出时整段不收（[`Error::Intake`]）。
 pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>, Error> {
-    if curl::is_command(text) {
-        let request = curl::parse(text).map_err(InputError::Curl)?;
-        return Ok(vec![Ok(Intake {
-            url: request.url,
-            headers: request.headers,
-            folder: folder.to_path_buf(),
-        })]);
-    }
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
@@ -68,23 +60,125 @@ pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>,
     if lines.is_empty() {
         return Err(InputError::Empty.into());
     }
+    if curl::is_command(text) {
+        match curl::parse(text) {
+            Ok(request) => {
+                return Ok(vec![Ok(Intake {
+                    url: request.url,
+                    headers: request.headers,
+                    folder: folder.to_path_buf(),
+                })]);
+            }
+            // 多行混排（首行是单行 curl 命令，后续紧跟其他链接或单行 curl）时退回按行拆解
+            Err(curl::CurlError::MultipleCommands) if lines.len() > 1 => {}
+            Err(problem) => return Err(InputError::Curl(problem).into()),
+        }
+    }
     if lines.len() > MAX_LINES {
         return Err(InputError::TooMany(lines.len()).into());
     }
     Ok(lines
         .into_iter()
-        .map(|line| match link(line) {
-            Ok(url) => Ok(Intake {
-                url,
-                headers: Vec::new(),
+        .map(|line| parse_line(line, folder))
+        .collect())
+}
+
+/// 把选定或拖入的一组本机文件路径 `paths` 拆成要建的任务，都存到 `folder`：
+/// - `.torrent` 文件转为对应的 `file:` 地址；
+/// - `.txt` 文件按 UTF-8 读取并按行拆解链接（空行忽略）；
+/// - 其他路径只该项记为不支持，不阻断同批其余路径。
+///
+/// 没有解析出任何非空项或合计超过 [`MAX_LINES`] 条时整批拒收（[`Error::Intake`]）。
+pub fn split_paths(
+    paths: &[PathBuf],
+    folder: &Path,
+) -> Result<Vec<Result<Intake, Rejected>>, Error> {
+    if paths.is_empty() {
+        return Err(InputError::Empty.into());
+    }
+    let mut items = Vec::new();
+    for path in paths {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("txt") => {
+                let content = std::fs::read_to_string(path).map_err(|cause| Error::Io {
+                    action: crate::IoAction::Read,
+                    path: path.clone(),
+                    cause,
+                })?;
+                let text_lines: Vec<&str> = content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                if items.len() + text_lines.len() > MAX_LINES {
+                    return Err(InputError::TooMany(items.len() + text_lines.len()).into());
+                }
+                for line in text_lines {
+                    items.push(parse_line(line, folder));
+                }
+            }
+            Some("torrent") => {
+                if items.len() + 1 > MAX_LINES {
+                    return Err(InputError::TooMany(items.len() + 1).into());
+                }
+                match Url::from_file_path(path) {
+                    Ok(url) if torrent_source(&url) => items.push(Ok(Intake {
+                        url,
+                        headers: Vec::new(),
+                        folder: folder.to_path_buf(),
+                    })),
+                    _ => items.push(Err(Rejected {
+                        text: path.display().to_string(),
+                        reason: Box::new(InputError::Unsupported.into()),
+                    })),
+                }
+            }
+            _ => {
+                if items.len() + 1 > MAX_LINES {
+                    return Err(InputError::TooMany(items.len() + 1).into());
+                }
+                items.push(Err(Rejected {
+                    text: path.display().to_string(),
+                    reason: Box::new(InputError::Unsupported.into()),
+                }));
+            }
+        }
+    }
+    if items.is_empty() {
+        return Err(InputError::Empty.into());
+    }
+    Ok(items)
+}
+
+fn parse_line(line: &str, folder: &Path) -> Result<Intake, Rejected> {
+    if curl::is_command(line) {
+        return match curl::parse(line) {
+            Ok(request) => Ok(Intake {
+                url: request.url,
+                headers: request.headers,
                 folder: folder.to_path_buf(),
             }),
-            Err(why) => Err(Rejected {
+            Err(problem) => Err(Rejected {
                 text: line.to_owned(),
-                reason: Box::new(why.into()),
+                reason: Box::new(InputError::Curl(problem).into()),
             }),
-        })
-        .collect())
+        };
+    }
+    match link(line) {
+        Ok(url) => Ok(Intake {
+            url,
+            headers: Vec::new(),
+            folder: folder.to_path_buf(),
+        }),
+        Err(why) => Err(Rejected {
+            text: line.to_owned(),
+            reason: Box::new(why.into()),
+        }),
+    }
 }
 
 /// 一行文字里的链接：磁力链接或种子文件的地址（见 [`torrent_link`]），迅雷等专用链接里的地址（见
@@ -300,5 +394,43 @@ mod tests {
                 Err(bad_b32.to_owned()),
             ]
         );
+    }
+
+    /// 多行里单行 curl 与普通链接混排，以及导入 `.txt` 与多个 `.torrent` 路径列表。
+    #[test]
+    fn mixed_curl_lines_and_imported_paths_are_parsed() {
+        let mixed = "curl 'https://a.example/1.mp4' -H 'Referer: https://a.example/'\nhttps://b.example/2.mp4";
+        let items = split(mixed, &folder()).unwrap();
+        assert_eq!(items.len(), 2);
+        let first = items[0].as_ref().unwrap();
+        assert_eq!(first.url.as_str(), "https://a.example/1.mp4");
+        assert_eq!(
+            first.headers,
+            [("Referer".to_owned(), "https://a.example/".to_owned())]
+        );
+        assert_eq!(
+            items[1].as_ref().unwrap().url.as_str(),
+            "https://b.example/2.mp4"
+        );
+
+        let dir = std::env::temp_dir().join(format!("solen-intake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt = dir.join("links.txt");
+        std::fs::write(
+            &txt,
+            "https://a.example/a.mp4\n\nhttps://a.example/b.m3u8\n",
+        )
+        .unwrap();
+        let t1 = dir.join("one.torrent");
+        let t2 = dir.join("two.TORRENT");
+        let bad = dir.join("note.md");
+        let parsed = split_paths(&[txt, t1, t2, bad], &folder()).unwrap();
+        assert_eq!(parsed.len(), 5);
+        assert!(parsed[0].is_ok());
+        assert!(parsed[1].is_ok());
+        assert!(parsed[2].is_ok());
+        assert!(parsed[3].is_ok());
+        assert!(parsed[4].is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

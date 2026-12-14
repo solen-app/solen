@@ -41,7 +41,7 @@ pub(super) const STAGE_ROOM: f32 = STAGE_GAP + STAGE_MIN_WIDTH + STAGE_RIGHT;
 const TITLE_TOP: f32 = 20.;
 const TITLE_WIDTH: f32 = 360.;
 /// 单栏时：返回按钮与标题块离窗口顶多远、标题块（名字一行）到哪为止。
-const BACK_TOP: f32 = 64.;
+pub(super) const BACK_TOP: f32 = 64.;
 const SINGLE_TITLE_TOP: f32 = 106.;
 const SINGLE_TITLE_BOTTOM: f32 = 160.;
 /// 下半部离窗口底边多远、最高到圆盘下方多远：内容多时内容区在这之间滚动，不压到圆盘上。
@@ -487,6 +487,7 @@ impl Shell {
                             ),
                     )
             });
+        let parent_batch = self.active_parent_batch(row.task.id, cx);
         div()
             .absolute()
             .top_0()
@@ -496,7 +497,17 @@ impl Shell {
             .when(layout.single, |stage| {
                 stage.child(self.back_to_list(id, layout.left, cx))
             })
-            .child(title(row, layout))
+            .when(!layout.single && parent_batch.is_some(), |stage| {
+                let (bid, btitle) = parent_batch.clone().expect("上方已判断非空");
+                stage.child(self.back_to_batch_button(
+                    bid,
+                    btitle,
+                    layout.left,
+                    TITLE_HEIGHT + 12.,
+                    cx,
+                ))
+            })
+            .child(title(row, layout, !layout.single && parent_batch.is_some()))
             .children(placed)
             .children(disc)
             // 点别处收起「更多」
@@ -636,7 +647,7 @@ impl Shell {
     }
 
     /// 舞台的底：点舞台上没有控件的地方，键盘焦点落到舞台上（上下键换一档，见 keys）。
-    fn stage_ground(&self, layout: Layout) -> impl IntoElement {
+    pub(super) fn stage_ground(&self, layout: Layout) -> impl IntoElement {
         div()
             .id("stage")
             .track_focus(&self.stage_focus)
@@ -647,8 +658,47 @@ impl Shell {
             .bottom_0()
     }
 
-    /// 单栏时标题块上面的一行：返回列表，旁边写另外有几个任务等用户。
+    /// 若当前单任务由某个现存批次下钻进入（或属于某个现存批次且记下了返回标记），返回 `(批次编号, 批次名)`。
+    pub(super) fn active_parent_batch(
+        &self,
+        task_id: TaskId,
+        cx: &gpui_kit::App,
+    ) -> Option<(solen_app::BatchId, String)> {
+        let bid = self.return_to_batch?;
+        let tasks = self.tasks.read(cx);
+        let batch = tasks.batch(bid)?;
+        let related = tasks
+            .row(task_id)
+            .is_some_and(|r| r.task.batch_id == Some(bid))
+            || batch
+                .items
+                .iter()
+                .any(|i| i.task_id == Some(task_id) || matches!(i.duplicate, solen_app::BatchDuplicate::ExistingTask { task_id: tid, .. } if tid == task_id));
+        related.then(|| (bid, batch.title.clone()))
+    }
+
+    pub(super) fn back_to_batch_button(
+        &self,
+        batch_id: solen_app::BatchId,
+        batch_title: String,
+        left: f32,
+        top: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        div().absolute().left(px(left)).top(px(top)).child(
+            Button::new("back-to-batch", format!("‹ {batch_title}"), Kind::Secondary)
+                .size(Size::Small)
+                .max_w(px(260.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.return_to_batch = None;
+                    this.select_batch(batch_id, super::list::By::Click, cx);
+                })),
+        )
+    }
+
+    /// 单栏时标题块上面的一行：若从批次下钻则返回批次，否则返回任务列表，旁边写另外有几个任务等用户。
     pub(super) fn back_to_list(&self, id: TaskId, left: f32, cx: &Context<Self>) -> Div {
+        let parent_batch = self.active_parent_batch(id, cx);
         let others = self
             .tasks
             .read(cx)
@@ -656,6 +706,29 @@ impl Shell {
             .iter()
             .filter(|row| row.task.id != id && row.needs_user())
             .count();
+        let back_btn = match parent_batch {
+            Some((bid, btitle)) => Button::new(
+                "back-to-parent-batch",
+                format!("‹ {btitle}"),
+                Kind::Secondary,
+            )
+            .size(Size::Small)
+            .max_w(px(240.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.return_to_batch = None;
+                this.select_batch(bid, super::list::By::Click, cx);
+            })),
+            None => Button::new(
+                "back-to-list",
+                tr!("‹ 任务", "‹ 任務", "‹ Tasks"),
+                Kind::Secondary,
+            )
+            .size(Size::Small)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.viewing = false;
+                cx.notify();
+            })),
+        };
         div()
             .absolute()
             .left(px(left))
@@ -663,18 +736,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(12.))
-            .child(
-                Button::new(
-                    "back-to-list",
-                    tr!("‹ 任务", "‹ 任務", "‹ Tasks"),
-                    Kind::Secondary,
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.viewing = false;
-                    cx.notify();
-                })),
-            )
+            .child(back_btn)
             .when(others > 0, |line| {
                 line.child(
                     div()
@@ -1344,7 +1406,7 @@ fn rings_around(
 }
 
 /// 标题块：任务名（20 号，最多两行，单栏时一行）与下面一行来源与种类。
-fn title(row: &Row, layout: Layout) -> Div {
+fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
     let spec = &row.task.spec;
     let kind = match &spec.kind {
         solen_app::Kind::Pending(_) => None,
@@ -1361,6 +1423,8 @@ fn title(row: &Row, layout: Layout) -> Div {
     let source = format::task_source(spec);
     let (top, width, lines) = if layout.single {
         (SINGLE_TITLE_TOP, layout.right - layout.left, 1)
+    } else if shifted_for_batch_back {
+        (TITLE_HEIGHT + TITLE_TOP + 30., TITLE_WIDTH, 2)
     } else {
         (TITLE_HEIGHT + TITLE_TOP, TITLE_WIDTH, 2)
     };

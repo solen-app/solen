@@ -2,6 +2,8 @@
 //! solen-torrent（BT）之上，不依赖界面框架。
 
 mod actions;
+pub mod batch;
+mod batch_store;
 pub mod browser;
 mod category;
 mod checksum;
@@ -33,6 +35,13 @@ mod update;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
+pub use batch::{
+    Batch, BatchAttention, BatchDraft, BatchDuplicate, BatchEntryInput, BatchId, BatchItem,
+    BatchItemId, BatchItemOverride, BatchMediaKind, BatchParsedInput, BatchPhase, BatchPreferences,
+    BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, EffectiveTrack,
+    MergedBasis, RawContentId, SuspectedBasis, apply_naming_template, magnet_info_hash,
+    preview_first_file_name, strong_origin_etag,
+};
 pub use browser::{
     BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,
     BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, FIREFOX_EXTENSION_ID,
@@ -47,7 +56,7 @@ pub use checksum::{
 pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
-pub use error::{Error, IoAction, RepositoryError, TimeoutAction};
+pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
 pub use failure::{Failure, FailureKind, maybe_a_page};
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
@@ -67,7 +76,7 @@ pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
     Answer, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events,
     GitHub, Handle, Offer, PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting,
-    Snapshot, Stage, Step, StreamOption, UpdateDownload, WebProgress,
+    Snapshot, Stage, Step, StreamOption, SubmitOutcome, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,

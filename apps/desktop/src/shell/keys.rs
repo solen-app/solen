@@ -56,7 +56,10 @@ impl Shell {
     pub(super) fn key_context(&self) -> &'static str {
         if self.question.is_some() {
             LEAVING
-        } else if self.overlay.is_some() || self.popover.is_some() || self.editing_headers.is_some()
+        } else if self.overlay.is_some()
+            || self.popover.is_some()
+            || self.editing_headers.is_some()
+            || self.has_open_batch_popup()
         {
             SHELL
         } else {
@@ -79,9 +82,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tasks = self.tasks.read(cx);
         if self.question.is_some()
             || self.overlay.is_some()
-            || self.tasks.read(cx).rows().is_empty()
+            || (tasks.rows().is_empty() && tasks.batches().is_empty())
         {
             return;
         }
@@ -110,10 +114,12 @@ impl Shell {
         cx.notify();
     }
 
-    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多）→ 盖着的面板 → 清搜索 → 取消多选 → 编辑请求头 → 单栏回列表。
+    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 清搜索 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表。
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
+        } else if self.dismiss_batch_layer(window, cx) {
+            return;
         } else if self.popover.take().is_some() || self.more.take().is_some() {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
@@ -123,7 +129,14 @@ impl Shell {
         } else if self.list.read(cx).is_multi() {
             self.confirm_multi_remove = false;
             self.list.update(cx, |list, cx| list.clear_multi(cx));
-        } else if self.editing_headers.take().is_none() {
+        } else if self.editing_headers.take().is_some() {
+            // 已关闭请求头编辑面板
+        } else if let Some(tid) = self.selected(cx)
+            && let Some((bid, _)) = self.active_parent_batch(tid, cx)
+        {
+            self.return_to_batch = None;
+            self.select_batch(bid, super::list::By::Key, cx);
+        } else {
             self.viewing = false;
         }
         cx.notify();
@@ -137,8 +150,11 @@ impl Shell {
         self.step(true, window, cx);
     }
 
-    /// 焦点在舞台上、有几档或几条流可选时换一项，否则换选中的任务。
+    /// 焦点在舞台上、有几档或几条流可选（或处于批量预览表）时换一项，否则换选中的任务/批次。
     fn step(&mut self, down: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.stage_focus.is_focused(window) && self.batch_step_focus(down, cx) {
+            return;
+        }
         let pick = if self.stage_focus.is_focused(window) {
             self.next_tier(down, cx)
         } else {
@@ -171,7 +187,7 @@ impl Shell {
         Some(Pick::Tier(usable[next].at))
     }
 
-    /// 回车：问要不要退出时选默认的一项；单栏的列表里打开选中的任务；否则做选中任务的主操作。
+    /// 回车：问要不要退出时选默认的一项；单栏的列表里打开选中的任务/批次；否则做选中任务或批次的主操作。
     pub(super) fn primary(&mut self, _: &Primary, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             return self.answer_default(window, cx);
@@ -180,8 +196,11 @@ impl Shell {
             return;
         }
         if super::single_column(window) && !self.viewing {
-            self.viewing = self.selected(cx).is_some();
+            self.viewing = self.list.read(cx).selected_item().is_some();
             return cx.notify();
+        }
+        if self.batch_primary_action(cx) {
+            return;
         }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {
             scene.acts.into_iter().find(|act| match act {
@@ -196,7 +215,7 @@ impl Shell {
         }
     }
 
-    /// 空格：选中的任务能暂停时暂停，能继续时继续。
+    /// 空格：批量预览中切换当前行勾选，已开始批次暂停/继续整批；单任务能暂停时暂停，能继续时继续。
     pub(super) fn toggle_pause(
         &mut self,
         _: &TogglePause,
@@ -204,6 +223,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.list.read(cx).is_multi() {
+            return;
+        }
+        if self.batch_space_action(cx) {
             return;
         }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {

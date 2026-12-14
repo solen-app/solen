@@ -2,6 +2,7 @@
 //! 的一切 GPUI 内容，所以同时最多一个在屏幕上：选中的任务停在网页上、用户没收起、没有别的盖着舞台时
 //! 的那一个。
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Styled as _, div,
     point, px,
@@ -84,8 +85,11 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Div {
         let (id, since) = (row.task.id, row.since);
+        let parent_batch = self.active_parent_batch(id, cx);
         let (left, down, bottom) = if layout.single {
             (layout.left, SINGLE_DOWN, WEB_RIGHT)
+        } else if parent_batch.is_some() {
+            (layout.left - WEB_OUT, 28., WEB_BOTTOM)
         } else {
             (layout.left - WEB_OUT, 0., WEB_BOTTOM)
         };
@@ -239,6 +243,10 @@ impl Shell {
                     .single
                     .then(|| self.back_to_list(id, layout.left, cx)),
             )
+            .when(!layout.single && parent_batch.is_some(), |el| {
+                let (bid, btitle) = parent_batch.expect("上方已判断非空");
+                el.child(self.back_to_batch_button(bid, btitle, left, 56., cx))
+            })
             .child(disc)
             .child(heading)
             .child(web)

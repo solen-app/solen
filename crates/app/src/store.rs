@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 18] = [
+const MIGRATIONS: [Migration; 19] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -49,6 +49,7 @@ const MIGRATIONS: [Migration; 18] = [
     add_audio_only_and_max_height,
     add_dht_bootstrap_nodes,
     add_browser_extension_support,
+    crate::batch_store::migrate_v19,
 ];
 
 /// 第 18 版：设置新增浏览器扩展接管规则（JSON 对象或 NULL 表示默认规则），任务新增来源浏览器标记。
@@ -750,7 +751,7 @@ fn add_torrent_proxy(tx: &Transaction<'_>) -> Result<(), Error> {
 ///   `cloud-quota`、`cloud-failed`、`cloud-api`、`integrity`。其余约束不变。
 /// - 云离线任务的文件（`cloud_file`，见 [`crate::CloudFile`]）：按任务与序号（列出时的次序，从 0 起），路径不重复；
 ///   下完（`done`）的一定已取回到输出位置（`fetched`）。不用外键：迁移在事务里跑，关不了外键检查，之后重建任务表时
-///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete`] 一起删。
+///   DROP TABLE 会连带删掉这里的行；删任务时由 [`delete_with_batch_cleanup`] 一起删。
 /// - 网盘账号（`cloud_account`，见 [`solen_cloud::pikpak::Account`]）：每个网盘至多一个。
 fn rebuild_with_cloud(tx: &Transaction<'_>) -> Result<(), Error> {
     let counter = task_counter(tx)?;
@@ -1306,7 +1307,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        cloud_job, cloud_folder, cloud_root, cloud_user, cloud_before, web_extractor, web_video_id, \
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
-                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser";
+                       renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -1623,6 +1624,7 @@ struct Columns<'a> {
     file_length: Option<i64>,
     file_accepts_ranges: Option<bool>,
     file_etag: Option<&'a str>,
+    file_etag_origin: Option<&'a str>,
     file_last_modified: Option<&'a str>,
     file_content_type: Option<&'a str>,
     chunk_size: Option<i64>,
@@ -1672,6 +1674,7 @@ impl<'a> Columns<'a> {
             file_length: None,
             file_accepts_ranges: None,
             file_etag: None,
+            file_etag_origin: None,
             file_last_modified: None,
             file_content_type: None,
             chunk_size: None,
@@ -1722,6 +1725,7 @@ impl<'a> Columns<'a> {
                     .transpose()?;
                 columns.file_accepts_ranges = Some(file.expected.accepts_ranges);
                 columns.file_etag = file.expected.etag.as_deref();
+                columns.file_etag_origin = file.expected.etag_origin.as_deref();
                 columns.file_last_modified = file.expected.last_modified.as_deref();
                 columns.file_content_type = file.expected.content_type.as_deref();
                 columns.chunk_size = file.chunk_size.map(|size| {
@@ -1825,6 +1829,16 @@ pub fn insert_pending(
     pending: &NewPending<'_>,
     created_at: i64,
 ) -> Result<TaskId, Error> {
+    insert_pending_with_batch(tx, pending, None, created_at)
+}
+
+/// 新建归属于可选批次 `batch_id` 的待确定任务，状态为准备中，并按调用顺序分配递增 `queue_pos`。
+pub fn insert_pending_with_batch(
+    tx: &Transaction<'_>,
+    pending: &NewPending<'_>,
+    batch_id: Option<crate::BatchId>,
+    created_at: i64,
+) -> Result<TaskId, Error> {
     if !pending.folder.is_absolute() {
         return Err(Error::InvalidInput(format!(
             "保存目录不是绝对路径：{}",
@@ -1844,8 +1858,8 @@ pub fn insert_pending(
     )?;
     tx.execute(
         "INSERT INTO task (kind, title, url, headers, source_page, source_browser, folder, auto_categorize, torrent_info_hash,
-                           pending_torrent, status, created_at, queue_pos)
-         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'preparing', ?10, ?11)",
+                           pending_torrent, status, created_at, queue_pos, batch_id)
+         VALUES ('pending', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'preparing', ?10, ?11, ?12)",
         params![
             pending.title,
             pending.url.as_str(),
@@ -1858,6 +1872,7 @@ pub fn insert_pending(
             resume.flatten(),
             created_at,
             next_pos,
+            batch_id.map(|b| b.0),
         ],
     )?;
     Ok(TaskId(tx.last_insert_rowid()))
@@ -1930,7 +1945,7 @@ pub fn settle_with(
                          pending_torrent = NULL,
                          queue_pos = CASE WHEN queue_pos > 0 THEN queue_pos ELSE ?39 END,
                          overwrite = ?40, renamed_from = ?41, audio_only = ?42,
-                         source_browser = COALESCE(?43, source_browser)
+                         source_browser = COALESCE(?43, source_browser), file_etag_origin = ?44
          WHERE id = ?1 AND kind = 'pending'",
         params![
             id.0,
@@ -1976,6 +1991,7 @@ pub fn settle_with(
             options.renamed_from,
             columns.audio_only,
             spec.source_browser.map(BrowserKind::code),
+            columns.file_etag_origin,
         ],
     )?;
     if settled == 0 {
@@ -2591,13 +2607,56 @@ pub fn set_torrent_port_if_unset(tx: &Transaction<'_>, port: u16) -> Result<(), 
     Ok(())
 }
 
-/// 删除任务（云离线任务连同它的文件）；没有时报 [`Error::NotFound`]。
+/// 删除任务后需要同步发出的批次增删改事件载荷。
+pub(crate) struct TaskDeleteBatchEffects {
+    pub removed_batch: Option<crate::BatchId>,
+    pub changed_batches: Vec<crate::Batch>,
+}
+
+/// 删除任务（云离线任务连同它的文件），同时解除批次关联；没有时报 [`Error::NotFound`]。
+#[cfg(test)]
 pub fn delete(tx: &Transaction<'_>, id: TaskId) -> Result<(), Error> {
+    let _ = delete_with_batch_cleanup(tx, id, &std::collections::HashSet::new())?;
+    Ok(())
+}
+
+/// 删除任务并同步清理批次条目关联：若所属已开始批次变为空壳则删除并返回 `removed_batch`，若仍存活或有预览批次引用该任务则一并更新并返回 `changed_batches`。
+pub(crate) fn delete_with_batch_cleanup(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    discarding: &std::collections::HashSet<TaskId>,
+) -> Result<TaskDeleteBatchEffects, Error> {
+    let parent_batch = crate::batch_store::detach_task_from_batch_items(tx, id)?;
     tx.execute("DELETE FROM cloud_file WHERE task_id = ?1", [id.0])?;
     if tx.execute("DELETE FROM task WHERE id = ?1", [id.0])? == 0 {
         return Err(Error::NotFound(id));
     }
-    Ok(())
+    let unlink = crate::batch_store::finalize_batch_after_task_delete(tx, parent_batch)?;
+    let mut removed_batch = None;
+    let mut changed_batches = Vec::new();
+    match unlink {
+        crate::batch_store::TaskUnlinkOutcome::None => {}
+        crate::batch_store::TaskUnlinkOutcome::BatchEmptied(bid) => {
+            removed_batch = Some(bid);
+        }
+        crate::batch_store::TaskUnlinkOutcome::BatchUpdated(bid) => {
+            if let Some(updated_batch) = crate::batch_store::get_batch(tx, bid)? {
+                changed_batches.push(updated_batch);
+            }
+        }
+    }
+    let remaining_tasks = list(tx)?;
+    let reconciled_previews = crate::batch_store::reconcile_previews_referencing_task(
+        tx,
+        id,
+        &remaining_tasks,
+        discarding,
+    )?;
+    changed_batches.extend(reconciled_previews);
+    Ok(TaskDeleteBatchEffects {
+        removed_batch,
+        changed_batches,
+    })
 }
 
 /// 定下云离线任务的内容的根 `root`、任务目录 `work_dir`（都是以文件名结尾的绝对路径）与要下的文件 `files`（次序即
@@ -2917,6 +2976,8 @@ struct Row {
     expected_checksum: Option<String>,
     audio_only: bool,
     source_browser: Option<String>,
+    batch_id: Option<i64>,
+    file_etag_origin: Option<String>,
 }
 
 impl Row {
@@ -2982,6 +3043,8 @@ impl Row {
             expected_checksum: row.get(57)?,
             audio_only: row.get(58)?,
             source_browser: row.get(59)?,
+            batch_id: row.get(60)?,
+            file_etag_origin: row.get(61)?,
         })
     }
 
@@ -3068,6 +3131,7 @@ impl Row {
             ("pending", Some(folder)) if folder.is_absolute() => Some(PendingSpec {
                 folder,
                 auto_categorize: self.auto_categorize,
+                torrent_info_hash: None,
             }),
             ("pending", _) => return Err(corrupt("保存目录")),
             (_, None) => None,
@@ -3126,6 +3190,7 @@ impl Row {
                         length,
                         accepts_ranges,
                         etag: self.file_etag,
+                        etag_origin: self.file_etag_origin,
                         last_modified: self.file_last_modified,
                         content_type: self.file_content_type,
                     },
@@ -3147,11 +3212,13 @@ impl Row {
             ("web", None, None, None, None, None, None, None) if cloud.is_none() => {
                 Kind::Web(web.ok_or_else(|| corrupt("网页视频的各列"))?)
             }
-            // 来源是种子时带着种子的编号（只用来查重，不读出）
-            ("pending", None, None, None, None, None, _, None)
+            // 来源是种子时带着种子的编号（供新建任务与批量预览查重）
+            ("pending", None, None, None, None, None, info_hash, None)
                 if cloud.is_none() && web.is_none() =>
             {
-                Kind::Pending(pending.ok_or_else(|| corrupt("保存目录"))?)
+                let mut spec = pending.ok_or_else(|| corrupt("保存目录"))?;
+                spec.torrent_info_hash = info_hash;
+                Kind::Pending(spec)
             }
             _ => return Err(corrupt("种类")),
         };
@@ -3252,6 +3319,7 @@ impl Row {
                 md5: self.md5,
             },
             expected_checksum: self.expected_checksum,
+            batch_id: self.batch_id.map(crate::BatchId),
         })
     }
 }
@@ -4039,6 +4107,7 @@ mod tests {
                     length: Some(1 << 40),
                     accepts_ranges: true,
                     etag: Some("\"v1\"".into()),
+                    etag_origin: None,
                     last_modified: None,
                     content_type: Some("application/zip".into()),
                 },
@@ -4052,7 +4121,10 @@ mod tests {
     fn file_tasks_round_trip() {
         let mut store = Store::in_memory().unwrap();
         let tx = store.transaction().unwrap();
-        let spec = file_spec(m("数据.zip"));
+        let mut spec = file_spec(m("数据.zip"));
+        if let Kind::File(ref mut f) = spec.kind {
+            f.expected.etag_origin = Some("https://cdn.example.com".into());
+        }
         let id = insert(&tx, &spec, Some(&m("数据.hsdl")), None, 1).unwrap();
         let task = get(&tx, id).unwrap().unwrap();
         assert_eq!(
@@ -5605,6 +5677,7 @@ mod tests {
                 kind: Kind::Pending(PendingSpec {
                     folder: m(""),
                     auto_categorize: true,
+                    torrent_info_hash: None,
                 }),
             }
         );

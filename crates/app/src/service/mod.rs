@@ -24,6 +24,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
+mod batches;
 mod cloud;
 pub(crate) mod hooks;
 mod in_page;
@@ -39,6 +40,7 @@ mod web_task;
 #[cfg(all(test, unix))]
 mod web_tests;
 
+pub use batches::SubmitOutcome;
 pub use cloud::{CloudPhase, CloudProgress};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
@@ -200,6 +202,12 @@ pub enum Event {
         browser: crate::BrowserKind,
         reason: String,
     },
+    /// 新建了批量预览批次
+    BatchAdded { batch: Box<crate::Batch> },
+    /// 批次的探测结果、勾选、偏好或阶段变了
+    BatchChanged { batch: Box<crate::Batch> },
+    /// 批次已被放弃或所有关联子任务已全部移除
+    BatchRemoved { id: crate::BatchId },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -564,6 +572,14 @@ struct Shared {
     browser_connections: Mutex<HashMap<crate::BrowserKind, crate::BrowserConnection>>,
     /// 已探测的本机浏览器及其 Native Messaging 注册状态缓存
     browser_registrations: Mutex<Option<Vec<(crate::BrowserKind, crate::BrowserRegistration)>>>,
+    /// 预览态批次后台限并发探测的取消令牌
+    batch_probers: Mutex<HashMap<crate::BatchId, CancellationToken>>,
+    /// 预览态批次后台探测的并发信号量
+    batch_probe_permits: Arc<tokio::sync::Semaphore>,
+    /// 准备阶段（HTTP `identify` 与插件 `resolve`）的并发许可信号量，防止大批量任务同时派生过多子进程
+    prepare_permits: Arc<tokio::sync::Semaphore>,
+    /// 由选流页（`Answer::OpenPage`）主动进入内置网页浏览找流的任务，空闲让位或暂停后继续时保持 `Entry::Page`
+    browsing_pages: Mutex<HashSet<TaskId>>,
 }
 
 /// 一个在做种的任务的控制。
@@ -694,6 +710,12 @@ impl Service {
             ephemeral_filenames: Mutex::new(HashMap::new()),
             browser_connections: Mutex::new(HashMap::new()),
             browser_registrations: Mutex::new(None),
+            batch_probers: Mutex::new(HashMap::new()),
+            batch_probe_permits: Arc::new(tokio::sync::Semaphore::new(
+                batches::BATCH_PROBE_CONCURRENCY,
+            )),
+            prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            browsing_pages: Mutex::new(HashSet::new()),
         });
         let service = Service {
             handle: Handle { shared },
@@ -751,6 +773,7 @@ impl Service {
             }
         }
         service.shared.restore_offers();
+        service.shared.restore_batch_probers();
         Ok((service, receiver))
     }
 
@@ -777,6 +800,7 @@ impl Service {
                 cancel.cancel();
             }
         }
+        self.shared.cancel_all_batch_probers();
         // 进行中的插件安装或换版本：已下的包与依赖库留着下次续传
         self.shared.plugins.cancel_all_jobs();
         drop(lock(&self.shared.public_fetch).take());
@@ -1615,8 +1639,14 @@ impl Handle {
             return;
         }
         if let Ok(task) = self.shared.task_in(&mut store, id)
-            && task.status == Status::Queued
+            && matches!(
+                task.status,
+                Status::Queued | Status::Waiting(crate::Ask::Page(_))
+            )
         {
+            if lock(&self.shared.offers).remove(&id).is_some() {
+                self.shared.events.send(Event::Stage { id, stage: None });
+            }
             let ending = Ending::of(Status::Paused);
             let saved = self.shared.save_in(&mut store, id, &ending);
             self.shared
@@ -1830,21 +1860,36 @@ async fn run_discard(
         // 运行登记释放时先置为 true 再丢弃发送端，等到值或发送端已丢弃都说明任务已停下
         let _stopped = stopped.wait_for(|done| *done).await;
     }
+    // 若运行中任务在收到取消信号前恰好已完成（Status::Done，含 unsaved 叠加态），绝不能删除磁盘上的用户成品文件，转为停止做种并仅移除记录
+    let is_done = {
+        let mut store = lock(&shared.store);
+        let task = shared.task_in(&mut store, id)?;
+        task.status == Status::Done
+    };
+    if is_done {
+        if let Some(mut ended) = shared.stop_seeding(id)? {
+            let _ = ended.wait_for(|done| *done).await;
+        }
+        shared.forget_inner(id, true)?;
+        return Ok(Vec::new());
+    }
     // 还没定下的任务磁盘上没有东西（取种子信息加进会话的种子已随那一轮准备停下而移除）
     let pending = {
         let mut store = lock(&shared.store);
-        let pending = shared.write_in(&mut store, |tx| {
+        let discarding = lock(&shared.discarding).clone();
+        let (pending, effects) = shared.write_in(&mut store, |tx| {
             let task = store::get(tx, id)?.ok_or(Error::NotFound(id))?;
             if task.spec.pending().is_none() {
-                return Ok(false);
+                return Ok((false, None));
             }
-            store::delete(tx, id)?;
-            Ok(true)
+            let effects = store::delete_with_batch_cleanup(tx, id, &discarding)?;
+            Ok((true, Some(effects)))
         })?;
         if pending {
             lock(&shared.offers).remove(&id);
-            shared.clear_ephemeral(id);
-            shared.events.send(Event::Removed { id });
+            if let Some(effects) = effects {
+                shared.emit_task_deleted(id, effects);
+            }
         }
         pending
     };
@@ -2024,13 +2069,29 @@ impl Shared {
         Ok(task)
     }
 
-    /// 删掉任务 `id` 的记录，在 `store` 锁内发 [`Event::Removed`]。
+    /// 删掉任务 `id` 的记录，在 `store` 锁内同步发出 [`Event::Removed`] 及关联批次的 [`Event::BatchRemoved`] / [`Event::BatchChanged`]。
     fn remove(&self, id: TaskId) -> Result<(), Error> {
         let mut store = lock(&self.store);
-        self.write_in(&mut store, |tx| store::delete(tx, id))?;
-        self.clear_ephemeral(id);
-        self.events.send(Event::Removed { id });
+        let discarding = lock(&self.discarding).clone();
+        let effects = self.write_in(&mut store, |tx| {
+            store::delete_with_batch_cleanup(tx, id, &discarding)
+        })?;
+        self.emit_task_deleted(id, effects);
         Ok(())
+    }
+
+    fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
+        self.clear_ephemeral(id);
+        lock(&self.browsing_pages).remove(&id);
+        self.events.send(Event::Removed { id });
+        if let Some(batch_id) = effects.removed_batch {
+            self.events.send(Event::BatchRemoved { id: batch_id });
+        }
+        for batch in effects.changed_batches {
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch),
+            });
+        }
     }
 
     /// 合并任务的持久化请求头与私密窗口的仅内存敏感头（同名时以内存敏感头为准）。
@@ -2641,7 +2702,21 @@ impl Shared {
         let by_user = Arc::new(AtomicBool::new(false));
         let (ended_tx, ended) = watch::channel(false);
         {
-            let _store = lock(&self.store);
+            let mut store = lock(&self.store);
+            // 若在 conclude 与 track_seeding 之间的锁外窗口内该任务已被放弃或从存储中移除，不再登记幽灵做种，直接丢弃 Seeder
+            let active_done_seeding = !lock(&self.discarding).contains(&id)
+                && self
+                    .task_in(&mut store, id)
+                    .is_ok_and(|t| t.status == Status::Done && t.seeding);
+            if !active_done_seeding {
+                drop(store);
+                self.tracker.spawn(async move {
+                    if let Ok(seeder) = started.await {
+                        seeder.abort().await;
+                    }
+                });
+                return;
+            }
             lock(&self.seeders).insert(
                 id,
                 SeedControl {
@@ -2654,8 +2729,8 @@ impl Shared {
             if self.closed.load(Ordering::Relaxed) {
                 cancel.cancel();
             }
+            self.events.send(Event::SeedingStarted { id });
         }
-        self.events.send(Event::SeedingStarted { id });
         let shared = self.clone();
         let policy = self.seeding.subscribe();
         self.tracker.spawn(async move {
@@ -2748,12 +2823,17 @@ impl Shared {
     /// 见 [`Handle::forget`]：不在做种的任务。在做种的报 [`Error::Seeding`]，在运行的（含刚停下、还在收尾的）报
     /// [`Error::Running`]。删了记录在 `store` 锁内发 [`Event::Removed`]。
     fn forget(&self, id: TaskId) -> Result<(), Error> {
+        self.forget_inner(id, false)
+    }
+
+    fn forget_inner(&self, id: TaskId, allow_discarding: bool) -> Result<(), Error> {
         let mut store = lock(&self.store);
-        let part = self.write_in(&mut store, |tx| {
+        let discarding_snapshot = lock(&self.discarding).clone();
+        let (part, effects) = self.write_in(&mut store, |tx| {
             if lock(&self.running).contains_key(&id) {
                 return Err(Error::Running(id));
             }
-            if lock(&self.discarding).contains(&id) {
+            if !allow_discarding && lock(&self.discarding).contains(&id) {
                 return Err(Error::Discarding(id));
             }
             if lock(&self.seeders).contains_key(&id) {
@@ -2772,14 +2852,13 @@ impl Shared {
                 Some(spec) => Some((torrent_folder(spec), store::torrent_resume(tx, id)?.data)),
                 None => None,
             };
-            store::delete(tx, id)?;
-            Ok(part)
+            let effects = store::delete_with_batch_cleanup(tx, id, &discarding_snapshot)?;
+            Ok((part, effects))
         })?;
         if let Some(cancel) = lock(&self.checksums).remove(&id) {
             cancel.cancel();
         }
-        self.clear_ephemeral(id);
-        self.events.send(Event::Removed { id });
+        self.emit_task_deleted(id, effects);
         drop(store);
         if let Some((folder, resume)) = part {
             self.forget_part_file(folder, resume);
@@ -2844,6 +2923,7 @@ impl Shared {
     async fn establish(
         self: &Arc<Self>,
         draft: Draft,
+        batch_rule: Option<&crate::BatchTaskRule>,
         commit: impl Fn(
             &TaskSpec,
             Option<PathBuf>,
@@ -2911,8 +2991,10 @@ impl Shared {
         };
         let base = if let Some(custom) = &draft.custom_name {
             match &draft.kind {
-                DraftKind::Hls { .. } => {
-                    let stem = strip_ascii_suffix_ignore_case(custom, ".mp4");
+                DraftKind::Hls { audio_only, .. } => {
+                    let ext = if *audio_only { ".m4a" } else { ".mp4" };
+                    let stem = strip_ascii_suffix_ignore_case(custom, ext);
+                    let stem = strip_ascii_suffix_ignore_case(stem, ".mp4");
                     let cleaned = naming::clean_title(stem);
                     if cleaned.is_empty() {
                         return Err(Error::InvalidInput("文件名不能为空".to_owned()));
@@ -2966,6 +3048,14 @@ impl Shared {
                     )
                 }
             }
+        };
+        let base = if draft.custom_name.is_none()
+            && let Some(rule) = batch_rule
+            && (rule.custom_name.is_some() || !rule.naming_template.trim().is_empty())
+        {
+            format_batch_base(&base, &draft, info.as_ref(), rule)
+        } else {
+            base
         };
         let preference = match &draft.kind {
             DraftKind::Hls { preference, .. } => Some(StoredPreference::try_from(preference)?),
@@ -3581,14 +3671,20 @@ impl Shared {
                     "只有排队中的任务可以立即开始".to_owned(),
                 ));
             }
+            let entry = if lock(&self.browsing_pages).contains(&id) {
+                prepare::Entry::Page
+            } else {
+                prepare::Entry::Fresh
+            };
             return match run {
-                Run::Resume => self.begin_flow(tx, applied, task, prepare::Entry::Fresh, false),
+                Run::Resume => self.begin_flow(tx, applied, task, entry, false),
                 Run::WriteRecorded => Err(Error::NotHls(id)),
                 Run::InstallPlugin => {
                     Err(Error::InvalidInput(format!("{id}不是已定下的网页视频任务")))
                 }
             };
         }
+        lock(&self.browsing_pages).remove(&id);
         if bypass_queue && task.status != Status::Queued {
             return Err(Error::InvalidInput(
                 "只有排队中的任务可以立即开始".to_owned(),
@@ -4636,6 +4732,80 @@ enum Run {
     WriteRecorded,
     /// 先安装或重装解析它的插件，再续传（定下的网页视频任务）
     InstallPlugin,
+}
+
+/// 对批次子任务的默认基础名 `base` 应用单条自定义名或批次命名模板（保留文件/网页视频/单文件种子的原有扩展名）。
+fn format_batch_base(
+    base: &str,
+    draft: &Draft,
+    info: Option<&TorrentInfo>,
+    rule: &crate::BatchTaskRule,
+) -> String {
+    let source_url = draft.source_page.as_ref().unwrap_or(&draft.url);
+    match &draft.kind {
+        DraftKind::Hls { .. } => rule.format_title(base, source_url),
+        DraftKind::Web(web) => {
+            let suffix = format!(".{}", web.ext);
+            let stem = strip_ascii_suffix_ignore_case(base, &suffix);
+            let formatted = rule.format_title(stem, source_url);
+            let formatted_stem = strip_ascii_suffix_ignore_case(&formatted, &suffix);
+            format!("{formatted_stem}.{}", web.ext)
+        }
+        DraftKind::File { .. } => format_filename_with_rule(base, source_url, rule),
+        DraftKind::Torrent { .. } => {
+            if info.is_some_and(TorrentInfo::single_file) {
+                format_filename_with_rule(base, source_url, rule)
+            } else {
+                rule.format_title(base, source_url)
+            }
+        }
+        DraftKind::Cloud { .. } => rule.format_title(base, source_url),
+    }
+}
+
+pub(super) fn format_filename_with_rule(
+    name: &str,
+    url: &Url,
+    rule: &crate::BatchTaskRule,
+) -> String {
+    let mut split: Option<(&str, &str)> = None;
+    for compound in ["tar.zst", "tar.gz", "tar.xz", "tar.bz2"] {
+        let dot = format!(".{compound}");
+        if name.len() > dot.len()
+            && name.is_char_boundary(name.len() - dot.len())
+            && name[name.len() - dot.len()..].eq_ignore_ascii_case(&dot)
+        {
+            split = Some((
+                &name[..name.len() - dot.len()],
+                &name[name.len() - compound.len()..],
+            ));
+            break;
+        }
+    }
+    if split.is_none()
+        && let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        split = Some((stem, ext));
+    }
+    match split {
+        Some((stem, ext)) => {
+            let formatted = rule.format_title(stem, url);
+            let suffix = format!(".{ext}");
+            if formatted.len() > suffix.len()
+                && formatted.is_char_boundary(formatted.len() - suffix.len())
+                && formatted[formatted.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+            {
+                formatted
+            } else {
+                format!("{formatted}.{ext}")
+            }
+        }
+        None => rule.format_title(name, url),
+    }
 }
 
 /// 忽略 ASCII 大小写地去掉字符串末尾的纯 ASCII 后缀，对含中文等多字节 UTF-8 字符安全。

@@ -1072,3 +1072,327 @@ fn stream_offer_exposes_direct_video_and_accepts_selection() {
         assert_eq!(std::fs::metadata(&output).unwrap().len(), video_len as u64);
     });
 }
+
+#[test]
+fn batches_preview_preferences_and_retry_work_over_ws() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let router = axum::Router::new()
+            .route(
+                "/one.bin",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_LENGTH, "8"),
+                        ],
+                        b"12345678".to_vec(),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/two.bin",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    if headers.get("x-key").and_then(|v| v.to_str().ok()) != Some("ok") {
+                        return axum::http::StatusCode::FORBIDDEN.into_response();
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_LENGTH, "8"),
+                        ],
+                        b"abcdefgh".to_vec(),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut client = rig.client().await;
+
+        // 1 条有效链接走 single 分支
+        let single = client
+            .call(
+                "batches.paste",
+                json!({ "text": format!("http://{addr}/one.bin") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single["kind"], "single");
+        let first_id = single["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == first_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 2 条及以上有效链接进入批量预览（其中 /one.bin 已在列表中，/two.bin 返回 403 需要处理，再加一条带 query 的新链接）
+        let text = format!(
+            "http://{addr}/one.bin\nhttp://{addr}/one.bin?v=2\nhttp://{addr}/two.bin\n无效行"
+        );
+        let created = client
+            .call(
+                "batches.paste",
+                json!({ "text": text, "title": "协议批次测试" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["kind"], "batch");
+        let batch_id = created["batch"]["id"].as_i64().unwrap();
+        assert_eq!(created["batch"]["phase"], "previewing");
+        assert_eq!(created["batch"]["source"]["kind"], "paste");
+
+        // 等待后台探测收敛
+        let probed_batch = loop {
+            let got = client
+                .call("batches.get", json!({ "id": batch_id }))
+                .await
+                .unwrap();
+            let items = got["batch"]["items"].as_array().unwrap();
+            let all_probed = items
+                .iter()
+                .all(|item| item["probeState"]["state"].as_str().unwrap() != "probing");
+            if all_probed {
+                break got["batch"].clone();
+            }
+            client
+                .until(|method, params| {
+                    method == "batch.changed" && params["batch"]["id"] == batch_id
+                })
+                .await;
+        };
+
+        // 校验 wire 字段名均为 camelCase、枚举取值均为 kebab-case
+        let probed_items = probed_batch["items"].as_array().unwrap();
+        let existing_item = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/one.bin"))
+            .unwrap();
+        assert_eq!(existing_item["mediaKind"], "file");
+        assert_eq!(existing_item["probeState"]["state"], "ready");
+        assert_eq!(existing_item["duplicate"]["kind"], "existing-task");
+        assert_eq!(existing_item["duplicate"]["torrentLocked"], false);
+        assert!(existing_item["duplicate"]["taskId"].as_i64().is_some());
+        assert_eq!(existing_item["meta"]["exactSize"], true);
+        assert_eq!(existing_item["overrides"]["maxHeight"], "inherit");
+
+        let auth_item = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/two.bin"))
+            .unwrap();
+        assert_eq!(auth_item["probeState"]["state"], "needs-attention");
+        assert_eq!(
+            auth_item["probeState"]["attention"]["kind"],
+            "auth-or-challenge"
+        );
+        assert_eq!(auth_item["probeState"]["attention"]["status"], 403);
+
+        let bad_item = probed_items
+            .iter()
+            .find(|i| i["rawText"] == "无效行")
+            .unwrap();
+        assert_eq!(bad_item["probeState"]["state"], "unusable");
+        assert_eq!(bad_item["probeState"]["reason"]["kind"], "invalid-link");
+
+        // 校验单条覆盖的三态 maxHeight 与 camelCase customName 往返
+        let fresh_item_id = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/one.bin?v=2"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let overridden = client
+            .call(
+                "batches.setItemOverride",
+                json!({
+                    "id": batch_id,
+                    "itemId": fresh_item_id,
+                    "maxHeight": null,
+                    "customName": "自定义名",
+                }),
+            )
+            .await
+            .unwrap();
+        let ov_item = overridden["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == fresh_item_id)
+            .unwrap();
+        assert!(ov_item["overrides"]["maxHeight"].is_null());
+        assert_eq!(ov_item["overrides"]["customName"], "自定义名");
+
+        let reset_ov = client
+            .call(
+                "batches.setItemOverride",
+                json!({
+                    "id": batch_id,
+                    "itemId": fresh_item_id,
+                    "maxHeight": "inherit",
+                    "customName": null,
+                }),
+            )
+            .await
+            .unwrap();
+        let reset_item = reset_ov["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == fresh_item_id)
+            .unwrap();
+        assert_eq!(reset_item["overrides"]["maxHeight"], "inherit");
+        assert!(reset_item["overrides"]["customName"].is_null());
+
+        // 中 3 回归：查询不存在的批次应返回标准错误码 4 ("not-found") 且 parameters 携带 batch 编号
+        let req_id = client.send("batches.get", json!({ "id": 999_999 })).await;
+        let missing_resp = loop {
+            let msg = client.receive().await.unwrap();
+            if msg["id"] == req_id {
+                break msg;
+            }
+        };
+        assert_eq!(missing_resp["error"]["code"], 4);
+        assert_eq!(missing_resp["error"]["message"], "not-found");
+        assert_eq!(
+            missing_resp["error"]["data"]["parameters"]["batch"],
+            999_999
+        );
+
+        // 高 4 回归：在 settings.folder 保持默认未改写时，
+        // 1) 省略 folder 调用 batches.paste 应记录 autoCategorize = true（即使此刻全局 categorize = false 亦不静态清零）；
+        // 2) 开启全局 categorize = true 后显式传入自定义 folder 调用 batches.paste，应记录 autoCategorize = false。
+        client
+            .call("settings.set", json!({ "categorize": false }))
+            .await
+            .unwrap();
+        let default_dir_batch = client
+            .call(
+                "batches.paste",
+                json!({
+                    "text": format!("http://{addr}/one.bin\nhttp://{addr}/two.bin"),
+                    "title": "默认目录批次",
+                }),
+            )
+            .await
+            .unwrap();
+        let def_bid = default_dir_batch["batch"]["id"].as_i64().unwrap();
+        assert_eq!(
+            default_dir_batch["batch"]["preferences"]["autoCategorize"],
+            true
+        );
+        client
+            .call("batches.act", json!({ "id": def_bid, "action": "discard" }))
+            .await
+            .unwrap();
+
+        client
+            .call("settings.set", json!({ "categorize": true }))
+            .await
+            .unwrap();
+        let custom_dir = rig.dir.join("explicit-custom-out");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let explicit_dir_batch = client
+            .call(
+                "batches.paste",
+                json!({
+                    "text": format!("http://{addr}/one.bin\nhttp://{addr}/two.bin"),
+                    "title": "显式目录批次",
+                    "folder": custom_dir,
+                }),
+            )
+            .await
+            .unwrap();
+        let exp_bid = explicit_dir_batch["batch"]["id"].as_i64().unwrap();
+        assert_eq!(
+            explicit_dir_batch["batch"]["preferences"]["autoCategorize"],
+            false
+        );
+        client
+            .call("batches.act", json!({ "id": exp_bid, "action": "discard" }))
+            .await
+            .unwrap();
+        client
+            .call("settings.set", json!({ "categorize": false }))
+            .await
+            .unwrap();
+
+        let updated = client
+            .call(
+                "batches.setPreferences",
+                json!({
+                    "id": batch_id,
+                    "namingTemplate": "{序号} {标题}",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["batch"]["preferences"]["namingTemplate"],
+            "{序号} {标题}"
+        );
+
+        let started = client
+            .call("batches.start", json!({ "id": batch_id }))
+            .await
+            .unwrap();
+        assert_eq!(started["batch"]["phase"], "active");
+
+        // 等待新文件完成、two.bin 因 403 失败
+        loop {
+            let listed = client.call("tasks.list", json!({})).await.unwrap();
+            let batch_tasks: Vec<&Value> = listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["batchId"] == batch_id)
+                .collect();
+            let done = batch_tasks
+                .iter()
+                .filter(|t| t["status"]["kind"] == "done")
+                .count();
+            let failed = batch_tasks
+                .iter()
+                .filter(|t| t["status"]["kind"] == "failed")
+                .count();
+            if done == 1 && failed == 1 {
+                break;
+            }
+            let _ = client.receive().await.unwrap();
+        }
+
+        // 批量粘贴同源 cURL 修复 403 项
+        let fixed = client
+            .call(
+                "batches.act",
+                json!({
+                    "id": batch_id,
+                    "action": "apply-curl",
+                    "curl": format!("curl 'http://{addr}/two.bin' -H 'X-Key: ok'")
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixed["count"], 1);
+
+        loop {
+            let listed = client.call("tasks.list", json!({})).await.unwrap();
+            let all_done = listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["batchId"] == batch_id)
+                .all(|t| t["status"]["kind"] == "done");
+            if all_done {
+                break;
+            }
+            let _ = client.receive().await.unwrap();
+        }
+    });
+}

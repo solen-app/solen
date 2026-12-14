@@ -454,6 +454,7 @@ mod tests {
             renamed_from: None,
             checksums: crate::Checksums::default(),
             expected_checksum: None,
+            batch_id: None,
         }
     }
 
@@ -471,6 +472,7 @@ mod tests {
         let kind = Kind::Pending(PendingSpec {
             folder: "/m".into(),
             auto_categorize: true,
+            torrent_info_hash: None,
         });
         task(kind, url, status)
     }

@@ -251,12 +251,13 @@ fn plugins_that_cannot_start_are_marked_broken() {
     let resolving = service
         .handle
         .shared
-        .resolving(
+        .resolving_with(
             TEST_PLUGIN,
             runner,
             page,
             &[],
             hs_m3u8_core::CancellationToken::new(),
+            (crate::web::Preference::Compatible, None),
         )
         .unwrap();
     let result = service.handle.shared.runtime.block_on(resolving);
@@ -395,7 +396,7 @@ fn refused(service: &Service, draft: Draft) -> Error {
     shared
         .runtime
         .clone()
-        .block_on(shared.establish(draft, |_, _, _, _, _| unreachable!("应当定不下")))
+        .block_on(shared.establish(draft, None, |_, _, _, _, _| unreachable!("应当定不下")))
         .unwrap_err()
 }
 

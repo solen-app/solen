@@ -20,7 +20,10 @@ pub enum OutputKind {
 }
 
 /// 任务存储里的编号，新建时由 SQLite 分配。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct TaskId(pub i64);
 
 impl std::fmt::Display for TaskId {
@@ -139,6 +142,8 @@ pub struct PendingSpec {
     pub folder: PathBuf,
     /// 按设置「按类型分目录」自动归入子目录；用户显式指定特定保存目录时为 false
     pub auto_categorize: bool,
+    /// 来源是磁力链接或本机 `.torrent` 文件时的信息哈希（40 位小写十六进制），供批量预览在任务尚未定稿前查重锁定
+    pub torrent_info_hash: Option<String>,
 }
 
 /// HLS / DASH 任务特有的内容。
@@ -243,6 +248,8 @@ pub struct Expected {
     /// 支持范围请求：第一次下载据此带 If-Range 核对验证器（不支持的服务器一律回整个文件）
     pub accepts_ranges: bool,
     pub etag: Option<String>,
+    /// 颁发 `etag` 与响应头的实际落地 HTTP(S) 源（`scheme://host[:port]`，302 跨源跳转时区分于跳转前的入口 URL）；旧记录为 None
+    pub etag_origin: Option<String>,
     pub last_modified: Option<String>,
     pub content_type: Option<String>,
 }
@@ -504,6 +511,8 @@ pub struct Task {
     pub checksums: Checksums,
     /// 来源或元数据给出的期望哈希值（如有，完成页自动比对）
     pub expected_checksum: Option<String>,
+    /// 所属的批次编号；单独新建的任务为 None
+    pub batch_id: Option<crate::BatchId>,
 }
 
 /// 完成时写出的结果，供之后显示。
@@ -523,6 +532,7 @@ impl From<&hs_m3u8_core::FileInfo> for Expected {
             length: info.length,
             accepts_ranges: info.accepts_ranges,
             etag: info.etag.clone(),
+            etag_origin: crate::batch::http_origin_key(&info.url),
             last_modified: info.last_modified.clone(),
             content_type: info.content_type.clone(),
         }

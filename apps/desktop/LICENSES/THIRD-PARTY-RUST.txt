@@ -458,9 +458,9 @@ security-framework 3.7.0  MIT OR Apache-2.0  https://github.com/kornelski/rust-s
 security-framework-sys 2.17.0  MIT OR Apache-2.0  https://github.com/kornelski/rust-security-framework
 self_cell 1.3.0  Apache-2.0 OR GPL-2.0-only  https://github.com/Voultapher/self_cell
 semver 1.0.28  MIT OR Apache-2.0  https://github.com/dtolnay/semver
-serde 1.0.229  MIT OR Apache-2.0  https://github.com/serde-rs/serde
+serde 1.0.230  MIT OR Apache-2.0  https://github.com/serde-rs/serde
 serde_bytes 0.11.19  MIT OR Apache-2.0  https://github.com/serde-rs/bytes
-serde_core 1.0.229  MIT OR Apache-2.0  https://github.com/serde-rs/serde
+serde_core 1.0.230  MIT OR Apache-2.0  https://github.com/serde-rs/serde
 serde_json 1.0.157  MIT OR Apache-2.0  https://github.com/serde-rs/json
 serde_path_to_error 0.1.20  MIT OR Apache-2.0  https://github.com/dtolnay/path-to-error
 serde_urlencoded 0.7.1  MIT/Apache-2.0  https://github.com/nox/serde_urlencoded
@@ -670,9 +670,9 @@ ref-cast 1.0.27：LICENSE-APACHE
 rustc-hash 2.1.3：LICENSE-APACHE
 ryu 1.0.23：LICENSE-APACHE
 semver 1.0.28：LICENSE-APACHE
-serde 1.0.229：LICENSE-APACHE
+serde 1.0.230：LICENSE-APACHE
 serde_bytes 0.11.19：LICENSE-APACHE
-serde_core 1.0.229：LICENSE-APACHE
+serde_core 1.0.230：LICENSE-APACHE
 serde_json 1.0.157：LICENSE-APACHE
 serde_path_to_error 0.1.20：LICENSE-APACHE
 serde_urlencoded 0.7.1：LICENSE-APACHE
@@ -912,9 +912,9 @@ rustc-hash 1.1.0：LICENSE-MIT
 rustc-hash 2.1.3：LICENSE-MIT
 rustix 1.1.6：LICENSE-MIT
 semver 1.0.28：LICENSE-MIT
-serde 1.0.229：LICENSE-MIT
+serde 1.0.230：LICENSE-MIT
 serde_bytes 0.11.19：LICENSE-MIT
-serde_core 1.0.229：LICENSE-MIT
+serde_core 1.0.230：LICENSE-MIT
 serde_json 1.0.157：LICENSE-MIT
 serde_path_to_error 0.1.20：LICENSE-MIT
 smol 2.0.2：LICENSE-MIT

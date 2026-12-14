@@ -25,7 +25,7 @@ use hs_m3u8_core::{Resource, Source};
 use tokio::time::Instant;
 
 use super::pages::Place;
-use super::prepare::{Adopted, Asked, Flow, Next, Offer, Origin, Stage, Step, Stop, hls_next};
+use super::prepare::{Adopted, Asked, Flow, Next, Offer, Origin, Stage, Step, Stop};
 use super::{Event, Shared, lock};
 use crate::page::{
     COOKIE_TIMEOUT, Check, Cookie, Found, PageEvent, PagePace, PageSession, Stream, Verdict, check,
@@ -67,12 +67,14 @@ enum Woke {
     Event(Option<Box<PageEvent>>),
     Checked((Check, usize)),
     Timer,
+    PagesChanged,
 }
 
 /// 一个开着的网页找流找到哪了。
 struct Watch<'a> {
     shared: &'a Arc<Shared>,
     flow: &'a Flow,
+    order: u64,
     task: &'a Task,
     settings: &'a Settings,
     pace: PagePace,
@@ -131,6 +133,7 @@ impl Shared {
             let watch = Watch {
                 shared: self,
                 flow,
+                order,
                 task,
                 settings,
                 pace,
@@ -234,6 +237,47 @@ impl Shared {
         Ok(())
     }
 
+    /// 内置网页因名额空闲让位（`Stop::Lapsed`）被关闭前，将非空会话 Cookie 合并写回任务请求头，防止重启网页会话丢失已输一半的会话状态。
+    pub(super) fn stash_yielded_page_cookies(&self, flow: &Flow, cookies: &[Cookie]) {
+        let mut store = lock(&self.store);
+        if self.live(flow).is_err() {
+            return;
+        }
+        let id = flow.id;
+        let updated = self.write_in(&mut store, |tx| {
+            let Some(mut task) = store::get(tx, id)? else {
+                return Ok(None);
+            };
+            if crate::intake::torrent_source(&task.spec.url)
+                || matches!(
+                    task.spec.kind,
+                    crate::Kind::Torrent(_) | crate::Kind::Cloud(_)
+                )
+            {
+                return Ok(None);
+            }
+            let base_headers = self.effective_headers(id, &task.spec.headers);
+            let merged = crate::page::merge_cookies(&base_headers, cookies);
+            if merged == base_headers {
+                return Ok(None);
+            }
+            if matches!(task.spec.kind, crate::Kind::Web(_))
+                && super::web_task::check_headers(&merged).is_err()
+            {
+                return Ok(None);
+            }
+            let stored = self.persist_headers_respecting_ephemeral(tx, id, merged)?;
+            let emit = stored != task.spec.headers;
+            task.spec.headers = stored;
+            Ok(emit.then_some(task))
+        });
+        if let Ok(Some(task)) = updated {
+            self.events.send(Event::Changed {
+                task: Box::new(task),
+            });
+        }
+    }
+
     /// 这一轮不再用网页：让出位子，步骤记为 `step`（[`Step::Page`] 只在占着名额时报）。
     pub(super) fn leave_page(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
         let _store = lock(&self.store);
@@ -257,8 +301,8 @@ impl Shared {
     }
 
     /// 这一轮停下等用户在网页里动手，可选项为 `asked`：状态记为等用户、记下可选项，发 [`Event::Changed`] 与
-    /// [`Event::Stage`]。这一轮照旧在跑、占着名额。
-    pub(super) fn ask_in_page(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
+    /// [`Event::Stage`]。这一轮照旧在跑、占着名额，并登记为空闲可让位状态。
+    pub(super) fn ask_in_page(&self, flow: &Flow, order: u64, asked: Asked) -> Result<(), Stop> {
         let mut store = lock(&self.store);
         self.live(flow)?;
         let task = self.turn(&mut store, flow, &Status::Waiting(asked.offer.ask()))?;
@@ -269,6 +313,7 @@ impl Shared {
             task: Box::new(task),
         });
         self.offer_in(flow, asked);
+        self.pages.set_waiting(order, true);
         Ok(())
     }
 
@@ -292,9 +337,10 @@ impl Shared {
 
     /// 用户在网页里弄好了（过了验证、点了播放、登录好了）：状态回到准备中，步骤为 `step`，发 [`Event::Changed`] 与
     /// [`Event::Stage`]。
-    pub(super) fn answered_in_page(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
+    pub(super) fn answered_in_page(&self, flow: &Flow, order: u64, step: Step) -> Result<(), Stop> {
         let mut store = lock(&self.store);
         self.live(flow)?;
+        self.pages.set_waiting(order, false);
         let task = self.turn(&mut store, flow, &Status::Preparing)?;
         lock(&self.offers).remove(&flow.id);
         self.events.send(Event::Changed {
@@ -355,19 +401,15 @@ impl Shared {
         };
         if playlist {
             return match self.engine.probe(&source).await {
-                Ok(probe) => Ok(hls_next(
-                    task,
-                    Box::new(probe),
-                    Some(origin),
-                    folder,
-                    settings,
-                )),
+                Ok(probe) => {
+                    Ok(self.hls_next(task, Box::new(probe), Some(origin), folder, settings))
+                }
                 Err(error) => Err(failed(Failure::of(&error))),
             };
         }
         match self.engine.identify(&source).await {
             Ok(Resource::Playlist(probe)) => {
-                Ok(hls_next(task, probe, Some(origin), folder, settings))
+                Ok(self.hls_next(task, probe, Some(origin), folder, settings))
             }
             Ok(Resource::File(info)) => {
                 self.file_next(flow, task, info, Some(origin), folder, settings)
@@ -388,12 +430,28 @@ impl Shared {
 }
 
 impl Watch<'_> {
-    /// 看着网页，直到离开它（见 [`Left`]）或这一轮没走成。
+    async fn yield_with_stashed_cookies(&mut self) -> Stop {
+        if let Ok(cookies) =
+            within_cookie_timeout(self.session.page.cookies(&self.task.spec.url)).await
+            && !cookies.is_empty()
+        {
+            self.shared.stash_yielded_page_cookies(self.flow, &cookies);
+        }
+        Stop::Lapsed
+    }
+
+    /// 看着网页，直到离开它（见 [`Left`]）或这一轮没走成。停下等用户期间若后面有任务排队等网页名额，暂存当前非空会话 Cookie、
+    /// 关闭当前网页并以 [`Stop::Lapsed`] 让出名额，原任务状态保持 `Waiting` 以便稍后直接继续。
     async fn run(mut self) -> Result<Left, Stop> {
+        let mut pages_changed = self.shared.pages.subscribe();
         if self.browsing {
             self.ask(PageAsk::Play)?;
         }
         loop {
+            pages_changed.borrow_and_update();
+            if self.asking.is_some() && self.shared.pages.should_yield(self.order) {
+                return Err(self.yield_with_stashed_cookies().await);
+            }
             let now = Instant::now();
             if !self.browsing
                 && let Some(left) = self.conclude(now)?
@@ -406,6 +464,8 @@ impl Watch<'_> {
             }
             if self.asking.is_none() {
                 self.shared.step(self.flow, self.step());
+            } else if self.shared.pages.should_yield(self.order) {
+                return Err(self.yield_with_stashed_cookies().await);
             }
             // 已过的时限在上面看过了，要等别的事才会变
             let wake = [self.decide_by, self.play_by, self.adopt_at]
@@ -413,6 +473,7 @@ impl Watch<'_> {
                 .flatten()
                 .filter(|at| *at > now)
                 .min();
+            let asking = self.asking.is_some();
             let woke = {
                 let events = &mut self.session.events;
                 let probe = self.probing.as_mut();
@@ -424,6 +485,7 @@ impl Watch<'_> {
                     }
                     () = async { tokio::time::sleep_until(wake.expect("有时限才等")).await },
                         if timed => Woke::Timer,
+                    Ok(()) = pages_changed.changed(), if asking => Woke::PagesChanged,
                 }
             };
             match woke {
@@ -439,7 +501,7 @@ impl Watch<'_> {
                     ));
                 }
                 Woke::Checked(checked) => self.checked(checked),
-                Woke::Timer => {}
+                Woke::Timer | Woke::PagesChanged => {}
             }
         }
     }
@@ -642,7 +704,7 @@ impl Watch<'_> {
         } else {
             Asked::plain(Offer::Page(ask))
         };
-        self.shared.ask_in_page(self.flow, asked)?;
+        self.shared.ask_in_page(self.flow, self.order, asked)?;
         self.asking = Some(ask);
         Ok(())
     }
@@ -657,7 +719,8 @@ impl Watch<'_> {
         if self.asking.take().is_none() {
             return Ok(());
         }
-        self.shared.answered_in_page(self.flow, self.step())
+        self.shared
+            .answered_in_page(self.flow, self.order, self.step())
     }
 
     /// 记下找到的一条流、排队探测；同一个框架又报来的同一条换成新地址（见 [`Found::renew`]），满了的不记。

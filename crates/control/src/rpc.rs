@@ -70,6 +70,7 @@ impl From<Error> for Fault {
     fn from(error: Error) -> Fault {
         let (code, name, task) = match &error {
             Error::Intake(_)
+            | Error::Batch(_)
             | Error::Repository(_)
             | Error::RelativeFolder(_)
             | Error::WebPages(_)
@@ -110,6 +111,7 @@ impl From<Error> for Fault {
             Error::Permissions { .. } => (32, "permissions", None),
             Error::Install(_) => (33, "install", None),
             Error::SitePlugin(_) => (34, "site-plugin", None),
+            Error::BatchNotFound(_) => (4, "not-found", None),
         };
         use solen_app::intake::{InputError, MAX_LINES};
         let mut parameters = match &error {
@@ -191,6 +193,19 @@ impl From<Error> for Fault {
             }
             Error::WorkDirLeft { leftovers, .. } | Error::RecordNotDeleted { leftovers, .. } => {
                 json!({"count":leftovers.len()})
+            }
+            Error::BatchNotFound(id) => json!({"batch": id.0}),
+            Error::Batch(problem) => {
+                use solen_app::BatchError as B;
+                match problem {
+                    B::AlreadyStarted(id) => json!({"reason":"batch-already-started","batch":id.0}),
+                    B::ItemNotFound { batch, item } => {
+                        json!({"reason":"batch-item-not-found","batch":batch.0,"item":item.0})
+                    }
+                    B::NothingChecked => json!({"reason":"nothing-checked"}),
+                    B::NoMatchingCurlTarget => json!({"reason":"no-matching-curl-target"}),
+                    B::InvalidTorrentSource(_) => json!({"reason":"invalid-torrent-source"}),
+                }
             }
             _ => json!({}),
         };

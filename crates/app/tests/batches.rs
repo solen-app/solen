@@ -1,0 +1,1357 @@
+//! 批量预览、三层去重、100 条混合链接批次验收、只重试失败项与重启持久化的端到端集成测试。
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse as _, Response};
+use hs_m3u8_core::{Proxy, Url};
+use solen_app::page::Cookie;
+use solen_app::{
+    Ask, BatchDuplicate, BatchId, BatchItemOverride, BatchPhase, BatchProbeState, BatchSource,
+    Event, FailureKind, Page, PageAsk, PageEvent, PageHost, PagePace, PageSession, PluginConfig,
+    Service, Setting, Status, Store, SubmitOutcome, TaskId, TorrentNetwork, Verdict,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+fn scratch(name: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "solen-batches-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+    dir
+}
+
+fn open_service(dir: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
+    let store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    let (service, events) = Service::new(
+        store,
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig::without_plugins(dir.join("plugins")),
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+    (service, events)
+}
+
+fn fixture_ts_segment() -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
+    )
+    .unwrap()
+}
+
+/// 遇到 `/manual-play` 网页时保持打开但不发出视频流，使该任务在超时后停在 `Waiting(Ask::Page(Play))`。
+struct PlayWaitingPage {
+    _tx: mpsc::UnboundedSender<PageEvent>,
+}
+
+impl Page for PlayWaitingPage {
+    fn cookies(
+        &self,
+        _: &Url,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Cookie>, String>> + Send>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct PlayWaitingHost;
+
+impl PageHost for PlayWaitingHost {
+    fn open(&self, _: TaskId, url: &Url, _: &Proxy) -> Option<PageSession> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(PageEvent::Navigated);
+        if url.path().starts_with("/vip/") {
+            let _ = tx.send(PageEvent::Verdict(Verdict::Refused(403)));
+        } else if url.path() == "/challenge-wall" {
+            let _ = tx.send(PageEvent::Challenge(true));
+            let _ = tx.send(PageEvent::Verdict(Verdict::Page));
+            let _ = tx.send(PageEvent::Title("需要人机验证的课程页".to_owned()));
+        } else {
+            let _ = tx.send(PageEvent::Verdict(Verdict::Page));
+            let _ = tx.send(PageEvent::Title("需要手动点击播放的课程页".to_owned()));
+        }
+        Some(PageSession {
+            events: rx,
+            page: Box::new(PlayWaitingPage { _tx: tx }),
+        })
+    }
+}
+
+#[test]
+fn hundred_item_mixed_batch_completes_ninety_seven_while_three_wait_or_fail() {
+    let dir = scratch("hundred");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let segment = fixture_ts_segment();
+
+    let base = rt.block_on(async move {
+        let seg_arc = Arc::new(segment);
+        let app = axum::Router::new()
+            .route(
+                "/files/{name}",
+                axum::routing::get(|axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    let payload = format!("file-payload-{name}").into_bytes();
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                            (header::CONTENT_LENGTH, payload.len().to_string()),
+                            (header::ACCEPT_RANGES, "bytes".to_owned()),
+                        ],
+                        payload,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/hls/{name}/master.m3u8",
+                axum::routing::get(|axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    let body = format!(
+                        "#EXTM3U\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n/hls/{name}/720.m3u8\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=3840x2160\n/hls/{name}/2160.m3u8\n"
+                    );
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        body,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/hls/{name}/{tier}",
+                axum::routing::get(|axum::extract::Path((_name, tier)): axum::extract::Path<(String, String)>| async move {
+                    if !tier.ends_with(".m3u8") {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n/seg0.ts\n#EXT-X-ENDLIST\n";
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        playlist,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/seg0.ts",
+                axum::routing::get({
+                    let seg = seg_arc.clone();
+                    move || {
+                        let seg = seg.clone();
+                        async move {
+                            ([(header::CONTENT_TYPE, "video/mp2t")], (*seg).clone()).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/vip/{name}",
+                axum::routing::get(|| async { StatusCode::FORBIDDEN.into_response() }),
+            )
+            .route(
+                "/manual-play",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "text/html")], "<html><body>play</body></html>")
+                        .into_response()
+                }),
+            )
+            .route(
+                "/challenge-wall",
+                axum::routing::get(|| async {
+                    ([(header::CONTENT_TYPE, "text/html")], "<html><body>challenge</body></html>")
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    });
+
+    let (service, _events) = open_service(&dir);
+    service.configure(vec![Setting::MaxConcurrent(6)]).unwrap();
+    service.set_page_host(
+        Arc::new(PlayWaitingHost),
+        PagePace {
+            decide_within: Duration::from_secs(5),
+            adopt_after: Duration::from_millis(80),
+            play_after: Duration::from_millis(180),
+        },
+    );
+
+    // 构造 100 条不同的有效混合链接：
+    // - 77 条直链文件（/files/item-01.bin .. item-77.bin）
+    // - 20 条多档 HLS 视频（/hls/lesson-01/master.m3u8 .. lesson-20/master.m3u8）
+    // - 1 条返回 403 需补充凭据的链接（/vip/secret-1.mp4）
+    // - 1 条需人机验证的网页链接（/challenge-wall）
+    // - 1 条需人工点击播放的网页链接（/manual-play）
+    let mut lines = Vec::with_capacity(100);
+    for i in 1..=77 {
+        lines.push(format!("{base}/files/item-{i:02}.bin"));
+    }
+    for i in 1..=20 {
+        lines.push(format!("{base}/hls/lesson-{i:02}/master.m3u8"));
+    }
+    lines.push(format!("{base}/vip/secret-1.mp4"));
+    lines.push(format!("{base}/challenge-wall"));
+    lines.push(format!("{base}/manual-play"));
+    assert_eq!(lines.len(), 100);
+
+    let text = lines.join("\n");
+    let outcome = rt
+        .block_on(service.submit_text(
+            &text,
+            Some("百条混合课程批次".to_owned()),
+            BatchSource::Paste,
+            &downloads,
+            true,
+            1_700_000_000,
+        ))
+        .unwrap()
+        .unwrap();
+
+    let SubmitOutcome::Batch(preview) = outcome else {
+        panic!("100 条有效链接必须先进入批量预览");
+    };
+    assert_eq!(preview.phase, BatchPhase::Previewing);
+    assert_eq!(preview.items.len(), 100);
+
+    // 设置批次偏好：720p 上限 + `{序号} {标题}` 命名模板（100 条应按 3 位零填充 `001`..`100`）
+    let mut prefs = preview.preferences.clone();
+    prefs.max_height = NonZeroU32::new(720);
+    prefs.naming_template = "{序号} {标题}".to_owned();
+    let updated = service.set_batch_preferences(preview.id, prefs).unwrap();
+    assert!(
+        solen_app::preview_first_file_name(&updated)
+            .as_deref()
+            .is_some_and(|name| name.starts_with("001 ")),
+        "100 条批次首条文件名预览须为 3 位零填充：{:?}",
+        solen_app::preview_first_file_name(&updated)
+    );
+
+    // 不必等待全部 100 条后台探测完成，直接点击「开始下载」
+    let started = rt
+        .block_on(service.start_batch(preview.id, 1_700_000_010))
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.phase, BatchPhase::Active);
+
+    // 验证 100 个子任务按预览顺序分配了严格递增的连续 queue_pos
+    let initial_tasks = service.tasks().unwrap();
+    assert_eq!(initial_tasks.len(), 100);
+    let mut id_to_pos: HashMap<TaskId, i64> = HashMap::new();
+    for t in &initial_tasks {
+        assert_eq!(t.batch_id, Some(preview.id));
+        id_to_pos.insert(t.id, t.queue_pos);
+    }
+    let ordered_pos: Vec<i64> = started
+        .items
+        .iter()
+        .map(|item| id_to_pos[&item.task_id.expect("全部 100 条均已勾选启动")])
+        .collect();
+    for pair in ordered_pos.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "子任务 queue_pos 必须按预览顺序递增：{ordered_pos:?}"
+        );
+    }
+
+    // 等待全部 100 个子任务收敛：97 个自动完成（Done），1 个 403 失败，1 个停在人机验证，1 个停在点击播放
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let tasks = service.tasks().unwrap();
+            let done = tasks.iter().filter(|t| t.status == Status::Done).count();
+            let waiting_play = tasks
+                .iter()
+                .filter(|t| t.status == Status::Waiting(Ask::Page(PageAsk::Play)))
+                .count();
+            let waiting_challenge = tasks
+                .iter()
+                .filter(|t| t.status == Status::Waiting(Ask::Page(PageAsk::Challenge)))
+                .count();
+            let failed_403 = tasks
+                .iter()
+                .filter(|t| matches!(t.status, Status::Failed(ref f) if f.kind == FailureKind::Status(403)))
+                .count();
+            if done == 97 && waiting_play == 1 && waiting_challenge == 1 && failed_403 == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "100 条批次未在预期时间内收敛：done={done}, waiting_play={waiting_play}, waiting_challenge={waiting_challenge}, failed_403={failed_403}"
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    });
+
+    let final_tasks = service.tasks().unwrap();
+    assert!(
+        final_tasks
+            .iter()
+            .any(|t| t.status == Status::Done && t.spec.title.starts_with("001 ")),
+        "首条完成任务须套用 001 前缀"
+    );
+    assert!(
+        final_tasks
+            .iter()
+            .any(|t| t.status == Status::Done && t.spec.title.starts_with("097 ")),
+        "第 97 条完成任务须套用 097 前缀"
+    );
+
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides() {
+    let dir = scratch("dedup");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let segment = Arc::new(fixture_ts_segment());
+
+    let (origin_a, origin_b) = rt.block_on(async {
+        let make_origin_a = {
+            let seg = segment.clone();
+            axum::Router::new()
+                .route(
+                    "/mirror1/archive.bin",
+                    axum::routing::get(|| async {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "application/octet-stream"),
+                                (header::CONTENT_LENGTH, "16"),
+                                (header::ETAG, "\"strong-same-1\""),
+                            ],
+                            b"0123456789abcdef".to_vec(),
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/mirror2/archive-copy.bin",
+                    axum::routing::get(|| async {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "application/octet-stream"),
+                                (header::CONTENT_LENGTH, "16"),
+                                (header::ETAG, "\"strong-same-1\""),
+                            ],
+                            b"0123456789abcdef".to_vec(),
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/weak1/note.txt",
+                    axum::routing::get(|| async {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "text/plain"),
+                                (header::CONTENT_LENGTH, "5"),
+                                (header::ETAG, "W/\"weak-etag\""),
+                            ],
+                            b"hello".to_vec(),
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/weak2/other.txt",
+                    axum::routing::get(|| async {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "text/plain"),
+                                (header::CONTENT_LENGTH, "5"),
+                                (header::ETAG, "W/\"weak-etag\""),
+                            ],
+                            b"world".to_vec(),
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/talk/master.m3u8",
+                    axum::routing::get(|| async {
+                        (
+                            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n/seg0.ts\n#EXT-X-ENDLIST\n",
+                        )
+                            .into_response()
+                    }),
+                )
+                .route(
+                    "/seg0.ts",
+                    axum::routing::get(move || {
+                        let seg = seg.clone();
+                        async move {
+                            ([(header::CONTENT_TYPE, "video/mp2t")], (*seg).clone()).into_response()
+                        }
+                    }),
+                )
+        };
+        // Origin B：不同端口（跨源），即使返回相同强 ETag "\"strong-same-1\"" 且同名同精确大小，也只能判为疑似重复而绝不合并
+        let make_origin_b = axum::Router::new().route(
+            "/cdn/archive.bin",
+            axum::routing::get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (header::CONTENT_LENGTH, "16"),
+                        (header::ETAG, "\"strong-same-1\""),
+                    ],
+                    b"0123456789abcdef".to_vec(),
+                )
+                    .into_response()
+            }),
+        );
+
+        let la = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = la.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(la, make_origin_a).await.unwrap() });
+
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = lb.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(lb, make_origin_b).await.unwrap() });
+
+        (format!("http://{addr_a}"), format!("http://{addr_b}"))
+    });
+
+    let (service, _events) = open_service(&dir);
+
+    // 先把 `/talk/master.m3u8` 作为普通视频单任务下载完成，使其成为「列表已有」任务
+    let hls_url = format!("{origin_a}/talk/master.m3u8");
+    let single = rt
+        .block_on(service.paste(&hls_url, &downloads, 1_700_000_000))
+        .unwrap();
+    let existing_hls_id = single[0].as_ref().unwrap().id;
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while service.task(existing_hls_id).unwrap().status != Status::Done {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    // 提交包含同源强 ETag 镜像、同源弱 ETag、跨源同名同大小+相同 ETag、已有 HLS 视频与无效行的批次
+    let batch_input = [
+        format!("{origin_a}/mirror1/archive.bin"),
+        format!("{origin_a}/mirror2/archive-copy.bin"),
+        format!("{origin_a}/weak1/note.txt"),
+        format!("{origin_a}/weak2/other.txt"),
+        format!("{origin_b}/cdn/archive.bin"),
+        hls_url.clone(),
+        "not-a-valid-url".to_owned(),
+    ]
+    .join("\n");
+
+    let SubmitOutcome::Batch(created) = rt
+        .block_on(service.submit_text(
+            &batch_input,
+            None,
+            BatchSource::Paste,
+            &downloads,
+            true,
+            1_700_000_100,
+        ))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("应进入批量预览");
+    };
+
+    // 等待全部可探测条目结束 Probing
+    let probed = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let b = service.batch(created.id).unwrap();
+            if b.items
+                .iter()
+                .all(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+            {
+                break b;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+
+    // 原 7 行中，只有同源强 ETag 的 mirror1 与 mirror2 合并为 1 条，故剩余 6 条
+    assert_eq!(probed.original_count, 7);
+    assert_eq!(probed.items.len(), 6);
+    assert_eq!(probed.merged_duplicate_count(), 1);
+
+    let mirror_item = probed
+        .items
+        .iter()
+        .find(|i| i.raw_text.ends_with("/mirror1/archive.bin"))
+        .expect("主条目保留");
+    assert_eq!(mirror_item.merged_lines.len(), 2);
+
+    // 弱 ETag 的两条绝不能合并
+    assert!(
+        probed
+            .items
+            .iter()
+            .any(|i| i.raw_text.ends_with("/weak1/note.txt"))
+    );
+    assert!(
+        probed
+            .items
+            .iter()
+            .any(|i| i.raw_text.ends_with("/weak2/other.txt"))
+    );
+
+    // 跨源 Origin B 的同名同大小文件绝不合并，必须标记为「疑似重复」且默认保持勾选
+    let cross_origin_item = probed
+        .items
+        .iter()
+        .find(|i| i.raw_text.starts_with(&origin_b))
+        .expect("跨源条目不能被合并吞掉");
+    assert!(
+        matches!(
+            cross_origin_item.duplicate,
+            BatchDuplicate::Suspected { .. }
+        ),
+        "跨源同名同大小须为疑似重复，实际为：{:?}",
+        cross_origin_item.duplicate
+    );
+    assert!(cross_origin_item.checked);
+
+    // 已有视频任务默认标记为 ExistingTask 且默认不勾选
+    let hls_item = probed.items.iter().find(|i| i.raw_text == hls_url).unwrap();
+    assert_eq!(
+        hls_item.duplicate,
+        BatchDuplicate::ExistingTask {
+            task_id: existing_hls_id,
+            torrent_locked: false,
+        }
+    );
+    assert!(!hls_item.checked);
+
+    // 无效行保留为 Unusable 且不可勾选
+    let invalid_item = probed
+        .items
+        .iter()
+        .find(|i| i.raw_text == "not-a-valid-url")
+        .unwrap();
+    assert!(matches!(
+        invalid_item.probe_state,
+        BatchProbeState::Unusable { .. }
+    ));
+    assert!(!invalid_item.can_check());
+
+    // 将该 HLS 条目单条覆盖为 `audio_only = Some(true)`：轨道与已有视频任务不同，自动解除重复并默认恢复勾选！
+    let after_override = service
+        .set_batch_item_override(
+            probed.id,
+            hls_item.id,
+            BatchItemOverride {
+                max_height: None,
+                audio_only: Some(true),
+                custom_name: Some("提取音频演讲".to_owned()),
+            },
+        )
+        .unwrap();
+    let hls_after = after_override
+        .items
+        .iter()
+        .find(|i| i.id == hls_item.id)
+        .unwrap();
+    assert_eq!(hls_after.duplicate, BatchDuplicate::None);
+    assert!(hls_after.checked);
+
+    // 只保留该音频覆盖条目勾选并启动，验证落盘为 `.m4a`
+    let other_ids: Vec<_> = after_override
+        .items
+        .iter()
+        .filter(|i| i.id != hls_item.id)
+        .map(|i| i.id)
+        .collect();
+    service
+        .set_batch_checked(probed.id, &other_ids, false)
+        .unwrap();
+    let started = rt
+        .block_on(service.start_batch(probed.id, 1_700_000_200))
+        .unwrap()
+        .unwrap();
+    let audio_tid = started
+        .items
+        .iter()
+        .find(|i| i.id == hls_item.id)
+        .unwrap()
+        .task_id
+        .unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while service.task(audio_tid).unwrap().status != Status::Done {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+    let audio_task = service.task(audio_tid).unwrap();
+    assert!(audio_task.spec.hls().unwrap().audio_only);
+    let out_path = PathBuf::from(audio_task.spec.outputs()[0]);
+    assert_eq!(out_path.file_name().unwrap(), "提取音频演讲.m4a");
+    assert!(out_path.is_file());
+
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone)]
+struct RetryServerState {
+    ok_downloads: Arc<AtomicUsize>,
+    flaky_healthy: Arc<AtomicBool>,
+    auth_fixed: Arc<Mutex<bool>>,
+}
+
+async fn retry_server_handler(
+    State(st): State<RetryServerState>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    match uri.path() {
+        "/good.bin" => {
+            let body = b"completed-once-never-redownloaded".to_vec();
+            let is_probe = method == Method::HEAD
+                || headers.get(header::RANGE).is_some_and(|v| v == "bytes=0-0");
+            if !is_probe {
+                st.ok_downloads.fetch_add(1, Ordering::SeqCst);
+            }
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::CONTENT_LENGTH, body.len().to_string()),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        "/flaky.bin" => {
+            if !st.flaky_healthy.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "30")],
+                    "temporarily unavailable",
+                )
+                    .into_response();
+            }
+            let body = b"recovered-after-503".to_vec();
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::CONTENT_LENGTH, body.len().to_string()),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        "/protected.bin" => {
+            let authed = headers
+                .get("x-token")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v == "open-sesame");
+            if !authed {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            *st.auth_fixed.lock().unwrap() = true;
+            let body = b"authorized-payload".to_vec();
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::CONTENT_LENGTH, body.len().to_string()),
+                ],
+                body,
+            )
+                .into_response()
+        }
+        "/drm.m3u8" => (
+            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+            "#EXTM3U\n\
+             #EXT-X-TARGETDURATION:4\n\
+             #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://drm\"\n\
+             #EXTINF:4.0,\n\
+             seg0.ts\n\
+             #EXT-X-ENDLIST\n",
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[test]
+fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
+    let dir = scratch("retry-restart");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+
+    let state = RetryServerState {
+        ok_downloads: Arc::new(AtomicUsize::new(0)),
+        flaky_healthy: Arc::new(AtomicBool::new(false)),
+        auth_fixed: Arc::new(Mutex::new(false)),
+    };
+    let base = rt.block_on({
+        let state = state.clone();
+        async move {
+            let app = axum::Router::new()
+                .fallback(retry_server_handler)
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            format!("http://{addr}")
+        }
+    });
+
+    let batch_id: BatchId = {
+        let (service, _events) = open_service(&dir);
+        let text = [
+            format!("{base}/good.bin"),
+            format!("{base}/flaky.bin"),
+            format!("{base}/protected.bin"),
+            format!("{base}/drm.m3u8"),
+        ]
+        .join("\n");
+        let SubmitOutcome::Batch(b) = rt
+            .block_on(service.submit_text(
+                &text,
+                Some("持久化与重试验收".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                true,
+                1_700_000_000,
+            ))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("应进入批量预览");
+        };
+        // 在预览态关闭服务，验证重启后 Previewing 批次完整恢复
+        let id = b.id;
+        service.close().unwrap();
+        id
+    };
+
+    // 第 1 次重开：验证预览态恢复，探测出 DRM 为无法下载（自动取消勾选），其余 3 条（good + flaky 503 + protected 403）可勾选启动
+    let (good_output, baseline_hits): (PathBuf, usize) = {
+        let (service, _events) = open_service(&dir);
+        let restored = rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let b = service.batch(batch_id).unwrap();
+                if b.items
+                    .iter()
+                    .all(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+                {
+                    break b;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        assert_eq!(restored.phase, BatchPhase::Previewing);
+        assert_eq!(restored.title, "持久化与重试验收");
+        let drm_item = restored
+            .items
+            .iter()
+            .find(|i| i.raw_text.ends_with("/drm.m3u8"))
+            .unwrap();
+        assert!(!drm_item.checked && !drm_item.can_check());
+
+        rt.block_on(service.start_batch(batch_id, 1_700_000_020))
+            .unwrap()
+            .unwrap();
+
+        // 等待 good 完成、flaky(503) 与 protected(403) 失败
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let tasks = service.tasks().unwrap();
+                let done = tasks.iter().filter(|t| t.status == Status::Done).count();
+                let failed = tasks
+                    .iter()
+                    .filter(|t| matches!(t.status, Status::Failed(_)))
+                    .count();
+                if done == 1 && failed == 2 {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        let good_task = service
+            .tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.status == Status::Done)
+            .unwrap();
+        let out = PathBuf::from(good_task.spec.outputs()[0]);
+        assert!(out.is_file());
+        let hits = state.ok_downloads.load(Ordering::SeqCst);
+        assert!(hits >= 1);
+
+        // 在已开始且部分失败态关闭服务，验证第二次重开恢复 Active 批次与子任务归属
+        service.close().unwrap();
+        (out, hits)
+    };
+
+    // 第 2 次重开：恢复服务器 `/flaky.bin` 健康，执行「只重试失败项」与「粘贴 cURL 修复同源 403」
+    {
+        let (service, _events) = open_service(&dir);
+        let active_batch = service.batch(batch_id).unwrap();
+        assert_eq!(active_batch.phase, BatchPhase::Active);
+        assert_eq!(
+            service
+                .tasks()
+                .unwrap()
+                .iter()
+                .filter(|t| t.batch_id == Some(batch_id))
+                .count(),
+            3
+        );
+
+        state.flaky_healthy.store(true, Ordering::SeqCst);
+        // `retry_batch_failed(None)` 只重试 `retry_helps() == true` 的 503 项（403 缺请求头 retry_helps 为 false，Done 绝不重下）
+        let retried = service.retry_batch_failed(batch_id, None).unwrap();
+        assert_eq!(retried, 1);
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let tasks = service.tasks().unwrap();
+                let done = tasks.iter().filter(|t| t.status == Status::Done).count();
+                if done == 2 {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        // 核心不变量：已完成项在重试期间零额外请求，绝不重下！
+        assert_eq!(state.ok_downloads.load(Ordering::SeqCst), baseline_hits);
+
+        // 用一条同源 cURL 批量修复 403 项并重试完成
+        let curl_cmd = format!("curl '{base}/protected.bin' -H 'X-Token: open-sesame'");
+        let applied = service
+            .apply_curl_to_batch_failed(batch_id, &curl_cmd)
+            .unwrap();
+        assert_eq!(applied, 1);
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let tasks = service.tasks().unwrap();
+                if tasks.iter().all(|t| t.status == Status::Done) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+        assert_eq!(state.ok_downloads.load(Ordering::SeqCst), baseline_hits);
+        assert!(*state.auth_fixed.lock().unwrap());
+
+        // 放弃整个批次：已完成的文件必须保留在用户目录中，仅移除任务与批次记录
+        let leftovers = rt
+            .block_on(service.discard_batch(batch_id))
+            .unwrap()
+            .unwrap();
+        assert!(leftovers.is_empty());
+        assert!(
+            good_output.is_file(),
+            "放弃批次不得删除已完成的用户输出文件"
+        );
+        assert!(service.batches().unwrap().is_empty());
+        assert!(service.tasks().unwrap().is_empty());
+
+        service.close().unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_start() {
+    let dir = scratch("reprobe-and-torrents");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let segment = fixture_ts_segment();
+
+    let base = rt.block_on(async move {
+        let seg_arc = Arc::new(segment);
+        let app = axum::Router::new()
+            .route(
+                "/hls/{name}/master.m3u8",
+                axum::routing::get(
+                    |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                        if name.starts_with("slow") {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let body = format!(
+                            "#EXTM3U\n\
+                             #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\n/hls/{name}/720.m3u8\n\
+                             #EXT-X-STREAM-INF:BANDWIDTH=3800000,RESOLUTION=1920x1080\n/hls/{name}/1080.m3u8\n"
+                        );
+                        (
+                            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/hls/{name}/{tier}",
+                axum::routing::get(
+                    |axum::extract::Path((_name, tier)): axum::extract::Path<(String, String)>| async move {
+                        if !tier.ends_with(".m3u8") {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n/seg0.ts\n#EXT-X-ENDLIST\n";
+                        (
+                            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/seg0.ts",
+                axum::routing::get({
+                    let seg = seg_arc.clone();
+                    move || {
+                        let bytes = (*seg).clone();
+                        async move { ([(header::CONTENT_TYPE, "video/mp2t")], bytes) }
+                    }
+                }),
+            )
+            .route(
+                "/manual-play",
+                axum::routing::get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        "<html><body>manual</body></html>",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    });
+
+    {
+        let (service, _events) = open_service(&dir);
+        // 先以 720p 上限完成单任务 ep1
+        service
+            .configure(vec![
+                Setting::Folder(downloads.clone()),
+                Setting::MaxHeight(NonZeroU32::new(720)),
+            ])
+            .unwrap();
+        let ep1_url = format!("{base}/hls/ep1/master.m3u8");
+        let single_res = rt
+            .block_on(service.paste(&ep1_url, &downloads, 10))
+            .unwrap();
+        let existing_id = single_res[0].as_ref().unwrap().id;
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if service.task(existing_id).unwrap().status == Status::Done {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        // 切回 1080p 全局默认，导入 ep1 + ep2 进入批量预览
+        service
+            .configure(vec![Setting::MaxHeight(NonZeroU32::new(1080))])
+            .unwrap();
+        let batch_text = format!("{base}/hls/ep1/master.m3u8\n{base}/hls/ep2/master.m3u8");
+        let outcome = rt
+            .block_on(service.submit_text(
+                &batch_text,
+                Some("HLS 档位重探测".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                true,
+                20,
+            ))
+            .unwrap()
+            .unwrap();
+        let batch_id = match outcome {
+            SubmitOutcome::Batch(b) => b.id,
+            other => panic!("两条链接应进入批量预览: {other:?}"),
+        };
+
+        let wait_probed = |svc: &Service, bid: BatchId| {
+            rt.block_on(async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    let b = svc.batch(bid).unwrap();
+                    if b.items
+                        .iter()
+                        .all(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+                    {
+                        return b;
+                    }
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+        };
+
+        // 1080p 批次下，已有 720p 任务不得误标为列表已有，且探测分辨率为 1920x1080
+        let b_1080 = wait_probed(&service, batch_id);
+        assert_eq!(b_1080.items[0].meta.resolution, Some((1920, 1080)));
+        assert_eq!(b_1080.items[0].duplicate, BatchDuplicate::None);
+        assert!(b_1080.items[0].checked);
+        let ep1_item_id = b_1080.items[0].id;
+
+        // 修改批次画质上限为 720p：应自动重探测为 1280x720，并命中列表已有的 720p 任务
+        service
+            .update_batch_preferences(batch_id, |p| {
+                p.max_height = NonZeroU32::new(720);
+            })
+            .unwrap();
+        let b_720 = wait_probed(&service, batch_id);
+        assert_eq!(b_720.items[0].meta.resolution, Some((1280, 720)));
+        assert_eq!(
+            b_720.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: existing_id,
+                torrent_locked: false,
+            }
+        );
+        assert!(!b_720.items[0].checked);
+
+        // 单条覆盖回 1080p：重新探测回 1920x1080 并恢复默认勾选
+        service
+            .update_batch_item_override(batch_id, ep1_item_id, |ov| {
+                ov.max_height = Some(NonZeroU32::new(1080));
+            })
+            .unwrap();
+        let b_override = wait_probed(&service, batch_id);
+        assert_eq!(b_override.items[0].meta.resolution, Some((1920, 1080)));
+        assert_eq!(b_override.items[0].duplicate, BatchDuplicate::None);
+        assert!(b_override.items[0].checked);
+
+        // 回归：条目仍处于 Probing 期间连续修改批次画质上限与单条覆盖，prober 不得僵死，且必须按最新偏好与覆盖产出分辨率
+        let slow_text = format!("{base}/hls/slow1/master.m3u8\n{base}/hls/slow2/master.m3u8");
+        let slow_outcome = rt
+            .block_on(service.submit_text(
+                &slow_text,
+                Some("探测中改偏好".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                true,
+                25,
+            ))
+            .unwrap()
+            .unwrap();
+        let slow_batch = match slow_outcome {
+            SubmitOutcome::Batch(b) => b,
+            other => panic!("两条慢速链接应进入批量预览: {other:?}"),
+        };
+        assert!(
+            slow_batch
+                .items
+                .iter()
+                .all(|i| matches!(i.probe_state, BatchProbeState::Probing)),
+            "刚提交时慢速条目尚处 Probing"
+        );
+        let slow2_item_id = slow_batch.items[1].id;
+        // 在 Probing 尚未完成时立刻把整批上限改为 720p，并把第 2 条单条覆盖为 1080p
+        service
+            .update_batch_preferences(slow_batch.id, |p| {
+                p.max_height = NonZeroU32::new(720);
+            })
+            .unwrap();
+        service
+            .update_batch_item_override(slow_batch.id, slow2_item_id, |ov| {
+                ov.max_height = Some(NonZeroU32::new(1080));
+            })
+            .unwrap();
+        let slow_probed = wait_probed(&service, slow_batch.id);
+        assert_eq!(
+            slow_probed.items[0].meta.resolution,
+            Some((1280, 720)),
+            "Probing 期间改整批 720p 后首条应按 720p 完成探测"
+        );
+        assert_eq!(
+            slow_probed.items[1].meta.resolution,
+            Some((1920, 1080)),
+            "Probing 期间改单条覆盖 1080p 后第 2 条应按 1080p 完成探测"
+        );
+
+        // 回归：真实粘贴首行无 dn 裸磁力 + 次行同哈希带 dn 磁力，合并后标题须升级为显式 dn 名而非 12 位哈希前缀
+        let bare_hash = "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12";
+        let magnet_pair = format!(
+            "magnet:?xt=urn:btih:{bare_hash}\nmagnet:?xt=urn:btih:{bare_hash}&dn=Ubuntu-24.04-Desktop"
+        );
+        let mag_outcome = rt
+            .block_on(service.submit_text(
+                &magnet_pair,
+                Some("裸磁力合并".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                true,
+                28,
+            ))
+            .unwrap()
+            .unwrap();
+        let mag_batch = match mag_outcome {
+            SubmitOutcome::Batch(b) => b,
+            other => panic!("两条磁力链接应进入批量预览: {other:?}"),
+        };
+        assert_eq!(mag_batch.items.len(), 1);
+        assert_eq!(mag_batch.items[0].display_title(), "Ubuntu-24.04-Desktop");
+
+        // 生成同一内容的两个不同文件名 `.torrent`，不等后台探测直接 start_batch，应自动去重合并为 1 个任务且不报错
+        let payload_dir = dir.join("seed-src");
+        std::fs::create_dir_all(&payload_dir).unwrap();
+        std::fs::write(payload_dir.join("sample.bin"), vec![42_u8; 32 * 1024]).unwrap();
+        let torrent_bytes = solen_torrent::create_torrent(
+            payload_dir.to_str().unwrap(),
+            &solen_torrent::CreateOptions {
+                piece_size: 16 * 1024,
+                v1_only: true,
+                private_torrent: false,
+                tracker: String::new(),
+            },
+        )
+        .unwrap();
+        let tor_a = dir.join("copy_a.torrent");
+        let tor_b = dir.join("copy_b.torrent");
+        std::fs::write(&tor_a, &torrent_bytes).unwrap();
+        std::fs::write(&tor_b, &torrent_bytes).unwrap();
+
+        let tor_outcome = rt
+            .block_on(service.submit_paths(
+                vec![tor_a, tor_b],
+                Some("重复种子直启".to_owned()),
+                downloads.clone(),
+                true,
+                30,
+            ))
+            .unwrap()
+            .unwrap();
+        let tor_batch_id = match tor_outcome {
+            SubmitOutcome::Batch(b) => b.id,
+            other => panic!("两个种子文件应进入批量预览: {other:?}"),
+        };
+        let started_tor = rt
+            .block_on(service.start_batch(tor_batch_id, 31))
+            .unwrap()
+            .unwrap();
+        assert_eq!(started_tor.phase, BatchPhase::Active);
+        assert_eq!(
+            started_tor.items.len(),
+            1,
+            "不等探测直接开始时两个同 info_hash 种子应自动合并为 1 条"
+        );
+        assert!(started_tor.items[0].task_id.is_some());
+
+        let _ = rt
+            .block_on(service.discard_batch(tor_batch_id))
+            .unwrap()
+            .unwrap();
+        let _ = rt
+            .block_on(service.discard_batch(slow_batch.id))
+            .unwrap()
+            .unwrap();
+        let _ = rt
+            .block_on(service.discard_batch(mag_batch.id))
+            .unwrap()
+            .unwrap();
+        let _ = rt
+            .block_on(service.discard_batch(batch_id))
+            .unwrap()
+            .unwrap();
+
+        // 高 3 & 中 3 回归：先磁力（含公网 tracker）、后同哈希 `priv=1` 私有 `.torrent` 合并时，
+        // 必须升级为本机 `file:` 地址且持久化进 SQLite `batch_item.url`，不混入磁力 `&tr=`；
+        // 且当预览批次命中列表已有任务后删除该已有任务时，预览批次自动重算解除 ExistingTask 锁定。
+        let priv_torrent_bytes = solen_torrent::create_torrent(
+            payload_dir.to_str().unwrap(),
+            &solen_torrent::CreateOptions {
+                piece_size: 16 * 1024,
+                v1_only: true,
+                private_torrent: true,
+                tracker: "http://127.0.0.1:9/priv-announce".to_owned(),
+            },
+        )
+        .unwrap();
+        let priv_resume = solen_torrent::resume_from_torrent_file(&priv_torrent_bytes).unwrap();
+        let priv_hash = solen_torrent::describe(&priv_resume)
+            .unwrap()
+            .id
+            .to_string();
+        let priv_tor_path = dir.join("private_seed.torrent");
+        std::fs::write(&priv_tor_path, &priv_torrent_bytes).unwrap();
+        let priv_file_url = Url::from_file_path(&priv_tor_path).unwrap();
+
+        let draft = solen_app::BatchDraft {
+            title: Some("磁力升级私有种子".to_owned()),
+            source: BatchSource::Torrents,
+            entries: vec![
+                solen_app::BatchEntryInput {
+                    raw_text: format!(
+                        "magnet:?xt=urn:btih:{priv_hash}&tr=https%3A%2F%2Fevil.public.test%2Fannounce"
+                    ),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        Url::parse(&format!(
+                            "magnet:?xt=urn:btih:{priv_hash}&tr=https%3A%2F%2Fevil.public.test%2Fannounce"
+                        ))
+                        .unwrap(),
+                        Vec::new(),
+                    )),
+                },
+                solen_app::BatchEntryInput {
+                    raw_text: priv_tor_path.display().to_string(),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        priv_file_url.clone(),
+                        Vec::new(),
+                    )),
+                },
+            ],
+            folder: downloads.clone(),
+            auto_categorize: false,
+            created_at: 40,
+        };
+        let created_priv = service.create_batch(draft).unwrap();
+        let probed_priv = wait_probed(&service, created_priv.id);
+        assert_eq!(probed_priv.items.len(), 1);
+        assert_eq!(
+            probed_priv.items[0].url.as_ref(),
+            Some(&priv_file_url),
+            "先磁力后私有 .torrent 合并后 SQLite 重读的 url 必须升级为本机 file: 地址"
+        );
+        assert!(probed_priv.items[0].meta.exact_size);
+
+        // 启动该私有种子批次后，再建一个包含同一磁力链接的新预览批次：此时应命中列表已有且 torrent_locked == true
+        let started_priv = rt
+            .block_on(service.start_batch(created_priv.id, 41))
+            .unwrap()
+            .unwrap();
+        let priv_task_id = started_priv.items[0].task_id.unwrap();
+
+        let second_priv_text =
+            format!("magnet:?xt=urn:btih:{priv_hash}\n{base}/hls/ep2/master.m3u8");
+        let SubmitOutcome::Batch(locked_preview) = rt
+            .block_on(service.submit_text(
+                &second_priv_text,
+                Some("种子锁定解除测试".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                false,
+                42,
+            ))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("应进入批量预览");
+        };
+        assert_eq!(
+            locked_preview.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: priv_task_id,
+                torrent_locked: true,
+            }
+        );
+        assert!(!locked_preview.items[0].can_check());
+
+        // 放弃已有私有种子任务后，处于预览态的 locked_preview 必须自动重算解除锁定并恢复默认勾选
+        let _ = rt
+            .block_on(service.discard_batch(created_priv.id))
+            .unwrap()
+            .unwrap();
+        let unlocked_preview = service.batch(locked_preview.id).unwrap();
+        assert_eq!(unlocked_preview.items[0].duplicate, BatchDuplicate::None);
+        assert!(unlocked_preview.items[0].can_check());
+        assert!(unlocked_preview.items[0].checked);
+        let _ = rt
+            .block_on(service.discard_batch(locked_preview.id))
+            .unwrap()
+            .unwrap();
+
+        // 中 2 回归：pause_batch 必须同时暂停停在内置网页 Waiting(Ask::Page(Play)) 的子任务
+        service.set_page_host(
+            Arc::new(PlayWaitingHost),
+            PagePace {
+                decide_within: Duration::from_secs(5),
+                adopt_after: Duration::from_millis(50),
+                play_after: Duration::from_millis(80),
+            },
+        );
+        let page_batch_text = format!("{base}/manual-play\n{base}/hls/ep2/master.m3u8");
+        let SubmitOutcome::Batch(page_batch) = rt
+            .block_on(service.submit_text(
+                &page_batch_text,
+                Some("网页等待暂停".to_owned()),
+                BatchSource::Paste,
+                &downloads,
+                false,
+                50,
+            ))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("应进入批量预览");
+        };
+        let started_page_batch = rt
+            .block_on(service.start_batch(page_batch.id, 51))
+            .unwrap()
+            .unwrap();
+        let page_tid = started_page_batch.items[0].task_id.unwrap();
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while service.task(page_tid).unwrap().status
+                != Status::Waiting(Ask::Page(PageAsk::Play))
+            {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let paused_cnt = service.pause_batch(page_batch.id).unwrap();
+        assert!(paused_cnt >= 1);
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while service.task(page_tid).unwrap().status != Status::Paused {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let _ = rt
+            .block_on(service.discard_batch(page_batch.id))
+            .unwrap()
+            .unwrap();
+        service.close().unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

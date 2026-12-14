@@ -73,7 +73,8 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         }
         TasksEvent::PluginsChanged
         | TasksEvent::PluginReposChanged
-        | TasksEvent::BrowserChanged => {}
+        | TasksEvent::BrowserChanged
+        | TasksEvent::BatchCreated(_) => {}
     })
     .detach();
     cx.set_global(MainWindow {
