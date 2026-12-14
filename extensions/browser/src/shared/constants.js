@@ -18,6 +18,17 @@ export const DEFAULT_RULES = Object.freeze({
 });
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";
+export const CONTEXT_MENU_DOWNLOAD_ALL_ID = "solen-download-all-links";
+
+// 与宿主 crates/app/src/intake.rs 的 MAX_LINES 保持一致
+export const MAX_BATCH_ITEMS = 2000;
+
+// 普通窗口持久化「已关闭视频悬浮按钮的站点」键名（无痕/私密窗口严禁写入 storage.local）
+export const STORAGE_KEY_OVERLAY_DISABLED_HOSTS = "solenOverlayDisabledHosts";
+
+// 视频悬浮按钮最小逻辑尺寸阈值（像素），过滤小图标与装饰性动画视频
+export const VIDEO_OVERLAY_MIN_WIDTH = 200;
+export const VIDEO_OVERLAY_MIN_HEIGHT = 120;
 
 // Option/Alt 按住点击下载的临时放行窗口（毫秒）
 export const ALT_BYPASS_WINDOW_MS = 2000;

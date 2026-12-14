@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::{App, AppContext as _, Entity, Global, Subscription, Task};
 use serde_json::{Value, json};
 use solen_app::{
+    BatchDraft, BatchEntryInput, BatchMediaKind, BatchParsedInput, BatchSource, BatchUnusable,
     BrowserKind, BrowserSettings, BrowserSubmission, DataDir, FIREFOX_EXTENSION_ID, Handle,
     MIN_EXTENSION_VERSION,
 };
@@ -193,7 +194,7 @@ fn offline_reply(req_type: &str) -> Value {
             "appRunning": false,
             "rules": null,
         }),
-        "download" => json!({
+        "download" | "download_batch" => json!({
             "ok": false,
             "accepted": false,
             "appRunning": false,
@@ -293,6 +294,7 @@ impl BrowserBridge {
 pub enum BrowserUiAction {
     Activate,
     OpenBrowserSettings,
+    SelectBatch(solen_app::BatchId),
 }
 
 async fn handle_bridge_request(
@@ -362,6 +364,9 @@ async fn handle_bridge_request(
             let reply =
                 handle_download_request(service, default_folder, browser, &payload, now, cx).await;
             (reply, None)
+        }
+        "download_batch" => {
+            handle_download_batch_request(service, default_folder, browser, &payload, now, cx).await
         }
         "open_app" => {
             let section = payload.get("section").and_then(Value::as_str);
@@ -584,6 +589,313 @@ async fn handle_download_request(
                 "message": reason,
             })
         }
+    }
+}
+
+async fn handle_download_batch_request(
+    service: &Handle,
+    default_folder: &Path,
+    browser: Option<BrowserKind>,
+    payload: &Value,
+    now: i64,
+    cx: &gpui_kit::AsyncApp,
+) -> (Value, Option<BrowserUiAction>) {
+    let browser = browser.unwrap_or(BrowserKind::Chrome);
+    let reject = |code: &str, reason: String, notify: bool| -> (Value, Option<BrowserUiAction>) {
+        if notify {
+            service.notify_browser_handoff_failed(browser, reason.clone());
+        }
+        (
+            json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": code,
+                "message": reason,
+            }),
+            None,
+        )
+    };
+
+    let Some(raw_items) = payload.get("items").and_then(Value::as_array) else {
+        let reason = tr!(
+            "批量提交缺少下载条目列表",
+            "批次提交缺少下載項目清單",
+            "Batch request is missing items"
+        )
+        .to_owned();
+        return reject("empty-batch", reason, true);
+    };
+    if raw_items.is_empty() {
+        let reason = tr!(
+            "没有找到可下载的链接或媒体",
+            "沒有找到可下載的連結或媒體",
+            "No downloadable links or media found"
+        )
+        .to_owned();
+        return reject("empty-batch", reason, true);
+    }
+    if raw_items.len() > solen_app::intake::MAX_LINES {
+        let count = raw_items.len();
+        let limit = solen_app::intake::MAX_LINES;
+        let reason = tr_format!(
+            "一次最多提交 {limit} 条，当前有 {count} 条",
+            "一次最多提交 {limit} 筆，目前有 {count} 筆",
+            "Up to {limit} items can be submitted at once (got {count})"
+        );
+        return reject("too-many-items", reason, true);
+    }
+
+    let settings = match service.settings() {
+        Ok(s) => s,
+        Err(error) => return reject("create-failed", error.to_string(), true),
+    };
+    let folder = settings
+        .folder
+        .unwrap_or_else(|| default_folder.to_path_buf());
+    let page_url = payload
+        .get("pageUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| hs_m3u8_core::Url::parse(s).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"));
+    let page_title = payload
+        .get("pageTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let incognito = payload
+        .get("incognito")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    struct SingleCandidate {
+        url: hs_m3u8_core::Url,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+    }
+
+    let mut entries: Vec<BatchEntryInput> = Vec::with_capacity(raw_items.len());
+    let mut valid_count = 0usize;
+    let mut first_valid: Option<SingleCandidate> = None;
+
+    for item in raw_items {
+        let raw_url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if item.get("drm").and_then(Value::as_bool).unwrap_or(false) {
+            entries.push(BatchEntryInput {
+                raw_text: raw_url.to_owned(),
+                parsed: Err(BatchUnusable::Drm),
+            });
+            continue;
+        }
+        if item.get("downloadable").and_then(Value::as_bool) == Some(false) {
+            entries.push(BatchEntryInput {
+                raw_text: raw_url.to_owned(),
+                parsed: Err(BatchUnusable::Unsupported {
+                    detail: "暂不支持直接下载".to_owned(),
+                }),
+            });
+            continue;
+        }
+        if raw_url.is_empty() {
+            entries.push(BatchEntryInput {
+                raw_text: String::new(),
+                parsed: Err(BatchUnusable::InvalidLink {
+                    detail: "缺少下载地址".to_owned(),
+                }),
+            });
+            continue;
+        }
+        let parsed_url = match hs_m3u8_core::Url::parse(raw_url) {
+            Ok(url) if matches!(url.scheme(), "http" | "https" | "magnet") => url,
+            Ok(url) => {
+                entries.push(BatchEntryInput {
+                    raw_text: raw_url.to_owned(),
+                    parsed: Err(BatchUnusable::Unsupported {
+                        detail: format!("不支持的协议：{}", url.scheme()),
+                    }),
+                });
+                continue;
+            }
+            Err(error) => {
+                entries.push(BatchEntryInput {
+                    raw_text: raw_url.to_owned(),
+                    parsed: Err(BatchUnusable::InvalidLink {
+                        detail: error.to_string(),
+                    }),
+                });
+                continue;
+            }
+        };
+        let headers = if matches!(parsed_url.scheme(), "http" | "https") {
+            parse_headers_array(item.get("headers"))
+        } else {
+            Vec::new()
+        };
+        let prefilled_title = item
+            .get("filename")
+            .or_else(|| item.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let prefilled_size = item
+            .get("sizeBytes")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        let prefilled_duration = item
+            .get("durationSec")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(std::time::Duration::from_secs);
+        let prefilled_resolution = match (
+            item.get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            item.get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+        ) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        };
+        let prefilled_kind = parse_batch_media_kind(
+            item.get("mediaKind")
+                .or_else(|| item.get("format"))
+                .and_then(Value::as_str),
+        );
+
+        valid_count += 1;
+        if first_valid.is_none() {
+            first_valid = Some(SingleCandidate {
+                url: parsed_url.clone(),
+                headers: headers.clone(),
+                filename: prefilled_title.clone(),
+            });
+        }
+        entries.push(BatchEntryInput {
+            raw_text: raw_url.to_owned(),
+            parsed: Ok(BatchParsedInput {
+                url: parsed_url,
+                headers,
+                prefilled_title,
+                prefilled_size,
+                prefilled_exact_size: false,
+                prefilled_duration,
+                prefilled_resolution,
+                prefilled_media: None,
+                prefilled_kind,
+            }),
+        });
+    }
+
+    if valid_count == 0 {
+        let reason = tr!(
+            "没有找到可下载的有效链接",
+            "沒有找到可下載的有效連結",
+            "No valid downloadable links found"
+        )
+        .to_owned();
+        return reject("no-valid-links", reason, true);
+    }
+
+    // 仅 1 条且无额外条目时走单任务交接；2 条及以上一律进第 7 批批量预览
+    if entries.len() == 1
+        && let Some(SingleCandidate {
+            url,
+            headers,
+            filename,
+        }) = first_valid
+    {
+        let submission = BrowserSubmission {
+            browser,
+            url,
+            headers,
+            folder,
+            source_page: page_url,
+            filename,
+            incognito,
+            auto_categorize: true,
+        };
+        let handle = service.add_from_browser(submission, now);
+        let added = cx.background_executor().spawn(handle).await;
+        return match added {
+            Ok(Ok(task)) => (
+                json!({
+                    "ok": true,
+                    "accepted": true,
+                    "appRunning": true,
+                    "kind": "single",
+                    "taskId": task.id.0,
+                }),
+                Some(BrowserUiAction::Activate),
+            ),
+            Ok(Err(error)) => reject("create-failed", crate::i18n::error(&error), true),
+            Err(_) => reject(
+                "create-failed",
+                tr!(
+                    "建任务流程意外中断",
+                    "建立任務流程意外中斷",
+                    "Task creation was interrupted unexpectedly"
+                )
+                .to_owned(),
+                true,
+            ),
+        };
+    }
+
+    let draft = BatchDraft {
+        title: page_title.clone(),
+        source: BatchSource::Extension {
+            browser: Some(browser),
+            page_title,
+            page_url: page_url.as_ref().map(ToString::to_string),
+        },
+        entries,
+        folder,
+        auto_categorize: true,
+        incognito,
+        created_at: now,
+    };
+    let svc = Handle::clone(service);
+    let created = cx
+        .background_executor()
+        .spawn(async move { svc.create_batch(draft) })
+        .await;
+    match created {
+        Ok(batch) => (
+            json!({
+                "ok": true,
+                "accepted": true,
+                "appRunning": true,
+                "kind": "batch",
+                "batchId": batch.id.0,
+                "itemCount": batch.items.len(),
+            }),
+            Some(BrowserUiAction::SelectBatch(batch.id)),
+        ),
+        Err(error) => reject("create-failed", crate::i18n::error(&error), true),
+    }
+}
+
+fn parse_batch_media_kind(raw: Option<&str>) -> Option<BatchMediaKind> {
+    let lower = raw?.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "hls" | "m3u8" => Some(BatchMediaKind::Hls),
+        "dash" | "mpd" => Some(BatchMediaKind::Dash),
+        "file" | "mp4" | "m4a" | "webm" | "mkv" | "mov" | "mp3" | "opus" => {
+            Some(BatchMediaKind::File)
+        }
+        "web-video" | "web_video" => Some(BatchMediaKind::WebVideo),
+        "web-page" | "web_page" => Some(BatchMediaKind::WebPage),
+        "torrent" | "magnet" => Some(BatchMediaKind::Torrent),
+        _ => None,
     }
 }
 

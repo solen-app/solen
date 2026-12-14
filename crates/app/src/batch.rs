@@ -54,8 +54,10 @@ pub enum BatchSource {
         source_name: String,
         account_id: Option<String>,
     },
-    /// 来自浏览器扩展本页媒体或选区批量提交（预留供 9b 使用）
+    /// 来自浏览器扩展本页媒体或选区批量提交
     Extension {
+        #[serde(default)]
+        browser: Option<crate::BrowserKind>,
         page_title: Option<String>,
         page_url: Option<String>,
     },
@@ -454,6 +456,8 @@ pub struct BatchDraft {
     pub entries: Vec<BatchEntryInput>,
     pub folder: PathBuf,
     pub auto_categorize: bool,
+    /// 是否来自私密/无痕窗口：为真时敏感请求头（Cookie / Authorization 等）仅驻留内存，严禁写入 SQLite、事件或日志
+    pub incognito: bool,
     pub created_at: i64,
 }
 
@@ -473,6 +477,8 @@ pub struct BatchParsedInput {
     pub prefilled_size: Option<u64>,
     pub prefilled_exact_size: bool,
     pub prefilled_duration: Option<Duration>,
+    /// 预填的视频分辨率 `(宽, 高)`
+    pub prefilled_resolution: Option<(u32, u32)>,
     /// 预填的稳定媒体标识 `(extractor, video_id)`
     pub prefilled_media: Option<(String, String)>,
     pub prefilled_kind: Option<BatchMediaKind>,
@@ -492,6 +498,7 @@ impl BatchParsedInput {
             prefilled_size: None,
             prefilled_exact_size: false,
             prefilled_duration: None,
+            prefilled_resolution: None,
             prefilled_media: None,
             prefilled_kind,
         }

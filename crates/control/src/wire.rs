@@ -762,10 +762,12 @@ fn batch_source(source: &solen_app::BatchSource) -> Value {
             "accountId": account_id,
         }),
         solen_app::BatchSource::Extension {
+            browser,
             page_title,
             page_url,
         } => json!({
             "kind": "extension",
+            "browser": browser.map(solen_app::BrowserKind::code),
             "pageTitle": page_title,
             "pageUrl": page_url,
         }),

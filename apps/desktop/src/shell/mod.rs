@@ -520,6 +520,17 @@ impl Shell {
             .update(cx, |list, cx| list.select_batch(id, by, cx));
     }
 
+    /// 响应浏览器扩展批量提交：收起设置/插件覆盖面板并立即选中新建的批量预览。
+    pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        self.select_batch(id, By::Paste, cx);
+    }
+
     /// 粘贴栏空着时按了回车：有剪贴板提示就用它。
     fn use_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(clip) = self.clipboard.take() {

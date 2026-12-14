@@ -153,6 +153,30 @@ fn chromium_invocation_offline_reports_not_running_without_stdout_noise() {
     assert_eq!(dl["accepted"], false);
     assert_eq!(dl["code"], "app-not-running");
 
+    // 主程序未运行时批量交接同样必须明确返回 accepted: false，绝不静默丢弃
+    write_frame(
+        &mut stdin,
+        &json!({
+            "id": 3,
+            "type": "download_batch",
+            "browser": "chrome",
+            "extensionVersion": "0.7.0",
+            "pageTitle": "Offline Page",
+            "pageUrl": "https://example.test/page",
+            "incognito": true,
+            "items": [
+                { "url": "https://example.test/a.zip" },
+                { "url": "https://example.test/b.zip" }
+            ]
+        }),
+    );
+    let batch_dl = read_frame(&mut stdout);
+    assert_eq!(batch_dl["id"], 3);
+    assert_eq!(batch_dl["ok"], false);
+    assert_eq!(batch_dl["accepted"], false);
+    assert_eq!(batch_dl["appRunning"], false);
+    assert_eq!(batch_dl["code"], "app-not-running");
+
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "stdin 结束后应正常退出，实际：{status}");
@@ -165,14 +189,14 @@ fn firefox_invocation_forwards_requests_through_authenticated_bridge() {
     let (bin, envs, bridge_file) = isolated_env(&root);
     let (mut rx, listener) = solen_instance::listen_bridge(&bridge_file).unwrap();
 
-    // 模拟运行中的 Solen 主实例处理 2 条桥接请求
+    // 模拟运行中的 Solen 主实例处理 3 条桥接请求（hello / download / download_batch）
     let server_thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let req = rx.recv().await.expect("应收到桥接请求");
                 let id = req.payload["id"].clone();
                 let req_type = req.payload["type"].as_str().unwrap_or("");
@@ -196,6 +220,16 @@ fn firefox_invocation_forwards_requests_through_authenticated_bridge() {
                         "accepted": true,
                         "appRunning": true,
                         "taskId": 42
+                    }),
+                    "download_batch" => json!({
+                        "id": id,
+                        "ok": true,
+                        "accepted": true,
+                        "appRunning": true,
+                        "kind": "batch",
+                        "batchId": 9,
+                        "itemCount": req.payload["items"].as_array().map_or(0, Vec::len),
+                        "pageTitle": req.payload["pageTitle"]
                     }),
                     _ => json!({ "id": id, "ok": false }),
                 };
@@ -251,6 +285,31 @@ fn firefox_invocation_forwards_requests_through_authenticated_bridge() {
     assert_eq!(dl["ok"], true);
     assert_eq!(dl["accepted"], true);
     assert_eq!(dl["taskId"], 42);
+
+    write_frame(
+        &mut stdin,
+        &json!({
+            "id": 12,
+            "type": "download_batch",
+            "browser": "firefox",
+            "extensionVersion": "0.7.0",
+            "pageTitle": "Firefox Batch Page",
+            "pageUrl": "https://example.test/videos",
+            "incognito": false,
+            "items": [
+                { "url": "https://example.test/v1.mp4", "filename": "v1.mp4" },
+                { "url": "https://example.test/v2.m3u8", "filename": "v2.m3u8", "format": "HLS" }
+            ]
+        }),
+    );
+    let batch = read_frame(&mut stdout);
+    assert_eq!(batch["id"], 12);
+    assert_eq!(batch["ok"], true);
+    assert_eq!(batch["accepted"], true);
+    assert_eq!(batch["kind"], "batch");
+    assert_eq!(batch["batchId"], 9);
+    assert_eq!(batch["itemCount"], 2);
+    assert_eq!(batch["pageTitle"], "Firefox Batch Page");
 
     drop(stdin);
     let status = child.wait().unwrap();

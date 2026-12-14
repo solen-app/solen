@@ -586,6 +586,10 @@ struct Shared {
     checksums: Mutex<HashMap<TaskId, CancellationToken>>,
     /// 私密/无痕窗口交接任务的敏感请求头（仅存内存，严禁写入 SQLite、日志或事件）；键存在即标记该任务为私密来源
     ephemeral_headers: Mutex<HashMap<TaskId, Vec<(String, String)>>>,
+    /// 私密/无痕窗口提交的预览批次集合（仅存内存；开始下载建子任务时把无痕标记与敏感头迁入 `ephemeral_headers`）
+    incognito_batches: Mutex<HashSet<crate::BatchId>>,
+    /// 私密/无痕窗口预览批次条目的仅内存敏感请求头（用于后台预览探测与建子任务，严禁写入 `batch_item`）
+    ephemeral_batch_headers: Mutex<HashMap<crate::BatchItemId, Vec<(String, String)>>>,
     /// 浏览器交接附带的建议文件名（仅用于准备期兜底，不入库）
     ephemeral_filenames: Mutex<HashMap<TaskId, String>>,
     /// 运行期间各浏览器扩展最近一次活跃连接记录
@@ -746,6 +750,8 @@ impl Service {
             speed_task: Mutex::new(None),
             checksums: Mutex::new(HashMap::new()),
             ephemeral_headers: Mutex::new(HashMap::new()),
+            incognito_batches: Mutex::new(HashSet::new()),
+            ephemeral_batch_headers: Mutex::new(HashMap::new()),
             ephemeral_filenames: Mutex::new(HashMap::new()),
             browser_connections: Mutex::new(HashMap::new()),
             browser_registrations: Mutex::new(None),
@@ -876,6 +882,8 @@ impl Service {
         }
         let flushed = self.flush();
         lock(&self.shared.ephemeral_headers).clear();
+        lock(&self.shared.incognito_batches).clear();
+        lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
@@ -2196,6 +2204,40 @@ impl Shared {
     /// 读取浏览器交接附带的建议文件名（若有）。
     pub(super) fn ephemeral_filename(&self, id: TaskId) -> Option<String> {
         lock(&self.ephemeral_filenames).get(&id).cloned()
+    }
+
+    /// 合并预览批次条目的持久化非敏感头与私密窗口仅内存敏感头（同名时以内存敏感头为准）。
+    pub(super) fn effective_batch_item_headers(
+        &self,
+        item_id: crate::BatchItemId,
+        base: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let ephemeral = lock(&self.ephemeral_batch_headers);
+        match ephemeral.get(&item_id) {
+            Some(secret) => crate::browser::merge_ephemeral_headers(base, secret),
+            None => base.to_vec(),
+        }
+    }
+
+    /// 清理被合并或删除的预览批次条目的仅内存敏感头。
+    pub(super) fn remove_batch_item_ephemeral(&self, item_ids: &[crate::BatchItemId]) {
+        if item_ids.is_empty() {
+            return;
+        }
+        let mut map = lock(&self.ephemeral_batch_headers);
+        for id in item_ids {
+            map.remove(id);
+        }
+    }
+
+    /// 清理整个预览批次的无痕标记与关联条目的仅内存敏感头。
+    pub(super) fn clear_batch_ephemeral(
+        &self,
+        batch_id: crate::BatchId,
+        item_ids: &[crate::BatchItemId],
+    ) {
+        lock(&self.incognito_batches).remove(&batch_id);
+        self.remove_batch_item_ephemeral(item_ids);
     }
 
     /// 清理该任务仅存内存的私密请求头与建议文件名。

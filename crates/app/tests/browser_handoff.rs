@@ -493,3 +493,225 @@ fn incognito_confirm_and_header_rotation_preserve_filename_and_never_persist_sec
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn incognito_batch_probes_and_downloads_with_ephemeral_headers_and_zero_sqlite_leak() {
+    let (_server_rt, base) = spawn_test_server();
+    let root = temp_dir("incognito-batch");
+    let db_path = root.join("tasks.sqlite");
+    let download_dir = root.join("downloads");
+    std::fs::create_dir_all(&download_dir).unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    let (service, mut events) = Service::new(
+        store,
+        NonZeroUsize::new(8).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig::without_plugins(root.join("plugins")),
+    )
+    .unwrap();
+
+    let page_url = Url::parse("https://private.example.test/gallery").unwrap();
+    let draft = solen_app::BatchDraft {
+        title: Some("私密网页媒体合集".to_owned()),
+        source: solen_app::BatchSource::Extension {
+            browser: Some(BrowserKind::Firefox),
+            page_title: Some("私密网页媒体合集".to_owned()),
+            page_url: Some(page_url.to_string()),
+        },
+        entries: vec![
+            solen_app::BatchEntryInput {
+                raw_text: base.join("/private/secret.bin").unwrap().to_string(),
+                parsed: Ok(solen_app::BatchParsedInput {
+                    url: base.join("/private/secret.bin").unwrap(),
+                    headers: vec![
+                        ("Cookie".to_owned(), SECRET_COOKIE.to_owned()),
+                        ("Authorization".to_owned(), SECRET_AUTH.to_owned()),
+                        ("Referer".to_owned(), page_url.to_string()),
+                    ],
+                    prefilled_title: Some("part-one.bin".to_owned()),
+                    prefilled_size: None,
+                    prefilled_exact_size: false,
+                    prefilled_duration: None,
+                    prefilled_resolution: None,
+                    prefilled_media: None,
+                    prefilled_kind: Some(solen_app::BatchMediaKind::File),
+                }),
+            },
+            solen_app::BatchEntryInput {
+                raw_text: base.join("/private/rotated.bin").unwrap().to_string(),
+                parsed: Ok(solen_app::BatchParsedInput {
+                    url: base.join("/private/rotated.bin").unwrap(),
+                    headers: vec![
+                        ("Cookie".to_owned(), ROTATED_COOKIE.to_owned()),
+                        ("Referer".to_owned(), page_url.to_string()),
+                    ],
+                    prefilled_title: Some("part-two.bin".to_owned()),
+                    prefilled_size: None,
+                    prefilled_exact_size: false,
+                    prefilled_duration: None,
+                    prefilled_resolution: None,
+                    prefilled_media: None,
+                    prefilled_kind: Some(solen_app::BatchMediaKind::File),
+                }),
+            },
+        ],
+        folder: download_dir.clone(),
+        auto_categorize: false,
+        incognito: true,
+        created_at: 1_700_000_500,
+    };
+
+    let created = service.create_batch(draft).unwrap();
+    assert_eq!(created.title, "私密网页媒体合集");
+    assert_eq!(created.phase, solen_app::BatchPhase::Previewing);
+    assert_eq!(created.items.len(), 2);
+    // 批次快照及每条 BatchItem.headers 中绝不允许出现任何敏感请求头
+    for item in &created.items {
+        assert!(
+            item.headers.iter().all(|(k, v)| {
+                !k.eq_ignore_ascii_case("cookie")
+                    && !k.eq_ignore_ascii_case("authorization")
+                    && !v.contains(SECRET_COOKIE)
+                    && !v.contains(SECRET_AUTH)
+                    && !v.contains(ROTATED_COOKIE)
+            }),
+            "无痕批次快照泄露敏感头：{:?}",
+            item.headers
+        );
+    }
+
+    // 等待后台预览探测完成：两个受保护地址均须凭内存敏感头探测成功为 Ready
+    let rt = Runtime::new().unwrap();
+    let probed = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let current = service.batch(created.id).unwrap();
+                if current
+                    .items
+                    .iter()
+                    .all(|i| matches!(i.probe_state, solen_app::BatchProbeState::Ready))
+                {
+                    return current;
+                }
+                if let Some(ev) = events.recv().await
+                    && let Event::BatchAdded { batch } | Event::BatchChanged { batch } = ev
+                {
+                    for item in &batch.items {
+                        for (_, v) in &item.headers {
+                            assert!(!v.contains(SECRET_COOKIE));
+                            assert!(!v.contains(SECRET_AUTH));
+                            assert!(!v.contains(ROTATED_COOKIE));
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("无痕批次后台探测超时")
+    });
+    assert_eq!(probed.items.len(), 2);
+    assert_eq!(probed.items[0].meta.size, Some(PUBLIC_BODY.len() as u64));
+    assert_eq!(probed.items[1].meta.size, Some(PUBLIC_BODY.len() as u64));
+
+    // 启动批次：将内存敏感头迁移至新建子任务的 ephemeral_headers 并继承来源浏览器与来源页
+    let started = rt
+        .block_on(service.start_batch(created.id, 1_700_000_510))
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.phase, solen_app::BatchPhase::Active);
+    let task_ids: Vec<_> = started.items.iter().filter_map(|i| i.task_id).collect();
+    assert_eq!(task_ids.len(), 2);
+
+    // 等待全部子任务下载完成
+    let done_count = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut finished = std::collections::HashSet::new();
+            while finished.len() < task_ids.len() {
+                let ev = events.recv().await.expect("事件流提前关闭");
+                match &ev {
+                    Event::Added { task } | Event::Changed { task } => {
+                        for (_, v) in &task.spec.headers {
+                            assert!(!v.contains(SECRET_COOKIE));
+                            assert!(!v.contains(SECRET_AUTH));
+                            assert!(!v.contains(ROTATED_COOKIE));
+                        }
+                    }
+                    Event::Ended { id, status, .. } if task_ids.contains(id) => {
+                        assert_eq!(*status, Status::Done, "无痕批次子任务应成功下载");
+                        finished.insert(*id);
+                    }
+                    _ => {}
+                }
+            }
+            finished.len()
+        })
+        .await
+        .expect("无痕批次子任务下载超时")
+    });
+    assert_eq!(done_count, 2);
+
+    for tid in &task_ids {
+        let task = service.task(*tid).unwrap();
+        assert_eq!(task.spec.source_browser, Some(BrowserKind::Firefox));
+        assert_eq!(task.spec.openable_source_page(), Some(&page_url));
+        let out_file = task.spec.outputs()[0].to_path_buf();
+        assert_eq!(std::fs::read(&out_file).unwrap(), PUBLIC_BODY);
+    }
+
+    // 另测无痕预览批次直接放弃不会残留敏感头
+    let discarded = service
+        .create_batch(solen_app::BatchDraft {
+            title: Some("私密放弃批次".to_owned()),
+            source: solen_app::BatchSource::Extension {
+                browser: Some(BrowserKind::Chrome),
+                page_title: Some("私密放弃批次".to_owned()),
+                page_url: Some(page_url.to_string()),
+            },
+            entries: vec![
+                solen_app::BatchEntryInput {
+                    raw_text: base.join("/private/secret.bin").unwrap().to_string(),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        base.join("/private/secret.bin").unwrap(),
+                        vec![("Cookie".to_owned(), SECRET_COOKIE.to_owned())],
+                    )),
+                },
+                solen_app::BatchEntryInput {
+                    raw_text: base.join("/public/archive.bin").unwrap().to_string(),
+                    parsed: Ok(solen_app::BatchParsedInput::plain(
+                        base.join("/public/archive.bin").unwrap(),
+                        Vec::new(),
+                    )),
+                },
+            ],
+            folder: download_dir.clone(),
+            auto_categorize: false,
+            incognito: true,
+            created_at: 1_700_000_520,
+        })
+        .unwrap();
+    rt.block_on(service.discard_batch(discarded.id))
+        .unwrap()
+        .unwrap();
+
+    service.close().unwrap();
+
+    // 字节级扫描 tasks.sqlite、WAL 与 SHM：严禁存在任何私密 Cookie 或 Authorization 明文
+    for file_name in ["tasks.sqlite", "tasks.sqlite-wal", "tasks.sqlite-shm"] {
+        let p = root.join(file_name);
+        if p.is_file() {
+            let raw = std::fs::read(&p).unwrap();
+            for secret in [SECRET_COOKIE, SECRET_AUTH, ROTATED_COOKIE] {
+                assert!(
+                    !raw.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "{file_name} 泄露了无痕批次敏感请求头：{secret}"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

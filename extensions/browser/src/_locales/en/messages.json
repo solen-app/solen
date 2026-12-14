@@ -11,6 +11,10 @@
     "message": "Download with Solen",
     "description": "Context menu item to send a single link or media to Solen"
   },
+  "contextDownloadAllLinks": {
+    "message": "Download all links with Solen",
+    "description": "Context menu item to send all links on page or selection to Solen batch preview"
+  },
   "statusConnected": {
     "message": "Connected to Solen",
     "description": "Native host connected and desktop app running"
@@ -109,5 +113,69 @@
   "shortcutHintOther": {
     "message": "Hold Alt while clicking a download to keep it in the browser",
     "description": "Bypass modifier hint on Windows/Linux"
+  },
+  "selectAllDownloadable": {
+    "message": "Select all downloadable",
+    "description": "Select all downloadable media items in popup"
+  },
+  "selectedCount": {
+    "message": "$COUNT$ selected",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "btnDownloadSelected": {
+    "message": "Download selected ($COUNT$)",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "btnBatchSent": {
+    "message": "Sent to batch preview",
+    "description": "Batch submitted to Solen batch preview"
+  },
+  "overlayToggleLabel": {
+    "message": "Show video download button on this site",
+    "description": "Per-site toggle for floating video download bar"
+  },
+  "overlayToggleIncognitoHint": {
+    "message": "Private session only; site is not saved",
+    "description": "Private window note for per-site overlay toggle"
+  },
+  "overlayBtnDownload": {
+    "message": "Download with Solen",
+    "description": "Floating video overlay primary download button"
+  },
+  "overlayBtnStreams": {
+    "message": "Streams ($COUNT$)",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "overlayBtnBatchAll": {
+    "message": "Batch preview all ($COUNT$)",
+    "placeholders": {
+      "count": { "content": "$1" }
+    }
+  },
+  "overlayBtnDisableSite": {
+    "message": "Hide on this site",
+    "description": "Hide floating video overlay on current site"
+  },
+  "overlayDrmLabel": {
+    "message": "DRM · Unavailable",
+    "description": "DRM badge inside floating video overlay"
+  },
+  "overlaySent": {
+    "message": "Sent to Solen",
+    "description": "Status text after sending from floating overlay"
+  },
+  "overlayErrorNotRunning": {
+    "message": "Solen is not running",
+    "description": "Error text in floating overlay when Solen desktop is not running"
+  },
+  "batchNoLinks": {
+    "message": "No downloadable links found on this page or selection",
+    "description": "Feedback when Download all links finds no valid links"
   }
 }

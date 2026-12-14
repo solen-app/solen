@@ -43,6 +43,7 @@
     "cookies",
     "downloads",
     "nativeMessaging",
+    "storage",
     "tabs",
     "webRequest"
   ],
