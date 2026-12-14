@@ -1357,8 +1357,11 @@ fn concurrent_replace_source_and_resume_reject_with_running_and_pause_cancels() 
                         let entered = entered_srv.clone();
                         let release = release_srv.clone();
                         async move {
-                            entered.notify_waiters();
-                            release.notified().await;
+                            let released = release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            entered.notify_one();
+                            released.await;
                             serve_bytes_with_range(
                                 &method,
                                 &headers,
