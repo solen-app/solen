@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,7 +31,7 @@ use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
 use crate::manifest::{LoadError, LoadedPlugin, ManifestError, RuntimeKind};
 use crate::multiplex::{SlotGateRegistry, SlotKey};
 use crate::protocol::{HelloAck, PluginError};
-use crate::runner::{Runner, RunnerConfig, clean_command};
+use crate::runner::{Runner, RunnerConfig, clean_spawn_spec};
 use crate::runtime::Bundle;
 use crate::ui::account_dir_key;
 
@@ -592,7 +591,7 @@ impl Home {
             let python = runtimes
                 .get(&RuntimeKind::Python)
                 .expect("清单的 runtimes 必有 python，上面核对过应用带着");
-            let mut pip = clean_command(python);
+            let mut pip = clean_spawn_spec(python);
             pip.args(pip_args(&site)).args(&files);
             run(pip, PIP_TIMEOUT, cancel)
                 .await
@@ -640,6 +639,10 @@ impl Home {
             }
             let parent = target.parent().expect("版本目录在插件的目录下");
             std::fs::create_dir_all(parent).map_err(|error| InstallError::disk(parent, &error))?;
+            if let Some(installed_root) = parent.parent() {
+                let _ = solen_sandbox::restrict_path_to_current_user(installed_root);
+            }
+            let _ = solen_sandbox::restrict_path_to_current_user(parent);
             rename_blocking(&from, &target)
         })
         .await?;
@@ -1139,24 +1142,19 @@ enum Ran {
     Failed(String),
 }
 
-/// 运行 `command` 到结束；超过 `timeout` 或 `cancel` 时杀掉进程。
+/// 运行 `command` 到结束（在 Windows 上同样绑定带 `KILL_ON_JOB_CLOSE` 的 Job Object）；超过 `timeout` 或 `cancel` 时终止进程树。
 async fn run(
-    mut command: tokio::process::Command,
+    mut command: solen_sandbox::SpawnSpec,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<(), Ran> {
     command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdin(solen_sandbox::StdioMode::Null)
+        .stdout(solen_sandbox::StdioMode::Null)
+        .stderr(solen_sandbox::StdioMode::Piped)
         .kill_on_drop(true);
-    let program = command
-        .as_std()
-        .get_program()
-        .to_string_lossy()
-        .into_owned();
-    let mut child = command
-        .spawn()
+    let program = command.program().to_string_lossy().into_owned();
+    let mut child = solen_sandbox::spawn(&command, None)
         .map_err(|error| Ran::Failed(format!("{program} 起不来：{error}")))?;
     let mut stderr = child.stderr.take().expect("上面设了 piped");
     let finished = async {
@@ -1168,7 +1166,7 @@ async fn run(
     let (read, status) = tokio::select! {
         done = tokio::time::timeout(timeout, finished) => match done {
             Ok(done) => done,
-            // 超时：丢下 finished 即丢下子进程，kill_on_drop 杀掉它
+            // 超时：丢下 finished 即丢下子进程，kill_on_drop 经进程组 / Job Object 杀掉整个进程树
             Err(_) => return Err(Ran::Failed(format!("{program} 超过 {} 秒没结束", timeout.as_secs()))),
         },
         () = cancel.cancelled() => return Err(Ran::Cancelled),

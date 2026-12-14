@@ -5,21 +5,34 @@
 //!   并套用 Seatbelt 配置（只读运行时与插件包目录，仅可读写插件私有数据/缓存目录及显式授权的下载任务目录，禁止在可写目录执行程序，
 //!   仅允许 IP 出站连接与系统 DNS 解析，拒绝本地其他 Unix 域套接字与端口监听）。
 //! - **Linux**：经 Landlock 施加文件系统白名单（同上读写与执行边界）、禁止监听本地端口及跨沙盒抽象套接字/信号。
-//! - **Windows 及其他环境**：如实回报 [`Support::Unsupported`] 与具体原因，由上层在界面与检查报告中明示「未隔离」。
+//! - **Windows**：经受限主令牌（`CreateRestrictedToken` 双重 DACL 校验 + 低完整性级别 `Low Mandatory Level`）、按路径确定性隔离 SID
+//!   最小权限 NTFS DACL（运行时与依赖 `site_dir` 只读加可执行映射，所属槽 `data`/`cache` 可读写且严格禁执行 W^X，阻断访问兄弟账号槽、
+//!   其他插件、宿主 `tasks.sqlite` 与用户主目录敏感文件）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单与独立
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object 原子进程树回收。当数据目录位于不支持持久文件权限的磁盘（如 FAT32 / exFAT /
+//!   网络共享卷）时如实回报 [`UnsupportedReason::FilesystemLacksAcls`]，绝不伪装成已强隔离，同时仍由 Job Object 托管进程树。
+//! - **其他环境**：如实回报 [`Support::Unsupported`] 与具体原因，由上层在界面与检查报告中明示「未隔离」。
 //!
-//! 当 [`support()`] 返回 [`Support::Supported`] 时，[`apply`] 挂载失败一律作为硬错误返回，绝不静默退回无隔离运行。
+//! 当 [`support_for_path`]（或 [`support`]）返回 [`Support::Supported`] 时，沙盒挂载失败一律作为硬错误返回，绝不静默退回无隔离运行。
 
 mod file_verify;
+mod process;
 mod python;
+mod win_util;
 
 pub use file_verify::{VerifiedFileProblem, open_verified_regular_file};
+pub use process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, SpawnError, SpawnSpec, StdioMode, spawn,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -30,6 +43,8 @@ pub enum Backend {
     MacosSeatbelt,
     /// Linux Landlock（附内核有效 ABI 版本号）。
     LinuxLandlock { abi: u32 },
+    /// Windows 受限主令牌（Restricted Token + Low IL）+ 最小 NTFS DACL + Job Object。
+    WindowsRestrictedToken,
 }
 
 impl fmt::Display for Backend {
@@ -37,15 +52,14 @@ impl fmt::Display for Backend {
         match self {
             Backend::MacosSeatbelt => f.write_str("macOS Seatbelt"),
             Backend::LinuxLandlock { abi } => write!(f, "Linux Landlock ABI v{abi}"),
+            Backend::WindowsRestrictedToken => f.write_str("Windows Restricted Token + Job Object"),
         }
     }
 }
 
-/// 当前系统无法启用子进程沙盒隔离的原因。
+/// 当前系统或目标路径无法启用子进程沙盒隔离的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnsupportedReason {
-    /// Windows 当前版本尚未实现受限令牌 / AppContainer 隔离。
-    Windows,
     /// macOS 系统库缺少所需的责任链脱离符号。
     MissingSymbol(&'static str),
     /// macOS 缺少系统沙盒辅助程序或基础配置。
@@ -54,6 +68,10 @@ pub enum UnsupportedReason {
     KernelUnsupported,
     /// Linux 内核启动参数未启用 Landlock 安全模块（`EOPNOTSUPP`）。
     KernelDisabled,
+    /// Windows 当前运行环境无法创建受限主令牌或设置低完整性级别。
+    WindowsTokenUnavailable,
+    /// 插件数据目录所在磁盘不支持持久文件权限（需 NTFS / ReFS，当前如 exFAT / FAT32 / 共享卷）。
+    FilesystemLacksAcls,
     /// 其他未适配的操作系统。
     OtherPlatform,
 }
@@ -61,7 +79,6 @@ pub enum UnsupportedReason {
 impl fmt::Display for UnsupportedReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnsupportedReason::Windows => f.write_str("Windows 当前版本暂不支持插件进程隔离"),
             UnsupportedReason::MissingSymbol(sym) => {
                 write!(f, "当前 macOS 缺少系统隔离接口（{sym}）")
             }
@@ -73,6 +90,12 @@ impl fmt::Display for UnsupportedReason {
             }
             UnsupportedReason::KernelDisabled => {
                 f.write_str("当前 Linux 系统未启用 Landlock 安全模块")
+            }
+            UnsupportedReason::WindowsTokenUnavailable => {
+                f.write_str("当前 Windows 环境无法创建受限隔离令牌")
+            }
+            UnsupportedReason::FilesystemLacksAcls => {
+                f.write_str("数据目录所在磁盘不支持文件权限隔离（需 NTFS）")
             }
             UnsupportedReason::OtherPlatform => f.write_str("当前操作系统不支持插件进程隔离"),
         }
@@ -110,11 +133,59 @@ fn detect_support() -> Support {
     }
     #[cfg(windows)]
     {
-        Support::Unsupported(UnsupportedReason::Windows)
+        windows::detect()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Support::Unsupported(UnsupportedReason::OtherPlatform)
+    }
+}
+
+/// 探测当前机器在给定插件数据根目录 `data_path` 上的实际沙盒隔离支持状态。
+///
+/// 在 Windows 上会额外核对 `data_path` 所在卷是否支持持久文件权限（`FILE_PERSISTENT_ACLS`，如 NTFS / ReFS）；
+/// 位于 FAT32 / exFAT 或网络共享卷时如实返回 [`UnsupportedReason::FilesystemLacksAcls`]。
+pub fn support_for_path(data_path: &Path) -> Support {
+    match support() {
+        Support::Unsupported(reason) => Support::Unsupported(reason),
+        Support::Supported(backend) => {
+            #[cfg(windows)]
+            {
+                let _ = backend;
+                windows::detect_for_path(data_path)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = data_path;
+                Support::Supported(backend)
+            }
+        }
+    }
+}
+
+/// 将宿主私有目录或文件 `path`（如便携 `data/` 根目录、`tasks.sqlite`、宿主私有 `verified/` 目录）收紧为仅当前用户可读写。
+///
+/// - **Unix**：目录设为 `0o700`，普通文件设为 `0o600`。
+/// - **Windows**：在支持持久 ACL 的卷上设为受保护 DACL（仅 `SYSTEM`、`Administrators` 与当前进程用户完全控制），阻断来自 `D:\` 等盘符根目录的 `BUILTIN\Users` 继承。
+pub fn restrict_path_to_current_user(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(windows)]
+    {
+        windows::restrict_path_to_current_user(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -225,10 +296,17 @@ fn apply_platform(command: &mut tokio::process::Command, policy: &Policy) -> Res
     linux::apply(command, policy)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn apply_platform(_command: &mut tokio::process::Command, _policy: &Policy) -> Result<(), Error> {
+    Err(Error::Setup(
+        "Windows 沙盒不支持 pre_exec，请通过 solen_sandbox::spawn 启动受管进程".to_owned(),
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn apply_platform(_command: &mut tokio::process::Command, _policy: &Policy) -> Result<(), Error> {
     let Support::Unsupported(reason) = support() else {
-        unreachable!("非 macOS / Linux 平台不会返回 Supported");
+        unreachable!("未适配平台不会返回 Supported");
     };
     Err(Error::Unsupported(reason))
 }

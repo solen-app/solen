@@ -1185,11 +1185,13 @@ fn isolation(iso: Isolation) -> Value {
             json!({"reason":"browser-cookies"})
         }
         Isolation::Unisolated(UnisolatedReason::Platform(reason)) => match reason {
-            Reason::Windows | Reason::OtherPlatform => json!({"reason":"unsupported-platform"}),
+            Reason::OtherPlatform => json!({"reason":"unsupported-platform"}),
             Reason::MissingSymbol(symbol) => json!({"reason":"missing-symbol","symbol":symbol}),
             Reason::MissingHelper(path) => json!({"reason":"missing-helper","path":path}),
             Reason::KernelUnsupported => json!({"reason":"kernel-unsupported"}),
             Reason::KernelDisabled => json!({"reason":"kernel-disabled"}),
+            Reason::WindowsTokenUnavailable => json!({"reason":"token-unavailable"}),
+            Reason::FilesystemLacksAcls => json!({"reason":"filesystem-lacks-acls"}),
         },
     };
     json!({
@@ -1546,5 +1548,32 @@ mod tests {
         assert_eq!(encoded["items"][0]["meta"]["size"], 536_870_912u64);
         assert_eq!(encoded["items"][0]["meta"]["exactSize"], true);
         assert_eq!(encoded["items"][0]["meta"]["duration"], 841_000u64);
+    }
+
+    #[test]
+    fn windows_and_cross_platform_isolation_wire_shapes_match_protocol_doc() {
+        use solen_app::plugin::{
+            SandboxBackend, SandboxUnsupportedReason as Reason, UnisolatedReason,
+        };
+
+        let win_iso = isolation(Isolation::Isolated(SandboxBackend::WindowsRestrictedToken));
+        assert_eq!(win_iso["isolated"], true);
+        assert_eq!(
+            win_iso["detail"]["backend"],
+            "Windows Restricted Token + Job Object"
+        );
+        assert_eq!(win_iso["text"], "隔离 · 只能联网");
+
+        let no_tok = isolation(Isolation::Unisolated(UnisolatedReason::Platform(
+            Reason::WindowsTokenUnavailable,
+        )));
+        assert_eq!(no_tok["isolated"], false);
+        assert_eq!(no_tok["detail"]["reason"], "token-unavailable");
+
+        let no_acl = isolation(Isolation::Unisolated(UnisolatedReason::Platform(
+            Reason::FilesystemLacksAcls,
+        )));
+        assert_eq!(no_acl["isolated"], false);
+        assert_eq!(no_acl["detail"]["reason"], "filesystem-lacks-acls");
     }
 }

@@ -41,7 +41,7 @@ pub use crate::registry::{
     ChannelSelectionError, History, Index, Listing, Release, UpdateCandidate, Wheels,
 };
 pub use crate::runner::{
-    FlowSession, HookSession, PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command,
+    FlowSession, HookSession, PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_spawn_spec,
     materialize_sdk, site_of,
 };
 pub use crate::runtime::{Bundle, Bundled};
@@ -54,5 +54,6 @@ pub use crate::ui::{
 pub use solen_sandbox::{
     Backend as SandboxBackend, Support as SandboxSupport,
     UnsupportedReason as SandboxUnsupportedReason, VerifiedFileProblem, open_verified_regular_file,
-    support as sandbox_support,
+    restrict_path_to_current_user, support as sandbox_support,
+    support_for_path as sandbox_support_for_path,
 };

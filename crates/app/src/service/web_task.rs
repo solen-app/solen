@@ -734,6 +734,10 @@ impl Shared {
                 tokio::fs::create_dir_all(base.verified_dir)
                     .await
                     .map_err(|err| Stop::disk(base.verified_dir, &err))?;
+                if let Some(verified_root) = base.verified_dir.parent() {
+                    let _ = solen_plugin::restrict_path_to_current_user(verified_root);
+                }
+                let _ = solen_plugin::restrict_path_to_current_user(base.verified_dir);
                 match promote_and_verify_staged_track(
                     &staging_file,
                     &verified_file,
@@ -965,6 +969,10 @@ impl Shared {
                 tokio::fs::create_dir_all(ctx.verified_dir)
                     .await
                     .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
+                if let Some(verified_root) = ctx.verified_dir.parent() {
+                    let _ = solen_plugin::restrict_path_to_current_user(verified_root);
+                }
+                let _ = solen_plugin::restrict_path_to_current_user(ctx.verified_dir);
                 let verified_size = promote_and_verify_staged_track(
                     &staging_file,
                     &verified_file,
@@ -1009,7 +1017,6 @@ impl Shared {
                             page_url: &ctx.request.url,
                             format,
                             runner: ctx.runner,
-                            work_dir: ctx.work_dir,
                             task_id: ctx.id,
                             account_id: ctx.account_id,
                             role: lane.role,

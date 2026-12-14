@@ -631,7 +631,10 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .unwrap();
         assert_eq!(inspected["id"], "example");
         assert_eq!(inspected["name_i18n"]["en"], "Example site");
-        assert_eq!(inspected["isolation"]["isolated"], cfg!(unix));
+        assert_eq!(
+            inspected["isolation"]["isolated"],
+            solen_app::plugin::sandbox_support_for_path(&dir).is_supported()
+        );
 
         client
             .call(

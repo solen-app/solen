@@ -139,7 +139,7 @@ HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按�
 
 ## 本地化
 
-插件的 `name`、`description`、设置项 `title`、选项 `label`、禁用原因 `reason` 和版本摘要 `summary` 可附带同名的 `_i18n` 对象。按 `effectiveLanguage` 取值，缺少对应键时使用原字段。隔离方式见 `isolation.isolated` 与 `isolation.detail`，其中包含 `backend` 或 `reason` 及相关的 `symbol`、`path`。
+插件的 `name`、`description`、设置项 `title`、选项 `label`、禁用原因 `reason` 和版本摘要 `summary` 可附带同名的 `_i18n` 对象。按 `effectiveLanguage` 取值，缺少对应键时使用原字段。隔离方式见 `isolation.isolated` 与 `isolation.detail`：已隔离时给出 `backend`（`macOS Seatbelt`、`Linux Landlock ABI v<N>`、`Windows Restricted Token + Job Object`）；未隔离时给出 `reason`（`browser-cookies`、`missing-symbol`、`missing-helper`、`kernel-unsupported`、`kernel-disabled`、`token-unavailable`、`filesystem-lacks-acls`、`unsupported-platform`）及相关的 `symbol`、`path`。
 
 ## 错误
 

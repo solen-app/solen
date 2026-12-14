@@ -224,15 +224,61 @@ fn add_macos_brew_python_deps(real_bin: &Path, policy: &mut Policy) {
 }
 
 fn is_shared_prefix(prefix: &Path) -> bool {
-    let Some(s) = prefix.to_str() else {
-        return false;
-    };
-    let trimmed = if s.len() > 1 {
-        s.trim_end_matches('/')
-    } else {
-        s
-    };
-    SHARED_PREFIXES.contains(&trimmed)
+    if prefix.parent().is_none() {
+        return true;
+    }
+    if let Some(s) = prefix.to_str() {
+        let trimmed = if s.len() > 1 {
+            s.trim_end_matches(['/', '\\'])
+        } else {
+            s
+        };
+        if SHARED_PREFIXES.contains(&trimmed) {
+            return true;
+        }
+        let lower = trimmed
+            .strip_prefix(r"\\?\")
+            .unwrap_or(trimmed)
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        // Windows 盘符根、系统目录、Program Files 与用户根目录绝不整棵作为 Python 前缀放行
+        if lower.len() == 2 && lower.as_bytes()[1] == b':' {
+            return true;
+        }
+        for win_shared in [
+            r"c:\windows",
+            r"c:\windows\system32",
+            r"c:\program files",
+            r"c:\program files (x86)",
+            r"c:\programdata",
+            r"c:\users",
+        ] {
+            if lower == win_shared {
+                return true;
+            }
+        }
+        for env_key in [
+            "SYSTEMROOT",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "USERPROFILE",
+        ] {
+            if let Some(val) = std::env::var_os(env_key)
+                && let Some(vs) = val.to_str()
+            {
+                let norm = vs
+                    .trim_end_matches(['/', '\\'])
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                if !norm.is_empty() && lower == norm {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 当解释器直接位于 `/usr/local`、`/opt/homebrew` 等共享前缀下时，只精确放行其 `lib/python*`、`lib/libpython*`
@@ -336,6 +382,11 @@ mod tests {
             "/opt/homebrew",
             "/Users",
             "/home",
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Users",
+            r"\\?\C:\Windows",
         ] {
             assert!(is_shared_prefix(Path::new(shared)), "{shared}");
         }

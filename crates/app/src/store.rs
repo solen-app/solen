@@ -4678,17 +4678,10 @@ fn io(action: crate::IoAction, path: &Path) -> impl FnOnce(std::io::Error) -> Er
     }
 }
 
-/// 存储文件只有本人可读写。Windows 上用户目录本就只有本人能访问，不另设。
+/// 存储文件只有本人可读写（Unix 设 `0600`，Windows 在支持持久 ACL 的卷上设为仅当前用户、SYSTEM 与管理员可访问的受保护 DACL，防止便携 `data/` 目录继承盘符 `BUILTIN\Users` 权限泄露给插件沙盒或同机其他用户）。
 fn restrict_to_owner(path: &Path) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(io(crate::IoAction::SetPermissions, path))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    solen_plugin::restrict_path_to_current_user(path)
+        .map_err(io(crate::IoAction::SetPermissions, path))
 }
 
 #[cfg(test)]

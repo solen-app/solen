@@ -5,7 +5,7 @@
 //! 锁的顺序：先 `store`，再这里的 `registry`；`registry` 锁里不等异步的事。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -553,6 +553,11 @@ impl Plugins {
             return url;
         }
         Url::parse("https://example.com/").expect("固定合法地址")
+    }
+
+    /// 评估声明了权限 `permissions` 的插件在当前插件数据根目录上的实际隔离方式。
+    pub(crate) fn isolation_for(&self, permissions: &[Permission]) -> Isolation {
+        Isolation::of_in(permissions, Some(self.home.root()))
     }
 
     /// 插件 `id` 的展示与安装来源摘要 `(name, name_i18n, version, source, commit)`。
@@ -1109,7 +1114,7 @@ impl Shared {
             name_i18n,
             version: release.map(|release| release.version.clone()),
             repository: Some(repository.to_owned()),
-            isolation: Isolation::of(&permissions),
+            isolation: self.plugins.isolation_for(&permissions),
             permissions,
             follow,
             size: release.map(|release| release.size.saturating_add(wheels)),
@@ -1143,7 +1148,7 @@ impl Shared {
                 PluginSource::Repo { repository, .. } => Some(repository.clone()),
                 PluginSource::GitHub { .. } | PluginSource::Local { .. } => None,
             }),
-            isolation: Isolation::of(&permissions),
+            isolation: self.plugins.isolation_for(&permissions),
             permissions,
             follow: manifest.and_then(|manifest| manifest.follow.clone()),
             size: None,
@@ -2428,12 +2433,25 @@ impl Handle {
                 .and_then(|tx| store::all_plugin_accounts(&tx).ok())
                 .unwrap_or_default()
         };
+        let plugins_root = self.shared.plugins.home.root();
         let registry = lock(&self.shared.plugins.registry);
         registry
             .entries
             .iter()
-            .map(|(id, entry)| info(id, entry, accounts_map.remove(id).unwrap_or_default()))
+            .map(|(id, entry)| {
+                info(
+                    id,
+                    entry,
+                    accounts_map.remove(id).unwrap_or_default(),
+                    plugins_root,
+                )
+            })
             .collect()
+    }
+
+    /// 评估声明了权限 `permissions` 的插件在本服务当前插件目录上的实际运行隔离方式。
+    pub fn plugin_isolation(&self, permissions: &[Permission]) -> Isolation {
+        self.shared.plugins.isolation_for(permissions)
     }
 
     /// 此刻已启用插件之间重合的主机与各自选用的插件。
@@ -3125,7 +3143,7 @@ impl Shared {
                     ops: release.ops.clone(),
                     permissions: release.permissions.clone(),
                     follow: release.follow.clone(),
-                    isolation: Isolation::of(&release.permissions),
+                    isolation: self.plugins.isolation_for(&release.permissions),
                     dependencies: solen_plugin::TARGET
                         .and_then(|target| release.wheels.get(target))
                         .map(|wheels| (wheels.count, wheels.size)),
@@ -3163,7 +3181,13 @@ impl Shared {
                     path: path.clone(),
                 };
                 (
-                    staged_inspection(&staged, source, Some(commit), installed)?,
+                    staged_inspection(
+                        &staged,
+                        source,
+                        Some(commit),
+                        installed,
+                        self.plugins.home.root(),
+                    )?,
                     staged.plugin.rules.clone(),
                 )
             }
@@ -3186,7 +3210,7 @@ impl Shared {
                 let installed = installed_of(&staged.plugin.manifest.id);
                 let source = PluginSource::Local { dir: dir.clone() };
                 (
-                    staged_inspection(&staged, source, None, installed)?,
+                    staged_inspection(&staged, source, None, installed, self.plugins.home.root())?,
                     staged.plugin.rules.clone(),
                 )
             }
@@ -3210,6 +3234,7 @@ fn staged_inspection(
     source: PluginSource,
     commit: Option<String>,
     installed: Option<String>,
+    plugins_root: &Path,
 ) -> Result<Inspection, Error> {
     let wheels = staged.wheels()?;
     let manifest = &staged.plugin.manifest;
@@ -3226,7 +3251,7 @@ fn staged_inspection(
         ops: manifest.ops.clone(),
         permissions: manifest.permissions.clone(),
         follow: manifest.follow.clone(),
-        isolation: manifest.isolation(),
+        isolation: manifest.isolation_in(Some(plugins_root)),
         dependencies: Some((
             wheels.len() as u64,
             wheels
@@ -3359,7 +3384,12 @@ fn check_tag(tag: &str) -> Result<(), Error> {
 }
 
 /// 给界面与控制协议的插件 `id` 的信息。
-fn info(id: &str, entry: &Entry, accounts: Vec<crate::plugins::PluginAccountInfo>) -> PluginInfo {
+fn info(
+    id: &str,
+    entry: &Entry,
+    accounts: Vec<crate::plugins::PluginAccountInfo>,
+    plugins_root: &Path,
+) -> PluginInfo {
     let manifest = entry.plugin.as_ref().map(|plugin| &plugin.manifest);
     let row = entry.row.as_ref();
     let settings = manifest.map_or_else(Vec::new, |manifest| {
@@ -3422,7 +3452,7 @@ fn info(id: &str, entry: &Entry, accounts: Vec<crate::plugins::PluginAccountInfo
             .and_then(|row| row.previous.as_ref())
             .map(|slot| slot.version.clone()),
         state: entry.state.clone(),
-        isolation: manifest.map(solen_plugin::Manifest::isolation),
+        isolation: manifest.map(|m| m.isolation_in(Some(plugins_root))),
         ops: manifest
             .map(|manifest| manifest.ops.clone())
             .unwrap_or_default(),

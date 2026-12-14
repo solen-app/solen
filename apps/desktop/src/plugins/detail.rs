@@ -11,8 +11,7 @@ use gpui_kit::{
     Styled as _, div, px,
 };
 use solen_app::plugin::{
-    ChannelSelectionError, HostPattern, IncompatReason, Isolation, Listing, Op, Release,
-    SettingKind,
+    ChannelSelectionError, HostPattern, IncompatReason, Listing, Op, Release, SettingKind,
 };
 use solen_app::{
     InstallFrom, PluginAccountInfo, PluginAccountState, PluginFlowPhase, PluginInfo, PluginSource,
@@ -289,7 +288,7 @@ impl PluginsView {
             .unwrap_or(&[]);
         let isolation = installed
             .and_then(|info| info.isolation)
-            .unwrap_or_else(|| Isolation::of(permissions));
+            .unwrap_or_else(|| self.tasks.read(cx).service().plugin_isolation(permissions));
         let updated_at = active_release
             .or(latest_channel_release)
             .map_or(0, |r| r.updated_at);

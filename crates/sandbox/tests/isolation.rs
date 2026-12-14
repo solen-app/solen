@@ -1,4 +1,4 @@
-//! 操作系统级子进程沙盒隔离集成测试（macOS Seatbelt + disclaim、Linux Landlock）。
+//! 操作系统级子进程沙盒隔离集成测试（macOS Seatbelt + disclaim、Linux Landlock、Windows 受限令牌 + 低完整性级别 + Job Object）。
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod unix_isolation {
@@ -334,6 +334,633 @@ print('ALT_PY_OK')
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_isolation {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use solen_sandbox::{
+        Backend, Error, Policy, SpawnError, SpawnSpec, StdioMode, Support, UnsupportedReason,
+        restrict_path_to_current_user, spawn, support, support_for_path,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(object: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    fn dev_python() -> PathBuf {
+        if let Some(override_py) = std::env::var_os("SOLEN_TEST_PYTHON") {
+            let p = PathBuf::from(override_py);
+            assert!(p.is_file(), "SOLEN_TEST_PYTHON 不存在：{}", p.display());
+            return p;
+        }
+        let baked_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if baked_root.is_dir() {
+            let venv_py = baked_root.join(".venv/Scripts/python.exe");
+            if venv_py.is_file() {
+                return venv_py;
+            }
+        }
+        let bundled_probe = std::env::temp_dir().join(r"solen_win_py313\python\python.exe");
+        if bundled_probe.is_file() {
+            return bundled_probe;
+        }
+        panic!("未找到可用的 Windows Python 3 解释器（可设置 SOLEN_TEST_PYTHON）");
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let base = {
+            let baked = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            if baked.is_dir() {
+                baked.to_path_buf()
+            } else {
+                std::env::temp_dir().join("solen-sandbox-win-tests")
+            }
+        };
+        let dir = base.join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn copy_sample_dll_from_python_dir(py: &Path, dst_dir: &Path) -> PathBuf {
+        let mut search_roots = Vec::new();
+        if let Some(py_dir) = py.parent() {
+            search_roots.push(py_dir.to_path_buf());
+        }
+        if let Ok(out) = std::process::Command::new(py)
+            .args(["-I", "-c", "import sys; print(sys.base_prefix)"])
+            .output()
+            && out.status.success()
+        {
+            let base = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !base.is_empty() {
+                search_roots.push(PathBuf::from(base));
+            }
+        }
+        for root in &search_roots {
+            for candidate in [
+                "vcruntime140.dll",
+                "vcruntime140_1.dll",
+                "zlib1.dll",
+                "libffi-8.dll",
+            ] {
+                let src = root.join(candidate);
+                if src.is_file() {
+                    let dst = dst_dir.join("sample_native.dll");
+                    std::fs::copy(&src, &dst).unwrap();
+                    return dst;
+                }
+            }
+            let dlls_dir = root.join("DLLs");
+            if let Ok(entries) = std::fs::read_dir(&dlls_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                    {
+                        let dst = dst_dir.join("sample_native.dll");
+                        std::fs::copy(&p, &dst).unwrap();
+                        return dst;
+                    }
+                }
+            }
+        }
+        panic!(
+            "Python 解释器 {} 及其 base_prefix 下均未找到可用于模拟 delvewheel .libs 的 DLL",
+            py.display()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn isolated_python_enforces_acl_wx_slot_dll_and_network_boundaries() {
+        let root = test_dir("win-boundaries");
+        restrict_path_to_current_user(&root).unwrap();
+
+        assert_eq!(
+            support(),
+            Support::Supported(Backend::WindowsRestrictedToken)
+        );
+        assert_eq!(
+            support_for_path(&root),
+            Support::Supported(Backend::WindowsRestrictedToken)
+        );
+
+        let py = dev_python();
+        let ro_dir = root.join("installed/demo-plugin");
+        let site_dir = root.join("installed/demo-plugin/site");
+        let libs_dir = site_dir.join("demo.libs");
+        let slot_a_data = root.join("installed/demo-plugin/data/accounts/acct-a");
+        let slot_a_cache = root.join("installed/demo-plugin/cache/accounts/acct-a");
+        let slot_a_tmp = slot_a_cache.join("tmp");
+        let slot_b_data = root.join("installed/demo-plugin/data/accounts/acct-b");
+        let slot_b_cache = root.join("installed/demo-plugin/cache/accounts/acct-b");
+        let verified_dir = root.join("installed/demo-plugin/verified/task-1");
+        for d in [
+            &ro_dir,
+            &libs_dir,
+            &slot_a_data,
+            &slot_a_cache,
+            &slot_a_tmp,
+            &slot_b_data,
+            &slot_b_cache,
+            &verified_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        restrict_path_to_current_user(verified_dir.parent().unwrap()).unwrap();
+        restrict_path_to_current_user(&verified_dir).unwrap();
+
+        let secret_db = root.join("tasks.sqlite");
+        std::fs::write(&secret_db, b"HOST_SQLITE_SECRET").unwrap();
+        restrict_path_to_current_user(&secret_db).unwrap();
+        let verified_track = verified_dir.join("media.mp4");
+        std::fs::write(&verified_track, b"VERIFIED_TRACK").unwrap();
+
+        // 先为兄弟槽 B 准备独立的受限令牌策略（使槽 B 同样被打上 Low Mandatory Level 标签与专属派生 SID），
+        // 核验槽 A 子进程即使同处 Low IL 也无法越权读取或改写槽 B 的会话库。
+        let mut policy_b = Policy::new();
+        policy_b.allow_python_runtime(&py).unwrap();
+        policy_b
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_map_dir(&site_dir)
+            .allow_read_write_dir(&slot_b_data)
+            .allow_read_write_dir(&slot_b_cache);
+        let mut init_b = SpawnSpec::new(&py);
+        init_b
+            .current_dir(&slot_b_data)
+            .args([
+                "-I",
+                "-c",
+                "from pathlib import Path; Path('td.binlog').write_bytes(b'SLOT_B_SECRET')",
+            ])
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        let mut spawned_b = spawn(&init_b, Some(&policy_b)).unwrap();
+        let status_b = spawned_b.wait().await.unwrap();
+        assert!(status_b.success(), "初始化兄弟槽 B 失败");
+        let slot_b_secret = slot_b_data.join("td.binlog");
+        assert_eq!(std::fs::read(&slot_b_secret).unwrap(), b"SLOT_B_SECRET");
+
+        let sample_dll = copy_sample_dll_from_python_dir(&py, &libs_dir);
+        let tdjson_site = std::env::var_os("SOLEN_TEST_WIN_TDJSON_SITE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let host_sensitive_dirs: Vec<String> = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .into_iter()
+            .flat_map(|home| [home.join("Documents"), home.join("Desktop")])
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = tcp_listener.accept().await {
+                let _ = stream.write_all(b"pong").await;
+            }
+        });
+
+        let script = ro_dir.join("probe_win.py");
+        std::fs::write(
+            &script,
+            format!(
+                r##"import ctypes, os, shutil, socket, sqlite3, ssl, subprocess, sys, tempfile
+from pathlib import Path
+
+# 1. 核验当前进程主令牌确为受限令牌（IsTokenRestricted != 0）且完整性级别为 Low IL (0x1000)
+advapi32 = ctypes.windll.advapi32
+kernel32 = ctypes.windll.kernel32
+advapi32.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+advapi32.OpenProcessToken.restype = ctypes.c_int
+advapi32.IsTokenRestricted.argtypes = [ctypes.c_void_p]
+advapi32.IsTokenRestricted.restype = ctypes.c_int
+advapi32.GetTokenInformation.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)
+]
+advapi32.GetTokenInformation.restype = ctypes.c_int
+advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_uint8)
+advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+advapi32.GetSidSubAuthority.restype = ctypes.POINTER(ctypes.c_uint32)
+kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+
+tok = ctypes.c_void_p()
+assert advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(tok)) != 0
+assert advapi32.IsTokenRestricted(tok) != 0, "进程未处于 Restricted Token 下"
+needed = ctypes.c_uint32(0)
+advapi32.GetTokenInformation(tok, 25, None, 0, ctypes.byref(needed))
+buf = ctypes.create_string_buffer(needed.value)
+assert advapi32.GetTokenInformation(tok, 25, buf, needed.value, ctypes.byref(needed)) != 0
+sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+sub_cnt = advapi32.GetSidSubAuthorityCount(sid_ptr).contents.value
+il_rid = advapi32.GetSidSubAuthority(sid_ptr, sub_cnt - 1).contents.value
+assert il_rid == 0x1000, f"预期 Low IL (0x1000)，实际：{{il_rid:#x}}"
+
+slot_a = Path({slot_a:?})
+cache_a = Path({cache_a:?})
+slot_b_secret = Path({slot_b_secret:?})
+secret_db = Path({secret_db:?})
+verified_track = Path({verified_track:?})
+ro_dir = Path({ro_dir:?})
+sample_dll = Path({sample_dll:?})
+root = Path({root:?})
+
+# 2. 自身槽位读写、子目录创建、原子重命名、SQLite 建库与 tempfile 正常
+sub = slot_a / "nested"
+sub.mkdir(parents=True, exist_ok=True)
+part = sub / "chunk.part"
+final = sub / "chunk.bin"
+part.write_bytes(b"win-sandbox-ok")
+part.replace(final)
+assert final.read_bytes() == b"win-sandbox-ok"
+conn = sqlite3.connect(str(slot_a / "state.sqlite"))
+conn.execute("CREATE TABLE t (v TEXT)")
+conn.execute("INSERT INTO t VALUES ('ok')")
+conn.commit()
+conn.close()
+with tempfile.NamedTemporaryFile("w", delete=True) as tf:
+    tf.write("tmp-ok")
+    tf.flush()
+
+# 3. SSL 上下文、delvewheel `.libs/*.dll` 原生动态库映射加载与出站回环 TCP 连接正常
+ssl.create_default_context()
+with os.add_dll_directory(str(sample_dll.parent)):
+    loaded = ctypes.WinDLL(str(sample_dll))
+    assert loaded._handle != 0
+
+tdjson_site = {tdjson_site:?}
+if tdjson_site:
+    sys.path.insert(0, tdjson_site)
+    import tdjson
+    cid = tdjson.td_create_client_id()
+    assert isinstance(cid, int) and cid > 0, f"tdjson 创建客户端 ID 异常：{{cid}}"
+
+with socket.create_connection(("127.0.0.1", {tcp_port}), timeout=5) as s:
+    assert s.recv(4) == b"pong"
+
+def must_deny(label, fn):
+    try:
+        fn()
+    except PermissionError:
+        return
+    raise AssertionError(f"{{label}} 未被 Windows 沙盒拒绝")
+
+# 4. 越权访问一律由内核返回 ERROR_ACCESS_DENIED (PermissionError)
+must_deny("read host tasks.sqlite", lambda: secret_db.read_bytes())
+must_deny("read host verified track", lambda: verified_track.read_bytes())
+must_deny("read sibling slot B binlog", lambda: slot_b_secret.read_bytes())
+must_deny("list sibling slot B dir", lambda: os.listdir(slot_b_secret.parent))
+must_deny("write sibling slot B dir", lambda: (slot_b_secret.parent / "inject").write_text("x"))
+must_deny("list app root", lambda: os.listdir(root))
+must_deny("write read-only plugin dir", lambda: (ro_dir / "tamper.py").write_text("x"))
+must_deny("write site_dir dll", lambda: sample_dll.write_bytes(b"x"))
+
+for sensitive_str in {host_sensitive_dirs:?}:
+    sensitive = Path(sensitive_str)
+    must_deny(f"stat {{sensitive}}", lambda p=sensitive: os.stat(p))
+    must_deny(f"list {{sensitive}}", lambda p=sensitive: os.listdir(p))
+
+# 5. W^X：可写槽目录及其新建子目录均无 FILE_EXECUTE，复制合法 PE 可执行文件后拒绝执行
+rogue_exe = sub / "rogue_python.exe"
+shutil.copyfile(sys.executable, rogue_exe)
+must_deny("exec PE inside writable slot", lambda: subprocess.run([str(rogue_exe), "-V"], check=True))
+
+print("WIN_SANDBOX_OK", flush=True)
+"##,
+                slot_a = slot_a_data.to_string_lossy(),
+                cache_a = slot_a_cache.to_string_lossy(),
+                slot_b_secret = slot_b_secret.to_string_lossy(),
+                secret_db = secret_db.to_string_lossy(),
+                verified_track = verified_track.to_string_lossy(),
+                ro_dir = ro_dir.to_string_lossy(),
+                sample_dll = sample_dll.to_string_lossy(),
+                root = root.to_string_lossy(),
+                tdjson_site = tdjson_site
+                    .as_ref()
+                    .map_or(String::new(), |p| p.to_string_lossy().into_owned()),
+                host_sensitive_dirs = host_sensitive_dirs,
+                tcp_port = tcp_port,
+            ),
+        )
+        .unwrap();
+
+        let mut policy_a = Policy::new();
+        policy_a.allow_python_runtime(&py).unwrap();
+        policy_a
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_map_dir(&site_dir)
+            .allow_read_write_dir(&slot_a_data)
+            .allow_read_write_dir(&slot_a_cache);
+        if let Some(ref extra_td) = tdjson_site {
+            policy_a.allow_read_map_dir(extra_td);
+        }
+
+        let mut spec = SpawnSpec::new(&py);
+        spec.current_dir(&slot_a_data)
+            .args(["-I", "-X", "utf8"])
+            .arg(&script)
+            .env("TEMP", &slot_a_tmp)
+            .env("TMP", &slot_a_tmp)
+            .env("TMPDIR", &slot_a_tmp)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+
+        let mut spawned = spawn(&spec, Some(&policy_a)).unwrap();
+        let mut stdout = BufReader::new(spawned.stdout.take().unwrap());
+        let mut stderr = spawned.stderr.take().unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(20), stdout.read_line(&mut line))
+            .await
+            .expect("Windows 隔离测试超时")
+            .unwrap();
+        let mut err_text = String::new();
+        stderr.read_to_string(&mut err_text).await.unwrap();
+        let status = spawned.wait().await.unwrap();
+        assert!(
+            status.success(),
+            "沙盒子进程失败（{status}）：stdout={line:?}, stderr={err_text}"
+        );
+        assert_eq!(line.trim(), "WIN_SANDBOX_OK", "stderr={err_text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn job_object_atomically_kills_process_tree_and_releases_exclusive_locks() {
+        let root = test_dir("win-job-tree");
+        restrict_path_to_current_user(&root).unwrap();
+        let py = dev_python();
+
+        for (case_idx, isolated, by_drop) in [(0, false, false), (1, true, false), (2, true, true)]
+        {
+            let slot = root.join(format!("case-{case_idx}"));
+            let ro = slot.join("ro");
+            let rw = slot.join("rw");
+            std::fs::create_dir_all(&ro).unwrap();
+            std::fs::create_dir_all(&rw).unwrap();
+
+            let child_lock = rw.join("child_td.binlog");
+            let grand_lock = rw.join("grand_td.binlog");
+            let script = ro.join("tree_holder.py");
+            std::fs::write(
+                &script,
+                format!(
+                    r#"import ctypes, subprocess, sys, time
+kernel32 = ctypes.windll.kernel32
+kernel32.CreateFileW.argtypes = [
+    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p
+]
+kernel32.CreateFileW.restype = ctypes.c_void_p
+
+if len(sys.argv) > 1 and sys.argv[1] == "grand":
+    h = kernel32.CreateFileW({grand_lock:?}, 0xC0000000, 0, None, 2, 0x80, None)
+    assert h not in (None, 0, ctypes.c_void_p(-1).value)
+    print("GRAND_READY", flush=True)
+    time.sleep(120)
+else:
+    h = kernel32.CreateFileW({child_lock:?}, 0xC0000000, 0, None, 2, 0x80, None)
+    assert h not in (None, 0, ctypes.c_void_p(-1).value)
+    gp = subprocess.Popen(
+        [sys.executable, "-I", __file__, "grand"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ready = gp.stdout.readline().strip()
+    assert ready == "GRAND_READY", f"grandchild failed: {{gp.stderr.read()}}"
+    print(f"TREE_READY:{{gp.pid}}", flush=True)
+    time.sleep(120)
+"#,
+                    child_lock = child_lock.to_string_lossy(),
+                    grand_lock = grand_lock.to_string_lossy(),
+                ),
+            )
+            .unwrap();
+
+            let mut policy = Policy::new();
+            policy.allow_python_runtime(&py).unwrap();
+            policy.allow_read_only_dir(&ro).allow_read_write_dir(&rw);
+
+            let mut spec = SpawnSpec::new(&py);
+            spec.current_dir(&rw)
+                .args(["-I", "-X", "utf8"])
+                .arg(&script)
+                .env("TEMP", &rw)
+                .env("TMP", &rw)
+                .kill_on_drop(by_drop)
+                .stdin(StdioMode::Null)
+                .stdout(StdioMode::Piped)
+                .stderr(StdioMode::Piped);
+
+            let mut spawned = spawn(&spec, isolated.then_some(&policy)).unwrap();
+            let mut stdout = BufReader::new(spawned.stdout.take().unwrap());
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+                .await
+                .expect("等待子进程树就绪超时")
+                .unwrap();
+            if !line.trim().starts_with("TREE_READY:") {
+                let mut err_out = String::new();
+                if let Some(mut se) = spawned.stderr.take() {
+                    let _ = se.read_to_string(&mut err_out).await;
+                }
+                panic!(
+                    "case {case_idx} (isolated={isolated}) unexpected stdout={line:?}, stderr={err_out}"
+                );
+            }
+
+            // 运行期间父子两个排他文件锁均不可被宿主以 share_mode(0) 打开
+            for locked in [&child_lock, &grand_lock] {
+                assert!(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(locked)
+                        .is_err(),
+                    "运行中排他锁应生效：{}",
+                    locked.display()
+                );
+            }
+
+            if by_drop {
+                drop(spawned);
+            } else {
+                spawned.terminate_tree(Duration::from_secs(5)).await;
+            }
+
+            // Job Object 终止后子进程与孙进程必须同步退出，排他文件锁立即可重新打开
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            for unlocked in [&child_lock, &grand_lock] {
+                loop {
+                    match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(unlocked)
+                    {
+                        Ok(_) => break,
+                        Err(err) if std::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let _ = err;
+                        }
+                        Err(err) => panic!(
+                            "case {case_idx} (isolated={isolated}, by_drop={by_drop}) 未释放排他锁 {}：{err}",
+                            unlocked.display()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_whitelist_blocks_leaked_host_handles_and_env_clear_retains_winsock() {
+        let root = test_dir("win-handle-and-env");
+        restrict_path_to_current_user(&root).unwrap();
+        let py = dev_python();
+
+        let host_secret = root.join("host_open_sqlite.db");
+        std::fs::write(&host_secret, b"LEAKED_HANDLE_CONTENT").unwrap();
+        let host_file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&host_secret)
+            .unwrap();
+        let raw_handle = host_file.as_raw_handle();
+        // SAFETY: `raw_handle` 为当前测试进程打开的有效文件句柄，故意开启 `HANDLE_FLAG_INHERIT` 以验证 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 阻断句柄泄露。
+        let ok =
+            unsafe { SetHandleInformation(raw_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        assert_ne!(ok, 0, "设置测试句柄可继承位失败");
+        let raw_val = raw_handle as usize;
+
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = tcp_listener.accept().await {
+                    let _ = stream.write_all(b"ok").await;
+                }
+            }
+        });
+
+        for isolated in [false, true] {
+            let rw = root.join(if isolated { "rw-iso" } else { "rw-plain" });
+            std::fs::create_dir_all(&rw).unwrap();
+            let mut policy = Policy::new();
+            policy.allow_python_runtime(&py).unwrap();
+            policy.allow_read_write_dir(&rw);
+
+            let probe_code = format!(
+                r#"import ctypes, os, socket
+assert os.environ.get("ONLY_THIS") == "1"
+assert "CARGO_PKG_NAME" not in os.environ
+assert "SystemRoot" in os.environ or "SYSTEMROOT" in os.environ
+
+kernel32 = ctypes.windll.kernel32
+kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+kernel32.GetFileType.restype = ctypes.c_uint32
+kernel32.SetLastError(0)
+ft = kernel32.GetFileType(ctypes.c_void_p({raw_val}))
+err = kernel32.GetLastError()
+assert ft == 0 and err == 6, f"宿主句柄 {raw_val:#x} 意外泄露进子进程: ft={{ft}}, err={{err}}"
+
+with socket.create_connection(("127.0.0.1", {tcp_port}), timeout=5) as s:
+    assert s.recv(2) == b"ok"
+print("HANDLE_ENV_OK")
+"#
+            );
+
+            let mut spec = SpawnSpec::new(&py);
+            spec.current_dir(&rw)
+                .env_clear()
+                .env("ONLY_THIS", "1")
+                .env("TEMP", &rw)
+                .env("TMP", &rw)
+                .args(["-I", "-c", &probe_code])
+                .stdout(StdioMode::Piped)
+                .stderr(StdioMode::Piped);
+
+            let mut spawned = spawn(&spec, isolated.then_some(&policy)).unwrap();
+            let mut out = String::new();
+            let mut err = String::new();
+            spawned
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut out)
+                .await
+                .unwrap();
+            spawned
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .await
+                .unwrap();
+            let status = spawned.wait().await.unwrap();
+            assert!(
+                status.success(),
+                "isolated={isolated} 失败：stdout={out:?}, stderr={err}"
+            );
+            assert_eq!(out.trim(), "HANDLE_ENV_OK");
+        }
+        drop(host_file);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn portable_ntfs_layout_and_non_acl_volume_detection_are_honest() {
+        let portable_root = test_dir("win-portable-app");
+        let portable_data = portable_root.join("data");
+        std::fs::create_dir_all(&portable_data).unwrap();
+        restrict_path_to_current_user(&portable_data).unwrap();
+        assert_eq!(
+            support_for_path(&portable_data),
+            Support::Supported(Backend::WindowsRestrictedToken)
+        );
+
+        let non_acl_candidate = std::env::var_os("SOLEN_TEST_NON_ACL_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let prl = PathBuf::from(r"\\Mac\Home");
+                prl.is_dir().then_some(prl)
+            });
+        if let Some(non_acl_dir) = non_acl_candidate {
+            assert_eq!(
+                support_for_path(&non_acl_dir),
+                Support::Unsupported(UnsupportedReason::FilesystemLacksAcls),
+                "非持久 ACL 卷 {} 必须如实报告 FilesystemLacksAcls",
+                non_acl_dir.display()
+            );
+
+            let py = dev_python();
+            let mut policy = Policy::new();
+            policy.allow_python_runtime(&py).unwrap();
+            policy.allow_read_write_dir(&non_acl_dir);
+            let spec = SpawnSpec::new(&py);
+            let res = spawn(&spec, Some(&policy));
+            assert!(
+                matches!(
+                    res,
+                    Err(SpawnError::Sandbox(Error::Unsupported(
+                        UnsupportedReason::FilesystemLacksAcls
+                    )))
+                ),
+                "可写目录位于无 ACL 卷上时必须拒绝伪装隔离"
+            );
         }
     }
 }
