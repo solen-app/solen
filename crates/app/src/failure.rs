@@ -121,6 +121,48 @@ impl Connection {
     }
 }
 
+/// 已定下的下载任务是否因下载地址过期、签名失效或上游返回网页而非目标文件/媒体而停在待换源恢复态（稿 R2）。
+/// 未定下的任务（[`crate::Kind::Pending`]）与直播录制不在此列；AES-128 解密填充/密钥长度错误或清单标签语法损坏等非网页
+/// `Malformed` 保留原始错误说明，不归入地址过期。
+pub fn is_expired_download(task: &crate::Task) -> bool {
+    let replaceable_kind = match &task.spec.kind {
+        crate::Kind::File(_) | crate::Kind::Web(_) => true,
+        crate::Kind::Hls(hls) => !hls.live,
+        crate::Kind::Pending(_) | crate::Kind::Torrent(_) | crate::Kind::Cloud(_) => false,
+    };
+    if !replaceable_kind || task.work_dir.is_none() {
+        return false;
+    }
+    match &task.status {
+        crate::Status::Failed(failure) => match failure.kind {
+            FailureKind::Status(401 | 403 | 410)
+            | FailureKind::NotExpected
+            | FailureKind::WebDenied => true,
+            FailureKind::Malformed => malformed_looks_like_expired_page(&failure.message),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn malformed_looks_like_expired_page(message: &str) -> bool {
+    if message.contains("不是 HLS 播放列表：第一行应为 #EXTM3U")
+        || message.contains("重定向失败：")
+        || message.contains("地址返回的是网页")
+    {
+        return true;
+    }
+    if message.contains("不是 TS 或可识别的打包音频") || message.contains("不是 fMP4")
+    {
+        let lower = message.to_ascii_lowercase();
+        return lower.contains("<!doctype")
+            || lower.contains("<html")
+            || lower.contains("<?xml")
+            || lower.contains("<error");
+    }
+    false
+}
+
 /// 探测的错误 `error` 说明地址可能是网页、值得在网页引擎里打开看看：取到的不是播放列表（没有 `#EXTM3U`：网页、视频
 /// 文件之类），或被拒（403、503：网站对不是浏览器发的请求常这样回，如人机验证、按请求特征拦截；也可能就是拒绝，如
 /// 防盗链的地址）。是哪一层（来源本身，还是主播放列表里的变体）的看错误里的地址。
@@ -327,9 +369,11 @@ impl FailureKind {
             HttpErrorKind::Certificate(_) => FailureKind::Certificate,
             // 重定向打转、次数过多多为登录状态不对（缺 Cookie），与取到登录页同类
             HttpErrorKind::Redirect(_) => FailureKind::Malformed,
-            HttpErrorKind::RangeIgnored(_)
-            | HttpErrorKind::RangeMismatch(_)
-            | HttpErrorKind::InvalidRequest(_) => FailureKind::Unrecoverable,
+            // 断点续传中途服务器忽略 Range 直接回了整个响应（常见于签名或登录失效后跳转到 200 登录页）
+            HttpErrorKind::RangeIgnored(_) => FailureKind::NotExpected,
+            HttpErrorKind::RangeMismatch(_) | HttpErrorKind::InvalidRequest(_) => {
+                FailureKind::Unrecoverable
+            }
         }
     }
 

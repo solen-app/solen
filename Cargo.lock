@@ -7497,6 +7497,7 @@ version = "0.6.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "futures-util",
  "getrandom 0.4.3",
  "hs-m3u8-core",
  "icu_locale_core",
@@ -7506,6 +7507,7 @@ dependencies = [
  "minisign-verify",
  "percent-encoding",
  "psl",
+ "reqwest",
  "rusqlite",
  "same-file",
  "serde",

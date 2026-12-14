@@ -20,13 +20,31 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let state = |text: &'static str| {
         if row.resuming {
             tr!("正在继续", "正在繼續", "Resuming")
+        } else if row.replacing_source {
+            tr!("正在核对", "正在核對", "Verifying")
         } else {
             text
         }
     };
     let share = kept.share.unwrap_or(0.);
+    let expired = solen_app::is_expired_download(&row.task);
     let mut notes = kept.note.map(Note::warn).into_iter().collect::<Vec<_>>();
     let (readout, mode, step, trouble) = match &row.task.status {
+        Status::Failed(_) if expired => (
+            Readout {
+                state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
+                tone: theme::warn(),
+                big: Big::Phrase(tr!("地址过期", "位址過期", "Link expired").to_owned()),
+                line: expired_kept_line(row, &line),
+            },
+            Mode::Failed {
+                progress: kept.share.filter(|share| *share > 0.),
+            },
+            Step::Stopped,
+            row.unconfirmed_source
+                .is_none()
+                .then(|| expired_trouble(row, around)),
+        ),
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
             (
@@ -75,18 +93,78 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             None,
         ),
     };
-    let mut cells = if row.task.status == Status::DiscardUnfinished {
+    let cells = if row.task.status == Status::DiscardUnfinished
+        || (expired && row.unconfirmed_source.is_some())
+    {
         Vec::new()
     } else {
-        kept.cells
+        let mut cells = kept.cells;
+        cells.push(stats::saved_to(row, around));
+        cells
     };
-    cells.push(stats::saved_to(row, around));
     Scene {
         stats: cells,
         notes,
         trouble,
         files: files::lines(row),
+        expired_recovery: expired,
         ..Scene::new(readout, mode, steps::halted(row, step))
+    }
+}
+
+/// 过期恢复态（稿 R2）盘内底行：明确告诉用户已下进度完整保留。
+fn expired_kept_line(row: &Row, fallback: &str) -> String {
+    if let Some(amount) = FileAmount::of(row).filter(|amount| amount.bytes > 0) {
+        let done = format::bytes(amount.bytes);
+        return match amount.total {
+            Some(total) => {
+                let total = format::bytes(total);
+                tr_format!(
+                    "已下 {done} / {total} · 都保留着",
+                    "已下 {done} / {total} · 都保留著",
+                    "Kept {done} / {total}"
+                )
+            }
+            None => tr_format!(
+                "已下 {done} · 都保留着",
+                "已下 {done} · 都保留著",
+                "Kept {done}"
+            ),
+        };
+    }
+    if let Some(amount) = Amount::of(row).filter(|amount| amount.done > 0) {
+        let done = format::bytes(amount.bytes);
+        return tr_format!(
+            "已下 {done} · 都保留着",
+            "已下 {done} · 都保留著",
+            "Kept {done}"
+        );
+    }
+    fallback.to_owned()
+}
+
+/// 过期恢复态（稿 R2）待换源时的标题与指引说明。
+fn expired_trouble(row: &Row, around: &Around<'_>) -> Trouble {
+    let advice = if row.task.spec.openable_source_page().is_some()
+        || around.replaceable_plugin.is_some()
+    {
+        tr!(
+            "从原来源重新获取，或粘贴新的下载链接 / curl 命令；核对是同一份内容后从已下载处接着下",
+            "從原來源重新取得，或貼上新的下載連結 / curl 指令；核對是同一份內容後從已下載處接著下",
+            "Refresh from the source or paste a new link or cURL command to verify and resume."
+        )
+    } else {
+        tr!(
+            "粘贴新的下载链接或 curl 命令；核对是同一个文件后从已下载处接着下",
+            "貼上新的下載連結或 curl 指令；核對是同一個檔案後從已下載處接著下",
+            "Paste a new download link or cURL command. Solen will verify and resume where it stopped."
+        )
+    };
+    Trouble {
+        reason: tr!("下载地址已过期", "下載位址已過期", "Download link expired"),
+        advice: advice.to_owned(),
+        cookies: false,
+        plugin: None,
     }
 }
 
@@ -414,26 +492,40 @@ mod tests {
         assert_eq!(scene(&paused, &around()).readout.line, "已下载 40 片");
     }
 
-    /// 继续后在准备阶段就失败：这次运行的进度是 0/0，读到任务目录后按目录里已有的写。
+    /// 继续后遇到 403 进入过期恢复态（稿 R2）：这次运行的进度是 0/0，读到任务目录后按目录里保留的内容写；
+    /// 非过期的普通失败（如 500）仍写原始状态码与分片读数。
     #[test]
     fn a_resume_that_fails_early_still_shows_the_work_dir() {
         let forbidden = Failure {
             kind: FailureKind::Status(403),
             message: "HTTP 状态 403".into(),
         };
-        let mut failed = row(Status::Failed(forbidden), false, Some(420));
-        failed.progress = Some(Progress::default());
-        failed.disk = Disk::Read(Some(saved(105, false)));
-        let seen = scene(&failed, &around());
+        let mut expired = row(Status::Failed(forbidden), false, Some(420));
+        expired.progress = Some(Progress::default());
+        expired.disk = Disk::Read(Some(saved(105, false)));
+        let seen = scene(&expired, &around());
+        assert!(seen.expired_recovery);
         assert_eq!(
             seen.mode,
             Mode::Failed {
                 progress: Some(0.25)
             }
         );
-        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "403"));
-        assert_eq!(seen.readout.line, "105 / 420 片 · 4.0 MB");
-        assert!(seen.trouble.unwrap().advice.contains("Referer"));
+        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "地址过期"));
+        assert_eq!(seen.readout.line, "已下 4.0 MB · 都保留着");
+        assert_eq!(seen.trouble.unwrap().reason, "下载地址已过期");
+
+        let server_err = Failure {
+            kind: FailureKind::Status(500),
+            message: "HTTP 状态 500".into(),
+        };
+        let mut failed = row(Status::Failed(server_err), false, Some(420));
+        failed.progress = Some(Progress::default());
+        failed.disk = Disk::Read(Some(saved(105, false)));
+        let seen_500 = scene(&failed, &around());
+        assert!(!seen_500.expired_recovery);
+        assert!(matches!(&seen_500.readout.big, Big::Phrase(text) if text == "500"));
+        assert_eq!(seen_500.readout.line, "105 / 420 片 · 4.0 MB");
     }
 
     /// 暂停的直播录制写已录的时长，不写百分比。

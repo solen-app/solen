@@ -39,6 +39,7 @@ pub enum Setting {
     Categories(CategoryRules),
     OnDuplicate(DuplicatePolicy),
     Checksum(ChecksumMode),
+    ClipboardMonitor(bool),
     Browser(BrowserSettings),
 }
 
@@ -103,6 +104,7 @@ impl Setting {
             Setting::Categories(rules) => store::set_categories(tx, rules),
             Setting::OnDuplicate(policy) => store::set_on_duplicate(tx, *policy),
             Setting::Checksum(mode) => store::set_checksum(tx, *mode),
+            Setting::ClipboardMonitor(enabled) => store::set_clipboard_monitor(tx, *enabled),
             Setting::Browser(browser) => store::set_browser_settings(tx, browser),
         }
     }
@@ -210,6 +212,7 @@ impl Shared {
                 | Setting::Categories(_)
                 | Setting::OnDuplicate(_)
                 | Setting::Checksum(_)
+                | Setting::ClipboardMonitor(_)
                 | Setting::Browser(_) => {}
             }
         }
@@ -354,6 +357,11 @@ impl Handle {
     /// 记下完成后校验模式。
     pub fn set_checksum(&self, mode: ChecksumMode) -> Result<(), Error> {
         self.configure(vec![Setting::Checksum(mode)])
+    }
+
+    /// 记下是否启用剪贴板监听。
+    pub fn set_clipboard_monitor(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::ClipboardMonitor(enabled)])
     }
 
     /// 记下浏览器扩展接管规则。

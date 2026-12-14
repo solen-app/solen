@@ -1370,7 +1370,7 @@ fn pages_open(rows: &[Row]) -> usize {
                 (&row.task.status, &row.preparation),
                 (Status::Preparing, Some(Stage::Working(Step::Page { .. })))
                     | (Status::Waiting(Ask::Page(_)), Some(_))
-                    | (Status::Failed(_), Some(Stage::Asking(_)))
+                    | (Status::Paused | Status::Failed(_), Some(Stage::Asking(_)))
             )
         })
         .count()
@@ -1779,6 +1779,10 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Opti
                 right: text(
                     if row.resuming {
                         tr!("正在继续", "正在繼續", "Resuming")
+                    } else if row.replacing_source {
+                        tr!("核对中", "核對中", "Verifying")
+                    } else if row.logging_in() {
+                        tr!("取址中", "取址中", "Refreshing")
                     } else {
                         tr!("已暂停", "已暫停", "Paused")
                     }
@@ -1787,18 +1791,36 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Opti
             }
         }
         Status::Failed(failure) => {
+            let expired = solen_app::is_expired_download(&row.task);
             let text = format::failure(failure.kind);
+            let reason = if expired {
+                tr!("地址过期", "位址過期", "Link expired").to_owned()
+            } else {
+                text.reason.to_owned()
+            };
             let kept = kept_amount(row).map(|amount| {
-                tr_format!("已下载 {amount}", "已下載 {amount}", "Downloaded {amount}")
+                if expired {
+                    tr_format!("已下 {amount}", "已下 {amount}", "Kept {amount}")
+                } else {
+                    tr_format!("已下载 {amount}", "已下載 {amount}", "Downloaded {amount}")
+                }
             });
             Look {
                 mark: Mark::Needs,
-                detail: join([Some(source), Some(text.reason.to_owned()), kept]),
+                detail: join([Some(source), Some(reason), kept]),
                 right: Right::Text {
                     main: if row.resuming {
                         tr!("正在继续", "正在繼續", "Resuming").to_owned()
+                    } else if row.replacing_source {
+                        tr!("核对中", "核對中", "Verifying").to_owned()
                     } else if row.logging_in() {
-                        tr!("登录中", "登入中", "Signing in").to_owned()
+                        if expired {
+                            tr!("取址中", "取址中", "Refreshing").to_owned()
+                        } else {
+                            tr!("登录中", "登入中", "Signing in").to_owned()
+                        }
+                    } else if expired {
+                        tr!("过期", "過期", "Expired").to_owned()
                     } else {
                         text.short
                     },
@@ -2374,8 +2396,20 @@ mod tests {
             0,
         );
         let seen = look(&forbidden, now, 0, (0, 2), None);
-        assert_eq!(seen.detail, "a.example · 服务器拒绝了请求");
-        assert!(matches!(seen.right, Right::Text { main, .. } if main == "403"));
+        assert_eq!(seen.detail, "a.example · 地址过期");
+        assert!(matches!(seen.right, Right::Text { main, .. } if main == "过期"));
+
+        let server_error = row(
+            4,
+            Status::Failed(Failure {
+                kind: FailureKind::Status(500),
+                message: "HTTP 500".into(),
+            }),
+            0,
+        );
+        let seen_500 = look(&server_error, now, 0, (0, 2), None);
+        assert_eq!(seen_500.detail, "a.example · 服务器没有正常回应");
+        assert!(matches!(seen_500.right, Right::Text { main, .. } if main == "500"));
     }
 
     /// 批次在后台进行时，需要处理的子任务同时浮出到「等你处理」；其余项都完成后只剩失败项时，批次行整体移入「等你处理」且不再重复单独列出子任务。

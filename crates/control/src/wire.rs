@@ -22,8 +22,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项，与此刻能做的。
-pub fn snapshot(snapshot: &Snapshot) -> Value {
+/// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项、换源状态与此刻能做的。
+pub fn snapshot(snapshot: &Snapshot, lang: solen_app::Language) -> Value {
     let mut value = task(&snapshot.task);
     value["stage"] = snapshot.stage.as_ref().map_or(Value::Null, stage);
     value["actions"] = snapshot
@@ -32,7 +32,48 @@ pub fn snapshot(snapshot: &Snapshot) -> Value {
         .iter()
         .filter_map(|action| action_code(*action))
         .collect();
+    value["unconfirmedSource"] = snapshot
+        .unconfirmed_source
+        .as_ref()
+        .map_or(Value::Null, |u| unconfirmed_source(u, lang));
+    value["replaceablePlugin"] =
+        snapshot
+            .replaceable_plugin
+            .as_ref()
+            .map_or(Value::Null, |(id, name, name_i18n)| {
+                json!({
+                    "id": id,
+                    "name": name,
+                    "name_i18n": name_i18n,
+                })
+            });
     value
+}
+
+pub fn unconfirmed_source(
+    unconfirmed: &solen_app::UnconfirmedSource,
+    lang: solen_app::Language,
+) -> Value {
+    json!({
+        "reasons": unconfirmed
+            .reasons
+            .iter()
+            .map(|r| json!({ "code": r.code(), "text": r.text(lang) }))
+            .collect::<Vec<_>>(),
+        "downloadedBytes": unconfirmed.downloaded_bytes,
+        "suggestedSaveAs": unconfirmed.suggested_save_as,
+    })
+}
+
+pub fn replace_outcome(outcome: &solen_app::ReplaceOutcome, lang: solen_app::Language) -> Value {
+    match outcome {
+        solen_app::ReplaceOutcome::Resumed(_) => json!({ "outcome": "resumed" }),
+        solen_app::ReplaceOutcome::OpeningPage => json!({ "outcome": "opening-page" }),
+        solen_app::ReplaceOutcome::Unconfirmed(u) => json!({
+            "outcome": "unconfirmed",
+            "unconfirmedSource": unconfirmed_source(u, lang),
+        }),
+    }
 }
 
 /// 经协议能做的操作；只在界面里有意义的为 None。
@@ -80,6 +121,7 @@ pub fn task(task: &Task) -> Value {
         "headers": task.spec.headers,
         "sourcePage": task.spec.openable_source_page().map(|url| url.as_str()),
         "sourceBrowser": task.spec.source_browser.map(solen_app::BrowserKind::code),
+        "expired": solen_app::is_expired_download(task),
         "status": status(&task.status),
         "outputs": task.spec.outputs(),
         "createdAt": task.created_at,
@@ -474,6 +516,7 @@ pub fn settings(settings: &Settings) -> Value {
             .collect::<serde_json::Map<String, Value>>(),
         "onDuplicate": settings.on_duplicate.code(),
         "checksum": settings.checksum.code(),
+        "clipboardMonitor": settings.clipboard_monitor,
         "browser": json!({
             "autoTakeover": settings.browser.auto_takeover,
             "minSizeBytes": settings.browser.min_size_bytes,
@@ -588,7 +631,7 @@ pub enum Notice {
     Nothing,
 }
 
-pub fn event(event: &Event) -> Notice {
+pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
     let plain = |task: Option<TaskId>, method, params| Notice::Plain {
         task,
         method,
@@ -708,6 +751,17 @@ pub fn event(event: &Event) -> Notice {
             json!({ "batch": self::batch(batch) }),
         ),
         Event::BatchRemoved { id } => plain(None, "batch.removed", json!({ "id": id.0 })),
+        Event::SourceReplaced { id } => {
+            plain(Some(*id), "task.sourceReplaced", json!({ "id": id.0 }))
+        }
+        Event::SourceUnconfirmed { id, unconfirmed } => plain(
+            Some(*id),
+            "task.sourceUnconfirmed",
+            json!({
+                "id": id.0,
+                "unconfirmedSource": unconfirmed.as_ref().map(|u| unconfirmed_source(u, lang)),
+            }),
+        ),
     }
 }
 

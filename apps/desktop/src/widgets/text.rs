@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    ClipboardItem, Div, ElementId, FontFallbacks, FontFeatures, Hsla, InteractiveElement as _,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, div, px,
+    Div, ElementId, FontFallbacks, FontFeatures, Hsla, InteractiveElement as _, ParentElement as _,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled, div, px,
 };
 
 use super::{MONO, TEXT_LINE};
@@ -62,7 +62,7 @@ pub fn copy_link(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
         .text_color(theme::ink_3())
         .cursor_pointer()
         .hover(|s| s.text_color(theme::ink()))
-        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+        .on_click(move |_, _, cx| crate::clipboard::write_text(text.clone(), cx))
         .child(tr!("复制", "複製", "Copy"))
 }
 

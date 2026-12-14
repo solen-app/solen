@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 20] = [
+const MIGRATIONS: [Migration; 21] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -51,7 +51,17 @@ const MIGRATIONS: [Migration; 20] = [
     add_browser_extension_support,
     crate::batch_store::migrate_v19,
     rebuild_with_plugin_accounts,
+    add_clipboard_monitor,
 ];
+
+/// 第 21 版：设置新增剪贴板监听显式开关（默认关闭 0）。
+fn add_clipboard_monitor(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE settings ADD COLUMN clipboard_monitor INTEGER NOT NULL DEFAULT 0
+            CHECK (clipboard_monitor IN (0, 1));",
+    )?;
+    Ok(())
+}
 
 /// 第 18 版：设置新增浏览器扩展接管规则（JSON 对象或 NULL 表示默认规则），任务新增来源浏览器标记。
 fn add_browser_extension_support(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -2756,6 +2766,64 @@ pub fn set_headers(
     Ok(())
 }
 
+/// 换掉文件任务的下载地址、请求头与期望文件元数据；没有这个文件任务时报 [`Error::NotFound`]。
+pub fn replace_file_source(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    url: &Url,
+    headers: &[(String, String)],
+    expected: &Expected,
+) -> Result<(), Error> {
+    let length = expected
+        .length
+        .map(|len| i64::try_from(len).map_err(|_| Error::InvalidInput("文件长度超出范围".into())))
+        .transpose()?;
+    if tx.execute(
+        "UPDATE task
+         SET url = ?2,
+             headers = ?3,
+             file_length = ?4,
+             file_accepts_ranges = ?5,
+             file_etag = ?6,
+             file_last_modified = ?7,
+             file_content_type = ?8,
+             file_etag_origin = ?9
+         WHERE id = ?1 AND kind = 'file'",
+        params![
+            id.0,
+            url.as_str(),
+            to_json(&headers),
+            length,
+            expected.accepts_ranges,
+            expected.etag,
+            expected.last_modified,
+            expected.content_type,
+            expected.etag_origin,
+        ],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
+/// 换掉流媒体或网页视频任务的下载地址与请求头；没有这个任务时报 [`Error::NotFound`]。
+pub fn replace_media_source(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    url: &Url,
+    headers: &[(String, String)],
+) -> Result<(), Error> {
+    if tx.execute(
+        "UPDATE task SET url = ?2, headers = ?3 WHERE id = ?1 AND kind IN ('hls', 'web')",
+        params![id.0, url.as_str(), to_json(&headers)],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
 /// 记下 HLS 点播的总片数；没有这个 HLS 任务时报 [`Error::NotFound`]。
 pub fn set_total(tx: &Transaction<'_>, id: TaskId, total: usize) -> Result<(), Error> {
     let total = i64::try_from(total).expect("分片数远小于 i64 的上限");
@@ -4037,12 +4105,14 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         checksum: String,
         max_height: Option<u32>,
         browser_settings: Option<String>,
+        clipboard_monitor: bool,
     }
     let row = tx.query_row(
         "SELECT folder, proxy, theme, seed, seed_ratio_percent, seed_minutes, upload_limit, check_updates,
                 torrent_proxy, torrent_port, dht_bootstrap_nodes, web_preference, confirm_before_start,
                 web_pages, control_enabled, control_port, language, max_concurrent, download_limit,
-                categorize, categories, on_duplicate, checksum, max_height, browser_settings
+                categorize, categories, on_duplicate, checksum, max_height, browser_settings,
+                clipboard_monitor
          FROM settings WHERE id = 1",
         [],
         |row| {
@@ -4072,6 +4142,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
                 checksum: row.get(22)?,
                 max_height: row.get(23)?,
                 browser_settings: row.get(24)?,
+                clipboard_monitor: row.get(25)?,
             })
         },
     )?;
@@ -4101,6 +4172,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
         checksum,
         max_height,
         browser_settings,
+        clipboard_monitor,
     } = row;
     let torrent_port = torrent_port.filter(|port| Settings::TORRENT_PORT.contains(port));
     let dht_bootstrap_nodes = match dht_bootstrap_nodes {
@@ -4193,6 +4265,7 @@ pub fn settings(tx: &Transaction<'_>) -> Result<Settings, Error> {
             .ok_or_else(|| Error::Corrupt("设置里的重名策略".to_owned()))?,
         checksum: ChecksumMode::parse(&checksum)
             .ok_or_else(|| Error::Corrupt("设置里的完成后校验".to_owned()))?,
+        clipboard_monitor,
         browser: match browser_settings {
             None => BrowserSettings::default(),
             Some(text) => serde_json::from_str::<BrowserSettings>(&text)
@@ -4259,6 +4332,15 @@ pub fn set_checksum(tx: &Transaction<'_>, mode: ChecksumMode) -> Result<(), Erro
     tx.execute(
         "UPDATE settings SET checksum = ?1 WHERE id = 1",
         [mode.code()],
+    )?;
+    Ok(())
+}
+
+/// 记下是否监听系统剪贴板。
+pub fn set_clipboard_monitor(tx: &Transaction<'_>, enabled: bool) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE settings SET clipboard_monitor = ?1 WHERE id = 1",
+        params![enabled],
     )?;
     Ok(())
 }
@@ -7003,6 +7085,81 @@ mod tests {
         // 卸载插件级联删除其全部 plugin_account
         delete_plugin(&tx, "tg-demo").unwrap();
         assert!(plugin_accounts(&tx, "tg-demo").unwrap().is_empty());
+
+        drop(tx);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v21_migrates_v20_with_clipboard_monitor_default_false_and_replaces_sources() {
+        let dir = scratch("v21");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..20] {
+                migration(&tx).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 20).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        assert!(!settings(&tx).unwrap().clipboard_monitor);
+        set_clipboard_monitor(&tx, true).unwrap();
+        assert!(settings(&tx).unwrap().clipboard_monitor);
+        set_clipboard_monitor(&tx, false).unwrap();
+        assert!(!settings(&tx).unwrap().clipboard_monitor);
+        assert!(
+            tx.execute("UPDATE settings SET clipboard_monitor = 2", [])
+                .is_err()
+        );
+
+        let file_task = TaskSpec {
+            title: "pack.zip".to_owned(),
+            url: Url::parse("https://cdn1.example/pack.zip?sig=old").unwrap(),
+            headers: vec![("Referer".to_owned(), "https://example/dl".to_owned())],
+            source_page: Some(Url::parse("https://example/dl").unwrap()),
+            source_browser: None,
+            kind: Kind::File(FileSpec {
+                path: m("pack.zip"),
+                expected: Expected {
+                    length: Some(1024),
+                    accepts_ranges: true,
+                    etag: Some("\"v1\"".to_owned()),
+                    etag_origin: Some("https://cdn1.example".to_owned()),
+                    last_modified: None,
+                    content_type: Some("application/zip".to_owned()),
+                },
+                chunk_size: None,
+            }),
+        };
+        let fid = insert(&tx, &file_task, Some(&m("pack.zip.hsdl")), None, 100).unwrap();
+        let new_url = Url::parse("https://cdn2.example/pack.zip?sig=new").unwrap();
+        let new_headers = vec![("Cookie".to_owned(), "sid=fresh".to_owned())];
+        let new_expected = Expected {
+            length: Some(1024),
+            accepts_ranges: true,
+            etag: Some("\"v1\"".to_owned()),
+            etag_origin: Some("https://cdn2.example".to_owned()),
+            last_modified: Some("Wed, 01 Apr 2026 00:00:00 GMT".to_owned()),
+            content_type: Some("application/zip".to_owned()),
+        };
+        replace_file_source(&tx, fid, &new_url, &new_headers, &new_expected).unwrap();
+        let loaded_file = get(&tx, fid).unwrap().unwrap();
+        assert_eq!(loaded_file.spec.url, new_url);
+        assert_eq!(loaded_file.spec.headers, new_headers);
+        assert_eq!(loaded_file.spec.file().unwrap().expected, new_expected);
+
+        let hls_task = spec(OutputSpec::Mp4(m("stream.mp4")));
+        let hid = insert(&tx, &hls_task, Some(&m("stream.hsdl")), None, 101).unwrap();
+        let new_hls_url = Url::parse("https://cdn2.example/master.m3u8?sig=new").unwrap();
+        replace_media_source(&tx, hid, &new_hls_url, &new_headers).unwrap();
+        let loaded_hls = get(&tx, hid).unwrap().unwrap();
+        assert_eq!(loaded_hls.spec.url, new_hls_url);
+        assert_eq!(loaded_hls.spec.headers, new_headers);
 
         drop(tx);
         drop(store);

@@ -163,6 +163,9 @@ impl Tab {
                 }
                 Engine::Popup(url) => self.blocked = url.map(Blocked::Popup),
                 Engine::Download(url) => {
+                    if let Some(ref download_url) = url {
+                        self.reports.send(PageEvent::Download(download_url.clone()));
+                    }
                     // 还没显示任何页面：打开的地址本身就是要下载的文件
                     if self.top.is_none() {
                         let decided = self.judge.download();

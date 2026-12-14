@@ -44,6 +44,21 @@ pub enum Act {
     },
     /// 重名询问：用输入框里的新文件名保存
     DuplicateRename,
+    /// 过期恢复：从来源页重新取址
+    ReplaceFromSourcePage {
+        primary: bool,
+    },
+    /// 过期恢复：交给认领插件重新解析
+    ReplaceViaPlugin {
+        name: String,
+        primary: bool,
+    },
+    /// 过期恢复：核对换源输入框中的新链接或 cURL 命令
+    ReplaceSubmitInput,
+    /// 过期恢复核对未通过：另存为新文件重新下载（警告样式，保留原任务已下部分）
+    ReplaceRedownload,
+    /// 过期恢复核对未通过：清除未确认记录，换一个地址重试
+    ReplaceTryAnother,
 }
 
 /// 一个操作画得多重。
@@ -111,6 +126,49 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
     acts
 }
 
+/// 过期恢复态（稿 R2）的操作排布：
+/// - 存在未确认差异时：`[放弃任务, 换一个地址, 重新下载 · 另存]`；
+/// - 待换源时保留直接「重试」（及有来源页时的系统浏览器「打开来源页」）在操作栏左侧次要/更多槽位，
+///   右侧按实际具备的来源依次展示：① 有 `source_page` 时「从来源页重新取址」为主操作；
+///   ② 有认领插件时展示「交给〈插件名〉重新解析」（与 ① 并列时为次操作，单独存在时为主操作）；
+///   ③ 两者皆无时以提交换源输入框的「核对并继续」为主操作。
+pub(super) fn expired_acts(row: &Row, replaceable_plugin: Option<&str>) -> Vec<Act> {
+    let mut acts = vec![DISCARD];
+    if row.unconfirmed_source.is_some() {
+        acts.push(Act::ReplaceTryAnother);
+        acts.push(Act::ReplaceRedownload);
+        return acts;
+    }
+    let has_source_page = row.task.spec.openable_source_page().is_some();
+    if has_source_page {
+        acts.push(Act::More(vec![Action::Resume, Action::OpenSourcePage]));
+    } else {
+        acts.push(Act::Do(Action::Resume, Rank::Minor));
+    }
+    match (has_source_page, replaceable_plugin) {
+        (true, Some(name)) => {
+            acts.push(Act::ReplaceViaPlugin {
+                name: name.to_owned(),
+                primary: false,
+            });
+            acts.push(Act::ReplaceFromSourcePage { primary: true });
+        }
+        (true, None) => {
+            acts.push(Act::ReplaceFromSourcePage { primary: true });
+        }
+        (false, Some(name)) => {
+            acts.push(Act::ReplaceViaPlugin {
+                name: name.to_owned(),
+                primary: true,
+            });
+        }
+        (false, None) => {
+            acts.push(Act::ReplaceSubmitInput);
+        }
+    }
+    acts
+}
+
 #[cfg(test)]
 mod tests {
     use solen_app::{Failure, FailureKind};
@@ -157,6 +215,42 @@ mod tests {
         assert_eq!(
             planned(&done, false),
             [Act::Do(Action::Forget, Rank::Primary)]
+        );
+    }
+
+    #[test]
+    fn expired_acts_preserve_retry_and_open_source_page_alongside_replace_entries() {
+        let mut expired = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Status(403),
+                message: "HTTP 状态 403".into(),
+            }),
+            false,
+            Some(10),
+        );
+        // 无来源页、无插件：保留低调「重试」与主操作「核对并继续」
+        assert_eq!(
+            expired_acts(&expired, None),
+            [
+                DISCARD,
+                Act::Do(Action::Resume, Rank::Minor),
+                Act::ReplaceSubmitInput,
+            ]
+        );
+        // 有来源页与认领插件：「更多」收纳「重试 + 系统浏览器打开来源页」，右侧并列插件重解析与来源页重取址
+        expired.task.spec.source_page =
+            Some(hs_m3u8_core::Url::parse("https://portal.example/dl").unwrap());
+        assert_eq!(
+            expired_acts(&expired, Some("示例插件")),
+            [
+                DISCARD,
+                Act::More(vec![Action::Resume, Action::OpenSourcePage]),
+                Act::ReplaceViaPlugin {
+                    name: "示例插件".into(),
+                    primary: false,
+                },
+                Act::ReplaceFromSourcePage { primary: true },
+            ]
         );
     }
 }

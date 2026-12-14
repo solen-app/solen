@@ -1228,8 +1228,11 @@ fn github_releases_like_plugin_browse_inheritance_trackless_assets_verified_toct
                         let rel = release.clone();
                         async move {
                             if should_hold {
-                                ent.notify_waiters();
-                                rel.notified().await;
+                                let released = rel.notified();
+                                tokio::pin!(released);
+                                released.as_mut().enable();
+                                ent.notify_one();
+                                released.await;
                             }
                             ([("content-type", "application/octet-stream")], b)
                         }

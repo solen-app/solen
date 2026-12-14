@@ -75,6 +75,17 @@ pub enum ChecksumMatch {
     Invalid,
 }
 
+/// 计算字节切片的小写十六进制 SHA-256 摘要。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// 从用户粘贴或元数据中提取纯小写十六进制哈希串（允许带 `sha256:` / `md5:` 前缀或 `sha256sum` 附带的文件名）。
 pub fn parse_expected(input: &str) -> Option<(ChecksumAlgorithm, String)> {
     let trimmed = input.trim();

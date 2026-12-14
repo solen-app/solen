@@ -9,6 +9,7 @@
 #[macro_use]
 mod i18n;
 mod backdrop;
+mod clipboard;
 mod clock;
 mod control;
 mod disk_access;

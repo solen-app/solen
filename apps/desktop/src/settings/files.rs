@@ -21,11 +21,13 @@ pub(super) struct FileSettings {
     pub categories: CategoryRules,
     pub on_duplicate: DuplicatePolicy,
     pub checksum: ChecksumMode,
+    pub clipboard_monitor: bool,
     /// 正在编辑扩展名的类型与输入框
     editing_ext: Option<(Category, Entity<InputState>, Subscription)>,
     pub categorize_error: Option<String>,
     pub duplicate_error: Option<String>,
     pub checksum_error: Option<String>,
+    pub clipboard_error: Option<String>,
 }
 
 impl FileSettings {
@@ -35,10 +37,12 @@ impl FileSettings {
             categories: settings.categories.clone(),
             on_duplicate: settings.on_duplicate,
             checksum: settings.checksum,
+            clipboard_monitor: settings.clipboard_monitor,
             editing_ext: None,
             categorize_error: None,
             duplicate_error: None,
             checksum_error: None,
+            clipboard_error: None,
         }
     }
 
@@ -47,6 +51,7 @@ impl FileSettings {
         self.categories = settings.categories.clone();
         self.on_duplicate = settings.on_duplicate;
         self.checksum = settings.checksum;
+        self.clipboard_monitor = settings.clipboard_monitor;
     }
 }
 
@@ -208,6 +213,20 @@ impl SettingsView {
                 self.files.checksum_error = None;
             }
             Err(error) => self.files.checksum_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn set_clipboard_monitor(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.set_clipboard_monitor(enabled, cx))
+        {
+            Ok(()) => {
+                self.files.clipboard_monitor = enabled;
+                self.files.clipboard_error = None;
+            }
+            Err(error) => self.files.clipboard_error = Some(error),
         }
         cx.notify();
     }
@@ -483,6 +502,38 @@ impl SettingsView {
                 .gap(px(12.))
                 .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
                 .children(self.files.checksum_error.clone().map(widgets::error_text)),
+        )
+    }
+
+    /// 「监听剪贴板」一行（稿 E1）。
+    pub(super) fn render_clipboard_monitor(&self, cx: &mut Context<Self>) -> Div {
+        let on = self.files.clipboard_monitor;
+        let chips = [
+            ("clip-off", tr!("关闭", "關閉", "Off"), false),
+            ("clip-on", tr!("开启", "開啟", "On"), true),
+        ]
+        .map(|(id, label, value)| {
+            widgets::chip(
+                id,
+                label,
+                on == value,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| this.set_clipboard_monitor(value, cx)),
+            )
+        });
+        row(
+            tr!("监听剪贴板", "監聽剪貼簿", "Monitor clipboard"),
+            Some(tr!(
+                "自动识别新复制的下载链接、磁力或 curl 命令并新建任务",
+                "自動識別新複製的下載連結、磁力或 curl 指令並新建任務",
+                "Automatically add newly copied download links, magnets, or cURL commands"
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(div().flex().flex_wrap().gap(px(8.)).children(chips))
+                .children(self.files.clipboard_error.clone().map(widgets::error_text)),
         )
     }
 }

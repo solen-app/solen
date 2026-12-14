@@ -33,6 +33,7 @@ mod pages;
 mod plugin_accounts;
 mod plugins;
 mod prepare;
+mod replace;
 mod resolve;
 mod settings;
 mod speed;
@@ -47,6 +48,7 @@ pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
     Answer, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step, StreamOption,
 };
+pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
 pub use settings::Setting;
 pub use web_task::WebProgress;
@@ -209,6 +211,13 @@ pub enum Event {
     BatchChanged { batch: Box<crate::Batch> },
     /// 批次已被放弃或所有关联子任务已全部移除
     BatchRemoved { id: crate::BatchId },
+    /// 过期恢复任务已通过身份核对并切换为新来源
+    SourceReplaced { id: TaskId },
+    /// 过期恢复任务换源核对未通过（`Some`）或未确认状态已清除（`None`）
+    SourceUnconfirmed {
+        id: TaskId,
+        unconfirmed: Option<UnconfirmedSource>,
+    },
 }
 
 /// 一个任务此刻的样子（[`Handle::snapshot`]）。
@@ -219,6 +228,10 @@ pub struct Snapshot {
     pub stage: Option<Stage>,
     /// 同 [`Handle::actions`]
     pub plan: crate::Plan,
+    /// 最近一次换源身份核对未通过的详情（仅存内存）
+    pub unconfirmed_source: Option<UnconfirmedSource>,
+    /// 可用于「交给〈插件名〉重新解析」的已装启用插件：`(插件编号, 显示名, 多语言显示名)`
+    pub replaceable_plugin: Option<(String, String, solen_plugin::Translations)>,
 }
 
 /// 事件的接收端，在任何执行器上都可等待。
@@ -348,7 +361,10 @@ struct Running {
 #[derive(Clone)]
 enum Control {
     Hls(JobControl),
-    File(JobControl<FileProgress>),
+    File {
+        cancel: CancellationToken,
+        speed_limit: watch::Sender<Option<NonZeroU64>>,
+    },
     /// 取消即暂停；附带单任务限速通道
     Torrent {
         cancel: CancellationToken,
@@ -373,8 +389,8 @@ impl Control {
     fn cancel(&self) {
         match self {
             Control::Hls(control) => control.cancel(),
-            Control::File(control) => control.cancel(),
-            Control::Torrent { cancel, .. }
+            Control::File { cancel, .. }
+            | Control::Torrent { cancel, .. }
             | Control::Cloud { cancel, .. }
             | Control::Web { cancel, .. }
             | Control::Prepare(cancel) => {
@@ -387,7 +403,7 @@ impl Control {
     fn stop(&self) {
         match self {
             Control::Hls(control) => control.stop(),
-            Control::File(_)
+            Control::File { .. }
             | Control::Torrent { .. }
             | Control::Cloud { .. }
             | Control::Web { .. }
@@ -399,8 +415,8 @@ impl Control {
     fn set_speed_limit(&self, limit: Option<NonZeroU64>) {
         match self {
             Control::Hls(control) => control.set_speed_limit(limit),
-            Control::File(control) => control.set_speed_limit(limit),
-            Control::Torrent { speed_limit, .. }
+            Control::File { speed_limit, .. }
+            | Control::Torrent { speed_limit, .. }
             | Control::Cloud { speed_limit, .. }
             | Control::Web { speed_limit, .. } => {
                 speed_limit.send_replace(limit);
@@ -412,7 +428,7 @@ impl Control {
     fn is_core_download(&self) -> bool {
         matches!(
             self,
-            Control::Hls(_) | Control::File(_) | Control::Cloud { .. }
+            Control::Hls(_) | Control::File { .. } | Control::Cloud { .. }
         )
     }
 }
@@ -420,13 +436,20 @@ impl Control {
 /// 备好了、还没开始跑的一次运行：登记时（[`Shared::track`]）才跑，它发的事件都在任务开始的 [`Event::Changed`] 之后。
 type Work<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// 备好了的任务：各种任务的结果与进度不同。HLS 与文件的已在核心里跑，进度从登记时起转发；别的登记时才跑。
+/// 备好了的任务：各种任务的结果与进度不同。HLS 已在核心里跑，进度从登记时起转发；文件（含防 HTML 伪装预检）与别的登记时才跑。
 enum Launched {
     Hls(Job),
-    File(Job<FileOutput, FileProgress>),
+    File(FileRun),
     Torrent(TorrentRun),
     Cloud(cloud::CloudRun),
     Web(web_task::WebRun),
+}
+
+/// 备好了的文件任务（预检通过后启动核心文件引擎）。
+struct FileRun {
+    cancel: CancellationToken,
+    speed_limit: watch::Sender<Option<NonZeroU64>>,
+    work: Work<Result<FileOutput, hs_m3u8_core::Error>>,
 }
 
 /// 备好了的 BT 任务。
@@ -440,7 +463,7 @@ impl Launched {
     fn cancel(&self) {
         match self {
             Launched::Hls(job) => job.control().cancel(),
-            Launched::File(job) => job.control().cancel(),
+            Launched::File(run) => run.cancel.cancel(),
             Launched::Torrent(run) => run.cancel.cancel(),
             Launched::Cloud(run) => run.cancel.cancel(),
             Launched::Web(run) => run.cancel.cancel(),
@@ -606,6 +629,12 @@ struct Shared {
     prepare_permits: Arc<tokio::sync::Semaphore>,
     /// 由选流页（`Answer::OpenPage`）主动进入内置网页浏览找流的任务，空闲让位或暂停后继续时保持 `Entry::Page`
     browsing_pages: Mutex<HashSet<TaskId>>,
+    /// 换源身份核对未通过时的待决定记录（仅存内存）
+    unconfirmed_sources: Mutex<HashMap<TaskId, replace::UnconfirmedRecord>>,
+    /// 「重新下载 · 另存」新建任务时强制启用自动编号避让的标记集合
+    force_auto_number: Mutex<HashSet<TaskId>>,
+    /// 「重新下载 · 另存」新建任务时继承原任务主文件名/标题、输出容器与纯音频偏好的预设表
+    redownload_presets: Mutex<HashMap<TaskId, replace::RedownloadPreset>>,
 }
 
 /// 一个在做种的任务的控制。
@@ -764,6 +793,9 @@ impl Service {
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             browsing_pages: Mutex::new(HashSet::new()),
+            unconfirmed_sources: Mutex::new(HashMap::new()),
+            force_auto_number: Mutex::new(HashSet::new()),
+            redownload_presets: Mutex::new(HashMap::new()),
         });
         let service = Service {
             handle: Handle { shared },
@@ -888,6 +920,9 @@ impl Service {
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
         lock(&self.shared.ephemeral_filenames).clear();
+        lock(&self.shared.unconfirmed_sources).clear();
+        lock(&self.shared.force_auto_number).clear();
+        lock(&self.shared.redownload_presets).clear();
         let saved = match self.shared.bt.close() {
             Ok(Some(state)) => self
                 .shared
@@ -1133,6 +1168,8 @@ impl Handle {
             .map(|task| Snapshot {
                 stage: self.shared.stage_of(task.id),
                 plan: self.shared.plan(&task),
+                unconfirmed_source: self.shared.unconfirmed_of(task.id),
+                replaceable_plugin: self.shared.replaceable_plugin_of(&task),
                 task,
             })
             .collect();
@@ -1686,24 +1723,29 @@ impl Handle {
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
-        self.shared
-            .change(|tx| {
-                let mut task = self.shared.stopped(tx, id)?;
-                let headerless = task.spec.torrent().is_some()
-                    || task.spec.cloud().is_some()
-                    || intake::torrent_source(&task.spec.url);
-                if headerless {
-                    return Err(Error::InvalidInput(format!("{id}没有请求头")));
-                }
-                if task.spec.web().is_some() {
-                    web_task::check_headers(&headers)?;
-                }
-                task.spec.headers = self
-                    .shared
-                    .persist_headers_respecting_ephemeral(tx, id, headers)?;
-                Ok(task)
-            })
-            .map(|_| ())
+        self.shared.change(|tx| {
+            let mut task = self.shared.stopped(tx, id)?;
+            let headerless = task.spec.torrent().is_some()
+                || task.spec.cloud().is_some()
+                || intake::torrent_source(&task.spec.url);
+            if headerless {
+                return Err(Error::InvalidInput(format!("{id}没有请求头")));
+            }
+            if task.spec.web().is_some() {
+                web_task::check_headers(&headers)?;
+            }
+            task.spec.headers = self
+                .shared
+                .persist_headers_respecting_ephemeral(tx, id, headers)?;
+            Ok(task)
+        })?;
+        if lock(&self.shared.unconfirmed_sources).remove(&id).is_some() {
+            self.shared.events.send(Event::SourceUnconfirmed {
+                id,
+                unconfirmed: None,
+            });
+        }
+        Ok(())
     }
 
     /// 暂停：取消运行中的任务，保留任务目录；停下后状态为 [`Status::Paused`]。排队中的任务（[`Status::Queued`]）立即
@@ -2290,10 +2332,36 @@ impl Shared {
         self.remove_batch_item_ephemeral(item_ids);
     }
 
-    /// 清理该任务仅存内存的私密请求头与建议文件名。
+    /// 读取另存重下新建任务的定制预设（若有）。
+    pub(super) fn redownload_preset(&self, id: TaskId) -> Option<replace::RedownloadPreset> {
+        lock(&self.redownload_presets).get(&id).cloned()
+    }
+
+    /// 若任务属于某个现存批次，在持 `store` 锁状态下同步广播一次 [`Event::BatchChanged`]。
+    pub(super) fn emit_batch_changed_in(
+        &self,
+        store: &mut Store,
+        batch_id: Option<crate::BatchId>,
+    ) {
+        let Some(bid) = batch_id else {
+            return;
+        };
+        if let Ok(tx) = store.transaction()
+            && let Ok(Some(batch)) = crate::batch_store::get_batch(&tx, bid)
+        {
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch),
+            });
+        }
+    }
+
+    /// 清理该任务仅存内存的私密请求头、建议文件名与换源临时状态。
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
+        lock(&self.unconfirmed_sources).remove(&id);
+        lock(&self.force_auto_number).remove(&id);
+        lock(&self.redownload_presets).remove(&id);
     }
 
     /// 持久化任务请求头时遵守私密窗口边界：若该任务是私密任务，仅把非敏感头写进 `tasks.sqlite`，
@@ -3661,10 +3729,7 @@ impl Shared {
             Kind::File(file) => {
                 let proxy = store::settings(tx)?.proxy;
                 let headers = self.effective_headers(task.id, &task.spec.headers);
-                Launched::File(
-                    self.engine
-                        .start_file(file_request(task, file, proxy, &headers)?)?,
-                )
+                Launched::File(self.launch_file(task, file, proxy, &headers)?)
             }
             Kind::Torrent(spec) => {
                 Launched::Torrent(self.launch_torrent(tx, task.id, spec, task.speed_limit)?)
@@ -3677,6 +3742,92 @@ impl Shared {
                 let settings = store::settings(tx)?;
                 Launched::Web(self.launch_web(task, settings.proxy, install_first))
             }
+        })
+    }
+
+    /// 备好文件任务 `task`：先在独立任务协程内执行防 HTML 登录页/错误页伪装预检，通过后再启动核心分段引擎。
+    fn launch_file(
+        self: &Arc<Self>,
+        task: &Task,
+        file: &FileSpec,
+        proxy: Proxy,
+        headers: &[(String, String)],
+    ) -> Result<FileRun, Error> {
+        let mut request = file_request(task, file, proxy, headers)?;
+        let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?;
+        let expect_non_html =
+            !crate::file::is_html_expected(&file.path, file.expected.content_type.as_deref());
+        let cancel = CancellationToken::new();
+        let (speed_tx, mut speed_rx) = watch::channel(task.speed_limit);
+        let id = task.id;
+        let engine = self.engine.clone();
+        let events = self.events.clone();
+        let speed = self.speed.clone();
+        let work = Box::pin({
+            let cancel = cancel.clone();
+            async move {
+                request.speed_limit = *speed_rx.borrow_and_update();
+                let source_for_recheck = request.source.clone();
+                let job = crate::file::preflight_and_start_file(
+                    &engine,
+                    request,
+                    &work_dir,
+                    expect_non_html,
+                    &cancel,
+                )
+                .await?;
+                let control = job.control();
+                control.set_speed_limit(*speed_rx.borrow_and_update());
+                let done = CancellationToken::new();
+                let mut last_received = 0u64;
+                let forwarding = tokio::spawn(throttled(
+                    control.progress(),
+                    done.clone(),
+                    move |progress| {
+                        let delta = progress.received.saturating_sub(last_received);
+                        last_received = progress.received;
+                        speed.record_core_bytes(delta);
+                        events.send(Event::FileProgress {
+                            id,
+                            progress: Box::new(progress),
+                        });
+                    },
+                ));
+                let waiting = job.wait();
+                tokio::pin!(waiting);
+                let result = loop {
+                    tokio::select! {
+                        res = &mut waiting => break res,
+                        Ok(()) = speed_rx.changed() => {
+                            control.set_speed_limit(*speed_rx.borrow_and_update());
+                        }
+                        () = cancel.cancelled() => {
+                            control.cancel();
+                            break waiting.await;
+                        }
+                    }
+                };
+                done.cancel();
+                forwarding
+                    .await
+                    .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
+                match result {
+                    Ok(output) => Ok(output),
+                    Err(err) => Err(replace::reclassify_expired_file_change(
+                        &engine,
+                        source_for_recheck,
+                        expect_non_html,
+                        &cancel,
+                        err,
+                    )
+                    .await),
+                }
+            }
+        });
+        Ok(FileRun {
+            cancel,
+            speed_limit: speed_tx,
+            work,
         })
     }
 
@@ -3875,6 +4026,12 @@ impl Shared {
                 task.status = Status::Queued;
                 store::set_status(&tx, id, &task.status)?;
                 self.commit(tx, applied)?;
+                if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+                    self.events.send(Event::SourceUnconfirmed {
+                        id,
+                        unconfirmed: None,
+                    });
+                }
                 if lock(&self.offers).remove(&id).is_some() {
                     self.events.send(Event::Stage { id, stage: None });
                 }
@@ -3883,6 +4040,12 @@ impl Shared {
                 });
             } else {
                 self.commit(tx, applied)?;
+                if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+                    self.events.send(Event::SourceUnconfirmed {
+                        id,
+                        unconfirmed: None,
+                    });
+                }
                 if lock(&self.offers).remove(&id).is_some() {
                     self.events.send(Event::Stage { id, stage: None });
                 }
@@ -3915,6 +4078,12 @@ impl Shared {
         }
         // 先发开始了，再登记：这次运行的进度与结束都在这之后
         if committed.is_ok() {
+            if lock(&self.unconfirmed_sources).remove(&id).is_some() {
+                self.events.send(Event::SourceUnconfirmed {
+                    id,
+                    unconfirmed: None,
+                });
+            }
             if lock(&self.offers).remove(&id).is_some() {
                 self.events.send(Event::Stage { id, stage: None });
             }
@@ -3936,8 +4105,10 @@ impl Shared {
         self.tracker.spawn(async move {
             let written = match job {
                 Launched::Hls(job) => job.wait().await.map(|output| written(&output)),
-                Launched::File(job) => job.wait().await.map(|output| vec![output.path]),
-                Launched::Torrent(_) | Launched::Cloud(_) | Launched::Web(_) => return,
+                Launched::File(_)
+                | Launched::Torrent(_)
+                | Launched::Cloud(_)
+                | Launched::Web(_) => return,
             };
             let work_dir = work_dir.expect("HLS 与文件任务有任务目录");
             let (paths, reason) = match written {
@@ -4331,39 +4502,19 @@ impl Shared {
     }
 
     /// 文件任务的 [`Shared::track`]。
-    fn track_file(
-        self: &Arc<Self>,
-        task: &Task,
-        job: Job<FileOutput, FileProgress>,
-        occupies_slot: bool,
-    ) {
+    fn track_file(self: &Arc<Self>, task: &Task, run: FileRun, occupies_slot: bool) {
         let id = task.id;
-        let control = job.control();
-        let guard = self.register(id, Control::File(control.clone()), occupies_slot);
+        let guard = self.register(
+            id,
+            Control::File {
+                cancel: run.cancel.clone(),
+                speed_limit: run.speed_limit.clone(),
+            },
+            occupies_slot,
+        );
         let shared = self.clone();
         self.tracker.spawn(async move {
-            let done = CancellationToken::new();
-            let events = shared.events.clone();
-            let speed = shared.speed.clone();
-            let mut last_received = 0u64;
-            let forwarding = tokio::spawn(throttled(
-                control.progress(),
-                done.clone(),
-                move |progress| {
-                    let delta = progress.received.saturating_sub(last_received);
-                    last_received = progress.received;
-                    speed.record_core_bytes(delta);
-                    events.send(Event::FileProgress {
-                        id,
-                        progress: Box::new(progress),
-                    });
-                },
-            ));
-            let result = job.wait().await;
-            done.cancel();
-            forwarding
-                .await
-                .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
+            let result = run.work.await;
             let (status, result, leftovers) = match result {
                 Ok(output) => {
                     let result = Finished {

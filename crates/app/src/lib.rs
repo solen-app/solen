@@ -51,13 +51,13 @@ pub use browser::{
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{
     ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
-    parse_expected as parse_expected_checksum,
+    parse_expected as parse_expected_checksum, sha256_hex,
 };
 pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::DataDir;
 pub use diagnosis::{Check, CheckItem, CheckLevel};
 pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
-pub use failure::{Failure, FailureKind, maybe_a_page};
+pub use failure::{Failure, FailureKind, is_expired_download, maybe_a_page};
 pub use intake::{Intake, Rejected};
 pub use language::{Language, ReportText};
 pub use naming::{file_name, task_title, title_of};
@@ -77,8 +77,9 @@ pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
     Answer, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events,
-    GitHub, Handle, Offer, PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting,
-    Snapshot, Stage, Step, StreamOption, SubmitOutcome, UpdateDownload, WebProgress,
+    GitHub, Handle, MismatchItem, Offer, PikPakLogin, PluginConfig, Recognized, ReplaceInput,
+    ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
