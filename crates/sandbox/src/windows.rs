@@ -14,7 +14,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
-use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
 use std::os::windows::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,7 @@ const FILE_SHARE_READ: Dword = 0x0000_0001;
 const FILE_SHARE_WRITE: Dword = 0x0000_0002;
 const OPEN_EXISTING: Dword = 3;
 const FILE_ATTRIBUTE_NORMAL: Dword = 0x0000_0080;
+const FILE_ATTRIBUTE_REPARSE_POINT: Dword = 0x0000_0400;
 
 const GENERIC_ALL: Dword = 0x1000_0000;
 const GENERIC_EXECUTE: Dword = 0x2000_0000;
@@ -1512,9 +1513,12 @@ fn prepare_policy_and_token(policy: &Policy) -> Result<WinHandle, Error> {
                 host.user_sid(),
                 host.logon_sid(),
                 sid.as_psid(),
-                GENERIC_READ | GENERIC_EXECUTE,
-                RX_SPECIFIC_MASK,
-                INHERIT_OI_CI,
+                ReadonlyAclSpec {
+                    grant_generic: GENERIC_READ | GENERIC_EXECUTE,
+                    required_specific: RX_SPECIFIC_MASK,
+                    inherit_flags: INHERIT_OI_CI,
+                    protected_mode: ProtectedSubtreeMode::RespectOwnerProtected,
+                },
             )?;
             sandbox_sids.push(sid);
         }
@@ -1536,9 +1540,12 @@ fn prepare_policy_and_token(policy: &Policy) -> Result<WinHandle, Error> {
                 host.user_sid(),
                 host.logon_sid(),
                 sid.as_psid(),
-                GENERIC_READ | GENERIC_EXECUTE,
-                RX_SPECIFIC_MASK,
-                INHERIT_OI_CI,
+                ReadonlyAclSpec {
+                    grant_generic: GENERIC_READ | GENERIC_EXECUTE,
+                    required_specific: RX_SPECIFIC_MASK,
+                    inherit_flags: INHERIT_OI_CI,
+                    protected_mode: ProtectedSubtreeMode::RepairAll,
+                },
             )?;
             sandbox_sids.push(sid);
         }
@@ -1557,9 +1564,12 @@ fn prepare_policy_and_token(policy: &Policy) -> Result<WinHandle, Error> {
                 host.user_sid(),
                 host.logon_sid(),
                 sid.as_psid(),
-                GENERIC_READ,
-                RO_SPECIFIC_MASK,
-                INHERIT_OI_CI,
+                ReadonlyAclSpec {
+                    grant_generic: GENERIC_READ,
+                    required_specific: RO_SPECIFIC_MASK,
+                    inherit_flags: INHERIT_OI_CI,
+                    protected_mode: ProtectedSubtreeMode::RespectOwnerProtected,
+                },
             )?;
             sandbox_sids.push(sid);
         }
@@ -1581,9 +1591,12 @@ fn prepare_policy_and_token(policy: &Policy) -> Result<WinHandle, Error> {
                 host.user_sid(),
                 host.logon_sid(),
                 sid.as_psid(),
-                GENERIC_READ | GENERIC_EXECUTE,
-                RX_SPECIFIC_MASK,
-                INHERIT_NONE,
+                ReadonlyAclSpec {
+                    grant_generic: GENERIC_READ | GENERIC_EXECUTE,
+                    required_specific: RX_SPECIFIC_MASK,
+                    inherit_flags: INHERIT_NONE,
+                    protected_mode: ProtectedSubtreeMode::RespectOwnerProtected,
+                },
             )?;
             sandbox_sids.push(sid);
         }
@@ -1823,70 +1836,189 @@ fn build_exact_dacl(specs: &[(Psid, Dword, Dword)]) -> Result<Vec<u32>, Error> {
     Ok(acl_words)
 }
 
-/// 确保只读/可执行路径同时满足受限令牌的 `NormalSids` 与 `RestrictedSids` 双重 DACL 校验：
-/// - 按「当前对象自身」「子文件继承」「子目录继承」三维累计有效允许掩码，并忽略无关主体（如 `Guest`）的拒绝项，0ms 直接跳过写操作；
-/// - 否则按需仅为缺失侧补充 ACE（`NormalSids` 缺失时授予宿主 `GENERIC_ALL` 保留完整控制权；`RestrictedSids` 缺失时授予 `sandbox_sid` 最小只读/执行 `grant_generic`）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtectedSubtreeMode {
+    /// 强制修补整个非重解析子树（用于 `read_map_dirs` / `site_dir`，兼容 `pip install --target` 迁入的 `0o700` 包目录）。
+    RepairAll,
+    /// 尊重已设 `SE_DACL_PROTECTED` 且包含 `user_sid` 的子目录/子文件边界，绝不穿透宿主私密区或兄弟隔离槽。
+    RespectOwnerProtected,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadonlyCheck {
+    Satisfied,
+    SkipOwnerProtected,
+    Missing {
+        has_normal: bool,
+        has_restricted: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct ReadonlyAclSpec {
+    grant_generic: Dword,
+    required_specific: Dword,
+    inherit_flags: Dword,
+    protected_mode: ProtectedSubtreeMode,
+}
+
+struct ReadonlyAclSids<'a> {
+    user_sid: Psid,
+    sandbox_sid: Psid,
+    normal_ok: [Psid; 3],
+    restricted_ok: [Psid; 3],
+    deny_relevant: [Psid; 11],
+    _keep_alive: &'a [LocalSid],
+}
+
+struct ReadonlyAclQuery<'a> {
+    user_sid: Psid,
+    normal_acceptable: &'a [Psid],
+    restricted_acceptable: &'a [Psid],
+    deny_relevant: &'a [Psid],
+    required_specific: Dword,
+}
+
+#[derive(Clone, Copy)]
+struct WritableWxSids {
+    user_sid: Psid,
+    sys_sid: Psid,
+    adm_sid: Psid,
+    slot_sid: Psid,
+    low_il_sid: Psid,
+}
+
+/// 确保只读/可执行路径（单文件或目录及其全部非重解析后代）同时满足受限令牌的 `NormalSids` 与 `RestrictedSids` 双重 DACL 校验：
+/// - 按「当前对象自身」「子文件继承」「子目录继承」三维累计有效允许掩码，并忽略无关主体（如 `Guest`）的拒绝项，已满足时 0 次写跳过；
+/// - 否则按需仅为缺失侧补充 ACE（`NormalSids` 缺失时授予宿主 `GENERIC_ALL` 保留完整控制权；`RestrictedSids` 缺失时授予 `sandbox_sid` 最小只读/执行 `grant_generic`）；
+/// - 若目标为目录，继续遍历子树核验非重解析子目录与子文件：在 `RepairAll` 下修补由 `pip` 等 `mkdtemp(0o700)` 迁入的 `SE_DACL_PROTECTED` 子项；在 `RespectOwnerProtected` 下跳过带 `SE_DACL_PROTECTED` 且含 `user_sid` 的宿主私有/隔离槽边界。
 fn ensure_readonly_acl(
     path: &Path,
     user_sid: Psid,
     logon_sid: Psid,
     sandbox_sid: Psid,
-    grant_generic: Dword,
-    required_specific: Dword,
-    inherit_flags: Dword,
+    spec: ReadonlyAclSpec,
 ) -> Result<(), Error> {
-    let sid_everyone = LocalSid::from_string("S-1-1-0")?;
-    let sid_users = LocalSid::from_string("S-1-5-32-545")?;
-    let sid_restricted = LocalSid::from_string("S-1-5-12")?;
-    let sid_authenticated = LocalSid::from_string("S-1-5-11")?;
-    let sid_interactive = LocalSid::from_string("S-1-5-4")?;
-    let sid_console = LocalSid::from_string("S-1-2-1")?;
-    let sid_local = LocalSid::from_string("S-1-2-0")?;
-    let sid_local_acct = LocalSid::from_string("S-1-5-113")?;
-
-    let normal_ok = [user_sid, sid_users.as_psid(), sid_everyone.as_psid()];
-    let restricted_ok = [sandbox_sid, sid_users.as_psid(), sid_everyone.as_psid()];
-    let deny_relevant = [
-        user_sid,
-        logon_sid,
-        sandbox_sid,
-        sid_everyone.as_psid(),
-        sid_users.as_psid(),
-        sid_restricted.as_psid(),
-        sid_authenticated.as_psid(),
-        sid_interactive.as_psid(),
-        sid_console.as_psid(),
-        sid_local.as_psid(),
-        sid_local_acct.as_psid(),
+    let local_sids = [
+        LocalSid::from_string("S-1-1-0")?,
+        LocalSid::from_string("S-1-5-32-545")?,
+        LocalSid::from_string("S-1-5-12")?,
+        LocalSid::from_string("S-1-5-11")?,
+        LocalSid::from_string("S-1-5-4")?,
+        LocalSid::from_string("S-1-2-1")?,
+        LocalSid::from_string("S-1-2-0")?,
+        LocalSid::from_string("S-1-5-113")?,
     ];
-    let is_dir = inherit_flags != INHERIT_NONE;
+    let sid_everyone = local_sids[0].as_psid();
+    let sid_users = local_sids[1].as_psid();
+    let sid_restricted = local_sids[2].as_psid();
+    let sid_authenticated = local_sids[3].as_psid();
+    let sid_interactive = local_sids[4].as_psid();
+    let sid_console = local_sids[5].as_psid();
+    let sid_local = local_sids[6].as_psid();
+    let sid_local_acct = local_sids[7].as_psid();
 
-    let (has_normal, has_restricted) = check_readonly_acl_fast(
-        path,
-        &normal_ok,
-        &restricted_ok,
-        &deny_relevant,
-        required_specific,
-        is_dir,
-    );
-    if has_normal && has_restricted {
+    let sids = ReadonlyAclSids {
+        user_sid,
+        sandbox_sid,
+        normal_ok: [user_sid, sid_users, sid_everyone],
+        restricted_ok: [sandbox_sid, sid_users, sid_everyone],
+        deny_relevant: [
+            user_sid,
+            logon_sid,
+            sandbox_sid,
+            sid_everyone,
+            sid_users,
+            sid_restricted,
+            sid_authenticated,
+            sid_interactive,
+            sid_console,
+            sid_local,
+            sid_local_acct,
+        ],
+        _keep_alive: &local_sids,
+    };
+
+    let _ = ensure_readonly_acl_entry(path, &sids, spec, false)?;
+    if spec.inherit_flags == INHERIT_NONE {
         return Ok(());
+    }
+
+    let respect_owner = spec.protected_mode == ProtectedSubtreeMode::RespectOwnerProtected;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|source| Error::Io {
+            action: "扫描只读沙盒目录子项",
+            path: dir.clone(),
+            source,
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| Error::Io {
+                action: "读取只读沙盒目录条目",
+                path: dir.clone(),
+                source,
+            })?;
+            let child = entry.path();
+            let meta = std::fs::symlink_metadata(&child).map_err(|source| Error::Io {
+                action: "读取只读沙盒条目元数据",
+                path: child.clone(),
+                source,
+            })?;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+            let child_is_dir = meta.is_dir();
+            let child_spec = ReadonlyAclSpec {
+                inherit_flags: if child_is_dir {
+                    spec.inherit_flags
+                } else {
+                    INHERIT_NONE
+                },
+                ..spec
+            };
+            let should_descend =
+                ensure_readonly_acl_entry(&child, &sids, child_spec, respect_owner)?;
+            if child_is_dir && should_descend {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 返回 `Ok(true)` 表示可继续遍历其子树（非受保护的宿主私有或隔离槽边界），`Ok(false)` 表示跳过该分支。
+fn ensure_readonly_acl_entry(
+    path: &Path,
+    sids: &ReadonlyAclSids<'_>,
+    spec: ReadonlyAclSpec,
+    respect_owner_protected: bool,
+) -> Result<bool, Error> {
+    let is_dir = spec.inherit_flags != INHERIT_NONE;
+    let query = ReadonlyAclQuery {
+        user_sid: sids.user_sid,
+        normal_acceptable: &sids.normal_ok,
+        restricted_acceptable: &sids.restricted_ok,
+        deny_relevant: &sids.deny_relevant,
+        required_specific: spec.required_specific,
+    };
+    match check_readonly_acl_state(path, &query, is_dir, respect_owner_protected) {
+        ReadonlyCheck::Satisfied => return Ok(true),
+        ReadonlyCheck::SkipOwnerProtected => return Ok(false),
+        ReadonlyCheck::Missing { .. } => {}
     }
 
     let _guard = ACL_MUTATION_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (has_normal, has_restricted) = check_readonly_acl_fast(
-        path,
-        &normal_ok,
-        &restricted_ok,
-        &deny_relevant,
-        required_specific,
-        is_dir,
-    );
-    if has_normal && has_restricted {
-        return Ok(());
-    }
+    let (has_normal, has_restricted) =
+        match check_readonly_acl_state(path, &query, is_dir, respect_owner_protected) {
+            ReadonlyCheck::Satisfied => return Ok(true),
+            ReadonlyCheck::SkipOwnerProtected => return Ok(false),
+            ReadonlyCheck::Missing {
+                has_normal,
+                has_restricted,
+            } => (has_normal, has_restricted),
+        };
 
     let mut wpath = path_for_security_api(path);
     let mut old_dacl: Pacl = ptr::null_mut();
@@ -1914,13 +2046,17 @@ fn ensure_readonly_acl(
 
     let mut entries = Vec::with_capacity(2);
     if !has_normal {
-        entries.push(make_explicit_access(user_sid, GENERIC_ALL, inherit_flags));
+        entries.push(make_explicit_access(
+            sids.user_sid,
+            GENERIC_ALL,
+            spec.inherit_flags,
+        ));
     }
     if !has_restricted {
         entries.push(make_explicit_access(
-            sandbox_sid,
-            grant_generic,
-            inherit_flags,
+            sids.sandbox_sid,
+            spec.grant_generic,
+            spec.inherit_flags,
         ));
     }
     let mut new_dacl_raw: Pacl = ptr::null_mut();
@@ -1959,58 +2095,113 @@ fn ensure_readonly_acl(
             path.display()
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
-/// 确保可写槽目录具备受保护 DACL（仅 `SYSTEM`、`Administrators`、当前 `user_sid` 完全控制，加唯一 `slot_sid` 的 W^X 无执行读写与仅容器遍历位）及 `Low Mandatory Level` 标签。
+/// 确保可写槽目录及其非私有后代具备受保护 W^X DACL（仅 `SYSTEM`、`Administrators`、当前 `user_sid` 完全控制，加唯一 `slot_sid` 的 W^X 无执行读写与仅容器遍历位）及 `Low Mandatory Level` 标签；
+/// 对已设 `SE_DACL_PROTECTED` 且包含 `user_sid` 的独立子槽边界（如 `extra_rw_dirs` `<cache>/staging/task-<id>`）保留其自身专属 `slot_sid`，绝不覆盖。
 fn ensure_writable_wx_slot_acl(path: &Path, user_sid: Psid, slot_sid: Psid) -> Result<(), Error> {
     let sid_system = LocalSid::from_string("S-1-5-18")?;
     let sid_admins = LocalSid::from_string("S-1-5-32-544")?;
     let low_il = LocalSid::from_string("S-1-16-4096")?;
-
-    if check_writable_wx_acl_fast(
-        path,
+    let wx_sids = WritableWxSids {
         user_sid,
-        sid_system.as_psid(),
-        sid_admins.as_psid(),
+        sys_sid: sid_system.as_psid(),
+        adm_sid: sid_admins.as_psid(),
         slot_sid,
-        low_il.as_psid(),
-    ) {
-        return Ok(());
+        low_il_sid: low_il.as_psid(),
+    };
+
+    let _ = ensure_writable_wx_acl_entry(path, &wx_sids, true, true)?;
+
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|source| Error::Io {
+            action: "扫描可写沙盒目录子项",
+            path: dir.clone(),
+            source,
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| Error::Io {
+                action: "读取可写沙盒目录条目",
+                path: dir.clone(),
+                source,
+            })?;
+            let child = entry.path();
+            let meta = std::fs::symlink_metadata(&child).map_err(|source| Error::Io {
+                action: "读取可写沙盒条目元数据",
+                path: child.clone(),
+                source,
+            })?;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(Error::InvalidPath {
+                    path: child,
+                    reason: "可写沙盒目录子树包含符号链接或重解析点".to_owned(),
+                });
+            }
+            let child_is_dir = meta.is_dir();
+            let should_descend =
+                ensure_writable_wx_acl_entry(&child, &wx_sids, child_is_dir, false)?;
+            if child_is_dir && should_descend {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_writable_wx_acl_entry(
+    path: &Path,
+    sids: &WritableWxSids,
+    is_dir: bool,
+    is_slot_root: bool,
+) -> Result<bool, Error> {
+    if check_writable_wx_acl_fast(path, sids, is_dir, is_slot_root) {
+        return Ok(true);
+    }
+    if !is_slot_root && is_owner_protected_dacl(path, sids.user_sid) {
+        return Ok(false);
     }
 
     let _guard = ACL_MUTATION_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if check_writable_wx_acl_fast(
-        path,
-        user_sid,
-        sid_system.as_psid(),
-        sid_admins.as_psid(),
-        slot_sid,
-        low_il.as_psid(),
-    ) {
-        return Ok(());
+    if check_writable_wx_acl_fast(path, sids, is_dir, is_slot_root) {
+        return Ok(true);
+    }
+    if !is_slot_root && is_owner_protected_dacl(path, sids.user_sid) {
+        return Ok(false);
     }
 
-    // 慢路径调用 `SetNamedSecurityInfoW` 向已有子项传播可继承 ACE 与低完整性标签前，
-    // 先深度扫描确认槽目录子树内部不含任何 NTFS Junction 或符号链接，阻断借继承传播穿透受害者目录。
-    crate::file_verify::verify_dir_tree_no_reparse(path).map_err(|err| Error::InvalidPath {
-        path: path.to_path_buf(),
-        reason: err.to_string(),
-    })?;
+    if is_slot_root {
+        // 慢路径调用 `SetNamedSecurityInfoW` 向已有子项传播可继承 ACE 与低完整性标签前，
+        // 先深度扫描确认槽目录子树内部不含任何 NTFS Junction 或符号链接，阻断借继承传播穿透受害者目录。
+        crate::file_verify::verify_dir_tree_no_reparse(path).map_err(|err| Error::InvalidPath {
+            path: path.to_path_buf(),
+            reason: err.to_string(),
+        })?;
+    }
 
-    let mut acl_words = build_exact_dacl(&[
-        (sid_system.as_psid(), FILE_ALL_ACCESS, INHERIT_OI_CI),
-        (sid_admins.as_psid(), FILE_ALL_ACCESS, INHERIT_OI_CI),
-        (user_sid, FILE_ALL_ACCESS, INHERIT_OI_CI),
-        (slot_sid, RW_NO_EXEC_MASK, INHERIT_OI_CI),
-        (slot_sid, FILE_TRAVERSE, INHERIT_CI_ONLY),
-    ])?;
+    let mut acl_words = if is_dir {
+        build_exact_dacl(&[
+            (sids.sys_sid, FILE_ALL_ACCESS, INHERIT_OI_CI),
+            (sids.adm_sid, FILE_ALL_ACCESS, INHERIT_OI_CI),
+            (sids.user_sid, FILE_ALL_ACCESS, INHERIT_OI_CI),
+            (sids.slot_sid, RW_NO_EXEC_MASK, INHERIT_OI_CI),
+            (sids.slot_sid, FILE_TRAVERSE, INHERIT_CI_ONLY),
+        ])?
+    } else {
+        build_exact_dacl(&[
+            (sids.sys_sid, FILE_ALL_ACCESS, INHERIT_NONE),
+            (sids.adm_sid, FILE_ALL_ACCESS, INHERIT_NONE),
+            (sids.user_sid, FILE_ALL_ACCESS, INHERIT_NONE),
+            (sids.slot_sid, RW_NO_EXEC_MASK, INHERIT_NONE),
+        ])?
+    };
     let new_dacl_raw: Pacl = acl_words.as_mut_ptr().cast::<c_void>();
 
     let mut wpath = path_for_security_api(path);
-    // SAFETY: 写入受保护 DACL，阻断父目录（如 `D:\`）的 `BUILTIN\Users` 继承。
+    // SAFETY: 写入受保护 DACL，阻断父目录或外部迁入受保护子目录的异常继承权限。
     let rc2 = unsafe {
         SetNamedSecurityInfoW(
             wpath.as_mut_ptr(),
@@ -2024,12 +2215,17 @@ fn ensure_writable_wx_slot_acl(path: &Path, user_sid: Psid, slot_sid: Psid) -> R
     };
     if rc2 != 0 {
         return Err(Error::Setup(format!(
-            "写入可写沙盒目录 {} 的 DACL 失败：Win32 错误 {rc2}",
+            "写入可写沙盒路径 {} 的 DACL 失败：Win32 错误 {rc2}",
             path.display()
         )));
     }
 
-    let label_sddl = to_wide_nul(OsStr::new("S:(ML;OICI;NW;;;LW)"));
+    let sddl_str = if is_dir {
+        "S:(ML;OICI;NW;;;LW)"
+    } else {
+        "S:(ML;;NW;;;LW)"
+    };
+    let label_sddl = to_wide_nul(OsStr::new(sddl_str));
     let mut label_sd: PSecurityDescriptor = ptr::null_mut();
     // SAFETY: `label_sddl` 为常量 SDDL 字符串，生成的安全描述符由 `LocalFree` 释放。
     let sd_ok = unsafe {
@@ -2058,7 +2254,7 @@ fn ensure_writable_wx_slot_acl(path: &Path, user_sid: Psid, slot_sid: Psid) -> R
         return Err(Error::Setup("提取低完整性级别 SACL 失败".to_owned()));
     }
 
-    // SAFETY: 对可写沙盒目录设置 `Low Mandatory Level` 继承标签。
+    // SAFETY: 对可写沙盒路径设置 `Low Mandatory Level` 标签。
     let rc3 = unsafe {
         SetNamedSecurityInfoW(
             wpath.as_mut_ptr(),
@@ -2072,11 +2268,11 @@ fn ensure_writable_wx_slot_acl(path: &Path, user_sid: Psid, slot_sid: Psid) -> R
     };
     if rc3 != 0 {
         return Err(Error::Setup(format!(
-            "写入可写沙盒目录 {} 的低完整性标签失败：Win32 错误 {rc3}",
+            "写入可写沙盒路径 {} 的低完整性标签失败：Win32 错误 {rc3}",
             path.display()
         )));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn ensure_owner_only_protected_acl(path: &Path, user_sid: Psid) -> Result<(), Error> {
@@ -2168,18 +2364,11 @@ fn accumulate_allowed_masks(aces: &[ParsedAce], acceptable_sids: &[Psid]) -> (Dw
     (self_mask, file_inh, dir_inh)
 }
 
-fn check_readonly_acl_fast(
-    path: &Path,
-    normal_acceptable: &[Psid],
-    restricted_acceptable: &[Psid],
-    deny_relevant: &[Psid],
-    required_specific: Dword,
-    is_dir: bool,
-) -> (bool, bool) {
+fn is_owner_protected_dacl(path: &Path, user_sid: Psid) -> bool {
     let wpath = path_for_security_api(path);
     let mut dacl: Pacl = ptr::null_mut();
     let mut sd_raw: PSecurityDescriptor = ptr::null_mut();
-    // SAFETY: 只读读取路径顶层 DACL。
+    // SAFETY: 只读查询路径 DACL 与保护标志。
     let rc = unsafe {
         GetNamedSecurityInfoW(
             wpath.as_ptr(),
@@ -2193,61 +2382,154 @@ fn check_readonly_acl_fast(
         )
     };
     if rc != 0 {
-        return (false, false);
+        return false;
+    }
+    let _sd_guard = LocalAllocGuard(sd_raw);
+    if !is_dacl_protected(sd_raw) || dacl.is_null() {
+        return false;
+    }
+    let Some(aces) = inspect_acl_aces(dacl) else {
+        return false;
+    };
+    aces_contain_self_allow(&aces, user_sid)
+}
+
+fn aces_contain_self_allow(aces: &[ParsedAce], sid: Psid) -> bool {
+    aces.iter().any(|ace| {
+        ace.ace_type == ACCESS_ALLOWED_ACE_TYPE
+            && (ace.ace_flags & INHERIT_ONLY_ACE) == 0
+            && !ace.sid.is_null()
+            && sids_equal(ace.sid, sid)
+    })
+}
+
+#[cfg(test)]
+fn check_readonly_acl_fast(
+    path: &Path,
+    normal_acceptable: &[Psid],
+    restricted_acceptable: &[Psid],
+    deny_relevant: &[Psid],
+    required_specific: Dword,
+    is_dir: bool,
+) -> (bool, bool) {
+    let query = ReadonlyAclQuery {
+        user_sid: ptr::null_mut(),
+        normal_acceptable,
+        restricted_acceptable,
+        deny_relevant,
+        required_specific,
+    };
+    match check_readonly_acl_state(path, &query, is_dir, false) {
+        ReadonlyCheck::Satisfied | ReadonlyCheck::SkipOwnerProtected => (true, true),
+        ReadonlyCheck::Missing {
+            has_normal,
+            has_restricted,
+        } => (has_normal, has_restricted),
+    }
+}
+
+fn check_readonly_acl_state(
+    path: &Path,
+    query: &ReadonlyAclQuery<'_>,
+    is_dir: bool,
+    respect_owner_protected: bool,
+) -> ReadonlyCheck {
+    let wpath = path_for_security_api(path);
+    let mut dacl: Pacl = ptr::null_mut();
+    let mut sd_raw: PSecurityDescriptor = ptr::null_mut();
+    // SAFETY: 只读读取路径 DACL。
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wpath.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd_raw,
+        )
+    };
+    if rc != 0 {
+        return ReadonlyCheck::Missing {
+            has_normal: false,
+            has_restricted: false,
+        };
     }
     let _sd_guard = LocalAllocGuard(sd_raw);
     if dacl.is_null() {
-        return (true, true);
+        return ReadonlyCheck::Satisfied;
     }
 
     let Some(aces) = inspect_acl_aces(dacl) else {
-        return (false, false);
+        return ReadonlyCheck::Missing {
+            has_normal: false,
+            has_restricted: false,
+        };
     };
+    if respect_owner_protected
+        && !query.user_sid.is_null()
+        && is_dacl_protected(sd_raw)
+        && aces_contain_self_allow(&aces, query.user_sid)
+    {
+        return ReadonlyCheck::SkipOwnerProtected;
+    }
     for ace in &aces {
         if ace.ace_type != ACCESS_DENIED_ACE_TYPE {
             continue;
         }
         if ace.sid.is_null() {
-            return (false, false);
+            return ReadonlyCheck::Missing {
+                has_normal: false,
+                has_restricted: false,
+            };
         }
         let scope_applies = (ace.ace_flags & INHERIT_ONLY_ACE) == 0 || is_dir;
         if scope_applies
-            && (expand_file_generic_mask(ace.mask) & required_specific) != 0
-            && deny_relevant
+            && (expand_file_generic_mask(ace.mask) & query.required_specific) != 0
+            && query
+                .deny_relevant
                 .iter()
                 .any(|&s| !s.is_null() && sids_equal(ace.sid, s))
         {
-            return (false, false);
+            return ReadonlyCheck::Missing {
+                has_normal: false,
+                has_restricted: false,
+            };
         }
     }
 
     let satisfies = |sids: &[Psid]| {
         let (self_m, file_m, dir_m) = accumulate_allowed_masks(&aces, sids);
-        let self_ok = (self_m & required_specific) == required_specific;
+        let self_ok = (self_m & query.required_specific) == query.required_specific;
         let inh_ok = !is_dir
-            || ((file_m & required_specific) == required_specific
-                && (dir_m & required_specific) == required_specific);
+            || ((file_m & query.required_specific) == query.required_specific
+                && (dir_m & query.required_specific) == query.required_specific);
         self_ok && inh_ok
     };
-    (
-        satisfies(normal_acceptable),
-        satisfies(restricted_acceptable),
-    )
+    let has_normal = satisfies(query.normal_acceptable);
+    let has_restricted = satisfies(query.restricted_acceptable);
+    if has_normal && has_restricted {
+        ReadonlyCheck::Satisfied
+    } else {
+        ReadonlyCheck::Missing {
+            has_normal,
+            has_restricted,
+        }
+    }
 }
 
 fn check_writable_wx_acl_fast(
     path: &Path,
-    user_sid: Psid,
-    sys_sid: Psid,
-    adm_sid: Psid,
-    slot_sid: Psid,
-    low_il_sid: Psid,
+    sids: &WritableWxSids,
+    is_dir: bool,
+    require_protected: bool,
 ) -> bool {
     let wpath = path_for_security_api(path);
     let mut dacl: Pacl = ptr::null_mut();
     let mut sacl: Pacl = ptr::null_mut();
     let mut sd_raw: PSecurityDescriptor = ptr::null_mut();
-    // SAFETY: 只读查询路径顶层 DACL 与完整性标签 SACL。
+    // SAFETY: 只读查询路径 DACL 与完整性标签 SACL。
     let rc = unsafe {
         GetNamedSecurityInfoW(
             wpath.as_ptr(),
@@ -2265,46 +2547,54 @@ fn check_writable_wx_acl_fast(
     }
     let _sd_guard = LocalAllocGuard(sd_raw);
 
-    if !is_dacl_protected(sd_raw) {
+    if require_protected && !is_dacl_protected(sd_raw) {
         return false;
     }
 
     let Some(aces) = inspect_acl_aces(dacl) else {
         return false;
     };
-    let allowed_owners = [user_sid, sys_sid, adm_sid];
+    let allowed_owners = [sids.user_sid, sids.sys_sid, sids.adm_sid];
 
     for ace in &aces {
         if ace.ace_type != ACCESS_ALLOWED_ACE_TYPE || ace.sid.is_null() {
             return false;
         }
         let expanded = expand_file_generic_mask(ace.mask);
-        if sids_equal(ace.sid, slot_sid) {
-            // 任何授予子文件对象继承的 slot_sid ACE 严禁携带 FILE_EXECUTE
-            if (ace.ace_flags & OBJECT_INHERIT_ACE) != 0 && (expanded & FILE_EXECUTE) != 0 {
+        if sids_equal(ace.sid, sids.slot_sid) {
+            // 任何对文件或可继承子文件生效的 slot_sid ACE 严禁携带 FILE_EXECUTE
+            let applies_to_file = !is_dir || (ace.ace_flags & OBJECT_INHERIT_ACE) != 0;
+            if applies_to_file && (expanded & FILE_EXECUTE) != 0 {
                 return false;
             }
         } else if !allowed_owners.iter().any(|&s| sids_equal(ace.sid, s)) {
-            // 存在其他陌生 SID（如旧槽 SID 或 BUILTIN\Users），需重写清理
+            // 存在其他陌生 SID（如旧槽 SID、OWNER RIGHTS 或 BUILTIN\Users），需重写清理
             return false;
         }
     }
 
-    let (u_self, u_file, u_dir) = accumulate_allowed_masks(&aces, &[user_sid]);
-    if (u_self & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK
-        || (u_file & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK
-        || (u_dir & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK
+    let (u_self, u_file, u_dir) = accumulate_allowed_masks(&aces, &[sids.user_sid]);
+    if (u_self & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK {
+        return false;
+    }
+    if is_dir
+        && ((u_file & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK
+            || (u_dir & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK)
     {
         return false;
     }
 
-    let req_dir_mask = RW_NO_EXEC_MASK | FILE_TRAVERSE;
-    let (s_self, s_file, s_dir) = accumulate_allowed_masks(&aces, &[slot_sid]);
-    if (s_self & req_dir_mask) != req_dir_mask
-        || (s_file & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK
-        || (s_file & FILE_EXECUTE) != 0
-        || (s_dir & req_dir_mask) != req_dir_mask
-    {
+    let (s_self, s_file, s_dir) = accumulate_allowed_masks(&aces, &[sids.slot_sid]);
+    if is_dir {
+        let req_dir_mask = RW_NO_EXEC_MASK | FILE_TRAVERSE;
+        if (s_self & req_dir_mask) != req_dir_mask
+            || (s_file & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK
+            || (s_file & FILE_EXECUTE) != 0
+            || (s_dir & req_dir_mask) != req_dir_mask
+        {
+            return false;
+        }
+    } else if (s_self & RW_NO_EXEC_MASK) != RW_NO_EXEC_MASK || (s_self & FILE_EXECUTE) != 0 {
         return false;
     }
 
@@ -2316,8 +2606,8 @@ fn check_writable_wx_acl_fast(
         a.ace_type == SYSTEM_MANDATORY_LABEL_ACE_TYPE
             && (a.ace_flags & INHERIT_ONLY_ACE) == 0
             && (a.ace_flags & NO_PROPAGATE_INHERIT_ACE) == 0
-            && (a.ace_flags & req_inh) == req_inh
-            && sids_equal(a.sid, low_il_sid)
+            && (!is_dir || (a.ace_flags & req_inh) == req_inh)
+            && sids_equal(a.sid, sids.low_il_sid)
     })
 }
 
@@ -2734,17 +3024,18 @@ mod tests {
         let slot_canon = std::fs::canonicalize(&slot_dir).unwrap();
         let slot_sid = host.derive_sid(b"rw", &slot_canon).unwrap();
 
+        let wx_sids = WritableWxSids {
+            user_sid: host.user_sid(),
+            sys_sid: sid_system.as_psid(),
+            adm_sid: sid_admins.as_psid(),
+            slot_sid: slot_sid.as_psid(),
+            low_il_sid: low_il.as_psid(),
+        };
+
         // 1. 可写槽目录首次构建后，第二次检查必须直接命中只读快路径
         ensure_writable_wx_slot_acl(&slot_canon, host.user_sid(), slot_sid.as_psid()).unwrap();
         assert!(
-            check_writable_wx_acl_fast(
-                &slot_canon,
-                host.user_sid(),
-                sid_system.as_psid(),
-                sid_admins.as_psid(),
-                slot_sid.as_psid(),
-                low_il.as_psid(),
-            ),
+            check_writable_wx_acl_fast(&slot_canon, &wx_sids, true, true),
             "可写槽目录构建后必须命中 check_writable_wx_acl_fast"
         );
 
@@ -2848,6 +3139,99 @@ mod tests {
             sid_system.as_psid(),
             sid_admins.as_psid(),
             false,
+        ));
+
+        // 7. 带 SE_DACL_PROTECTED 且仅授予 SYSTEM/Administrators/OWNER RIGHTS 的迁入子目录（如 Python tempfile.mkdtemp + MoveFileExW）
+        // 在对父目录运行 ensure_readonly_acl 与 ensure_writable_wx_slot_acl 时必须自动修补并穿透子树，不能静默保留缺失 SID
+        let prot_ro_root = base.join("prot_ro_root");
+        let prot_ro_pkg = prot_ro_root.join("pkg");
+        let prot_ro_file = prot_ro_pkg.join("mod.py");
+        std::fs::create_dir_all(&prot_ro_pkg).unwrap();
+        std::fs::write(&prot_ro_file, b"ok = True\n").unwrap();
+        apply_sddl_dacl(
+            &prot_ro_root,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        );
+        // 先让父目录拿到 sandbox_sid，再把新的 SE_DACL_PROTECTED 子树设为未含 sandbox_sid，模拟二次迁入
+        ensure_readonly_acl(
+            &prot_ro_root,
+            host.user_sid(),
+            host.logon_sid(),
+            slot_sid.as_psid(),
+            ReadonlyAclSpec {
+                grant_generic: GENERIC_READ | GENERIC_EXECUTE,
+                required_specific: RX_SPECIFIC_MASK,
+                inherit_flags: INHERIT_OI_CI,
+                protected_mode: ProtectedSubtreeMode::RepairAll,
+            },
+        )
+        .unwrap();
+        apply_sddl_dacl(
+            &prot_ro_pkg,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        );
+        apply_sddl_dacl(&prot_ro_file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)");
+        ensure_readonly_acl(
+            &prot_ro_root,
+            host.user_sid(),
+            host.logon_sid(),
+            slot_sid.as_psid(),
+            ReadonlyAclSpec {
+                grant_generic: GENERIC_READ | GENERIC_EXECUTE,
+                required_specific: RX_SPECIFIC_MASK,
+                inherit_flags: INHERIT_OI_CI,
+                protected_mode: ProtectedSubtreeMode::RepairAll,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            check_readonly_acl_fast(
+                &prot_ro_pkg,
+                &normal_ok,
+                &restricted_ok,
+                &deny_rel,
+                RX_SPECIFIC_MASK,
+                true,
+            ),
+            (true, true),
+            "受保护子目录必须补齐宿主与 sandbox_sid"
+        );
+        assert_eq!(
+            check_readonly_acl_fast(
+                &prot_ro_file,
+                &normal_ok,
+                &restricted_ok,
+                &deny_rel,
+                RX_SPECIFIC_MASK,
+                false,
+            ),
+            (true, true),
+            "受保护子文件必须补齐宿主与 sandbox_sid"
+        );
+
+        let prot_rw_root = base.join("prot_rw_root");
+        let prot_rw_sub = prot_rw_root.join("sub");
+        let prot_rw_file = prot_rw_sub.join("data.txt");
+        std::fs::create_dir_all(&prot_rw_sub).unwrap();
+        std::fs::write(&prot_rw_file, b"hello").unwrap();
+        ensure_writable_wx_slot_acl(&prot_rw_root, host.user_sid(), slot_sid.as_psid()).unwrap();
+        apply_sddl_dacl(
+            &prot_rw_sub,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        );
+        apply_sddl_dacl(&prot_rw_file, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)");
+        ensure_writable_wx_slot_acl(&prot_rw_root, host.user_sid(), slot_sid.as_psid()).unwrap();
+        assert!(check_writable_wx_acl_fast(
+            &prot_rw_sub,
+            &wx_sids,
+            true,
+            false
+        ));
+        assert!(check_writable_wx_acl_fast(
+            &prot_rw_file,
+            &wx_sids,
+            false,
+            false
         ));
 
         let _ = std::fs::remove_dir_all(&base);

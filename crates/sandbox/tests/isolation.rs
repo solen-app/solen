@@ -1301,4 +1301,101 @@ print("VICTIM_INTACT_OK", flush=True)
             b"HOST_PRIVATE_SECRET"
         );
     }
+
+    #[tokio::test]
+    async fn pre_populated_site_dir_with_protected_mkdtemp_subdirs_is_readable() {
+        let py = dev_python();
+        let root = test_dir("protected-site-subdir");
+        let site_dir = root.join("site");
+        let pkg_dir = root.join("pkg");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. 先以 site_dir 运行一次，使 site_dir 顶层已带 sandbox_sid（验证后续迁入子目录不会因顶层快路径被跳过）
+        let mut policy = Policy::new();
+        policy.allow_python_runtime(&py).unwrap();
+        policy
+            .allow_read_only_dir(&pkg_dir)
+            .allow_read_map_dir(&site_dir)
+            .allow_read_write_dir(&data_dir);
+
+        let mut warmup = SpawnSpec::new(&py);
+        warmup
+            .current_dir(&data_dir)
+            .args(["-I", "-c", "print('WARMUP_OK')"])
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        assert!(
+            spawn(&warmup, Some(&policy))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+                .success()
+        );
+
+        // 2. 用 Python 宿主进程的 tempfile.mkdtemp(0o700) + shutil.move 构造并迁入带 SE_DACL_PROTECTED 与 OWNER RIGHTS 的子包
+        let prep_status = std::process::Command::new(&py)
+            .current_dir(&root)
+            .args([
+                "-I",
+                "-c",
+                r#"
+import pathlib, shutil, sys, tempfile
+site = pathlib.Path(sys.argv[1])
+tmp = pathlib.Path(tempfile.mkdtemp(dir=sys.argv[2]))
+pkg = tmp / "demo_dep"
+sub = pkg / "sub"
+sub.mkdir(parents=True)
+(pkg / "__init__.py").write_text("from .sub import helper\nTOKEN = 'wheel-ok-42'\n", encoding="utf-8")
+(sub / "__init__.py").write_text("", encoding="utf-8")
+(sub / "helper.py").write_text("VALUE = 99\n", encoding="utf-8")
+shutil.move(str(pkg), str(site / "demo_dep"))
+tmp.rmdir()
+"#,
+            ])
+            .arg(&site_dir)
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(prep_status.success());
+
+        // 3. 在沙盒内导入 demo_dep 与 demo_dep.sub.helper，确认绝不退化为 PEP 420 空命名空间包
+        let entry = pkg_dir.join("main.py");
+        std::fs::write(
+            &entry,
+            r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import demo_dep
+assert demo_dep.__file__ is not None, demo_dep
+assert demo_dep.TOKEN == "wheel-ok-42"
+assert demo_dep.helper.VALUE == 99
+print("PROTECTED_SITE_OK", flush=True)
+"#,
+        )
+        .unwrap();
+
+        let mut run = SpawnSpec::new(&py);
+        run.current_dir(&data_dir)
+            .args(["-I", "-X", "utf8"])
+            .arg(&entry)
+            .arg(&site_dir)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        let child = spawn(&run, Some(&policy)).unwrap();
+        let out = child.wait_with_output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "导入受保护迁入包失败：status={:?} stdout={stdout} stderr={stderr}",
+            out.status
+        );
+        assert_eq!(stdout.trim(), "PROTECTED_SITE_OK");
+    }
 }
