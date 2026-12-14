@@ -698,10 +698,12 @@ def on_resolve(ctx, req):
             ctx.check_cancelled()
             time.sleep(0.05)
     elif "hard_hang" in url:
-        ctx.on_cancel(lambda: time.sleep(8.0))
-        time.sleep(10.0)
+        (Path(ctx.data_dir) / "hang_entered").write_text("1", encoding="utf-8")
+        ctx.on_cancel(lambda: time.sleep(15.0))
+        time.sleep(15.0)
     elif "sibling_wait" in url:
-        time.sleep(8.0)
+        (Path(ctx.data_dir) / "sib_entered").write_text("1", encoding="utf-8")
+        time.sleep(15.0)
     elif "bad_wire_id" in url:
         sys.__stdout__.write('{"id": 999999, "ok": {}}\n')
         sys.__stdout__.flush()
@@ -748,9 +750,10 @@ if __name__ == "__main__":
         // 给 sibling_wait 留更长的超时，避免它自己先超时（此处 runner.timeout 为 1s，故改用 user cancel 触发 5s 升级强杀）
         let hang_cancel = CancellationToken::new();
         let hc = hang_cancel.clone();
+        let work_long = dir.join("work-long");
         let runner_long = make_arc_runner(
             &pdir,
-            &dir.join("work-long"),
+            &work_long,
             Arc::new(SlotGateRegistry::new()),
             Duration::from_secs(20),
         );
@@ -758,7 +761,15 @@ if __name__ == "__main__":
         let rl2 = runner_long.clone();
         let h1 = tokio::spawn(async move { rl1.resolve(&hang_req, None, &hc).await });
         let h2 = tokio::spawn(async move { rl2.resolve(&sib_req, None, &c2).await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let hang_flag = work_long.join("data/hang_entered");
+        let sib_flag = work_long.join("data/sib_entered");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !hang_flag.is_file() || !sib_flag.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("等待两条并发请求进入同一常驻子进程超时");
         hang_cancel.cancel();
         assert!(matches!(h1.await.unwrap(), Err(PluginError::Cancelled)));
         assert!(matches!(

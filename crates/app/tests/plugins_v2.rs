@@ -1831,11 +1831,12 @@ def on_resolve(_ctx, req):
             pass
     url = str(req["url"])
     acct = req.get("account_id")
-    if "vip-only.bin" in url:
+    if "vip-only.bin" in url or "vip-after-exp.bin" in url:
         if acct is None:
             fail("account_required", "需要登录", reason="missing")
         if acct != "acc-2":
-            fail("account_required", "当前账号无权访问 VIP 资源", reason="forbidden")
+            # 故意返回与实际传入账号不一致的 account_id，验证宿主严格按 attempt_account 推进轮转不死循环
+            fail("account_required", "当前账号无权访问 VIP 资源", reason="forbidden", account_id="stale-bogus-id")
     elif "expire-acc1.bin" in url:
         if acct == "acc-1":
             fail("account_required", "acc-1 会话已过期", reason="expired")
@@ -1884,6 +1885,8 @@ def on_download(ctx, req):
     dest.parent.mkdir(parents=True, exist_ok=True)
     while True:
         ctx.check_cancelled()
+        if not Path(ctx.data_dir).is_dir():
+            fail("broken", "在途下载期间共享 data_dir 被脚底删除")
         with urllib.request.urlopen(f"{{BASE}}/hold-state", timeout=5) as st:
             state = st.read().decode("utf-8").strip()
         if state == "go":
@@ -2083,6 +2086,23 @@ if __name__ == "__main__":
         "长驻 multiplex 子进程持有的残留可写 fd 绝不能篡改宿主已落盘文件"
     );
 
+    // 默认账号 acc-1 已 Expired 时，新建需登录的私有链接首轮匿名 Missing 后必须自动回退非默认 Active 账号 acc-2 完成下载
+    let tid_vip_fb = rt
+        .block_on(service.paste("https://vault.test/vip-after-exp.bin", &out_dir, 3025))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_vip_fb)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_vip_fb).unwrap().plugin_account.as_deref(),
+        Some("acc-2"),
+        "默认账号失效且匿名试探返回 Missing 时应自动回退其他 Active 账号"
+    );
+
     // 4. B4：将 acc-2 设为默认，启动慢速下载并挂起，在途执行同账号 acc-2 重登 -> 验证重登完成后任务自动恢复至 Done
     service
         .set_default_plugin_account("vault-mux", "acc-2")
@@ -2152,7 +2172,50 @@ if __name__ == "__main__":
         payload_v1
     );
 
-    // 6. B1-app：stateless / plugin-scope 协议 2 插件退登账号后，注册表在线 Runner 仍继续服务后续请求
+    // 6. R1 / B1-app：scope: "plugin" 存在在途匿名下载时退登最后一个账号不得脚底删除存活子进程的 data_dir；
+    //    而在完全空闲时退登最后一个账号则持独占写锁物理清扫 data_dir；stateless 退登后在线 Runner 继续可用
+    service
+        .set_default_plugin_account("vault-mux", "acc-1")
+        .unwrap();
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-2"))
+        .unwrap()
+        .unwrap();
+    // 此刻仅剩处于 Expired 态的默认账号 acc-1，新建 public.bin 必走匿名槽（plugin_account == None）
+    let _ = std::fs::remove_file(out_dir.join("pub-anon.zip"));
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_anon = dl_entered.notified();
+    let tid_anon_live = rt
+        .block_on(service.paste("https://vault.test/public.bin", &out_dir, 3045))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_anon);
+    assert_eq!(service.task(tid_anon_live).unwrap().plugin_account, None);
+    // 此刻 tid_anon_live 匿名下载正在 PluginShared 进程中运行，退登最后一个账号 acc-1 不得删掉共享 data_dir 导致匿名下载失败
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-1"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        dir.join("plugins/installed/vault-mux/data").is_dir(),
+        "存在在途共享目录子进程时严禁物理删除共享 data_dir"
+    );
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_anon_live)),
+        Status::Done
+    );
+    // 无任何在途任务时登录并退登最后一个账号 acc-3 -> 共享进程优雅关停并在独占写锁下物理清扫 data_dir
+    login_quick(&service, "vault-mux", "uid", "acc-3");
+    rt.block_on(service.logout_plugin_account("vault-mux", "acc-3"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !dir.join("plugins/installed/vault-mux/data").exists(),
+        "完全空闲时退登最后一个账号应关停共享子进程并物理清扫 data_dir"
+    );
+
     login_quick(&service, "stateless-auth", "u", "s-1");
     rt.block_on(service.logout_plugin_account("stateless-auth", "s-1"))
         .unwrap()

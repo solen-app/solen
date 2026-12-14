@@ -14,7 +14,7 @@
 //! 格式的选画质，是直播的取它的 HLS 格式交给自己的引擎录；要登录的开登录用的网页；它不支持这个网址、给的是播放列表或没有
 //! 能下的格式时到网页里找流；装坏了时停下等用户重装。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1830,7 +1830,9 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
+        let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
         let mut rejected_accounts: Vec<String> = Vec::new();
+        let mut tried_anonymous = false;
         let mut fallback_to_other_active = false;
         let output = loop {
             if self.plugins.state(&plugin).is_some_and(|s| s.busy()) {
@@ -1851,7 +1853,7 @@ impl Shared {
                 .write(|tx| store::plugin_accounts(tx, &plugin))
                 .map_err(|error| Stop::of(&error))?;
             let attempt_account = if let Some(bound) = task.plugin_account.as_ref()
-                && !rejected_accounts.iter().any(|r| r == bound)
+                && !tried_accounts.contains(bound)
             {
                 Some(bound.clone())
             } else {
@@ -1860,7 +1862,7 @@ impl Shared {
                     .find(|a| {
                         a.is_default
                             && a.state == PluginAccountState::Active
-                            && !rejected_accounts.iter().any(|r| r == &a.account_id)
+                            && !tried_accounts.contains(&a.account_id)
                     })
                     .map(|a| a.account_id.clone());
                 if fallback_to_other_active {
@@ -1869,7 +1871,7 @@ impl Shared {
                             .iter()
                             .find(|a| {
                                 a.state == PluginAccountState::Active
-                                    && !rejected_accounts.iter().any(|r| r == &a.account_id)
+                                    && !tried_accounts.contains(&a.account_id)
                             })
                             .map(|a| a.account_id.clone())
                     })
@@ -1878,18 +1880,34 @@ impl Shared {
                     default_active
                 }
             };
-            if !rejected_accounts.is_empty() && attempt_account.is_none() {
+            if attempt_account.is_none() && (!rejected_accounts.is_empty() || tried_anonymous) {
+                let (reason, target, message) = if !rejected_accounts.is_empty() {
+                    (
+                        solen_plugin::AccountReason::Forbidden,
+                        AccountWaitTarget::OtherAccount(rejected_accounts),
+                        "当前已登录账号无权访问此内容，请登录其他有权访问的账号".to_owned(),
+                    )
+                } else {
+                    (
+                        solen_plugin::AccountReason::Missing,
+                        AccountWaitTarget::AnyAccount,
+                        "此内容需要登录插件账号后才能访问".to_owned(),
+                    )
+                };
                 let wait = AccountWait {
                     plugin: plugin.clone(),
-                    reason: solen_plugin::AccountReason::Forbidden,
-                    target: AccountWaitTarget::OtherAccount(rejected_accounts),
-                    message: "当前已登录账号无权访问此内容，请登录其他有权访问的账号".to_owned(),
+                    reason,
+                    target,
+                    message,
                 };
                 let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
                 return Ok(Next::ask(Asked {
                     account_wait: Some(wait),
                     ..Asked::plain(offer)
                 }));
+            }
+            if attempt_account.is_none() {
+                tried_anonymous = true;
             }
             self.step(
                 flow,
@@ -1934,12 +1952,32 @@ impl Shared {
                 }
                 Err(PluginError::AccountRequired {
                     reason,
-                    account_id: reported,
+                    account_id: _,
                     message,
                 }) => {
-                    let used = reported.or(attempt_account);
+                    // 严格以宿主本轮实际传入的 attempt_account 为准，禁止不可信插件返回的 account_id 破坏轮转收敛性
+                    let used = attempt_account;
+                    if let Some(ref acc) = used {
+                        tried_accounts.insert(acc.clone());
+                    }
+                    let has_untried_active = || -> Result<bool, Stop> {
+                        Ok(self
+                            .write(|tx| store::plugin_accounts(tx, &plugin))
+                            .map_err(|error| Stop::of(&error))?
+                            .into_iter()
+                            .any(|a| {
+                                a.state == PluginAccountState::Active
+                                    && !tried_accounts.contains(&a.account_id)
+                            }))
+                    };
                     let target = match reason {
-                        solen_plugin::AccountReason::Missing => AccountWaitTarget::AnyAccount,
+                        solen_plugin::AccountReason::Missing => {
+                            if used.is_none() && has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            }
+                            AccountWaitTarget::AnyAccount
+                        }
                         solen_plugin::AccountReason::Expired => {
                             if let Some(acc) = used {
                                 self.write(|tx| {
@@ -1949,37 +1987,16 @@ impl Shared {
                                 self.plugin_changed(&plugin);
                                 if task.plugin_account.as_deref() == Some(acc.as_str()) {
                                     AccountWaitTarget::Specific(acc)
-                                } else {
-                                    let has_other_active = self
-                                        .write(|tx| store::plugin_accounts(tx, &plugin))
-                                        .map_err(|error| Stop::of(&error))?
-                                        .into_iter()
-                                        .any(|a| {
-                                            a.account_id != acc
-                                                && a.state == PluginAccountState::Active
-                                                && !rejected_accounts
-                                                    .iter()
-                                                    .any(|r| r == &a.account_id)
-                                        });
-                                    if has_other_active {
-                                        fallback_to_other_active = true;
-                                        continue;
-                                    }
-                                    AccountWaitTarget::AnyAccount
-                                }
-                            } else {
-                                let has_other_active = self
-                                    .write(|tx| store::plugin_accounts(tx, &plugin))
-                                    .map_err(|error| Stop::of(&error))?
-                                    .into_iter()
-                                    .any(|a| {
-                                        a.state == PluginAccountState::Active
-                                            && !rejected_accounts.iter().any(|r| r == &a.account_id)
-                                    });
-                                if has_other_active && !fallback_to_other_active {
+                                } else if has_untried_active()? {
                                     fallback_to_other_active = true;
                                     continue;
+                                } else {
+                                    AccountWaitTarget::AnyAccount
                                 }
+                            } else if has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            } else {
                                 AccountWaitTarget::AnyAccount
                             }
                         }
@@ -1995,15 +2012,7 @@ impl Shared {
                                 task.plugin_account = None;
                             }
                             // 5.5：若插件下还有尚未尝试过的 active 账号，自动继续轮询尝试；全部无权才停在 OtherAccount / AnyAccount
-                            let has_untried_active = self
-                                .write(|tx| store::plugin_accounts(tx, &plugin))
-                                .map_err(|error| Stop::of(&error))?
-                                .into_iter()
-                                .any(|a| {
-                                    a.state == PluginAccountState::Active
-                                        && !rejected_accounts.iter().any(|r| r == &a.account_id)
-                                });
-                            if has_untried_active {
+                            if has_untried_active()? {
                                 fallback_to_other_active = true;
                                 continue;
                             }

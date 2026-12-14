@@ -94,31 +94,38 @@ struct Worker {
     stderr: Arc<Mutex<String>>,
     reading: Option<tokio::task::JoinHandle<()>>,
     next_id: u64,
+    shared_dir_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl Worker {
     /// 停止进程（协议 >= 2 先发 3 秒 `op: "shutdown"`，逾时再强杀进程组并等待至多 [`STOP_WAIT`]）。
     async fn stop(mut self) {
+        let dir_guard = self.shared_dir_guard.take();
         let Some(mut child) = self.child.take() else {
+            drop(dir_guard);
             return;
         };
         if self.protocol >= PROTOCOL_V2
             && let (Some(stdin), Some(stdout)) = (self.stdin.take(), self.stdout.take())
         {
             let _ = shutdown_single_process(stdin, stdout, &mut child, self.next_id).await;
+            drop(dir_guard);
             return;
         }
         drop(self.stdin.take());
         drop(self.stdout.take());
         force_kill_child(&mut child).await;
+        drop(dir_guard);
     }
 
     /// 供协议 >= 2 的 `hello_check` / `plugin-check` 使用：严格校验 `shutdown` 收到 `ok` 且子进程以退出码 0 正常结束。
     async fn stop_strict(mut self) -> Result<(), String> {
+        let dir_guard = self.shared_dir_guard.take();
         let Some(mut child) = self.child.take() else {
+            drop(dir_guard);
             return Ok(());
         };
-        if self.protocol >= PROTOCOL_V2 {
+        let res = if self.protocol >= PROTOCOL_V2 {
             let stdin = self.stdin.take().expect("worker stdin 存在");
             let stdout = self.stdout.take().expect("worker stdout 存在");
             shutdown_single_process(stdin, stdout, &mut child, self.next_id).await
@@ -127,7 +134,9 @@ impl Worker {
             drop(self.stdout.take());
             force_kill_child(&mut child).await;
             Ok(())
-        }
+        };
+        drop(dir_guard);
+        res
     }
 
     fn alive(&mut self) -> bool {
@@ -139,15 +148,19 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let dir_guard = self.shared_dir_guard.take();
         let Some(child) = self.child.take() else {
+            drop(dir_guard);
             return;
         };
         let Some(pid) = child.id() else {
+            drop(dir_guard);
             return;
         };
         let mut child = child;
         if tokio::runtime::Handle::try_current().is_ok() {
             let handle = tokio::spawn(async move {
+                let _keep_dir = dir_guard;
                 let killed = tokio::process::Command::from(killer(pid)).status().await;
                 if !killed.is_ok_and(|status| status.success()) {
                     let _signalled = child.start_kill();
@@ -163,6 +176,7 @@ impl Drop for Worker {
                 let _signalled = child.start_kill();
             }
             let _exited = child.wait();
+            drop(dir_guard);
         }
     }
 }
@@ -306,8 +320,12 @@ impl Runner {
             .join(format!("task-{task_id}"))
     }
 
-    /// 等待给定 `task_id` 在此运行器关联的所有常驻子进程上的阻塞 I/O 完全收尾（或进程已退出）。
+    /// 等待给定 `task_id` 在此插件跨代际所有常驻子进程上的阻塞 I/O 完全收尾（或进程已退出）。
     pub async fn wait_task_settled(&self, task_id: i64) {
+        self.config
+            .slot_gates
+            .wait_task_settled(self.id(), task_id)
+            .await;
         let procs = self.active_tracked_multiplex();
         for proc in procs {
             proc.wait_task_settled(task_id).await;
@@ -397,27 +415,62 @@ impl Runner {
         self.drain_idle_pools().await;
     }
 
-    /// 在不废止当前运行器的前提下，若 `scope: "plugin"` 共享常驻进程当前已无活跃会话与在途请求则将其优雅关停。
-    pub async fn shutdown_plugin_shared_if_idle(&self) {
-        let maybe_idle = {
-            let mut slots = self.multiplex_slots.lock().await;
-            let is_idle = slots
-                .get(&SlotKey::PluginShared)
-                .is_some_and(|p| p.is_idle_now());
-            if is_idle {
-                slots.remove(&SlotKey::PluginShared)
-            } else {
-                None
+    /// 非 `account` 作用域插件退登最后一个账号时：先优雅关停当前空闲的共享目录子进程（含 `PluginShared`、`Quick` 与无状态空闲池），
+    /// 随后仅在获得跨代际独占写守卫（确认此刻无任何存活子进程持有根 `data_dir` / `cache_dir`）时物理清扫 `data_dir` 与非 `staging/` 的 `cache_dir`。
+    pub async fn purge_shared_dirs_if_idle(&self) -> bool {
+        if self.is_multiplex() {
+            let idle_procs = {
+                let mut slots = self.multiplex_slots.lock().await;
+                let shared_busy = slots
+                    .get(&SlotKey::PluginShared)
+                    .is_some_and(|p| !p.is_idle_now());
+                let quick_busy = slots.get(&SlotKey::Quick).is_some_and(|p| !p.is_idle_now());
+                if shared_busy || quick_busy {
+                    return false;
+                }
+                let mut removed = Vec::new();
+                if let Some(p) = slots.remove(&SlotKey::PluginShared) {
+                    removed.push(p);
+                }
+                if let Some(q) = slots.remove(&SlotKey::Quick) {
+                    removed.push(q);
+                }
+                removed
+            };
+            for proc in idle_procs {
+                proc.shutdown_now().await;
             }
-        };
-        if let Some(proc) = maybe_idle {
-            proc.shutdown_now().await;
-            let _guard = self
-                .config
-                .slot_gates
-                .evict_and_lock(self.id(), SlotKey::PluginShared)
-                .await;
+        } else {
+            self.drain_idle_pools().await;
         }
+
+        let Some(write_guard) = self
+            .config
+            .slot_gates
+            .try_acquire_shared_dir_write(self.id())
+        else {
+            return false;
+        };
+        let data_dir = self.config.data_dir.clone();
+        let cache_dir = self.config.cache_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(&data_dir);
+            if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy() != "staging" {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            let _ = std::fs::remove_dir_all(&path);
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        drop(write_guard);
+        true
     }
 
     /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）。
@@ -1826,6 +1879,18 @@ impl Runner {
             (self.config.data_dir.clone(), self.config.cache_dir.clone())
         };
 
+        let uses_root_shared_dir = proc_data_dir == self.config.data_dir;
+        let shared_dir_guard = if uses_root_shared_dir {
+            Some(
+                self.config
+                    .slot_gates
+                    .acquire_shared_dir_read(self.id(), cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         let (sdk_path, tmp_dir) =
             prepare_dirs_and_sdk_at(&proc_data_dir, &proc_cache_dir, &self.config.sdk_dir)?;
         let python = self
@@ -1929,6 +1994,7 @@ impl Runner {
             stderr,
             reading,
             next_id: 1,
+            shared_dir_guard,
         };
 
         let runtimes_wire: BTreeMap<&str, String> = self

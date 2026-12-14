@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Notify, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{
+    Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::manifest::{
@@ -96,6 +98,8 @@ struct GateSlot {
 #[derive(Default)]
 pub struct SlotGateRegistry {
     gates: Mutex<HashMap<(String, SlotKey), Arc<GateSlot>>>,
+    shared_dir_locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    tracked_procs: Mutex<HashMap<String, Vec<Weak<MultiplexProc>>>>,
 }
 
 impl std::fmt::Debug for SlotGateRegistry {
@@ -110,6 +114,71 @@ impl std::fmt::Debug for SlotGateRegistry {
 impl SlotGateRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn shared_dir_lock(&self, plugin_id: &str) -> Arc<RwLock<()>> {
+        let mut map = self
+            .shared_dir_locks
+            .lock()
+            .expect("shared_dir_locks 锁不会中毒");
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        map.entry(plugin_id.to_owned())
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+
+    /// 获取插件共享根 `data_dir` / `cache_dir` 的读守卫（子进程存活期间一直持有，防止在途进程运行时被退登整目录删除）。
+    pub async fn acquire_shared_dir_read(
+        &self,
+        plugin_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedRwLockReadGuard<()>, PluginError> {
+        let lock = self.shared_dir_lock(plugin_id);
+        tokio::select! {
+            guard = lock.read_owned() => Ok(guard),
+            () = cancel.cancelled() => Err(PluginError::Cancelled),
+        }
+    }
+
+    /// 非阻塞尝试获取插件共享根 `data_dir` / `cache_dir` 的独占写守卫（仅在跨所有代际无任何共享目录子进程存活时成功）。
+    pub fn try_acquire_shared_dir_write(
+        &self,
+        plugin_id: &str,
+    ) -> Option<OwnedRwLockWriteGuard<()>> {
+        self.shared_dir_lock(plugin_id).try_write_owned().ok()
+    }
+
+    /// 跨 `Runner` 代际登记存活的 `MultiplexProc`，供热换后等待旧代排干进程的目标任务 I/O 收尾。
+    pub(crate) fn register_proc(&self, plugin_id: &str, proc: &Arc<MultiplexProc>) {
+        let mut map = self.tracked_procs.lock().expect("tracked_procs 锁不会中毒");
+        let list = map.entry(plugin_id.to_owned()).or_default();
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(proc));
+    }
+
+    /// 跨所有 `Runner` 代际等待插件 `plugin_id` 关联的全部常驻进程在给定 `task_id` 上的阻塞 I/O 完全收尾（或进程已退出）。
+    pub async fn wait_task_settled(&self, plugin_id: &str, task_id: i64) {
+        let procs = {
+            let mut map = self.tracked_procs.lock().expect("tracked_procs 锁不会中毒");
+            let mut active = Vec::new();
+            if let Some(list) = map.get_mut(plugin_id) {
+                list.retain(|weak| {
+                    if let Some(strong) = weak.upgrade() {
+                        active.push(strong);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if list.is_empty() {
+                    map.remove(plugin_id);
+                }
+            }
+            active
+        };
+        for proc in procs {
+            proc.wait_task_settled(task_id).await;
+        }
     }
 
     fn entry(&self, plugin_id: &str, key: SlotKey) -> Arc<GateSlot> {
@@ -540,6 +609,16 @@ impl MultiplexProc {
             &spec.base_cache_dir,
             &spec.slot_key,
         );
+        let uses_root_shared_dir = slot_data_dir == spec.base_data_dir;
+        let shared_dir_guard = if uses_root_shared_dir {
+            Some(
+                spec.slot_gates
+                    .acquire_shared_dir_read(&spec.plugin.manifest.id, cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let suppress_stderr = role == SessionRole::Login;
 
         for kind in &spec.plugin.manifest.runtimes {
@@ -709,10 +788,12 @@ impl MultiplexProc {
                     }
                 };
                 drop(slot_guard);
+                drop(shared_dir_guard);
                 return Err(final_err);
             }
         };
 
+        let plugin_id = spec.plugin.manifest.id.clone();
         let proc = Arc::new(Self {
             slot_key: spec.slot_key,
             slot_data_dir,
@@ -734,11 +815,20 @@ impl MultiplexProc {
             stderr,
             lifecycle: tokio::sync::Mutex::new(None),
         });
+        spec.slot_gates.register_proc(&plugin_id, &proc);
 
         let proc_bg = proc.clone();
         let handle = tokio::spawn(async move {
-            run_multiplex_lifecycle(proc_bg, stdout, child, stderr_task, evict_token, slot_guard)
-                .await;
+            run_multiplex_lifecycle(
+                proc_bg,
+                stdout,
+                child,
+                stderr_task,
+                evict_token,
+                slot_guard,
+                shared_dir_guard,
+            )
+            .await;
         });
         *proc.lifecycle.lock().await = Some(handle);
 
@@ -1334,6 +1424,7 @@ async fn run_multiplex_lifecycle(
     mut stderr_task: Option<tokio::task::JoinHandle<()>>,
     evict_token: CancellationToken,
     _slot_guard: OwnedMutexGuard<()>,
+    _shared_dir_guard: Option<OwnedRwLockReadGuard<()>>,
 ) {
     let mut idle_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
 

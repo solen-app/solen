@@ -1293,9 +1293,11 @@ impl Shared {
     pub(super) async fn discard_web(&self, task: &Task) -> Result<(), crate::Error> {
         let id = task.id;
         if let Some(spec) = task.spec.web() {
-            if let Some(runner) = self.plugins.runner(&spec.plugin) {
-                runner.wait_task_settled(id.0).await;
-            }
+            self.plugins
+                .home()
+                .slot_gates()
+                .wait_task_settled(&spec.plugin, id.0)
+                .await;
             self.clean_web_plugin_artifacts(&spec.plugin, task.plugin_account.as_deref(), id)
                 .await;
             if let Some(runner) = self.plugins.runner(&spec.plugin)
@@ -1344,12 +1346,14 @@ async fn promote_and_verify_staged_track(
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("核验文件名无效：{}", verified_file.display()))?;
     let incoming = parent.join(format!(".incoming-{name}"));
+    let isolating = parent.join(format!(".isolating-{name}"));
     let _ = tokio::fs::remove_file(&incoming).await;
     tokio::fs::rename(staging_file, &incoming)
         .await
         .map_err(|err| format!("插件未写出成品文件 {}：{err}", staging_file.display()))?;
 
     let incoming_c = incoming.clone();
+    let isolating_c = isolating.clone();
     let verified_c = verified_file.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<u64, String> {
         use std::io::{Read as _, Write as _};
@@ -1373,12 +1377,12 @@ async fn promote_and_verify_staged_track(
                 return Ok(actual_size);
             }
 
-            let _ = std::fs::remove_file(&verified_c);
+            let _ = std::fs::remove_file(&isolating_c);
             let mut dst = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&verified_c)
-                .map_err(|err| format!("创建宿主隔离成品 {} 失败：{err}", verified_c.display()))?;
+                .open(&isolating_c)
+                .map_err(|err| format!("创建宿主隔离临时文件 {} 失败：{err}", isolating_c.display()))?;
             let mut copied = 0u64;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
@@ -1389,7 +1393,7 @@ async fn promote_and_verify_staged_track(
                     break;
                 }
                 dst.write_all(&buf[..n])
-                    .map_err(|err| format!("写入宿主隔离成品失败：{err}"))?;
+                    .map_err(|err| format!("写入宿主隔离临时文件失败：{err}"))?;
                 copied = copied.saturating_add(n as u64);
                 if copied > actual_size {
                     return Err(format!(
@@ -1403,16 +1407,19 @@ async fn promote_and_verify_staged_track(
                 ));
             }
             dst.sync_all()
-                .map_err(|err| format!("刷新宿主隔离成品失败：{err}"))?;
+                .map_err(|err| format!("刷新宿主隔离临时文件失败：{err}"))?;
             drop(dst);
             drop(src_file);
+            std::fs::rename(&isolating_c, &verified_c).map_err(|err| {
+                format!("原子落定宿主隔离成品 {} 失败：{err}", verified_c.display())
+            })?;
             let _ = std::fs::remove_file(&incoming_c);
             Ok(actual_size)
         })();
 
         if result.is_err() {
             let _ = std::fs::remove_file(&incoming_c);
-            let _ = std::fs::remove_file(&verified_c);
+            let _ = std::fs::remove_file(&isolating_c);
         }
         result
     })

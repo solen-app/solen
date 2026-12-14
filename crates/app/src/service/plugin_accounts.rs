@@ -75,6 +75,15 @@ impl PluginFlows {
             None => None,
         }
     }
+
+    pub(super) fn has_active_flow(&self, plugin_id: &str) -> bool {
+        if self.active_login(plugin_id).is_some() {
+            return true;
+        }
+        lock(&self.browses)
+            .values()
+            .any(|b| b.plugin_id == plugin_id && !b.closed.load(Ordering::Acquire))
+    }
 }
 
 pub(super) struct ActiveLoginFlow {
@@ -826,65 +835,121 @@ impl Shared {
         account_id: &str,
         into_account_required: bool,
     ) -> (Vec<TaskId>, Vec<TaskId>) {
-        let (wait_stopped, queued_to_park) = {
+        let logout_wait_and_offer = into_account_required.then(|| {
+            let wait = AccountWait {
+                plugin: plugin_id.to_owned(),
+                reason: AccountReason::Expired,
+                target: AccountWaitTarget::Specific(account_id.to_owned()),
+                message: "原绑定账号已退出登录，请重新登录该账号后继续".to_owned(),
+            };
+            let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+            (wait, offer)
+        });
+
+        let (wait_stopped, mut paused_pending, mut paused_web) = {
             let mut store = lock(&self.store);
             let tasks = match self.tasks_in(&mut store) {
                 Ok(t) => t,
                 Err(_) => return (Vec::new(), Vec::new()),
             };
-            let running = lock(&self.running);
             let mut wait_stopped = Vec::new();
-            let mut queued_to_park = Vec::new();
-            for task in tasks {
-                if task.plugin_account.as_deref() != Some(account_id) {
-                    continue;
-                }
-                let is_pending = task.spec.pending().is_some();
-                let belongs = match &task.spec.kind {
-                    crate::Kind::Web(web) => web.plugin == plugin_id,
-                    crate::Kind::Pending(_) => {
-                        self.plugins.claims().matching_plugins_sync(&task.spec.url).0.iter().any(|p| p == plugin_id)
-                            || running.get(&task.id).and_then(|r| r.step.as_ref()).is_some_and(|step| {
-                                matches!(step, super::Step::Resolving { plugin } | super::Step::Installing { plugin, .. } if plugin == plugin_id)
-                            })
+            let mut immediate_to_park = Vec::new();
+            let mut immediate_to_pause = Vec::new();
+            {
+                let running = lock(&self.running);
+                let discarding = lock(&self.discarding);
+                for task in tasks {
+                    if task.plugin_account.as_deref() != Some(account_id) {
+                        continue;
                     }
-                    _ => false,
-                };
-                if !belongs {
-                    continue;
-                }
-                if let Some(run_entry) = running.get(&task.id) {
-                    run_entry.control.cancel();
-                    wait_stopped.push((task.id, is_pending, run_entry.stopped.clone()));
-                } else if into_account_required && task.status == Status::Queued {
-                    queued_to_park.push(task.id);
+                    let is_pending = task.spec.pending().is_some();
+                    let belongs = match &task.spec.kind {
+                        crate::Kind::Web(web) => web.plugin == plugin_id,
+                        crate::Kind::Pending(_) => {
+                            self.plugins
+                                .claims()
+                                .matching_plugins_sync(&task.spec.url)
+                                .0
+                                .iter()
+                                .any(|p| p == plugin_id)
+                                || running
+                                    .get(&task.id)
+                                    .and_then(|r| r.step.as_ref())
+                                    .is_some_and(|step| {
+                                        matches!(
+                                            step,
+                                            super::Step::Resolving { plugin }
+                                                | super::Step::Installing { plugin, .. }
+                                                if plugin == plugin_id
+                                        )
+                                    })
+                        }
+                        _ => false,
+                    };
+                    if !belongs {
+                        continue;
+                    }
+                    if let Some(run_entry) = running.get(&task.id) {
+                        run_entry.control.cancel();
+                        wait_stopped.push((task.id, is_pending, run_entry.stopped.clone()));
+                    } else if !discarding.contains(&task.id) && task.status == Status::Queued {
+                        if into_account_required {
+                            immediate_to_park.push(task.id);
+                        } else {
+                            immediate_to_pause.push((task.id, is_pending));
+                        }
+                    }
                 }
             }
-            (wait_stopped, queued_to_park)
+
+            // 在释放 store 锁等待 running 任务停止前，原子将同账号 Queued 任务移出队列，防止在跑任务退出调用 drain_queue() 时将其唤醒
+            if let Some((wait, offer)) = &logout_wait_and_offer {
+                for tid in immediate_to_park {
+                    let mut ending = Ending::of(Status::Waiting(Ask::AccountRequired));
+                    ending.account_wait = Some(wait.clone());
+                    let saved = self.save_in(&mut store, tid, &ending);
+                    lock(&self.offers)
+                        .insert(tid, Asked::account_required(offer.clone(), wait.clone()));
+                    self.announce_in(
+                        &mut store,
+                        tid,
+                        ending,
+                        Some(offer.clone()),
+                        Vec::new(),
+                        saved,
+                    );
+                }
+            }
+            let mut init_pending = Vec::new();
+            let mut init_web = Vec::new();
+            for (tid, is_pending) in immediate_to_pause {
+                let ending = Ending::of(Status::Paused);
+                let saved = self.save_in(&mut store, tid, &ending);
+                self.announce_in(&mut store, tid, ending, None, Vec::new(), saved);
+                if is_pending {
+                    init_pending.push(tid);
+                } else {
+                    init_web.push(tid);
+                }
+            }
+            (wait_stopped, init_pending, init_web)
         };
 
         for (_, _, mut stopped) in wait_stopped.iter().cloned() {
             let _ = stopped.wait_for(|done| *done).await;
         }
-        if let Some(runner) = self.plugins.runner(plugin_id) {
-            for (tid, _, _) in &wait_stopped {
-                runner.wait_task_settled(tid.0).await;
-            }
+        for (tid, _, _) in &wait_stopped {
+            self.plugins
+                .home()
+                .slot_gates()
+                .wait_task_settled(plugin_id, tid.0)
+                .await;
         }
 
-        if into_account_required {
-            let mut to_park: Vec<TaskId> = wait_stopped.into_iter().map(|(id, _, _)| id).collect();
-            to_park.extend(queued_to_park);
-            if !to_park.is_empty() {
-                let wait = AccountWait {
-                    plugin: plugin_id.to_owned(),
-                    reason: AccountReason::Expired,
-                    target: AccountWaitTarget::Specific(account_id.to_owned()),
-                    message: "原绑定账号已退出登录，请重新登录该账号后继续".to_owned(),
-                };
-                let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+        if let Some((wait, offer)) = logout_wait_and_offer {
+            if !wait_stopped.is_empty() {
                 let mut store = lock(&self.store);
-                for tid in to_park {
+                for (tid, _, _) in wait_stopped {
                     if lock(&self.running).contains_key(&tid)
                         || lock(&self.discarding).contains(&tid)
                     {
@@ -896,7 +961,8 @@ impl Shared {
                         let mut ending = Ending::of(Status::Waiting(Ask::AccountRequired));
                         ending.account_wait = Some(wait.clone());
                         let saved = self.save_in(&mut store, tid, &ending);
-                        lock(&self.offers).insert(tid, Asked::plain(offer.clone()));
+                        lock(&self.offers)
+                            .insert(tid, Asked::account_required(offer.clone(), wait.clone()));
                         self.announce_in(
                             &mut store,
                             tid,
@@ -911,8 +977,6 @@ impl Shared {
             return (Vec::new(), Vec::new());
         }
 
-        let mut paused_pending = Vec::new();
-        let mut paused_web = Vec::new();
         let mut store = lock(&self.store);
         for (tid, is_pending, _) in wait_stopped {
             if let Ok(current) = self.task_in(&mut store, tid)
@@ -1021,16 +1085,13 @@ impl Shared {
             }
             if runner.is_multiplex() && runner.session_scope() == SessionScope::Account {
                 runner.shutdown_account_slot(account_id).await;
-            } else if runner.is_multiplex() {
-                if remaining_other_accounts == 0 {
-                    runner.shutdown_plugin_shared_if_idle().await;
-                }
-            } else {
+            } else if !runner.is_multiplex() {
                 runner.drain_idle_stateless().await;
             }
         }
 
-        // 第 4 步：确认子进程完全退出后，整目录删除该账号的本地会话与缓存目录
+        // 第 4 步：确认子进程完全退出后，整目录删除该账号的本地会话与缓存目录；
+        // 对非 account 作用域插件退登最后一个账号时，仅在无活跃交互 flow 且成功获取跨代际独占写锁（零存活子进程）时清理共享目录。
         let is_account_scoped = runner
             .as_ref()
             .is_some_and(|r| r.is_multiplex() && r.session_scope() == SessionScope::Account);
@@ -1040,25 +1101,38 @@ impl Shared {
                 .remove_account_dirs(plugin_id, account_id)
                 .await;
         }
-        if !is_account_scoped && remaining_other_accounts == 0 {
-            let data_dir = self.plugins.home().data_dir(plugin_id);
-            let cache_dir = self.plugins.home().cache_dir(plugin_id);
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_dir_all(&data_dir);
-                if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-                    for entry in entries.flatten() {
-                        if entry.file_name().to_string_lossy() != "staging" {
-                            let path = entry.path();
-                            if path.is_dir() {
-                                let _ = std::fs::remove_dir_all(&path);
-                            } else {
-                                let _ = std::fs::remove_file(&path);
+        if !is_account_scoped
+            && remaining_other_accounts == 0
+            && !self.plugin_flows.has_active_flow(plugin_id)
+        {
+            if let Some(ref runner) = runner {
+                let _ = runner.purge_shared_dirs_if_idle().await;
+            } else if let Some(write_guard) = self
+                .plugins
+                .home()
+                .slot_gates()
+                .try_acquire_shared_dir_write(plugin_id)
+            {
+                let data_dir = self.plugins.home().data_dir(plugin_id);
+                let cache_dir = self.plugins.home().cache_dir(plugin_id);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&data_dir);
+                    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+                        for entry in entries.flatten() {
+                            if entry.file_name().to_string_lossy() != "staging" {
+                                let path = entry.path();
+                                if path.is_dir() {
+                                    let _ = std::fs::remove_dir_all(&path);
+                                } else {
+                                    let _ = std::fs::remove_file(&path);
+                                }
                             }
                         }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
+                drop(write_guard);
+            }
         }
 
         // 第 5 步：统计宿主私有 verified/ 中已通过核验的完整轨字节，在同一 SQLite 事务内删除 plugin_account、
