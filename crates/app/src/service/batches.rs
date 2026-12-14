@@ -31,6 +31,12 @@ use crate::{
 /// 预览阶段后台探测的并发上限。
 pub(super) const BATCH_PROBE_CONCURRENCY: usize = 6;
 
+/// 预览批次后台探测的运行句柄（取消令牌与退出完成通知）。
+pub(super) struct BatchProberHandle {
+    pub(super) cancel: CancellationToken,
+    pub(super) done: tokio::sync::watch::Receiver<bool>,
+}
+
 /// 多条提交（粘贴、导入文本或拖入文件）的分流结果：1 条及以下走原有单任务流程，2 条及以上有效项进入批量预览。
 #[derive(Debug)]
 pub enum SubmitOutcome {
@@ -352,15 +358,55 @@ impl Shared {
     }
 
     pub(super) fn cancel_all_batch_probers(&self) {
-        for (_, token) in lock(&self.batch_probers).drain() {
-            token.cancel();
+        for (_, handle) in lock(&self.batch_probers).drain() {
+            handle.cancel.cancel();
+        }
+    }
+
+    /// 取消所有在途的预览批次后台探测并异步等待它们全部退出（在账号退登删目录或插件停用/卸载前调用，杜绝竞态复活孤儿目录）。
+    pub(super) async fn cancel_and_wait_all_preview_probers(&self) {
+        let receivers: Vec<tokio::sync::watch::Receiver<bool>> = {
+            let mut map = lock(&self.batch_probers);
+            map.drain()
+                .map(|(_, handle)| {
+                    handle.cancel.cancel();
+                    handle.done
+                })
+                .collect()
+        };
+        for mut rx in receivers {
+            let _ = rx.wait_for(|done| *done).await;
         }
     }
 
     fn cancel_batch_prober(&self, id: BatchId) {
-        if let Some(token) = lock(&self.batch_probers).remove(&id) {
-            token.cancel();
+        if let Some(handle) = lock(&self.batch_probers).remove(&id) {
+            handle.cancel.cancel();
         }
+    }
+
+    /// 计算预览批次中归属来源插件认领条目的条目级认证作用域表（外链与非插件批次不入表，防止误跳过其他插件已有任务）。
+    pub(super) fn batch_item_account_scopes(
+        &self,
+        batch: &Batch,
+    ) -> HashMap<BatchItemId, Option<String>> {
+        let BatchSource::Plugin {
+            plugin_id,
+            account_id,
+            ..
+        } = &batch.source
+        else {
+            return HashMap::new();
+        };
+        let mut scopes = HashMap::new();
+        for item in &batch.items {
+            if let Some(url) = &item.url
+                && self.plugins.static_plugin_claims_url(plugin_id, url)
+            {
+                scopes.insert(item.id, account_id.clone());
+            }
+        }
+        scopes
     }
 
     async fn dispatch_parsed_intake(
@@ -419,6 +465,238 @@ impl Shared {
             created_at,
         })?;
         Ok(SubmitOutcome::Batch(Box::new(batch)))
+    }
+
+    pub(super) fn create_batch_from_browse(
+        self: &Arc<Self>,
+        outcome: crate::BrowseOutcome,
+        folder: &Path,
+        auto_categorize: bool,
+        created_at: i64,
+    ) -> Result<Batch, Error> {
+        if outcome.entries.is_empty() {
+            return Err(intake::InputError::Empty.into());
+        }
+        if outcome.entries.len() > intake::MAX_LINES {
+            return Err(intake::InputError::TooMany(outcome.entries.len()).into());
+        }
+        let entries: Vec<BatchEntryInput> = outcome
+            .entries
+            .into_iter()
+            .map(|item| {
+                let raw_text = item.url.to_string();
+                if !matches!(item.url.scheme(), "http" | "https") {
+                    return BatchEntryInput {
+                        raw_text,
+                        parsed: Err(BatchUnusable::InvalidLink {
+                            detail: format!("browse 条目仅支持 http 或 https 地址：{}", item.url),
+                        }),
+                    };
+                }
+                let prefilled_duration = item
+                    .duration
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .map(|d| std::time::Duration::from_secs(d.round() as u64));
+                let prefilled_size = item.size;
+                BatchEntryInput {
+                    raw_text,
+                    parsed: Ok(BatchParsedInput {
+                        url: item.url,
+                        headers: Vec::new(),
+                        prefilled_title: item.title,
+                        prefilled_size,
+                        prefilled_exact_size: prefilled_size.is_some(),
+                        prefilled_duration,
+                        prefilled_resolution: None,
+                        prefilled_media: None,
+                        prefilled_kind: None,
+                    }),
+                }
+            })
+            .collect();
+        let source_name = if outcome.source_name.trim().is_empty() {
+            let (name, name_i18n) = self.plugins.name(&outcome.plugin_id);
+            let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+            name_i18n.get(lang.tag()).unwrap_or(&name).to_owned()
+        } else {
+            outcome.source_name
+        };
+        let draft = BatchDraft {
+            title: outcome.title,
+            source: BatchSource::Plugin {
+                plugin_id: outcome.plugin_id,
+                source_name,
+                account_id: outcome.account_id,
+            },
+            entries,
+            folder: folder.to_path_buf(),
+            auto_categorize,
+            incognito: false,
+            created_at,
+        };
+        self.create_batch(draft)
+    }
+
+    /// 当插件账号退登、重新登录或插件停用/卸载时，刷新仍在 `Previewing` 阶段的对应插件批次。
+    /// - `only_attention == true`（重新登录/重新启用）：仅重探此前处于 `NeedsAttention` 的条目，避免重复探测已就绪的外链；
+    /// - `only_attention == false`（退登/停用/卸载）：取消在途 prober 并将非 `Unusable` 条目重置为 `Probing` 重新校验（已退登账号直接在宿主内存短路为 `LoginRequired`，绝不复活孤儿目录）。
+    pub(super) fn refresh_plugin_preview_batches(
+        self: &Arc<Self>,
+        plugin_id: &str,
+        account_id: Option<&str>,
+        only_attention: bool,
+    ) {
+        let to_reprobe =
+            self.mark_plugin_preview_batches_for_reprobe(plugin_id, account_id, only_attention);
+        for id in to_reprobe {
+            self.spawn_batch_prober(id);
+        }
+    }
+
+    /// 仅将受影响的 `Previewing` 批次条目置为 `Probing` 并取消旧 prober（不立即启动新探测），
+    /// 供停用/卸载插件在同步阶段立即标脏，待后台 `stop_plugin_activity` / `stop_workers` / `home.remove` 完成后由 `restore_batch_probers` 统一拉起。
+    pub(super) fn mark_plugin_preview_batches_for_reprobe(
+        &self,
+        plugin_id: &str,
+        account_id: Option<&str>,
+        only_attention: bool,
+    ) -> Vec<BatchId> {
+        let mut store = lock(&self.store);
+        if self.closed.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Ok(tx) = store.transaction() else {
+            return Vec::new();
+        };
+        let Ok(applied) = self.apply_unsaved(&tx) else {
+            return Vec::new();
+        };
+        let Ok(all_batches) = batch_store::list_batches(&tx) else {
+            return Vec::new();
+        };
+        let mut changed_batches: Vec<Batch> = Vec::new();
+        for mut batch in all_batches {
+            if batch.phase != BatchPhase::Previewing {
+                continue;
+            }
+            let matches_source = match &batch.source {
+                BatchSource::Plugin {
+                    plugin_id: src_pid,
+                    account_id: src_acc,
+                    ..
+                } if src_pid == plugin_id => match account_id {
+                    Some(acc) => src_acc.as_deref() == Some(acc),
+                    None => true,
+                },
+                _ => false,
+            };
+            let has_matching_attention = only_attention
+                && batch.items.iter().any(|item| match &item.probe_state {
+                    BatchProbeState::NeedsAttention {
+                        attention:
+                            BatchAttention::LoginRequired {
+                                plugin_id: Some(p), ..
+                            },
+                    } if p == plugin_id => match (&batch.source, account_id) {
+                        (
+                            BatchSource::Plugin {
+                                plugin_id: src_pid,
+                                account_id: Some(bound),
+                                ..
+                            },
+                            Some(acc),
+                        ) if src_pid == plugin_id => bound == acc,
+                        _ => true,
+                    },
+                    BatchProbeState::NeedsAttention {
+                        attention: BatchAttention::PluginMissing { plugin_id: p, .. },
+                    } if p == plugin_id && account_id.is_none() => true,
+                    BatchProbeState::NeedsAttention { .. }
+                        if matches_source && account_id.is_none() =>
+                    {
+                        true
+                    }
+                    _ => false,
+                });
+            if !matches_source && !has_matching_attention {
+                continue;
+            }
+            let mut touched = false;
+            for item in &mut batch.items {
+                if item.url.is_none() {
+                    continue;
+                }
+                let unusable_recoverable = matches!(
+                    &item.probe_state,
+                    BatchProbeState::Unusable {
+                        reason: BatchUnusable::DeadLink { .. }
+                    }
+                ) && matches_source
+                    && account_id.is_none()
+                    && only_attention;
+                if matches!(item.probe_state, BatchProbeState::Unusable { .. })
+                    && !unusable_recoverable
+                {
+                    continue;
+                }
+                let should_reset = if only_attention {
+                    match &item.probe_state {
+                        BatchProbeState::NeedsAttention {
+                            attention:
+                                BatchAttention::LoginRequired {
+                                    plugin_id: Some(p), ..
+                                },
+                        } => p == plugin_id,
+                        BatchProbeState::NeedsAttention {
+                            attention: BatchAttention::PluginMissing { plugin_id: p, .. },
+                        } => p == plugin_id && account_id.is_none(),
+                        BatchProbeState::NeedsAttention { .. }
+                            if matches_source && account_id.is_none() =>
+                        {
+                            true
+                        }
+                        BatchProbeState::Ready
+                            if matches_source
+                                && account_id.is_none()
+                                && item.media_kind == BatchMediaKind::WebPage =>
+                        {
+                            true
+                        }
+                        _ if unusable_recoverable => true,
+                        _ => false,
+                    }
+                } else {
+                    true
+                };
+                if should_reset {
+                    if unusable_recoverable && !item.user_toggled {
+                        item.checked = true;
+                    }
+                    item.probe_state = BatchProbeState::Probing;
+                    touched = true;
+                }
+            }
+            if touched {
+                self.cancel_batch_prober(batch.id);
+                if batch_store::save_reconciled_preview(&tx, &batch, &[]).is_ok() {
+                    changed_batches.push(batch);
+                }
+            }
+        }
+        if changed_batches.is_empty() {
+            return Vec::new();
+        }
+        if self.commit(tx, applied).is_err() {
+            return Vec::new();
+        }
+        let mut ids = Vec::with_capacity(changed_batches.len());
+        for batch in changed_batches {
+            ids.push(batch.id);
+            self.events.send(Event::BatchChanged {
+                batch: Box::new(batch),
+            });
+        }
+        ids
     }
 
     pub(super) fn create_batch(self: &Arc<Self>, draft: BatchDraft) -> Result<Batch, Error> {
@@ -544,7 +822,7 @@ impl Shared {
                         .filter(|t| !t.trim().is_empty())
                         .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
                     items.push(BatchItem {
-                        id: if incognito { sentinel } else { BatchItemId(0) },
+                        id: sentinel,
                         batch_id: BatchId(0),
                         ordinal,
                         raw_text: entry.raw_text.clone(),
@@ -625,12 +903,14 @@ impl Shared {
                 items,
             };
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let item_scopes = self.batch_item_account_scopes(&batch);
             let outcome = reconcile_preview_batch_with_ephemeral(
                 &mut batch,
                 &tasks,
                 &discarding,
                 &sentinel_secrets,
                 &task_ephemeral,
+                &item_scopes,
             );
             // 若批内初始合并中代表项缺少敏感头而被合并项有，迁移给代表项
             if incognito {
@@ -685,6 +965,7 @@ impl Shared {
             headers: Vec<(String, String)>,
             prefs: BatchPreferences,
             overrides: BatchItemOverride,
+            plugin_binding: Option<(String, Option<String>)>,
         }
         let targets: Vec<ProbeTarget> = {
             let mut store = lock(&self.store);
@@ -701,6 +982,14 @@ impl Shared {
                 return;
             }
             let prefs = batch.preferences.clone();
+            let plugin_binding = match &batch.source {
+                BatchSource::Plugin {
+                    plugin_id,
+                    account_id,
+                    ..
+                } => Some((plugin_id.clone(), account_id.clone())),
+                _ => None,
+            };
             batch
                 .items
                 .into_iter()
@@ -713,6 +1002,7 @@ impl Shared {
                         headers,
                         prefs: prefs.clone(),
                         overrides: item.overrides,
+                        plugin_binding: plugin_binding.clone(),
                     })
                 })
                 .collect()
@@ -722,11 +1012,25 @@ impl Shared {
             return;
         }
         let cancel = CancellationToken::new();
-        if let Some(prev) = lock(&self.batch_probers).insert(batch_id, cancel.clone()) {
-            prev.cancel();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        if let Some(prev) = lock(&self.batch_probers).insert(
+            batch_id,
+            BatchProberHandle {
+                cancel: cancel.clone(),
+                done: done_rx,
+            },
+        ) {
+            prev.cancel.cancel();
         }
         let shared = self.clone();
         self.runtime.spawn(async move {
+            struct DoneGuard(tokio::sync::watch::Sender<bool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let _done_guard = DoneGuard(done_tx);
             let mut set = tokio::task::JoinSet::new();
             for target in targets {
                 let ProbeTarget {
@@ -735,6 +1039,7 @@ impl Shared {
                     headers,
                     prefs,
                     overrides,
+                    plugin_binding,
                 } = target;
                 let shared_c = shared.clone();
                 let cancel_c = cancel.clone();
@@ -749,7 +1054,16 @@ impl Shared {
                         return;
                     }
                     let outcome = shared_c
-                        .probe_batch_item(&url, &headers, &prefs, &overrides, &cancel_c)
+                        .probe_batch_item(
+                            &url,
+                            &headers,
+                            &prefs,
+                            &overrides,
+                            plugin_binding
+                                .as_ref()
+                                .map(|(p, a)| (p.as_str(), a.as_deref())),
+                            &cancel_c,
+                        )
                         .await;
                     if cancel_c.is_cancelled() {
                         return;
@@ -771,6 +1085,7 @@ impl Shared {
         headers: &[(String, String)],
         prefs: &BatchPreferences,
         overrides: &BatchItemOverride,
+        plugin_binding: Option<(&str, Option<&str>)>,
         cancel: &CancellationToken,
     ) -> Option<(BatchMediaKind, BatchProbeState, BatchProbeMeta)> {
         let effective_cap = overrides.effective_max_height(prefs);
@@ -902,15 +1217,66 @@ impl Shared {
                         },
                     ));
                 };
-                let default_account = self
-                    .write(|tx| store::default_active_plugin_account(tx, &plugin_id))
-                    .ok()
-                    .flatten();
+                // 当本批次源自同一插件的带账号 `browse` 时，仅对该插件认领的 URL 继承其绑定账号；
+                // 若该账号正在退登中、已退登或已失效，直接在宿主内存短路返回 `LoginRequired`，绝不调用 Runner 复活孤儿账号目录，也绝不静默切换其他账号。
+                let bound_account = match plugin_binding {
+                    Some((src_plugin, Some(acc))) if src_plugin == plugin_id => Some(acc),
+                    _ => None,
+                };
+                let probe_account = if let Some(bound) = bound_account {
+                    let is_logging_out = lock(&self.logging_out_accounts)
+                        .contains(&(plugin_id.clone(), bound.to_owned()));
+                    let accounts = if is_logging_out {
+                        Vec::new()
+                    } else {
+                        self.write(|tx| store::plugin_accounts(tx, &plugin_id))
+                            .unwrap_or_default()
+                    };
+                    let still_active = accounts.iter().any(|a| {
+                        a.account_id == bound && a.state == crate::PluginAccountState::Active
+                    });
+                    if !still_active {
+                        return Some((
+                            BatchMediaKind::Unknown,
+                            BatchProbeState::NeedsAttention {
+                                attention: BatchAttention::LoginRequired {
+                                    plugin_id: Some(plugin_id),
+                                    plugin_name: Some(plugin_name),
+                                },
+                            },
+                            BatchProbeMeta::default(),
+                        ));
+                    }
+                    Some(bound.to_owned())
+                } else {
+                    let default_acc = self
+                        .write(|tx| store::default_active_plugin_account(tx, &plugin_id))
+                        .ok()
+                        .flatten();
+                    match default_acc {
+                        Some(acc)
+                            if lock(&self.logging_out_accounts)
+                                .contains(&(plugin_id.clone(), acc.clone())) =>
+                        {
+                            return Some((
+                                BatchMediaKind::Unknown,
+                                BatchProbeState::NeedsAttention {
+                                    attention: BatchAttention::LoginRequired {
+                                        plugin_id: Some(plugin_id),
+                                        plugin_name: Some(plugin_name),
+                                    },
+                                },
+                                BatchProbeMeta::default(),
+                            ));
+                        }
+                        other => other,
+                    }
+                };
                 let Ok(resolving) = self.resolving_with(
                     runner,
                     url.clone(),
                     headers,
-                    default_account,
+                    probe_account,
                     cancel.clone(),
                     (prefs.web_preference, effective_cap),
                 ) else {
@@ -969,8 +1335,15 @@ impl Shared {
                                 extractor: resolved.media.source.clone(),
                                 video_id: resolved.media.id.clone(),
                             });
+                        let has_video = resolved.choices.iter().any(|c| c.video.is_some());
+                        let has_audio = resolved.choices.iter().any(|c| c.audio.is_some());
+                        let media_kind = if has_video || has_audio {
+                            BatchMediaKind::WebVideo
+                        } else {
+                            BatchMediaKind::File
+                        };
                         return Some((
-                            BatchMediaKind::WebVideo,
+                            media_kind,
                             BatchProbeState::Ready,
                             BatchProbeMeta {
                                 title: Some(naming::clean_title(&resolved.media.title))
@@ -989,7 +1362,7 @@ impl Shared {
                                 live: !matches!(resolved.media.live, Live::No),
                                 content_id,
                                 selected_video_key: choice.video.as_ref().map(|k| k.id.clone()),
-                                has_video: resolved.choices.iter().any(|c| c.video.is_some()),
+                                has_video,
                             },
                         ));
                     }
@@ -1141,7 +1514,24 @@ impl Shared {
                     }
                 }
             }
-            Claim::Invariant(_) | Claim::Unknown(_) | Claim::Nobody => {}
+            Claim::Invariant(_) | Claim::Unknown(_) | Claim::Nobody => {
+                // 若来源插件已安装但被用户停用且仍匹配本 URL，直接标记 PluginMissing，避免对私有插件地址发起未认证直连探测落入 DeadLink / WebPage
+                if let Some((src_plugin, _)) = plugin_binding
+                    && let Some(plugin_name) =
+                        self.plugins.disabled_plugin_claims_url(src_plugin, url)
+                {
+                    return Some((
+                        BatchMediaKind::Unknown,
+                        BatchProbeState::NeedsAttention {
+                            attention: BatchAttention::PluginMissing {
+                                plugin_id: src_plugin.to_owned(),
+                                plugin_name,
+                            },
+                        },
+                        BatchProbeMeta::default(),
+                    ));
+                }
+            }
         }
 
         // 2. 直接 HTTP(S) `identify` 探测（不弹交互内置网页，亦供插件 Redirect 在剥离跨源凭据后单次直探，不重入插件认领）
@@ -1374,19 +1764,32 @@ impl Shared {
         let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
             return;
         };
-        item.media_kind = kind;
+        if kind != BatchMediaKind::Unknown
+            || !matches!(state, BatchProbeState::NeedsAttention { .. })
+        {
+            item.media_kind = kind;
+        }
         item.probe_state = state;
-        // 保留上游可能已预填的标题/大小/时长/分辨率（若本次探测没有更具体的值）
+        // 保留上游可能已预填的标题/大小/时长/分辨率（若本次探测未返回新值；绝不用旧精确体积覆盖新选轨返回的估算体积）
         let prev_title = item.meta.title.take();
         let prev_size = item.meta.size;
         let prev_exact_size = item.meta.exact_size;
         let prev_duration = item.meta.duration_secs;
         let prev_resolution = item.meta.resolution;
+        let prev_has_video = item.meta.has_video;
+        let effective_audio = item.overrides.effective_audio_only(&batch.preferences);
+        let effective_cap = item.overrides.effective_max_height(&batch.preferences);
         item.meta = meta;
+        if matches!(item.probe_state, BatchProbeState::NeedsAttention { .. }) {
+            item.meta.has_video |= prev_has_video;
+        }
         if item.meta.title.is_none() {
             item.meta.title = prev_title;
         }
-        if item.meta.size.is_none() && prev_size.is_some() {
+        let track_constrained_ready = matches!(item.probe_state, BatchProbeState::Ready)
+            && item.media_kind.uses_video_preferences()
+            && (effective_audio || effective_cap.is_some());
+        if item.meta.size.is_none() && prev_size.is_some() && !track_constrained_ready {
             item.meta.size = prev_size;
             item.meta.exact_size = prev_exact_size;
         }
@@ -1401,12 +1804,14 @@ impl Shared {
         }
         let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
         let task_ephemeral = lock(&self.ephemeral_headers).clone();
+        let item_scopes = self.batch_item_account_scopes(&batch);
         let outcome = reconcile_preview_batch_with_ephemeral(
             &mut batch,
             &tasks,
             &discarding,
             &item_ephemeral,
             &task_ephemeral,
+            &item_scopes,
         );
         if batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids).is_err() {
             return;
@@ -1482,12 +1887,14 @@ impl Shared {
             batch_store::set_batch_preferences(&tx, id, &preferences)?;
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let item_scopes = self.batch_item_account_scopes(&batch);
             let outcome = reconcile_preview_batch_with_ephemeral(
                 &mut batch,
                 &tasks,
                 &discarding,
                 &item_ephemeral,
                 &task_ephemeral,
+                &item_scopes,
             );
             batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids)?;
             let reprobe = video_prefs_changed
@@ -1593,12 +2000,14 @@ impl Shared {
             }
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let item_scopes = self.batch_item_account_scopes(&batch);
             let outcome = reconcile_preview_batch_with_ephemeral(
                 &mut batch,
                 &tasks,
                 &discarding,
                 &item_ephemeral,
                 &task_ephemeral,
+                &item_scopes,
             );
             batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids)?;
             let reprobe = cancel_and_restart
@@ -1620,25 +2029,13 @@ impl Shared {
     }
 
     async fn start_batch(self: &Arc<Self>, id: BatchId, started_at: i64) -> Result<Batch, Error> {
-        // 先在锁外预读本机 `.torrent` 文件的种子字节，避免持 `store` 锁读磁盘（且不提前取消后台探测，防止失败时预览僵死）
-        let file_urls: Vec<Url> = {
-            let mut store = lock(&self.store);
-            let tx = store.transaction()?;
-            let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-            if batch.phase != BatchPhase::Previewing {
-                return Err(crate::BatchError::AlreadyStarted(id).into());
-            }
-            batch
-                .items
-                .iter()
-                .filter(|item| item.checked && item.can_check())
-                .filter_map(|item| {
-                    let url = item.url.as_ref()?;
-                    (url.scheme() == "file").then(|| url.clone())
-                })
-                .collect()
-        };
-
+        // 先在锁外预读本机 `.torrent` 文件的种子字节，并对源自带账号插件 `browse` 的全部 http(s) 条目实时核对同插件认领归属
+        // （同时记录 `ClaimIndex` 快照并在拿 `store` 锁后校验一致性，彻底闭合并发勾选与 `site_plugin`/插件启停竞态）。
+        struct PluginClaimCheck {
+            plugin_id: String,
+            account_id: String,
+            candidates: Vec<(BatchItemId, Url)>,
+        }
         struct PreloadedTorrent {
             hash: String,
             name: String,
@@ -1646,35 +2043,116 @@ impl Shared {
             resume: Vec<u8>,
         }
         let mut preloaded_torrents: HashMap<Url, PreloadedTorrent> = HashMap::new();
-        for url in file_urls {
-            if preloaded_torrents.contains_key(&url) {
-                continue;
-            }
-            let path = url
-                .to_file_path()
-                .map_err(|()| crate::BatchError::InvalidTorrentSource(url.as_str().to_owned()))?;
-            let loaded = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&path).map_err(|cause| Error::Io {
-                    action: crate::IoAction::Read,
-                    path,
-                    cause,
-                })?;
-                let resume = torrent::torrent_from_file(&bytes)?;
-                let info = TorrentInfo::of(&resume)?;
-                let size = info.wanted();
-                Ok::<_, Error>(PreloadedTorrent {
-                    hash: info.info_hash,
-                    name: info.name,
-                    size,
-                    resume,
-                })
-            })
-            .await
-            .expect("读种子文件不会 panic")?;
-            preloaded_torrents.insert(url, loaded);
-        }
+        let mut claim_attempt = 0u8;
+        let (mut store, mut inherited_accounts) = loop {
+            let (file_urls, plugin_claim_check): (Vec<Url>, Option<PluginClaimCheck>) = {
+                let mut store = lock(&self.store);
+                let tx = store.transaction()?;
+                let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+                if batch.phase != BatchPhase::Previewing {
+                    return Err(crate::BatchError::AlreadyStarted(id).into());
+                }
+                let files = batch
+                    .items
+                    .iter()
+                    .filter(|item| item.checked && item.can_check())
+                    .filter_map(|item| {
+                        let url = item.url.as_ref()?;
+                        (url.scheme() == "file").then(|| url.clone())
+                    })
+                    .collect();
+                let plugin_check = match &batch.source {
+                    BatchSource::Plugin {
+                        plugin_id,
+                        account_id: Some(acc),
+                        ..
+                    } => {
+                        // 覆盖批次中全部 http(s) 条目，避免锁外 claim 期间并发 set_batch_checked 漏算继承账号
+                        let candidates = batch
+                            .items
+                            .iter()
+                            .filter_map(|item| {
+                                let url = item.url.as_ref()?;
+                                matches!(url.scheme(), "http" | "https")
+                                    .then(|| (item.id, url.clone()))
+                            })
+                            .collect();
+                        Some(PluginClaimCheck {
+                            plugin_id: plugin_id.clone(),
+                            account_id: acc.clone(),
+                            candidates,
+                        })
+                    }
+                    _ => None,
+                };
+                (files, plugin_check)
+            };
 
-        let mut store = lock(&self.store);
+            for url in file_urls {
+                if preloaded_torrents.contains_key(&url) {
+                    continue;
+                }
+                let path = url.to_file_path().map_err(|()| {
+                    crate::BatchError::InvalidTorrentSource(url.as_str().to_owned())
+                })?;
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let bytes = std::fs::read(&path).map_err(|cause| Error::Io {
+                        action: crate::IoAction::Read,
+                        path,
+                        cause,
+                    })?;
+                    let resume = torrent::torrent_from_file(&bytes)?;
+                    let info = TorrentInfo::of(&resume)?;
+                    let size = info.wanted();
+                    Ok::<_, Error>(PreloadedTorrent {
+                        hash: info.info_hash,
+                        name: info.name,
+                        size,
+                        resume,
+                    })
+                })
+                .await
+                .expect("读种子文件不会 panic")?;
+                preloaded_torrents.insert(url, loaded);
+            }
+
+            // 严格防跨插件账号上下文泄密：记录认领表快照并逐条核对仍由同一插件认领
+            let mut inherited: HashMap<BatchItemId, String> = HashMap::new();
+            let claims_snapshot = plugin_claim_check.as_ref().map(|_| self.plugins.claims());
+            if let Some(PluginClaimCheck {
+                plugin_id: source_plugin_id,
+                account_id: bound_account_id,
+                candidates,
+            }) = &plugin_claim_check
+                && self.plugins.runner(source_plugin_id).is_some()
+            {
+                let claim_cancel = CancellationToken::new();
+                for (item_id, url) in candidates {
+                    if matches!(
+                        self.claim(url, &claim_cancel).await,
+                        Claim::Plugin(claimed) if &claimed == source_plugin_id
+                    ) {
+                        inherited.insert(*item_id, bound_account_id.clone());
+                    }
+                }
+            }
+
+            let store = lock(&self.store);
+            if let Some(snapshot) = claims_snapshot {
+                let current_claims = self.plugins.claims();
+                if !Arc::ptr_eq(&current_claims, &snapshot) {
+                    drop(store);
+                    claim_attempt += 1;
+                    if claim_attempt < 3 {
+                        continue;
+                    }
+                    // 连续多次并发变更认领表时宁可清空继承账号也绝不跨插件泄密
+                    inherited.clear();
+                    break (lock(&self.store), inherited);
+                }
+            }
+            break (store, inherited);
+        };
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
@@ -1709,12 +2187,14 @@ impl Shared {
             }
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
+            let item_scopes = self.batch_item_account_scopes(&batch);
             start_reconcile_outcome = reconcile_preview_batch_with_ephemeral(
                 &mut batch,
                 &tasks,
                 &discarding,
                 &item_ephemeral,
                 &task_ephemeral,
+                &item_scopes,
             );
             batch_store::save_reconciled_preview(
                 &tx,
@@ -1798,6 +2278,14 @@ impl Shared {
         all_batch_item_ids.extend_from_slice(&start_reconcile_outcome.removed_ids);
         let is_incognito_batch = lock(&self.incognito_batches).contains(&id);
         let mut pending_task_secrets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
+        // 若在锁外 claim 到拿锁期间原插件刚被停用或卸载，清空继承账号，防止已停用/已卸载插件的账号落到任务或其他插件
+        let source_plugin_still_active = match &batch.source {
+            BatchSource::Plugin { plugin_id, .. } => self.plugins.runner(plugin_id).is_some(),
+            _ => false,
+        };
+        if !source_plugin_still_active {
+            inherited_accounts.clear();
+        }
         let (source_browser, source_page) = match &batch.source {
             BatchSource::Extension {
                 browser, page_url, ..
@@ -1851,6 +2339,7 @@ impl Shared {
                 rule.format_title(&base_display, url)
             };
 
+            let item_plugin_account = inherited_accounts.get(&item.id).map(String::as_str);
             let tid = store::insert_pending_with_batch(
                 &tx,
                 &NewPending {
@@ -1862,7 +2351,7 @@ impl Shared {
                     source_page: source_page.as_ref(),
                     source_browser,
                     torrent: torrent_pair.as_ref().map(|(h, r)| (h.as_str(), *r)),
-                    plugin_account: None,
+                    plugin_account: item_plugin_account,
                 },
                 Some(id),
                 started_at,
@@ -2327,13 +2816,12 @@ impl Shared {
     }
 }
 
-/// 当视频选轨相关的批次偏好或单条覆盖变更时，清空已过期的选轨元数据并重新置为 `Probing`。
+/// 当视频选轨相关的批次偏好或单条覆盖变更时，清空已过期的选轨元数据与旧轨道大小并重新置为 `Probing`。
 fn invalidate_item_video_probe(item: &mut BatchItem) {
     item.probe_state = BatchProbeState::Probing;
     item.meta.selected_video_key = None;
     item.meta.resolution = None;
     item.meta.extension = None;
-    if !item.meta.exact_size {
-        item.meta.size = None;
-    }
+    item.meta.size = None;
+    item.meta.exact_size = false;
 }

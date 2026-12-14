@@ -5,7 +5,7 @@
 //! - 默认账号切换与严格 5 步顺序 `logout`；
 //! - `browse` 多步筛选会话、候选条目认领归属核对（仅同插件认领地址继承 `account_id`）与建任务闭环。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,15 +22,14 @@ use tokio::task::JoinHandle;
 use super::plugins::Claim;
 use super::prepare::{Asked, Offer, Stage};
 use super::{Ending, Event, Handle, Run, Shared, lock, unix_now};
-use crate::intake::{self, Rejected};
 use crate::plugins::{
     AccountMismatchNotice, AccountOffer, BrowseEntryItem, BrowseOutcome, PluginAccountInfo,
     PluginFlowPhase, PluginFlowSnapshot,
 };
-use crate::store::{self, NewPending};
+use crate::store;
 use crate::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, Error, Failure, FailureKind, Status,
-    Task, TaskId,
+    TaskId,
 };
 
 /// 服务内管理全部活跃 `login` 与 `browse` 交互会话的状态表（锁排在 `store` 之后，不与其他锁嵌套）。
@@ -136,6 +135,8 @@ impl ActiveLoginFlow {
 
 pub(super) struct ActiveBrowseFlow {
     plugin_id: String,
+    source_name: String,
+    entry_label: String,
     flow_id: String,
     account_id: Option<String>,
     state_tx: watch::Sender<PluginFlowSnapshot>,
@@ -820,6 +821,7 @@ impl Shared {
         }
 
         self.plugin_changed(plugin_id);
+        self.refresh_plugin_preview_batches(plugin_id, Some(&account.id), true);
 
         let resumed_count = matched_pending.len() + matched_web.len();
         // 已定稿 Web 任务直接走下载队列并发名额调度（超出 max_concurrent 自动进入 Queued）
@@ -1059,9 +1061,28 @@ impl Shared {
             accounts.len().saturating_sub(1)
         };
 
-        // 第 1 步：使绑定该账号的活跃 browse flow 立即失效，并将正在使用该账号运行的任务停在 account_required(Specific)
+        // 登记退登中标记（RAII 守卫确保退出函数时清理），立即阻断任意新起或待执行的预览探测继续使用该账号
+        struct LogoutGuard {
+            shared: Arc<Shared>,
+            key: (String, String),
+        }
+        impl Drop for LogoutGuard {
+            fn drop(&mut self) {
+                lock(&self.shared.logging_out_accounts).remove(&self.key);
+            }
+        }
+        let logout_key = (plugin_id.to_owned(), account_id.to_owned());
+        lock(&self.logging_out_accounts).insert(logout_key.clone());
+        let logout_guard = LogoutGuard {
+            shared: self.clone(),
+            key: logout_key,
+        };
+
+        // 第 1 步：使绑定该账号的活跃 browse flow 立即失效、取消并等待所有在途预览探测退出（防止删目录与删表窗口复活孤儿账号目录），
+        // 并将正在使用该账号运行的任务停在 account_required(Specific)
         self.invalidate_browse_flows(plugin_id, Some(account_id))
             .await;
+        self.cancel_and_wait_all_preview_probers().await;
         self.pause_running_tasks_for_account(plugin_id, account_id, true)
             .await;
 
@@ -1161,7 +1182,10 @@ impl Shared {
             updated
         };
         let _ = updated_tasks;
+        drop(logout_guard);
         self.plugin_changed(plugin_id);
+        self.refresh_plugin_preview_batches(plugin_id, Some(account_id), false);
+        self.restore_batch_probers();
         Ok(())
     }
 
@@ -1288,10 +1312,11 @@ impl Shared {
         }
     }
 
-    /// 插件停用或卸载时：取消该插件关联的全部活跃 `login` / `browse` `flow` 与正在运行的任务并等待其收尾。
+    /// 插件停用或卸载时：取消该插件关联的全部活跃 `login` / `browse` `flow`、在途预览探测与正在运行的任务并等待其收尾。
     pub(super) async fn stop_plugin_activity(self: &Arc<Self>, plugin_id: &str) {
         let login_task = self.cancel_plugin_login(plugin_id, None);
         self.invalidate_browse_flows(plugin_id, None).await;
+        self.cancel_and_wait_all_preview_probers().await;
         let _ = login_task.await;
 
         let to_wait: Vec<watch::Receiver<bool>> = {
@@ -1384,6 +1409,19 @@ impl Shared {
         let proxy_url = self.plugin_proxy_url(plugin_id)?;
         let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
             self.plugins.source_summary(plugin_id);
+        let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+        let source_name = plugin_name_i18n
+            .get(lang.tag())
+            .unwrap_or(&plugin_name)
+            .to_owned();
+        let entry_label = runner
+            .plugin()
+            .manifest
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.entries.iter().find(|e| e.key == entry_key))
+            .map(|e| e.label_i18n.get(lang.tag()).unwrap_or(&e.label).to_owned())
+            .unwrap_or_else(|| source_name.clone());
         let flow_id = self.plugin_flows.next_flow_id('b');
         let initial = PluginFlowSnapshot {
             plugin_id: plugin_id.to_owned(),
@@ -1399,6 +1437,8 @@ impl Shared {
         let (state_tx, rx) = watch::channel(initial);
         let flow = Arc::new(ActiveBrowseFlow {
             plugin_id: plugin_id.to_owned(),
+            source_name,
+            entry_label,
             flow_id: flow_id.clone(),
             account_id: account_id.clone(),
             state_tx,
@@ -1476,12 +1516,34 @@ impl Shared {
                 self.plugin_flows.bump();
             }
             BrowseStep::Entries(raw_entries) => {
+                let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+                let view_title = match &flow.state_tx.borrow().phase {
+                    PluginFlowPhase::Showing { view, .. } => {
+                        let localized = view
+                            .title_i18n
+                            .get(lang.tag())
+                            .unwrap_or(&view.title)
+                            .trim();
+                        (!localized.is_empty()).then(|| localized.to_owned())
+                    }
+                    _ => None,
+                }
+                .or_else(|| {
+                    let fallback = flow.entry_label.trim();
+                    (!fallback.is_empty()).then(|| fallback.to_owned())
+                });
                 lock(&self.plugin_flows.browses).remove(&flow.flow_id);
                 if let Ok(mut guard) = flow.session.try_lock() {
                     *guard = None;
                 }
                 match self
-                    .verify_browse_entries(&flow.plugin_id, flow.account_id.as_deref(), raw_entries)
+                    .verify_browse_entries(
+                        &flow.plugin_id,
+                        &flow.source_name,
+                        view_title,
+                        flow.account_id.as_deref(),
+                        raw_entries,
+                    )
                     .await
                 {
                     Ok(outcome) => {
@@ -1501,10 +1563,23 @@ impl Shared {
     async fn verify_browse_entries(
         self: &Arc<Self>,
         plugin_id: &str,
+        source_name: &str,
+        title: Option<String>,
         account_id: Option<&str>,
         raw_entries: Vec<RawBrowseEntry>,
     ) -> Result<BrowseOutcome, PluginError> {
-        let mut seen = HashSet::new();
+        if raw_entries.is_empty() {
+            return Err(PluginError::Crashed(
+                "browse 返回的有效条目不能为空".to_owned(),
+            ));
+        }
+        if raw_entries.len() > crate::intake::MAX_LINES {
+            return Err(PluginError::Crashed(format!(
+                "browse 返回的条目数（{}）超过上限 {}",
+                raw_entries.len(),
+                crate::intake::MAX_LINES
+            )));
+        }
         let mut entries = Vec::with_capacity(raw_entries.len());
         let cancel = CancellationToken::new();
         for raw in raw_entries {
@@ -1521,10 +1596,15 @@ impl Shared {
                     "browse 返回条目仅允许 http/https 地址：{url}"
                 )));
             }
-            if !seen.insert(url.as_str().to_owned()) {
-                continue;
+            if let Some(d) = raw.duration
+                && (!d.is_finite() || d < 0.0)
+            {
+                return Err(PluginError::Crashed(format!(
+                    "browse 返回条目的 duration 无效：{d}"
+                )));
             }
-            // 仅对仍由当前同一插件认领的 url 继承绑定本次 account_id，严禁跨插件携带账号上下文
+            // 仅对仍由当前同一插件认领的 url 继承绑定本次 account_id，严禁跨插件携带账号上下文；
+            // 重复 URL 交由宿主批量预览统一去重合并（展示 ×N 已合并），不在此静默丢弃。
             let inherited_account_id = match account_id {
                 Some(acc) => match self.claim(&url, &cancel).await {
                     Claim::Plugin(claimed) if claimed == plugin_id => Some(acc.to_owned()),
@@ -1541,13 +1621,10 @@ impl Shared {
                 inherited_account_id,
             });
         }
-        if entries.is_empty() {
-            return Err(PluginError::Crashed(
-                "browse 返回的有效条目不能为空".to_owned(),
-            ));
-        }
         Ok(BrowseOutcome {
             plugin_id: plugin_id.to_owned(),
+            source_name: source_name.to_owned(),
+            title,
             account_id: account_id.map(str::to_owned),
             entries,
         })
@@ -1707,59 +1784,6 @@ impl Shared {
                 shared.plugin_flows.bump();
             }
         })
-    }
-
-    /// 将 `browse` 结果中的条目按宿主标准输入规则建立准备任务（同插件认领的地址固化携带 `inherited_account_id`）。
-    pub(super) async fn add_browse_entry(
-        self: &Arc<Self>,
-        item: &BrowseEntryItem,
-        folder: &Path,
-        created_at: i64,
-        auto_categorize: bool,
-    ) -> Result<Task, Error> {
-        if !folder.is_absolute() {
-            return Err(Error::RelativeFolder(folder.to_path_buf()));
-        }
-        if !matches!(item.url.scheme(), "http" | "https") || intake::torrent_source(&item.url) {
-            return Err(Error::InvalidInput(format!(
-                "browse 条目仅支持 http 或 https 地址：{}",
-                item.url
-            )));
-        }
-        let folder = std::path::absolute(folder).map_err(|cause| Error::Io {
-            action: crate::IoAction::Normalize,
-            path: folder.to_path_buf(),
-            cause,
-        })?;
-        let title = item
-            .title
-            .as_deref()
-            .map(crate::naming::clean_title)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| super::prepare::pending_title(&item.url));
-        let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(Error::Closed);
-        }
-        let tx = store.transaction()?;
-        let applied = self.apply_unsaved(&tx)?;
-        let id = store::insert_pending(
-            &tx,
-            &NewPending {
-                title: &title,
-                url: &item.url,
-                headers: &[],
-                folder: &folder,
-                auto_categorize,
-                source_page: None,
-                source_browser: None,
-                torrent: None,
-                plugin_account: item.inherited_account_id.as_deref(),
-            },
-            created_at,
-        )?;
-        let task = store::get(&tx, id)?.expect("同一事务刚插入的行读得到");
-        self.begin_flow(tx, applied, task, super::prepare::Entry::Fresh, true)
     }
 
     /// 插件卸载前：把所有等待该插件 `account_required` 授权的任务转为 `Status::Failed(FailureKind::Plugin)`。
@@ -1938,29 +1962,15 @@ impl Handle {
         self.shared.cancel_plugin_browse(flow_id)
     }
 
-    /// 按宿主输入规则将 `browse` 返回的条目批量创建为准备任务（同插件地址继承绑定的 `account_id`，供 10b 批量预览接入前直接闭环）。
-    pub fn create_tasks_from_browse(
+    /// 将插件 `browse` 返回的非空候选条目一律转换为持久化批量预览（无论单条还是多条，严禁绕过批量预览确认直建任务）。
+    pub fn create_batch_from_browse(
         &self,
         outcome: BrowseOutcome,
         folder: &Path,
-        at: i64,
-    ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
-        let shared = self.shared.clone();
-        let folder = folder.to_path_buf();
-        self.runtime().spawn(async move {
-            let mut results = Vec::with_capacity(outcome.entries.len());
-            for item in &outcome.entries {
-                let text = item.url.to_string();
-                let added = shared
-                    .add_browse_entry(item, &folder, at, true)
-                    .await
-                    .map_err(|reason| Rejected {
-                        text,
-                        reason: Box::new(reason),
-                    });
-                results.push(added);
-            }
-            results
-        })
+        auto_categorize: bool,
+        created_at: i64,
+    ) -> Result<crate::Batch, Error> {
+        self.shared
+            .create_batch_from_browse(outcome, folder, auto_categorize, created_at)
     }
 }

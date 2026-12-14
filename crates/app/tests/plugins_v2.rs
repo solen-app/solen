@@ -1129,6 +1129,8 @@ if __name__ == "__main__":
 
     let browse_orphan = solen_app::BrowseOutcome {
         plugin_id: "td-media".to_owned(),
+        source_name: "TD Media Mock".to_owned(),
+        title: Some("Orphan Preview".to_owned()),
         account_id: Some("acc-1".to_owned()),
         entries: vec![solen_app::BrowseEntryItem {
             url: Url::parse("https://tdmock.test/c/orphan/99").unwrap(),
@@ -1139,12 +1141,15 @@ if __name__ == "__main__":
             inherited_account_id: Some("acc-1".to_owned()),
         }],
     };
-    let tid_orphan_pending = rt
-        .block_on(service.create_tasks_from_browse(browse_orphan, &out_dir, 1099))
-        .unwrap()[0]
-        .as_ref()
+    let orphan_batch = service
+        .create_batch_from_browse(browse_orphan, &out_dir, true, 1099)
+        .unwrap();
+    assert_eq!(orphan_batch.phase, solen_app::BatchPhase::Previewing);
+    let started_orphan = rt
+        .block_on(service.start_batch(orphan_batch.id, 1100))
         .unwrap()
-        .id;
+        .unwrap();
+    let tid_orphan_pending = started_orphan.items[0].task_id.unwrap();
     rt.block_on(wait_task_waiting_account(
         &service,
         &mut events,
@@ -1560,11 +1565,17 @@ if __name__ == "__main__":
         "不由该插件认领的跨主机外部 URL 严禁继承账号"
     );
 
-    let created = rt
-        .block_on(service.create_tasks_from_browse(outcome, &out_dir, 2000))
+    let preview_batch = service
+        .create_batch_from_browse(outcome, &out_dir, true, 2000)
         .unwrap();
-    let tid_zip = created[0].as_ref().unwrap().id;
-    let tid_pdf = created[1].as_ref().unwrap().id;
+    assert_eq!(preview_batch.phase, solen_app::BatchPhase::Previewing);
+    assert_eq!(preview_batch.items.len(), 2);
+    let started_batch = rt
+        .block_on(service.start_batch(preview_batch.id, 2001))
+        .unwrap()
+        .unwrap();
+    let tid_zip = started_batch.items[0].task_id.unwrap();
+    let tid_pdf = started_batch.items[1].task_id.unwrap();
     assert_eq!(
         service.task(tid_zip).unwrap().plugin_account.as_deref(),
         Some("gh-42")
@@ -2448,6 +2459,920 @@ if __name__ == "__main__":
         service.stage(tid_uninst).unwrap(),
         None,
         "卸载插件使 AccountRequired 任务转 Failed 后不得残留 Stage"
+    );
+
+    service.close().unwrap();
+}
+
+#[test]
+fn browse_entries_batch_preview_dedup_account_isolation_and_preview_lifecycle() {
+    use solen_app::{
+        BatchAttention, BatchDuplicate, BatchId, BatchItemOverride, BatchMediaKind, BatchPhase,
+        BatchProbeState, BatchSource,
+    };
+
+    let dir = test_dir("browse-batch-10b");
+    let out_dir = dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let ext_pdf_bytes = b"%PDF-1.7-browse-batch-external-public-guide-payload".to_vec();
+    let other_seen_accounts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let other_seen_c = other_seen_accounts.clone();
+    let pdf_bytes_c = ext_pdf_bytes.clone();
+
+    let base_url = rt.block_on(async {
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "version": 1,
+                        "repository": "solen-app/plugins",
+                        "generated_at": "2026-12-14T00:00:00Z",
+                        "plugins": []
+                    }))
+                }),
+            )
+            .route(
+                "/public-guide.pdf",
+                get(move || {
+                    let bytes = pdf_bytes_c.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [
+                                ("content-type", "application/pdf"),
+                                ("etag", "\"public-guide-v1\""),
+                            ],
+                            bytes,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/other-log",
+                post(move |Query(q): Query<BTreeMap<String, String>>| {
+                    let seen = other_seen_c.clone();
+                    async move {
+                        let acc = q.get("account").filter(|s| !s.is_empty()).cloned();
+                        seen.lock().unwrap().push(acc);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    });
+
+    // 插件 1：browse-hub（协议 2，scope: "account" 多路复用，认领 hub.test）
+    let hub_dir = dir.join("src-browse-hub");
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub_manifest = serde_json::json!({
+        "protocol": 2,
+        "id": "browse-hub",
+        "min_solen_version": "0.7.0",
+        "name": "浏览频道中心",
+        "name_i18n": { "en": "Browse Hub", "zh-Hant": "瀏覽頻道中心" },
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "download", "login", "logout", "browse"],
+        "runtimes": ["python"],
+        "session": { "mode": "multiplex", "scope": "account" },
+        "ui": {
+            "version": 1,
+            "entries": [{
+                "key": "channels",
+                "op": "browse",
+                "label": "浏览频道",
+                "label_i18n": { "en": "Browse channels", "zh-Hant": "瀏覽頻道" }
+            }]
+        },
+        "claims": [{ "hosts": ["hub.test"] }]
+    });
+    std::fs::write(
+        hub_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&hub_manifest).unwrap(),
+    )
+    .unwrap();
+    let hub_py = format!(
+        r#"from __future__ import annotations
+import os
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+BASE = "{base_url}"
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+def _acct_file(ctx):
+    return Path(ctx.data_dir) / "acct.txt"
+
+def _current_acct(ctx):
+    p = _acct_file(ctx)
+    if p.exists():
+        return p.read_text(encoding="utf-8").strip()
+    return None
+
+@plugin.on("login")
+def handle_login(ctx, req):
+    ev = str(req["event"])
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "登录频道中心",
+            "blocks": [{{"type": "form", "fields": [
+                {{"type": "text", "key": "uid", "label": "账号编号", "value": "", "required": True}}
+            ]}}],
+            "actions": [{{"id": "ok", "label": "登录", "send": ["uid"]}}]
+        }}}}
+    if ev == "submit":
+        uid = str(req["values"]["uid"]).strip()
+        Path(ctx.data_dir).mkdir(parents=True, exist_ok=True)
+        _acct_file(ctx).write_text(uid, encoding="utf-8")
+        return {{"account": {{"id": uid, "name": f"User-{{uid}}", "handle": f"@{{uid}}"}}}}
+    return {{"cancelled": True}}
+
+@plugin.on("logout")
+def handle_logout(_ctx, _req):
+    return {{}}
+
+@plugin.on("browse")
+def handle_browse(_ctx, req):
+    ev = str(req["event"])
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "雪线频道",
+            "title_i18n": {{"en": "Snowline Channel", "zh-Hant": "雪線頻道"}},
+            "blocks": [{{"type": "form", "fields": [
+                {{"type": "text", "key": "mode", "label": "模式", "value": "single"}}
+            ]}}],
+            "actions": [{{"id": "go", "label": "获取条目", "send": ["mode"]}}]
+        }}}}
+    if ev == "submit":
+        mode = str(req["values"]["mode"])
+        if mode == "single":
+            return {{"entries": [
+                {{"id": "single-1", "title": "雪线单条", "duration": 841.4, "size": 12345678, "url": "https://hub.test/v/single-1"}}
+            ]}}
+        if mode == "mixed":
+            return {{"entries": [
+                {{"id": "ep1", "title": "雪线第1集", "duration": 125.0, "size": 4096, "url": "https://hub.test/v/ep1"}},
+                {{"id": "ep1", "title": "雪线第1集（重复）", "duration": 125.0, "size": 4096, "url": "https://hub.test/v/ep1"}},
+                {{"id": "already", "title": "已在列表剧集", "duration": 60.0, "size": 2048, "url": "https://hub.test/v/already"}},
+                {{"id": "cross", "title": "跨插件视频", "duration": 95.0, "size": 8192, "url": "https://other.test/clips/cross"}},
+                {{"id": "ext", "title": "外部公开手册", "size": 51, "url": f"{{BASE}}/public-guide.pdf"}}
+            ]}}
+        if mode == "logout":
+            return {{"entries": [
+                {{"id": "logout-1", "title": "退登验证视频", "duration": 300.0, "size": 2048, "url": "https://hub.test/v/logout-1"}},
+                {{"id": "ext", "title": "外部公开手册", "size": 51, "url": f"{{BASE}}/public-guide.pdf"}}
+            ]}}
+        if mode == "uninstall":
+            return {{"entries": [
+                {{"id": "uninstall-1", "title": "卸载验证视频", "duration": 180.0, "size": 2048, "url": "https://hub.test/v/uninstall-1"}}
+            ]}}
+        if mode == "takeover":
+            return {{"entries": [
+                {{"id": "takeover-1", "title": "接管验证视频", "duration": 90.0, "size": 2048, "url": "https://hub.test/v/takeover-1"}}
+            ]}}
+        fail("other", f"unknown mode {{mode}}")
+    return {{"cancelled": True}}
+
+@plugin.on("resolve")
+def handle_resolve(ctx, req):
+    acct = req.get("account_id")
+    saved = _current_acct(ctx)
+    if not acct or saved != acct:
+        fail("account_required", "need auth", reason="missing" if not acct else "expired")
+    vid = str(req["url"]).rstrip("/").split("/")[-1]
+    payload_size = 4096 if vid == "ep1" else 2048
+    formats = [{{
+        "id": "v1080",
+        "url": f"https://hub.test/media/{{vid}}.mp4",
+        "ext": "mp4",
+        "video": "h264",
+        "audio": "aac",
+        "width": 1920,
+        "height": 1080,
+        "size": {{"bytes": payload_size, "exact": True}},
+        "protocol": "https",
+        "download": "plugin"
+    }}]
+    if vid == "single-1":
+        formats.append({{
+            "id": "a128",
+            "url": f"https://hub.test/media/{{vid}}.m4a",
+            "ext": "m4a",
+            "video": "none",
+            "audio": "aac",
+            "size": {{"bytes": 512, "exact": False}},
+            "protocol": "https",
+            "download": "plugin"
+        }})
+    return {{"media": {{
+        "id": vid,
+        "source": "browse-hub",
+        "title": f"Hub-{{vid}}",
+        "duration": 125.0 if vid == "ep1" else 300.0,
+        "formats": formats
+    }}}}
+
+@plugin.on("download")
+def handle_download(ctx, req):
+    acct = req.get("account_id")
+    saved = _current_acct(ctx)
+    if not acct or saved != acct:
+        fail("account_required", "need auth", reason="expired")
+    vid = str(req.get("media_id") or "ep1")
+    payload_size = 4096 if vid == "ep1" else 2048
+    data = (f"HUB:{{acct}}:{{vid}}:").encode("utf-8")
+    data = (data * ((payload_size // len(data)) + 1))[:payload_size]
+    dest_dir = Path(str(req["dir"]))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / str(req["name"])
+    target.write_bytes(data)
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    std::fs::write(hub_dir.join("main.py"), hub_py).unwrap();
+
+    // 插件 2：other-hub（独立插件，认领 other.test，用于验证跨插件绝对不泄露 browse-hub 的 account_id）
+    let other_dir = dir.join("src-other-hub");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_manifest = serde_json::json!({
+        "protocol": 2,
+        "id": "other-hub",
+        "min_solen_version": "0.7.0",
+        "name": "Other Hub",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve", "download"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["other.test"] }]
+    });
+    std::fs::write(
+        other_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&other_manifest).unwrap(),
+    )
+    .unwrap();
+    let other_py = format!(
+        r#"from __future__ import annotations
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin
+
+BASE = "{base_url}"
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+def _report(acc):
+    q = urllib.parse.urlencode({{"account": acc or ""}})
+    req = urllib.request.Request(f"{{BASE}}/other-log?{{q}}", method="POST", data=b"")
+    urllib.request.urlopen(req, timeout=5).read()
+
+@plugin.on("resolve")
+def handle_resolve(_ctx, req):
+    _report(req.get("account_id"))
+    return {{"media": {{
+        "id": "cross-clip",
+        "source": "other-hub",
+        "title": "CrossPluginClip",
+        "duration": 95.0,
+        "formats": [{{
+            "id": "f720",
+            "url": "https://other.test/media/cross.mp4",
+            "ext": "mp4",
+            "video": "h264",
+            "audio": "aac",
+            "width": 1280,
+            "height": 720,
+            "size": {{"bytes": 1024, "exact": True}},
+            "protocol": "https",
+            "download": "plugin"
+        }}]
+    }}}}
+
+@plugin.on("download")
+def handle_download(_ctx, req):
+    _report(req.get("account_id"))
+    data = (b"OTHER_PAYLOAD" * 80)[:1024]
+    dest_dir = Path(str(req["dir"]))
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    target = dest_dir / str(req["name"])
+    target.write_bytes(data)
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+    );
+    std::fs::write(other_dir.join("main.py"), other_py).unwrap();
+
+    let index_url = format!("{base_url}/index.json");
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        &index_url,
+        vec![("browse-hub", hub_dir.clone()), ("other-hub", other_dir)],
+    );
+    service
+        .configure(vec![
+            solen_app::Setting::Language(Some(solen_app::Language::Hans)),
+            solen_app::Setting::Categorize(false),
+        ])
+        .unwrap();
+
+    let do_login = |svc: &Service, uid: &str| {
+        let mut lrx = svc.open_plugin_login("browse-hub", true).unwrap();
+        let lflow = rt.block_on(async {
+            loop {
+                if matches!(lrx.borrow().phase, PluginFlowPhase::Showing { .. }) {
+                    break lrx.borrow().flow_id.clone();
+                }
+                lrx.changed().await.unwrap();
+            }
+        });
+        let mut vals = BTreeMap::new();
+        vals.insert("uid".to_owned(), serde_json::json!(uid));
+        rt.block_on(svc.submit_plugin_login("browse-hub", &lflow, "ok", vals))
+            .unwrap()
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                if matches!(lrx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
+                    break;
+                }
+                lrx.changed().await.unwrap();
+            }
+        });
+    };
+
+    let run_browse = |svc: &Service, mode: &str| -> solen_app::BrowseOutcome {
+        let mut brx = svc.open_plugin_browse("browse-hub", "channels").unwrap();
+        let bflow = rt.block_on(async {
+            loop {
+                if matches!(brx.borrow().phase, PluginFlowPhase::Showing { .. }) {
+                    break brx.borrow().flow_id.clone();
+                }
+                brx.changed().await.unwrap();
+            }
+        });
+        let mut vals = BTreeMap::new();
+        vals.insert("mode".to_owned(), serde_json::json!(mode));
+        rt.block_on(svc.submit_plugin_browse(&bflow, "go", vals))
+            .unwrap()
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                if let PluginFlowPhase::BrowseDone(out) = &brx.borrow().phase {
+                    break out.clone();
+                }
+                brx.changed().await.unwrap();
+            }
+        })
+    };
+
+    let wait_batch_settled = |svc: &Service, evs: &mut Events, bid: BatchId| -> solen_app::Batch {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let b = svc.batch(bid).unwrap();
+                    if b.items
+                        .iter()
+                        .all(|i| !matches!(i.probe_state, BatchProbeState::Probing))
+                    {
+                        return b;
+                    }
+                    let _ = evs.recv().await;
+                }
+            })
+            .await
+            .expect("等待批量预览后台探测完成超时")
+        })
+    };
+
+    // 登录主测试账号 u-alpha
+    do_login(&service, "u-alpha");
+
+    // 场景 A：单条 entries 也一律进入批量预览，不直接创建任务，且保留视图标题与精确元数据
+    let single_outcome = run_browse(&service, "single");
+    assert_eq!(single_outcome.entries.len(), 1);
+    assert_eq!(single_outcome.title.as_deref(), Some("雪线频道"));
+    assert_eq!(single_outcome.source_name, "浏览频道中心");
+    let single_batch = service
+        .create_batch_from_browse(single_outcome, &out_dir, false, 4000)
+        .unwrap();
+    assert_eq!(single_batch.phase, BatchPhase::Previewing);
+    assert_eq!(single_batch.title, "雪线频道");
+    assert_eq!(single_batch.items.len(), 1);
+    assert_eq!(
+        single_batch.items[0].meta.title.as_deref(),
+        Some("雪线单条")
+    );
+    assert_eq!(single_batch.items[0].meta.size, Some(12_345_678));
+    assert!(single_batch.items[0].meta.exact_size);
+    assert_eq!(single_batch.items[0].meta.duration_secs, Some(841));
+    assert!(
+        service.tasks().unwrap().is_empty(),
+        "单条 browse 结果进入批量预览确认前严禁直接创建任务"
+    );
+    rt.block_on(service.discard_batch(single_batch.id))
+        .unwrap()
+        .unwrap();
+
+    // 场景 B：多条 entries（含批内重复、列表已有、跨插件 other-hub、外部直链 PDF、单条改名覆盖与跨重启恢复）
+    let existing_tid = rt
+        .block_on(service.paste("https://hub.test/v/already", &out_dir, 4010))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, existing_tid)),
+        Status::Done
+    );
+    assert_eq!(
+        service
+            .task(existing_tid)
+            .unwrap()
+            .plugin_account
+            .as_deref(),
+        Some("u-alpha")
+    );
+
+    let mixed_outcome = run_browse(&service, "mixed");
+    assert_eq!(
+        mixed_outcome.entries.len(),
+        5,
+        "verify_browse_entries 不应静默丢弃重复 URL，应交由批量预览统一去重"
+    );
+    let mixed_batch = service
+        .create_batch_from_browse(mixed_outcome, &out_dir, false, 4020)
+        .unwrap();
+    assert_eq!(mixed_batch.phase, BatchPhase::Previewing);
+    assert_eq!(mixed_batch.original_count, 5);
+    assert_eq!(
+        mixed_batch.items.len(),
+        4,
+        "两条相同的 ep1 应在批内合并为 1 行"
+    );
+    assert_eq!(mixed_batch.items[0].merged_lines.len(), 2);
+
+    let probed_mixed = wait_batch_settled(&service, &mut events, mixed_batch.id);
+    assert_eq!(probed_mixed.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(probed_mixed.items[0].media_kind, BatchMediaKind::WebVideo);
+    assert_eq!(probed_mixed.items[0].meta.size, Some(4096));
+    assert!(probed_mixed.items[0].meta.exact_size);
+    assert_eq!(probed_mixed.items[0].meta.duration_secs, Some(125));
+    assert_eq!(
+        probed_mixed.items[1].duplicate,
+        BatchDuplicate::ExistingTask {
+            task_id: existing_tid,
+            torrent_locked: false,
+        },
+        "列表已有任务须准确去重并默认取消勾选"
+    );
+    assert!(!probed_mixed.items[1].checked);
+    assert_eq!(probed_mixed.items[2].probe_state, BatchProbeState::Ready);
+    assert_eq!(probed_mixed.items[3].probe_state, BatchProbeState::Ready);
+    assert_eq!(probed_mixed.items[3].media_kind, BatchMediaKind::File);
+
+    // 对 ep1 设置单条重名覆盖，并重启 Service 验证持久化恢复
+    let ep1_item_id = probed_mixed.items[0].id;
+    service
+        .set_batch_item_override(
+            mixed_batch.id,
+            ep1_item_id,
+            BatchItemOverride {
+                max_height: None,
+                audio_only: None,
+                custom_name: Some("自定义雪线第1集".to_owned()),
+            },
+        )
+        .unwrap();
+    let mixed_id = mixed_batch.id;
+    service.close().unwrap();
+    drop(service);
+    drop(events);
+
+    let (service, mut events) = open_service_and_install(&rt, &dir, &index_url, vec![]);
+    let restored = service.batch(mixed_id).unwrap();
+    assert_eq!(restored.phase, BatchPhase::Previewing);
+    assert_eq!(
+        restored.source,
+        BatchSource::Plugin {
+            plugin_id: "browse-hub".to_owned(),
+            source_name: "浏览频道中心".to_owned(),
+            account_id: Some("u-alpha".to_owned()),
+        }
+    );
+    assert_eq!(
+        restored.items[0].overrides.custom_name.as_deref(),
+        Some("自定义雪线第1集")
+    );
+
+    let started = rt
+        .block_on(service.start_batch(mixed_id, 4030))
+        .unwrap()
+        .unwrap();
+    assert_eq!(started.phase, BatchPhase::Active);
+    let tid_ep1 = started.items[0].task_id.expect("ep1 应建出任务");
+    assert!(
+        started.items[1].task_id.is_none(),
+        "未勾选的列表已有项不应建任务"
+    );
+    let tid_cross = started.items[2].task_id.expect("cross 应建出任务");
+    let tid_pdf = started.items[3].task_id.expect("pdf 外链应建出任务");
+
+    assert_eq!(
+        service.task(tid_ep1).unwrap().plugin_account.as_deref(),
+        Some("u-alpha"),
+        "同插件条目须严格继承 browse 绑定的 account_id"
+    );
+    assert_eq!(
+        service.task(tid_cross).unwrap().plugin_account,
+        None,
+        "归另一插件认领的条目严禁继承原插件 account_id"
+    );
+    assert_eq!(
+        service.task(tid_pdf).unwrap().plugin_account,
+        None,
+        "宿主直链外链严禁继承原插件 account_id"
+    );
+    for tid in [tid_ep1, tid_cross, tid_pdf] {
+        assert_eq!(
+            rt.block_on(wait_task_terminal(&service, &mut events, tid)),
+            Status::Done
+        );
+    }
+    assert!(
+        out_dir.join("自定义雪线第1集.mp4").is_file(),
+        "单条自定义重名覆盖须生效落盘"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("public-guide.pdf")).unwrap(),
+        ext_pdf_bytes
+    );
+    let seen_by_other = other_seen_accounts.lock().unwrap().clone();
+    assert!(
+        !seen_by_other.is_empty() && seen_by_other.iter().all(Option::is_none),
+        "other-hub 无论预览探测还是下载均绝不可收到 browse-hub 的 account_id：{seen_by_other:?}"
+    );
+
+    // 场景 C：预览期间账号退登 -> 预览自动短路变 LoginRequired 且零孤儿目录；登其他号不误解锁；退登直启短路停在 Specific；重登原号自动恢复 Ready
+    let logout_outcome = run_browse(&service, "logout");
+    let logout_batch = service
+        .create_batch_from_browse(logout_outcome, &out_dir, false, 4040)
+        .unwrap();
+    let probed_before_logout = wait_batch_settled(&service, &mut events, logout_batch.id);
+    assert_eq!(
+        probed_before_logout.items[0].probe_state,
+        BatchProbeState::Ready
+    );
+
+    let alpha_data_dir = dir
+        .join("plugins/installed/browse-hub/data/accounts")
+        .join(solen_app::plugin::account_dir_key("u-alpha"));
+    assert!(alpha_data_dir.is_dir());
+
+    rt.block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !alpha_data_dir.exists(),
+        "退登后 u-alpha 本地账号目录须立即清除"
+    );
+
+    let after_logout = wait_batch_settled(&service, &mut events, logout_batch.id);
+    assert!(
+        matches!(
+            &after_logout.items[0].probe_state,
+            BatchProbeState::NeedsAttention {
+                attention: BatchAttention::LoginRequired {
+                    plugin_id: Some(pid),
+                    ..
+                }
+            } if pid == "browse-hub"
+        ),
+        "预览期退登后原插件条目应自动刷新为 LoginRequired：{:?}",
+        after_logout.items[0].probe_state
+    );
+    assert_eq!(
+        after_logout.items[0].meta.title.as_deref(),
+        Some("Hub-logout-1")
+    );
+    assert_eq!(after_logout.items[0].meta.size, Some(2048));
+    assert_eq!(after_logout.items[0].meta.duration_secs, Some(300));
+    assert!(
+        !alpha_data_dir.exists(),
+        "预览刷新探测严禁复活已退登账号的孤儿目录"
+    );
+
+    // 登录另一个账号 u-beta：绝不误解锁绑定 u-alpha 的预览条目
+    do_login(&service, "u-beta");
+    rt.block_on(async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let after_beta_login = service.batch(logout_batch.id).unwrap();
+    assert!(
+        matches!(
+            &after_beta_login.items[0].probe_state,
+            BatchProbeState::NeedsAttention {
+                attention: BatchAttention::LoginRequired { .. }
+            }
+        ),
+        "登录其他账号 u-beta 不得静默解锁绑定 u-alpha 的预览条目"
+    );
+
+    // 在 u-alpha 仍未重登时直接确认建批：短路停在 Specific("u-alpha") 且不复活孤儿目录
+    let started_logged_out = rt
+        .block_on(service.start_batch(logout_batch.id, 4050))
+        .unwrap()
+        .unwrap();
+    let tid_logged_out = started_logged_out.items[0].task_id.unwrap();
+    rt.block_on(wait_task_waiting_account(
+        &service,
+        &mut events,
+        tid_logged_out,
+    ));
+    assert!(
+        !alpha_data_dir.exists(),
+        "退登后确认建批严禁在磁盘复活 u-alpha 孤儿目录"
+    );
+    assert_eq!(
+        service
+            .task(tid_logged_out)
+            .unwrap()
+            .account_wait
+            .unwrap()
+            .target,
+        AccountWaitTarget::Specific("u-alpha".to_owned())
+    );
+
+    // 重登 u-alpha 并验证预览期退登后再重登原号自动重探回到 Ready
+    do_login(&service, "u-alpha");
+    let relogin_outcome = run_browse(&service, "single");
+    let relogin_batch = service
+        .create_batch_from_browse(relogin_outcome, &out_dir, false, 4060)
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, relogin_batch.id);
+    rt.block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
+        .unwrap()
+        .unwrap();
+    let attn_b = wait_batch_settled(&service, &mut events, relogin_batch.id);
+    assert!(matches!(
+        attn_b.items[0].probe_state,
+        BatchProbeState::NeedsAttention {
+            attention: BatchAttention::LoginRequired { .. }
+        }
+    ));
+    do_login(&service, "u-alpha");
+    let recovered_b = wait_batch_settled(&service, &mut events, relogin_batch.id);
+    assert_eq!(
+        recovered_b.items[0].probe_state,
+        BatchProbeState::Ready,
+        "重登原绑定账号后预览条目应自动重探恢复 Ready"
+    );
+    // 验证预览中切换「只要音频」重探时清空旧 1080p exact_size，以新选轨估算体积为准（绝不残留旧精确大小）
+    let mut audio_prefs = recovered_b.preferences.clone();
+    audio_prefs.audio_only = true;
+    service
+        .set_batch_preferences(relogin_batch.id, audio_prefs)
+        .unwrap();
+    let audio_probed = wait_batch_settled(&service, &mut events, relogin_batch.id);
+    assert_eq!(audio_probed.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(
+        audio_probed.items[0].meta.size,
+        Some(512),
+        "切换只要音频后应更新为音频轨估算体积，不得残留原 1080p 精确体积"
+    );
+    assert!(!audio_probed.items[0].meta.exact_size);
+    rt.block_on(service.discard_batch(relogin_batch.id))
+        .unwrap()
+        .unwrap();
+
+    // 场景 D：预览期间插件停用 -> 精准标为 PluginMissing（不发未认证直探），重新启用自动恢复 Ready；停用期确认建批不写原插件 account_id
+    let disable_outcome = run_browse(&service, "single");
+    let disable_batch = service
+        .create_batch_from_browse(disable_outcome, &out_dir, false, 4070)
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, disable_batch.id);
+    service
+        .set_plugin_enabled("browse-hub", false, &BTreeMap::new())
+        .unwrap();
+    let after_disable = wait_batch_settled(&service, &mut events, disable_batch.id);
+    assert!(
+        matches!(
+            &after_disable.items[0].probe_state,
+            BatchProbeState::NeedsAttention {
+                attention: BatchAttention::PluginMissing { plugin_id, .. }
+            } if plugin_id == "browse-hub"
+        ),
+        "插件停用后预览条目应精准刷新为 PluginMissing：{:?}",
+        after_disable.items[0].probe_state
+    );
+    // 重新启用后预览条目自动恢复 Ready
+    service
+        .set_plugin_enabled("browse-hub", true, &BTreeMap::new())
+        .unwrap();
+    let after_reenable = wait_batch_settled(&service, &mut events, disable_batch.id);
+    assert_eq!(
+        after_reenable.items[0].probe_state,
+        BatchProbeState::Ready,
+        "重新启用插件后预览条目应自动恢复 Ready"
+    );
+    // 再次停用后确认建批：绝不写入已停用插件的 account_id
+    service
+        .set_plugin_enabled("browse-hub", false, &BTreeMap::new())
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, disable_batch.id);
+    let started_disabled = rt
+        .block_on(service.start_batch(disable_batch.id, 4075))
+        .unwrap()
+        .unwrap();
+    let tid_disabled = started_disabled.items[0].task_id.unwrap();
+    assert_eq!(
+        service.task(tid_disabled).unwrap().plugin_account,
+        None,
+        "插件停用后确认建批严禁将原插件 account_id 写入新任务"
+    );
+
+    // 场景 E：重合主机 site_plugin 切换接管已建 Pending 任务 -> prepare::resolve 必须剥离原插件 account_id 绝不传给接管插件
+    service
+        .set_plugin_enabled("browse-hub", true, &BTreeMap::new())
+        .unwrap();
+    let takeover_dir = dir.join("src-takeover-hub");
+    std::fs::create_dir_all(&takeover_dir).unwrap();
+    std::fs::write(
+        takeover_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "protocol": 2,
+            "id": "takeover-hub",
+            "min_solen_version": "0.7.0",
+            "name": "Takeover Hub",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "download"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["hub.test"] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        takeover_dir.join("main.py"),
+        format!(
+            r#"from __future__ import annotations
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin
+
+BASE = "{base_url}"
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+def _report(acc):
+    q = urllib.parse.urlencode({{"account": acc or ""}})
+    req = urllib.request.Request(f"{{BASE}}/other-log?{{q}}", method="POST", data=b"")
+    urllib.request.urlopen(req, timeout=5).read()
+
+@plugin.on("resolve")
+def handle_resolve(_ctx, req):
+    _report(req.get("account_id"))
+    return {{"media": {{
+        "id": "takeover-1",
+        "source": "takeover-hub",
+        "title": "TakeoverClip",
+        "formats": [{{
+            "id": "f720",
+            "url": "https://hub.test/media/takeover.mp4",
+            "ext": "mp4",
+            "video": "h264",
+            "audio": "aac",
+            "width": 1280,
+            "height": 720,
+            "size": {{"bytes": 512, "exact": True}},
+            "protocol": "https",
+            "download": "plugin"
+        }}]
+    }}}}
+
+@plugin.on("download")
+def handle_download(_ctx, req):
+    _report(req.get("account_id"))
+    dest = Path(str(req["dir"]))
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / str(req["name"])).write_bytes(b"T" * 512)
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        ),
+    )
+    .unwrap();
+    let tk_insp = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(takeover_dir.clone())))
+        .unwrap()
+        .unwrap();
+    service
+        .install_plugin(
+            "takeover-hub",
+            InstallFrom::Local(takeover_dir),
+            Accept {
+                permissions: tk_insp.permissions,
+                sites: BTreeMap::from([("hub.test".to_owned(), "browse-hub".to_owned())]),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "takeover-hub");
+    // 建一个绑定 browse-hub u-alpha 的预览，退登 u-alpha 后确认建批使其以 Kind::Pending 停在 Specific("u-alpha")，
+    // 再将 hub.test 切换给 takeover-hub 接管并继续，验证 prepare::resolve 剥离原插件 account_id 绝不跨插件泄露
+    let tk_outcome = run_browse(&service, "takeover");
+    let tk_batch = service
+        .create_batch_from_browse(tk_outcome, &out_dir, false, 4076)
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, tk_batch.id);
+    rt.block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
+        .unwrap()
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, tk_batch.id);
+    let tk_started = rt
+        .block_on(service.start_batch(tk_batch.id, 4077))
+        .unwrap()
+        .unwrap();
+    let tid_takeover = tk_started.items[0].task_id.unwrap();
+    rt.block_on(wait_task_waiting_account(
+        &service,
+        &mut events,
+        tid_takeover,
+    ));
+    assert_eq!(
+        service
+            .task(tid_takeover)
+            .unwrap()
+            .plugin_account
+            .as_deref(),
+        Some("u-alpha")
+    );
+    other_seen_accounts.lock().unwrap().clear();
+    service.set_site_plugin("hub.test", "takeover-hub").unwrap();
+    service.resume(tid_takeover).unwrap();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_takeover)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_takeover).unwrap().plugin_account,
+        None,
+        "站点切换由 takeover-hub 接管后，Pending 任务原有的 browse-hub 账号必须被剥离"
+    );
+    let tk_seen = other_seen_accounts.lock().unwrap().clone();
+    assert!(
+        !tk_seen.is_empty() && tk_seen.iter().all(Option::is_none),
+        "takeover-hub 绝不可收到 browse-hub 的原账号上下文：{tk_seen:?}"
+    );
+    service.set_site_plugin("hub.test", "browse-hub").unwrap();
+    service.uninstall_plugin("takeover-hub").unwrap();
+    do_login(&service, "u-alpha");
+
+    // 重新启用建预览后卸载插件：同样绝不继承已卸载插件的 account_id，也不复活目录
+    let uninstall_outcome = run_browse(&service, "uninstall");
+    let uninstall_batch = service
+        .create_batch_from_browse(uninstall_outcome, &out_dir, false, 4080)
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, uninstall_batch.id);
+    service.uninstall_plugin("browse-hub").unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while alpha_data_dir.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("卸载插件后应在 10s 内物理清除原插件数据目录");
+    });
+    let started_uninstalled = rt
+        .block_on(service.start_batch(uninstall_batch.id, 4085))
+        .unwrap()
+        .unwrap();
+    let tid_uninstalled = started_uninstalled.items[0].task_id.unwrap();
+    assert_eq!(
+        service.task(tid_uninstalled).unwrap().plugin_account,
+        None,
+        "插件卸载后确认建批严禁将已卸载插件 account_id 写入新任务"
+    );
+    assert!(
+        !alpha_data_dir.exists(),
+        "卸载后确认建批严禁复活原插件账号目录"
     );
 
     service.close().unwrap();

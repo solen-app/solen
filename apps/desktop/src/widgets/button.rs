@@ -111,6 +111,7 @@ impl RenderOnce for Button {
             .id(self.id)
             .h(px(height))
             .px(px(pad))
+            .overflow_hidden()
             .flex()
             .flex_none()
             .items_center()
@@ -153,12 +154,14 @@ impl RenderOnce for Button {
             }
         }
         button.style().refine(&self.style);
-        button.child(self.label).children(self.detail.map(|detail| {
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::NORMAL)
-                .opacity(0.78)
-                .child(detail)
-        }))
+        button
+            .child(div().min_w_0().truncate().child(self.label))
+            .children(self.detail.map(|detail| {
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .opacity(0.78)
+                    .child(detail)
+            }))
     }
 }

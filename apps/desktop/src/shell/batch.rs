@@ -173,9 +173,9 @@ impl BatchStageState {
         let naming_input = cx.new(|cx| {
             let mut state = crate::i18n::input(window, cx, || {
                 tr!(
-                    "如 {序号} {标题}（留空保持原名）",
-                    "如 {序號} {標題}（留空保持原名）",
-                    "e.g. {index} {title} (blank keeps original)"
+                    "如 {序号} {标题}",
+                    "如 {序號} {標題}",
+                    "e.g. {index} {title}"
                 )
             });
             if !initial_tpl.is_empty() {
@@ -1146,18 +1146,27 @@ impl Shell {
         let merged_total = batch.merged_duplicate_count();
         let mut rec_lines = Vec::new();
         if merged_total > 0 {
-            rec_lines.push(Line {
-                at: clock::local(batch.created_at, "%H:%M:%S")
-                    .unwrap_or_else(|| "—".to_owned())
-                    .into(),
-                text: tr_format!(
+            let merged_text = if merged_total == 1 {
+                tr_format!(
+                    "导入 {} 行 · 批内重复 1 条已合并",
+                    "匯入 {} 行 · 批內重複 1 條已合併",
+                    "Imported {} lines · 1 duplicate merged",
+                    batch.original_count
+                )
+            } else {
+                tr_format!(
                     "导入 {} 行 · 批内重复 {} 条已合并",
                     "匯入 {} 行 · 批內重複 {} 條已合併",
                     "Imported {} lines · {} duplicates merged",
                     batch.original_count,
                     merged_total
                 )
-                .into(),
+            };
+            rec_lines.push(Line {
+                at: clock::local(batch.created_at, "%H:%M:%S")
+                    .unwrap_or_else(|| "—".to_owned())
+                    .into(),
+                text: merged_text.into(),
                 repeat: 1,
                 warn: false,
             });
@@ -2715,15 +2724,18 @@ impl Shell {
                     (total_bytes - done_bytes) as f64 / total_rate,
                 ))
             });
+            let has_limitable = running_cnt > 0 || queued_cnt > 0 || paused_cnt > 0;
             let speed_stat = if total_rate > 0.0 {
                 let (sv, su) = split_bytes_pair(total_rate as u64);
                 Stat::new(tr!("速度", "速度", "Speed"), sv)
                     .unit(format!("{su}/s"))
                     .speed_limit(tasks.settings().download_limit)
                     .history(sum_history.to_vec())
-            } else {
+            } else if has_limitable {
                 Stat::new(tr!("速度", "速度", "Speed"), "—")
                     .speed_limit(tasks.settings().download_limit)
+            } else {
+                Stat::new(tr!("速度", "速度", "Speed"), "—")
             };
             widgets::stats_with_limit(
                 vec![
@@ -3900,20 +3912,36 @@ fn build_preview_row_data(batch: &Batch, item: &BatchItem, tasks: &Tasks) -> Pre
             (override_summary(&item.overrides, batch), Tone::Accent)
         }
         (BatchProbeState::Probing, _) => {
-            (tr!("探测中", "探測中", "Probing").to_owned(), Tone::Normal)
+            let txt = if let Some(secs) = item.meta.duration_secs.filter(|&s| s > 0) {
+                let clock_str = format::clock(Duration::from_secs(secs));
+                tr_format!(
+                    "探测中 · {clock_str}",
+                    "探測中 · {clock_str}",
+                    "Probing · {clock_str}"
+                )
+            } else {
+                tr!("探测中", "探測中", "Probing").to_owned()
+            };
+            (txt, Tone::Normal)
         }
         (BatchProbeState::Ready, _) if !item.overrides.is_empty() => {
             (override_summary(&item.overrides, batch), Tone::Accent)
         }
-        (BatchProbeState::Ready, _) if item.merged_lines.len() > 1 => (
-            tr_format!(
+        (BatchProbeState::Ready, _) if item.merged_lines.len() > 1 => {
+            let mut parts = vec![tr_format!(
                 "×{} 已合并",
                 "×{} 已合併",
                 "×{} merged",
                 item.merged_lines.len()
-            ),
-            Tone::Normal,
-        ),
+            )];
+            if let Some((_, h)) = item.meta.resolution {
+                parts.push(format!("{h}p"));
+            }
+            if let Some(secs) = item.meta.duration_secs.filter(|&s| s > 0) {
+                parts.push(format::clock(Duration::from_secs(secs)));
+            }
+            (parts.join(" · "), Tone::Normal)
+        }
         (BatchProbeState::Ready, _) => {
             let mut details = Vec::new();
             if item.meta.live {

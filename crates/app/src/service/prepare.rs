@@ -1851,6 +1851,32 @@ impl Shared {
                     self.plugins.unavailable_reason(&plugin),
                 ));
             };
+            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次是否仍与当前认领插件一致；
+            // 一旦站点归属切换或原插件停用/卸载导致由另一插件接管，立即剥离原插件账号并清零落盘。
+            if task.plugin_account.is_some()
+                && let Some(bid) = task.batch_id
+            {
+                let mismatched_source = self
+                    .write(|tx| {
+                        let mismatch = match crate::batch_store::get_batch(tx, bid)? {
+                            Some(batch) => match &batch.source {
+                                crate::BatchSource::Plugin { plugin_id, .. } => {
+                                    plugin_id != &plugin
+                                }
+                                _ => true,
+                            },
+                            None => true,
+                        };
+                        if mismatch {
+                            store::set_task_plugin_account(tx, flow.id, None)?;
+                        }
+                        Ok(mismatch)
+                    })
+                    .map_err(|error| Stop::of(&error))?;
+                if mismatched_source {
+                    task.plugin_account = None;
+                }
+            }
             let accounts = self
                 .write(|tx| store::plugin_accounts(tx, &plugin))
                 .map_err(|error| Stop::of(&error))?;

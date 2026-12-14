@@ -1427,3 +1427,70 @@ pub fn repo_index(entry: &RepoIndex, host: &HostCompat) -> Value {
 pub fn option_items(items: &[OptionItem]) -> Value {
     json!({ "options": items })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_plugin_source_and_entry_metadata_wire_shape() {
+        let b = solen_app::Batch {
+            id: solen_app::BatchId(7),
+            title: "雪线频道".to_owned(),
+            source: solen_app::BatchSource::Plugin {
+                plugin_id: "browse-hub".to_owned(),
+                source_name: "浏览频道中心".to_owned(),
+                account_id: Some("u-alpha".to_owned()),
+            },
+            phase: solen_app::BatchPhase::Previewing,
+            preferences: solen_app::BatchPreferences {
+                max_height: None,
+                web_preference: Preference::Quality,
+                audio_only: false,
+                folder: std::path::PathBuf::from(if cfg!(windows) { r"C:\dl" } else { "/dl" }),
+                auto_categorize: true,
+                naming_template: String::new(),
+            },
+            original_count: 1,
+            created_at: 100,
+            started_at: None,
+            items: vec![solen_app::BatchItem {
+                id: solen_app::BatchItemId(11),
+                batch_id: solen_app::BatchId(7),
+                ordinal: 0,
+                raw_text: "https://hub.test/v/1".to_owned(),
+                merged_lines: vec!["https://hub.test/v/1".to_owned()],
+                merged_basis: None,
+                url: Some(hs_m3u8_core::Url::parse("https://hub.test/v/1").unwrap()),
+                headers: Vec::new(),
+                checked: true,
+                user_toggled: false,
+                media_kind: solen_app::BatchMediaKind::WebVideo,
+                probe_state: solen_app::BatchProbeState::Ready,
+                meta: solen_app::BatchProbeMeta {
+                    title: Some("雪线之上".to_owned()),
+                    extension: Some("mp4".to_owned()),
+                    size: Some(536_870_912),
+                    exact_size: true,
+                    duration_secs: Some(841),
+                    resolution: Some((1920, 1080)),
+                    live: false,
+                    content_id: None,
+                    selected_video_key: None,
+                    has_video: true,
+                },
+                duplicate: solen_app::BatchDuplicate::None,
+                overrides: solen_app::BatchItemOverride::default(),
+                task_id: None,
+            }],
+        };
+        let encoded = batch(&b);
+        assert_eq!(encoded["source"]["kind"], "plugin");
+        assert_eq!(encoded["source"]["pluginId"], "browse-hub");
+        assert_eq!(encoded["source"]["sourceName"], "浏览频道中心");
+        assert_eq!(encoded["source"]["accountId"], "u-alpha");
+        assert_eq!(encoded["items"][0]["meta"]["size"], 536_870_912u64);
+        assert_eq!(encoded["items"][0]["meta"]["exactSize"], true);
+        assert_eq!(encoded["items"][0]["meta"]["duration"], 841_000u64);
+    }
+}

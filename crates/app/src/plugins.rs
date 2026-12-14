@@ -485,6 +485,10 @@ pub struct BrowseEntryItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowseOutcome {
     pub plugin_id: String,
+    /// 插件展示名称（供批量预览 `BatchSource::Plugin` 与默认标题回退）
+    pub source_name: String,
+    /// 最后一步交互视图的标题（本地化后，用作新建批量预览的默认批次名）
+    pub title: Option<String>,
     pub account_id: Option<String>,
     pub entries: Vec<BrowseEntryItem>,
 }

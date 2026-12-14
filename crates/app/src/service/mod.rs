@@ -596,8 +596,10 @@ struct Shared {
     browser_connections: Mutex<HashMap<crate::BrowserKind, crate::BrowserConnection>>,
     /// 已探测的本机浏览器及其 Native Messaging 注册状态缓存
     browser_registrations: Mutex<Option<Vec<(crate::BrowserKind, crate::BrowserRegistration)>>>,
-    /// 预览态批次后台限并发探测的取消令牌
-    batch_probers: Mutex<HashMap<crate::BatchId, CancellationToken>>,
+    /// 预览态批次后台限并发探测的取消令牌与退出完成通知
+    batch_probers: Mutex<HashMap<crate::BatchId, batches::BatchProberHandle>>,
+    /// 正在执行退登流程中的 `(plugin_id, account_id)` 集合，用于立即阻断在途或新起的预览探测复活账号目录
+    logging_out_accounts: Mutex<HashSet<(String, String)>>,
     /// 预览态批次后台探测的并发信号量
     batch_probe_permits: Arc<tokio::sync::Semaphore>,
     /// 准备阶段（HTTP `identify` 与插件 `resolve`）的并发许可信号量，防止大批量任务同时派生过多子进程
@@ -756,6 +758,7 @@ impl Service {
             browser_connections: Mutex::new(HashMap::new()),
             browser_registrations: Mutex::new(None),
             batch_probers: Mutex::new(HashMap::new()),
+            logging_out_accounts: Mutex::new(HashSet::new()),
             batch_probe_permits: Arc::new(tokio::sync::Semaphore::new(
                 batches::BATCH_PROBE_CONCURRENCY,
             )),
@@ -1960,7 +1963,7 @@ async fn run_discard(
             if task.spec.pending().is_none() {
                 return Ok((false, None));
             }
-            let effects = store::delete_with_batch_cleanup(tx, id, &discarding)?;
+            let effects = shared.delete_task_with_batch_cleanup_in_tx(tx, id, &discarding)?;
             Ok((true, Some(effects)))
         })?;
         if pending {
@@ -2157,12 +2160,31 @@ impl Shared {
         Ok(task)
     }
 
+    /// 在已有事务内删任务并带条目级账号作用域与仅内存私密头重算引用该任务的预览批次。
+    fn delete_task_with_batch_cleanup_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: TaskId,
+        discarding: &HashSet<TaskId>,
+    ) -> Result<store::TaskDeleteBatchEffects, Error> {
+        let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
+        let task_ephemeral = lock(&self.ephemeral_headers).clone();
+        store::delete_with_batch_cleanup_with(
+            tx,
+            id,
+            discarding,
+            &item_ephemeral,
+            &task_ephemeral,
+            |batch| self.batch_item_account_scopes(batch),
+        )
+    }
+
     /// 删掉任务 `id` 的记录，在 `store` 锁内同步发出 [`Event::Removed`] 及关联批次的 [`Event::BatchRemoved`] / [`Event::BatchChanged`]。
     fn remove(&self, id: TaskId) -> Result<(), Error> {
         let mut store = lock(&self.store);
         let discarding = lock(&self.discarding).clone();
         let effects = self.write_in(&mut store, |tx| {
-            store::delete_with_batch_cleanup(tx, id, &discarding)
+            self.delete_task_with_batch_cleanup_in_tx(tx, id, &discarding)
         })?;
         self.emit_task_deleted(id, effects);
         Ok(())
@@ -3003,7 +3025,8 @@ impl Shared {
                 Some(spec) => Some((torrent_folder(spec), store::torrent_resume(tx, id)?.data)),
                 None => None,
             };
-            let effects = store::delete_with_batch_cleanup(tx, id, &discarding_snapshot)?;
+            let effects =
+                self.delete_task_with_batch_cleanup_in_tx(tx, id, &discarding_snapshot)?;
             Ok((part, effects))
         })?;
         if let Some(cancel) = lock(&self.checksums).remove(&id) {

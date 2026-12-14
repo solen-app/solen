@@ -661,6 +661,42 @@ impl Plugins {
         lock(&self.registry).claims.clone()
     }
 
+    /// 同步判定 `url` 在当前已启用认领索引中是否静态归属插件 `plugin_id`（不启动子进程），或在 `plugin_id` 停用时匹配其认领规则。
+    pub(super) fn static_plugin_claims_url(&self, plugin_id: &str, url: &Url) -> bool {
+        let claims = self.claims();
+        if let Ok(solen_plugin::ClaimDecision::Plugin(claimed)) = claims.lookup_sync(url) {
+            return claimed == plugin_id;
+        }
+        self.disabled_plugin_claims_url(plugin_id, url).is_some()
+    }
+
+    /// 若插件 `plugin_id` 当前已安装但处于停用状态且其认领规则匹配 `url`，返回其展示名称（用于避免对已停用插件的私有地址发未认证直探）。
+    pub(super) fn disabled_plugin_claims_url(&self, plugin_id: &str, url: &Url) -> Option<String> {
+        let (rules, name) = {
+            let registry = lock(&self.registry);
+            let entry = registry.entries.get(plugin_id)?;
+            let row = entry.row.as_ref()?;
+            if row.enabled {
+                return None;
+            }
+            let plugin = entry.plugin.as_ref()?;
+            (plugin.rules.clone(), entry.name.clone())
+        };
+        let single = ClaimIndex::build(
+            &[PluginClaims {
+                id: plugin_id.to_owned(),
+                rules,
+            }],
+            BTreeMap::new(),
+        )
+        .ok()?;
+        matches!(
+            single.lookup_sync(url),
+            Ok(solen_plugin::ClaimDecision::Plugin(claimed)) if claimed == plugin_id
+        )
+        .then_some(name)
+    }
+
     /// 插件 `id` 能用时的进程管理器：装着、启用、没坏。
     pub(super) fn runner(&self, id: &str) -> Option<Arc<Runner>> {
         let registry = lock(&self.registry);
@@ -1844,12 +1880,13 @@ impl Shared {
 
     /// 一次装或换版本结束：成了的状态已在写存储时改好；取消的回到开始前的状态；没成的记下原因（装着的照常在用）。
     fn finish_job(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         job_id: u64,
         done: Result<(), Error>,
         cancel: &CancellationToken,
     ) {
+        let succeeded = done.is_ok();
         {
             let mut registry = lock(&self.plugins.registry);
             let Some(entry) = registry.entries.get_mut(id) else {
@@ -1885,6 +1922,9 @@ impl Shared {
             }
         }
         self.plugin_changed(id);
+        if succeeded {
+            self.refresh_plugin_preview_batches(id, None, false);
+        }
     }
 
     /// 启动时（服务建好之后，在运行时里）：清掉 0.5.x 旧组件目录（刚迁移过时）、确保已有插件所需的随带运行时已解出、
@@ -2608,6 +2648,9 @@ impl Handle {
             Ok(())
         })?;
         if !enabled {
+            let _ = self
+                .shared
+                .mark_plugin_preview_batches_for_reprobe(id, None, false);
             let shared = self.shared.clone();
             let plugin_id = id.to_owned();
             let _entered = self.runtime().enter();
@@ -2616,9 +2659,11 @@ impl Handle {
                 if let Some(runner) = old_runner {
                     runner.stop_workers().await;
                 }
+                shared.restore_batch_probers();
             });
         } else {
             self.shared.retire_runner(old_runner);
+            self.shared.refresh_plugin_preview_batches(id, None, true);
         }
         self.shared.plugin_changed(id);
         Ok(())
@@ -2665,6 +2710,9 @@ impl Handle {
         };
         self.shared
             .fail_account_waiting_tasks_for_uninstalled_plugin(id);
+        let _ = self
+            .shared
+            .mark_plugin_preview_batches_for_reprobe(id, None, false);
         for other in other_changed {
             if other != id {
                 self.shared.plugin_changed(&other);
@@ -2683,6 +2731,7 @@ impl Handle {
                 drop(runner);
             }
             shared.plugins.home.remove(&id).await;
+            shared.restore_batch_probers();
             let _ = done_tx.send(true);
         });
         Ok(())
@@ -2823,23 +2872,27 @@ impl Handle {
     pub fn set_site_plugin(&self, host: &str, plugin: &str) -> Result<(), Error> {
         let pattern = HostPattern::parse(host).map_err(|error| Error::InvalidInput(error.0))?;
         let key = pattern.as_pattern_str();
-        {
+        let affected_plugins: Vec<String> = {
             let registry = lock(&self.shared.plugins.registry);
-            let overlapping = registry.claims.overlaps().into_iter().any(|overlap| {
+            let Some(overlap) = registry.claims.overlaps().into_iter().find(|overlap| {
                 overlap.pattern == pattern && overlap.plugins.iter().any(|id| id == plugin)
-            });
-            if !overlapping {
+            }) else {
                 return Err(Error::InvalidInput(format!(
                     "{key} 不是插件 {plugin} 与别的插件重合的主机"
                 )));
-            }
-        }
+            };
+            overlap.plugins
+        };
         let chosen = BTreeMap::from([(key, plugin.to_owned())]);
         let old_runner = self
             .shared
             .change_plugins(plugin, &chosen, None, |_| Ok(()))?;
         self.shared.retire_runner(old_runner);
         self.shared.plugin_changed(plugin);
+        for pid in affected_plugins {
+            self.shared
+                .refresh_plugin_preview_batches(&pid, None, false);
+        }
         Ok(())
     }
 
