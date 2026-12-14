@@ -3394,3 +3394,182 @@ if __name__ == "__main__":
 
     service.close().unwrap();
 }
+
+#[test]
+fn browse_requires_account_gate_and_submit_expired_marks_account_and_flags_flow() {
+    let dir = test_dir("browse-requires-account");
+    let rt = Runtime::new().unwrap();
+    let plugin_dir = dir.join("gated-browse-pkg");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "gated-browse",
+            "name": "Gated Browse Mock",
+            "version": "1.0.0",
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "entry": "main.py",
+            "runtimes": ["python"],
+            "ops": ["resolve", "login", "browse"],
+            "session": { "mode": "multiplex", "scope": "account" },
+            "ui": {
+                "version": 1,
+                "entries": [
+                    {
+                        "key": "private_list",
+                        "op": "browse",
+                        "label": "私有列表",
+                        "requires_account": true
+                    }
+                ]
+            },
+            "claims": [{ "hosts": ["gated.test"] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("main.py"),
+        r#"from pathlib import Path
+import solen_plugin
+
+plugin = solen_plugin.Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("resolve")
+def handle_resolve(_ctx, _req):
+    solen_plugin.fail("unsupported", "unused")
+
+@plugin.on("login")
+def handle_login(_ctx, req):
+    if req.get("event") == "open":
+        return {"account": {"id": "u-100", "name": "Alice"}}
+    return {"cancelled": True}
+
+@plugin.on("browse")
+def handle_browse(ctx, req):
+    ev = req.get("event")
+    if ev == "open":
+        return {
+            "view": {
+                "rev": 1,
+                "title": "Select item",
+                "blocks": [{"type": "note", "text": "Ready to submit"}],
+                "actions": [{"id": "go", "label": "Continue", "send": []}],
+            }
+        }
+    if ev == "submit":
+        solen_plugin.fail(
+            "account_required",
+            "会话已在远端失效，请重新登录",
+            reason="expired",
+            account_id=ctx.account_id,
+        )
+    return {"cancelled": True}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        "http://127.0.0.1:1/index.json",
+        vec![("gated-browse", plugin_dir)],
+    );
+
+    // 1. 未登录时 open_plugin_browse 必须直接被拦截
+    let err = service
+        .open_plugin_browse("gated-browse", "private_list")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("需要登录"),
+        "未登录应拦截 requires_account 入口：{err}"
+    );
+
+    // 2. 登录获取 u-100
+    let mut login_rx = service.open_plugin_login("gated-browse", false).unwrap();
+    rt.block_on(async {
+        loop {
+            if matches!(login_rx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
+                break;
+            }
+            login_rx.changed().await.unwrap();
+        }
+    });
+    assert_eq!(
+        service.plugin_accounts("gated-browse").unwrap()[0].state,
+        PluginAccountState::Active
+    );
+
+    // 3. 打开 browse 进入 Showing
+    let mut browse_rx = service
+        .open_plugin_browse("gated-browse", "private_list")
+        .unwrap();
+    let flow_id = rt.block_on(async {
+        loop {
+            if matches!(browse_rx.borrow().phase, PluginFlowPhase::Showing { .. }) {
+                break browse_rx.borrow().flow_id.clone();
+            }
+            browse_rx.changed().await.unwrap();
+        }
+    });
+
+    // 清空已有事件，验证 submit 触发过期后广播 Event::Plugin
+    while events.try_recv().is_ok() {}
+
+    // 4. submit 返回 account_required(expired) -> 流落入 Failed { account_required: true } 且账号标过期
+    let submit_res = rt
+        .block_on(service.submit_plugin_browse(&flow_id, "go", BTreeMap::new()))
+        .unwrap();
+    assert!(submit_res.is_err());
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let PluginFlowPhase::Failed {
+                    account_required, ..
+                } = browse_rx.borrow().phase
+                {
+                    assert!(
+                        account_required,
+                        "submit 遇到 account_required 时 Failed.account_required 必须为 true"
+                    );
+                    break;
+                }
+                browse_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("等待 browse 失败态超时");
+    });
+
+    assert_eq!(
+        service.plugin_accounts("gated-browse").unwrap()[0].state,
+        PluginAccountState::Expired,
+        "submit 返回 AccountReason::Expired 必须将账号标记为 Expired"
+    );
+    let mut saw_plugin_event = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, Event::Plugin { ref id } if id == "gated-browse") {
+            saw_plugin_event = true;
+        }
+    }
+    assert!(
+        saw_plugin_event,
+        "标过期后必须经 plugin_changed 广播 Event::Plugin"
+    );
+
+    // 5. 过期后再次打开 requires_account 入口应提示重新登录
+    let err2 = service
+        .open_plugin_browse("gated-browse", "private_list")
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("过期"),
+        "过期后再次打开应提示重新登录：{err2}"
+    );
+
+    service.close().unwrap();
+}

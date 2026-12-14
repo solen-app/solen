@@ -379,7 +379,13 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
                 None
             }
         }
-        PluginFlowPhase::Failed { timed_out, .. } => Some(if *timed_out {
+        PluginFlowPhase::Failed {
+            timed_out,
+            account_required,
+            ..
+        } => Some(if *account_required {
+            tr!("需要登录", "需要登入", "Sign-in required").to_owned()
+        } else if *timed_out {
             tr!("操作超时", "操作逾時", "Timed out").to_owned()
         } else {
             tr!("需要重试", "需要重試", "Retry needed").to_owned()

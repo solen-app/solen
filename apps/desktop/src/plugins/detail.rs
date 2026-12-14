@@ -1715,7 +1715,11 @@ impl PluginsView {
                     active.kind == FlowKind::Login,
                 ));
 
-        let on_sign_in = (active.kind == FlowKind::Browse).then(|| {
+        let can_login = self
+            .installed
+            .iter()
+            .any(|p| p.id == active.plugin_id && p.ops.contains(&Op::Login));
+        let on_sign_in = (active.kind == FlowKind::Browse && can_login).then(|| {
             let pid = active.plugin_id.clone();
             let cb: plugin_ui::FlowControlFn<Self> =
                 std::rc::Rc::new(move |this: &mut Self, window, cx| {

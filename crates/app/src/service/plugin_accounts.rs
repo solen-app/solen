@@ -1439,12 +1439,7 @@ impl Shared {
             .get(lang.tag())
             .unwrap_or(&plugin_name)
             .to_owned();
-        let entry_label = runner
-            .plugin()
-            .manifest
-            .ui
-            .as_ref()
-            .and_then(|ui| ui.entries.iter().find(|e| e.key == entry_key))
+        let entry_label = target_entry
             .map(|e| e.label_i18n.get(lang.tag()).unwrap_or(&e.label).to_owned())
             .unwrap_or_else(|| source_name.clone());
         let flow_id = self.plugin_flows.next_flow_id('b');
@@ -1676,13 +1671,12 @@ impl Shared {
                 ..
             }
         ) && let Some(bound) = flow.account_id.as_deref()
-            && self
-                .write(|tx| store::mark_plugin_account_expired(tx, &flow.plugin_id, bound))
-                .is_ok()
+            && matches!(
+                self.write(|tx| store::mark_plugin_account_expired(tx, &flow.plugin_id, bound)),
+                Ok(true)
+            )
         {
-            self.events.send(Event::Plugin {
-                id: flow.plugin_id.clone(),
-            });
+            self.plugin_changed(&flow.plugin_id);
         }
         let timed_out = matches!(err, PluginError::TimedOut(_));
         let message = err.to_string();
@@ -1784,14 +1778,6 @@ impl Shared {
                     drop(session_guard);
                     shared.apply_browse_step(&flow, &runner, step).await;
                     Ok(())
-                }
-                Err(PluginError::AccountRequired { message, .. }) => {
-                    *session_guard = None;
-                    drop(session_guard);
-                    let err = PluginError::Other(message);
-                    let msg = err.to_string();
-                    shared.fail_browse_flow(&flow, &runner, err);
-                    Err(Error::InvalidInput(msg))
                 }
                 Err(err) => {
                     *session_guard = None;
