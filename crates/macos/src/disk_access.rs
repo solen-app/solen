@@ -448,6 +448,7 @@ impl SolenGuideView {
         });
         // SAFETY: `contents` 为 `NSImage` 对象（或 None），与 AppKit `setDraggingFrame:contents:` 契约一致。
         unsafe { item.setDraggingFrame_contents(icon_rect, contents) };
+        drop(icon);
         let items = NSArray::from_retained_slice(&[item]);
         let source = ProtocolObject::from_ref(self);
         let _session = self.beginDraggingSessionWithItems_event_source(&items, event, source);

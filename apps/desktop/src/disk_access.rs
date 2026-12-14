@@ -10,8 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
-use solen_app::{FailureKind, Restart, Status, TaskId};
+#[cfg(target_os = "macos")]
+use gpui_kit::Task;
+use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription};
+use solen_app::{FailureKind, Restart, Status, TaskId, WebProgress};
 use solen_control::{DiskAccessGuideAction, DiskAccessGuideStatus};
 
 use crate::signals::{Level, Message};
@@ -38,8 +40,73 @@ struct RecheckTrack {
     task_id: TaskId,
     /// 发起重检前任务行的 `since` 序号，用于区分旧的失败快照与本次重检后的新结果
     before_since: u64,
-    /// 是否已经观测到任务进入运行/准备态
+    /// 是否已经观测到 `row.resuming == true`（`Kind::Web` 异步读盘准备期，尚未真正调用 `service.resume`）
+    saw_resuming: bool,
+    /// 是否已经观测到任务状态真正离开失败进入运行/排队/准备态
     saw_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecheckOutcome {
+    Removed,
+    Resuming,
+    StillActive,
+    Succeeded,
+    DeniedAgain(String),
+    OtherFailure,
+    OtherSettled,
+    Aborted,
+    Unchanged,
+}
+
+/// 已定稿网页视频任务正处于插件解析阶段（尚未拿到实际流开始下载或写入）。
+fn is_web_resolving(row: &crate::tasks::Row) -> bool {
+    row.task.spec.web().is_some()
+        && row.task.status == Status::Running
+        && matches!(row.web_progress, None | Some(WebProgress::Resolving))
+}
+
+/// 任务是否仍处于「完全磁盘访问权限」引导需要保留痕迹的状态（含失败态、重检排队/解析期）。
+fn is_disk_access_tracked(row: &crate::tasks::Row) -> bool {
+    row.resuming
+        || matches!(row.task.status, Status::Preparing | Status::Queued)
+        || is_web_resolving(row)
+        || matches!(
+            &row.task.status,
+            Status::Failed(failure) if failure.kind == FailureKind::WebCookiesDenied
+        )
+}
+
+/// 根据任务行最新快照判定当前「重新检查并继续」的阶段与结果。
+fn classify_recheck(track: RecheckTrack, row: Option<&crate::tasks::Row>) -> RecheckOutcome {
+    let Some(row) = row else {
+        return RecheckOutcome::Removed;
+    };
+    if row.resuming {
+        return RecheckOutcome::Resuming;
+    }
+    if matches!(row.task.status, Status::Preparing | Status::Queued) || is_web_resolving(row) {
+        return RecheckOutcome::StillActive;
+    }
+    if matches!(
+        row.task.status,
+        Status::Running | Status::Waiting(_) | Status::Done
+    ) {
+        return RecheckOutcome::Succeeded;
+    }
+    if track.saw_active || row.since != track.before_since {
+        match &row.task.status {
+            Status::Failed(failure) if failure.kind == FailureKind::WebCookiesDenied => {
+                RecheckOutcome::DeniedAgain(failure.message.clone())
+            }
+            Status::Failed(_) => RecheckOutcome::OtherFailure,
+            _ => RecheckOutcome::OtherSettled,
+        }
+    } else if track.saw_resuming {
+        RecheckOutcome::Aborted
+    } else {
+        RecheckOutcome::Unchanged
+    }
 }
 
 /// 单个任务在失败页（稿 `D3`）上展示所需的权限引导状态快照。
@@ -430,7 +497,6 @@ impl DiskAccessGuide {
         #[cfg(target_os = "macos")]
         solen_macos::hide_guide();
         self.active_task = None;
-        self.rechecking = None;
     }
 
     fn recheck(&mut self, id: TaskId, cx: &mut Context<Self>) -> Result<(), String> {
@@ -448,6 +514,7 @@ impl DiskAccessGuide {
         self.rechecking = Some(RecheckTrack {
             task_id: id,
             before_since,
+            saw_resuming: false,
             saw_active: false,
         });
         #[cfg(target_os = "macos")]
@@ -461,9 +528,11 @@ impl DiskAccessGuide {
 
     fn switch_to_login(&mut self, id: TaskId, cx: &mut Context<Self>) -> Result<(), String> {
         self.verify_eligible(id, cx)?;
+        self.rechecking = None;
         self.close_panel();
         self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx));
-        crate::main_window::show_and_select(id, cx);
+        // 延迟到当前窗口更新周期结束后再激活/选中，避免从主窗口 D3 同步触发时重入正被取出的 Window
+        cx.defer(move |cx| crate::main_window::show_and_select(id, cx));
         cx.notify();
         Ok(())
     }
@@ -475,9 +544,11 @@ impl DiskAccessGuide {
         solen_app::write_relaunch_retry(&self.relaunch_retry_file, id)?;
         let stays = self.tasks.read(cx).stays();
         self.relaunch_pending = Some((id, stays, restart));
+        self.rechecking = None;
         self.close_panel();
         cx.notify();
-        crate::main_window::quit(cx);
+        // 延迟到当前窗口更新周期结束后再调用 quit，保证 may_quit 可正常访问主窗口并展示退出确认
+        cx.defer(crate::main_window::quit);
         Ok(())
     }
 
@@ -485,9 +556,11 @@ impl DiskAccessGuide {
     fn handle_panel_event(&mut self, event: solen_macos::GuideEvent, cx: &mut Context<Self>) {
         match event {
             solen_macos::GuideEvent::Closed => {
-                // 用户手动关闭后清空关联，绝不自动再弹
+                // 忽略在重新打开悬浮窗之前排队残留的旧关闭事件；关闭仅解绑悬浮窗，不中止进行中的重检
+                if solen_macos::is_guide_visible() {
+                    return;
+                }
                 self.active_task = None;
-                self.rechecking = None;
                 cx.notify();
             }
             solen_macos::GuideEvent::Recheck => {
@@ -524,50 +597,19 @@ impl DiskAccessGuide {
             let _cleared = solen_app::clear_relaunch_retry(&self.relaunch_retry_file);
         }
 
-        enum RecheckOutcome {
-            Removed,
-            StillActive,
-            Succeeded,
-            DeniedAgain(String),
-            OtherFailure,
-            OtherSettled,
-            Unchanged,
-        }
-
         if let Some(mut track) = self.rechecking {
             let id = track.task_id;
-            let outcome = match self.tasks.read(cx).row(id) {
-                None => RecheckOutcome::Removed,
-                Some(row) => {
-                    if row.resuming || matches!(row.task.status, Status::Preparing | Status::Queued)
-                    {
-                        RecheckOutcome::StillActive
-                    } else if matches!(
-                        row.task.status,
-                        Status::Running | Status::Waiting(_) | Status::Done
-                    ) {
-                        RecheckOutcome::Succeeded
-                    } else if track.saw_active || row.since != track.before_since {
-                        match &row.task.status {
-                            Status::Failed(failure)
-                                if failure.kind == FailureKind::WebCookiesDenied =>
-                            {
-                                RecheckOutcome::DeniedAgain(failure.message.clone())
-                            }
-                            Status::Failed(_) => RecheckOutcome::OtherFailure,
-                            _ => RecheckOutcome::OtherSettled,
-                        }
-                    } else {
-                        RecheckOutcome::Unchanged
-                    }
-                }
-            };
+            let outcome = classify_recheck(track, self.tasks.read(cx).row(id));
             match outcome {
                 RecheckOutcome::Removed => {
                     self.rechecking = None;
                     if self.active_task == Some(id) {
                         self.close_panel();
                     }
+                }
+                RecheckOutcome::Resuming => {
+                    track.saw_resuming = true;
+                    self.rechecking = Some(track);
                 }
                 RecheckOutcome::StillActive => {
                     track.saw_active = true;
@@ -580,10 +622,11 @@ impl DiskAccessGuide {
                     if self.active_task == Some(id) {
                         self.close_panel();
                     }
-                    crate::main_window::show_and_select(id, cx);
+                    cx.defer(move |cx| crate::main_window::show_and_select(id, cx));
                 }
                 RecheckOutcome::DeniedAgain(reason) => {
                     self.rechecking = None;
+                    self.opened_tasks.insert(id);
                     self.recheck_denied.insert(id, reason);
                     self.needs_relaunch_tasks.insert(id);
                     self.tasks.update(cx, |tasks, cx| {
@@ -603,9 +646,9 @@ impl DiskAccessGuide {
                     if self.active_task == Some(id) {
                         self.close_panel();
                     }
-                    crate::main_window::show_and_select(id, cx);
+                    cx.defer(move |cx| crate::main_window::show_and_select(id, cx));
                 }
-                RecheckOutcome::OtherSettled => {
+                RecheckOutcome::OtherSettled | RecheckOutcome::Aborted => {
                     self.rechecking = None;
                     #[cfg(target_os = "macos")]
                     if self.active_task == Some(id) && solen_macos::is_guide_visible() {
@@ -616,15 +659,12 @@ impl DiskAccessGuide {
                 RecheckOutcome::Unchanged => {}
             }
         } else if let Some(id) = self.active_task {
-            // 外部操作（如在主窗口直接放弃/重试成功/切换登录）使任务离开 WebCookiesDenied 时自动收起悬浮窗
-            let keep = self.tasks.read(cx).row(id).is_some_and(|row| {
-                !row.logging_in()
-                    && (row.resuming
-                        || matches!(
-                            &row.task.status,
-                            Status::Failed(failure) if failure.kind == FailureKind::WebCookiesDenied
-                        ))
-            });
+            // 外部操作（如在主窗口直接放弃/重试成功/切换登录）使任务离开引导追踪态时自动收起悬浮窗
+            let keep = self
+                .tasks
+                .read(cx)
+                .row(id)
+                .is_some_and(|row| !row.logging_in() && is_disk_access_tracked(row));
             if !keep {
                 self.close_panel();
             }
@@ -636,16 +676,7 @@ impl DiskAccessGuide {
             self.opened_tasks
                 .iter()
                 .copied()
-                .filter(|id| {
-                    tasks.row(*id).is_some_and(|row| {
-                        row.resuming
-                            || matches!(row.task.status, Status::Preparing)
-                            || matches!(
-                                &row.task.status,
-                                Status::Failed(failure) if failure.kind == FailureKind::WebCookiesDenied
-                            )
-                    })
-                })
+                .filter(|id| tasks.row(*id).is_some_and(is_disk_access_tracked))
                 .collect()
         };
         self.opened_tasks = retain_ids;
@@ -657,13 +688,15 @@ impl DiskAccessGuide {
 
     fn on_app_quit(&mut self, cx: &mut Context<Self>) {
         let stays = self.tasks.read(cx).stays();
-        if let Some((_, expected_stays, restart)) = self.relaunch_pending.take()
-            && expected_stays == stays
-        {
-            #[cfg(target_os = "macos")]
-            solen_macos::hide_guide();
-            let _spawned = restart.spawn();
-            return;
+        if let Some((_, expected_stays, restart)) = self.relaunch_pending.take() {
+            if expected_stays == stays {
+                #[cfg(target_os = "macos")]
+                solen_macos::hide_guide();
+                let _spawned = restart.spawn();
+                return;
+            }
+            // 退出确认曾被取消（含经由 Shell::released 未触发 on_tasks_changed 的情形）：清掉残留标记
+            let _cleared = solen_app::clear_relaunch_retry(&self.relaunch_retry_file);
         }
         // 若用户在系统设置弹出的「退出并重新打开」系统对话框中确认重开，悬浮窗此刻仍指向该任务：
         // 写下一次性重试标记，新实例启动后自动对原任务重试一次读取。
@@ -808,7 +841,25 @@ fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use solen_app::{Failure, Kind, WebSpec, web};
+
     use super::*;
+    use crate::tasks::sample::row;
+
+    fn web_row(status: Status, progress: Option<WebProgress>) -> crate::tasks::Row {
+        let mut r = row(status, false, None);
+        r.task.spec.kind = Kind::Web(WebSpec {
+            extractor: "Demo".to_owned(),
+            video_id: "1".to_owned(),
+            video: None,
+            audio: None,
+            container: web::Container::Mp4,
+            path: PathBuf::from("/tmp/demo.mp4"),
+            plugin: "probe".to_owned(),
+        });
+        r.web_progress = progress;
+        r
+    }
 
     #[test]
     fn app_bundle_extracts_dot_app_ancestor_and_ignores_bare_binary() {
@@ -819,6 +870,100 @@ mod tests {
         assert_eq!(
             app_bundle_from_exe(Path::new("/Users/dev/target/release/solen")),
             None
+        );
+    }
+
+    #[test]
+    fn web_recheck_stays_active_during_queued_and_resolving_and_handles_abort() {
+        let track = RecheckTrack {
+            task_id: TaskId(1),
+            before_since: 10,
+            saw_resuming: false,
+            saw_active: false,
+        };
+
+        // Web 任务在异步 inspect 阶段只置 resuming，不进入 saw_active
+        let mut r = web_row(
+            Status::Failed(Failure {
+                kind: FailureKind::WebCookiesDenied,
+                message: "denied".to_owned(),
+            }),
+            None,
+        );
+        r.since = 10;
+        r.resuming = true;
+        assert_eq!(classify_recheck(track, Some(&r)), RecheckOutcome::Resuming);
+        assert!(is_disk_access_tracked(&r));
+
+        // 若 inspect 后 service.resume 失败导致 resuming 复原且状态未变：应判 Aborted 而非 DeniedAgain
+        r.resuming = false;
+        let after_resuming = RecheckTrack {
+            saw_resuming: true,
+            ..track
+        };
+        assert_eq!(
+            classify_recheck(after_resuming, Some(&r)),
+            RecheckOutcome::Aborted
+        );
+
+        // 排队与 Running+Resolving 期间既不判成功，也不会被清出 tracked 集合
+        r.task.status = Status::Queued;
+        assert_eq!(
+            classify_recheck(after_resuming, Some(&r)),
+            RecheckOutcome::StillActive
+        );
+        assert!(is_disk_access_tracked(&r));
+
+        r.task.status = Status::Running;
+        r.web_progress = None;
+        assert_eq!(
+            classify_recheck(after_resuming, Some(&r)),
+            RecheckOutcome::StillActive
+        );
+        assert!(is_disk_access_tracked(&r));
+
+        r.web_progress = Some(WebProgress::Resolving);
+        assert_eq!(
+            classify_recheck(after_resuming, Some(&r)),
+            RecheckOutcome::StillActive
+        );
+        assert!(is_disk_access_tracked(&r));
+
+        // 真正进入下载传输后才判 Succeeded
+        r.web_progress = Some(WebProgress::Fetching {
+            part: 0,
+            parts: 1,
+            bytes: 128,
+            total: Some(1024),
+            received: 128,
+        });
+        assert_eq!(
+            classify_recheck(
+                RecheckTrack {
+                    saw_active: true,
+                    ..after_resuming
+                },
+                Some(&r)
+            ),
+            RecheckOutcome::Succeeded
+        );
+        assert!(!is_disk_access_tracked(&r));
+
+        // 解析阶段再次遭遇 WebCookiesDenied 应准确判为 DeniedAgain
+        r.task.status = Status::Failed(Failure {
+            kind: FailureKind::WebCookiesDenied,
+            message: "Chrome denied again".to_owned(),
+        });
+        r.web_progress = None;
+        assert_eq!(
+            classify_recheck(
+                RecheckTrack {
+                    saw_active: true,
+                    ..after_resuming
+                },
+                Some(&r)
+            ),
+            RecheckOutcome::DeniedAgain("Chrome denied again".to_owned())
         );
     }
 }

@@ -750,7 +750,7 @@ impl Tasks {
                     row.disk = disk;
                 }
                 if then_resume {
-                    this.resume_now(id);
+                    let _started = this.resume_now(id);
                 }
                 this.quit_if_idle(cx);
                 cx.notify();
@@ -782,9 +782,9 @@ impl Tasks {
         }
         // 还没定下的任务磁盘上没有东西，从头准备
         if row.task.spec.pending().is_some() {
-            self.resume_now(id);
+            let started = self.resume_now(id);
             cx.notify();
-            return true;
+            return started;
         }
         row.resuming = true;
         self.inspect(id, true, cx);
@@ -943,15 +943,15 @@ impl Tasks {
         }
     }
 
-    fn resume_now(&mut self, id: TaskId) {
+    fn resume_now(&mut self, id: TaskId) -> bool {
         let title = self.title(id);
         let quitting = self.quitting();
         let Some(row) = self.row_mut(id) else {
-            return;
+            return false;
         };
         row.resuming = false;
         if row.discarding {
-            return;
+            return false;
         }
         if quitting {
             self.add_notice(tr_format!(
@@ -959,7 +959,7 @@ impl Tasks {
                 "正在結束，「{title}」未繼續",
                 "Quitting without resuming “{title}”"
             ));
-            return;
+            return false;
         }
         match self.service.resume(id) {
             Ok(_) => {
@@ -988,13 +988,17 @@ impl Tasks {
                         write_only: row.task.write_only,
                     },
                 );
+                true
             }
-            Err(error) => self.add_notice(tr_format!(
-                "继续「{title}」失败：{}",
-                "繼續「{title}」失敗：{}",
-                "Could not resume “{title}”. {}",
-                crate::i18n::error(&error)
-            )),
+            Err(error) => {
+                self.add_notice(tr_format!(
+                    "继续「{title}」失败：{}",
+                    "繼續「{title}」失敗：{}",
+                    "Could not resume “{title}”. {}",
+                    crate::i18n::error(&error)
+                ));
+                false
+            }
         }
     }
 
