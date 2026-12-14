@@ -1,11 +1,12 @@
 //! 本地文件安全打开、文件下载防 HTML 伪装预检、纯内存受控 Range 首段比对与流媒体已下分片只读复核。
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use hs_m3u8_core::{
@@ -13,7 +14,10 @@ use hs_m3u8_core::{
     HttpErrorKind, Job, JobRequest, MergedFile, OutputOptions, Proxy, Resource, Source, Target,
     Url,
 };
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderName, HeaderValue, LOCATION, RANGE};
+use reqwest::cookie::CookieStore as _;
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, HeaderName, HeaderValue, LOCATION, RANGE, SET_COOKIE,
+};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -347,13 +351,86 @@ pub(crate) enum RemoteRangeSlice {
     RangeMismatch { actual_total: Option<u64> },
 }
 
-fn build_controlled_client(
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ControlledClientKey {
+    proxy_url: Option<String>,
+    connect_timeout_ms: u64,
+    insecure: bool,
+}
+
+static CONTROLLED_CLIENTS: OnceLock<Mutex<HashMap<ControlledClientKey, reqwest::Client>>> =
+    OnceLock::new();
+
+/// 获取或复用无状态受控 `reqwest::Client`（不挂载全局 Cookie 提供器，Cookie 由单次请求的局部 `Jar` 显式注入），
+/// 避免在 Windows 等平台上每次文件预检重复读取系统根证书库并得以复用 HTTP keep-alive 连接池。
+fn controlled_client(source: &Source) -> Result<reqwest::Client, CoreError> {
+    let connect_timeout_ms = source
+        .http
+        .timeouts
+        .connect
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let cache_key = match &source.http.proxy {
+        Proxy::Direct => Some(ControlledClientKey {
+            proxy_url: None,
+            connect_timeout_ms,
+            insecure: source.http.insecure,
+        }),
+        Proxy::Url(url) => Some(ControlledClientKey {
+            proxy_url: Some(url.as_str().to_owned()),
+            connect_timeout_ms,
+            insecure: source.http.insecure,
+        }),
+        Proxy::System => match hs_m3u8_core::system_proxy()? {
+            None => Some(ControlledClientKey {
+                proxy_url: None,
+                connect_timeout_ms,
+                insecure: source.http.insecure,
+            }),
+            Some(system) => {
+                return build_controlled_client_raw(
+                    source,
+                    Some(reqwest::Proxy::custom(move |url| {
+                        system.proxy_for(url).cloned()
+                    })),
+                );
+            }
+        },
+    };
+
+    let key = cache_key.expect("非动态系统代理分支均已构造缓存键");
+    let cache = CONTROLLED_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(existing);
+    }
+
+    let reqwest_proxy = match &key.proxy_url {
+        Some(raw) => Some(
+            reqwest::Proxy::all(raw)
+                .map_err(|e| CoreError::InvalidInput(format!("代理地址不可用：{e}")))?,
+        ),
+        None => None,
+    };
+    let built = build_controlled_client_raw(source, reqwest_proxy)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(key, built.clone());
+    Ok(built)
+}
+
+fn build_controlled_client_raw(
     source: &Source,
-    jar: Arc<reqwest::cookie::Jar>,
+    proxy: Option<reqwest::Proxy>,
 ) -> Result<reqwest::Client, CoreError> {
     let builder = reqwest::Client::builder()
         .referer(false)
-        .cookie_provider(jar)
         .connect_timeout(source.http.timeouts.connect)
         .no_gzip()
         .no_brotli()
@@ -361,19 +438,9 @@ fn build_controlled_client(
         .no_deflate()
         .redirect(reqwest::redirect::Policy::none())
         .tls_danger_accept_invalid_certs(source.http.insecure);
-    let builder = match &source.http.proxy {
-        Proxy::Direct => builder.no_proxy(),
-        Proxy::Url(url) => {
-            let proxy = reqwest::Proxy::all(url.as_str())
-                .map_err(|e| CoreError::InvalidInput(format!("代理地址不可用：{e}")))?;
-            builder.proxy(proxy)
-        }
-        Proxy::System => match hs_m3u8_core::system_proxy()? {
-            Some(system) => builder.proxy(reqwest::Proxy::custom(move |url| {
-                system.proxy_for(url).cloned()
-            })),
-            None => builder.no_proxy(),
-        },
+    let builder = match proxy {
+        Some(p) => builder.proxy(p),
+        None => builder.no_proxy(),
     };
     builder
         .build()
@@ -401,7 +468,7 @@ async fn send_controlled_get_once(
     navigate: bool,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, CoreError> {
-    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let jar = reqwest::cookie::Jar::default();
     let cookie_attrs = if source.url.scheme() == "https" {
         "Path=/; Secure"
     } else {
@@ -418,7 +485,7 @@ async fn send_controlled_get_once(
         }
     }
 
-    let client = build_controlled_client(source, jar)?;
+    let client = controlled_client(source)?;
     let initial_url = source.url.clone();
     let initial_origin = initial_url.origin();
     let mut current_url = initial_url.clone();
@@ -454,6 +521,9 @@ async fn send_controlled_get_once(
                 .map_err(|_| CoreError::InvalidInput(format!("非法请求头值：{name}")))?;
             req = req.header(h_name, h_val);
         }
+        if let Some(cookie_val) = jar.cookies(&current_url) {
+            req = req.header(COOKIE, cookie_val);
+        }
         if let Some((start, end_inclusive)) = range {
             let range_val = format!("bytes={start}-{end_inclusive}");
             let h_val =
@@ -480,6 +550,8 @@ async fn send_controlled_get_once(
 
         let code = resp.status().as_u16();
         if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let mut set_cookies = resp.headers().get_all(SET_COOKIE).iter();
+            jar.set_cookies(&mut set_cookies, &current_url);
             if hop == MAX_CONTROLLED_REDIRECTS {
                 return Err(CoreError::Http {
                     url: Box::new(current_url),
