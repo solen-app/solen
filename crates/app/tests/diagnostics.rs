@@ -98,6 +98,7 @@ fn write_mock_plugin(dir: &Path) {
         "claims": [{ "hosts": ["canary-plugin.example.test"] }],
         "settings": [
             { "key": "api_secret", "title": "API Secret", "type": "secret" },
+            { "key": "api_token", "title": "Legacy Token", "type": "string", "default": "" },
             { "key": "endpoint", "title": "Endpoint", "type": "string", "default": "https://canary-plugin.example.test" }
         ]
     });
@@ -270,6 +271,13 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
             json!("CANARY_PLUGIN_SECRET_VALUE_881"),
         )
         .unwrap();
+    service
+        .set_plugin_setting(
+            "canary-v2",
+            "api_token",
+            json!("CANARY_PLUGIN_STRING_SENSITIVE_60"),
+        )
+        .unwrap();
 
     // 2. 注入带 cURL 凭据与预签名查询参数的任务（命中本地 403 失败进入 failures.json）
     let presigned_url = format!(
@@ -403,16 +411,20 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
     )
     .unwrap();
 
-    // 7. 注入含 Bearer/Cookie/令牌的内存日志、磁盘日志、未脱敏崩溃日志与指向 td.binlog 的符号链接
+    // 7. 注入含 Bearer/Cookie/令牌/转义 JSON/cURL 短选项/magnet ws/本机主目录路径的内存日志、磁盘日志、未脱敏崩溃日志与指向 td.binlog 的符号链接
+    let home_canary_path = root.join("secret-home-file.txt");
     service.record_diagnostic_log(
         "http",
-        "failed Authorization: Bearer CANARY_MEM_LOG_BEARER_48\nCookie: sid=CANARY_MEM_LOG_COOKIE_49 http://CANARY_MEM_U_50:CANARY_MEM_P_51@h/p?token=CANARY_MEM_TOK_52",
+        &format!(
+            "failed Authorization: Bearer CANARY_MEM_LOG_BEARER_48\nCookie: sid=CANARY_MEM_LOG_COOKIE_49 http://CANARY_MEM_U_50:CANARY_MEM_P_51@h/p?token=CANARY_MEM_TOK_52 curl -uCANARY_SHORT_U_61:CANARY_SHORT_P_62 -bsid=CANARY_SHORT_C_63 path={}",
+            home_canary_path.display()
+        ),
     );
     let logs_dir = data_dir.join("logs");
     std::fs::create_dir_all(&logs_dir).unwrap();
     std::fs::write(
         logs_dir.join("extra.log"),
-        "Set-Cookie: sess=CANARY_DISK_LOG_COOKIE_53; HttpOnly\nAuthorization: Bearer CANARY_DISK_LOG_BEARER_54\n",
+        "Set-Cookie: sess=CANARY_DISK_LOG_COOKIE_53; HttpOnly\nAuthorization: Bearer CANARY_DISK_LOG_BEARER_54\nbody={\\\"access_token\\\":\\\"CANARY_ESCAPED_JSON_64\\\"}\nmagnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&ws=https%3A%2F%2FCANARY_MAGNET_U_65%3ACANARY_MAGNET_P_66%40seed.example%2Ff%3Ftoken%3DCANARY_MAGNET_TOK_67\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -426,7 +438,7 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
     )
     .unwrap();
 
-    // 8. 拒绝相对路径与受保护目录输出
+    // 8. 拒绝相对路径、受保护目录及经符号链接祖先目录绕过的输出路径
     assert!(
         service
             .export_diagnostics(Path::new("relative.zip"), DiagnosticsContext::default())
@@ -434,9 +446,22 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
     );
     assert!(
         service
-            .export_diagnostics(&td_dir.join("bad-out.zip"), DiagnosticsContext::default(),)
+            .export_diagnostics(&td_dir.join("bad-out.zip"), DiagnosticsContext::default())
             .is_err()
     );
+    #[cfg(unix)]
+    {
+        let symlink_alias = root.join("symlink-to-td");
+        std::os::unix::fs::symlink(&td_dir, &symlink_alias).unwrap();
+        assert!(
+            service
+                .export_diagnostics(
+                    &symlink_alias.join("nested/escaped.zip"),
+                    DiagnosticsContext::default(),
+                )
+                .is_err()
+        );
+    }
 
     // 9. 正式导出诊断包
     let out_zip = root.join("out/diag.zip");
@@ -601,6 +626,14 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
         "CANARY_CRASH_REFRESH_57",
         "CANARY_EXTRA_LOG_BEARER_58",
         "CANARY_EXTRA_LOG_COOKIE_59",
+        "CANARY_PLUGIN_STRING_SENSITIVE_60",
+        "CANARY_SHORT_U_61",
+        "CANARY_SHORT_P_62",
+        "CANARY_SHORT_C_63",
+        "CANARY_ESCAPED_JSON_64",
+        "CANARY_MAGNET_U_65",
+        "CANARY_MAGNET_P_66",
+        "CANARY_MAGNET_TOK_67",
         "td.binlog",
         "acct-0123456789abcdef0123456789abcdef",
         "tasks.sqlite",
@@ -608,7 +641,15 @@ fn diagnostics_export_strips_all_canaries_and_excludes_sensitive_paths() {
         "browser-bridge.json",
     ];
 
+    let root_str = root.to_string_lossy();
     for (entry_name, bytes) in &entries_content {
+        assert!(
+            !bytes
+                .windows(root_str.len())
+                .any(|w| w == root_str.as_bytes()),
+            "归档条目 {entry_name} 泄露了本地用户主目录路径 {root_str}：\n{}",
+            String::from_utf8_lossy(bytes)
+        );
         for needle in canaries {
             assert!(
                 !entry_name.contains(needle),

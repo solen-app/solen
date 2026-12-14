@@ -376,6 +376,9 @@ impl SettingsView {
         if self.diagnostics_busy {
             return;
         }
+        self.diagnostics_busy = true;
+        self.diagnostics_error = None;
+        cx.notify();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -394,9 +397,16 @@ impl SettingsView {
             let picked = picked.await;
             let folder = match picked {
                 Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.swap_remove(0),
-                Ok(Ok(_)) => return,
+                Ok(Ok(_)) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
                 Ok(Err(error)) => {
                     let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
                         this.diagnostics_error = Some(tr_format!(
                             "无法打开目录选择：{error}",
                             "無法開啟目錄選擇：{error}",
@@ -408,6 +418,7 @@ impl SettingsView {
                 }
                 Err(_) => {
                     let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
                         this.diagnostics_error = Some(
                             tr!(
                                 "目录选择没有返回结果",
@@ -422,14 +433,6 @@ impl SettingsView {
                 }
             };
             let dest = folder.join(solen_app::default_diagnostics_filename());
-            let started = this.update(cx, |this, cx| {
-                this.diagnostics_busy = true;
-                this.diagnostics_error = None;
-                cx.notify();
-            });
-            if started.is_err() {
-                return;
-            }
             let result = cx
                 .background_executor()
                 .spawn(async move { handle.export_diagnostics(&dest, context) })

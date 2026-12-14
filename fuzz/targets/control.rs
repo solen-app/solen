@@ -2,18 +2,27 @@
 
 #![no_main]
 
-const METHODS: [&str; 12] = [
+const METHODS: [&str; 21] = [
     "auth",
     "tasks.paste",
     "tasks.choose",
+    "tasks.setHeaders",
     "tasks.setSpeedLimit",
     "settings.set",
+    "plugins.addRepo",
     "plugins.inspect",
+    "plugins.install",
+    "plugins.setSetting",
+    "plugins.setSite",
+    "plugins.setDefaultAccount",
     "plugins.logout",
+    "browser.register",
     "batches.paste",
+    "batches.importPaths",
+    "batches.rename",
     "batches.setPreferences",
+    "batches.setChecked",
     "batches.setItemOverride",
-    "batches.act",
     "diagnostics.export",
 ];
 

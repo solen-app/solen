@@ -252,7 +252,8 @@ impl Outbox {
     }
 
     fn record_log(&self, category: &str, message: &str) {
-        lock(&self.app_log).push(category, message);
+        let line = crate::diagnostics::AppLog::format_entry(category, message);
+        lock(&self.app_log).push_formatted(line);
     }
 
     fn snapshot_logs(&self) -> Vec<String> {
@@ -309,9 +310,9 @@ impl Outbox {
     }
 }
 
-/// 将关键非敏感运行事件摘要写入进程内诊断日志（写入前即全量脱敏，绝不记录请求头、账号原文或插件登录视图）。
+/// 将关键非敏感运行事件摘要写入进程内诊断日志（写入前先在无锁状态下全量脱敏，绝不记录请求头、账号原文或插件登录视图）。
 fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
-    match event {
+    let formatted = match event {
         Event::Ended {
             id,
             status: Status::Failed(failure),
@@ -322,7 +323,7 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
                 .as_deref()
                 .map(|u| format!(" (unsaved: {u})"))
                 .unwrap_or_default();
-            lock(log).push(
+            Some(crate::diagnostics::AppLog::format_entry(
                 "task.failed",
                 &format!(
                     "task={} kind={} message={}{unsaved_note}",
@@ -330,47 +331,54 @@ fn record_event_log(log: &Mutex<crate::diagnostics::AppLog>, event: &Event) {
                     failure.kind.code(),
                     failure.message
                 ),
-            );
+            ))
         }
         Event::Ended {
             id,
             status: Status::Done,
             ..
-        } => {
-            lock(log).push("task.done", &format!("task={}", id.0));
-        }
-        Event::MediaWarning { id, text } => {
-            lock(log).push("media.warn", &format!("task={} {text}", id.0));
-        }
-        Event::Orphaned { paths, reason } => {
-            lock(log).push(
-                "fs.orphan",
-                &format!("count={} reason={reason}", paths.len()),
-            );
-        }
+        } => Some(crate::diagnostics::AppLog::format_entry(
+            "task.done",
+            &format!("task={}", id.0),
+        )),
+        Event::MediaWarning { id, text } => Some(crate::diagnostics::AppLog::format_entry(
+            "media.warn",
+            &format!("task={} {text}", id.0),
+        )),
+        Event::Orphaned { paths, reason } => Some(crate::diagnostics::AppLog::format_entry(
+            "fs.orphan",
+            &format!("count={} reason={reason}", paths.len()),
+        )),
         Event::SeedingEnded {
             id,
             end: SeedEnd::Failed(reason),
             ..
-        } => {
-            lock(log).push("bt.seed", &format!("task={} failed={reason}", id.0));
-        }
-        Event::Plugin { id } => {
-            lock(log).push("plugin", &format!("changed id={id}"));
-        }
-        Event::ChecksumFailed { id, reason } => {
-            lock(log).push("checksum", &format!("task={} failed={reason}", id.0));
-        }
-        Event::SpeedLimitUnavailable { reason } => {
-            lock(log).push("speed-limit", &format!("unavailable={reason}"));
-        }
+        } => Some(crate::diagnostics::AppLog::format_entry(
+            "bt.seed",
+            &format!("task={} failed={reason}", id.0),
+        )),
+        Event::Plugin { id } => Some(crate::diagnostics::AppLog::format_entry(
+            "plugin",
+            &format!("changed id={id}"),
+        )),
+        Event::ChecksumFailed { id, reason } => Some(crate::diagnostics::AppLog::format_entry(
+            "checksum",
+            &format!("task={} failed={reason}", id.0),
+        )),
+        Event::SpeedLimitUnavailable { reason } => Some(crate::diagnostics::AppLog::format_entry(
+            "speed-limit",
+            &format!("unavailable={reason}"),
+        )),
         Event::BrowserHandoffFailed { browser, reason } => {
-            lock(log).push(
+            Some(crate::diagnostics::AppLog::format_entry(
                 "browser",
                 &format!("handoff-failed browser={} reason={reason}", browser.code()),
-            );
+            ))
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(line) = formatted {
+        lock(log).push_formatted(line);
     }
 }
 

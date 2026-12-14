@@ -9,6 +9,7 @@ libfuzzer_sys::fuzz_target!(|text: &str| {
     let candidates = [
         text.to_owned(),
         format!("curl {text}"),
+        format!("curl.exe {text}"),
         format!("curl.exe ^\"{text}^\" ^\n  -H ^\"Referer: https://example.com/^\" ^"),
     ];
     for candidate in &candidates {

@@ -28,7 +28,10 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::batch::{Batch, BatchPhase, BatchProbeState, BatchUnusable};
 use crate::crash::{civil_from_days, format_utc};
 use crate::plugins::{PluginAccountState, PluginInfo, PluginSource, PluginState};
-use crate::redact::{redact_path, redact_text, redact_url};
+use crate::redact::{
+    REDACTED, is_sensitive_key, redact_path, redact_text, redact_text_with_home,
+    redact_url_with_home, strip_prefix_platform,
+};
 use crate::{
     Error, FailureKind, IoAction, Kind, ManagedBy, PluginRepo, Settings, SiteChoice, Status, Task,
     TaskId,
@@ -112,16 +115,27 @@ pub(crate) struct AppLog {
 }
 
 impl AppLog {
-    /// 追加一条带 UTC 时间戳的脱敏日志行。
-    pub(crate) fn push(&mut self, category: &str, message: &str) {
+    /// 在无锁上下文构造并脱敏单条带 UTC 时间戳的日志行，避免持锁执行脱敏。
+    pub(crate) fn format_entry(category: &str, message: &str) -> String {
         let now = format_utc(unix_now_secs());
         let safe_cat = redact_text(category);
         let safe_msg = redact_text(message).replace(['\r', '\n'], " ");
-        let line = format!("{now} [{safe_cat}] {safe_msg}");
+        format!("{now} [{safe_cat}] {safe_msg}")
+    }
+
+    /// 写入已由 [`Self::format_entry`] 脱敏完成的日志行。
+    pub(crate) fn push_formatted(&mut self, line: String) {
         if self.entries.len() >= MAX_APP_LOG_ENTRIES {
             self.entries.pop_front();
         }
         self.entries.push_back(line);
+    }
+
+    /// 便捷入口：脱敏并追加单条日志（主要用于单元测试）。
+    #[cfg(test)]
+    pub(crate) fn push(&mut self, category: &str, message: &str) {
+        let line = Self::format_entry(category, message);
+        self.push_formatted(line);
     }
 
     /// 导出当前缓冲区的全部日志行快照。
@@ -146,15 +160,19 @@ pub(crate) struct ExportSnapshot {
 }
 
 /// 物理路径层排除守卫：判定 `path` 是否落入严禁读取、枚举或打包的敏感目录或原始数据库/控制文件。
+///
+/// 同时校验纯词法规范化路径与沿最长已存在祖先解析符号链接后的规范路径，覆盖目标文件尚未创建、符号链接祖先目录、
+/// 根路径上方 `..` 穿越以及大小写不敏感文件系统（macOS APFS / Windows NTFS）等边界情况。
 pub fn is_excluded_path(path: &Path, data_root: Option<&Path>, plugins_root: &Path) -> bool {
     let norm_path = normalize_lexical(path);
     let norm_plugins = normalize_lexical(plugins_root);
     if is_excluded_under_plugins(&norm_path, &norm_plugins) {
         return true;
     }
-    if let (Ok(canon_path), Ok(canon_plugins)) =
-        (fs::canonicalize(path), fs::canonicalize(plugins_root))
-        && is_excluded_under_plugins(&canon_path, &canon_plugins)
+    let resolved_path = resolve_with_existing_ancestor(path);
+    let resolved_plugins = resolve_with_existing_ancestor(plugins_root);
+    if let (Some(rp), Some(rplug)) = (resolved_path.as_deref(), resolved_plugins.as_deref())
+        && is_excluded_under_plugins(rp, rplug)
     {
         return true;
     }
@@ -163,8 +181,9 @@ pub fn is_excluded_path(path: &Path, data_root: Option<&Path>, plugins_root: &Pa
         if is_excluded_under_data(&norm_path, &norm_root) {
             return true;
         }
-        if let (Ok(canon_path), Ok(canon_root)) = (fs::canonicalize(path), fs::canonicalize(root))
-            && is_excluded_under_data(&canon_path, &canon_root)
+        let resolved_root = resolve_with_existing_ancestor(root);
+        if let (Some(rp), Some(rroot)) = (resolved_path.as_deref(), resolved_root.as_deref())
+            && is_excluded_under_data(rp, rroot)
         {
             return true;
         }
@@ -173,7 +192,7 @@ pub fn is_excluded_path(path: &Path, data_root: Option<&Path>, plugins_root: &Pa
 }
 
 fn is_excluded_under_plugins(path: &Path, plugins_root: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(plugins_root) else {
+    let Some(rel) = strip_prefix_platform(path, plugins_root) else {
         return false;
     };
     let mut parts = rel.components().filter_map(|comp| match comp {
@@ -181,19 +200,23 @@ fn is_excluded_under_plugins(path: &Path, plugins_root: &Path) -> bool {
         _ => None,
     });
     match parts.next() {
-        Some("staging") => true,
-        Some("installed") => {
+        Some(first) if first.eq_ignore_ascii_case("staging") => true,
+        Some(first) if first.eq_ignore_ascii_case("installed") => {
             let Some(_plugin_id) = parts.next() else {
                 return false;
             };
-            matches!(parts.next(), Some("data" | "cache" | "verified"))
+            parts.next().is_some_and(|dir| {
+                dir.eq_ignore_ascii_case("data")
+                    || dir.eq_ignore_ascii_case("cache")
+                    || dir.eq_ignore_ascii_case("verified")
+            })
         }
         _ => false,
     }
 }
 
 fn is_excluded_under_data(path: &Path, data_root: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(data_root) else {
+    let Some(rel) = strip_prefix_platform(path, data_root) else {
         return false;
     };
     let mut parts = rel.components().filter_map(|comp| match comp {
@@ -226,21 +249,53 @@ fn is_excluded_under_data(path: &Path, data_root: &Path) -> bool {
     false
 }
 
-/// 纯词法路径规范化（不访问文件系统、不解析符号链接），折叠 `.` 与 `..`。
+/// 纯词法路径规范化（不访问文件系统、不解析符号链接），折叠 `.` 与 `..`；
+/// 绝对路径根目录之上的 `..` 按 POSIX / Windows 语义钳位到根本身，不残留多余的 `..`。
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => {
+                has_root = true;
+                out.push(comp);
+            }
             Component::ParentDir => {
-                if !out.pop() {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
                     out.push(comp);
                 }
             }
-            other => out.push(other),
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
         }
     }
     out
+}
+
+/// 沿最长已存在的祖先目录解析符号链接后拼回剩余尾段，防止目标文件尚不存在时通过符号链接祖先目录绕过排除检查。
+fn resolve_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let lexical = normalize_lexical(path);
+    let mut cur: &Path = &lexical;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut full = canon;
+            for seg in tail.into_iter().rev() {
+                full.push(seg);
+            }
+            return Some(normalize_lexical(&full));
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
 }
 
 /// 执行诊断包生成并原子写入 `dest`（`.zip` 归档）。
@@ -277,11 +332,25 @@ pub(crate) fn write_bundle(
     let parent = dest
         .parent()
         .ok_or_else(|| Error::InvalidInput(format!("目标路径缺少父目录：{}", dest.display())))?;
+    if is_excluded_path(
+        parent,
+        snapshot.data_root.as_deref(),
+        &snapshot.plugins_root,
+    ) {
+        return Err(Error::InvalidInput(
+            "诊断包不能写入受保护的内部数据目录".to_owned(),
+        ));
+    }
     fs::create_dir_all(parent).map_err(|cause| Error::Io {
         action: IoAction::Create,
         path: parent.to_path_buf(),
         cause,
     })?;
+    if is_excluded_path(dest, snapshot.data_root.as_deref(), &snapshot.plugins_root) {
+        return Err(Error::InvalidInput(
+            "诊断包不能写入受保护的内部数据目录".to_owned(),
+        ));
+    }
 
     let home = context.home_dir.as_deref();
     let exported_at = format_utc(unix_now_secs());
@@ -297,6 +366,7 @@ pub(crate) fn write_bundle(
         &snapshot.tasks,
         &snapshot.incognito_tasks,
         &snapshot.batches,
+        home,
     );
 
     // 采集应用日志（内存运行日志 + 外部白名单 `<data_root>/logs/`）与崩溃日志（`<data_root>/crashes/`）
@@ -305,11 +375,11 @@ pub(crate) fn write_bundle(
         let mut combined = String::new();
         combined.push_str("# Runtime events (in-memory)\n");
         for line in &snapshot.memory_logs {
-            combined.push_str(&redact_text(line));
+            combined.push_str(&redact_text_with_home(line, home));
             combined.push('\n');
         }
         for line in &context.extra_logs {
-            combined.push_str(&redact_text(line));
+            combined.push_str(&redact_text_with_home(line, home));
             combined.push('\n');
         }
         app_log_sections.push(("logs/app.log".to_owned(), combined));
@@ -323,12 +393,15 @@ pub(crate) fn write_bundle(
     if let Some(root) = snapshot.data_root.as_deref() {
         let disk_logs = collect_redacted_text_files(
             &root.join("logs"),
-            root,
-            &snapshot.plugins_root,
-            MAX_APP_LOG_FILES,
-            MAX_SINGLE_LOG_BYTES,
-            MAX_TOTAL_APP_LOG_BYTES,
-            &[".log", ".txt"],
+            &TextCollectPolicy {
+                data_root: root,
+                plugins_root: &snapshot.plugins_root,
+                home,
+                max_files: MAX_APP_LOG_FILES,
+                max_single_bytes: MAX_SINGLE_LOG_BYTES,
+                max_total_bytes: MAX_TOTAL_APP_LOG_BYTES,
+                extensions: &[".log", ".txt"],
+            },
         );
         for (name, content) in disk_logs {
             let entry_name = if name == "app.log" {
@@ -343,12 +416,15 @@ pub(crate) fn write_bundle(
     let crash_files = match snapshot.data_root.as_deref() {
         Some(root) => collect_redacted_text_files(
             &root.join("crashes"),
-            root,
-            &snapshot.plugins_root,
-            MAX_CRASH_FILES,
-            MAX_SINGLE_LOG_BYTES,
-            MAX_SINGLE_LOG_BYTES * MAX_CRASH_FILES as u64,
-            &[".log"],
+            &TextCollectPolicy {
+                data_root: root,
+                plugins_root: &snapshot.plugins_root,
+                home,
+                max_files: MAX_CRASH_FILES,
+                max_single_bytes: MAX_SINGLE_LOG_BYTES,
+                max_total_bytes: MAX_SINGLE_LOG_BYTES * MAX_CRASH_FILES as u64,
+                extensions: &[".log"],
+            },
         ),
         None => Vec::new(),
     };
@@ -469,17 +545,23 @@ fn create_temp_file(dir: &Path) -> Result<(PathBuf, File), Error> {
     })
 }
 
-/// 仅从受控目录 `dir` 读取符合后缀且非符号链接的普通文本文件，强制经物理路径排除守卫与全向量脱敏。
-fn collect_redacted_text_files(
-    dir: &Path,
-    data_root: &Path,
-    plugins_root: &Path,
+/// 外部白名单日志采集策略。
+struct TextCollectPolicy<'a> {
+    data_root: &'a Path,
+    plugins_root: &'a Path,
+    home: Option<&'a Path>,
     max_files: usize,
     max_single_bytes: u64,
     max_total_bytes: u64,
-    extensions: &[&str],
+    extensions: &'a [&'a str],
+}
+
+/// 仅从受控目录 `dir` 读取符合后缀且非符号链接的普通文本文件，强制经物理路径排除守卫与全向量脱敏。
+fn collect_redacted_text_files(
+    dir: &Path,
+    policy: &TextCollectPolicy<'_>,
 ) -> Vec<(String, String)> {
-    if is_excluded_path(dir, Some(data_root), plugins_root) {
+    if is_excluded_path(dir, Some(policy.data_root), policy.plugins_root) {
         return Vec::new();
     }
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
@@ -500,7 +582,7 @@ fn collect_redacted_text_files(
             continue;
         }
         let path = entry.path();
-        if is_excluded_path(&path, Some(data_root), plugins_root) {
+        if is_excluded_path(&path, Some(policy.data_root), policy.plugins_root) {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -510,20 +592,20 @@ fn collect_redacted_text_files(
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        if !extensions.iter().any(|ext| lower.ends_with(ext)) {
+        if !policy.extensions.iter().any(|ext| lower.ends_with(ext)) {
             continue;
         }
         files.push((name, path));
     }
     // 字典序倒序取最新的（崩溃日志带零填充时间戳，字典序即时间序），输出按正序
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.truncate(max_files);
+    files.truncate(policy.max_files);
     files.reverse();
 
     let mut total_bytes: u64 = 0;
     let mut out = Vec::new();
     for (name, path) in files {
-        if total_bytes >= max_total_bytes {
+        if total_bytes >= policy.max_total_bytes {
             break;
         }
         let Ok(file) = crate::file::open_no_follow(&path) else {
@@ -535,8 +617,8 @@ fn collect_redacted_text_files(
         if !meta.is_file() {
             continue;
         }
-        let remaining = max_total_bytes.saturating_sub(total_bytes);
-        let limit = max_single_bytes.min(remaining);
+        let remaining = policy.max_total_bytes.saturating_sub(total_bytes);
+        let limit = policy.max_single_bytes.min(remaining);
         let mut raw = Vec::new();
         let mut reader = file.take(limit + 1);
         if reader.read_to_end(&mut raw).is_err() {
@@ -545,16 +627,31 @@ fn collect_redacted_text_files(
         let truncated = raw.len() as u64 > limit;
         if truncated {
             raw.truncate(limit as usize);
+            trim_truncated_tail(&mut raw);
         }
         total_bytes = total_bytes.saturating_add(raw.len() as u64);
         let text = String::from_utf8_lossy(&raw);
-        let mut safe = redact_text(&text);
+        let mut safe = redact_text_with_home(&text, policy.home);
         if truncated {
-            safe.push_str("\n... [truncated]\n");
+            if !safe.ends_with('\n') && !safe.is_empty() {
+                safe.push('\n');
+            }
+            safe.push_str("... [truncated]\n");
         }
         out.push((name, safe));
     }
     out
+}
+
+/// 日志触发字节上限截断时回退到最近行边界（或空白边界），避免截断处把敏感令牌（如 JWT / URL / JSON 值）腰斩成漏脱敏残片。
+fn trim_truncated_tail(raw: &mut Vec<u8>) {
+    if let Some(pos) = raw.iter().rposition(|&b| b == b'\n') {
+        raw.truncate(pos + 1);
+    } else if let Some(pos) = raw.iter().rposition(u8::is_ascii_whitespace) {
+        raw.truncate(pos);
+    } else {
+        raw.clear();
+    }
 }
 
 fn build_environment_json(
@@ -580,7 +677,7 @@ fn build_environment_json(
         json!({
             "status": r.status,
             "software": r.software,
-            "detail": r.detail.as_deref().map(redact_text),
+            "detail": r.detail.as_deref().map(|d| redact_text_with_home(d, home)),
         })
     });
     let data_dir_summary = snapshot.data_root.as_deref().map(|root| {
@@ -680,9 +777,12 @@ fn build_settings_json(settings: &Settings, pikpak_configured: bool, home: Optio
     let proxy = match &settings.proxy {
         Proxy::System => json!({ "mode": "system" }),
         Proxy::Direct => json!({ "mode": "direct" }),
-        Proxy::Url(url) => json!({ "mode": "custom", "url": redact_url(url) }),
+        Proxy::Url(url) => json!({ "mode": "custom", "url": redact_url_with_home(url, home) }),
     };
-    let torrent_proxy = settings.torrent_proxy.as_ref().map(redact_url);
+    let torrent_proxy = settings
+        .torrent_proxy
+        .as_ref()
+        .map(|url| redact_url_with_home(url, home));
     let categories: BTreeMap<String, Value> = crate::Category::ALL
         .iter()
         .map(|&cat| {
@@ -812,51 +912,78 @@ fn build_plugins_json(
                     json!({ "kind": "updating", "stage": format!("{:?}", progress.stage) })
                 }
                 PluginState::Failed(reason) => {
-                    json!({ "kind": "failed", "reason": redact_text(reason) })
+                    json!({ "kind": "failed", "reason": redact_text_with_home(reason, home) })
                 }
                 PluginState::UpdateFailed(reason) => {
-                    json!({ "kind": "update-failed", "reason": redact_text(reason) })
+                    json!({ "kind": "update-failed", "reason": redact_text_with_home(reason, home) })
                 }
                 PluginState::Broken(reason) => {
-                    json!({ "kind": "broken", "reason": redact_text(reason) })
+                    json!({ "kind": "broken", "reason": redact_text_with_home(reason, home) })
                 }
             };
             let isolation = plugin.isolation.as_ref().map(isolation_json);
             let settings: Vec<Value> = plugin
                 .settings
                 .iter()
-                .map(|setting| match &setting.def.kind {
-                    SettingKind::Secret => {
-                        let configured = setting.value.as_bool().unwrap_or(false);
-                        json!({
+                .map(|setting| {
+                    let sensitive_key = is_sensitive_key(&setting.def.key);
+                    match &setting.def.kind {
+                        SettingKind::Secret => {
+                            let configured = setting.value.as_bool().unwrap_or(false);
+                            json!({
+                                "key": setting.def.key,
+                                "kind": "secret",
+                                "configured": configured,
+                            })
+                        }
+                        SettingKind::String { .. } => {
+                            let safe = setting.value.as_str().map(|val| {
+                                if sensitive_key && !val.is_empty() {
+                                    REDACTED.to_owned()
+                                } else {
+                                    redact_text_with_home(val, home)
+                                }
+                            });
+                            json!({
+                                "key": setting.def.key,
+                                "kind": "string",
+                                "value": safe,
+                            })
+                        }
+                        SettingKind::Bool { .. } => json!({
                             "key": setting.def.key,
-                            "kind": "secret",
-                            "configured": configured,
-                        })
+                            "kind": "bool",
+                            "value": setting.value,
+                        }),
+                        SettingKind::Enum { .. } => {
+                            let safe = setting.value.as_str().map(|val| {
+                                if sensitive_key && !val.is_empty() {
+                                    REDACTED.to_owned()
+                                } else {
+                                    redact_text_with_home(val, home)
+                                }
+                            });
+                            json!({
+                                "key": setting.def.key,
+                                "kind": "enum",
+                                "value": safe.map(Value::String).unwrap_or_else(|| setting.value.clone()),
+                            })
+                        }
+                        SettingKind::Choice { .. } => {
+                            let safe = setting.value.as_str().map(|val| {
+                                if sensitive_key && !val.is_empty() {
+                                    REDACTED.to_owned()
+                                } else {
+                                    redact_text_with_home(val, home)
+                                }
+                            });
+                            json!({
+                                "key": setting.def.key,
+                                "kind": "choice",
+                                "value": safe,
+                            })
+                        }
                     }
-                    SettingKind::String { .. } => {
-                        let safe = setting.value.as_str().map(redact_text);
-                        json!({
-                            "key": setting.def.key,
-                            "kind": "string",
-                            "value": safe,
-                        })
-                    }
-                    SettingKind::Bool { .. } => json!({
-                        "key": setting.def.key,
-                        "kind": "bool",
-                        "value": setting.value,
-                    }),
-                    SettingKind::Enum { .. } => json!({
-                        "key": setting.def.key,
-                        "kind": "enum",
-                        "value": setting.value,
-                    }),
-                    SettingKind::Choice { .. } => json!({
-                        "key": setting.def.key,
-                        "kind": "choice",
-                        "value": setting.value.as_str().map(redact_text),
-                    }),
                 })
                 .collect();
             let active_accounts = plugin
@@ -918,6 +1045,7 @@ fn build_failures_json(
     tasks: &[Task],
     incognito_tasks: &HashSet<TaskId>,
     batches: &[Batch],
+    home: Option<&Path>,
 ) -> (Value, usize) {
     let mut by_status: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -945,9 +1073,13 @@ fn build_failures_json(
                 _ => None,
             };
             let stage = infer_failure_stage(task, failure.kind);
-            let url_summary = redact_url(&task.spec.url);
+            let url_summary = redact_url_with_home(&task.spec.url, home);
             let host = task.spec.url.host_str().map(str::to_owned);
-            let source_page = task.spec.source_page.as_ref().map(redact_url);
+            let source_page = task
+                .spec
+                .source_page
+                .as_ref()
+                .map(|url| redact_url_with_home(url, home));
             let plugin_id = task.spec.web().map(|w| w.plugin.as_str());
             failed_tasks.push(json!({
                 "taskId": task.id.0,
@@ -962,7 +1094,7 @@ fn build_failures_json(
                 "plugin": plugin_id,
                 "incognito": incognito_tasks.contains(&task.id),
                 "hasHeaders": !task.spec.headers.is_empty(),
-                "error": redact_text(&failure.message),
+                "error": redact_text_with_home(&failure.message, home),
                 "createdAt": task.created_at,
                 "webSavedBytes": task.web_saved_bytes,
             }));
@@ -981,14 +1113,14 @@ fn build_failures_json(
     for batch in batches {
         for item in &batch.items {
             if let BatchProbeState::Unusable { reason } = &item.probe_state {
-                let (code, detail) = batch_unusable_summary(reason);
+                let (code, detail) = batch_unusable_summary(reason, home);
                 batch_failures.push(json!({
                     "batchId": batch.id.0,
                     "itemId": item.id.0,
                     "reason": code,
                     "detail": detail,
                     "host": item.url.as_ref().and_then(|u| u.host_str()).map(str::to_owned),
-                    "url": item.url.as_ref().map(redact_url),
+                    "url": item.url.as_ref().map(|url| redact_url_with_home(url, home)),
                 }));
             }
         }
@@ -1056,20 +1188,27 @@ fn infer_failure_stage(task: &Task, kind: FailureKind) -> &'static str {
     }
 }
 
-fn batch_unusable_summary(reason: &BatchUnusable) -> (&'static str, Option<String>) {
+fn batch_unusable_summary(
+    reason: &BatchUnusable,
+    home: Option<&Path>,
+) -> (&'static str, Option<String>) {
     match reason {
         BatchUnusable::Drm => ("drm", None),
-        BatchUnusable::InvalidLink { detail } => ("invalid-link", Some(redact_text(detail))),
+        BatchUnusable::InvalidLink { detail } => {
+            ("invalid-link", Some(redact_text_with_home(detail, home)))
+        }
         BatchUnusable::DeadLink { status, detail } => {
             let suffix = status
                 .map(|code| format!("HTTP {code} "))
                 .unwrap_or_default();
             (
                 "dead-link",
-                Some(format!("{suffix}{}", redact_text(detail))),
+                Some(format!("{suffix}{}", redact_text_with_home(detail, home))),
             )
         }
-        BatchUnusable::Unsupported { detail } => ("unsupported", Some(redact_text(detail))),
+        BatchUnusable::Unsupported { detail } => {
+            ("unsupported", Some(redact_text_with_home(detail, home)))
+        }
     }
 }
 
@@ -1173,5 +1312,84 @@ mod tests {
         for line in &entries {
             assert!(!line.contains("secret-"), "{line}");
         }
+    }
+
+    #[test]
+    fn excluded_paths_handle_case_variants_root_traversal_and_symlink_ancestors() {
+        let data_root = Path::new("/tmp/solen-data");
+        let plugins_root = data_root.join("plugins");
+        // 大小写变体（APFS / NTFS 场景）
+        assert!(is_excluded_path(
+            &plugins_root.join("Installed/telegram/DATA/td.binlog"),
+            Some(data_root),
+            &plugins_root,
+        ));
+        assert!(is_excluded_path(
+            &plugins_root.join("STAGING/pkg.zip"),
+            Some(data_root),
+            &plugins_root,
+        ));
+        // 根目录之上的 `..` 穿越钳位
+        assert!(is_excluded_path(
+            Path::new("/../../tmp/solen-data/plugins/installed/tg/data/out.zip"),
+            Some(data_root),
+            &plugins_root,
+        ));
+        assert!(is_excluded_path(
+            Path::new("/../tmp/solen-data/tasks.sqlite"),
+            Some(data_root),
+            &plugins_root,
+        ));
+
+        // 符号链接祖先目录 + 目标文件尚不存在
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir()
+                .join(format!("solen-diag-symlink-guard-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            let real_data = tmp.join("data");
+            let real_plugins = real_data.join("plugins");
+            let excluded_dir = real_plugins.join("installed/tg/data");
+            fs::create_dir_all(&excluded_dir).unwrap();
+            let alias = tmp.join("innocent-dir");
+            std::os::unix::fs::symlink(&excluded_dir, &alias).unwrap();
+            assert!(is_excluded_path(
+                &alias.join("nonexistent-out.zip"),
+                Some(&real_data),
+                &real_plugins,
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn truncated_log_rolls_back_to_line_boundary_before_redacting() {
+        let tmp = std::env::temp_dir().join(format!("solen-diag-trunc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let data_root = tmp.join("data");
+        let logs_dir = data_root.join("logs");
+        let plugins_root = data_root.join("plugins");
+        fs::create_dir_all(&logs_dir).unwrap();
+        // 第二行的 JWT 恰好跨越 48 字节截断上限，应整行丢弃而不是被截断后逃逸
+        let payload = "ok line\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_secret_tail\n";
+        fs::write(logs_dir.join("big.log"), payload).unwrap();
+        let files = collect_redacted_text_files(
+            &logs_dir,
+            &TextCollectPolicy {
+                data_root: &data_root,
+                plugins_root: &plugins_root,
+                home: None,
+                max_files: 5,
+                max_single_bytes: 48,
+                max_total_bytes: 1024,
+                extensions: &[".log"],
+            },
+        );
+        assert_eq!(files.len(), 1);
+        let (_, content) = &files[0];
+        assert!(content.contains("ok line"));
+        assert!(content.contains("[truncated]"));
+        assert!(!content.contains("eyJhbGciOiJIUzI1NiJ9"), "{content}");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
