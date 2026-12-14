@@ -969,4 +969,336 @@ print("HANDLE_ENV_OK")
             );
         }
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unprivileged_ntfs_junction_escape_is_blocked_and_cui_grandchild_has_no_visible_console()
+     {
+        let root = test_dir("win-junction-and-console");
+        restrict_path_to_current_user(&root).unwrap();
+        let py = dev_python();
+
+        let ro_dir = root.join("plugin");
+        let slot_cache = root.join("cache");
+        let clean_slot = root.join("clean-slot");
+        let victim_dir = root.join("host-victim");
+        for d in [&ro_dir, &slot_cache, &clean_slot, &victim_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        restrict_path_to_current_user(&victim_dir).unwrap();
+        let victim_secret = victim_dir.join("secret.txt");
+        std::fs::write(&victim_secret, b"HOST_PRIVATE_SECRET").unwrap();
+        restrict_path_to_current_user(&victim_secret).unwrap();
+
+        let leaf_junction = slot_cache.join("staging").join("task-99");
+        let mid_junction = slot_cache.join("staging-mid");
+        let nested_trap = slot_cache.join("nested-trap");
+
+        // 1. 第一层验证（沙盒内进程）：
+        //    (a) 核验受限主令牌 + Low IL 下直接调用 FSCTL_SET_REPARSE_POINT 被 Windows 11 内核拒绝 (ERROR_ACCESS_DENIED=5)；
+        //    (b) 核验 CREATE_NO_WINDOW 下自身与默认 creationflags=0 的 CUI 孙进程均无可见控制台黑框。
+        let sandbox_probe = ro_dir.join("sandbox_junction_and_console.py");
+        std::fs::write(
+            &sandbox_probe,
+            format!(
+                r#"import ctypes, struct, subprocess, sys
+from pathlib import Path
+
+kernel32 = ctypes.windll.kernel32
+user32 = ctypes.windll.user32
+
+kernel32.CreateFileW.argtypes = [
+    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p
+]
+kernel32.CreateFileW.restype = ctypes.c_void_p
+kernel32.DeviceIoControl.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p
+]
+kernel32.DeviceIoControl.restype = ctypes.c_int
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+
+def try_make_junction(link_dir: Path, target_dir: Path) -> tuple[int, int]:
+    link_dir.parent.mkdir(parents=True, exist_ok=True)
+    link_dir.mkdir(exist_ok=True)
+    subst = ("\\??\\" + str(target_dir)).encode("utf-16-le")
+    prt = str(target_dir).encode("utf-16-le")
+    payload = struct.pack("<HHHH", 0, len(subst), len(subst) + 2, len(prt)) + subst + b"\x00\x00" + prt + b"\x00\x00"
+    buf = struct.pack("<IHH", 0xA0000003, len(payload), 0) + payload
+    h = kernel32.CreateFileW(str(link_dir), 0x40000000, 0, None, 3, 0x02200000, None)
+    assert h not in (None, 0, ctypes.c_void_p(-1).value), f"open dir failed: {{ctypes.GetLastError()}}"
+    ret_bytes = ctypes.c_uint32(0)
+    ok = kernel32.DeviceIoControl(h, 0x000900A4, buf, len(buf), None, 0, ctypes.byref(ret_bytes), None)
+    err = ctypes.GetLastError()
+    kernel32.CloseHandle(h)
+    return ok, err
+
+probe_j = Path({slot_cache:?}) / "in_sandbox_junc_attempt"
+ok_sbx, err_sbx = try_make_junction(probe_j, Path({victim_dir:?}))
+if ok_sbx == 0:
+    assert err_sbx == 5, f"预期内核拒绝受限令牌设置重解析点 (ERROR_ACCESS_DENIED=5)，实际: {{err_sbx}}"
+    probe_j.rmdir()
+
+# 核验 CREATE_NO_WINDOW 下自身与默认 creationflags=0 的 CUI 孙进程均无可见控制台窗口
+own_cw = kernel32.GetConsoleWindow()
+if own_cw:
+    assert user32.IsWindowVisible(own_cw) == 0, "沙盒子进程自身的控制台窗口不应可见"
+
+gp = subprocess.Popen(
+    [
+        sys.executable, "-I", "-c",
+        "import ctypes; k=ctypes.windll.kernel32; u=ctypes.windll.user32; "
+        "k.GetConsoleWindow.restype=ctypes.c_void_p; cw=k.GetConsoleWindow(); "
+        "vis=(u.IsWindowVisible(cw) if cw else 0); print(f'GRAND_VIS={{vis}}', flush=True)"
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+out, err_s = gp.communicate(timeout=10)
+assert gp.returncode == 0, f"CUI 孙进程失败: {{err_s}}"
+assert out.strip() == "GRAND_VIS=0", f"CUI 孙进程出现了可见控制台黑框: {{out!r}}"
+print("SANDBOX_PROBE_AND_NO_WINDOW_OK", flush=True)
+"#,
+                slot_cache = slot_cache.to_string_lossy(),
+                victim_dir = victim_dir.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let mut policy1 = Policy::new();
+        policy1.allow_python_runtime(&py).unwrap();
+        policy1
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_write_dir(&slot_cache);
+        let mut spec1 = SpawnSpec::new(&py);
+        spec1
+            .current_dir(&slot_cache)
+            .args(["-I", "-X", "utf8"])
+            .arg(&sandbox_probe)
+            .env("TEMP", &slot_cache)
+            .env("TMP", &slot_cache)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        let mut child1 = spawn(&spec1, Some(&policy1)).unwrap();
+        let mut out1 = String::new();
+        let mut err1 = String::new();
+        child1
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out1)
+            .await
+            .unwrap();
+        child1
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err1)
+            .await
+            .unwrap();
+        let st1 = child1.wait().await.unwrap();
+        assert!(
+            st1.success(),
+            "沙盒内探测与无黑框核验失败: out={out1:?}, err={err1}"
+        );
+        assert_eq!(out1.trim(), "SANDBOX_PROBE_AND_NO_WINDOW_OK");
+
+        // 2. 第二层验证（模拟同用户 Medium IL 未隔离进程/历史残留无特权预置真实 NTFS Junction）：
+        //    普通非管理员 Medium IL 进程无需任何特权即可成功创建 IO_REPARSE_TAG_MOUNT_POINT Junction，核验宿主所有沙盒路径入口均严格拦截。
+        let stage_junc_script = ro_dir.join("stage_real_junctions.py");
+        std::fs::write(
+            &stage_junc_script,
+            format!(
+                r#"import ctypes, struct
+from pathlib import Path
+
+kernel32 = ctypes.windll.kernel32
+kernel32.CreateFileW.argtypes = [
+    ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p
+]
+kernel32.CreateFileW.restype = ctypes.c_void_p
+kernel32.DeviceIoControl.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p
+]
+kernel32.DeviceIoControl.restype = ctypes.c_int
+kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+def make_junction(link_dir: Path, target_dir: Path) -> None:
+    link_dir.parent.mkdir(parents=True, exist_ok=True)
+    link_dir.mkdir(exist_ok=True)
+    subst = ("\\??\\" + str(target_dir)).encode("utf-16-le")
+    prt = str(target_dir).encode("utf-16-le")
+    payload = struct.pack("<HHHH", 0, len(subst), len(subst) + 2, len(prt)) + subst + b"\x00\x00" + prt + b"\x00\x00"
+    buf = struct.pack("<IHH", 0xA0000003, len(payload), 0) + payload
+    h = kernel32.CreateFileW(str(link_dir), 0x40000000, 0, None, 3, 0x02200000, None)
+    assert h not in (None, 0, ctypes.c_void_p(-1).value), f"open junction dir failed: {{ctypes.GetLastError()}}"
+    ret_bytes = ctypes.c_uint32(0)
+    ok = kernel32.DeviceIoControl(h, 0x000900A4, buf, len(buf), None, 0, ctypes.byref(ret_bytes), None)
+    err = ctypes.GetLastError()
+    kernel32.CloseHandle(h)
+    assert ok != 0, f"Medium IL FSCTL_SET_REPARSE_POINT failed: {{err}}"
+
+victim = Path({victim_dir:?})
+for j in [Path({leaf_junction:?}), Path({mid_junction:?}), Path({nested_trap:?})]:
+    make_junction(j, victim)
+    assert (j / "secret.txt").is_file(), f"Junction {{j}} 未生效"
+print("REAL_JUNCTIONS_CREATED", flush=True)
+"#,
+                victim_dir = victim_dir.to_string_lossy(),
+                leaf_junction = leaf_junction.to_string_lossy(),
+                mid_junction = mid_junction.to_string_lossy(),
+                nested_trap = nested_trap.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let mut stage_spec = SpawnSpec::new(&py);
+        stage_spec
+            .args(["-I", "-X", "utf8"])
+            .arg(&stage_junc_script)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        let mut stage_child = spawn(&stage_spec, None).unwrap();
+        let mut stage_out = String::new();
+        let mut stage_err = String::new();
+        stage_child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stage_out)
+            .await
+            .unwrap();
+        stage_child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stage_err)
+            .await
+            .unwrap();
+        assert!(
+            stage_child.wait().await.unwrap().success(),
+            "预置真实 NTFS Junction 失败: out={stage_out:?}, err={stage_err}"
+        );
+        assert_eq!(stage_out.trim(), "REAL_JUNCTIONS_CREATED");
+
+        // 2. 向量 A：将叶节点 NTFS Junction 作为可写目录传入沙盒，宿主必须以 InvalidPath 拒绝且绝不改写 victim_dir DACL
+        let mut policy_leaf = Policy::new();
+        policy_leaf.allow_python_runtime(&py).unwrap();
+        policy_leaf
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_write_dir(&slot_cache)
+            .allow_read_write_dir(&leaf_junction);
+        let res_leaf = spawn(&spec1, Some(&policy_leaf));
+        assert!(
+            matches!(
+                res_leaf,
+                Err(SpawnError::Sandbox(Error::InvalidPath { .. }))
+            ),
+            "叶节点 NTFS Junction 必须被拒绝，实际：{res_leaf:?}"
+        );
+
+        // 3. 向量 B：中间目录 mid_junction 为指向 victim_dir 的 Junction（其下存在普通子目录或验证 verify_no_reparse_under / ensure_verified_dir）
+        let sub_under_victim = victim_dir.join("task-100");
+        std::fs::create_dir_all(&sub_under_victim).unwrap();
+        restrict_path_to_current_user(&sub_under_victim).unwrap();
+        let through_mid = mid_junction.join("task-100");
+        assert!(
+            solen_sandbox::verify_no_reparse_under(&slot_cache, &through_mid).is_err(),
+            "verify_no_reparse_under 必须拦截中间路径分量的 NTFS Junction"
+        );
+        assert!(
+            solen_sandbox::ensure_verified_dir(&[slot_cache.as_path()], &through_mid).is_err(),
+            "ensure_verified_dir 必须拦截中间路径分量的 NTFS Junction"
+        );
+        let mut policy_mid = Policy::new();
+        policy_mid.allow_python_runtime(&py).unwrap();
+        policy_mid
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_write_dir(&slot_cache)
+            .allow_read_write_dir(&through_mid);
+        let res_mid = spawn(&spec1, Some(&policy_mid));
+        assert!(
+            matches!(res_mid, Err(SpawnError::Sandbox(Error::InvalidPath { .. }))),
+            "经中间 Junction 穿透的可写子目录必须被拒绝，实际：{res_mid:?}"
+        );
+
+        // 4. 向量 C：槽目录改名（模拟 ephemeral 转正到新账号槽，触发慢路径重刷继承 ACL），但子树内含 nested_trap Junction
+        assert!(
+            solen_sandbox::verify_dir_tree_no_reparse(&slot_cache).is_err(),
+            "verify_dir_tree_no_reparse 必须检出槽子树内的 NTFS Junction"
+        );
+        let promoted_slot = root.join("promoted-account-slot");
+        std::fs::rename(&slot_cache, &promoted_slot).unwrap();
+        let mut policy_promoted = Policy::new();
+        policy_promoted.allow_python_runtime(&py).unwrap();
+        policy_promoted
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_write_dir(&promoted_slot);
+        let mut spec_prom = SpawnSpec::new(&py);
+        spec_prom.args(["-I", "-c", "print('x')"]);
+        let res_prom = spawn(&spec_prom, Some(&policy_promoted));
+        assert!(
+            matches!(
+                res_prom,
+                Err(SpawnError::Sandbox(Error::InvalidPath { .. }))
+            ),
+            "含子目录 Junction 的槽在慢路径重刷 ACL 前必须被拦截，实际：{res_prom:?}"
+        );
+
+        // 5. 终极校验：再启动一个干净沙盒进程，确认 victim_dir 与 secret.txt 依然受保护（未被宿主误刷 DACL 或降为 Low IL）
+        let verify_script = ro_dir.join("verify_victim_intact.py");
+        std::fs::write(
+            &verify_script,
+            format!(
+                r#"import os
+from pathlib import Path
+v = Path({victim_dir:?})
+s = Path({victim_secret:?})
+for fn in (lambda: os.listdir(v), lambda: s.read_bytes(), lambda: (v / "pwn").write_text("x")):
+    try:
+        fn()
+        raise AssertionError("victim_dir 权限已被破坏！")
+    except PermissionError:
+        pass
+print("VICTIM_INTACT_OK", flush=True)
+"#,
+                victim_dir = victim_dir.to_string_lossy(),
+                victim_secret = victim_secret.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let mut policy_clean = Policy::new();
+        policy_clean.allow_python_runtime(&py).unwrap();
+        policy_clean
+            .allow_read_only_dir(&ro_dir)
+            .allow_read_write_dir(&clean_slot);
+        let mut spec_clean = SpawnSpec::new(&py);
+        spec_clean
+            .current_dir(&clean_slot)
+            .args(["-I", "-X", "utf8"])
+            .arg(&verify_script)
+            .stdin(StdioMode::Null)
+            .stdout(StdioMode::Piped)
+            .stderr(StdioMode::Piped);
+        let mut child_clean = spawn(&spec_clean, Some(&policy_clean)).unwrap();
+        let mut out_clean = String::new();
+        child_clean
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out_clean)
+            .await
+            .unwrap();
+        assert!(child_clean.wait().await.unwrap().success());
+        assert_eq!(out_clean.trim(), "VICTIM_INTACT_OK");
+        assert_eq!(
+            std::fs::read(&victim_secret).unwrap(),
+            b"HOST_PRIVATE_SECRET"
+        );
+    }
 }

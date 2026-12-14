@@ -716,13 +716,39 @@ impl Home {
             let ephem_cache = cache_root.join("ephemeral").join(&flow_owned);
             let accounts_data_parent = data_root.join("accounts");
             let accounts_cache_parent = cache_root.join("accounts");
-            std::fs::create_dir_all(&accounts_data_parent)
+            let roots = [data_root.as_path(), cache_root.as_path()];
+
+            for (root, path) in [
+                (&data_root, &ephem_data),
+                (&cache_root, &ephem_cache),
+                (&data_root, &accounts_data_parent),
+                (&cache_root, &accounts_cache_parent),
+            ] {
+                solen_sandbox::verify_no_reparse_under(root, path)
+                    .map_err(|err| InstallError::disk(path, &err))?;
+            }
+            for ephem in [&ephem_data, &ephem_cache] {
+                if std::fs::symlink_metadata(ephem).is_ok() {
+                    solen_sandbox::verify_dir_tree_no_reparse(ephem)
+                        .map_err(|err| InstallError::disk(ephem, &err))?;
+                }
+            }
+
+            solen_sandbox::ensure_verified_dir(&roots, &accounts_data_parent)
                 .map_err(|err| InstallError::disk(&accounts_data_parent, &err))?;
-            std::fs::create_dir_all(&accounts_cache_parent)
+            solen_sandbox::ensure_verified_dir(&roots, &accounts_cache_parent)
                 .map_err(|err| InstallError::disk(&accounts_cache_parent, &err))?;
 
             let acct_data = accounts_data_parent.join(&account_key);
             let acct_cache = accounts_cache_parent.join(&account_key);
+            solen_sandbox::verify_no_reparse_under(&data_root, &acct_data)
+                .map_err(|err| InstallError::disk(&acct_data, &err))?;
+            solen_sandbox::verify_no_reparse_under(&cache_root, &acct_cache)
+                .map_err(|err| InstallError::disk(&acct_cache, &err))?;
+            if std::fs::symlink_metadata(&acct_cache).is_ok() {
+                solen_sandbox::verify_dir_tree_no_reparse(&acct_cache)
+                    .map_err(|err| InstallError::disk(&acct_cache, &err))?;
+            }
             let _ = std::fs::remove_dir_all(ephem_cache.join("tmp"));
 
             if !acct_data.exists() {

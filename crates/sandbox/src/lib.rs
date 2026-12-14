@@ -19,7 +19,10 @@ mod process;
 mod python;
 mod win_util;
 
-pub use file_verify::{VerifiedFileProblem, open_verified_regular_file};
+pub use file_verify::{
+    VerifiedFileProblem, canonicalize_existing_dir_no_reparse, ensure_verified_dir,
+    open_verified_regular_file, verify_dir_tree_no_reparse, verify_no_reparse_under,
+};
 pub use process::{
     Child, ChildStderr, ChildStdin, ChildStdout, SpawnError, SpawnSpec, StdioMode, spawn,
 };

@@ -625,11 +625,15 @@ impl MultiplexProc {
         }
 
         let tmp_dir = slot_cache_dir.join("tmp");
-        for dir in [&slot_data_dir, &slot_cache_dir, &tmp_dir, &spec.sdk_dir] {
-            std::fs::create_dir_all(dir).map_err(|err| {
-                PluginError::Broken(format!("创建目录 {} 失败：{err}", dir.display()))
+        let roots = [spec.base_data_dir.as_path(), spec.base_cache_dir.as_path()];
+        for dir in [&slot_data_dir, &slot_cache_dir, &tmp_dir] {
+            solen_sandbox::ensure_verified_dir(&roots, dir).map_err(|err| {
+                PluginError::Broken(format!("创建或核验槽目录 {} 失败：{err}", dir.display()))
             })?;
         }
+        std::fs::create_dir_all(&spec.sdk_dir).map_err(|err| {
+            PluginError::Broken(format!("创建目录 {} 失败：{err}", spec.sdk_dir.display()))
+        })?;
         let sdk_path = materialize_sdk(&spec.sdk_dir)?;
         let python = spec
             .runtimes

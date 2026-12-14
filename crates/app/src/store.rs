@@ -1407,11 +1407,9 @@ impl Store {
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
-        if let Some(dir) = path.parent()
-            && !dir.as_os_str().is_empty()
-        {
+        let parent_dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        if let Some(dir) = parent_dir {
             std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
-            restrict_to_owner(dir)?;
         }
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");
@@ -1424,6 +1422,11 @@ impl Store {
                 return Err(io(crate::IoAction::Lock, &lock_path)(cause));
             }
         }
+        // 仅在取得跨进程单实例排他锁之后再收紧数据根目录与锁文件 DACL，避免副实例转交链接前无锁并发改写运行中目录树。
+        if let Some(dir) = parent_dir {
+            restrict_to_owner(dir)?;
+        }
+        restrict_to_owner(&lock_path)?;
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // 请求头里有明文的 Cookie、Authorization：删掉或换下来的内容随即覆盖，不留在空闲页里

@@ -1729,7 +1729,6 @@ impl Shared {
                                 page_url: &candidate_page_url,
                                 format: fmt,
                                 runner,
-                                work_dir: &work_dir,
                                 task_id: id,
                                 account_id,
                                 role: lane.role,

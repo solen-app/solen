@@ -113,7 +113,6 @@ const SE_GROUP_LOGON_ID: Dword = 0xC000_0000;
 const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
 const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
 const CREATE_SUSPENDED: Dword = 0x0000_0004;
-const DETACHED_PROCESS: Dword = 0x0000_0008;
 const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
 const EXTENDED_STARTUPINFO_PRESENT: Dword = 0x0008_0000;
 const CREATE_NO_WINDOW: Dword = 0x0800_0000;
@@ -290,7 +289,7 @@ struct JobObjectExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
-type WaitOrTimerCallback = unsafe extern "system" fn(*mut c_void, bool);
+type WaitOrTimerCallback = unsafe extern "system" fn(*mut c_void, u8);
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -706,7 +705,7 @@ impl Drop for WinWaiting {
     }
 }
 
-unsafe extern "system" fn process_wait_callback(context: *mut c_void, _timer_fired: bool) {
+unsafe extern "system" fn process_wait_callback(context: *mut c_void, _timer_fired: u8) {
     let slot_ptr = context.cast::<Option<oneshot::Sender<()>>>();
     // SAFETY: `WT_EXECUTEONLYONCE` 保证该回调对同一注册至多执行一次，且在 `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` 返回前独占访问 `slot_ptr`。
     let sender = unsafe { (*slot_ptr).take() };
@@ -1029,9 +1028,10 @@ pub(crate) fn spawn(spec: &SpawnSpec, policy: Option<&Policy>) -> Result<Spawned
     let env_ptr = env_block.as_mut_ptr().cast::<c_void>();
 
     let created = if let Some(ref restricted_tok) = sandbox_token {
-        // 隔离插件使用 `DETACHED_PROCESS` 避免受限令牌派生隐藏 `conhost.exe` 访问受阻的 `HKCU\Console`。
+        // 统一使用 `CREATE_NO_WINDOW`（配合含 `instance_sid` 的 `TokenDefaultDacl` 与 `LogonSessionSid`），
+        // 为隔离进程附着隐藏伪控制台，防止 `#![windows_subsystem = "windows"]` GUI 主程序下插件派生 `qjs.exe` 等 CUI 孙进程弹出可见控制台黑框。
         let flags = CREATE_SUSPENDED
-            | DETACHED_PROCESS
+            | CREATE_NO_WINDOW
             | EXTENDED_STARTUPINFO_PRESENT
             | CREATE_UNICODE_ENVIRONMENT;
         let tok_h = restricted_tok.as_raw();
@@ -1589,11 +1589,73 @@ fn prepare_policy_and_token(policy: &Policy) -> Result<WinHandle, Error> {
         }
     }
 
+    let mut existing_rw: Vec<(PathBuf, PathBuf)> = Vec::new();
     for dir in &policy.read_write_dirs {
-        if !dir.exists() {
-            continue;
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(Error::Io {
+                    action: "检查可写沙盒目录状态",
+                    path: dir.clone(),
+                    source,
+                });
+            }
         }
-        let canon = canonicalize_required(dir, "打开可写沙盒目录")?;
+        let abs = std::path::absolute(dir).map_err(|source| Error::Io {
+            action: "解析可写沙盒目录绝对路径",
+            path: dir.clone(),
+            source,
+        })?;
+        existing_rw.push((dir.clone(), abs));
+    }
+
+    // 若策略中存在词法父子前缀关系（如 `<cache_dir>` 与 `<cache_dir>/staging/task-<id>`），
+    // 逐级核验从父目录到子目录的每一级中间分量均无符号链接或 NTFS Junction 重解析点。
+    for (_, parent_abs) in &existing_rw {
+        for (child_orig, child_abs) in &existing_rw {
+            if child_abs != parent_abs && child_abs.starts_with(parent_abs) {
+                crate::file_verify::verify_no_reparse_under(parent_abs, child_abs).map_err(
+                    |err| Error::InvalidPath {
+                        path: child_orig.clone(),
+                        reason: err.to_string(),
+                    },
+                )?;
+            }
+        }
+    }
+
+    let mut verified_rw: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(existing_rw.len());
+    for (orig, abs) in existing_rw {
+        let canon =
+            crate::file_verify::canonicalize_existing_dir_no_reparse(&abs).map_err(|err| {
+                Error::InvalidPath {
+                    path: orig.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+        verified_rw.push((orig, abs, canon));
+    }
+
+    for (_, parent_abs, parent_canon) in &verified_rw {
+        for (child_orig, child_abs, child_canon) in &verified_rw {
+            if child_abs != parent_abs
+                && child_abs.starts_with(parent_abs)
+                && !child_canon.starts_with(parent_canon)
+            {
+                return Err(Error::InvalidPath {
+                    path: child_orig.clone(),
+                    reason: format!(
+                        "可写子目录规范路径 {} 逃逸出父沙盒目录 {}",
+                        child_canon.display(),
+                        parent_canon.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    for (_orig, _abs, canon) in verified_rw {
         let has_acls = volume_supports_persistent_acls(&canon).map_err(|source| Error::Io {
             action: "检查可写沙盒目录磁盘权限能力",
             path: canon.clone(),
@@ -1930,6 +1992,13 @@ fn ensure_writable_wx_slot_acl(path: &Path, user_sid: Psid, slot_sid: Psid) -> R
     ) {
         return Ok(());
     }
+
+    // 慢路径调用 `SetNamedSecurityInfoW` 向已有子项传播可继承 ACE 与低完整性标签前，
+    // 先深度扫描确认槽目录子树内部不含任何 NTFS Junction 或符号链接，阻断借继承传播穿透受害者目录。
+    crate::file_verify::verify_dir_tree_no_reparse(path).map_err(|err| Error::InvalidPath {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
 
     let mut acl_words = build_exact_dacl(&[
         (sid_system.as_psid(), FILE_ALL_ACCESS, INHERIT_OI_CI),
@@ -2530,11 +2599,13 @@ fn to_wide_nul(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(core::iter::once(0)).collect()
 }
 
-/// 将 `canonicalize` 返回的路径转换为适合 `GetNamedSecurityInfoW` / `SetNamedSecurityInfoW` 的 UTF-16 NUL 结尾缓冲区（常规长度下剥离 `\\?\` 前缀以获得最佳兼容性）。
+/// 将路径转换为适合 `GetNamedSecurityInfoW` / `SetNamedSecurityInfoW` 的 UTF-16 NUL 结尾缓冲区：
+/// - 常规长度（`< 248` UTF-16 单元）剥离 `\\?\` 前缀以获得最佳系统 API 兼容性；
+/// - 超长路径（`>= 248` UTF-16 单元）统一规范化并补齐 `\\?\` 或 `\\?\UNC\` 扩展前缀，防止未预先 `canonicalize` 的深层路径触发 `MAX_PATH` 失败。
 fn path_for_security_api(path: &Path) -> Vec<u16> {
-    let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-    // `\\?\` = [92, 92, 63, 92]
+    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
     let prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let dev_prefix = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
     let unc_prefix = [
         b'\\' as u16,
         b'\\' as u16,
@@ -2545,6 +2616,15 @@ fn path_for_security_api(path: &Path) -> Vec<u16> {
         b'C' as u16,
         b'\\' as u16,
     ];
+
+    if !units.starts_with(&prefix)
+        && !units.starts_with(&dev_prefix)
+        && (units.len() >= 248 || units.contains(&(b'/' as u16)) || !path.is_absolute())
+        && let Ok(abs) = std::path::absolute(path)
+    {
+        units = abs.as_os_str().encode_wide().collect();
+    }
+
     let mut out = if units.starts_with(&unc_prefix) && units.len() < 248 {
         let mut v = Vec::with_capacity(units.len() - 5);
         v.push(b'\\' as u16);
@@ -2557,6 +2637,20 @@ fn path_for_security_api(path: &Path) -> Vec<u16> {
         && units.len() < 248
     {
         units[4..].to_vec()
+    } else if !units.starts_with(&prefix) && !units.starts_with(&dev_prefix) && units.len() >= 248 {
+        if units.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+            let mut v = Vec::with_capacity(units.len() + 6);
+            v.extend_from_slice(&unc_prefix);
+            v.extend_from_slice(&units[2..]);
+            v
+        } else if units.len() >= 3 && units[1] == b':' as u16 && units[2] == b'\\' as u16 {
+            let mut v = Vec::with_capacity(units.len() + 4);
+            v.extend_from_slice(&prefix);
+            v.extend_from_slice(&units);
+            v
+        } else {
+            units
+        }
     } else {
         units
     };
@@ -2728,6 +2822,33 @@ mod tests {
         assert!(!is_unc_wide_path(&to_wide_no_nul(OsStr::new(
             r"C:\Solen\data"
         ))));
+
+        // 6. 超 MAX_PATH（>= 248 UTF-16 单元）且未预先 canonicalize 的深层路径收紧与快路径核对
+        let seg = "a".repeat(70);
+        let long_dir = base.join(&seg).join(&seg).join(&seg).join(&seg);
+        assert!(
+            long_dir.as_os_str().encode_wide().count() >= 270,
+            "测试路径长度须超过 MAX_PATH"
+        );
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let long_file = long_dir.join("verified-track.bin");
+        std::fs::write(&long_file, b"long-ok").unwrap();
+        restrict_path_to_current_user(&long_dir).unwrap();
+        assert!(check_owner_only_acl_fast(
+            &long_dir,
+            host.user_sid(),
+            sid_system.as_psid(),
+            sid_admins.as_psid(),
+            true,
+        ));
+        restrict_path_to_current_user(&long_file).unwrap();
+        assert!(check_owner_only_acl_fast(
+            &long_file,
+            host.user_sid(),
+            sid_system.as_psid(),
+            sid_admins.as_psid(),
+            false,
+        ));
 
         let _ = std::fs::remove_dir_all(&base);
     }

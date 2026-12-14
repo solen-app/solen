@@ -53,7 +53,8 @@ pub use crate::ui::{
 };
 pub use solen_sandbox::{
     Backend as SandboxBackend, Support as SandboxSupport,
-    UnsupportedReason as SandboxUnsupportedReason, VerifiedFileProblem, open_verified_regular_file,
-    restrict_path_to_current_user, support as sandbox_support,
-    support_for_path as sandbox_support_for_path,
+    UnsupportedReason as SandboxUnsupportedReason, VerifiedFileProblem, ensure_verified_dir,
+    open_verified_regular_file, restrict_path_to_current_user, support as sandbox_support,
+    support_for_path as sandbox_support_for_path, verify_dir_tree_no_reparse,
+    verify_no_reparse_under,
 };

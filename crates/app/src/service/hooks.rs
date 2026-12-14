@@ -102,13 +102,8 @@ impl HlsHookGuard {
         let hook_dir = if has_segment {
             let base = runner.slot_staging_task_dir(account_id, task_id.0);
             let dir = base.join(format!("hooks-{role}"));
-            tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-                PluginError::Disk(format!(
-                    "创建分片回调临时目录 {} 失败：{error}",
-                    dir.display()
-                ))
-            })?;
-            Some(dir)
+            let verified_dir = runner.prepare_staging_subdir(&dir)?;
+            Some(verified_dir)
         } else {
             None
         };

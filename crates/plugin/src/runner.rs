@@ -293,6 +293,33 @@ impl Runner {
             .join(format!("task-{task_id}"))
     }
 
+    /// 在本插件受控缓存根下安全校验并创建暂存子目录（拒绝任何符号链接或 NTFS Junction 重解析点）。
+    pub fn prepare_staging_subdir(&self, subdir: &Path) -> Result<PathBuf, PluginError> {
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        solen_sandbox::ensure_verified_dir(&roots, subdir).map_err(|err| {
+            PluginError::Disk(format!(
+                "校验或创建暂存目录 {} 失败：{err}",
+                subdir.display()
+            ))
+        })
+    }
+
+    /// 核验插件暂存输出文件 `staging_file` 所在的父目录链（相对本插件 `cache_dir`）不含任何符号链接或重解析点。
+    pub fn verify_staging_file_parent(&self, staging_file: &Path) -> Result<(), String> {
+        let Some(parent) = staging_file.parent() else {
+            return Err(format!("暂存路径缺少父目录：{}", staging_file.display()));
+        };
+        solen_sandbox::verify_no_reparse_under(&self.config.cache_dir, parent).map_err(|err| {
+            format!(
+                "暂存目录包含非法符号链接或重解析点（{}）：{err}",
+                parent.display()
+            )
+        })
+    }
+
     /// 等待给定 `task_id` 在此插件跨代际所有常驻子进程上的阻塞 I/O 完全收尾（或进程已退出）。
     pub async fn wait_task_settled(&self, task_id: i64) {
         self.config
@@ -1259,10 +1286,13 @@ impl Runner {
             )));
         }
 
-        std::fs::create_dir_all(dir).map_err(|err| {
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        let abs_dir = solen_sandbox::ensure_verified_dir(&roots, dir).map_err(|err| {
             PluginError::Disk(format!("创建下载暂存目录 {} 失败：{err}", dir.display()))
         })?;
-        let abs_dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
 
         let mut payload = serde_json::json!({
             "op": "download",
@@ -1404,11 +1434,8 @@ impl Runner {
         work_dir: Option<&Path>,
         account_id: Option<&str>,
     ) -> HookSession {
-        let work_dir = work_dir.map(|dir| {
-            std::fs::canonicalize(dir)
-                .or_else(|_| std::path::absolute(dir))
-                .unwrap_or_else(|_| dir.to_path_buf())
-        });
+        let work_dir =
+            work_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
         let inner = Arc::new(HookSessionInner {
             runner: self.clone(),
             account_id: account_id.map(str::to_owned),
@@ -1864,8 +1891,25 @@ impl Runner {
             None
         };
 
-        let (sdk_path, tmp_dir) =
-            prepare_dirs_and_sdk_at(&proc_data_dir, &proc_cache_dir, &self.config.sdk_dir)?;
+        let (sdk_path, tmp_dir) = prepare_dirs_and_sdk_at(
+            &self.config.data_dir,
+            &self.config.cache_dir,
+            &proc_data_dir,
+            &proc_cache_dir,
+            &self.config.sdk_dir,
+        )?;
+        let roots = [
+            self.config.cache_dir.as_path(),
+            self.config.data_dir.as_path(),
+        ];
+        for extra in extra_rw_dirs {
+            solen_sandbox::ensure_verified_dir(&roots, extra).map_err(|err| {
+                PluginError::Broken(format!(
+                    "可写工作目录 {} 包含非法符号链接或重解析点：{err}",
+                    extra.display()
+                ))
+            })?;
+        }
         let python = self
             .config
             .runtimes
@@ -2109,16 +2153,22 @@ impl Runner {
 }
 
 fn prepare_dirs_and_sdk_at(
+    root_data_dir: &Path,
+    root_cache_dir: &Path,
     data_dir: &Path,
     cache_dir: &Path,
     sdk_dir: &Path,
 ) -> Result<(PathBuf, PathBuf), PluginError> {
     let tmp_dir = cache_dir.join("tmp");
-    for dir in [data_dir, cache_dir, &tmp_dir, sdk_dir] {
-        std::fs::create_dir_all(dir).map_err(|error| {
-            PluginError::Broken(format!("创建目录 {} 失败：{error}", dir.display()))
+    let roots = [root_data_dir, root_cache_dir];
+    for dir in [data_dir, cache_dir, &tmp_dir] {
+        solen_sandbox::ensure_verified_dir(&roots, dir).map_err(|error| {
+            PluginError::Broken(format!("创建或核验目录 {} 失败：{error}", dir.display()))
         })?;
     }
+    std::fs::create_dir_all(sdk_dir).map_err(|error| {
+        PluginError::Broken(format!("创建目录 {} 失败：{error}", sdk_dir.display()))
+    })?;
     let sdk = materialize_sdk(sdk_dir)?;
     Ok((sdk, tmp_dir))
 }
