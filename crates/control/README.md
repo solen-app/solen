@@ -43,7 +43,7 @@ solen --control-port 0    # 0 为由系统分配端口
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
-| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries` 及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
+| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries`［`{ key, op, label, label_i18n, requires_account }`］及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
 | `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
 | `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
 | `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |

@@ -379,7 +379,13 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
                 None
             }
         }
-        PluginFlowPhase::Failed { timed_out, .. } => Some(if *timed_out {
+        PluginFlowPhase::Failed {
+            timed_out,
+            account_required,
+            ..
+        } => Some(if *account_required {
+            tr!("需要登录", "需要登入", "Sign-in required").to_owned()
+        } else if *timed_out {
             tr!("操作超时", "操作逾時", "Timed out").to_owned()
         } else {
             tr!("需要重试", "需要重試", "Retry needed").to_owned()
@@ -402,6 +408,8 @@ pub struct FlowCallbacks<V: 'static> {
     pub on_submit_action: SubmitActionFn<V>,
     pub on_cancel: FlowControlFn<V>,
     pub on_reopen: FlowControlFn<V>,
+    /// 详情 `browse` 遇到 `account_required` 失败时主按钮切换为「去登录」并调用此回调。
+    pub on_sign_in: Option<FlowControlFn<V>>,
 }
 
 /// 渲染插件会话的主体内容区（不含外层框与宿主来源行）及底部行动栏：`L2`、`L3`、`L4` 完全共用。
@@ -421,6 +429,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
         on_submit_action: on_submit_rc,
         on_cancel: on_cancel_rc,
         on_reopen: on_reopen_rc,
+        on_sign_in: on_sign_in_opt,
     } = callbacks;
 
     match &snap.phase {
@@ -457,12 +466,22 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 );
             (body, actions)
         }
-        PluginFlowPhase::Failed { message, timed_out } => {
+        PluginFlowPhase::Failed {
+            message,
+            timed_out,
+            account_required,
+        } => {
             let title = if *timed_out {
                 tr!(
                     "插件响应超时，本次会话已关闭",
                     "外掛回應逾時，本次工作階段已關閉",
                     "The plugin timed out and this session was closed"
+                )
+            } else if *account_required {
+                tr!(
+                    "需要登录账号后才能继续",
+                    "需要登入帳號後才能繼續",
+                    "Sign in required to continue"
                 )
             } else {
                 tr!(
@@ -485,36 +504,44 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 )
                 .child(widgets::note(message.clone(), true));
             let cancel_cb = on_cancel_rc.clone();
-            let reopen_cb = on_reopen_rc.clone();
+            let close_label = if show_view_title {
+                tr!("关闭", "關閉", "Close")
+            } else {
+                tr!("返回详情", "返回詳情", "Back to details")
+            };
+            let primary_btn = if *account_required && let Some(sign_in_cb) = on_sign_in_opt {
+                Button::new(
+                    "flow-go-sign-in",
+                    tr!("去登录", "前往登入", "Sign in"),
+                    Kind::Primary,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    sign_in_cb(this, window, cx);
+                }))
+            } else {
+                let reopen_cb = on_reopen_rc.clone();
+                Button::new(
+                    "flow-retry-open",
+                    tr!("重新打开", "重新開啟", "Reopen"),
+                    Kind::Primary,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    reopen_cb(this, window, cx);
+                }))
+            };
             let actions = div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(10.))
                 .child(
-                    Button::new(
-                        "flow-close-failed",
-                        tr!("关闭", "關閉", "Close"),
-                        Kind::Text,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
+                    Button::new("flow-close-failed", close_label, Kind::Text).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cancel_cb(this, window, cx);
-                        },
-                    )),
+                        }),
+                    ),
                 )
-                .child(
-                    Button::new(
-                        "flow-retry-open",
-                        tr!("重新打开", "重新開啟", "Reopen"),
-                        Kind::Primary,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            reopen_cb(this, window, cx);
-                        },
-                    )),
-                );
+                .child(primary_btn);
             (body, actions)
         }
         PluginFlowPhase::Showing {
@@ -904,19 +931,13 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                     field_els.push(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(12.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .text_color(theme::ink())
-                                                    .child(lbl),
-                                            )
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(widgets::caption(lbl))
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .gap(px(6.))
+                                                    .gap(px(8.))
                                                     .child(widgets::chip(
                                                         SharedString::from(format!(
                                                             "flow-bool-on-{b_idx}-{f_idx}"

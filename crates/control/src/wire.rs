@@ -1294,6 +1294,7 @@ pub fn plugin_info(info: &PluginInfo) -> Value {
                 },
                 "label": entry.label,
                 "label_i18n": entry.label_i18n,
+                "requires_account": entry.requires_account,
             })
         })
         .collect();

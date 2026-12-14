@@ -496,6 +496,7 @@ impl Shell {
                 on_reopen: std::rc::Rc::new(|this: &mut Self, window, cx| {
                     this.reopen_stage_login(window, cx);
                 }),
+                on_sign_in: None,
             },
             cx,
         );

@@ -1107,6 +1107,7 @@ impl PluginsView {
                         .child(
                             widgets::input_frame()
                                 .flex_1()
+                                .min_w(px(200.))
                                 .max_w(px(360.))
                                 .px(px(8.))
                                 .child(Input::new(input).appearance(false)),
@@ -1145,7 +1146,7 @@ impl PluginsView {
                             widgets::input_frame()
                                 .flex_1()
                                 .min_w(px(200.))
-                                .max_w(px(320.))
+                                .max_w(px(360.))
                                 .px(px(8.))
                                 .child(Input::new(input).appearance(false)),
                         )
@@ -1689,13 +1690,12 @@ impl PluginsView {
                     .child(
                         Button::new(
                             "close-plugins-flow",
-                            tr!("关闭", "關閉", "Close"),
+                            tr!("返回详情", "返回詳情", "Back to details"),
                             Kind::Text,
                         )
                         .size(Size::Small)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_active_flow(window, cx);
-                            cx.emit(PluginsEvent::Dismissed);
                         })),
                     )
                     .child(widgets::kbd("Esc")),
@@ -1715,6 +1715,19 @@ impl PluginsView {
                     active.kind == FlowKind::Login,
                 ));
 
+        let can_login = self
+            .installed
+            .iter()
+            .any(|p| p.id == active.plugin_id && p.ops.contains(&Op::Login));
+        let on_sign_in = (active.kind == FlowKind::Browse && can_login).then(|| {
+            let pid = active.plugin_id.clone();
+            let cb: plugin_ui::FlowControlFn<Self> =
+                std::rc::Rc::new(move |this: &mut Self, window, cx| {
+                    this.cancel_active_flow(window, cx);
+                    this.start_login_flow(pid.clone(), window, cx);
+                });
+            cb
+        });
         let (body, actions_row) = plugin_ui::render_flow_body_and_actions(
             snap,
             active.inputs.as_ref(),
@@ -1735,6 +1748,7 @@ impl PluginsView {
                 on_reopen: std::rc::Rc::new(|this: &mut Self, window, cx| {
                     this.reopen_active_flow(window, cx);
                 }),
+                on_sign_in,
             },
             cx,
         );
@@ -1743,6 +1757,7 @@ impl PluginsView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(theme::alpha(theme::bg(), 0.78))
             .flex()
             .flex_col()
             .child(top_bar)
@@ -1764,13 +1779,17 @@ impl PluginsView {
             .child(
                 div()
                     .flex_none()
-                    .px(px(pad_x))
-                    .pb(px(18.))
+                    .bg(theme::alpha(theme::bg(), 0.94))
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .child(div().h(px(1.)).bg(theme::rule()))
-                    .child(actions_row),
+                    .child(div().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
+                    .child(
+                        div()
+                            .px(px(pad_x))
+                            .pt(px(12.))
+                            .pb(px(20.))
+                            .child(actions_row),
+                    ),
             )
     }
 
@@ -1918,6 +1937,11 @@ impl PluginsView {
         }
 
         if has_browse {
+            let has_active_account = info
+                .accounts
+                .iter()
+                .any(|a| a.state == PluginAccountState::Active);
+            let any_requires_account = info.ui_entries.iter().any(|e| e.requires_account);
             let entry_buttons: Vec<AnyElement> = info
                 .ui_entries
                 .iter()
@@ -1926,11 +1950,13 @@ impl PluginsView {
                     let ekey = entry.key.clone();
                     let label = crate::i18n::plugin(&entry.label, &entry.label_i18n).to_owned();
                     let fallback = label.clone();
+                    let blocked = entry.requires_account && !has_active_account;
                     Button::new(
                         SharedString::from(format!("plugin-browse-{id}-{}", entry.key)),
                         label,
                         Kind::Secondary,
                     )
+                    .disabled(blocked)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.start_browse_flow(
                             pid.clone(),
@@ -1943,6 +1969,22 @@ impl PluginsView {
                     .into_any_element()
                 })
                 .collect();
+
+            let blocked_hint = (any_requires_account && !has_active_account).then(|| {
+                let text = if info.accounts.is_empty() {
+                    tr!("登录账号后可用", "登入帳號後可用", "Sign in to use")
+                } else {
+                    tr!(
+                        "重新登录账号后可用",
+                        "重新登入帳號後可用",
+                        "Sign in again to use"
+                    )
+                };
+                div()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(text)
+            });
 
             columns.push(
                 div()
@@ -1960,6 +2002,7 @@ impl PluginsView {
                             .gap(px(8.))
                             .children(entry_buttons),
                     )
+                    .children(blocked_hint)
                     .into_any_element(),
             );
         }

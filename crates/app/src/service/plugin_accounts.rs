@@ -392,6 +392,7 @@ impl Shared {
                             snap.phase = PluginFlowPhase::Failed {
                                 message: err.to_string(),
                                 timed_out: false,
+                                account_required: false,
                             };
                         });
                         self.plugin_flows.bump();
@@ -525,7 +526,11 @@ impl Shared {
         let timed_out = matches!(err, PluginError::TimedOut(_));
         let message = err.to_string();
         flow.state_tx.send_modify(|snap| {
-            snap.phase = PluginFlowPhase::Failed { message, timed_out };
+            snap.phase = PluginFlowPhase::Failed {
+                message,
+                timed_out,
+                account_required: false,
+            };
         });
         self.plugin_flows.bump();
     }
@@ -1395,17 +1400,37 @@ impl Shared {
                 "插件 {plugin_id} 未声明浏览能力"
             )));
         }
-        let (account_id, account_label) = {
+        let target_entry = runner
+            .plugin()
+            .manifest
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.entries.iter().find(|e| e.key == entry_key));
+        let requires_account = target_entry.is_some_and(|e| e.requires_account);
+        let (account_id, account_label, has_any_account) = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
             let accounts = store::plugin_accounts(&tx, plugin_id)?;
             let active_default = accounts
                 .iter()
-                .find(|a| a.is_default && a.state == crate::PluginAccountState::Active);
+                .find(|a| a.is_default && a.state == crate::PluginAccountState::Active)
+                .or_else(|| {
+                    accounts
+                        .iter()
+                        .find(|a| a.state == crate::PluginAccountState::Active)
+                });
             let id = active_default.map(|a| a.account_id.clone());
             let label = active_default.map(|a| a.name.clone());
-            (id, label)
+            (id, label, !accounts.is_empty())
         };
+        if requires_account && account_id.is_none() {
+            let msg = if has_any_account {
+                "账号登录态已过期，请重新登录后再浏览"
+            } else {
+                "此浏览入口需要登录账号后才能使用"
+            };
+            return Err(Error::InvalidInput(msg.to_owned()));
+        }
         let proxy_url = self.plugin_proxy_url(plugin_id)?;
         let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
             self.plugins.source_summary(plugin_id);
@@ -1414,12 +1439,7 @@ impl Shared {
             .get(lang.tag())
             .unwrap_or(&plugin_name)
             .to_owned();
-        let entry_label = runner
-            .plugin()
-            .manifest
-            .ui
-            .as_ref()
-            .and_then(|ui| ui.entries.iter().find(|e| e.key == entry_key))
+        let entry_label = target_entry
             .map(|e| e.label_i18n.get(lang.tag()).unwrap_or(&e.label).to_owned())
             .unwrap_or_else(|| source_name.clone());
         let flow_id = self.plugin_flows.next_flow_id('b');
@@ -1643,10 +1663,29 @@ impl Shared {
         if let PluginError::Broken(reason) = &err {
             self.plugin_broken(&flow.plugin_id, runner, reason.clone());
         }
+        let account_required = matches!(err, PluginError::AccountRequired { .. });
+        if matches!(
+            err,
+            PluginError::AccountRequired {
+                reason: AccountReason::Expired,
+                ..
+            }
+        ) && let Some(bound) = flow.account_id.as_deref()
+            && matches!(
+                self.write(|tx| store::mark_plugin_account_expired(tx, &flow.plugin_id, bound)),
+                Ok(true)
+            )
+        {
+            self.plugin_changed(&flow.plugin_id);
+        }
         let timed_out = matches!(err, PluginError::TimedOut(_));
         let message = err.to_string();
         flow.state_tx.send_modify(|snap| {
-            snap.phase = PluginFlowPhase::Failed { message, timed_out };
+            snap.phase = PluginFlowPhase::Failed {
+                message,
+                timed_out,
+                account_required,
+            };
         });
         self.plugin_flows.bump();
     }
@@ -1739,14 +1778,6 @@ impl Shared {
                     drop(session_guard);
                     shared.apply_browse_step(&flow, &runner, step).await;
                     Ok(())
-                }
-                Err(PluginError::AccountRequired { message, .. }) => {
-                    *session_guard = None;
-                    drop(session_guard);
-                    let err = PluginError::Other(message);
-                    let msg = err.to_string();
-                    shared.fail_browse_flow(&flow, &runner, err);
-                    Err(Error::InvalidInput(msg))
                 }
                 Err(err) => {
                     *session_guard = None;
