@@ -16,8 +16,10 @@ cargo-fuzz = true
 targets = ["dep:libfuzzer-sys"]
 
 [dependencies]
+hs-m3u8-core.workspace = true
 solen-app = { path = "../crates/app" }
 solen-control = { path = "../crates/control" }
+solen-torrent = { path = "../crates/torrent" }
 libfuzzer-sys = { version = "0.4", optional = true }
 
 [[bin]]
@@ -30,6 +32,27 @@ doc = false
 [[bin]]
 name = "intake"
 path = "targets/intake.rs"
+required-features = ["targets"]
+test = false
+doc = false
+
+[[bin]]
+name = "curl"
+path = "targets/curl.rs"
+required-features = ["targets"]
+test = false
+doc = false
+
+[[bin]]
+name = "special_link"
+path = "targets/special_link.rs"
+required-features = ["targets"]
+test = false
+doc = false
+
+[[bin]]
+name = "torrent"
+path = "targets/torrent.rs"
 required-features = ["targets"]
 test = false
 doc = false

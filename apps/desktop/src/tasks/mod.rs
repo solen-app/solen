@@ -109,6 +109,8 @@ pub struct Tasks {
     folder: PathBuf,
     /// 应用数据根目录（任务库、插件、更新与内置网页数据均在其下）
     data_dir: PathBuf,
+    /// 是否为 Windows 程序旁 `data/` 便携模式
+    portable: bool,
     notices: Vec<Notice>,
     next_notice: u64,
     quit: Quit,
@@ -140,7 +142,7 @@ impl Tasks {
         service: Service,
         mut events: Events,
         folder: PathBuf,
-        data_dir: PathBuf,
+        data_dir: solen_app::DataDir,
         settings: Settings,
         handoffs: Result<Handoffs, String>,
         cx: &mut Context<Self>,
@@ -248,7 +250,8 @@ impl Tasks {
             batches,
             settings,
             folder,
-            data_dir,
+            data_dir: data_dir.root,
+            portable: data_dir.portable,
             notices: Vec::new(),
             next_notice: 0,
             quit: Quit::Staying,
@@ -972,6 +975,11 @@ impl Tasks {
     /// 应用数据根目录（任务库、插件与内置网页数据均在其下）。
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    /// 是否为 Windows 程序旁 `data/` 便携模式。
+    pub fn portable(&self) -> bool {
+        self.portable
     }
 
     /// 内置网页同时最多开几个（设置里的）。

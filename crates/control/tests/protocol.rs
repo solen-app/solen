@@ -1960,3 +1960,46 @@ fn clipboard_monitor_setting_and_expired_source_replacement_rpcs_work_end_to_end
         assert_eq!(std::fs::read(&final_path).unwrap(), payload);
     });
 }
+
+#[test]
+fn diagnostics_export_via_control_protocol_writes_redacted_zip() {
+    let rig = Rig::new();
+    rig.service.record_diagnostic_log(
+        "control-test",
+        "Authorization: Bearer CTRL_CANARY_BEARER_99",
+    );
+    let out_zip = rig.dir.join("exported-diag.zip");
+
+    let result = rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        client
+            .call(
+                "diagnostics.export",
+                json!({ "path": out_zip.to_string_lossy() }),
+            )
+            .await
+            .unwrap()
+    });
+
+    assert_eq!(result["path"], out_zip.to_string_lossy().as_ref());
+    assert!(result["bytes"].as_u64().unwrap() > 0);
+    assert!(out_zip.is_file());
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out_zip).unwrap()).unwrap();
+    let mut found_app_log = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+        assert!(
+            !content.contains("CTRL_CANARY_BEARER_99"),
+            "entry {name} leaked bearer canary"
+        );
+        if name == "logs/app.log" {
+            found_app_log = true;
+            assert!(content.contains("<redacted>"), "{content}");
+        }
+    }
+    assert!(found_app_log);
+}

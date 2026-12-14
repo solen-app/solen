@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{Context, Div, IntoElement as _, ParentElement as _, Styled as _, div, px};
+use gpui_kit::{
+    Context, Div, IntoElement as _, ParentElement as _, PathPromptOptions, Styled as _, div, px,
+};
 
 use super::{SettingsView, row};
 use crate::updates::UpdateState;
@@ -366,6 +368,152 @@ impl SettingsView {
                         ),
                 )
                 .children(self.data_dir_error.clone().map(widgets::error_text)),
+        )
+    }
+
+    /// 选择目标目录并在后台导出脱敏后的诊断包（`.zip`）。
+    fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics_busy {
+            return;
+        }
+        self.diagnostics_busy = true;
+        self.diagnostics_error = None;
+        cx.notify();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("导出到此目录", "匯出至此目錄", "Export here").into()),
+        });
+        let handle = solen_app::Handle::clone(self.tasks.read(cx).service());
+        let context = solen_app::DiagnosticsContext {
+            portable: Some(self.tasks.read(cx).portable()),
+            managed_by: self.updates.read(cx).managed_by().cloned(),
+            renderer: Some(crate::backdrop::renderer_summary()),
+            home_dir: self.home.clone(),
+            extra_logs: Vec::new(),
+        };
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let folder = match picked {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.swap_remove(0),
+                Ok(Ok(_)) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(error)) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        this.diagnostics_error = Some(tr_format!(
+                            "无法打开目录选择：{error}",
+                            "無法開啟目錄選擇：{error}",
+                            "Could not open the folder picker. {error}"
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        this.diagnostics_error = Some(
+                            tr!(
+                                "目录选择没有返回结果",
+                                "目錄選擇沒有回傳結果",
+                                "The folder picker did not respond"
+                            )
+                            .to_owned(),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let dest = folder.join(solen_app::default_diagnostics_filename());
+            let result = cx
+                .background_executor()
+                .spawn(async move { handle.export_diagnostics(&dest, context) })
+                .await;
+            let _closed = this.update(cx, |this, cx| {
+                this.diagnostics_busy = false;
+                match result {
+                    Ok(report) => {
+                        let shown = crate::format::path(&report.path, this.home.as_deref());
+                        this.diagnostics_exported = Some(report);
+                        this.diagnostics_error = None;
+                        this.tasks.update(cx, |tasks, cx| {
+                            tasks.tell(
+                                tr_format!(
+                                    "已导出诊断包：{shown}",
+                                    "已匯出診斷包：{shown}",
+                                    "Diagnostics exported to {shown}"
+                                ),
+                                cx,
+                            );
+                        });
+                    }
+                    Err(error) => {
+                        this.diagnostics_error = Some(crate::i18n::error(&error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 「诊断包」一行：导出脱敏后的环境、配置、日志与失败摘要。
+    pub(super) fn render_diagnostics(&self, cx: &mut Context<Self>) -> Div {
+        let export_label = if self.diagnostics_busy {
+            tr!("正在导出…", "正在匯出…", "Exporting…")
+        } else {
+            tr!("导出诊断包", "匯出診斷包", "Export diagnostics")
+        };
+        let mut buttons = div().flex().flex_wrap().gap(px(8.)).child(
+            Button::new("settings-export-diagnostics", export_label, Kind::Secondary)
+                .disabled(self.diagnostics_busy)
+                .on_click(cx.listener(|this, _, _, cx| this.export_diagnostics(cx))),
+        );
+        if let Some(report) = &self.diagnostics_exported {
+            let reveal_path = report.path.clone();
+            let reveal_label = if cfg!(target_os = "macos") {
+                tr!("在访达中显示", "在 Finder 中顯示", "Reveal in Finder")
+            } else if cfg!(target_os = "windows") {
+                tr!("在资源管理器中显示", "在檔案總管中顯示", "Show in Explorer")
+            } else {
+                tr!("在文件管理器中显示", "在檔案管理器中顯示", "Show in folder")
+            };
+            buttons = buttons.child(
+                Button::new("settings-reveal-diagnostics", reveal_label, Kind::Secondary)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&reveal_path))),
+            );
+        }
+        let exported_note = self.diagnostics_exported.as_ref().map(|report| {
+            let shown = crate::format::path(&report.path, self.home.as_deref());
+            widgets::caption(tr_format!(
+                "已导出：{shown}（{}）",
+                "已匯出：{shown}（{}）",
+                "Exported to {shown} ({})",
+                crate::format::bytes(report.bytes)
+            ))
+        });
+        row(
+            tr!("诊断包", "診斷包", "Diagnostics"),
+            Some(tr!(
+                "导出环境摘要、脱敏配置、日志与失败记录用于排查问题；不包含插件账号会话数据与敏感凭据",
+                "匯出環境摘要、去識別化設定、日誌與失敗紀錄用於排查問題；不包含外掛帳號工作階段資料與敏感憑證",
+                "Export environment summary, redacted settings, logs and failure summaries for troubleshooting. Excludes plugin session data and credentials."
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(buttons)
+                .children(exported_note)
+                .children(self.diagnostics_error.clone().map(widgets::error_text)),
         )
     }
 

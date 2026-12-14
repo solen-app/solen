@@ -322,9 +322,10 @@ fn main() {
                     let control_file = data_dir.control();
                     let bridge_file = data_dir.browser_bridge();
                     let data_dir_root = data_dir.root.clone();
-                    let migration_notice = data_dir.notice;
+                    let portable = data_dir.portable;
+                    let migration_notice = data_dir.notice.clone();
                     let tasks = cx.new(|cx| {
-                        Tasks::new(service, events, folder, data_dir.root, settings, handoffs, cx)
+                        Tasks::new(service, events, folder, data_dir, settings, handoffs, cx)
                     });
                     let updates = cx.new(|cx| {
                         Updates::new(
@@ -335,7 +336,7 @@ fn main() {
                         )
                     });
                     main_window::install(tasks.clone(), pages, updates, cx);
-                    Control::install(tasks.clone(), control_file, control_port, cx);
+                    Control::install(tasks.clone(), control_file, control_port, portable, cx);
                     native_messaging::BrowserBridge::install(
                         tasks.clone(),
                         bridge_file,

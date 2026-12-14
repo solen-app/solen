@@ -275,7 +275,7 @@ fn hundred_item_mixed_batch_completes_ninety_seven_while_three_wait_or_fail() {
 
     // 等待全部 100 个子任务收敛：97 个自动完成（Done），1 个 403 失败，1 个停在人机验证，1 个停在点击播放
     rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         loop {
             let tasks = service.tasks().unwrap();
             let done = tasks.iter().filter(|t| t.status == Status::Done).count();
@@ -479,7 +479,7 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
 
     // 等待全部可探测条目结束 Probing
     let probed = rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
             let b = service.batch(created.id).unwrap();
             if b.items

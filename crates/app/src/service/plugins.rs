@@ -520,6 +520,10 @@ impl Plugins {
     }
 
     /// 当前宿主的插件兼容能力。
+    pub(super) fn home_root(&self) -> &std::path::Path {
+        self.home.root()
+    }
+
     pub(super) fn host_compat(&self) -> &HostCompat {
         self.home.compat()
     }

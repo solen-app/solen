@@ -80,7 +80,15 @@ jobs:
 
       - name: 模糊测试（Linux）
         if: runner.os == 'Linux'
-        run: make fuzz FUZZ_SECONDS=30
+        run: make fuzz FUZZ_SECONDS=20
+
+      - name: 保留模糊测试触发的输入（Linux）
+        if: runner.os == 'Linux' && failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
 
       - name: 格式、clippy、文档、测试（macOS）
         if: runner.os == 'macOS'

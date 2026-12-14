@@ -74,5 +74,7 @@ tokio = "1.54.1"
 tokio-rustls = "0.26.6"
 tokio-util = "0.7.20"
 url = "2.5.9"
+# 诊断包打包与插件包解包共用纯 Rust Deflate（zlib-rs），不引入外部 C 依赖
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # 内置网页；与嵌入层（源自 gpui-webview）一起精确锁定，升级时一起改
 wry = "=0.57.2"
