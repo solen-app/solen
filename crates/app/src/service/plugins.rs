@@ -394,7 +394,9 @@ pub(super) enum IndexPolicy {
 #[derive(Clone)]
 enum FlightOutcome {
     Ready(Arc<IndexView>),
-    Failed(String),
+    PluginIndex(String),
+    InvalidInput(String),
+    Corrupt(String),
     /// 因代理变更或仓库被移除而作废，等待方须按最新世代重新决定。
     Superseded,
     Closed,
@@ -1021,20 +1023,9 @@ impl Shared {
         self.events.send(Event::PluginReposChanged);
     }
 
-    /// 定位已配置的仓库名（`repository` 为 None 时取内置默认仓库，否则须在已添加列表中，不区分 ASCII 大小写）。
-    fn resolve_configured_repo(&self, repository: Option<&str>) -> Result<PluginRepo, Error> {
-        let registry = lock(&self.plugins.registry);
-        match repository {
-            None => Ok(registry.repos[0].clone()),
-            Some(raw) => registry
-                .find_repo(raw)
-                .cloned()
-                .ok_or_else(|| crate::RepositoryError::Missing(raw.to_owned()).into()),
-        }
-    }
-
     /// 单个仓库 `repository`（须已配置）的索引：
     /// - [`IndexPolicy::Cached`]：[`INDEX_FRESH`] 内成功缓存照用；[`INDEX_FAIL_BACKOFF`] 内负缓存直接返回失败；
+    /// - [`IndexPolicy::PreferCached`]：[`INDEX_FRESH`] 内成功缓存照用，忽略并清除短时负缓存；
     /// - [`IndexPolicy::Refresh`]：清除负缓存、跳过成功缓存；
     /// - 同一仓库并发请求合并为一次单飞在途拉取并共享当次成功或失败结果，不串行重打。
     ///
@@ -1045,15 +1036,17 @@ impl Shared {
         policy: IndexPolicy,
     ) -> Result<(PluginRepo, Arc<IndexView>), Error> {
         for _ in 0..3 {
-            let repo = self.resolve_configured_repo(repository)?;
-            let key = repo_key(&repo.repository);
             let mut started_flight = None;
-            let mut rx = {
+            let (repo, mut rx) = {
                 let registry = lock(&self.plugins.registry);
-                // 再次确认仓库仍在配置中（与单飞表在同一次临界区内保持一致）
-                if registry.find_repo(&repo.repository).is_none() {
-                    return Err(crate::RepositoryError::Missing(repo.repository).into());
-                }
+                let repo = match repository {
+                    None => registry.repos[0].clone(),
+                    Some(raw) => registry
+                        .find_repo(raw)
+                        .cloned()
+                        .ok_or_else(|| crate::RepositoryError::Missing(raw.to_owned()))?,
+                };
+                let key = repo_key(&repo.repository);
                 if matches!(policy, IndexPolicy::Cached | IndexPolicy::PreferCached)
                     && let Some((at, view)) = registry.indexes.get(&key)
                     && at.elapsed() < INDEX_FRESH
@@ -1076,7 +1069,7 @@ impl Shared {
                         }
                     }
                 }
-                if let Some(existing) = state.inflight.get(&key) {
+                let rx = if let Some(existing) = state.inflight.get(&key) {
                     existing.done.clone()
                 } else {
                     let seq = state.next_seq;
@@ -1094,7 +1087,8 @@ impl Shared {
                     );
                     started_flight = Some((repo.repository.clone(), key, epoch, seq, cancel, tx));
                     rx
-                }
+                };
+                (repo, rx)
             };
             if let Some((repo_name, key, epoch, seq, cancel, tx)) = started_flight {
                 let shared = self.clone();
@@ -1112,13 +1106,15 @@ impl Shared {
                     break if self.closed.load(Ordering::Relaxed) {
                         FlightOutcome::Closed
                     } else {
-                        FlightOutcome::Failed("索引拉取已中断".to_owned())
+                        FlightOutcome::PluginIndex("索引拉取已中断".to_owned())
                     };
                 }
             };
             match outcome {
                 FlightOutcome::Ready(view) => return Ok((repo, view)),
-                FlightOutcome::Failed(reason) => return Err(Error::PluginIndex(reason)),
+                FlightOutcome::PluginIndex(reason) => return Err(Error::PluginIndex(reason)),
+                FlightOutcome::InvalidInput(reason) => return Err(Error::InvalidInput(reason)),
+                FlightOutcome::Corrupt(reason) => return Err(Error::Corrupt(reason)),
                 FlightOutcome::Closed => return Err(Error::Closed),
                 FlightOutcome::Superseded => continue,
             }
@@ -1128,7 +1124,7 @@ impl Shared {
         ))
     }
 
-    /// 执行一次仓库索引单飞拉取，在同一次 `(registry, index_state)` 临界区内按世代校验回写成功缓存或短时负缓存并广播结果。
+    /// 执行一次仓库索引单飞拉取，在同一次 `(registry, index_state)` 临界区内校验槽位归属、关闭态与世代后回写成功缓存或短时负缓存并广播结果。
     async fn run_index_flight(
         self: Arc<Self>,
         repo_name: String,
@@ -1144,6 +1140,7 @@ impl Shared {
             seq,
         };
         let fetched = tokio::select! {
+            biased;
             () = cancel.cancelled() => None,
             result = self.fetch_and_parse_index(&repo_name) => Some(result),
         };
@@ -1159,14 +1156,17 @@ impl Shared {
         let (outcome, changed) = {
             let mut registry = lock(&self.plugins.registry);
             let mut state = lock(&self.plugins.index_state);
-            let still_current = state.epoch == epoch && registry.find_repo(&repo_name).is_some();
-            if state
+            let owns_slot = state
                 .inflight
                 .get(&key)
-                .is_some_and(|flight| flight.seq == seq)
-            {
+                .is_some_and(|flight| flight.seq == seq);
+            if owns_slot {
                 state.inflight.remove(&key);
             }
+            let still_current = owns_slot
+                && !self.closed.load(Ordering::Relaxed)
+                && state.epoch == epoch
+                && registry.find_repo(&repo_name).is_some();
             if !still_current {
                 let outcome = if self.closed.load(Ordering::Relaxed) {
                     FlightOutcome::Closed
@@ -1187,9 +1187,13 @@ impl Shared {
                     Err(Error::Closed) => (FlightOutcome::Closed, Vec::new()),
                     Err(Error::PluginIndex(reason)) => {
                         state.failures.insert(key, (Instant::now(), reason.clone()));
-                        (FlightOutcome::Failed(reason), Vec::new())
+                        (FlightOutcome::PluginIndex(reason), Vec::new())
                     }
-                    Err(error) => (FlightOutcome::Failed(error.to_string()), Vec::new()),
+                    Err(Error::InvalidInput(reason)) => {
+                        (FlightOutcome::InvalidInput(reason), Vec::new())
+                    }
+                    Err(Error::Corrupt(reason)) => (FlightOutcome::Corrupt(reason), Vec::new()),
+                    Err(error) => (FlightOutcome::PluginIndex(error.to_string()), Vec::new()),
                 }
             }
         };
@@ -1355,10 +1359,10 @@ impl Shared {
         tokio::pin!(deadline);
         while remaining > 0 {
             tokio::select! {
+                biased;
                 () = cancel.cancelled() => {
                     return Suggest::Unknown("已取消查询插件仓库".to_owned());
                 }
-                () = &mut deadline => break,
                 joined = set.join_next() => {
                     let Some(joined) = joined else {
                         break;
@@ -1398,6 +1402,7 @@ impl Shared {
                         checked_prefix += 1;
                     }
                 }
+                () = &mut deadline => break,
             }
         }
         for (idx, slot) in results.into_iter().enumerate().skip(checked_prefix) {

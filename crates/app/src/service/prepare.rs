@@ -1667,6 +1667,9 @@ impl Shared {
                             }
                             Suggest::Nobody => break,
                             Suggest::Unknown(reason) => {
+                                if flow.cancel.is_cancelled() {
+                                    return Err(Stop::Cancelled);
+                                }
                                 unasked = Some(reason);
                                 break;
                             }
