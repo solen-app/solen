@@ -646,7 +646,8 @@ impl Home {
         Ok(slot)
     }
 
-    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前先校验平台支持与当前宿主兼容，通过后再解运行时并自检），数据目录用插件自己的。
+    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前先校验平台支持与当前宿主兼容，通过后再解运行时并自检）；
+    /// 使用独立隔离临时目录执行自检，避免触碰在线常驻进程持有的真实 `data/` 目录与排他文件锁。
     pub async fn check(
         &self,
         id: &str,
@@ -663,12 +664,21 @@ impl Home {
             LoadError::Manifest(err) => InstallError::Broken(err.0),
         })?;
         self.ensure_runtimes().await?;
-        let config = self
+        let mut config = self
             .runner_config(plugin, slot, BTreeMap::new(), CHECK_TIMEOUT)
             .ok_or_else(|| {
                 InstallError::Unsupported("应用没有为这个平台带插件的运行时".to_owned())
             })?;
-        hello(config, cancel).await
+        let temp_check = self.fresh_staging()?;
+        config.data_dir = temp_check.join("check-data");
+        config.cache_dir = temp_check.join("check-cache");
+        config.slot_gates = Arc::new(SlotGateRegistry::new());
+        let outcome = hello(config, cancel).await;
+        blocking_cleanup(move || {
+            let _ = std::fs::remove_dir_all(&temp_check);
+        })
+        .await;
+        outcome
     }
 
     /// 将已关停的临时登录槽 `ephemeral/<flow>` 原子移交至正式账号目录 `accounts/<account_key>`。

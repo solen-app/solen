@@ -1831,6 +1831,7 @@ impl Shared {
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
         let mut rejected_accounts: Vec<String> = Vec::new();
+        let mut fallback_to_other_active = false;
         let output = loop {
             if self.plugins.state(&plugin).is_some_and(|s| s.busy()) {
                 self.wait_plugin(flow, &plugin).await;
@@ -1862,15 +1863,20 @@ impl Shared {
                             && !rejected_accounts.iter().any(|r| r == &a.account_id)
                     })
                     .map(|a| a.account_id.clone());
-                default_active.or_else(|| {
-                    accounts
-                        .iter()
-                        .find(|a| {
-                            a.state == PluginAccountState::Active
-                                && !rejected_accounts.iter().any(|r| r == &a.account_id)
-                        })
-                        .map(|a| a.account_id.clone())
-                })
+                if fallback_to_other_active {
+                    default_active.or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| {
+                                a.state == PluginAccountState::Active
+                                    && !rejected_accounts.iter().any(|r| r == &a.account_id)
+                            })
+                            .map(|a| a.account_id.clone())
+                    })
+                } else {
+                    // 5.4.2：新建未绑定任务首次解析仅使用当前 active 的默认账号；无有效默认账号时首轮先在匿名槽（None）尝试
+                    default_active
+                }
             };
             if !rejected_accounts.is_empty() && attempt_account.is_none() {
                 let wait = AccountWait {
@@ -1956,11 +1962,24 @@ impl Shared {
                                                     .any(|r| r == &a.account_id)
                                         });
                                     if has_other_active {
+                                        fallback_to_other_active = true;
                                         continue;
                                     }
                                     AccountWaitTarget::AnyAccount
                                 }
                             } else {
+                                let has_other_active = self
+                                    .write(|tx| store::plugin_accounts(tx, &plugin))
+                                    .map_err(|error| Stop::of(&error))?
+                                    .into_iter()
+                                    .any(|a| {
+                                        a.state == PluginAccountState::Active
+                                            && !rejected_accounts.iter().any(|r| r == &a.account_id)
+                                    });
+                                if has_other_active && !fallback_to_other_active {
+                                    fallback_to_other_active = true;
+                                    continue;
+                                }
                                 AccountWaitTarget::AnyAccount
                             }
                         }
@@ -1975,7 +1994,24 @@ impl Shared {
                                     .map_err(|error| Stop::of(&error))?;
                                 task.plugin_account = None;
                             }
-                            AccountWaitTarget::OtherAccount(rejected_accounts)
+                            // 5.5：若插件下还有尚未尝试过的 active 账号，自动继续轮询尝试；全部无权才停在 OtherAccount / AnyAccount
+                            let has_untried_active = self
+                                .write(|tx| store::plugin_accounts(tx, &plugin))
+                                .map_err(|error| Stop::of(&error))?
+                                .into_iter()
+                                .any(|a| {
+                                    a.state == PluginAccountState::Active
+                                        && !rejected_accounts.iter().any(|r| r == &a.account_id)
+                                });
+                            if has_untried_active {
+                                fallback_to_other_active = true;
+                                continue;
+                            }
+                            if rejected_accounts.is_empty() {
+                                AccountWaitTarget::AnyAccount
+                            } else {
+                                AccountWaitTarget::OtherAccount(rejected_accounts)
+                            }
                         }
                     };
                     let wait = AccountWait {

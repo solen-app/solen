@@ -316,7 +316,6 @@ pub(crate) async fn shutdown_single_process(
             .flush()
             .await
             .map_err(|err| format!("刷新 shutdown 失败：{err}"))?;
-        drop(stdin);
 
         let mut got_ok = false;
         loop {
@@ -344,6 +343,7 @@ pub(crate) async fn shutdown_single_process(
                 }
             }
         }
+        drop(stdin);
         if !got_ok {
             return Err("插件进程未返回 shutdown 确认即退出".to_owned());
         }
@@ -899,11 +899,10 @@ impl MultiplexProc {
             obj.insert("downloads".to_owned(), serde_json::Value::Object(downloads));
         }
 
+        let mut ctrl_opts = CallOptions::standard(CallTimeout::Fixed(CONTROL_TIMEOUT), false);
+        ctrl_opts.allow_when_draining = true;
         let (ctrl_id, done_rx) = self
-            .enqueue_request(
-                serde_json::Value::Object(obj),
-                CallOptions::standard(CallTimeout::Fixed(CONTROL_TIMEOUT), false),
-            )
+            .enqueue_request(serde_json::Value::Object(obj), ctrl_opts)
             .await?;
 
         match tokio::time::timeout(CONTROL_TIMEOUT, done_rx).await {
@@ -1228,7 +1227,7 @@ impl MultiplexProc {
         )
     }
 
-    fn is_idle_now(&self) -> bool {
+    pub(crate) fn is_idle_now(&self) -> bool {
         self.active_flows.load(Ordering::Acquire) == 0
             && self.pending.lock().expect("pending 锁不会中毒").is_empty()
     }

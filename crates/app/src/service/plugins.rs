@@ -1556,6 +1556,7 @@ impl Shared {
                     accept,
                 },
             )
+            .await
         };
         if committed.is_err()
             && let Err(error) = tokio::task::spawn_blocking(move || {
@@ -1633,7 +1634,12 @@ impl Shared {
 
     /// 把装好的 `installed` 写进存储：在用的换成它，之前在用的成为上一版（重装同一版时上一版照旧），换成别的版本时
     /// 不再跳过什么；重合主机照确认的与默认的定下。都在一个事务里，不变量不成立时什么也不写。
-    fn commit_install(&self, id: &str, job_id: u64, installed: Installed) -> Result<(), Error> {
+    async fn commit_install(
+        self: &Arc<Self>,
+        id: &str,
+        job_id: u64,
+        installed: Installed,
+    ) -> Result<(), Error> {
         let Installed {
             plugin,
             slot,
@@ -1710,13 +1716,12 @@ impl Shared {
             entry.incompatible = false;
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
-            entry.state = PluginState::Ready;
             registry.sites = sites;
             registry.claims = Arc::new(index);
             let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
-        self.retire_runner(old_runner);
+        self.retire_replaced_version_runner(id, old_runner).await;
         for other in other_changed {
             if other != id {
                 self.plugin_changed(&other);
@@ -1823,13 +1828,12 @@ impl Shared {
             entry.incompatible = false;
             let old_runner = std::mem::replace(&mut entry.runner, runner);
             entry.row = Some(row);
-            entry.state = PluginState::Ready;
             registry.sites = sites;
             registry.claims = Arc::new(index);
             let changed = registry.refresh_updates(self.plugins.host_compat());
             (old_runner, changed)
         };
-        self.retire_runner(old_runner);
+        self.retire_replaced_version_runner(id, old_runner).await;
         for other in other_changed {
             if other != id {
                 self.plugin_changed(&other);
@@ -1856,7 +1860,9 @@ impl Shared {
             }
             let before = entry.job.take().map(|job| job.before);
             match done {
-                Ok(()) => {}
+                Ok(()) => {
+                    entry.state = PluginState::Ready;
+                }
                 Err(_) if cancel.is_cancelled() => {
                     entry.state = before.unwrap_or(PluginState::Pending);
                 }

@@ -692,14 +692,19 @@ impl Shared {
                 .any(|item| item.account_id == account.id)
         };
 
-        // 同账号重登：先协作停止正在使用旧会话运行的下载并关停旧账号进程，确保排他文件锁释放后再做三步 .bak 替换
-        if account_already_exists {
-            self.pause_running_tasks_for_account(plugin_id, &account.id, false)
+        // 同账号重登：先协作停止正在使用旧会话运行的下载并关停旧账号进程，确保排他文件锁释放后再做三步 .bak 替换；
+        // 记录本次临时暂停的在途任务，以便目录替换完成后一并自动恢复。
+        let (relogin_paused_pending, relogin_paused_web) = if account_already_exists {
+            let paused = self
+                .pause_running_tasks_for_account(plugin_id, &account.id, false)
                 .await;
             if runner.is_multiplex() && runner.session_scope() == SessionScope::Account {
                 runner.shutdown_account_slot(&account.id).await;
             }
-        }
+            paused
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         if runner.is_multiplex() && runner.session_scope() == SessionScope::Account {
             self.plugins
@@ -708,7 +713,7 @@ impl Shared {
                 .await?;
         }
 
-        let (matched_pending, matched_web) = {
+        let (mut matched_pending, mut matched_web) = {
             let mut store = lock(&self.store);
             if self.closed.load(Ordering::Relaxed) {
                 return Err(Error::Closed);
@@ -787,6 +792,17 @@ impl Shared {
             (pending_ids, web_ids)
         };
 
+        for tid in relogin_paused_pending {
+            if !matched_pending.contains(&tid) {
+                matched_pending.push(tid);
+            }
+        }
+        for tid in relogin_paused_web {
+            if !matched_web.contains(&tid) {
+                matched_web.push(tid);
+            }
+        }
+
         self.plugin_changed(plugin_id);
 
         let resumed_count = matched_pending.len() + matched_web.len();
@@ -803,18 +819,18 @@ impl Shared {
     }
 
     /// 停止正在使用 `(plugin_id, account_id)` 运行或排队的任务；`into_account_required` 为真时（如退登）将它们置为
-    /// `Waiting(Ask::AccountRequired, Specific(account_id))`，否则置为 `Paused`。
+    /// `Waiting(Ask::AccountRequired, Specific(account_id))`，否则置为 `Paused` 并返回被临时暂停的 `(pending_ids, web_ids)`。
     async fn pause_running_tasks_for_account(
         self: &Arc<Self>,
         plugin_id: &str,
         account_id: &str,
         into_account_required: bool,
-    ) {
+    ) -> (Vec<TaskId>, Vec<TaskId>) {
         let (wait_stopped, queued_to_park) = {
             let mut store = lock(&self.store);
             let tasks = match self.tasks_in(&mut store) {
                 Ok(t) => t,
-                Err(_) => return,
+                Err(_) => return (Vec::new(), Vec::new()),
             };
             let running = lock(&self.running);
             let mut wait_stopped = Vec::new();
@@ -823,6 +839,7 @@ impl Shared {
                 if task.plugin_account.as_deref() != Some(account_id) {
                     continue;
                 }
+                let is_pending = task.spec.pending().is_some();
                 let belongs = match &task.spec.kind {
                     crate::Kind::Web(web) => web.plugin == plugin_id,
                     crate::Kind::Pending(_) => {
@@ -838,7 +855,7 @@ impl Shared {
                 }
                 if let Some(run_entry) = running.get(&task.id) {
                     run_entry.control.cancel();
-                    wait_stopped.push((task.id, run_entry.stopped.clone()));
+                    wait_stopped.push((task.id, is_pending, run_entry.stopped.clone()));
                 } else if into_account_required && task.status == Status::Queued {
                     queued_to_park.push(task.id);
                 }
@@ -846,17 +863,17 @@ impl Shared {
             (wait_stopped, queued_to_park)
         };
 
-        for (_, mut stopped) in wait_stopped.iter().cloned() {
+        for (_, _, mut stopped) in wait_stopped.iter().cloned() {
             let _ = stopped.wait_for(|done| *done).await;
         }
         if let Some(runner) = self.plugins.runner(plugin_id) {
-            for (tid, _) in &wait_stopped {
+            for (tid, _, _) in &wait_stopped {
                 runner.wait_task_settled(tid.0).await;
             }
         }
 
         if into_account_required {
-            let mut to_park: Vec<TaskId> = wait_stopped.into_iter().map(|(id, _)| id).collect();
+            let mut to_park: Vec<TaskId> = wait_stopped.into_iter().map(|(id, _, _)| id).collect();
             to_park.extend(queued_to_park);
             if !to_park.is_empty() {
                 let wait = AccountWait {
@@ -891,7 +908,24 @@ impl Shared {
                     }
                 }
             }
+            return (Vec::new(), Vec::new());
         }
+
+        let mut paused_pending = Vec::new();
+        let mut paused_web = Vec::new();
+        let mut store = lock(&self.store);
+        for (tid, is_pending, _) in wait_stopped {
+            if let Ok(current) = self.task_in(&mut store, tid)
+                && current.status == Status::Paused
+            {
+                if is_pending {
+                    paused_pending.push(tid);
+                } else {
+                    paused_web.push(tid);
+                }
+            }
+        }
+        (paused_pending, paused_web)
     }
 
     /// 统计此刻正在使用 `(plugin_id, account_id)` 运行或排队的未完成任务个数（供界面退登确认框展示）。
@@ -987,8 +1021,12 @@ impl Shared {
             }
             if runner.is_multiplex() && runner.session_scope() == SessionScope::Account {
                 runner.shutdown_account_slot(account_id).await;
+            } else if runner.is_multiplex() {
+                if remaining_other_accounts == 0 {
+                    runner.shutdown_plugin_shared_if_idle().await;
+                }
             } else {
-                runner.stop_workers().await;
+                runner.drain_idle_stateless().await;
             }
         }
 
@@ -1108,7 +1146,67 @@ impl Shared {
         }
     }
 
-    /// 插件停用、版本热换或卸载时：取消该插件关联的全部活跃 `login` / `browse` `flow` 与正在运行的任务并等待其收尾。
+    /// 已装插件版本更新或回退切入新版 `Runner` 后的旧代清理（6.1 / 8.1.3）：
+    /// 1. 立即使该插件关联的所有活跃 `login` / `browse` 交互 `flow` 失效；
+    /// 2. 对 `multiplex` 插件，协作暂停仍跑在旧代进程上的解析/下载任务（不中断 `Step::Installing`），
+    ///    调用 `old_runner.stop_workers()` 彻底退出并释放排他文件锁与跨代际槽锁，随后在新版 `Runner` 上自动恢复刚刚暂停的任务；
+    /// 3. 对 `stateless` 插件，保持无状态在途请求自然完成，仅回收空闲池。
+    pub(super) async fn retire_replaced_version_runner(
+        self: &Arc<Self>,
+        plugin_id: &str,
+        old_runner: Option<Arc<Runner>>,
+    ) {
+        let Some(old) = old_runner else {
+            return;
+        };
+        let login_task = self.cancel_plugin_login(plugin_id, None);
+        self.invalidate_browse_flows(plugin_id, None).await;
+        let _ = login_task.await;
+
+        if !old.is_multiplex() {
+            old.retire_idle_workers().await;
+            return;
+        }
+
+        let to_wait: Vec<(TaskId, watch::Receiver<bool>)> = {
+            let mut store = lock(&self.store);
+            let tasks = self.tasks_in(&mut store).unwrap_or_default();
+            let running = lock(&self.running);
+            let mut list = Vec::new();
+            for task in tasks {
+                let uses_old_worker = match &task.spec.kind {
+                    crate::Kind::Web(web) => web.plugin == plugin_id,
+                    crate::Kind::Pending(_) => running
+                        .get(&task.id)
+                        .and_then(|r| r.step.as_ref())
+                        .is_some_and(|step| {
+                            matches!(step, super::Step::Resolving { plugin } if plugin == plugin_id)
+                        }),
+                    _ => false,
+                };
+                if uses_old_worker && let Some(entry) = running.get(&task.id) {
+                    entry.control.cancel();
+                    list.push((task.id, entry.stopped.clone()));
+                }
+            }
+            list
+        };
+        for (_, mut rx) in to_wait.iter().cloned() {
+            let _ = rx.wait_for(|done| *done).await;
+        }
+        old.stop_workers().await;
+
+        for (tid, _) in to_wait {
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            if self.task(tid).is_ok_and(|t| t.status == Status::Paused) {
+                let _ = self.resume(tid, Run::Resume, false);
+            }
+        }
+    }
+
+    /// 插件停用或卸载时：取消该插件关联的全部活跃 `login` / `browse` `flow` 与正在运行的任务并等待其收尾。
     pub(super) async fn stop_plugin_activity(self: &Arc<Self>, plugin_id: &str) {
         let login_task = self.cancel_plugin_login(plugin_id, None);
         self.invalidate_browse_flows(plugin_id, None).await;

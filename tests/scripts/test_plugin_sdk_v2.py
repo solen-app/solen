@@ -6,8 +6,11 @@ import asyncio
 import io
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, TextIO, cast
 
 import solen_plugin
@@ -15,7 +18,6 @@ from solen_plugin import AccountRequiredError, ControlUpdate, Plugin
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from pathlib import Path
 
 EXPECTED_PROTOCOL_V2 = 2
 TEST_SPEED_LIMIT = 65536
@@ -288,3 +290,75 @@ def test_reply_channel_seals_closed_request_ids() -> None:
     late_ctx[0].progress(10.0, 20.0)
     lines = [json.loads(line) for line in buf.getvalue().splitlines()]
     assert [line["id"] for line in lines] == [0, 1, 2]
+
+
+def test_hello_rejects_empty_ui_versions_when_plugin_declares_ui() -> None:
+    buf = io.StringIO()
+    plugin = Plugin("ui-empty", "1.0.0", protocol=EXPECTED_PROTOCOL_V2, ui_version=1, session_mode="stateless")
+    inp = io.StringIO(
+        json.dumps(
+            {
+                "id": 0,
+                "op": "hello",
+                "protocol": EXPECTED_PROTOCOL_V2,
+                "ui_versions": [],
+                "session": {"mode": "stateless"},
+            }
+        )
+        + "\n"
+    )
+    plugin.serve_streams(inp, buf, exit_on_abort=False)
+    lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+    assert len(lines) == 1
+    err = solen_plugin.as_mapping(lines[0].get("error"))
+    assert err is not None
+    assert err["kind"] == "other"
+    assert "宿主不支持界面版本 1" in str(err.get("message", ""))
+
+
+def test_stateless_shutdown_followed_by_eof_completes_gracefully(tmp_path: Path) -> None:
+    script = tmp_path / "stateless_eof.py"
+    marker = tmp_path / "flushed.txt"
+    script.write_text(
+        f"""from __future__ import annotations
+import time
+from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin("sl-eof", "1.0.0", protocol=2, session_mode="stateless")
+
+@plugin.on_shutdown
+def _on_shutdown() -> None:
+    time.sleep(0.15)
+    Path({str(marker)!r}).write_text("flushed", encoding="utf-8")
+
+if __name__ == "__main__":
+    plugin.run()
+""",
+        encoding="utf-8",
+    )
+    sdk_dir = str(Path(solen_plugin.__file__).resolve().parent)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = sdk_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "serve"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    payload = (
+        json.dumps({"id": 0, "op": "hello", "protocol": 2, "session": {"mode": "stateless"}})
+        + "\n"
+        + json.dumps({"id": 1, "op": "shutdown"})
+        + "\n"
+    )
+    out, err = proc.communicate(payload, timeout=5.0)
+    assert proc.returncode == 0, f"stderr={err}"
+    frames = [json.loads(line) for line in out.splitlines() if line.strip()]
+    assert [f["id"] for f in frames] == [0, 1]
+    assert frames[1] == {"id": 1, "ok": {}}
+    assert marker.read_text(encoding="utf-8") == "flushed"

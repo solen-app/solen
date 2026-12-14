@@ -25,14 +25,20 @@ const MIN_FLOOR_BPS: u64 = 1024;
 /// 避免空闲通道白白占用 1/(4n) 的高额保底预算拖慢其他下载。
 const IDLE_PROBE_BPS: u64 = 64 * 1024;
 
+struct MultiplexTaskEntry {
+    plugin_id: String,
+    slot_key: solen_plugin::SlotKey,
+    limit: Option<NonZeroU64>,
+}
+
 /// 跨引擎速度统计与插件限速中转状态。
 pub(super) struct SpeedManager {
     /// 全部插件 `download` 共用的全局限速器。
     plugin_global: Arc<SpeedLimit>,
     /// 协议 2 `multiplex` 常驻进程通过进度帧上报的累计下载字节数。
     multiplex_bytes: AtomicU64,
-    /// 当前活跃中的协议 2 `multiplex` 下载任务：`task_id -> (plugin_id, 单任务限速)`。
-    multiplex_tasks: Mutex<HashMap<TaskId, (String, Option<NonZeroU64>)>>,
+    /// 当前活跃中的协议 2 `multiplex` 下载任务。
+    multiplex_tasks: Mutex<HashMap<TaskId, MultiplexTaskEntry>>,
     /// 活跃中的插件 `download` 个数（含协议 1 中转与协议 2 `multiplex`）。
     plugin_active: AtomicUsize,
     /// 活跃中的走自有引擎（`Route::Own`）的网页视频下载个数。
@@ -168,9 +174,17 @@ impl SpeedManager {
         self: &Arc<Self>,
         id: TaskId,
         plugin_id: String,
+        slot_key: solen_plugin::SlotKey,
         limit: Option<NonZeroU64>,
     ) -> MultiplexPluginGuard {
-        lock(&self.multiplex_tasks).insert(id, (plugin_id, limit));
+        lock(&self.multiplex_tasks).insert(
+            id,
+            MultiplexTaskEntry {
+                plugin_id,
+                slot_key,
+                limit,
+            },
+        );
         self.plugin_active.fetch_add(1, Ordering::Relaxed);
         self.notify();
         MultiplexPluginGuard {
@@ -186,23 +200,32 @@ impl SpeedManager {
         limit: Option<NonZeroU64>,
     ) -> Option<(String, BTreeMap<i64, Option<u64>>)> {
         let mut tasks = lock(&self.multiplex_tasks);
-        let (plugin_id, slot) = tasks.get_mut(&id)?;
-        *slot = limit;
-        let plugin = plugin_id.clone();
+        let entry = tasks.get_mut(&id)?;
+        entry.limit = limit;
+        let plugin = entry.plugin_id.clone();
         let snapshot = tasks
             .iter()
-            .filter(|(_, (pid, _))| pid == &plugin)
-            .map(|(tid, (_, lim))| (tid.0, lim.map(NonZeroU64::get)))
+            .filter(|(_, item)| item.plugin_id == plugin)
+            .map(|(tid, item)| (tid.0, item.limit.map(NonZeroU64::get)))
             .collect();
         Some((plugin, snapshot))
     }
 
-    /// 返回当前有活跃 `multiplex` 下载任务的各插件及其并发任务数，以及无状态中转活跃下载数。
-    pub(super) fn active_plugin_breakdown(&self) -> (HashMap<String, usize>, usize) {
+    /// 返回当前有活跃 `multiplex` 下载任务的各插件下各常驻进程槽位的并发任务数，以及无状态中转活跃下载数。
+    pub(super) fn active_plugin_slot_breakdown(
+        &self,
+    ) -> (
+        HashMap<String, BTreeMap<solen_plugin::SlotKey, usize>>,
+        usize,
+    ) {
         let tasks = lock(&self.multiplex_tasks);
-        let mut by_plugin: HashMap<String, usize> = HashMap::new();
-        for (pid, _) in tasks.values() {
-            *by_plugin.entry(pid.clone()).or_insert(0) += 1;
+        let mut by_plugin: HashMap<String, BTreeMap<solen_plugin::SlotKey, usize>> = HashMap::new();
+        for item in tasks.values() {
+            *by_plugin
+                .entry(item.plugin_id.clone())
+                .or_default()
+                .entry(item.slot_key.clone())
+                .or_insert(0) += 1;
         }
         let multiplex_total = tasks.len();
         let total = self.plugin_active.load(Ordering::Relaxed);

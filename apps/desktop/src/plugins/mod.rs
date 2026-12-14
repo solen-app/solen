@@ -170,6 +170,8 @@ pub struct PluginsView {
     pub(super) detail_error: Option<String>,
     /// 详情右栏当前打开的原生交互会话（`L2` / `L3`）
     pub(super) active_flow: Option<ActiveDetailFlow>,
+    /// 本次打开插件页期间发起或挂载过单飞 `login` 的插件集合（关闭插件页且无舞台任务接管时统一取消回收）
+    pub(super) touched_logins: BTreeSet<String>,
     /// 当前选中插件的 README 加载状态：`(选中目标, 上次取用的地址, 状态)`
     pub(super) readme: Option<(SelectedPlugin, Option<String>, ReadmeState)>,
     /// `string` / `secret` 设置项的输入框实体：`(插件编号, 设置键)`
@@ -262,15 +264,19 @@ impl PluginsView {
         )
         .detach();
         let release_sub = cx.on_release(|this: &mut Self, cx| {
-            if let Some(active) = this.active_flow.take()
-                && active.kind == FlowKind::Browse
-            {
-                drop(
-                    this.tasks
-                        .read(cx)
-                        .service()
-                        .cancel_plugin_browse(&active.snapshot.flow_id),
-                );
+            let service = this.tasks.read(cx).service().clone();
+            if let Some(active) = this.active_flow.take() {
+                match active.kind {
+                    FlowKind::Browse => {
+                        drop(service.cancel_plugin_browse(&active.snapshot.flow_id));
+                    }
+                    FlowKind::Login => {
+                        this.touched_logins.insert(active.plugin_id);
+                    }
+                }
+            }
+            for pid in std::mem::take(&mut this.touched_logins) {
+                drop(service.cancel_plugin_login(&pid, None));
             }
         });
         let mut view = PluginsView {
@@ -294,6 +300,7 @@ impl PluginsView {
             detail_notice: None,
             detail_error: None,
             active_flow: None,
+            touched_logins: BTreeSet::new(),
             readme: None,
             settings_inputs: HashMap::new(),
             settings_subs: HashMap::new(),
@@ -1275,6 +1282,7 @@ impl PluginsView {
                 return;
             }
         };
+        self.touched_logins.insert(plugin_id.clone());
         let fallback_title = tr!("登录账号", "登入帳號", "Sign in").to_owned();
         self.bind_detail_flow(
             DetailFlowMeta {
@@ -1412,6 +1420,7 @@ impl PluginsView {
             PluginFlowPhase::LoginDone { resumed_tasks, .. } => {
                 let resumed = *resumed_tasks;
                 let pid = next.plugin_id.clone();
+                self.touched_logins.remove(&pid);
                 if let Some(mut finished) = self.active_flow.take()
                     && let Some(mut inp) = finished.inputs.take()
                 {
@@ -1584,6 +1593,7 @@ impl PluginsView {
         let service = self.tasks.read(cx).service();
         match prev.kind {
             FlowKind::Login => {
+                self.touched_logins.remove(&prev.plugin_id);
                 drop(service.cancel_plugin_login(&prev.plugin_id, Some(&prev.snapshot.flow_id)));
             }
             FlowKind::Browse => {
@@ -1591,6 +1601,38 @@ impl PluginsView {
             }
         }
         cx.notify();
+    }
+
+    /// 关闭插件页或切换到设置页前执行同步擦除与后台会话回收：
+    /// 1. 立即擦除当前活跃视图输入框中的敏感凭据缓冲；
+    /// 2. 取消任何未完成的 `browse` 会话；
+    /// 3. 对本页打开过的 `login` 会话，除主窗口当前选中任务正处于 `Offer::AccountRequired` 等待接管的插件外，全部取消释放。
+    pub(crate) fn cleanup_before_close(
+        &mut self,
+        keep_stage_login_plugin: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.tasks.read(cx).service().clone();
+        if let Some(mut prev) = self.active_flow.take() {
+            if let Some(mut inp) = prev.inputs.take() {
+                inp.wipe_all(window, cx);
+            }
+            match prev.kind {
+                FlowKind::Browse => {
+                    drop(service.cancel_plugin_browse(&prev.snapshot.flow_id));
+                }
+                FlowKind::Login => {
+                    self.touched_logins.insert(prev.plugin_id);
+                }
+            }
+        }
+        let touched = std::mem::take(&mut self.touched_logins);
+        for pid in touched {
+            if keep_stage_login_plugin != Some(pid.as_str()) {
+                drop(service.cancel_plugin_login(&pid, None));
+            }
+        }
     }
 
     fn detach_or_cancel_flow_on_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {

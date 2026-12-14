@@ -558,17 +558,22 @@ class _AbortGuard:
         self._lock = threading.Lock()
         self._busy = False
         self._eof = False
+        self._shutting_down = False
         self._exit_on_abort = exit_on_abort
 
     def mark_eof(self) -> None:
         with self._lock:
             self._eof = True
-            if self._exit_on_abort and self._busy:
+            if self._exit_on_abort and self._busy and not self._shutting_down:
                 os._exit(1)
+
+    def enter_shutdown(self) -> None:
+        with self._lock:
+            self._shutting_down = True
 
     def begin_request(self) -> bool:
         with self._lock:
-            if self._exit_on_abort and self._eof:
+            if self._exit_on_abort and self._eof and not self._shutting_down:
                 return False
             self._busy = True
             return True
@@ -576,6 +581,17 @@ class _AbortGuard:
     def end_request(self) -> None:
         with self._lock:
             self._busy = False
+
+
+def _line_is_shutdown_frame(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped.startswith("{") or "shutdown" not in stripped:
+        return False
+    try:
+        raw: object = json.loads(stripped)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(raw, dict) and str(cast("dict[str, object]", raw).get("op") or "") == "shutdown"
 
 
 def _start_stdin_reader(
@@ -592,6 +608,8 @@ def _start_stdin_reader(
                     guard.mark_eof()
                 inbox.put(None)
                 return
+            if guard is not None and _line_is_shutdown_frame(line):
+                guard.enter_shutdown()
             inbox.put(line)
 
     threading.Thread(target=read_stdin, daemon=True).start()
@@ -781,6 +799,24 @@ class Plugin:
                 return
             if not line.strip():
                 continue
+            try:
+                peek_raw: object = json.loads(line)
+            except json.JSONDecodeError:
+                peek_raw = None
+            is_v2_shutdown = (
+                state.protocol >= PROTOCOL_V2
+                and isinstance(peek_raw, dict)
+                and str(cast("dict[str, object]", peek_raw).get("op") or "") == "shutdown"
+            )
+            if is_v2_shutdown:
+                if guard is not None:
+                    guard.enter_shutdown()
+                req = cast("dict[str, object]", peek_raw)
+                req_id = _extract_id(req)
+                self._invoke_shutdown_hook()
+                channel.write_terminal(req_id, {"id": req_id, "ok": {}})
+                channel.close()
+                return
             if guard is not None and not guard.begin_request():
                 return
             try:
@@ -791,11 +827,6 @@ class Plugin:
                 req = cast("dict[str, object]", raw)
                 req_id = _extract_id(req)
                 op_name = str(req.get("op") or "")
-                if op_name == "shutdown" and state.protocol >= PROTOCOL_V2:
-                    self._invoke_shutdown_hook()
-                    channel.write_terminal(req_id, {"id": req_id, "ok": {}})
-                    channel.close()
-                    return
                 ctx = state.context(req_id, functools.partial(channel.write_intermediate, req_id), req=req)
                 self._execute_handler(ctx, op_name, req, channel, async_runner)
             finally:
@@ -963,7 +994,7 @@ class Plugin:
             host_ui_versions = [
                 int(v) for v in as_list(req.get("ui_versions")) if isinstance(v, int) and not isinstance(v, bool)
             ]
-            if host_ui_versions and self.ui_version not in host_ui_versions:
+            if self.ui_version not in host_ui_versions:
                 channel.write_terminal(
                     req_id,
                     {

@@ -109,6 +109,7 @@ fn open_platform(path: &Path) -> io::Result<(File, u64)> {
     use std::os::windows::io::AsRawHandle as _;
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -146,7 +147,7 @@ fn open_platform(path: &Path) -> io::Result<(File, u64)> {
 
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
 
     let raw = file.as_raw_handle();

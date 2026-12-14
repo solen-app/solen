@@ -4491,7 +4491,11 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
     let mut prev_plugin_bytes = 0u64;
     let mut last_tick = Instant::now();
     let mut last_error: Option<String> = None;
-    let mut last_multiplex_caps: HashMap<String, Option<u64>> = HashMap::new();
+    type MultiplexCapSnapshot = (
+        std::collections::BTreeMap<solen_plugin::SlotKey, Option<u64>>,
+        Option<u64>,
+    );
+    let mut last_multiplex_caps: HashMap<(String, usize), MultiplexCapSnapshot> = HashMap::new();
     loop {
         let Some(strong) = shared.upgrade() else {
             return;
@@ -4522,10 +4526,20 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                         strong.engine.set_speed_limit(None);
                         strong.bt.set_download_limit(None);
                         strong.speed.plugin_global().set(None);
-                        for (pid, runner) in strong.plugins.active_runners() {
-                            if runner.is_multiplex() && last_multiplex_caps.get(&pid) != Some(&None)
-                            {
-                                last_multiplex_caps.insert(pid, None);
+                        let active_runners = strong.plugins.active_runners();
+                        last_multiplex_caps.retain(|(pid, ptr), _| {
+                            active_runners
+                                .iter()
+                                .any(|(id, r)| id == pid && Arc::as_ptr(r) as usize == *ptr)
+                        });
+                        for (pid, runner) in active_runners {
+                            if !runner.is_multiplex() {
+                                continue;
+                            }
+                            let key = (pid, Arc::as_ptr(&runner) as usize);
+                            let target = (std::collections::BTreeMap::new(), None);
+                            if last_multiplex_caps.get(&key) != Some(&target) {
+                                last_multiplex_caps.insert(key, target);
                                 strong.runtime.spawn(async move {
                                     runner.update_control(None, Some(None), None).await;
                                 });
@@ -4560,25 +4574,48 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                         strong.bt.set_download_limit(Some(caps[1]));
                         strong.speed.plugin_global().set(Some(caps[2]));
 
-                        let (by_plugin, relay_count) = strong.speed.active_plugin_breakdown();
-                        let total_plugin_tasks = relay_count + by_plugin.values().sum::<usize>();
-                        for (pid, runner) in strong.plugins.active_runners() {
+                        let (by_plugin_slots, relay_count) =
+                            strong.speed.active_plugin_slot_breakdown();
+                        let multiplex_task_total: usize =
+                            by_plugin_slots.values().flat_map(|m| m.values()).sum();
+                        let total_plugin_tasks = relay_count + multiplex_task_total;
+                        let default_slot_cap = if total_plugin_tasks > 0 {
+                            (caps[2].get() / total_plugin_tasks as u64).max(1024)
+                        } else {
+                            caps[2].get()
+                        };
+                        let active_runners = strong.plugins.active_runners();
+                        last_multiplex_caps.retain(|(pid, ptr), _| {
+                            active_runners
+                                .iter()
+                                .any(|(id, r)| id == pid && Arc::as_ptr(r) as usize == *ptr)
+                        });
+                        for (pid, runner) in active_runners {
                             if !runner.is_multiplex() {
                                 continue;
                             }
-                            let count = by_plugin.get(&pid).copied().unwrap_or(0);
-                            let per_proc = if count > 0 && total_plugin_tasks > 0 {
-                                (caps[2].get().saturating_mul(count as u64)
-                                    / total_plugin_tasks as u64)
-                                    .max(1024)
-                            } else {
-                                caps[2].get()
-                            };
-                            if last_multiplex_caps.get(&pid) != Some(&Some(per_proc)) {
-                                last_multiplex_caps.insert(pid, Some(per_proc));
+                            let mut slot_limits = std::collections::BTreeMap::new();
+                            if let Some(slots) = by_plugin_slots.get(&pid)
+                                && total_plugin_tasks > 0
+                            {
+                                for (slot_key, &slot_count) in slots {
+                                    let slot_cap =
+                                        (caps[2].get().saturating_mul(slot_count as u64)
+                                            / total_plugin_tasks as u64)
+                                            .max(1024);
+                                    slot_limits.insert(slot_key.clone(), Some(slot_cap));
+                                }
+                            }
+                            let key = (pid, Arc::as_ptr(&runner) as usize);
+                            let snapshot = (slot_limits.clone(), Some(default_slot_cap));
+                            if last_multiplex_caps.get(&key) != Some(&snapshot) {
+                                last_multiplex_caps.insert(key, snapshot);
                                 strong.runtime.spawn(async move {
                                     runner
-                                        .update_control(None, Some(Some(per_proc)), None)
+                                        .update_slot_speed_limits(
+                                            &slot_limits,
+                                            Some(default_slot_cap),
+                                        )
                                         .await;
                                 });
                             }

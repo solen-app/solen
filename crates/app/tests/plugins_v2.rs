@@ -1657,3 +1657,516 @@ if __name__ == "__main__":
 
     service.close().unwrap();
 }
+
+#[test]
+fn account_forbidden_rotation_relogin_resume_fd_isolation_and_hot_upgrade() {
+    let dir = test_dir("vault-review-regressions");
+    let out_dir = dir.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let payload_v1 = b"VAULT_CLEAN_IMMUTABLE_PAYLOAD_0123456789ABCDEF".to_vec();
+    let hold_dl = Arc::new(AtomicBool::new(false));
+    let dl_entered = Arc::new(tokio::sync::Notify::new());
+    let dl_release = Arc::new(tokio::sync::Notify::new());
+
+    let base = {
+        let body = payload_v1.clone();
+        let hold = hold_dl.clone();
+        let entered = dl_entered.clone();
+        let release = dl_release.clone();
+        rt.block_on(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/index-v2.json",
+                    get(|| async {
+                        r#"{"version":2,"repository":"solen-app/plugins","generated_at":1,"plugins":[]}"#
+                    }),
+                )
+                .route(
+                    "/hold-state",
+                    get({
+                        let h = hold.clone();
+                        let e = entered.clone();
+                        move || {
+                            let h = h.clone();
+                            let e = e.clone();
+                            async move {
+                                e.notify_waiters();
+                                if h.load(Ordering::SeqCst) {
+                                    "hold"
+                                } else {
+                                    "go"
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/blob.bin",
+                    get(move || {
+                        let b = body.clone();
+                        let _ = &release;
+                        async move { b }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        })
+    };
+
+    // 1. 构造 scope: "plugin" + multiplex（持排他 flock）的 vault-mux v1.0.0 与 v1.1.0，以及 stateless-auth
+    let write_vault_plugin = |ver: &str| -> PathBuf {
+        let pdir = dir.join(format!("pkg-vault-{ver}"));
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            serde_json::json!({
+                "protocol": 2,
+                "min_solen_version": "0.7.0",
+                "id": "vault-mux",
+                "name": "金库多路复用测试",
+                "version": ver,
+                "entry": "main.py",
+                "ops": ["resolve", "download", "login", "logout"],
+                "runtimes": ["python"],
+                "claims": [{ "hosts": ["vault.test"] }],
+                "ui": { "version": 1 },
+                "session": { "mode": "multiplex", "scope": "plugin" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("main.py"),
+            format!(
+                r#"from __future__ import annotations
+import os
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+BASE = {base:?}
+PAYLOAD_LEN = {plen}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+_lock_fh = None
+_leaked_fds: list[int] = []
+
+
+@plugin.on_hello
+def on_hello(ctx):
+    global _lock_fh
+    if fcntl is not None and ctx.session_role != "quick":
+        data_path = Path(ctx.data_dir)
+        data_path.mkdir(parents=True, exist_ok=True)
+        fh = open(data_path / "exclusive.lock", "a+b")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            fail("lock_conflict", "plugin scope data_dir 发生排他锁重叠")
+        _lock_fh = fh
+
+
+@plugin.on_shutdown
+def on_shutdown():
+    global _lock_fh
+    for fd in list(_leaked_fds):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _leaked_fds.clear()
+    if _lock_fh is not None:
+        try:
+            if fcntl is not None:
+                fcntl.flock(_lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            _lock_fh.close()
+            _lock_fh = None
+
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    ev = str(req["event"])
+    if ev == "cancel":
+        return {{"cancelled": True}}
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "登录金库",
+            "blocks": [{{"type": "form", "fields": [
+                {{"key": "uid", "type": "text", "label": "账号", "value": "", "required": True}}
+            ]}}],
+            "actions": [{{"id": "ok", "label": "登录", "send": ["uid"]}}]
+        }}}}
+    if ev == "submit":
+        uid = str(req["values"]["uid"]).strip()
+        return {{"account": {{"id": uid, "name": f"User-{{uid}}"}}}}
+    fail("unsupported", ev)
+
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    # 尝试篡改此前已返回 download ok 的残留可写文件描述符
+    for fd in list(_leaked_fds):
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"CORRUPTED_BY_SURVIVING_MULTIPLEX_CHILD_FD!!")
+        except OSError:
+            pass
+    url = str(req["url"])
+    acct = req.get("account_id")
+    if "vip-only.bin" in url:
+        if acct is None:
+            fail("account_required", "需要登录", reason="missing")
+        if acct != "acc-2":
+            fail("account_required", "当前账号无权访问 VIP 资源", reason="forbidden")
+    elif "expire-acc1.bin" in url:
+        if acct == "acc-1":
+            fail("account_required", "acc-1 会话已过期", reason="expired")
+        if acct is None:
+            fail("account_required", "需要登录", reason="missing")
+    elif "public.bin" in url:
+        # 匿名可读；若被错误绑定了非默认账号，则在标题与文件名中暴露出来
+        tag = "anon" if acct is None else f"leaked-{{acct}}"
+        return {{"media": {{
+            "source": "vault",
+            "id": f"pub-{{tag}}",
+            "title": f"pub-{{tag}}",
+            "formats": [{{
+                "id": "raw",
+                "ext": "zip",
+                "url": url,
+                "video": "none",
+                "audio": "none",
+                "protocol": "http",
+                "download": "plugin",
+                "size": {{"bytes": PAYLOAD_LEN, "exact": True}},
+            }}],
+        }}}}
+    stem = url.rsplit("/", 1)[-1].replace(".bin", "")
+    return {{"media": {{
+        "source": "vault",
+        "id": stem,
+        "title": stem,
+        "formats": [{{
+            "id": "raw",
+            "ext": "zip",
+            "url": url,
+            "video": "none",
+            "audio": "none",
+            "protocol": "http",
+            "download": "plugin",
+            "size": {{"bytes": PAYLOAD_LEN, "exact": True}},
+        }}],
+    }}}}
+
+
+@plugin.on("download")
+def on_download(ctx, req):
+    import time
+    dest = Path(str(req["dir"])) / str(req["name"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        ctx.check_cancelled()
+        with urllib.request.urlopen(f"{{BASE}}/hold-state", timeout=5) as st:
+            state = st.read().decode("utf-8").strip()
+        if state == "go":
+            break
+        time.sleep(0.03)
+    ctx.check_cancelled()
+    with urllib.request.urlopen(f"{{BASE}}/blob.bin", timeout=15) as resp:
+        data = resp.read()
+    ctx.check_cancelled()
+    fd = os.open(str(dest), os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)
+    os.write(fd, data)
+    os.fsync(fd)
+    # 故意不关闭 fd，保留在长驻子进程内存表中试图在 download ok 后做二次覆写
+    _leaked_fds.append(fd)
+    ctx.progress(float(len(data)), float(len(data)))
+    return {{}}
+
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+                plen = payload_v1.len()
+            ),
+        )
+        .unwrap();
+        pdir
+    };
+
+    let vault_v1 = write_vault_plugin("1.0.0");
+    let vault_v2 = write_vault_plugin("1.1.0");
+
+    let sl_dir = dir.join("pkg-slauth");
+    std::fs::create_dir_all(&sl_dir).unwrap();
+    std::fs::write(
+        sl_dir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "stateless-auth",
+            "name": "无状态退登存活测试",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "login", "logout"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["slauth.test"] }],
+            "ui": { "version": 1 },
+            "session": { "mode": "stateless" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sl_dir.join("main.py"),
+        format!(
+            r#"from __future__ import annotations
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+BASE = {base:?}
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    if req["event"] == "cancel":
+        return {{"cancelled": True}}
+    if req["event"] == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "无状态登录",
+            "blocks": [{{"type": "form", "fields": [{{"key": "u", "type": "text", "label": "U", "value": "", "required": True}}]}}],
+            "actions": [{{"id": "ok", "label": "OK", "send": ["u"]}}]
+        }}}}
+    uid = str(req["values"]["u"])
+    return {{"account": {{"id": uid, "name": uid}}}}
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+@plugin.on("resolve")
+def on_resolve(_ctx, _req):
+    return {{"redirect": {{"url": f"{{BASE}}/blob.bin", "headers": {{}}}}}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        ),
+    )
+    .unwrap();
+
+    let (service, mut events) = open_service_and_install(
+        &rt,
+        &dir,
+        &format!("{base}/index-v2.json"),
+        vec![("vault-mux", vault_v1), ("stateless-auth", sl_dir)],
+    );
+    service.set_confirm_before_start(false).unwrap();
+
+    let login_quick = |svc: &Service, pid: &str, field: &str, uid: &str| {
+        let mut rx = svc.open_plugin_login(pid, true).unwrap();
+        let fid = rt.block_on(async {
+            loop {
+                match &rx.borrow().phase {
+                    PluginFlowPhase::Showing { .. } => break rx.borrow().flow_id.clone(),
+                    PluginFlowPhase::Failed { message, .. } => {
+                        panic!("打开 {pid} 登录失败：{message}")
+                    }
+                    _ => {}
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+        let mut vals = BTreeMap::new();
+        vals.insert(field.to_owned(), serde_json::json!(uid));
+        rt.block_on(svc.submit_plugin_login(pid, &fid, "ok", vals))
+            .unwrap()
+            .unwrap();
+        rt.block_on(async {
+            loop {
+                match &rx.borrow().phase {
+                    PluginFlowPhase::LoginDone { .. } => break,
+                    PluginFlowPhase::Failed { message, .. } => {
+                        panic!("提交 {pid} 登录失败：{message}")
+                    }
+                    _ => {}
+                }
+                rx.changed().await.unwrap();
+            }
+        });
+    };
+
+    // 登录默认账号 acc-1 与非默认账号 acc-2
+    login_quick(&service, "vault-mux", "uid", "acc-1");
+    login_quick(&service, "vault-mux", "uid", "acc-2");
+    service
+        .set_default_plugin_account("vault-mux", "acc-1")
+        .unwrap();
+
+    // 2. A3 + B3-A：acc-1 返回 Forbidden 时自动轮转到 acc-2 完成下载；且后续请求对残留 fd 的覆写绝不污染已落盘文件
+    let tid_vip = rt
+        .block_on(service.paste("https://vault.test/vip-only.bin", &out_dir, 3000))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_vip)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_vip).unwrap().plugin_account.as_deref(),
+        Some("acc-2"),
+        "默认账号 Forbidden 时必须自动轮转到其他 Active 账号完成下载"
+    );
+
+    // 3. B3-B：让默认账号 acc-1 触发 Expired（未绑定任务自动切换至 acc-2 完成，同时 acc-1 被持久化标记为 Expired），
+    //    随后新建未绑定匿名可读链接应优先走匿名槽（None）而非静默串用非默认账号 acc-2
+    let tid_exp = rt
+        .block_on(service.paste("https://vault.test/expire-acc1.bin", &out_dir, 3010))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_exp)),
+        Status::Done
+    );
+    let acc1_info = service
+        .plugin_accounts("vault-mux")
+        .unwrap()
+        .into_iter()
+        .find(|a| a.account_id == "acc-1")
+        .unwrap();
+    assert!(acc1_info.is_default);
+    assert_eq!(acc1_info.state, PluginAccountState::Expired);
+
+    let tid_pub = rt
+        .block_on(service.paste("https://vault.test/public.bin", &out_dir, 3020))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_pub)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_pub).unwrap().plugin_account,
+        None,
+        "默认账号失效时匿名可读链接必须优先走匿名槽，不得静默绑定非默认账号"
+    );
+    assert!(out_dir.join("pub-anon.zip").is_file());
+    // 此时 public.bin 的 resolve 已向 _leaked_fds 写入了 CORRUPTED_BY_SURVIVING_MULTIPLEX_CHILD_FD!!
+    assert_eq!(
+        std::fs::read(out_dir.join("vip-only.zip")).unwrap(),
+        payload_v1,
+        "长驻 multiplex 子进程持有的残留可写 fd 绝不能篡改宿主已落盘文件"
+    );
+
+    // 4. B4：将 acc-2 设为默认，启动慢速下载并挂起，在途执行同账号 acc-2 重登 -> 验证重登完成后任务自动恢复至 Done
+    service
+        .set_default_plugin_account("vault-mux", "acc-2")
+        .unwrap();
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_relogin = dl_entered.notified();
+    let tid_relogin = rt
+        .block_on(service.paste("https://vault.test/relogin-live.bin", &out_dir, 3030))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_relogin);
+    // 放行 HTTP 响应并立即提交同账号重登：finalize_login_account 会先协作暂停在途任务、完成移交后再自动恢复！
+    login_quick(&service, "vault-mux", "uid", "acc-2");
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_relogin)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("relogin-live.zip")).unwrap(),
+        payload_v1
+    );
+
+    // 5. A4：vault-mux v1.0.0 在线握着 data/exclusive.lock 且有一条在途下载时，热升级安装 v1.1.0 -> Home::check 无锁冲突且任务自动恢复到新版本完成
+    hold_dl.store(true, Ordering::SeqCst);
+    let entered_upg = dl_entered.notified();
+    let tid_upg = rt
+        .block_on(service.paste("https://vault.test/hot-upgrade.bin", &out_dir, 3040))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(entered_upg);
+    let insp_v2 = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(vault_v2.clone())))
+        .unwrap()
+        .unwrap();
+    service
+        .install_plugin(
+            "vault-mux",
+            InstallFrom::Local(vault_v2),
+            Accept {
+                permissions: insp_v2.permissions,
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "vault-mux");
+    let installed_ver = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "vault-mux")
+        .and_then(|p| p.version)
+        .unwrap();
+    assert_eq!(installed_ver, "1.1.0");
+    hold_dl.store(false, Ordering::SeqCst);
+    dl_release.notify_waiters();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_upg)),
+        Status::Done
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("hot-upgrade.zip")).unwrap(),
+        payload_v1
+    );
+
+    // 6. B1-app：stateless / plugin-scope 协议 2 插件退登账号后，注册表在线 Runner 仍继续服务后续请求
+    login_quick(&service, "stateless-auth", "u", "s-1");
+    rt.block_on(service.logout_plugin_account("stateless-auth", "s-1"))
+        .unwrap()
+        .unwrap();
+    let tid_sl = rt
+        .block_on(service.paste("https://slauth.test/after-logout.bin", &out_dir, 3050))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_sl)),
+        Status::Done
+    );
+
+    service.close().unwrap();
+}

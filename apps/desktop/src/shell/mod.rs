@@ -889,11 +889,39 @@ impl Shell {
         }
     }
 
+    /// 卸载插件覆层前同步擦除其中的敏感输入框，并回收无当前舞台等待任务接管的后台 `login` / `browse` 会话。
+    fn cleanup_closing_overlay(
+        &self,
+        open: &OpenOverlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Overlay::Plugins(view) = &open.kind else {
+            return;
+        };
+        let keep_plugin = {
+            let tasks = self.tasks.read(cx);
+            self.selected_row(tasks, cx).and_then(|row| {
+                if !row.idle() {
+                    return None;
+                }
+                match stage::offer(row) {
+                    Some(Offer::AccountRequired(offer)) => Some(offer.plugin.clone()),
+                    _ => None,
+                }
+            })
+        };
+        view.update(cx, |v, cx| {
+            v.cleanup_before_close(keep_plugin.as_deref(), window, cx);
+        });
+    }
+
     /// 关上设置页或插件页，焦点回到打开之前的地方；没开着时什么也不做。
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.overlay.take() else {
             return;
         };
+        self.cleanup_closing_overlay(&open, window, cx);
         match &open.before {
             Some(before) => before.focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -938,10 +966,13 @@ impl Shell {
                 return;
             }
         };
-        let before = self
-            .overlay
-            .as_ref()
-            .map_or_else(|| window.focused(cx), |open| open.before.clone());
+        let before = match self.overlay.take() {
+            Some(prev) => {
+                self.cleanup_closing_overlay(&prev, window, cx);
+                prev.before
+            }
+            None => window.focused(cx),
+        };
         let home = self.home.clone();
         let (tasks, updates) = (self.tasks.clone(), self.updates.clone());
         let view = cx.new(|cx| SettingsView::new(tasks, updates, home, settings, window, cx));

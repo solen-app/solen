@@ -363,7 +363,7 @@ pub struct EnumOption {
 }
 
 /// 插件声明的一项设置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SettingDef {
     pub key: String,
     pub title: String,
@@ -371,6 +371,113 @@ pub struct SettingDef {
     pub title_i18n: crate::Translations,
     #[serde(flatten)]
     pub kind: SettingKind,
+}
+
+impl<'de> Deserialize<'de> for SettingDef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSettingDef {
+            key: String,
+            title: String,
+            #[serde(default)]
+            title_i18n: crate::Translations,
+            #[serde(rename = "type")]
+            kind_type: String,
+            default: Option<serde_json::Value>,
+            options: Option<Vec<EnumOption>>,
+        }
+
+        let raw = RawSettingDef::deserialize(deserializer)?;
+        let kind = match raw.kind_type.as_str() {
+            "string" => {
+                if raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "string 类型设置项不允许携带 options 字段",
+                    ));
+                }
+                let default = match raw.default {
+                    None => String::new(),
+                    Some(serde_json::Value::String(s)) => s,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "string 类型设置项的 default 须为字符串",
+                        ));
+                    }
+                };
+                SettingKind::String { default }
+            }
+            "secret" => {
+                if raw.default.is_some() || raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "secret 类型设置项不允许携带 default 或 options 字段",
+                    ));
+                }
+                SettingKind::Secret
+            }
+            "bool" => {
+                if raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "bool 类型设置项不允许携带 options 字段",
+                    ));
+                }
+                let default = match raw.default {
+                    None => false,
+                    Some(serde_json::Value::Bool(b)) => b,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "bool 类型设置项的 default 须为布尔值",
+                        ));
+                    }
+                };
+                SettingKind::Bool { default }
+            }
+            "enum" => {
+                let options = raw
+                    .options
+                    .ok_or_else(|| serde::de::Error::missing_field("options"))?;
+                let default = match raw.default {
+                    Some(serde_json::Value::String(s)) => s,
+                    None => return Err(serde::de::Error::missing_field("default")),
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "enum 类型设置项的 default 须为字符串",
+                        ));
+                    }
+                };
+                SettingKind::Enum { options, default }
+            }
+            "choice" => {
+                if raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "choice 类型设置项不允许携带静态 options 字段",
+                    ));
+                }
+                let default = match raw.default {
+                    None => String::new(),
+                    Some(serde_json::Value::String(s)) => s,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "choice 类型设置项的 default 须为字符串",
+                        ));
+                    }
+                };
+                SettingKind::Choice { default }
+            }
+            other => {
+                return Err(serde::de::Error::unknown_variant(
+                    other,
+                    &["string", "secret", "bool", "enum", "choice"],
+                ));
+            }
+        };
+        Ok(SettingDef {
+            key: raw.key,
+            title: raw.title,
+            title_i18n: raw.title_i18n,
+            kind,
+        })
+    }
 }
 
 /// 设置项的值类型与默认值。

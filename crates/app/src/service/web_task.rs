@@ -363,6 +363,11 @@ impl Shared {
             leftovers,
         } = exec;
         let current_task = self.task(task.id).unwrap_or_else(|_| task.clone());
+        // 若此前该任务因取消逾 10s 将常驻槽置入排干态，须等待旧进程上该任务的残余阻塞 I/O 落定后再访问暂存与核验目录
+        tokio::select! {
+            () = cancel.cancelled() => return Err(Stop::Paused),
+            () = runner.wait_task_settled(current_task.id.0) => {}
+        }
         let spec = current_task.spec.web().expect("只为网页视频任务开始");
         let work_dir = current_task
             .work_dir
@@ -700,18 +705,21 @@ impl Shared {
                 tokio::fs::create_dir_all(base.verified_dir)
                     .await
                     .map_err(|err| Stop::disk(base.verified_dir, &err))?;
-                if tokio::fs::rename(&staging_file, &verified_file)
-                    .await
-                    .is_ok()
+                match promote_and_verify_staged_track(
+                    &staging_file,
+                    &verified_file,
+                    lane.key.size,
+                    runner.is_multiplex(),
+                )
+                .await
                 {
-                    match verify_track_file(&verified_file, lane.key.size).await {
-                        Ok(bytes) => {
-                            have.push(Some((verified_file, bytes)));
-                            continue;
-                        }
-                        Err(_) => {
-                            let _ = tokio::fs::remove_file(&verified_file).await;
-                        }
+                    Ok(bytes) => {
+                        have.push(Some((verified_file, bytes)));
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&staging_file).await;
+                        let _ = tokio::fs::remove_file(&verified_file).await;
                     }
                 }
             }
@@ -844,6 +852,7 @@ impl Shared {
                     let _guard = self.speed.enter_multiplex_plugin(
                         ctx.id,
                         ctx.spec.plugin.clone(),
+                        ctx.runner.business_slot_key_for(ctx.account_id),
                         current_limit,
                     );
                     if let Some((_, ref snapshot)) = self
@@ -922,25 +931,19 @@ impl Shared {
                     self.map_web_plugin_error(ctx.spec, ctx.account_id, error)
                 })?;
 
-                // 先同卷原子移入不在任何子进程沙盒白名单内的宿主私有 verified/，阻断常驻进程 TOCTOU 替换窗口
+                // 先同卷移出子进程沙盒白名单至宿主私有 verified/，并在同一已打开句柄上校验普通文件、nlink == 1 与大小；
+                // 常驻 multiplex 子进程跨请求存活，通过已打开干净句柄流式写出全新宿主私有 inode，彻底切断子进程未关闭可写 fd/mmap。
                 tokio::fs::create_dir_all(ctx.verified_dir)
                     .await
                     .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
-                tokio::fs::rename(&staging_file, &verified_file)
-                    .await
-                    .map_err(|err| {
-                        Stop::failed(
-                            FailureKind::Integrity,
-                            format!("插件未写出成品文件 {}：{err}", staging_file.display()),
-                        )
-                    })?;
-                let verified_size = match verify_track_file(&verified_file, lane.key.size).await {
-                    Ok(sz) => sz,
-                    Err(reason) => {
-                        let _ = tokio::fs::remove_file(&verified_file).await;
-                        return Err(Stop::failed(FailureKind::Integrity, reason));
-                    }
-                };
+                let verified_size = promote_and_verify_staged_track(
+                    &staging_file,
+                    &verified_file,
+                    lane.key.size,
+                    ctx.runner.is_multiplex(),
+                )
+                .await
+                .map_err(|reason| Stop::failed(FailureKind::Integrity, reason))?;
                 let _ = tokio::fs::remove_dir(&staging_dir).await;
                 let read = *lock(&read);
                 let net_read = read.map_or(0, |(start, now)| now.saturating_sub(start));
@@ -1322,6 +1325,99 @@ impl Shared {
                 cause: Box::new(cause),
             })
     }
+}
+
+/// 将插件写出的 `staging_file` 原子移入宿主私有 `verified/` 目录并执行同句柄防逃逸与大小核验。
+/// 当 `detach_open_fds` 为真（常驻 `multiplex` 模式）时，直接从该已核验句柄流式写出到全新宿主私有 inode `verified_file`
+/// 并删除原 inode，防止存活的常驻子进程利用未关闭的可写文件描述符或 `mmap` 在核验后篡改合并输入或用户最终输出文件。
+async fn promote_and_verify_staged_track(
+    staging_file: &Path,
+    verified_file: &Path,
+    expected_size: Option<u64>,
+    detach_open_fds: bool,
+) -> Result<u64, String> {
+    let parent = verified_file
+        .parent()
+        .ok_or_else(|| format!("核验路径缺少父目录：{}", verified_file.display()))?;
+    let name = verified_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("核验文件名无效：{}", verified_file.display()))?;
+    let incoming = parent.join(format!(".incoming-{name}"));
+    let _ = tokio::fs::remove_file(&incoming).await;
+    tokio::fs::rename(staging_file, &incoming)
+        .await
+        .map_err(|err| format!("插件未写出成品文件 {}：{err}", staging_file.display()))?;
+
+    let incoming_c = incoming.clone();
+    let verified_c = verified_file.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        use std::io::{Read as _, Write as _};
+
+        let result = (|| -> Result<u64, String> {
+            let (mut src_file, actual_size) = solen_plugin::open_verified_regular_file(&incoming_c)
+                .map_err(|err| format!("下载核验未通过（{}）：{err}", verified_c.display()))?;
+            if let Some(expected) = expected_size
+                && actual_size != expected
+            {
+                return Err(format!(
+                    "下载文件字节长度不符（{}：实际 {actual_size} 字节，预期 {expected} 字节）",
+                    verified_c.display()
+                ));
+            }
+            if !detach_open_fds {
+                drop(src_file);
+                std::fs::rename(&incoming_c, &verified_c).map_err(|err| {
+                    format!("移入核验成品 {} 失败：{err}", verified_c.display())
+                })?;
+                return Ok(actual_size);
+            }
+
+            let _ = std::fs::remove_file(&verified_c);
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&verified_c)
+                .map_err(|err| format!("创建宿主隔离成品 {} 失败：{err}", verified_c.display()))?;
+            let mut copied = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = src_file
+                    .read(&mut buf)
+                    .map_err(|err| format!("读取暂存成品失败：{err}"))?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])
+                    .map_err(|err| format!("写入宿主隔离成品失败：{err}"))?;
+                copied = copied.saturating_add(n as u64);
+                if copied > actual_size {
+                    return Err(format!(
+                        "下载文件在核验期间被并发改写（超出 {actual_size} 字节）"
+                    ));
+                }
+            }
+            if copied != actual_size {
+                return Err(format!(
+                    "下载文件在核验期间被并发截断（实际复制 {copied} 字节，预期 {actual_size} 字节）"
+                ));
+            }
+            dst.sync_all()
+                .map_err(|err| format!("刷新宿主隔离成品失败：{err}"))?;
+            drop(dst);
+            drop(src_file);
+            let _ = std::fs::remove_file(&incoming_c);
+            Ok(actual_size)
+        })();
+
+        if result.is_err() {
+            let _ = std::fs::remove_file(&incoming_c);
+            let _ = std::fs::remove_file(&verified_c);
+        }
+        result
+    })
+    .await
+    .expect("核验与隔离复制阻塞任务不会 panic")
 }
 
 /// 在同一已打开文件句柄上校验 `verified/task-<id>/<name>` 为非符号链接普通文件、`nlink == 1` 且与 `expected_size`（若有）精确相等。

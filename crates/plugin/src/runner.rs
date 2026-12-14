@@ -191,6 +191,7 @@ pub(crate) fn killer(pid: u32) -> std::process::Command {
 struct RunnerControlState {
     proxy: String,
     process_speed_limit: Option<u64>,
+    slot_speed_limits: BTreeMap<SlotKey, Option<u64>>,
     task_limits: BTreeMap<i64, Option<u64>>,
 }
 
@@ -236,6 +237,7 @@ impl Runner {
         let control_state = RunnerControlState {
             proxy: config.initial_proxy.clone(),
             process_speed_limit: config.initial_speed_limit,
+            slot_speed_limits: BTreeMap::new(),
             task_limits: BTreeMap::new(),
         };
         Runner {
@@ -284,6 +286,11 @@ impl Runner {
         self.config.plugin.manifest.isolation()
     }
 
+    /// 返回指定业务请求（带可选 `account_id`）所属的常驻进程槽位键。
+    pub fn business_slot_key_for(&self, account_id: Option<&str>) -> SlotKey {
+        self.business_slot_key(account_id)
+    }
+
     /// 计算 `multiplex` 下载在所属槽沙盒缓存目录下的每任务专属暂存目录 `<proc_cache_dir>/staging/task-<task_id>`。
     pub fn slot_staging_task_dir(&self, account_id: Option<&str>, task_id: i64) -> PathBuf {
         let scope = self.session_scope();
@@ -322,6 +329,7 @@ impl Runner {
             }
             if let Some(limit) = process_speed_limit {
                 st.process_speed_limit = limit;
+                st.slot_speed_limits.clear();
             }
             if let Some(tasks) = task_limits {
                 st.task_limits = tasks.clone();
@@ -346,6 +354,34 @@ impl Runner {
         while join_set.join_next().await.is_some() {}
     }
 
+    /// 按单常驻子进程槽位精细更新并推送进程级速率配额（避免多账号并发时总配额被重复放大 `N` 倍）。
+    pub async fn update_slot_speed_limits(
+        &self,
+        slot_limits: &BTreeMap<SlotKey, Option<u64>>,
+        default_process_limit: Option<u64>,
+    ) {
+        {
+            let mut st = self.control_state.lock().expect("control_state 锁不会中毒");
+            st.process_speed_limit = default_process_limit;
+            st.slot_speed_limits = slot_limits.clone();
+        }
+        if !self.is_multiplex() {
+            return;
+        }
+        let procs = self.active_tracked_multiplex();
+        let mut join_set = tokio::task::JoinSet::new();
+        for proc in procs {
+            let limit = slot_limits
+                .get(proc.slot_key())
+                .copied()
+                .unwrap_or(default_process_limit);
+            join_set.spawn(async move {
+                let _ = proc.push_control(None, Some(limit), None).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+    }
+
     /// 关停指定账号的常驻多路复用子进程并等待跨代际槽锁彻底释放（供退登与同号重登目录替换前调用）。
     pub async fn shutdown_account_slot(&self, account_id: &str) {
         let key = SlotKey::Account(account_dir_key(account_id));
@@ -354,6 +390,34 @@ impl Runner {
             proc.shutdown_now().await;
         }
         let _guard = self.config.slot_gates.evict_and_lock(self.id(), key).await;
+    }
+
+    /// 在不废止当前运行器的前提下，优雅回收无状态空闲进程池中的子进程（供无状态插件 `logout` 后清理残留进程）。
+    pub async fn drain_idle_stateless(&self) {
+        self.drain_idle_pools().await;
+    }
+
+    /// 在不废止当前运行器的前提下，若 `scope: "plugin"` 共享常驻进程当前已无活跃会话与在途请求则将其优雅关停。
+    pub async fn shutdown_plugin_shared_if_idle(&self) {
+        let maybe_idle = {
+            let mut slots = self.multiplex_slots.lock().await;
+            let is_idle = slots
+                .get(&SlotKey::PluginShared)
+                .is_some_and(|p| p.is_idle_now());
+            if is_idle {
+                slots.remove(&SlotKey::PluginShared)
+            } else {
+                None
+            }
+        };
+        if let Some(proc) = maybe_idle {
+            proc.shutdown_now().await;
+            let _guard = self
+                .config
+                .slot_gates
+                .evict_and_lock(self.id(), SlotKey::PluginShared)
+                .await;
+        }
     }
 
     /// 等待所有在跑和排队的 `resolve` 请求与活跃的 HLS 回调会话完成后关闭名额（后续调用返回 [`PluginError::Replacing`]）。
@@ -1392,7 +1456,12 @@ impl Runner {
     ) -> Result<(Arc<MultiplexProc>, HelloAck), PluginError> {
         let (initial_proxy, initial_speed_limit) = {
             let st = self.control_state.lock().expect("control_state 锁不会中毒");
-            (st.proxy.clone(), st.process_speed_limit)
+            let limit = st
+                .slot_speed_limits
+                .get(&slot_key)
+                .copied()
+                .unwrap_or(st.process_speed_limit);
+            (st.proxy.clone(), limit)
         };
         let spec = MultiplexSpawnSpec {
             plugin: self.config.plugin.clone(),

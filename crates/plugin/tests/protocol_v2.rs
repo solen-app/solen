@@ -1082,3 +1082,113 @@ fn home_sweep_runtime_state_recovers_bak_and_cleans_orphans_and_ui_edge_contract
     bad_bool.insert("flag".to_owned(), serde_json::json!("not_bool"));
     assert!(view.prepare_submission("go", &bad_bool).is_err());
 }
+
+#[test]
+fn manifest_settings_reject_unknown_fields_and_drain_idle_stateless_keeps_runner_live() {
+    let dir = test_dir("settings-strict-and-drain");
+
+    // 1. settings[] 严禁静默忽略未知字段或 secret 携带 default
+    for (name, bad_setting) in [
+        (
+            "unknown-key",
+            serde_json::json!({
+                "key": "k",
+                "title": "标题",
+                "type": "text",
+                "defualt": "typo"
+            }),
+        ),
+        (
+            "secret-with-default",
+            serde_json::json!({
+                "key": "sec",
+                "title": "密钥",
+                "type": "secret",
+                "default": "forbidden"
+            }),
+        ),
+    ] {
+        let pdir = dir.join(name);
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("main.py"), "pass\n").unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            serde_json::json!({
+                "protocol": 2,
+                "min_solen_version": "0.7.0",
+                "id": "bad-settings",
+                "name": "严格设置项校验",
+                "version": "1.0.0",
+                "entry": "main.py",
+                "ops": ["resolve"],
+                "runtimes": ["python"],
+                "claims": [{ "hosts": ["badset.test"] }],
+                "settings": [bad_setting]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            LoadedPlugin::load(&pdir).is_err(),
+            "{name} 应当被清单严格校验拒绝"
+        );
+    }
+
+    // 2. stateless Runner 调用 drain_idle_stateless 后不得标记 retired，后续请求继续正常处理
+    let pdir = dir.join("stateless-live");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "stateless-live",
+            "name": "无状态排空存活",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["sllive.test"] }],
+            "session": { "mode": "stateless" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("main.py"),
+        r#"from __future__ import annotations
+from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    return {"redirect": {"url": str(req["url"]), "headers": {}}}
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {}
+
+if __name__ == "__main__":
+    plugin.run()
+"#,
+    )
+    .unwrap();
+    let rt = Runtime::new().unwrap();
+    let cancel = CancellationToken::new();
+    let runner = make_arc_runner(
+        &pdir,
+        &dir.join("work"),
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(10),
+    );
+    let req = ResolveRequest::new(Url::parse("https://sllive.test/1").unwrap());
+    assert!(rt.block_on(runner.resolve(&req, None, &cancel)).is_ok());
+    rt.block_on(runner.drain_idle_stateless());
+    assert!(
+        rt.block_on(runner.resolve(&req, None, &cancel)).is_ok(),
+        "drain_idle_stateless 后在线 Runner 必须继续可用"
+    );
+    rt.block_on(runner.stop_workers());
+}
