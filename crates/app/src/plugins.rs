@@ -457,7 +457,12 @@ pub enum PluginFlowPhase {
         inline_error: Option<String>,
     },
     /// 会话因网络、插件报错、协议违例或请求超时中止。
-    Failed { message: String, timed_out: bool },
+    Failed {
+        message: String,
+        timed_out: bool,
+        /// 为 true 时表示插件报 `account_required`（登录态缺失或中途过期），界面主按钮直接提供「去登录」。
+        account_required: bool,
+    },
     /// `login` 成功完成：返回账号非敏感元数据及本次自动匹配恢复的任务数。
     LoginDone {
         account: AccountMeta,

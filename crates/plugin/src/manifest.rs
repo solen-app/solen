@@ -332,6 +332,9 @@ pub struct UiEntry {
     pub label: String,
     #[serde(default, skip_serializing_if = "Translations::is_empty")]
     pub label_i18n: Translations,
+    /// 为 true 时该入口需要已登录的有效账号；宿主未登录时直接置灰并跳过匿名拉起。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_account: bool,
 }
 
 /// 清单中的 `ui` 声明（仅 `protocol >= 2` 可用）。
@@ -974,6 +977,15 @@ impl Manifest {
         if browse_entry_count > 0 && !has_browse {
             return Err(ManifestError::new(
                 "ui.entries 包含 browse 入口时，ops 必须声明 browse",
+            ));
+        }
+        let any_entry_requires_account = self
+            .ui
+            .as_ref()
+            .is_some_and(|ui| ui.entries.iter().any(|e| e.requires_account));
+        if any_entry_requires_account && !has_login {
+            return Err(ManifestError::new(
+                "ui.entries 声明 requires_account 时，ops 必须包含 login",
             ));
         }
         if has_logout && !has_login {
@@ -1809,15 +1821,31 @@ mod tests {
             "protocol": 2, "id": "gh", "min_solen_version": "0.7.0",
             "name": "GH", "version": "1.0.0", "entry": "main.py",
             "ops": ["resolve", "login", "logout", "browse"],
-            "ui": { "version": 1, "entries": [{ "key": "releases", "op": "browse", "label": "浏览发行版" }] },
+            "ui": { "version": 1, "entries": [
+                { "key": "releases", "op": "browse", "label": "浏览发行版" },
+                { "key": "starred", "op": "browse", "label": "已星标仓库", "requires_account": true }
+            ] },
             "session": { "mode": "multiplex", "scope": "plugin" }
         }"#;
         let parsed_v2 = Manifest::parse_json(plugin_scope_login_with_logout).unwrap();
         assert!(!parsed_v2.is_legacy_compatible());
+        let entries = &parsed_v2.ui.as_ref().unwrap().entries;
+        assert!(!entries[0].requires_account);
+        assert!(entries[1].requires_account);
         assert_eq!(
             parsed_v2.effective_session(),
             (SessionMode::Multiplex, Some(SessionScope::Plugin))
         );
+
+        let requires_account_without_login = r#"{
+            "protocol": 2, "id": "gh", "min_solen_version": "0.7.0",
+            "name": "GH", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "browse"],
+            "ui": { "version": 1, "entries": [
+                { "key": "starred", "op": "browse", "label": "已星标仓库", "requires_account": true }
+            ] }
+        }"#;
+        assert!(Manifest::parse_json(requires_account_without_login).is_err());
 
         let proto2_no_min = r#"{
             "protocol": 2, "id": "p2", "name": "协议2", "version": "1.0.0",

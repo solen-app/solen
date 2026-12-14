@@ -1586,6 +1586,7 @@ if __name__ == "__main__":
                     if st["kind"] == "ready" {
                         assert_eq!(listed["plugins"][0]["protocol"], 2);
                         assert_eq!(listed["plugins"][0]["uiEntries"][0]["key"], "releases");
+                        assert_eq!(listed["plugins"][0]["uiEntries"][0]["requires_account"], false);
                         assert_eq!(listed["plugins"][0]["accounts"], json!([]));
                         break;
                     }
