@@ -242,31 +242,34 @@ fn clean_components(path: &Path) -> Vec<String> {
         .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned));
     let effective = trimmed.as_deref().map(Path::new).unwrap_or(path);
     let mut out: Vec<String> = Vec::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
     for comp in effective.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if out
-                    .last()
-                    .is_some_and(|last| last != "/" && !is_root_prefix(last))
-                {
+                if normal_depth > 0 {
                     out.pop();
-                } else if out.is_empty() {
+                    normal_depth -= 1;
+                } else if !has_root {
                     out.push("..".to_owned());
                 }
             }
-            Component::RootDir => out.push("/".to_owned()),
-            Component::Prefix(prefix) => {
-                out.push(prefix.as_os_str().to_string_lossy().into_owned())
+            Component::RootDir => {
+                has_root = true;
+                out.push("/".to_owned());
             }
-            Component::Normal(seg) => out.push(seg.to_string_lossy().into_owned()),
+            Component::Prefix(prefix) => {
+                has_root = true;
+                out.push(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::Normal(seg) => {
+                out.push(seg.to_string_lossy().into_owned());
+                normal_depth += 1;
+            }
         }
     }
     out
-}
-
-fn is_root_prefix(seg: &str) -> bool {
-    seg.ends_with(':') || seg.starts_with(r"\\")
 }
 
 pub(crate) fn components_equal(a: &str, b: &str) -> bool {
@@ -1414,6 +1417,15 @@ mod tests {
         assert_eq!(
             redact_url_with_home(&file_url, Some(home)),
             "file://~/Downloads/a.torrent"
+        );
+        // 相对路径连续 `..` 不会相互抵消而误命中前缀，Unix 含冒号目录名可被 `..` 正常弹出
+        assert!(
+            strip_prefix_platform(Path::new("../../Users/alice/a"), Path::new("Users/alice"))
+                .is_none()
+        );
+        assert_eq!(
+            strip_prefix_platform(Path::new("/tmp/a:/../data/file"), Path::new("/tmp/data")),
+            Some(PathBuf::from("file"))
         );
     }
 }

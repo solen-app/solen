@@ -279,23 +279,66 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// 沿最长已存在的祖先目录解析符号链接后拼回剩余尾段，防止目标文件尚不存在时通过符号链接祖先目录绕过排除检查。
+/// 按 POSIX / 操作系统语义逐组件从左到右解析符号链接并拼回尚未存在的尾段。
+///
+/// 绝不在解析符号链接前对原始路径做词法 `..` 折叠，从而封堵 `<symlink>/../<new_file>`
+/// （先词法消去 `link/..` 绕过检查，实际写入时由内核先解引用 `link` 再回到受保护父目录）的经典绕过。
 fn resolve_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let lexical = normalize_lexical(path);
-    let mut cur: &Path = &lexical;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut full = canon;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
+    let mut cur = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    let mut resolved_any = false;
+
+    let sync_depth = |p: &Path| -> (bool, usize) {
+        let mut root = false;
+        let mut depth = 0usize;
+        for c in p.components() {
+            match c {
+                Component::Prefix(_) | Component::RootDir => root = true,
+                Component::Normal(_) => depth += 1,
+                Component::CurDir | Component::ParentDir => {}
             }
-            return Some(normalize_lexical(&full));
         }
-        let name = cur.file_name()?;
-        tail.push(name.to_os_string());
-        cur = cur.parent()?;
+        (root, depth)
+    };
+
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp);
+                has_root = true;
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                normal_depth += 1;
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    (has_root, normal_depth) = sync_depth(&canon);
+                    cur = canon;
+                    resolved_any = true;
+                }
+            }
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&cur) {
+                    (has_root, normal_depth) = sync_depth(&canon);
+                    cur = canon;
+                    resolved_any = true;
+                }
+                if normal_depth > 0 {
+                    cur.pop();
+                    normal_depth -= 1;
+                    if let Ok(canon) = fs::canonicalize(&cur) {
+                        (has_root, normal_depth) = sync_depth(&canon);
+                        cur = canon;
+                        resolved_any = true;
+                    }
+                } else if !has_root {
+                    cur.push(comp);
+                }
+            }
+        }
     }
+    resolved_any.then_some(cur)
 }
 
 /// 执行诊断包生成并原子写入 `dest`（`.zip` 归档）。
@@ -307,6 +350,15 @@ pub(crate) fn write_bundle(
     if !dest.is_absolute() {
         return Err(Error::InvalidInput(format!(
             "诊断包路径应为绝对路径：{}",
+            dest.display()
+        )));
+    }
+    if dest
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(Error::InvalidInput(format!(
+            "诊断包路径不能包含上级目录引用（..）：{}",
             dest.display()
         )));
     }
@@ -1341,7 +1393,7 @@ mod tests {
             &plugins_root,
         ));
 
-        // 符号链接祖先目录 + 目标文件尚不存在
+        // 符号链接祖先目录 + 目标文件尚不存在，以及 `<symlink>/../<new_file>` 经典绕过
         #[cfg(unix)]
         {
             let tmp = std::env::temp_dir()
@@ -1349,12 +1401,19 @@ mod tests {
             let _ = fs::remove_dir_all(&tmp);
             let real_data = tmp.join("data");
             let real_plugins = real_data.join("plugins");
-            let excluded_dir = real_plugins.join("installed/tg/data");
-            fs::create_dir_all(&excluded_dir).unwrap();
-            let alias = tmp.join("innocent-dir");
-            std::os::unix::fs::symlink(&excluded_dir, &alias).unwrap();
+            let excluded_child = real_plugins.join("installed/tg/data/accounts");
+            fs::create_dir_all(&excluded_child).unwrap();
+            let safe_dir = tmp.join("safe");
+            fs::create_dir_all(&safe_dir).unwrap();
+            let alias = safe_dir.join("link");
+            std::os::unix::fs::symlink(&excluded_child, &alias).unwrap();
             assert!(is_excluded_path(
                 &alias.join("nonexistent-out.zip"),
+                Some(&real_data),
+                &real_plugins,
+            ));
+            assert!(is_excluded_path(
+                &alias.join("../nonexistent-out.zip"),
                 Some(&real_data),
                 &real_plugins,
             ));

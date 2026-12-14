@@ -2,7 +2,7 @@
 
 #![no_main]
 
-const METHODS: [&str; 21] = [
+const METHODS: [&str; 22] = [
     "auth",
     "tasks.paste",
     "tasks.choose",
@@ -23,6 +23,7 @@ const METHODS: [&str; 21] = [
     "batches.setPreferences",
     "batches.setChecked",
     "batches.setItemOverride",
+    "batches.act",
     "diagnostics.export",
 ];
 
