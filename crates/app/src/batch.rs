@@ -957,20 +957,50 @@ fn name_and_exact_size_key(
 
 type UrlModeKey = (String, Vec<(String, String)>, bool);
 
+type ScopedTask = (TaskId, Option<String>);
+type ScopedContentTask = (TaskId, bool, Option<String>);
+
 /// 从现有列表任务提取其参与去重匹配的身份摘要。
 struct ExistingTaskIndex {
-    /// `ContentIdentity` -> `(TaskId, is_torrent_locked)`
-    by_content: HashMap<ContentIdentity, (TaskId, bool)>,
+    /// `ContentIdentity` -> `Vec<(TaskId, is_torrent_locked, plugin_account)>`
+    by_content: HashMap<ContentIdentity, Vec<ScopedContentTask>>,
     /// 原始 BT `info_hash` -> `(TaskId, is_torrent_locked)`
     by_torrent: HashMap<String, (TaskId, bool)>,
-    /// `(extractor, video_id, audio_only)` -> `TaskId`（覆盖列表里已定下的网页视频，未指定特定格式覆盖时匹配同类视频/音频轨）
-    by_media_mode: HashMap<(String, String, bool), TaskId>,
-    /// `RequestIdentity` -> `TaskId`
-    by_request: HashMap<RequestIdentity, TaskId>,
-    /// 不带具体 `selected_key` 的 URL+请求头+是否仅音频 -> `TaskId`（用于匹配列表里已从 Pending 定下为 File/Hls/Web 的任务）
-    by_url_and_mode: HashMap<UrlModeKey, TaskId>,
+    /// `(extractor, video_id, audio_only)` -> `Vec<(TaskId, plugin_account)>`（覆盖列表里已定下的网页视频，未指定特定格式覆盖时匹配同类视频/音频轨）
+    by_media_mode: HashMap<(String, String, bool), Vec<ScopedTask>>,
+    /// `RequestIdentity` -> `Vec<(TaskId, plugin_account)>`
+    by_request: HashMap<RequestIdentity, Vec<ScopedTask>>,
+    /// 不带具体 `selected_key` 的 URL+请求头+是否仅音频 -> `Vec<(TaskId, plugin_account)>`（用于匹配列表里已从 Pending 定下为 File/Hls/Web 的任务）
+    by_url_and_mode: HashMap<UrlModeKey, Vec<ScopedTask>>,
     /// `(lowercase_filename, exact_bytes)` -> `(TaskId, origin_host)`
     by_name_size: HashMap<(String, u64), (TaskId, String)>,
+}
+
+fn match_account_scoped(
+    candidates: &[(TaskId, Option<String>)],
+    scope: Option<Option<&str>>,
+) -> Option<TaskId> {
+    match scope {
+        None => candidates.first().map(|(tid, _)| *tid),
+        Some(expected) => candidates
+            .iter()
+            .find(|(_, acc)| acc.as_deref() == expected)
+            .map(|(tid, _)| *tid),
+    }
+}
+
+fn match_content_scoped(
+    candidates: &[(TaskId, bool, Option<String>)],
+    raw: &RawContentId,
+    scope: Option<Option<&str>>,
+) -> Option<(TaskId, bool)> {
+    match (raw, scope) {
+        (RawContentId::Media { .. }, Some(expected)) => candidates
+            .iter()
+            .find(|(_, _, acc)| acc.as_deref() == expected)
+            .map(|&(tid, locked, _)| (tid, locked)),
+        _ => candidates.first().map(|&(tid, locked, _)| (tid, locked)),
+    }
 }
 
 impl ExistingTaskIndex {
@@ -978,7 +1008,6 @@ impl ExistingTaskIndex {
         tasks: &[Task],
         discarding: &std::collections::HashSet<TaskId>,
         ephemeral_task_headers: &HashMap<TaskId, Vec<(String, String)>>,
-        batch_plugin_account: Option<&str>,
     ) -> Self {
         let mut idx = Self {
             by_content: HashMap::new(),
@@ -994,6 +1023,7 @@ impl ExistingTaskIndex {
             }
             let origin_key =
                 url_origin_key(task.spec.source_page.as_ref().unwrap_or(&task.spec.url));
+            let task_acc = task.plugin_account.clone();
 
             // 1. BT 哈希索引
             if let Some(torrent) = task.spec.torrent() {
@@ -1006,7 +1036,8 @@ impl ExistingTaskIndex {
                         raw: RawContentId::Torrent { info_hash: hash },
                         track: EffectiveTrack::Whole,
                     })
-                    .or_insert((task.id, true));
+                    .or_default()
+                    .push((task.id, true, None));
             } else if let Some(hash) = task
                 .spec
                 .pending()
@@ -1023,7 +1054,8 @@ impl ExistingTaskIndex {
                         raw: RawContentId::Torrent { info_hash: hash },
                         track: EffectiveTrack::Whole,
                     })
-                    .or_insert((task.id, locked));
+                    .or_default()
+                    .push((task.id, locked, None));
             }
 
             // 2. 轨道模式判断
@@ -1039,7 +1071,8 @@ impl ExistingTaskIndex {
             {
                 idx.by_media_mode
                     .entry((web.extractor.clone(), web.video_id.clone(), is_audio_only))
-                    .or_insert(task.id);
+                    .or_default()
+                    .push((task.id, task_acc.clone()));
                 let selected_key = web.video.as_ref().map(|k| k.id.clone());
                 let track = if is_audio_only {
                     EffectiveTrack::AudioOnly
@@ -1057,7 +1090,8 @@ impl ExistingTaskIndex {
                         },
                         track,
                     })
-                    .or_insert((task.id, false));
+                    .or_default()
+                    .push((task.id, false, task_acc.clone()));
             }
 
             // 4. 直链文件同源强 ETag 与同名同大小（优先按颁发响应头的实际落地源 etag_origin 对齐跨源 302 跳转）
@@ -1079,7 +1113,8 @@ impl ExistingTaskIndex {
                             raw: raw_etag,
                             track: EffectiveTrack::Whole,
                         })
-                        .or_insert((task.id, false));
+                        .or_default()
+                        .push((task.id, false, None));
                 }
                 let exact_bytes = task
                     .result
@@ -1105,15 +1140,6 @@ impl ExistingTaskIndex {
             }
 
             // 5. 请求 URL（含 `source_page`）与请求头身份
-            // 当预览批次绑定了特定插件账号时，跳过其他已绑定不同账号的列表任务，避免不同账号的同 URL 资源互相误判为「列表已有」
-            let different_bound_account = batch_plugin_account.is_some_and(|batch_acc| {
-                task.plugin_account
-                    .as_deref()
-                    .is_some_and(|task_acc| task_acc != batch_acc)
-            });
-            if different_bound_account {
-                continue;
-            }
             let task_track = match &task.spec.kind {
                 Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => EffectiveTrack::Whole,
                 Kind::Hls(_) | Kind::Web(_) | Kind::Pending(_) if is_audio_only => {
@@ -1153,9 +1179,13 @@ impl ExistingTaskIndex {
                             req_whole.headers.clone(),
                             is_audio_only,
                         ))
-                        .or_insert(task.id);
+                        .or_default()
+                        .push((task.id, task_acc.clone()));
                 }
-                idx.by_request.entry(req_whole).or_insert(task.id);
+                idx.by_request
+                    .entry(req_whole)
+                    .or_default()
+                    .push((task.id, task_acc.clone()));
             }
         }
         idx
@@ -1182,33 +1212,34 @@ pub fn reconcile_preview_batch(
 ) -> Vec<BatchItemId> {
     let empty_items = HashMap::new();
     let empty_tasks = HashMap::new();
-    reconcile_preview_batch_with_ephemeral(batch, tasks, discarding, &empty_items, &empty_tasks)
-        .removed_ids
+    let empty_scopes = HashMap::new();
+    reconcile_preview_batch_with_ephemeral(
+        batch,
+        tasks,
+        discarding,
+        &empty_items,
+        &empty_tasks,
+        &empty_scopes,
+    )
+    .removed_ids
 }
 
-/// 带仅内存私密敏感头上下文的预览批次去重重算：
-/// 敏感头仅在内存用于区分不同登录凭据的 `RequestIdentity`，绝不写回 `BatchItem.headers`；
-/// 返回的 `merged_into` 供调用方将后序被合并条目的内存敏感头迁移给代表条目后再清理。
+/// 带仅内存私密敏感头与条目级插件账号作用域的预览批次去重重算：
+/// - 敏感头仅在内存用于区分不同登录凭据的 `RequestIdentity`，绝不写回 `BatchItem.headers`；
+/// - `item_account_scopes` 仅收录归来源插件认领的条目及其预期账号（`Some(acc)` 或 `None` 匿名），外链与非插件条目不入表，避免误跳过其他插件的「列表已有」任务，同时保证同插件不同账号（含匿名 vs 绑定）与探测前后媒体去重严格对称；
+/// - 返回的 `merged_into` 供调用方将后序被合并条目的内存敏感头迁移给代表条目后再清理。
 pub fn reconcile_preview_batch_with_ephemeral(
     batch: &mut Batch,
     tasks: &[Task],
     discarding: &std::collections::HashSet<TaskId>,
     ephemeral_item_headers: &HashMap<BatchItemId, Vec<(String, String)>>,
     ephemeral_task_headers: &HashMap<TaskId, Vec<(String, String)>>,
+    item_account_scopes: &HashMap<BatchItemId, Option<String>>,
 ) -> ReconcileOutcome {
     if batch.phase != BatchPhase::Previewing {
         return ReconcileOutcome::default();
     }
-    let batch_plugin_account = match &batch.source {
-        BatchSource::Plugin { account_id, .. } => account_id.as_deref(),
-        _ => None,
-    };
-    let existing = ExistingTaskIndex::build(
-        tasks,
-        discarding,
-        ephemeral_task_headers,
-        batch_plugin_account,
-    );
+    let existing = ExistingTaskIndex::build(tasks, discarding, ephemeral_task_headers);
 
     let mut kept: Vec<BatchItem> = Vec::with_capacity(batch.items.len());
     let mut removed_ids: Vec<BatchItemId> = Vec::new();
@@ -1367,11 +1398,14 @@ pub fn reconcile_preview_batch_with_ephemeral(
             request_identity(url, &effective, track.clone())
         });
 
-        // 1. 检查是否已在列表中
+        // 1. 检查是否已在列表中（同插件条目按条目级认证作用域精确匹配，外链不限定账号以免漏判其他插件已有任务）
+        let account_scope = item_account_scopes.get(&item.id).map(|opt| opt.as_deref());
         let effective_cap = item.overrides.effective_max_height(&batch.preferences);
         let mut found_existing: Option<(TaskId, bool)> = None;
         if let Some(cid) = &c_id {
-            if let Some(&hit) = existing.by_content.get(cid) {
+            if let Some(candidates) = existing.by_content.get(cid)
+                && let Some(hit) = match_content_scoped(candidates, &cid.raw, account_scope)
+            {
                 found_existing = Some(hit);
             } else if let RawContentId::Media {
                 extractor,
@@ -1379,11 +1413,12 @@ pub fn reconcile_preview_batch_with_ephemeral(
             } = &cid.raw
                 && (is_audio_only
                     || (item.meta.selected_video_key.is_none() && effective_cap.is_none()))
-                && let Some(&tid) = existing.by_media_mode.get(&(
+                && let Some(candidates) = existing.by_media_mode.get(&(
                     extractor.clone(),
                     video_id.clone(),
                     is_audio_only,
                 ))
+                && let Some(tid) = match_account_scoped(candidates, account_scope)
             {
                 found_existing = Some((tid, false));
             }
@@ -1398,15 +1433,18 @@ pub fn reconcile_preview_batch_with_ephemeral(
         if found_existing.is_none()
             && let Some(rid) = &r_id
         {
-            if let Some(&tid) = existing.by_request.get(rid) {
+            if let Some(candidates) = existing.by_request.get(rid)
+                && let Some(tid) = match_account_scoped(candidates, account_scope)
+            {
                 found_existing = Some((tid, false));
             } else if (is_audio_only
                 || (item.meta.selected_video_key.is_none() && effective_cap.is_none()))
-                && let Some(&tid) = existing.by_url_and_mode.get(&(
+                && let Some(candidates) = existing.by_url_and_mode.get(&(
                     rid.url_key.clone(),
                     rid.headers.clone(),
                     is_audio_only,
                 ))
+                && let Some(tid) = match_account_scoped(candidates, account_scope)
             {
                 found_existing = Some((tid, false));
             }
@@ -2043,12 +2081,20 @@ mod tests {
             started_at: None,
             items: vec![first, dup],
         };
-        let removed = reconcile_preview_batch(
+        let empty_eph_items = HashMap::new();
+        let empty_eph_tasks = HashMap::new();
+        let mut scopes_acc2: HashMap<BatchItemId, Option<String>> = HashMap::new();
+        scopes_acc2.insert(BatchItemId(1), Some("acc-2".to_owned()));
+        scopes_acc2.insert(BatchItemId(2), Some("acc-2".to_owned()));
+        let outcome = reconcile_preview_batch_with_ephemeral(
             &mut batch_other_acc,
             std::slice::from_ref(&existing_acc1),
             &HashSet::new(),
+            &empty_eph_items,
+            &empty_eph_tasks,
+            &scopes_acc2,
         );
-        assert_eq!(removed, vec![BatchItemId(2)]);
+        assert_eq!(outcome.removed_ids, vec![BatchItemId(2)]);
         assert_eq!(batch_other_acc.items.len(), 1);
         assert_eq!(batch_other_acc.items[0].merged_lines.len(), 2);
         assert_eq!(batch_other_acc.items[0].meta.size, Some(4096));
@@ -2061,13 +2107,37 @@ mod tests {
         );
         assert!(batch_other_acc.items[0].checked);
 
+        // 匿名作用域 (None) 相对已绑定 acc-1 任务亦不误判为列表已有（对称性）
+        let scopes_anon = HashMap::from([(BatchItemId(1), None)]);
+        reconcile_preview_batch_with_ephemeral(
+            &mut batch_other_acc,
+            std::slice::from_ref(&existing_acc1),
+            &HashSet::new(),
+            &empty_eph_items,
+            &empty_eph_tasks,
+            &scopes_anon,
+        );
+        assert_eq!(
+            batch_other_acc.items[0].duplicate,
+            BatchDuplicate::None,
+            "匿名同插件条目不应与已绑定账号任务误判为列表已有"
+        );
+
         // 同一账号 acc-1 则精准命中列表已有并默认取消勾选
+        let scopes_acc1 = HashMap::from([(BatchItemId(1), Some("acc-1".to_owned()))]);
         batch_other_acc.source = BatchSource::Plugin {
             plugin_id: "hub".to_owned(),
             source_name: "Hub".to_owned(),
             account_id: Some("acc-1".to_owned()),
         };
-        reconcile_preview_batch(&mut batch_other_acc, &[existing_acc1], &HashSet::new());
+        reconcile_preview_batch_with_ephemeral(
+            &mut batch_other_acc,
+            std::slice::from_ref(&existing_acc1),
+            &HashSet::new(),
+            &empty_eph_items,
+            &empty_eph_tasks,
+            &scopes_acc1,
+        );
         assert_eq!(
             batch_other_acc.items[0].duplicate,
             BatchDuplicate::ExistingTask {
@@ -2076,5 +2146,39 @@ mod tests {
             }
         );
         assert!(!batch_other_acc.items[0].checked);
+
+        // 不在作用域表中的外链条目（如归另一插件 B 的 URL）照常命中列表已有任务，不被批次级账号误跳过
+        let mut ext_batch = Batch {
+            id: BatchId(11),
+            title: "插件含外链".to_owned(),
+            source: BatchSource::Plugin {
+                plugin_id: "plugin-a".to_owned(),
+                source_name: "Plugin A".to_owned(),
+                account_id: Some("acc-a".to_owned()),
+            },
+            phase: BatchPhase::Previewing,
+            preferences: batch_other_acc.preferences.clone(),
+            original_count: 1,
+            created_at: 11,
+            started_at: None,
+            items: vec![make_item(9, 0, url.as_str())],
+        };
+        let empty_scopes = HashMap::new();
+        reconcile_preview_batch_with_ephemeral(
+            &mut ext_batch,
+            std::slice::from_ref(&existing_acc1),
+            &HashSet::new(),
+            &empty_eph_items,
+            &empty_eph_tasks,
+            &empty_scopes,
+        );
+        assert_eq!(
+            ext_batch.items[0].duplicate,
+            BatchDuplicate::ExistingTask {
+                task_id: TaskId(31),
+                torrent_locked: false,
+            },
+            "外链条目不得因批次属于其他插件账号而漏判列表已有"
+        );
     }
 }

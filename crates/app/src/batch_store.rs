@@ -681,10 +681,13 @@ pub(crate) fn reconcile_previews_referencing_task(
     Ok(updated)
 }
 
-/// 删除批次记录及条目，并解除所有关联任务的 `batch_id`。不存在时报 [`Error::BatchNotFound`]。
+/// 删除批次记录及条目，并解除所有关联任务的 `batch_id`（同时清零未定稿 `pending` 任务的 `plugin_account` 防孤立绑定）。不存在时报 [`Error::BatchNotFound`]。
 pub(crate) fn delete_batch(tx: &Transaction<'_>, id: BatchId) -> Result<(), Error> {
     tx.execute(
-        "UPDATE task SET batch_id = NULL WHERE batch_id = ?1",
+        "UPDATE task
+         SET batch_id = NULL,
+             plugin_account = CASE WHEN kind = 'pending' THEN NULL ELSE plugin_account END
+         WHERE batch_id = ?1",
         [id.0],
     )?;
     tx.execute("DELETE FROM batch_item WHERE batch_id = ?1", [id.0])?;

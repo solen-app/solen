@@ -2636,6 +2636,10 @@ def handle_browse(_ctx, req):
             return {{"entries": [
                 {{"id": "uninstall-1", "title": "卸载验证视频", "duration": 180.0, "size": 2048, "url": "https://hub.test/v/uninstall-1"}}
             ]}}
+        if mode == "takeover":
+            return {{"entries": [
+                {{"id": "takeover-1", "title": "接管验证视频", "duration": 90.0, "size": 2048, "url": "https://hub.test/v/takeover-1"}}
+            ]}}
         fail("other", f"unknown mode {{mode}}")
     return {{"cancelled": True}}
 
@@ -2647,23 +2651,35 @@ def handle_resolve(ctx, req):
         fail("account_required", "need auth", reason="missing" if not acct else "expired")
     vid = str(req["url"]).rstrip("/").split("/")[-1]
     payload_size = 4096 if vid == "ep1" else 2048
+    formats = [{{
+        "id": "v1080",
+        "url": f"https://hub.test/media/{{vid}}.mp4",
+        "ext": "mp4",
+        "video": "h264",
+        "audio": "aac",
+        "width": 1920,
+        "height": 1080,
+        "size": {{"bytes": payload_size, "exact": True}},
+        "protocol": "https",
+        "download": "plugin"
+    }}]
+    if vid == "single-1":
+        formats.append({{
+            "id": "a128",
+            "url": f"https://hub.test/media/{{vid}}.m4a",
+            "ext": "m4a",
+            "video": "none",
+            "audio": "aac",
+            "size": {{"bytes": 512, "exact": False}},
+            "protocol": "https",
+            "download": "plugin"
+        }})
     return {{"media": {{
         "id": vid,
         "source": "browse-hub",
         "title": f"Hub-{{vid}}",
         "duration": 125.0 if vid == "ep1" else 300.0,
-        "formats": [{{
-            "id": "v1080",
-            "url": f"https://hub.test/media/{{vid}}.mp4",
-            "ext": "mp4",
-            "video": "h264",
-            "audio": "aac",
-            "width": 1920,
-            "height": 1080,
-            "size": {{"bytes": payload_size, "exact": True}},
-            "protocol": "https",
-            "download": "plugin"
-        }}]
+        "formats": formats
     }}}}
 
 @plugin.on("download")
@@ -3125,11 +3141,25 @@ if __name__ == "__main__":
         BatchProbeState::Ready,
         "重登原绑定账号后预览条目应自动重探恢复 Ready"
     );
+    // 验证预览中切换「只要音频」重探时清空旧 1080p exact_size，以新选轨估算体积为准（绝不残留旧精确大小）
+    let mut audio_prefs = recovered_b.preferences.clone();
+    audio_prefs.audio_only = true;
+    service
+        .set_batch_preferences(relogin_batch.id, audio_prefs)
+        .unwrap();
+    let audio_probed = wait_batch_settled(&service, &mut events, relogin_batch.id);
+    assert_eq!(audio_probed.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(
+        audio_probed.items[0].meta.size,
+        Some(512),
+        "切换只要音频后应更新为音频轨估算体积，不得残留原 1080p 精确体积"
+    );
+    assert!(!audio_probed.items[0].meta.exact_size);
     rt.block_on(service.discard_batch(relogin_batch.id))
         .unwrap()
         .unwrap();
 
-    // 场景 D：预览期间插件停用与卸载 -> 刷新不再保持原插件 Ready，确认建批绝不写入已停用/已卸载插件的 account_id
+    // 场景 D：预览期间插件停用 -> 精准标为 PluginMissing（不发未认证直探），重新启用自动恢复 Ready；停用期确认建批不写原插件 account_id
     let disable_outcome = run_browse(&service, "single");
     let disable_batch = service
         .create_batch_from_browse(disable_outcome, &out_dir, false, 4070)
@@ -3142,11 +3172,28 @@ if __name__ == "__main__":
     assert!(
         matches!(
             &after_disable.items[0].probe_state,
-            BatchProbeState::NeedsAttention { .. }
+            BatchProbeState::NeedsAttention {
+                attention: BatchAttention::PluginMissing { plugin_id, .. }
+            } if plugin_id == "browse-hub"
         ),
-        "插件停用后预览条目不应保持原插件 Ready 状态：{:?}",
+        "插件停用后预览条目应精准刷新为 PluginMissing：{:?}",
         after_disable.items[0].probe_state
     );
+    // 重新启用后预览条目自动恢复 Ready
+    service
+        .set_plugin_enabled("browse-hub", true, &BTreeMap::new())
+        .unwrap();
+    let after_reenable = wait_batch_settled(&service, &mut events, disable_batch.id);
+    assert_eq!(
+        after_reenable.items[0].probe_state,
+        BatchProbeState::Ready,
+        "重新启用插件后预览条目应自动恢复 Ready"
+    );
+    // 再次停用后确认建批：绝不写入已停用插件的 account_id
+    service
+        .set_plugin_enabled("browse-hub", false, &BTreeMap::new())
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, disable_batch.id);
     let started_disabled = rt
         .block_on(service.start_batch(disable_batch.id, 4075))
         .unwrap()
@@ -3158,10 +3205,146 @@ if __name__ == "__main__":
         "插件停用后确认建批严禁将原插件 account_id 写入新任务"
     );
 
-    // 重新启用建预览后卸载插件：同样绝不继承已卸载插件的 account_id，也不复活目录
+    // 场景 E：重合主机 site_plugin 切换接管已建 Pending 任务 -> prepare::resolve 必须剥离原插件 account_id 绝不传给接管插件
     service
         .set_plugin_enabled("browse-hub", true, &BTreeMap::new())
         .unwrap();
+    let takeover_dir = dir.join("src-takeover-hub");
+    std::fs::create_dir_all(&takeover_dir).unwrap();
+    std::fs::write(
+        takeover_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "protocol": 2,
+            "id": "takeover-hub",
+            "min_solen_version": "0.7.0",
+            "name": "Takeover Hub",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "download"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["hub.test"] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        takeover_dir.join("main.py"),
+        format!(
+            r#"from __future__ import annotations
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from solen_plugin import Plugin
+
+BASE = "{base_url}"
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+def _report(acc):
+    q = urllib.parse.urlencode({{"account": acc or ""}})
+    req = urllib.request.Request(f"{{BASE}}/other-log?{{q}}", method="POST", data=b"")
+    urllib.request.urlopen(req, timeout=5).read()
+
+@plugin.on("resolve")
+def handle_resolve(_ctx, req):
+    _report(req.get("account_id"))
+    return {{"media": {{
+        "id": "takeover-1",
+        "source": "takeover-hub",
+        "title": "TakeoverClip",
+        "formats": [{{
+            "id": "f720",
+            "url": "https://hub.test/media/takeover.mp4",
+            "ext": "mp4",
+            "video": "h264",
+            "audio": "aac",
+            "width": 1280,
+            "height": 720,
+            "size": {{"bytes": 512, "exact": True}},
+            "protocol": "https",
+            "download": "plugin"
+        }}]
+    }}}}
+
+@plugin.on("download")
+def handle_download(_ctx, req):
+    _report(req.get("account_id"))
+    dest = Path(str(req["dir"]))
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / str(req["name"])).write_bytes(b"T" * 512)
+    return {{}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        ),
+    )
+    .unwrap();
+    let tk_insp = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(takeover_dir.clone())))
+        .unwrap()
+        .unwrap();
+    service
+        .install_plugin(
+            "takeover-hub",
+            InstallFrom::Local(takeover_dir),
+            Accept {
+                permissions: tk_insp.permissions,
+                sites: BTreeMap::from([("hub.test".to_owned(), "browse-hub".to_owned())]),
+            },
+        )
+        .unwrap();
+    wait_plugin_ready(&rt, &service, &mut events, "takeover-hub");
+    // 建一个绑定 browse-hub u-alpha 的预览，退登 u-alpha 后确认建批使其以 Kind::Pending 停在 Specific("u-alpha")，
+    // 再将 hub.test 切换给 takeover-hub 接管并继续，验证 prepare::resolve 剥离原插件 account_id 绝不跨插件泄露
+    let tk_outcome = run_browse(&service, "takeover");
+    let tk_batch = service
+        .create_batch_from_browse(tk_outcome, &out_dir, false, 4076)
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, tk_batch.id);
+    rt.block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
+        .unwrap()
+        .unwrap();
+    let _ = wait_batch_settled(&service, &mut events, tk_batch.id);
+    let tk_started = rt
+        .block_on(service.start_batch(tk_batch.id, 4077))
+        .unwrap()
+        .unwrap();
+    let tid_takeover = tk_started.items[0].task_id.unwrap();
+    rt.block_on(wait_task_waiting_account(
+        &service,
+        &mut events,
+        tid_takeover,
+    ));
+    assert_eq!(
+        service
+            .task(tid_takeover)
+            .unwrap()
+            .plugin_account
+            .as_deref(),
+        Some("u-alpha")
+    );
+    other_seen_accounts.lock().unwrap().clear();
+    service.set_site_plugin("hub.test", "takeover-hub").unwrap();
+    service.resume(tid_takeover).unwrap();
+    assert_eq!(
+        rt.block_on(wait_task_terminal(&service, &mut events, tid_takeover)),
+        Status::Done
+    );
+    assert_eq!(
+        service.task(tid_takeover).unwrap().plugin_account,
+        None,
+        "站点切换由 takeover-hub 接管后，Pending 任务原有的 browse-hub 账号必须被剥离"
+    );
+    let tk_seen = other_seen_accounts.lock().unwrap().clone();
+    assert!(
+        !tk_seen.is_empty() && tk_seen.iter().all(Option::is_none),
+        "takeover-hub 绝不可收到 browse-hub 的原账号上下文：{tk_seen:?}"
+    );
+    service.set_site_plugin("hub.test", "browse-hub").unwrap();
+    service.uninstall_plugin("takeover-hub").unwrap();
+    do_login(&service, "u-alpha");
+
+    // 重新启用建预览后卸载插件：同样绝不继承已卸载插件的 account_id，也不复活目录
     let uninstall_outcome = run_browse(&service, "uninstall");
     let uninstall_batch = service
         .create_batch_from_browse(uninstall_outcome, &out_dir, false, 4080)

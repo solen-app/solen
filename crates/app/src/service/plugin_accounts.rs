@@ -1061,9 +1061,28 @@ impl Shared {
             accounts.len().saturating_sub(1)
         };
 
-        // 第 1 步：使绑定该账号的活跃 browse flow 立即失效，并将正在使用该账号运行的任务停在 account_required(Specific)
+        // 登记退登中标记（RAII 守卫确保退出函数时清理），立即阻断任意新起或待执行的预览探测继续使用该账号
+        struct LogoutGuard {
+            shared: Arc<Shared>,
+            key: (String, String),
+        }
+        impl Drop for LogoutGuard {
+            fn drop(&mut self) {
+                lock(&self.shared.logging_out_accounts).remove(&self.key);
+            }
+        }
+        let logout_key = (plugin_id.to_owned(), account_id.to_owned());
+        lock(&self.logging_out_accounts).insert(logout_key.clone());
+        let logout_guard = LogoutGuard {
+            shared: self.clone(),
+            key: logout_key,
+        };
+
+        // 第 1 步：使绑定该账号的活跃 browse flow 立即失效、取消并等待所有在途预览探测退出（防止删目录与删表窗口复活孤儿账号目录），
+        // 并将正在使用该账号运行的任务停在 account_required(Specific)
         self.invalidate_browse_flows(plugin_id, Some(account_id))
             .await;
+        self.cancel_and_wait_all_preview_probers().await;
         self.pause_running_tasks_for_account(plugin_id, account_id, true)
             .await;
 
@@ -1163,8 +1182,10 @@ impl Shared {
             updated
         };
         let _ = updated_tasks;
+        drop(logout_guard);
         self.plugin_changed(plugin_id);
         self.refresh_plugin_preview_batches(plugin_id, Some(account_id), false);
+        self.restore_batch_probers();
         Ok(())
     }
 
@@ -1291,10 +1312,11 @@ impl Shared {
         }
     }
 
-    /// 插件停用或卸载时：取消该插件关联的全部活跃 `login` / `browse` `flow` 与正在运行的任务并等待其收尾。
+    /// 插件停用或卸载时：取消该插件关联的全部活跃 `login` / `browse` `flow`、在途预览探测与正在运行的任务并等待其收尾。
     pub(super) async fn stop_plugin_activity(self: &Arc<Self>, plugin_id: &str) {
         let login_task = self.cancel_plugin_login(plugin_id, None);
         self.invalidate_browse_flows(plugin_id, None).await;
+        self.cancel_and_wait_all_preview_probers().await;
         let _ = login_task.await;
 
         let to_wait: Vec<watch::Receiver<bool>> = {
