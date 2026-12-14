@@ -2,16 +2,18 @@
 //! 自动更新、启用停用卸载、设置项，与重合主机的不变量（几个已启用的插件都按主机认的主机，`site_plugin` 里必有一条指向
 //! 其中之一）。装的细节（下包、核对、依赖库、自检、版本目录）在 [`solen_plugin::Home`]，这里不认识任何特定插件。
 //!
-//! 锁的顺序：先 `store`，再这里的 `registry`；`registry` 锁里不等异步的事。
+//! 锁的顺序：先 `store`，再这里的 `registry`，最后 `index_state`；锁里不等异步的事。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use hs_m3u8_core::{
-    CancellationToken, Engine, FileOutputOptions, FileRequest, HttpErrorKind, Proxy, Source, Url,
+    CancellationToken, Engine, FileOutputOptions, FileRequest, HttpErrorKind, Proxy, RetryPolicy,
+    Source, Timeouts, Url,
 };
 use solen_plugin::{
     BoxFuture, Bundle, ChannelSelectionError, ClaimDecision, ClaimIndex, ClaimRule, Fetch,
@@ -38,6 +40,22 @@ const MAX_PLUGIN_REPOS: usize = 32;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 /// 取到的索引多久之内照用（插件页、查认领、装）。
 const INDEX_FRESH: Duration = Duration::from_secs(60 * 60);
+/// 索引拉取失败后的短时负缓存窗口：非强制调用在此期间直接复用当次失败结果，不反复重连代理。
+const INDEX_FAIL_BACKOFF: Duration = Duration::from_secs(45);
+/// 新任务辅助推荐查询插件索引的上限耗时，超时即跳过推荐继续识别任务地址。
+const SUGGEST_TIMEOUT: Duration = Duration::from_millis(2500);
+/// 索引元数据拉取的重试策略（小体积 JSON，避免代理拒绝时按分片下载策略长时间反复重试）。
+const INDEX_RETRY: RetryPolicy = RetryPolicy {
+    attempts: NonZeroU32::new(2).expect("非零"),
+    base_delay: Duration::from_millis(500),
+    max_delay: Duration::from_secs(1),
+};
+/// 索引元数据拉取的超时上限。
+const INDEX_TIMEOUTS: Timeouts = Timeouts {
+    connect: Duration::from_secs(5),
+    read_idle: Duration::from_secs(10),
+    request: Duration::from_secs(20),
+};
 /// 索引最多多少字节：认领规则多的插件的索引可达数 MB。
 const INDEX_LIMIT: u64 = 16 << 20;
 /// GitHub 的接口回应最多多少字节。
@@ -361,6 +379,118 @@ fn repo_key(repository: &str) -> String {
     repository.to_ascii_lowercase()
 }
 
+/// 仓库索引读取策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexPolicy {
+    /// 非强制查询：复用新鲜成功缓存与短时负缓存；无缓存时合并为单飞在途拉取。
+    Cached,
+    /// 用户显式安装/检查详情：复用新鲜成功缓存，但忽略并清除短时负缓存以允许立即重试。
+    PreferCached,
+    /// 强制刷新：清除该仓库负缓存并跳过成功缓存；若当前同世代已有在途拉取则共享其结果。
+    Refresh,
+}
+
+/// 单次在途索引拉取的广播结果。
+#[derive(Clone)]
+enum FlightOutcome {
+    Ready(Arc<IndexView>),
+    Failed(String),
+    /// 因代理变更或仓库被移除而作废，等待方须按最新世代重新决定。
+    Superseded,
+    Closed,
+}
+
+/// 单个仓库正在进行的索引拉取任务。
+struct InFlight {
+    seq: u64,
+    cancel: CancellationToken,
+    done: watch::Receiver<Option<FlightOutcome>>,
+}
+
+/// 各仓库索引拉取的并发单飞与短时负缓存状态（锁序位于 `registry` 之后）。
+struct IndexFetchState {
+    /// 代理变更时递增；非当前世代的在途结果绝不写回缓存或负缓存。
+    epoch: u64,
+    next_seq: u64,
+    /// 负缓存：仓库键 -> (失败时刻, 错误说明)。
+    failures: BTreeMap<String, (Instant, String)>,
+    /// 当前世代各仓库正在飞的拉取任务。
+    inflight: BTreeMap<String, InFlight>,
+}
+
+impl IndexFetchState {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            next_seq: 1,
+            failures: BTreeMap::new(),
+            inflight: BTreeMap::new(),
+        }
+    }
+
+    /// 读取 `key` 在 `now` 时刻仍有效的负缓存错误说明；已过期的顺手清理。
+    fn active_failure(&mut self, key: &str, now: Instant, backoff: Duration) -> Option<String> {
+        let expired = match self.failures.get(key) {
+            Some((at, _)) => now.saturating_duration_since(*at) >= backoff,
+            None => return None,
+        };
+        if expired {
+            self.failures.remove(key);
+            return None;
+        }
+        self.failures.get(key).map(|(_, reason)| reason.clone())
+    }
+
+    /// 清除全部仓库的负缓存。
+    fn clear_failures(&mut self) {
+        self.failures.clear();
+    }
+
+    /// 代理配置变更：递增世代号、清空负缓存，并取出全部旧在途任务的取消令牌由调用方取消。
+    fn invalidate_on_proxy_change(&mut self) -> Vec<CancellationToken> {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.failures.clear();
+        std::mem::take(&mut self.inflight)
+            .into_values()
+            .map(|flight| flight.cancel)
+            .collect()
+    }
+
+    /// 移除仓库 `key`：清空全部负缓存，若该仓库有在途拉取则摘除并返回其取消令牌。
+    fn on_repo_removed(&mut self, key: &str) -> Option<CancellationToken> {
+        self.failures.clear();
+        self.inflight.remove(key).map(|flight| flight.cancel)
+    }
+
+    /// 服务关闭：取出全部在途拉取任务的取消令牌。
+    fn cancel_all(&mut self) -> Vec<CancellationToken> {
+        std::mem::take(&mut self.inflight)
+            .into_values()
+            .map(|flight| flight.cancel)
+            .collect()
+    }
+}
+
+/// 保证单飞拉取任务无论正常退出、取消还是异常都能清理自身的 `inflight` 槽位。
+struct FlightGuard {
+    shared: Arc<Shared>,
+    key: String,
+    seq: u64,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.shared.plugins.index_state);
+        if state
+            .inflight
+            .get(&self.key)
+            .is_some_and(|flight| flight.seq == self.seq)
+        {
+            state.inflight.remove(&self.key);
+        }
+    }
+}
+
 /// 插件的状态与排程（见模块说明）。
 pub(super) struct Plugins {
     home: Home,
@@ -375,8 +505,8 @@ pub(super) struct Plugins {
     job_ids: AtomicU64,
     /// 任何插件的状态或记录变了即加一：等着装好的准备看它
     changes: watch::Sender<u64>,
-    /// 每个仓库各自的索引拉取单飞锁：同一仓库不重复发请求，不同仓库可并发拉取
-    fetching: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 各仓库索引的单飞在途表与短时负缓存状态
+    index_state: Mutex<IndexFetchState>,
     /// 清扫时独占，装与换版本的整个过程共享：清扫不会删掉在装的
     sweeping: tokio::sync::RwLock<()>,
     /// 按地址缓存已取回的插件 README 原文
@@ -480,7 +610,7 @@ impl Plugins {
             registry: Mutex::new(registry),
             job_ids: AtomicU64::new(1),
             changes: watch::Sender::new(0),
-            fetching: Mutex::new(BTreeMap::new()),
+            index_state: Mutex::new(IndexFetchState::new()),
             sweeping: tokio::sync::RwLock::new(()),
             readmes: Mutex::new(BTreeMap::new()),
         })
@@ -584,12 +714,17 @@ impl Plugins {
         }
     }
 
-    /// 返回指定仓库的索引拉取单飞锁。
-    fn fetch_lock(&self, repository: &str) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.fetching)
-            .entry(repo_key(repository))
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+    /// 代理设置变更时：递增世代、清空全部索引负缓存并取消旧世代的在途索引拉取。
+    pub(super) fn on_proxy_changed(&self) {
+        let cancels = lock(&self.index_state).invalidate_on_proxy_change();
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    /// 清除全部仓库的索引负缓存（不打断正常在途拉取）。
+    fn clear_index_failures(&self) {
+        lock(&self.index_state).clear_failures();
     }
 
     /// 本机是否带了插件运行时。
@@ -607,13 +742,19 @@ impl Plugins {
             .map_err(|error| solen_plugin::PluginError::Broken(error.to_string()))
     }
 
-    /// 取消所有进行中的插件安装或换版本任务（服务关闭时调）。
+    /// 取消所有进行中的插件安装、换版本与索引拉取任务（服务关闭时调）。
     pub(super) fn cancel_all_jobs(&self) {
-        let registry = lock(&self.registry);
-        for entry in registry.entries.values() {
-            if let Some(job) = &entry.job {
-                job.cancel.cancel();
+        {
+            let registry = lock(&self.registry);
+            for entry in registry.entries.values() {
+                if let Some(job) = &entry.job {
+                    job.cancel.cancel();
+                }
             }
+        }
+        let cancels = lock(&self.index_state).cancel_all();
+        for cancel in cancels {
+            cancel.cancel();
         }
     }
 
@@ -892,48 +1033,170 @@ impl Shared {
         }
     }
 
-    /// 单个仓库 `repository`（须已配置）的索引：`fresh` 之内取到过的照用，否则取一次（同一仓库同时要的只取一次）。
-    /// 取不到时报 [`Error::PluginIndex`]，不拿之前的充数。
+    /// 单个仓库 `repository`（须已配置）的索引：
+    /// - [`IndexPolicy::Cached`]：[`INDEX_FRESH`] 内成功缓存照用；[`INDEX_FAIL_BACKOFF`] 内负缓存直接返回失败；
+    /// - [`IndexPolicy::Refresh`]：清除负缓存、跳过成功缓存；
+    /// - 同一仓库并发请求合并为一次单飞在途拉取并共享当次成功或失败结果，不串行重打。
+    ///
+    /// 取不到时报 [`Error::PluginIndex`]，不拿过期数据充数。
     pub(super) async fn plugin_repo_index(
         self: &Arc<Self>,
         repository: Option<&str>,
-        fresh: Duration,
+        policy: IndexPolicy,
     ) -> Result<(PluginRepo, Arc<IndexView>), Error> {
-        let repo = self.resolve_configured_repo(repository)?;
-        let key = repo_key(&repo.repository);
-        let asked = Instant::now();
-        let cached = |at_least: Option<Instant>| {
-            lock(&self.plugins.registry)
-                .indexes
-                .get(&key)
-                .filter(|(at, _)| {
-                    at.elapsed() < fresh || at_least.is_some_and(|since| *at >= since)
-                })
-                .map(|(_, view)| view.clone())
+        for _ in 0..3 {
+            let repo = self.resolve_configured_repo(repository)?;
+            let key = repo_key(&repo.repository);
+            let mut started_flight = None;
+            let mut rx = {
+                let registry = lock(&self.plugins.registry);
+                // 再次确认仓库仍在配置中（与单飞表在同一次临界区内保持一致）
+                if registry.find_repo(&repo.repository).is_none() {
+                    return Err(crate::RepositoryError::Missing(repo.repository).into());
+                }
+                if matches!(policy, IndexPolicy::Cached | IndexPolicy::PreferCached)
+                    && let Some((at, view)) = registry.indexes.get(&key)
+                    && at.elapsed() < INDEX_FRESH
+                {
+                    return Ok((repo, view.clone()));
+                }
+                if self.closed.load(Ordering::Relaxed) {
+                    return Err(Error::Closed);
+                }
+                let mut state = lock(&self.plugins.index_state);
+                match policy {
+                    IndexPolicy::Refresh | IndexPolicy::PreferCached => {
+                        state.failures.remove(&key);
+                    }
+                    IndexPolicy::Cached => {
+                        if let Some(reason) =
+                            state.active_failure(&key, Instant::now(), INDEX_FAIL_BACKOFF)
+                        {
+                            return Err(Error::PluginIndex(reason));
+                        }
+                    }
+                }
+                if let Some(existing) = state.inflight.get(&key) {
+                    existing.done.clone()
+                } else {
+                    let seq = state.next_seq;
+                    state.next_seq = state.next_seq.wrapping_add(1);
+                    let epoch = state.epoch;
+                    let cancel = CancellationToken::new();
+                    let (tx, rx) = watch::channel(None);
+                    state.inflight.insert(
+                        key.clone(),
+                        InFlight {
+                            seq,
+                            cancel: cancel.clone(),
+                            done: rx.clone(),
+                        },
+                    );
+                    started_flight = Some((repo.repository.clone(), key, epoch, seq, cancel, tx));
+                    rx
+                }
+            };
+            if let Some((repo_name, key, epoch, seq, cancel, tx)) = started_flight {
+                let shared = self.clone();
+                self.runtime.spawn(async move {
+                    shared
+                        .run_index_flight(repo_name, key, epoch, seq, cancel, tx)
+                        .await;
+                });
+            }
+            let outcome = loop {
+                if let Some(outcome) = rx.borrow_and_update().clone() {
+                    break outcome;
+                }
+                if rx.changed().await.is_err() {
+                    break if self.closed.load(Ordering::Relaxed) {
+                        FlightOutcome::Closed
+                    } else {
+                        FlightOutcome::Failed("索引拉取已中断".to_owned())
+                    };
+                }
+            };
+            match outcome {
+                FlightOutcome::Ready(view) => return Ok((repo, view)),
+                FlightOutcome::Failed(reason) => return Err(Error::PluginIndex(reason)),
+                FlightOutcome::Closed => return Err(Error::Closed),
+                FlightOutcome::Superseded => continue,
+            }
+        }
+        Err(Error::PluginIndex(
+            "代理或仓库配置持续变更，索引拉取已中止".to_owned(),
+        ))
+    }
+
+    /// 执行一次仓库索引单飞拉取，在同一次 `(registry, index_state)` 临界区内按世代校验回写成功缓存或短时负缓存并广播结果。
+    async fn run_index_flight(
+        self: Arc<Self>,
+        repo_name: String,
+        key: String,
+        epoch: u64,
+        seq: u64,
+        cancel: CancellationToken,
+        tx: watch::Sender<Option<FlightOutcome>>,
+    ) {
+        let _guard = FlightGuard {
+            shared: self.clone(),
+            key: key.clone(),
+            seq,
         };
-        if let Some(view) = cached(None) {
-            return Ok((repo, view));
-        }
-        let fetch_lock = self.plugins.fetch_lock(&repo.repository);
-        let _one = fetch_lock.lock().await;
-        // 等着的时候别处取到了
-        if let Some(view) = cached(Some(asked)) {
-            return Ok((repo, view));
-        }
-        let view = self.fetch_and_parse_index(&repo.repository).await?;
-        let changed: Vec<String> = {
-            let mut registry = lock(&self.plugins.registry);
-            if registry.find_repo(&repo.repository).is_some() {
-                registry.indexes.insert(key, (Instant::now(), view.clone()));
-                registry.refresh_updates(self.plugins.host_compat())
+        let fetched = tokio::select! {
+            () = cancel.cancelled() => None,
+            result = self.fetch_and_parse_index(&repo_name) => Some(result),
+        };
+        let Some(result) = fetched else {
+            let outcome = if self.closed.load(Ordering::Relaxed) {
+                FlightOutcome::Closed
             } else {
-                Vec::new()
+                FlightOutcome::Superseded
+            };
+            let _ = tx.send(Some(outcome));
+            return;
+        };
+        let (outcome, changed) = {
+            let mut registry = lock(&self.plugins.registry);
+            let mut state = lock(&self.plugins.index_state);
+            let still_current = state.epoch == epoch && registry.find_repo(&repo_name).is_some();
+            if state
+                .inflight
+                .get(&key)
+                .is_some_and(|flight| flight.seq == seq)
+            {
+                state.inflight.remove(&key);
+            }
+            if !still_current {
+                let outcome = if self.closed.load(Ordering::Relaxed) {
+                    FlightOutcome::Closed
+                } else {
+                    FlightOutcome::Superseded
+                };
+                (outcome, Vec::new())
+            } else {
+                match result {
+                    Ok(view) => {
+                        registry
+                            .indexes
+                            .insert(key.clone(), (Instant::now(), view.clone()));
+                        state.failures.remove(&key);
+                        let changed = registry.refresh_updates(self.plugins.host_compat());
+                        (FlightOutcome::Ready(view), changed)
+                    }
+                    Err(Error::Closed) => (FlightOutcome::Closed, Vec::new()),
+                    Err(Error::PluginIndex(reason)) => {
+                        state.failures.insert(key, (Instant::now(), reason.clone()));
+                        (FlightOutcome::Failed(reason), Vec::new())
+                    }
+                    Err(error) => (FlightOutcome::Failed(error.to_string()), Vec::new()),
+                }
             }
         };
         for id in changed {
             self.plugin_changed(&id);
         }
-        Ok((repo, view))
+        let _ = tx.send(Some(outcome));
     }
 
     /// 联网拉取并解析校验仓库 `repository` 的索引（优先 `index-v2.json`，仅在 HTTP 404 时回退 `index.json`，不写入缓存）。
@@ -945,6 +1208,8 @@ impl Shared {
         let proxy = self.settings()?.proxy;
         let mut source = Source::new(primary_url);
         source.http.proxy = proxy.clone();
+        source.http.retry = INDEX_RETRY;
+        source.http.timeouts = INDEX_TIMEOUTS;
         let fetched = match self.engine.fetch(&source, INDEX_LIMIT).await {
             Ok(fetched) => fetched,
             Err(hs_m3u8_core::Error::Http {
@@ -953,6 +1218,8 @@ impl Shared {
             }) if fallback_url.is_some() => {
                 let mut fallback = Source::new(fallback_url.expect("已判 Some"));
                 fallback.http.proxy = proxy;
+                fallback.http.retry = INDEX_RETRY;
+                fallback.http.timeouts = INDEX_TIMEOUTS;
                 self.engine
                     .fetch(&fallback, INDEX_LIMIT)
                     .await
@@ -977,7 +1244,7 @@ impl Shared {
     /// 并发拉取所有已配置仓库的索引（各自独立缓存与单飞，单个失败不影响其余仓库），返回结果保持仓库顺序。
     pub(super) async fn plugin_indexes(
         self: &Arc<Self>,
-        fresh: Duration,
+        policy: IndexPolicy,
     ) -> Vec<(PluginRepo, Result<Arc<IndexView>, String>)> {
         let repos: Vec<PluginRepo> = lock(&self.plugins.registry).repos.clone();
         let mut handles = Vec::with_capacity(repos.len());
@@ -985,7 +1252,7 @@ impl Shared {
             let shared = self.clone();
             handles.push(tokio::spawn(async move {
                 let res = shared
-                    .plugin_repo_index(Some(&repo.repository), fresh)
+                    .plugin_repo_index(Some(&repo.repository), policy)
                     .await
                     .map(|(_, view)| view)
                     .map_err(|error| error.to_string());
@@ -1044,35 +1311,118 @@ impl Shared {
 
     /// 已装的都不认的网址照已配置的各仓库索引（默认仓库优先，其次按添加先后）找该装哪个（见 [`Suggest`]）：
     /// 各仓库索引里的插件（装着、读得出的除外）按顺序找第一个认的；单个仓库取不到不影响其余仓库。
-    pub(super) async fn suggest(self: &Arc<Self>, url: &Url) -> Suggest {
-        let fetched = self.plugin_indexes(INDEX_FRESH).await;
-        let skip: BTreeSet<String> = {
+    /// 仅作为辅助推荐，受 [`SUGGEST_TIMEOUT`] 上限约束并响应 `cancel`，超时或取消后不中断底层单飞拉取。
+    pub(super) async fn suggest(
+        self: &Arc<Self>,
+        url: &Url,
+        cancel: &CancellationToken,
+    ) -> Suggest {
+        if cancel.is_cancelled() {
+            return Suggest::Unknown("已取消查询插件仓库".to_owned());
+        }
+        let (repos, skip): (Vec<PluginRepo>, BTreeSet<String>) = {
             let registry = lock(&self.plugins.registry);
-            registry
+            let skip = registry
                 .entries
                 .iter()
                 .filter(|(_, entry)| entry.plugin.is_some())
                 .map(|(id, _)| id.clone())
-                .collect()
+                .collect();
+            (registry.repos.clone(), skip)
         };
+        if repos.is_empty() {
+            return Suggest::Unknown("没有可用的插件仓库".to_owned());
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, repo) in repos.iter().enumerate() {
+            let shared = self.clone();
+            let repo_name = repo.repository.clone();
+            set.spawn(async move {
+                let res = shared
+                    .plugin_repo_index(Some(&repo_name), IndexPolicy::Cached)
+                    .await
+                    .map(|(_, view)| view)
+                    .map_err(|error| error.to_string());
+                (idx, res)
+            });
+        }
+        let mut results: Vec<Option<Result<Arc<IndexView>, String>>> = vec![None; repos.len()];
+        let mut checked_prefix = 0usize;
         let mut any_ok = false;
         let mut first_err: Option<String> = None;
-        for (repo, result) in fetched {
-            match result {
-                Ok(view) => {
+        let mut remaining = repos.len();
+        let deadline = tokio::time::sleep(SUGGEST_TIMEOUT);
+        tokio::pin!(deadline);
+        while remaining > 0 {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    return Suggest::Unknown("已取消查询插件仓库".to_owned());
+                }
+                () = &mut deadline => break,
+                joined = set.join_next() => {
+                    let Some(joined) = joined else {
+                        break;
+                    };
+                    remaining -= 1;
+                    match joined {
+                        Ok((idx, res)) => results[idx] = Some(res),
+                        Err(error) if error.is_panic() => {
+                            std::panic::resume_unwind(error.into_panic());
+                        }
+                        Err(_) => {}
+                    }
+                    while checked_prefix < results.len() {
+                        let Some(res) = results[checked_prefix].take() else {
+                            break;
+                        };
+                        match res {
+                            Ok(view) => {
+                                any_ok = true;
+                                if let Some(found) = suggestion(&view, url, &skip) {
+                                    return match found {
+                                        Found::Drm => Suggest::Drm,
+                                        Found::Plugin(id) => Suggest::Plugin(self.listing_offer(
+                                            &repos[checked_prefix].repository,
+                                            &view,
+                                            &id,
+                                        )),
+                                    };
+                                }
+                            }
+                            Err(reason) => {
+                                if first_err.is_none() {
+                                    first_err = Some(reason);
+                                }
+                            }
+                        }
+                        checked_prefix += 1;
+                    }
+                }
+            }
+        }
+        for (idx, slot) in results.into_iter().enumerate().skip(checked_prefix) {
+            match slot {
+                Some(Ok(view)) => {
                     any_ok = true;
                     if let Some(found) = suggestion(&view, url, &skip) {
                         return match found {
                             Found::Drm => Suggest::Drm,
-                            Found::Plugin(id) => {
-                                Suggest::Plugin(self.listing_offer(&repo.repository, &view, &id))
-                            }
+                            Found::Plugin(id) => Suggest::Plugin(self.listing_offer(
+                                &repos[idx].repository,
+                                &view,
+                                &id,
+                            )),
                         };
                     }
                 }
-                Err(reason) => {
+                Some(Err(reason)) => {
                     if first_err.is_none() {
                         first_err = Some(reason);
+                    }
+                }
+                None => {
+                    if first_err.is_none() {
+                        first_err = Some("查询插件仓库超时".to_owned());
                     }
                 }
             }
@@ -1463,7 +1813,7 @@ impl Shared {
                 channel,
             } => {
                 let (repo, view) = tokio::select! {
-                    result = self.plugin_repo_index(repository.as_deref(), INDEX_FRESH) => result?,
+                    result = self.plugin_repo_index(repository.as_deref(), IndexPolicy::PreferCached) => result?,
                     () = cancel.cancelled() => return Err(InstallError::Cancelled.into()),
                 };
                 let listing = view
@@ -2051,8 +2401,8 @@ impl Shared {
 
     /// 查一次各已配置仓库里插件的新版（见 [`available`]），自动更新开着、不用确认的随即装上。
     /// 只要有至少一个仓库拉取成功，继续处理其下待更新插件；全部仓库都拉取失败时返回第一个错误。
-    async fn check_updates(self: &Arc<Self>, fresh: Duration) -> Result<(), Error> {
-        let fetched = self.plugin_indexes(fresh).await;
+    async fn check_updates(self: &Arc<Self>, policy: IndexPolicy) -> Result<(), Error> {
+        let fetched = self.plugin_indexes(policy).await;
         let any_ok = fetched.iter().any(|(_, result)| result.is_ok());
         if !any_ok {
             let reason = fetched
@@ -2069,9 +2419,9 @@ impl Shared {
         self: &Arc<Self>,
         repository: &str,
         id: &str,
-        fresh: Duration,
+        policy: IndexPolicy,
     ) -> Result<(), Error> {
-        self.plugin_repo_index(Some(repository), fresh).await?;
+        self.plugin_repo_index(Some(repository), policy).await?;
         self.start_due_updates(Some(id))
     }
 
@@ -2135,7 +2485,7 @@ impl Shared {
             return (None, Freshness::Unknown("插件没有开自动更新".to_owned()));
         };
         if let Err(error) = self
-            .check_updates_for_repo(&repository, id, Duration::ZERO)
+            .check_updates_for_repo(&repository, id, IndexPolicy::Refresh)
             .await
         {
             return (None, Freshness::Unknown(format!("检查更新失败：{error}")));
@@ -2410,7 +2760,7 @@ async fn keep_current(shared: Weak<Shared>, every: Duration) {
             .is_ok_and(|settings: Settings| settings.check_updates);
         if check {
             // 取不到索引时等下一次：插件照常用
-            let _later = strong.check_updates(INDEX_FRESH).await;
+            let _later = strong.check_updates(IndexPolicy::Cached).await;
         }
         drop(strong);
         tokio::time::sleep(every).await;
@@ -2490,10 +2840,14 @@ impl Handle {
         refresh: bool,
     ) -> JoinHandle<Result<Index, Error>> {
         let shared = self.shared.clone();
-        let fresh = if refresh { Duration::ZERO } else { INDEX_FRESH };
+        let policy = if refresh {
+            IndexPolicy::Refresh
+        } else {
+            IndexPolicy::Cached
+        };
         self.runtime().spawn(async move {
             shared
-                .plugin_repo_index(repository.as_deref(), fresh)
+                .plugin_repo_index(repository.as_deref(), policy)
                 .await
                 .map(|(_, view)| view.index.clone())
         })
@@ -2502,10 +2856,14 @@ impl Handle {
     /// 并发拉取所有已配置插件仓库的索引，单个仓库失败不影响其余仓库。
     pub fn plugin_indexes(&self, refresh: bool) -> JoinHandle<Vec<RepoIndex>> {
         let shared = self.shared.clone();
-        let fresh = if refresh { Duration::ZERO } else { INDEX_FRESH };
+        let policy = if refresh {
+            IndexPolicy::Refresh
+        } else {
+            IndexPolicy::Cached
+        };
         self.runtime().spawn(async move {
             shared
-                .plugin_indexes(fresh)
+                .plugin_indexes(policy)
                 .await
                 .into_iter()
                 .map(|(repo, res)| RepoIndex {
@@ -2557,6 +2915,7 @@ impl Handle {
                 registry
                     .indexes
                     .insert(repo_key(&repo_name), (Instant::now(), view.clone()));
+                shared.plugins.clear_index_failures();
                 registry.refresh_updates(shared.plugins.host_compat())
             };
             shared.plugin_repos_changed();
@@ -2573,7 +2932,7 @@ impl Handle {
         if repo_name.eq_ignore_ascii_case(&self.shared.plugins.repository) {
             return Err(crate::RepositoryError::Builtin.into());
         }
-        let changed: Vec<String> = {
+        let (changed, cancelled_flight): (Vec<String>, Option<CancellationToken>) = {
             let mut store = lock(&self.shared.store);
             let mut registry = lock(&self.shared.plugins.registry);
             if registry.find_repo(&repo_name).is_none() {
@@ -2584,9 +2943,17 @@ impl Handle {
             registry
                 .repos
                 .retain(|r| !r.repository.eq_ignore_ascii_case(&repo_name));
-            registry.indexes.remove(&repo_key(&repo_name));
-            registry.refresh_updates(self.shared.plugins.host_compat())
+            let key = repo_key(&repo_name);
+            registry.indexes.remove(&key);
+            let cancelled = lock(&self.shared.plugins.index_state).on_repo_removed(&key);
+            (
+                registry.refresh_updates(self.shared.plugins.host_compat()),
+                cancelled,
+            )
         };
+        if let Some(cancel) = cancelled_flight {
+            cancel.cancel();
+        }
         self.shared.plugin_repos_changed();
         for id in changed {
             self.shared.plugin_changed(&id);
@@ -3113,7 +3480,7 @@ impl Shared {
             } => {
                 let installed = installed_of(id);
                 let (repo, view) = self
-                    .plugin_repo_index(repository.as_deref(), INDEX_FRESH)
+                    .plugin_repo_index(repository.as_deref(), IndexPolicy::PreferCached)
                     .await?;
                 let listing = view
                     .index
@@ -3625,4 +3992,97 @@ fn verify_release_matches_staged(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_fetch_state_negative_cache_expires_and_invalidates() {
+        let mut state = IndexFetchState::new();
+        let t0 = Instant::now();
+        let backoff = Duration::from_secs(45);
+
+        state.failures.insert(
+            "solen-app/plugins".to_owned(),
+            (t0, "代理拒绝连接".to_owned()),
+        );
+        assert_eq!(
+            state
+                .active_failure("solen-app/plugins", t0 + Duration::from_secs(10), backoff)
+                .as_deref(),
+            Some("代理拒绝连接")
+        );
+        assert_eq!(
+            state.active_failure("solen-app/plugins", t0 + backoff, backoff),
+            None
+        );
+        assert!(
+            !state.failures.contains_key("solen-app/plugins"),
+            "过期负缓存应在读取时自动清理"
+        );
+
+        // 代理变更：递增世代、清负缓存并取消旧在途拉取
+        state
+            .failures
+            .insert("solen-app/plugins".to_owned(), (t0, "502".to_owned()));
+        let cancel_a = CancellationToken::new();
+        let (_tx_a, rx_a) = watch::channel(None);
+        state.inflight.insert(
+            "solen-app/plugins".to_owned(),
+            InFlight {
+                seq: 1,
+                cancel: cancel_a.clone(),
+                done: rx_a,
+            },
+        );
+        let prev_epoch = state.epoch;
+        let cancelled = state.invalidate_on_proxy_change();
+        assert_eq!(state.epoch, prev_epoch.wrapping_add(1));
+        assert!(state.failures.is_empty());
+        assert!(state.inflight.is_empty());
+        assert_eq!(cancelled.len(), 1);
+        for token in cancelled {
+            token.cancel();
+        }
+        assert!(cancel_a.is_cancelled());
+
+        // 移除单个仓库：清负缓存且仅取消被移除仓库的在途拉取
+        state
+            .failures
+            .insert("solen-app/plugins".to_owned(), (t0, "502".to_owned()));
+        let cancel_default = CancellationToken::new();
+        let (_tx_d, rx_d) = watch::channel(None);
+        state.inflight.insert(
+            "solen-app/plugins".to_owned(),
+            InFlight {
+                seq: 2,
+                cancel: cancel_default.clone(),
+                done: rx_d,
+            },
+        );
+        let cancel_extra = CancellationToken::new();
+        let (_tx_e, rx_e) = watch::channel(None);
+        state.inflight.insert(
+            "third/party".to_owned(),
+            InFlight {
+                seq: 3,
+                cancel: cancel_extra.clone(),
+                done: rx_e,
+            },
+        );
+        let removed_cancel = state.on_repo_removed("third/party");
+        assert!(state.failures.is_empty());
+        assert!(state.inflight.contains_key("solen-app/plugins"));
+        assert!(!state.inflight.contains_key("third/party"));
+        removed_cancel.expect("应返回被移除仓库的取消令牌").cancel();
+        assert!(cancel_extra.is_cancelled());
+        assert!(!cancel_default.is_cancelled());
+
+        // 关闭清理：取出剩余全部在途取消令牌
+        let remaining = state.cancel_all();
+        assert_eq!(remaining.len(), 1);
+        assert!(state.inflight.is_empty());
+    }
 }
