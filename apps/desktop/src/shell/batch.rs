@@ -4067,6 +4067,10 @@ fn build_active_row_data(
                     tr!("已有同名文件", "已有同名檔案", "File exists").to_owned(),
                     tr!("处理重名", "處理重名", "Resolve"),
                 ),
+                Ask::AccountRequired => (
+                    tr!("需要插件账号", "需要外掛帳號", "Plugin account required").to_owned(),
+                    tr!("去登录", "去登入", "Sign in"),
+                ),
             };
             (
                 reason,

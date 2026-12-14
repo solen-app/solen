@@ -565,6 +565,8 @@ struct Shared {
     runtime: tokio::runtime::Handle,
     /// 做种的设置，随 [`Handle::set_seeding`] 改；在做种的随时照它判停不停
     seeding: watch::Sender<Seeding>,
+    /// 当前设置中的界面语言镜像（随 [`Shared::configure`] 刷新），供持有 `store` 锁时无锁读取有效语言
+    language: watch::Sender<Option<crate::Language>>,
     /// 在做种的（含正在加入会话、还没开始的）：停止做种经它找到，登记与查询都在 `store` 锁内
     seeders: Mutex<HashMap<TaskId, SeedControl>>,
     /// PikPak 的登录状态，各云离线任务共用（refresh_token 只能用一次，各用各的会互相作废）；第一次用到时照存储里的
@@ -734,6 +736,7 @@ impl Service {
             proxy_changed: Arc::new(Notify::new()),
             runtime: runtime.handle().clone(),
             seeding: watch::Sender::new(settings.seeding),
+            language: watch::Sender::new(settings.language),
             seeders: Mutex::new(HashMap::new()),
             pikpak: Mutex::new(None),
             pikpak_endpoints: pikpak,
@@ -3768,11 +3771,17 @@ impl Shared {
                 task.status = Status::Queued;
                 store::set_status(&tx, id, &task.status)?;
                 self.commit(tx, applied)?;
+                if lock(&self.offers).remove(&id).is_some() {
+                    self.events.send(Event::Stage { id, stage: None });
+                }
                 self.events.send(Event::Changed {
                     task: Box::new(task.clone()),
                 });
             } else {
                 self.commit(tx, applied)?;
+                if lock(&self.offers).remove(&id).is_some() {
+                    self.events.send(Event::Stage { id, stage: None });
+                }
             }
             return Ok(task);
         }
@@ -3802,6 +3811,9 @@ impl Shared {
         }
         // 先发开始了，再登记：这次运行的进度与结束都在这之后
         if committed.is_ok() {
+            if lock(&self.offers).remove(&id).is_some() {
+                self.events.send(Event::Stage { id, stage: None });
+            }
             self.events.send(Event::Changed {
                 task: Box::new(task.clone()),
             });

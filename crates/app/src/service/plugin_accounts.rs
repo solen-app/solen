@@ -16,7 +16,7 @@ use solen_plugin::{
     AccountMeta, AccountReason, BrowseStep, Entry as RawBrowseEntry, FlowSession, LoginStep, Op,
     PluginError, Runner, SessionScope, UiBlock, UiSubmitError, UiView,
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::plugins::Claim;
@@ -24,12 +24,13 @@ use super::prepare::{Asked, Offer, Stage};
 use super::{Ending, Event, Handle, Run, Shared, lock, unix_now};
 use crate::intake::{self, Rejected};
 use crate::plugins::{
-    AccountOffer, BrowseEntryItem, BrowseOutcome, PluginAccountInfo, PluginFlowPhase,
-    PluginFlowSnapshot,
+    AccountMismatchNotice, AccountOffer, BrowseEntryItem, BrowseOutcome, PluginAccountInfo,
+    PluginFlowPhase, PluginFlowSnapshot,
 };
 use crate::store::{self, NewPending};
 use crate::{
-    AccountWait, AccountWaitTarget, Ask, Error, Failure, FailureKind, Status, Task, TaskId,
+    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, Error, Failure, FailureKind, Status,
+    Task, TaskId,
 };
 
 /// 服务内管理全部活跃 `login` 与 `browse` 交互会话的状态表（锁排在 `store` 之后，不与其他锁嵌套）。
@@ -195,8 +196,13 @@ impl Shared {
     pub(super) fn build_account_offer(
         &self,
         wait: &AccountWait,
-        notice: Option<String>,
+        mismatch: Option<AccountMismatchNotice>,
     ) -> AccountOffer {
+        let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+        let message = wait
+            .prompt
+            .map_or_else(|| wait.message.clone(), |p| p.text(lang).to_owned());
+        let notice = mismatch.as_ref().map(|m| m.format(lang));
         let (name, name_i18n, version, source, commit) = self.plugins.source_summary(&wait.plugin);
         AccountOffer {
             plugin: wait.plugin.clone(),
@@ -207,8 +213,10 @@ impl Shared {
             commit,
             reason: wait.reason,
             target: wait.target.clone(),
-            message: wait.message.clone(),
+            message,
+            prompt: wait.prompt,
             notice,
+            mismatch: mismatch.map(Box::new),
         }
     }
 
@@ -734,13 +742,7 @@ impl Shared {
                     if store::plugins(tx)?.iter().all(|row| row.id != plugin_id) {
                         return Err(Error::PluginNotFound(plugin_id.to_owned()));
                     }
-                    store::upsert_plugin_account(
-                        tx,
-                        plugin_id,
-                        &account,
-                        from_plugin_detail,
-                        now,
-                    )?;
+                    store::upsert_plugin_account(tx, plugin_id, &account, from_plugin_detail, now)?;
                     let mut pending_ids = Vec::new();
                     let mut web_ids = Vec::new();
                     let mut updated_tasks = Vec::new();
@@ -767,18 +769,23 @@ impl Shared {
                                     updated_tasks.push(after);
                                 }
                             } else {
-                                let notice = match &wait.target {
-                                    AccountWaitTarget::Specific(expected) => format!(
-                                        "已登录 {}，但此任务绑定账号 {expected}，请登录原账号后继续",
-                                        account.name
-                                    ),
-                                    AccountWaitTarget::OtherAccount(_) => format!(
-                                        "账号 {} 无权访问此内容，请登录有权访问的其他账号",
-                                        account.name
-                                    ),
-                                    AccountWaitTarget::AnyAccount => unreachable!("AnyAccount 恒匹配"),
+                                let mismatch = match &wait.target {
+                                    AccountWaitTarget::Specific(expected) => {
+                                        AccountMismatchNotice::BoundToSpecific {
+                                            logged_in_name: account.name.clone(),
+                                            expected_id: expected.clone(),
+                                        }
+                                    }
+                                    AccountWaitTarget::OtherAccount(_) => {
+                                        AccountMismatchNotice::AccountForbidden {
+                                            logged_in_name: account.name.clone(),
+                                        }
+                                    }
+                                    AccountWaitTarget::AnyAccount => {
+                                        unreachable!("AnyAccount 恒匹配")
+                                    }
                                 };
-                                mismatched.push((id, wait.clone(), notice));
+                                mismatched.push((id, wait.clone(), mismatch));
                             }
                         }
                     }
@@ -790,9 +797,9 @@ impl Shared {
                     task: Box::new(task),
                 });
             }
-            for (id, wait, notice) in mismatched_notices {
-                let offer = Offer::AccountRequired(self.build_account_offer(&wait, Some(notice)));
-                lock(&self.offers).insert(id, Asked::plain(offer.clone()));
+            for (id, wait, mismatch) in mismatched_notices {
+                let offer = Offer::AccountRequired(self.build_account_offer(&wait, Some(mismatch)));
+                lock(&self.offers).insert(id, Asked::account_required(offer.clone(), wait));
                 self.events.send(Event::Stage {
                     id,
                     stage: Some(Box::new(Stage::Asking(offer))),
@@ -840,7 +847,8 @@ impl Shared {
                 plugin: plugin_id.to_owned(),
                 reason: AccountReason::Expired,
                 target: AccountWaitTarget::Specific(account_id.to_owned()),
-                message: "原绑定账号已退出登录，请重新登录该账号后继续".to_owned(),
+                message: String::new(),
+                prompt: Some(AccountWaitPrompt::BoundAccountLoggedOut),
             };
             let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
             (wait, offer)

@@ -1099,6 +1099,72 @@ if __name__ == "__main__":
     );
     assert_eq!(service.task(tid_slow_a).unwrap().web_saved_bytes, 0);
 
+    // 高 2 + 低 1：切换至英文界面，对绑定了已退登账号 acc-1 的已定稿 Web 任务与预绑定 Pending 任务调用继续：
+    // 宿主必须在内存中直接短路停在 Specific("acc-1")，严禁在磁盘重建孤儿账号目录或退化为 AnyAccount，且提示为英文
+    service
+        .configure(vec![solen_app::Setting::Language(Some(
+            solen_app::Language::English,
+        ))])
+        .unwrap();
+    service.resume(tid_slow_a).unwrap();
+    rt.block_on(wait_task_waiting_account(&service, &mut events, tid_slow_a));
+    assert!(
+        !acct1_data_dir.exists(),
+        "对已退登绑定账号的任务点继续严禁在磁盘复活孤儿账号槽目录"
+    );
+    match service.stage(tid_slow_a).unwrap() {
+        Some(Stage::Asking(Offer::AccountRequired(offer))) => {
+            assert_eq!(
+                offer.target,
+                AccountWaitTarget::Specific("acc-1".to_owned())
+            );
+            assert!(
+                offer.message.contains("signed out"),
+                "英文语言下宿主兜底提示应渲染英文而非简中：{}",
+                offer.message
+            );
+        }
+        other => panic!("预期 AccountRequired 舞台：{other:?}"),
+    }
+
+    let browse_orphan = solen_app::BrowseOutcome {
+        plugin_id: "td-media".to_owned(),
+        account_id: Some("acc-1".to_owned()),
+        entries: vec![solen_app::BrowseEntryItem {
+            url: Url::parse("https://tdmock.test/c/orphan/99").unwrap(),
+            id: Some("99".to_owned()),
+            title: Some("OrphanBound".to_owned()),
+            duration: None,
+            size: None,
+            inherited_account_id: Some("acc-1".to_owned()),
+        }],
+    };
+    let tid_orphan_pending = rt
+        .block_on(service.create_tasks_from_browse(browse_orphan, &out_dir, 1099))
+        .unwrap()[0]
+        .as_ref()
+        .unwrap()
+        .id;
+    rt.block_on(wait_task_waiting_account(
+        &service,
+        &mut events,
+        tid_orphan_pending,
+    ));
+    assert!(
+        !acct1_data_dir.exists(),
+        "预绑定已退登账号的 Pending 任务解析必须短路，严禁创建孤儿账号槽目录"
+    );
+    assert_eq!(
+        service
+            .task(tid_orphan_pending)
+            .unwrap()
+            .account_wait
+            .unwrap()
+            .target,
+        AccountWaitTarget::Specific("acc-1".to_owned()),
+        "预绑定账号的 Pending 任务严禁退化为 AnyAccount"
+    );
+
     service.close().unwrap();
 
     // 9. 保密边界硬核断言：检查 tasks.sqlite 原始字节中零明文残留
@@ -1516,16 +1582,25 @@ if __name__ == "__main__":
         std::fs::read(out_dir.join("archive-v1.0.0.zip")).unwrap(),
         zip_bytes
     );
-    assert!(
-        !service
-            .task(tid_zip)
-            .unwrap()
-            .checksums
-            .sha256
-            .unwrap_or_default()
-            .is_empty(),
-        "单文件无音视频轨通用资产落盘后应完成 SHA-256 校验"
-    );
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if service
+                    .task(tid_zip)
+                    .unwrap()
+                    .checksums
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|h| !h.is_empty())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("单文件无音视频轨通用资产落盘后应在 5s 内完成 SHA-256 校验");
+    });
 
     // 3. verified/ 防 TOCTOU 与符号链接 / 硬链接（nlink > 1）/ 篡改大小逃逸拦截
     for evil in ["symlink", "hardlink", "wrongsize"] {
@@ -2170,6 +2245,13 @@ if __name__ == "__main__":
     assert_eq!(
         std::fs::read(out_dir.join("hot-upgrade.zip")).unwrap(),
         payload_v1
+    );
+
+    // 中 2：已定稿 Web 任务恢复或完成后，stage(id) 必须清理干净返回 None（不得残留过期 AccountRequired）
+    assert_eq!(
+        service.stage(tid_relogin).unwrap(),
+        None,
+        "已定稿 Web 任务运行完成后不得残留任何过期 Stage"
     );
 
     // 6. R1 / B1-app：scope: "plugin" 存在在途匿名下载时退登最后一个账号不得脚底删除存活子进程的 data_dir；

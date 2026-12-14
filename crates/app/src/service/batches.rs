@@ -806,7 +806,6 @@ impl Shared {
                     .ok()
                     .flatten();
                 let Ok(resolving) = self.resolving_with(
-                    &plugin_id,
                     runner,
                     url.clone(),
                     headers,

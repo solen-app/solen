@@ -398,9 +398,15 @@ class _AsyncLoopRunner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
 
-    def run_coroutine(self, coro: Awaitable[Mapping[str, object]]) -> Mapping[str, object]:
+    def run_coroutine(self, coro: Awaitable[Mapping[str, object]], ctx: Context) -> Mapping[str, object]:
         loop = self._ensure_loop()
         future = asyncio.run_coroutine_threadsafe(_await_mapping(coro), loop)
+
+        def _cancel_future() -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(future.cancel)
+
+        ctx.on_cancel(_cancel_future)
         return future.result()
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -654,6 +660,58 @@ def _parse_hello_env(req: Mapping[str, object], default_mode: str) -> _SessionSt
     )
 
 
+class _DaemonWorkerPool:
+    """有界守护工作线程池：收到 `op: "shutdown"` 刷盘后无需 `join` 阻塞在底层 I/O 的已取消线程即可退出 0。"""
+
+    def __init__(self, max_workers: int) -> None:
+        self._max_workers = max(1, max_workers)
+        self._queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._spawned = 0
+        self._idle = 0
+        self._closed = False
+
+    def submit(self, task: Callable[[], None]) -> None:
+        should_spawn = False
+        with self._lock:
+            if self._closed:
+                return
+            self._queue.put(task)
+            if self._idle == 0 and self._spawned < self._max_workers:
+                self._spawned += 1
+                should_spawn = True
+        if should_spawn:
+            threading.Thread(target=self._worker_loop, daemon=True).start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._lock:
+                if self._closed:
+                    return
+                self._idle += 1
+            item = self._queue.get()
+            with self._lock:
+                self._idle = max(0, self._idle - 1)
+            if item is None:
+                return
+            with contextlib.suppress(Exception):
+                item()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            spawned = self._spawned
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        for _ in range(spawned):
+            self._queue.put(None)
+
+
 @dataclass
 class _MultiplexRuntime:
     """`multiplex` 常驻循环的控制面共享状态。"""
@@ -844,7 +902,7 @@ class Plugin:
     ) -> None:
         tokens_lock = threading.Lock()
         active_tokens: dict[int, _CancelToken] = {}
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=MULTIPLEX_WORKERS)
+        pool = _DaemonWorkerPool(max_workers=MULTIPLEX_WORKERS)
 
         def cancel_all_active() -> None:
             with tokens_lock:
@@ -876,7 +934,7 @@ class Plugin:
             tokens_lock=tokens_lock,
             active_tokens=active_tokens,
             cancel_all_active=cancel_all_active,
-            submit_worker=lambda rid, op_n, r, tok: pool.submit(run_worker, rid, op_n, r, tok),
+            submit_worker=lambda rid, op_n, r, tok: pool.submit(functools.partial(run_worker, rid, op_n, r, tok)),
         )
 
         try:
@@ -890,7 +948,7 @@ class Plugin:
                 if not self._dispatch_multiplex_line(line, runtime):
                     return
         finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown()
 
     def _handle_multiplex_eof(
         self,
@@ -1054,14 +1112,20 @@ class Plugin:
         try:
             ctx.check_cancelled()
             if inspect.iscoroutinefunction(handler):
-                result = async_runner.run_coroutine(handler(ctx, req))
+                result = async_runner.run_coroutine(handler(ctx, req), ctx)
             else:
                 sync_handler = cast("SyncHandler", handler)
                 result = sync_handler(ctx, req)
         except PluginError as failure:
             channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": failure.to_wire()})
             return
+        except (concurrent.futures.CancelledError, asyncio.CancelledError):
+            channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": CancelledError().to_wire()})
+            return
         except Exception as error:
+            if ctx.is_cancelled:
+                channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": CancelledError().to_wire()})
+                return
             # 8.5.6：login 异常绝不在错误消息或回溯中输出敏感请求参数值
             if op == "login":
                 safe_msg = f"login 处理异常：{type(error).__name__}"

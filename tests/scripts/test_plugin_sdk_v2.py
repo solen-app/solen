@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO, cast
+from typing import IO, TYPE_CHECKING, TextIO, cast
 
 import solen_plugin
 from solen_plugin import AccountRequiredError, ControlUpdate, Plugin
@@ -33,12 +33,12 @@ def _open_pipe_pair() -> tuple[TextIO, TextIO]:
     return reader, writer
 
 
-def _send(writer: TextIO, payload: Mapping[str, object]) -> None:
+def _send(writer: IO[str], payload: Mapping[str, object]) -> None:
     writer.write(json.dumps(payload, ensure_ascii=True) + "\n")
     writer.flush()
 
 
-def _recv(reader: TextIO) -> dict[str, object]:
+def _recv(reader: IO[str]) -> dict[str, object]:
     line = reader.readline()
     assert line.endswith("\n"), f"未读到完整协议行：{line!r}"
     parsed: object = json.loads(line)
@@ -362,3 +362,97 @@ if __name__ == "__main__":
     assert [f["id"] for f in frames] == [0, 1]
     assert frames[1] == {"id": 1, "ok": {}}
     assert marker.read_text(encoding="utf-8") == "flushed"
+
+
+def test_async_handler_propagates_op_cancel_and_daemon_pool_exits_on_shutdown(tmp_path: Path) -> None:
+    async_req_id = 21
+    async_cancel_id = 22
+    blocking_req_id = 31
+    shutdown_req_id = 32
+    fast_limit_sec = 1.5
+    script = tmp_path / "async_cancel_and_daemon_exit.py"
+    marker = tmp_path / "shutdown_flushed.txt"
+    script.write_text(
+        f"""from __future__ import annotations
+import asyncio
+import time
+from collections.abc import Mapping
+from pathlib import Path
+import solen_plugin
+from solen_plugin import Plugin
+
+plugin = Plugin("async-mux", "1.0.0", protocol=2, session_mode="multiplex")
+
+@plugin.on("resolve")
+async def on_resolve(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    ctx.stage("entered_async")
+    await asyncio.sleep(30.0)
+    return {{"redirect": {{"url": "https://never.test"}}}}
+
+@plugin.on("download")
+def on_download(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+    ctx.stage("entered_blocking")
+    time.sleep(30.0)
+    return {{}}
+
+@plugin.on_shutdown
+def _on_shutdown() -> None:
+    Path({str(marker)!r}).write_text("flushed", encoding="utf-8")
+
+if __name__ == "__main__":
+    plugin.run()
+""",
+        encoding="utf-8",
+    )
+    sdk_dir = str(Path(solen_plugin.__file__).resolve().parent)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = sdk_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.Popen(
+        [sys.executable, str(script), "serve"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    try:
+        _send(proc.stdin, {"id": 0, "op": "hello", "protocol": 2, "session": {"mode": "multiplex", "scope": "plugin"}})
+        assert "ok" in _recv(proc.stdout)
+
+        # 1. async def 处理函数收到 op: "cancel" 时立即触发 future.cancel() 并回传 kind: "cancelled"
+        _send(proc.stdin, {"id": async_req_id, "op": "resolve", "url": "https://async.test/1"})
+        assert _recv(proc.stdout) == {"id": async_req_id, "stage": "entered_async"}
+        t0 = time.monotonic()
+        _send(proc.stdin, {"id": async_cancel_id, "op": "cancel", "target_id": async_req_id})
+        seen: dict[int, dict[str, object]] = {}
+        while async_req_id not in seen or async_cancel_id not in seen:
+            frame = _recv(proc.stdout)
+            fid = int(cast("int", frame["id"]))
+            if "ok" in frame or "error" in frame:
+                seen[fid] = frame
+        assert time.monotonic() - t0 < fast_limit_sec
+        assert seen[async_cancel_id] == {"id": async_cancel_id, "ok": {"cancelled": True}}
+        err_21 = solen_plugin.as_mapping(seen[async_req_id].get("error"))
+        assert err_21 is not None
+        assert err_21["kind"] == "cancelled"
+
+        # 2. 存在卡在底层阻塞调用中的工作线程时，收到 op: "shutdown" 跑完 @on_shutdown 后守护池不阻塞退出 0
+        _send(proc.stdin, {"id": blocking_req_id, "op": "download", "name": "stuck.bin"})
+        assert _recv(proc.stdout) == {"id": blocking_req_id, "stage": "entered_blocking"}
+        t_shut = time.monotonic()
+        _send(proc.stdin, {"id": shutdown_req_id, "op": "shutdown"})
+        assert _recv(proc.stdout) == {"id": shutdown_req_id, "ok": {}}
+        rc = proc.wait(timeout=fast_limit_sec)
+        assert time.monotonic() - t_shut < fast_limit_sec
+        assert rc == 0
+        assert marker.read_text(encoding="utf-8") == "flushed"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdin.close()
+        proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()

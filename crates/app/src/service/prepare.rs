@@ -1115,7 +1115,9 @@ impl Shared {
                         let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
                         self.commit(tx, applied)?;
                         drop(offers);
-                        lock(&self.offers).remove(&id);
+                        if lock(&self.offers).remove(&id).is_some() {
+                            self.events.send(Event::Stage { id, stage: None });
+                        }
                         return self.resume_in(&mut store, id, Run::Resume, false);
                     }
                     (Offer::AccountRequired(_), _) => {
@@ -1852,6 +1854,19 @@ impl Shared {
             let accounts = self
                 .write(|tx| store::plugin_accounts(tx, &plugin))
                 .map_err(|error| Stop::of(&error))?;
+            if let Some(bound) = task.plugin_account.as_ref()
+                && !accounts.iter().any(|a| &a.account_id == bound)
+            {
+                let wait = AccountWait {
+                    plugin: plugin.clone(),
+                    reason: solen_plugin::AccountReason::Expired,
+                    target: AccountWaitTarget::Specific(bound.clone()),
+                    message: String::new(),
+                    prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                };
+                let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                return Ok(Next::ask(Asked::account_required(offer, wait)));
+            }
             let attempt_account = if let Some(bound) = task.plugin_account.as_ref()
                 && !tried_accounts.contains(bound)
             {
@@ -1881,30 +1896,28 @@ impl Shared {
                 }
             };
             if attempt_account.is_none() && (!rejected_accounts.is_empty() || tried_anonymous) {
-                let (reason, target, message) = if !rejected_accounts.is_empty() {
+                let (reason, target, prompt) = if !rejected_accounts.is_empty() {
                     (
                         solen_plugin::AccountReason::Forbidden,
                         AccountWaitTarget::OtherAccount(rejected_accounts),
-                        "当前已登录账号无权访问此内容，请登录其他有权访问的账号".to_owned(),
+                        crate::AccountWaitPrompt::OtherAuthorizedAccountRequired,
                     )
                 } else {
                     (
                         solen_plugin::AccountReason::Missing,
                         AccountWaitTarget::AnyAccount,
-                        "此内容需要登录插件账号后才能访问".to_owned(),
+                        crate::AccountWaitPrompt::SignInRequired,
                     )
                 };
                 let wait = AccountWait {
                     plugin: plugin.clone(),
                     reason,
                     target,
-                    message,
+                    message: String::new(),
+                    prompt: Some(prompt),
                 };
                 let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
-                return Ok(Next::ask(Asked {
-                    account_wait: Some(wait),
-                    ..Asked::plain(offer)
-                }));
+                return Ok(Next::ask(Asked::account_required(offer, wait)));
             }
             if attempt_account.is_none() {
                 tried_anonymous = true;
@@ -1918,7 +1931,6 @@ impl Shared {
             let effective = self.effective_headers(task.id, &task.spec.headers);
             let resolving = self
                 .resolving_with(
-                    &plugin,
                     runner,
                     task.spec.url.clone(),
                     &effective,
@@ -1972,11 +1984,16 @@ impl Shared {
                     };
                     let target = match reason {
                         solen_plugin::AccountReason::Missing => {
-                            if used.is_none() && has_untried_active()? {
+                            if let Some(ref acc) = used
+                                && task.plugin_account.as_deref() == Some(acc.as_str())
+                            {
+                                AccountWaitTarget::Specific(acc.clone())
+                            } else if used.is_none() && has_untried_active()? {
                                 fallback_to_other_active = true;
                                 continue;
+                            } else {
+                                AccountWaitTarget::AnyAccount
                             }
-                            AccountWaitTarget::AnyAccount
                         }
                         solen_plugin::AccountReason::Expired => {
                             if let Some(acc) = used {
@@ -2023,17 +2040,23 @@ impl Shared {
                             }
                         }
                     };
+                    let prompt = message.trim().is_empty().then_some(match &target {
+                        AccountWaitTarget::OtherAccount(_) => {
+                            crate::AccountWaitPrompt::OtherAuthorizedAccountRequired
+                        }
+                        AccountWaitTarget::AnyAccount | AccountWaitTarget::Specific(_) => {
+                            crate::AccountWaitPrompt::SignInRequired
+                        }
+                    });
                     let wait = AccountWait {
                         plugin: plugin.clone(),
                         reason,
                         target,
                         message,
+                        prompt,
                     };
                     let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
-                    return Ok(Next::ask(Asked {
-                        account_wait: Some(wait),
-                        ..Asked::plain(offer)
-                    }));
+                    return Ok(Next::ask(Asked::account_required(offer, wait)));
                 }
                 Err(error @ PluginError::Login(_)) => {
                     let failure = Failure::of_plugin(&error);

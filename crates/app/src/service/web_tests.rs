@@ -256,7 +256,6 @@ fn plugins_that_cannot_start_are_marked_broken() {
         .handle
         .shared
         .resolving_with(
-            TEST_PLUGIN,
             runner,
             page,
             &[],

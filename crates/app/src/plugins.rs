@@ -346,6 +346,61 @@ pub struct SiteChoice {
     pub plugins: Vec<String>,
 }
 
+/// 登录了不匹配等待目标的其他账号时的结构化附加提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountMismatchNotice {
+    /// 任务绑定了特定账号 `expected_id`，刚刚登录的是 `logged_in_name`。
+    BoundToSpecific {
+        logged_in_name: String,
+        expected_id: String,
+    },
+    /// 刚刚登录的 `logged_in_name` 无权访问此内容，需登录其他有权账号。
+    AccountForbidden { logged_in_name: String },
+}
+
+impl AccountMismatchNotice {
+    pub fn format(&self, lang: crate::Language) -> String {
+        match (self, lang) {
+            (
+                Self::BoundToSpecific {
+                    logged_in_name,
+                    expected_id,
+                },
+                crate::Language::Hans,
+            ) => format!(
+                "已登录 {logged_in_name}，但此任务绑定账号 {expected_id}，请登录原账号后继续"
+            ),
+            (
+                Self::BoundToSpecific {
+                    logged_in_name,
+                    expected_id,
+                },
+                crate::Language::Hant,
+            ) => format!(
+                "已登入 {logged_in_name}，但此任務綁定帳號 {expected_id}，請登入原帳號後繼續"
+            ),
+            (
+                Self::BoundToSpecific {
+                    logged_in_name,
+                    expected_id,
+                },
+                crate::Language::English,
+            ) => format!(
+                "Signed in as {logged_in_name}, but this task is bound to account {expected_id}. Sign in to the original account to continue."
+            ),
+            (Self::AccountForbidden { logged_in_name }, crate::Language::Hans) => {
+                format!("账号 {logged_in_name} 无权访问此内容，请登录有权访问的其他账号")
+            }
+            (Self::AccountForbidden { logged_in_name }, crate::Language::Hant) => {
+                format!("帳號 {logged_in_name} 無權存取此內容，請登入有權存取的其他帳號")
+            }
+            (Self::AccountForbidden { logged_in_name }, crate::Language::English) => format!(
+                "Account {logged_in_name} cannot access this content. Sign in with another authorized account."
+            ),
+        }
+    }
+}
+
 /// 任务因 `account_required` 暂停等待插件账号登录时的非敏感状态摘要（[`crate::Offer::AccountRequired`]）。
 ///
 /// 不包含任何交互视图、二维码 `payload` 或输入字段，可安全用于舞台引导与跨重启恢复。
@@ -360,8 +415,11 @@ pub struct AccountOffer {
     pub reason: AccountReason,
     pub target: AccountWaitTarget,
     pub message: String,
-    /// 最近一次登录了其他不匹配账号时的附加提示（如原任务绑定了另一特定账号）。
+    pub prompt: Option<crate::AccountWaitPrompt>,
+    /// 最近一次登录了其他不匹配账号时的附加提示（按生效语言格式化的文本，供控制协议等直接使用）。
     pub notice: Option<String>,
+    /// 结构化不匹配原因（供桌面端在运行期动态切换语言时即时重绘三语文案）。
+    pub mismatch: Option<Box<AccountMismatchNotice>>,
 }
 
 /// 原生插件交互会话（`login` 或 `browse`）在桌面端本地渲染器中的实时快照。

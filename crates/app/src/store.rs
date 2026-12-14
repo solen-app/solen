@@ -1875,8 +1875,7 @@ pub(crate) fn all_plugin_accounts(
     Ok(out)
 }
 
-#[cfg(test)]
-fn default_active_plugin_account(
+pub(crate) fn default_active_plugin_account(
     tx: &Transaction<'_>,
     plugin: &str,
 ) -> Result<Option<String>, Error> {
@@ -6266,6 +6265,7 @@ mod tests {
                     reason: solen_plugin::AccountReason::Missing,
                     target: crate::AccountWaitTarget::AnyAccount,
                     message: "请登录".into(),
+                    prompt: None,
                 };
                 set_status_with_wait(&tx, id, &Status::Waiting(ask), Some(&wait)).unwrap();
                 let loaded = get(&tx, id).unwrap().unwrap();
@@ -6850,7 +6850,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(has_batch_idx, 1, "重建 task_v20 后必须保留 idx_task_batch 索引");
+        assert_eq!(
+            has_batch_idx, 1,
+            "重建 task_v20 后必须保留 idx_task_batch 索引"
+        );
         let tasks = list(&tx).unwrap();
         assert_eq!(tasks.len(), 2);
         let web_id = tasks[0].id;
@@ -6860,7 +6863,13 @@ mod tests {
         assert_eq!(tasks[0].account_wait, None);
         assert_eq!(tasks[0].web_saved_bytes, 0);
         assert_eq!(
-            tasks[1].spec.file().unwrap().expected.etag_origin.as_deref(),
+            tasks[1]
+                .spec
+                .file()
+                .unwrap()
+                .expected
+                .etag_origin
+                .as_deref(),
             Some("https://cdn.example.test")
         );
         // 编号计数器保留（id=3 已删，新任务应分配 4）
@@ -6947,6 +6956,7 @@ mod tests {
             reason: solen_plugin::AccountReason::Expired,
             target: crate::AccountWaitTarget::Specific("10003".into()),
             message: "会话已过期".into(),
+            prompt: None,
         };
         set_status_with_wait(
             &tx,

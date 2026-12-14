@@ -9,13 +9,22 @@ use crate::tasks::Row;
 use crate::theme;
 
 pub(super) fn scene(row: &Row, offer: &AccountOffer, around: &Around<'_>) -> Scene {
+    let lang = crate::i18n::current();
     let plugin_name = crate::i18n::plugin(&offer.name, &offer.name_i18n);
     let mut notes = Vec::new();
-    if !offer.message.trim().is_empty() {
-        notes.push(Note::plain(offer.message.clone()));
+    let message = offer
+        .prompt
+        .map_or(offer.message.as_str(), |p| p.text(lang));
+    if !message.trim().is_empty() {
+        notes.push(Note::plain(message.to_owned()));
     }
-    if let Some(notice) = &offer.notice {
-        notes.push(Note::warn(notice.clone()));
+    let notice = offer
+        .mismatch
+        .as_ref()
+        .map(|m| m.format(lang))
+        .or_else(|| offer.notice.clone());
+    if let Some(notice) = notice {
+        notes.push(Note::warn(notice));
     }
 
     let mut source_parts = Vec::new();

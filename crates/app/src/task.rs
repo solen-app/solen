@@ -504,6 +504,47 @@ impl AccountWaitTarget {
     }
 }
 
+/// 宿主侧合成的账号等待兜底提示种类（按生效语言渲染简/繁/英文案，避免硬编码单语种穿透）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AccountWaitPrompt {
+    /// 匿名访问需要登录任意插件账号。
+    SignInRequired,
+    /// 当前已登录账号均无权访问（`Forbidden`），需要登录其他有权账号。
+    OtherAuthorizedAccountRequired,
+    /// 任务绑定的原账号已退出登录，需要重新登录该原账号。
+    BoundAccountLoggedOut,
+}
+
+impl AccountWaitPrompt {
+    pub const fn text(self, lang: crate::Language) -> &'static str {
+        match (self, lang) {
+            (Self::SignInRequired, crate::Language::Hans) => "此内容需要登录插件账号后才能访问",
+            (Self::SignInRequired, crate::Language::Hant) => "此內容需要登入外掛帳號後才能存取",
+            (Self::SignInRequired, crate::Language::English) => {
+                "Sign in to a plugin account to access this content."
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::Hans) => {
+                "当前已登录账号无权访问此内容，请登录其他有权访问的账号"
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::Hant) => {
+                "目前已登入帳號無權存取此內容，請登入其他有權存取的帳號"
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::English) => {
+                "Signed-in accounts cannot access this content. Sign in with another authorized account."
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::Hans) => {
+                "原绑定账号已退出登录，请重新登录该账号后继续"
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::Hant) => {
+                "原綁定帳號已登出，請重新登入該帳號後繼續"
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::English) => {
+                "The bound account was signed out. Sign in to that account again to continue."
+            }
+        }
+    }
+}
+
 /// 因 `account_required` 暂停任务的跨重启持久化等待上下文。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AccountWait {
@@ -511,6 +552,8 @@ pub struct AccountWait {
     pub reason: solen_plugin::AccountReason,
     pub target: AccountWaitTarget,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<AccountWaitPrompt>,
 }
 
 /// 存储里的一个任务。

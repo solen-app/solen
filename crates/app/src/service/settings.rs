@@ -169,6 +169,9 @@ impl Shared {
                 Setting::Seeding(seeding) => {
                     self.seeding.send_replace(seeding);
                 }
+                Setting::Language(language) => {
+                    self.language.send_replace(language);
+                }
                 Setting::UploadLimit(limit) => self.bt.set_upload_limit(limit),
                 Setting::TorrentProxy(proxy) => {
                     self.bt.set_proxy(proxy);
@@ -194,7 +197,6 @@ impl Shared {
                 // 用到时读存储里的，或在上面生效了
                 Setting::Folder(_)
                 | Setting::Theme(_)
-                | Setting::Language(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebPreference(_)
                 | Setting::MaxHeight(_)

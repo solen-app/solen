@@ -417,6 +417,27 @@ impl Shared {
             .await
             .map_err(|error| Stop::disk(&work_dir, &error))?;
         let account_id = current_task.plugin_account.clone();
+        if let Some(ref bound) = account_id {
+            let exists = {
+                let mut store = lock(&self.store);
+                let tx = store
+                    .transaction()
+                    .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?;
+                store::plugin_accounts(&tx, &spec.plugin)
+                    .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?
+                    .iter()
+                    .any(|a| &a.account_id == bound)
+            };
+            if !exists {
+                return Err(Stop::AccountRequired(AccountWait {
+                    plugin: spec.plugin.clone(),
+                    reason: AccountReason::Expired,
+                    target: AccountWaitTarget::Specific(bound.clone()),
+                    message: String::new(),
+                    prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                }));
+            }
+        }
         let effective = self.effective_headers(current_task.id, &current_task.spec.headers);
         let request = ResolveRequest {
             url: current_task.spec.url.clone(),
@@ -649,23 +670,31 @@ impl Shared {
             } => Stop::failed(FailureKind::WebDenied, message),
             PluginError::AccountRequired {
                 reason,
-                account_id: reported,
+                account_id: _,
                 message,
             } => {
-                let used = task_account.map(str::to_owned).or(reported);
+                // 严格以宿主任务实际绑定的 task_account 为准，禁止匿名槽不可信插件返回的 account_id 污染其他活跃账号或伪造 Specific 绑定
+                let used = task_account.map(str::to_owned);
                 let target = if let Some(acc) = used {
-                    let _ =
-                        self.write(|tx| store::mark_plugin_account_expired(tx, &spec.plugin, &acc));
-                    self.plugin_changed(&spec.plugin);
+                    if reason == AccountReason::Expired {
+                        let _ = self
+                            .write(|tx| store::mark_plugin_account_expired(tx, &spec.plugin, &acc));
+                        self.plugin_changed(&spec.plugin);
+                    }
                     AccountWaitTarget::Specific(acc)
                 } else {
                     AccountWaitTarget::AnyAccount
                 };
+                let prompt = message
+                    .trim()
+                    .is_empty()
+                    .then_some(crate::AccountWaitPrompt::SignInRequired);
                 Stop::AccountRequired(AccountWait {
                     plugin: spec.plugin.clone(),
                     reason,
                     target,
                     message,
+                    prompt,
                 })
             }
             other => Stop::plugin(&other),
