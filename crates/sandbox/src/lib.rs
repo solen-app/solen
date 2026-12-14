@@ -6,7 +6,7 @@
 //!   仅允许 IP 出站连接与系统 DNS 解析，拒绝本地其他 Unix 域套接字与端口监听）。
 //! - **Linux**：经 Landlock 施加文件系统白名单（同上读写与执行边界）、禁止监听本地端口及跨沙盒抽象套接字/信号。
 //! - **Windows**：经受限主令牌（`CreateRestrictedToken` 双重 DACL 校验 + 低完整性级别 `Low Mandatory Level`）、按路径确定性隔离 SID
-//!   最小权限 NTFS DACL（运行时与依赖 `site_dir` 只读加可执行映射，所属槽 `data`/`cache` 可读写且严格禁执行 W^X，阻断访问兄弟账号槽、
+//!   最小权限 NTFS DACL（运行时与依赖 `site_dir` 只读加可执行映射，所属槽 `data`/`cache` 仅授予无执行位的读写修改目录继承权限，阻断访问兄弟账号槽、
 //!   其他插件、宿主 `tasks.sqlite` 与用户主目录敏感文件）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单与独立
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object 原子进程树回收。当数据目录位于不支持持久文件权限的磁盘（如 FAT32 / exFAT /
 //!   网络共享卷）时如实回报 [`UnsupportedReason::FilesystemLacksAcls`]，绝不伪装成已强隔离，同时仍由 Job Object 托管进程树。

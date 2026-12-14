@@ -367,6 +367,7 @@ fn write_record(record_path: &Path, endpoint: &Path, token: &str) -> Result<(), 
         file.sync_all()
     });
     written
+        .and_then(|()| solen_sandbox::restrict_path_to_current_user(&temp))
         .and_then(|()| std::fs::rename(&temp, record_path))
         .map_err(|error| format!("写不下桥接记录 {}：{error}", record_path.display()))
 }

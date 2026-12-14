@@ -12,13 +12,22 @@ use std::path::Path;
 #[cfg(any(windows, test))]
 use sha2::{Digest as _, Sha256};
 
-/// 将 UTF-16 单元序列中的 ASCII / 基本拉丁大写折叠为统一大写键，用于 Windows 环境变量名去重与排序。
+/// 将 UTF-16 单元序列中的合法字符折叠为统一大写键，同时原样保留未配对代理项（unpaired surrogate），杜绝 `U+FFFD` 替换碰撞。
 #[cfg(any(windows, test))]
 pub(crate) fn fold_env_key_utf16(units: &[u16]) -> Vec<u16> {
-    String::from_utf16_lossy(units)
-        .to_uppercase()
-        .encode_utf16()
-        .collect()
+    let mut out = Vec::with_capacity(units.len());
+    let mut buf = [0u16; 2];
+    for item in char::decode_utf16(units.iter().copied()) {
+        match item {
+            Ok(ch) => {
+                for upper in ch.to_uppercase() {
+                    out.extend_from_slice(upper.encode_utf16(&mut buf));
+                }
+            }
+            Err(unpaired) => out.push(unpaired.unpaired_surrogate()),
+        }
+    }
+    out
 }
 
 /// 按 Windows UCRT / `CommandLineToArgvW` 规则将可执行程序路径与参数数组编码为以 NUL 结尾的 UTF-16 命令行。
@@ -404,5 +413,16 @@ mod tests {
             expand_file_generic_mask(0x4000_0000) & 0x0012_0116,
             0x0012_0116
         );
+    }
+
+    #[test]
+    fn unpaired_utf16_surrogate_env_keys_do_not_collide() {
+        let k1 = [b'k' as u16, b'_' as u16, 0xD800];
+        let k2 = [b'K' as u16, b'_' as u16, 0xD801];
+        let f1 = fold_env_key_utf16(&k1);
+        let f2 = fold_env_key_utf16(&k2);
+        assert_eq!(f1, vec![b'K' as u16, b'_' as u16, 0xD800]);
+        assert_eq!(f2, vec![b'K' as u16, b'_' as u16, 0xD801]);
+        assert_ne!(f1, f2);
     }
 }

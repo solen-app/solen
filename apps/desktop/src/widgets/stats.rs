@@ -16,6 +16,8 @@ pub struct Stat {
     unit: Option<SharedString>,
     /// 读数是一段文字（保存位置、代理）：字小一号，放不下时截断
     plain: bool,
+    /// 文字读数放不下时折行完整显示（用于插件详情的安全隔离机制与未隔离原因）
+    wrap: bool,
     /// 最近一段时间的速度（字节每秒，旧的在前）
     history: Option<Vec<f64>>,
     /// 单任务限速标签：Some(None) 表示不限，Some(Some(bps)) 表示已限速
@@ -30,6 +32,7 @@ impl Stat {
             value: value.into(),
             unit: None,
             plain: false,
+            wrap: false,
             history: None,
             speed_limit: None,
         }
@@ -41,6 +44,12 @@ impl Stat {
             plain: true,
             ..Stat::new(label, value)
         }
+    }
+
+    /// 文字读数放不下时折行完整展示，不做单行省略截断。
+    pub fn wrap(mut self) -> Stat {
+        self.wrap = true;
+        self
     }
 
     /// 数后面小一号的单位。
@@ -142,13 +151,29 @@ fn render_stats(
                         .child(stat.label)
                         .children(limit_el),
                 )
-                .child(value(stat.value, stat.unit, stat.plain))
+                .child(value(stat.value, stat.unit, stat.plain, stat.wrap))
                 .children(stat.history.map(spark))
         }))
 }
 
-/// 读数：数 20 号，单位 12 号；文字 15 号，与数同高。放不下时截断。
-fn value(value: SharedString, unit: Option<SharedString>, plain: bool) -> Div {
+/// 读数：数 20 号，单位 12 号；文字 15 号，默认与数同高且放不下时截断，`wrap` 时折行完整展示。
+fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: bool) -> Div {
+    if wrap {
+        return div()
+            .mt(px(4.))
+            .min_h(px(26.))
+            .flex()
+            .items_center()
+            .text_size(px(if plain { 15. } else { 20. }))
+            .line_height(px(22.))
+            .child(div().min_w_0().child(value).children(unit.map(|unit| {
+                div()
+                    .ml(px(4.))
+                    .text_size(px(12.))
+                    .text_color(theme::ink_2())
+                    .child(unit)
+            })));
+    }
     div()
         .mt(px(4.))
         .h(px(26.))

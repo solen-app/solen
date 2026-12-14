@@ -640,9 +640,11 @@ impl Home {
             let parent = target.parent().expect("版本目录在插件的目录下");
             std::fs::create_dir_all(parent).map_err(|error| InstallError::disk(parent, &error))?;
             if let Some(installed_root) = parent.parent() {
-                let _ = solen_sandbox::restrict_path_to_current_user(installed_root);
+                solen_sandbox::restrict_path_to_current_user(installed_root)
+                    .map_err(|error| InstallError::disk(installed_root, &error))?;
             }
-            let _ = solen_sandbox::restrict_path_to_current_user(parent);
+            solen_sandbox::restrict_path_to_current_user(parent)
+                .map_err(|error| InstallError::disk(parent, &error))?;
             rename_blocking(&from, &target)
         })
         .await?;

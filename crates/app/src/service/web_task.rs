@@ -735,9 +735,11 @@ impl Shared {
                     .await
                     .map_err(|err| Stop::disk(base.verified_dir, &err))?;
                 if let Some(verified_root) = base.verified_dir.parent() {
-                    let _ = solen_plugin::restrict_path_to_current_user(verified_root);
+                    solen_plugin::restrict_path_to_current_user(verified_root)
+                        .map_err(|err| Stop::disk(verified_root, &err))?;
                 }
-                let _ = solen_plugin::restrict_path_to_current_user(base.verified_dir);
+                solen_plugin::restrict_path_to_current_user(base.verified_dir)
+                    .map_err(|err| Stop::disk(base.verified_dir, &err))?;
                 match promote_and_verify_staged_track(
                     &staging_file,
                     &verified_file,
@@ -970,9 +972,11 @@ impl Shared {
                     .await
                     .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
                 if let Some(verified_root) = ctx.verified_dir.parent() {
-                    let _ = solen_plugin::restrict_path_to_current_user(verified_root);
+                    solen_plugin::restrict_path_to_current_user(verified_root)
+                        .map_err(|err| Stop::disk(verified_root, &err))?;
                 }
-                let _ = solen_plugin::restrict_path_to_current_user(ctx.verified_dir);
+                solen_plugin::restrict_path_to_current_user(ctx.verified_dir)
+                    .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
                 let verified_size = promote_and_verify_staged_track(
                     &staging_file,
                     &verified_file,

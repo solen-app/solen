@@ -38,17 +38,11 @@ impl DataDir {
         local_data_dir: Option<&Path>,
         roaming_data_dir: Option<&Path>,
     ) -> Option<DataDir> {
-        let resolved = if cfg!(target_os = "windows") {
+        if cfg!(target_os = "windows") {
             resolve_windows(exe_dir, local_data_dir, roaming_data_dir)
         } else {
             resolve_unix(roaming_data_dir)
-        };
-        if let Some(ref dir) = resolved
-            && dir.root.is_dir()
-        {
-            let _ = solen_plugin::restrict_path_to_current_user(&dir.root);
         }
-        resolved
     }
 
     /// 任务存储文件路径（`<root>/tasks.sqlite`）。

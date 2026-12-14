@@ -294,19 +294,22 @@ impl PluginsView {
             .map_or(0, |r| r.updated_at);
 
         let stats_cells = vec![
-            Stat::text(tr!("类型", "類型", "Type"), text::ops_summary(ops)),
+            Stat::text(tr!("类型", "類型", "Type"), text::ops_summary(ops)).wrap(),
             Stat::text(
                 tr!("更新于", "更新於", "Updated"),
                 text::updated_label(updated_at),
-            ),
+            )
+            .wrap(),
             Stat::text(
                 tr!("运行", "執行", "Isolation"),
                 crate::i18n::isolation(isolation),
-            ),
+            )
+            .wrap(),
             Stat::text(
                 tr!("权限", "權限", "Access"),
                 text::permissions_summary(permissions),
-            ),
+            )
+            .wrap(),
         ];
 
         let mut sections: Vec<AnyElement> = Vec::new();

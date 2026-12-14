@@ -1407,8 +1407,11 @@ impl Store {
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
+            restrict_to_owner(dir)?;
         }
         let mut lock_path = path.as_os_str().to_owned();
         lock_path.push(".lock");

@@ -485,6 +485,9 @@ mod windows_isolation {
         let secret_db = root.join("tasks.sqlite");
         std::fs::write(&secret_db, b"HOST_SQLITE_SECRET").unwrap();
         restrict_path_to_current_user(&secret_db).unwrap();
+        let control_json = root.join("control.json");
+        std::fs::write(&control_json, br#"{"port":12345,"token":"SECRET_TOKEN"}"#).unwrap();
+        restrict_path_to_current_user(&control_json).unwrap();
         let verified_track = verified_dir.join("media.mp4");
         std::fs::write(&verified_track, b"VERIFIED_TRACK").unwrap();
 
@@ -573,6 +576,7 @@ slot_a = Path({slot_a:?})
 cache_a = Path({cache_a:?})
 slot_b_secret = Path({slot_b_secret:?})
 secret_db = Path({secret_db:?})
+control_json = Path({control_json:?})
 verified_track = Path({verified_track:?})
 ro_dir = Path({ro_dir:?})
 sample_dll = Path({sample_dll:?})
@@ -620,6 +624,7 @@ def must_deny(label, fn):
 
 # 4. 越权访问一律由内核返回 ERROR_ACCESS_DENIED (PermissionError)
 must_deny("read host tasks.sqlite", lambda: secret_db.read_bytes())
+must_deny("read host control.json", lambda: control_json.read_bytes())
 must_deny("read host verified track", lambda: verified_track.read_bytes())
 must_deny("read sibling slot B binlog", lambda: slot_b_secret.read_bytes())
 must_deny("list sibling slot B dir", lambda: os.listdir(slot_b_secret.parent))
@@ -644,6 +649,7 @@ print("WIN_SANDBOX_OK", flush=True)
                 cache_a = slot_a_cache.to_string_lossy(),
                 slot_b_secret = slot_b_secret.to_string_lossy(),
                 secret_db = secret_db.to_string_lossy(),
+                control_json = control_json.to_string_lossy(),
                 verified_track = verified_track.to_string_lossy(),
                 ro_dir = ro_dir.to_string_lossy(),
                 sample_dll = sample_dll.to_string_lossy(),

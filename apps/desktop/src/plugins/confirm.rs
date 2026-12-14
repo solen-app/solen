@@ -280,9 +280,9 @@ impl PluginsView {
             ),
             Isolation::Isolated(SandboxBackend::WindowsRestrictedToken) => (
                 tr!(
-                    "插件是任意代码。在这台设备上将以低完整性受限令牌、最小目录权限（W^X）与独立 Job Object 隔离运行：只读运行时与插件包，仅可读写所属数据目录并访问网络，无法访问其他账号、应用数据库与个人文件。",
-                    "外掛是任意程式碼。在這台裝置上將以低完整性受限權杖、最小目錄權限（W^X）與獨立 Job Object 隔離執行：唯讀執行階段與外掛包，僅可讀寫所屬資料目錄並存取網路，無法存取其他帳號、應用程式資料庫與個人檔案。",
-                    "Plugins run arbitrary code. On this device the subprocess runs with a Low-IL Restricted Token, W^X folder ACLs and a dedicated Job Object: read-only runtime and package, write access limited to its own data slot, plus outbound network, blocking access to other accounts, Solen’s database and personal files."
+                    "插件是任意代码。在这台设备上将以低完整性受限令牌、最小目录权限与独立 Job Object 隔离运行：只读运行时与插件包，仅可读写所属数据目录并访问网络，无法访问其他账号、应用数据库与个人文件。",
+                    "外掛是任意程式碼。在這台裝置上將以低完整性受限權杖、最小目錄權限與獨立 Job Object 隔離執行：唯讀執行階段與外掛包，僅可讀寫所屬資料目錄並存取網路，無法存取其他帳號、應用程式資料庫與個人檔案。",
+                    "Plugins run arbitrary code. On this device the subprocess runs with a Low-IL Restricted Token, least-privilege folder ACLs and a dedicated Job Object: read-only runtime and package, write access limited to its own data slot, plus outbound network, blocking access to other accounts, Solen’s database and personal files."
                 ),
                 false,
             ),

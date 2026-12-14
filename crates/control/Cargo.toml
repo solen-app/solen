@@ -13,6 +13,7 @@ axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 getrandom.workspace = true
 solen-app = { path = "../app" }
+solen-sandbox = { path = "../sandbox" }
 hs-m3u8-core.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
