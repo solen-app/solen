@@ -1,7 +1,7 @@
 [package]
 name = "solen-sandbox"
 version.workspace = true
-description = "Process sandboxing for untrusted plugin subprocesses (macOS disclaim + Seatbelt, Linux Landlock)"
+description = "Process sandboxing for untrusted plugin subprocesses (macOS disclaim + Seatbelt, Linux Landlock, Windows Restricted Token + Job Object)"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,21 +9,22 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+sha2 = "0.11.1"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
 
-# 这个 crate 在启动隔离插件子进程时需注册 `CommandExt::pre_exec`（macOS 另经 `dlsym` 调用 `libSystem` 的
-# `responsibility_spawnattrs_setdisclaim` 与 `posix_spawn`），只能使用 `unsafe`；其余业务 crate 保持禁止 `unsafe`。
-# 每个 `unsafe` 块均须写明安全前置条件。
+# 这个 crate 封装三端操作系统级进程隔离原语（Unix `CommandExt::pre_exec`、macOS `dlsym` `responsibility_spawnattrs_setdisclaim`
+# 与 `posix_spawn`、Windows Job Object / 受限主令牌 / NTFS DACL 与句柄白名单），是唯一放行 `unsafe` 的无业务底层沙盒 crate；
+# 其余业务 crate 保持 `unsafe_code = "forbid"`。每个 `unsafe` 块均须写明安全前置条件。
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

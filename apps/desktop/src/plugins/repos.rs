@@ -29,8 +29,13 @@ pub(super) struct ReposModal {
 impl ReposModal {
     pub fn new(window: &mut Window, cx: &mut Context<PluginsView>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 owner/repo 或 https://github.com/owner/repo")
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "例如 owner/repo 或 https://github.com/owner/repo",
+                    "例如 owner/repo 或 https://github.com/owner/repo",
+                    "e.g. owner/repo or https://github.com/owner/repo"
+                )
+            })
         });
         let sub = cx.subscribe_in(
             &input,
@@ -128,7 +133,7 @@ impl PluginsView {
                                                 .flex_none()
                                                 .text_size(px(11.))
                                                 .text_color(theme::ink_3())
-                                                .child("官方默认"),
+                                                .child(tr!("官方默认", "官方預設", "Official")),
                                         )
                                     }),
                             )
@@ -148,7 +153,11 @@ impl PluginsView {
                         row.child(
                             Button::new(
                                 SharedString::from(format!("remove-repo-{repo_name}")),
-                                if confirming { "确认移除" } else { "移除" },
+                                if confirming {
+                                    tr!("确认移除", "確認移除", "Confirm removal")
+                                } else {
+                                    tr!("移除", "移除", "Remove")
+                                },
                                 if confirming { Kind::Warn } else { Kind::Text },
                             )
                             .size(Size::Small)
@@ -171,7 +180,7 @@ impl PluginsView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(widgets::caption("添加第三方插件仓库（GitHub）"))
+            .child(widgets::caption(tr!("添加第三方插件仓库（GitHub）", "新增第三方外掛儲存庫（GitHub）", "Add a third-party repository (GitHub)")))
             .child(
                 div()
                     .flex()
@@ -185,7 +194,7 @@ impl PluginsView {
                     )
                     .when(repos_modal.pending_confirm.is_none(), |row| {
                         row.child(
-                            Button::new("repo-add-prepare", "添加", Kind::Secondary)
+                            Button::new("repo-add-prepare", tr!("添加", "新增", "Add"), Kind::Secondary)
                                 .size(Size::Small)
                                 .disabled(repos_modal.adding)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -207,8 +216,7 @@ impl PluginsView {
                         .flex_col()
                         .gap(px(10.))
                         .child(widgets::note(
-                            format!(
-                                "第三方仓库中的插件由 {pending} 的维护者审阅与发布，Solen 仅按索引拉取并校验清单，不对其中插件的安全性负责。添加后将立即验证其 index.json 索引。"
+                            tr_format!("第三方仓库中的插件由 {pending} 的维护者审阅与发布，Solen 仅按索引拉取并校验清单，不对其中插件的安全性负责。添加后将立即验证其 index.json 索引。", "第三方儲存庫中的外掛由 {pending} 的維護者審閱與發布，Solen 僅按索引拉取並驗證清單，不對其中外掛的安全性負責。新增後將立即驗證其 index.json 索引。", "The maintainers of {pending} review and publish these plugins. Solen verifies the index and manifests but cannot guarantee plugin safety. Adding the repository checks index.json immediately."
                             ),
                             true,
                         ))
@@ -219,7 +227,7 @@ impl PluginsView {
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
-                                    Button::new("repo-confirm-back", "取消", Kind::Text)
+                                    Button::new("repo-confirm-back", tr!("取消", "取消", "Cancel"), Kind::Text)
                                         .size(Size::Small)
                                         .disabled(repos_modal.adding)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -234,9 +242,9 @@ impl PluginsView {
                                     Button::new(
                                         "repo-confirm-add",
                                         if repos_modal.adding {
-                                            "正在验证索引…"
+                                            tr!("正在验证索引…", "正在驗證索引…", "Checking index…")
                                         } else {
-                                            "确认添加"
+                                            tr!("确认添加", "確認新增", "Confirm addition")
                                         },
                                         Kind::Primary,
                                     )
@@ -269,7 +277,7 @@ impl PluginsView {
                     .flex_none()
                     .text_size(px(19.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("插件仓库"),
+                    .child(tr!("插件仓库", "外掛儲存庫", "Repositories")),
             )
             .child(repo_rows)
             .child(add_section)
@@ -283,7 +291,7 @@ impl PluginsView {
                     .items_center()
                     .justify_end()
                     .child(
-                        Button::new("repos-close", "关闭", Kind::Text)
+                        Button::new("repos-close", tr!("关闭", "關閉", "Close"), Kind::Text)
                             .disabled(repos_modal.adding)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = None;
@@ -295,17 +303,38 @@ impl PluginsView {
 
     fn repo_status_text(&self, repository: &str) -> (String, bool) {
         match &self.index {
-            IndexState::Loading => ("正在加载索引…".to_owned(), false),
+            IndexState::Loading => (
+                tr!("正在加载索引…", "正在載入索引…", "Loading index…").to_owned(),
+                false,
+            ),
             IndexState::Ready(list) => {
                 match list
                     .iter()
                     .find(|entry| entry.repo.repository.eq_ignore_ascii_case(repository))
                 {
                     Some(entry) => match &entry.result {
-                        Ok(idx) => (format!("共 {} 个插件", idx.plugins.len()), false),
-                        Err(reason) => (format!("索引加载失败：{reason}"), true),
+                        Ok(idx) => (
+                            tr_format!(
+                                "共 {} 个插件",
+                                "共 {} 個外掛",
+                                "Plugins · {}",
+                                idx.plugins.len()
+                            ),
+                            false,
+                        ),
+                        Err(reason) => (
+                            tr_format!(
+                                "索引加载失败：{reason}",
+                                "索引載入失敗：{reason}",
+                                "Could not load index. {reason}"
+                            ),
+                            true,
+                        ),
                     },
-                    None => ("尚未加载索引".to_owned(), false),
+                    None => (
+                        tr!("尚未加载索引", "尚未載入索引", "Index not loaded").to_owned(),
+                        false,
+                    ),
                 }
             }
         }
@@ -348,7 +377,7 @@ impl PluginsView {
             Err(error) => {
                 if let Some(Modal::Repos(modal)) = &mut self.modal {
                     modal.confirm_remove = None;
-                    modal.error = Some(error.to_string());
+                    modal.error = Some(crate::i18n::error(&error));
                 }
             }
         }
@@ -382,7 +411,11 @@ impl PluginsView {
                     .any(|existing| existing.repository.eq_ignore_ascii_case(&repo))
                 {
                     if let Some(Modal::Repos(modal)) = &mut self.modal {
-                        modal.error = Some(format!("插件仓库 {repo} 已在列表中"));
+                        modal.error = Some(tr_format!(
+                            "插件仓库 {repo} 已在列表中",
+                            "外掛儲存庫 {repo} 已在清單中",
+                            "Repository {repo} is already listed"
+                        ));
                     }
                 } else if let Some(Modal::Repos(modal)) = &mut self.modal {
                     modal.pending_confirm = Some(repo);
@@ -392,7 +425,7 @@ impl PluginsView {
             }
             Err(error) => {
                 if let Some(Modal::Repos(modal)) = &mut self.modal {
-                    modal.error = Some(error.to_string());
+                    modal.error = Some(crate::i18n::error(&error));
                 }
             }
         }
@@ -416,8 +449,12 @@ impl PluginsView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(pair)) => Ok(pair),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("添加插件仓库时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "添加插件仓库时出错：{join}",
+                    "新增外掛儲存庫時出錯：{join}",
+                    "Could not add repository. {join}"
+                )),
             };
             let _closed = this.update_in(cx, |this, window, cx| {
                 match result {

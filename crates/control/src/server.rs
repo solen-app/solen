@@ -125,11 +125,16 @@ impl Server {
         let (stop, stopped) = watch::channel(false);
         let (count, connected) = watch::channel(0);
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
+        let data_dir = file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let context = Arc::new(Context {
             handle,
             host,
             token,
             folder,
+            data_dir,
             slots: slots.clone(),
             connected: count,
         });
@@ -244,6 +249,7 @@ fn record(file: &Path, port: u16, token: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     std::io::Write::write_all(&mut options.open(&temporary)?, text.as_bytes())?;
+    solen_sandbox::restrict_path_to_current_user(&temporary)?;
     std::fs::rename(&temporary, file)
 }
 

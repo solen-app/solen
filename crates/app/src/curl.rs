@@ -81,7 +81,9 @@ pub enum CurlError {
     /// 值为选项
     #[error("不支持参数 {0}，请删除后重试")]
     UnknownOption(String),
-    /// 值为原因
+    #[error("{0} 后面要写成「名称: 值」")]
+    HeaderFormat(String),
+    /// 下载核心返回的请求头校验原因。
     #[error("{0}")]
     Header(String),
     /// 值为请求头名：curl 会两条都发，核心与请求头编辑都是一个名字一条
@@ -616,9 +618,7 @@ impl Options {
             None => match line.trim_start().strip_suffix(';') {
                 Some(name) => (name.trim(), ""),
                 None => {
-                    return Err(CurlError::Header(format!(
-                        "{written} 后面要写成「名称: 值」"
-                    )));
+                    return Err(CurlError::HeaderFormat(written.to_owned()));
                 }
             },
         };
@@ -967,7 +967,7 @@ mod tests {
             ),
             (
                 "curl https://a.example/ -H 'no colon'",
-                CurlError::Header("-H 后面要写成「名称: 值」".into()),
+                CurlError::HeaderFormat("-H".into()),
             ),
         ];
         for (command, error) in cases {
@@ -1082,7 +1082,7 @@ mod tests {
         );
         assert_eq!(
             parse("curl https://a.example/ -H 'X;  '"),
-            Err(CurlError::Header("-H 后面要写成「名称: 值」".into()))
+            Err(CurlError::HeaderFormat("-H".into()))
         );
     }
 

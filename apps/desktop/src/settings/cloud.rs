@@ -21,41 +21,64 @@ impl SettingsView {
         let line = div().flex().items_center().gap(px(8.));
         let state = match (&pikpak.login, &pikpak.user) {
             (Some(None), _) => line
-                .child(widgets::field("正在获取登录码…").flex_1())
-                .child(act("pikpak-cancel", "取消", Kind::Text, |tasks, cx| {
-                    tasks.cancel_pikpak_login(cx)
-                })),
+                .child(
+                    widgets::field(tr!(
+                        "正在获取登录码…",
+                        "正在獲取登入碼…",
+                        "Getting sign-in code…"
+                    ))
+                    .flex_1(),
+                )
+                .child(act(
+                    "pikpak-cancel",
+                    tr!("取消", "取消", "Cancel"),
+                    Kind::Text,
+                    |tasks, cx| tasks.cancel_pikpak_login(cx),
+                )),
             (Some(Some(pending)), _) => div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .child(
                     line.child(
-                        widgets::field(format!(
+                        widgets::field(tr_format!(
                             "在浏览器中登录并确认 · 验证码 {}",
+                            "在瀏覽器中登入並確認 · 驗證碼 {}",
+                            "Sign in and confirm in your browser · Code {}",
                             pending.user_code
                         ))
                         .flex_1(),
                     )
                     .child(act(
                         "pikpak-reopen",
-                        "重新打开网页",
+                        tr!("重新打开网页", "重新開啟網頁", "Reopen page"),
                         Kind::Secondary,
                         |tasks, cx| tasks.reopen_pikpak_login(cx),
                     ))
                     .child(act(
                         "pikpak-cancel",
-                        "取消",
+                        tr!("取消", "取消", "Cancel"),
                         Kind::Text,
                         |tasks, cx| tasks.cancel_pikpak_login(cx),
                     )),
                 )
-                .child(widgets::caption("页面显示的验证码与此处一致时再确认")),
+                .child(widgets::caption(tr!(
+                    "页面显示的验证码与此处一致时再确认",
+                    "頁面顯示的驗證碼與此處一致時再確認",
+                    "Confirm only if the codes match."
+                ))),
             (None, Some(Ok(user))) => line
-                .child(widgets::field(format!("已登录 · 用户 {user}")).flex_1())
+                .child(
+                    widgets::field(tr_format!(
+                        "已登录 · 用户 {user}",
+                        "已登入 · 使用者 {user}",
+                        "Signed in · {user}"
+                    ))
+                    .flex_1(),
+                )
                 .child(act(
                     "pikpak-logout",
-                    "退出登录",
+                    tr!("退出登录", "登出", "Sign out"),
                     Kind::Text,
                     |tasks, cx| tasks.logout_pikpak(cx),
                 )),
@@ -65,7 +88,7 @@ impl SettingsView {
                 .gap(px(8.))
                 .child(line.child(act(
                     "pikpak-login",
-                    "登录",
+                    tr!("登录", "登入", "Sign in"),
                     Kind::Secondary,
                     |tasks, cx| tasks.login_pikpak(cx),
                 )))
@@ -84,7 +107,7 @@ impl SettingsView {
                 .child(state)
                 .children(pikpak.error.clone().map(widgets::error_text))
                 .child(widgets::caption(
-                    "使用非官方接口，可能违反服务条款，有封号风险；中国大陆网络通常需要代理，使用「下载」中的代理设置",
+                    tr!("使用非官方接口，可能违反服务条款，有封号风险；中国大陆网络通常需要代理，使用「下载」中的代理设置", "使用非官方介面，可能違反服務條款，有封號風險；中國大陸網路通常需要代理，使用「下載」中的代理伺服器設定", "This unofficial API may violate the terms of service and put your account at risk. A proxy is usually required in mainland China. Uses your download proxy."),
                 )),
         )
     }

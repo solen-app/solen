@@ -1,5 +1,8 @@
 //! 网页视频（插件解析出的）的画质选项：每档清晰度挑一个视频、配一条音轨，另有只要音频的；每一路定下由谁下载。
 
+use std::cmp::Ordering;
+use std::num::NonZeroU32;
+
 use hs_m3u8_core::Url;
 use solen_plugin::{DownloadBy, Format, FormatKey, Media, Protocol, Size, Track};
 
@@ -136,8 +139,9 @@ pub enum Container {
 pub struct Choice {
     /// 视频的格式；只要音频时为 None
     pub video: Option<FormatKey>,
-    /// 另配的音频的格式；视频本身带音频、或没有可配的音频时为 None
+    /// 另配的音频的格式（或只要音频时提取音频的格式）；视频本身带音频、或没有可配的音频时为 None
     pub audio: Option<FormatKey>,
+    pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f64>,
     pub video_codec: Option<VideoCodec>,
@@ -151,8 +155,61 @@ pub struct Choice {
     pub dynamic_range: Option<String>,
 }
 
+impl Choice {
+    /// 分辨率短边（像素；竖屏视频按短边比，仅有高度时取高度）。
+    pub fn short_side(&self) -> Option<u32> {
+        match (self.width, self.height) {
+            (Some(width), Some(height)) => Some(width.min(height)),
+            (_, height) => height,
+        }
+    }
+
+    /// 是否为显式无音视频轨的单文件通用资产选项（`video: "none", audio: "none"`）。
+    pub fn is_generic_asset(&self) -> bool {
+        self.video_codec.is_none()
+            && self.audio_codec.is_none()
+            && self.video.as_ref().is_some_and(|key| {
+                matches!(key.video, Track::Absent) && matches!(key.audio, Track::Absent)
+            })
+            && self.audio.is_none()
+    }
+}
+
+/// 按画质上限从 `choices`（已按清晰度降序排好，末尾可为只要音频）中选出默认推荐下标（规则同核心
+/// `VariantPreference`）：
+/// - 未设上限或没有标明分辨率的视频候选时取首项（`0`）；
+/// - 存在短边 `<= max_height` 的视频候选时取其中短边最大的（同短边取下标更小者）；
+/// - 标明分辨率的视频候选全部高于上限时，自动回退取短边最小的（最接近上限的最低档，同短边取下标更小者）。
+pub fn pick_preferred(choices: &[Choice], max_height: Option<NonZeroU32>) -> usize {
+    let Some(limit) = max_height.map(NonZeroU32::get) else {
+        return 0;
+    };
+    let with_res: Vec<(usize, u32)> = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| choice.video.is_some())
+        .filter_map(|(index, choice)| choice.short_side().map(|side| (index, side)))
+        .collect();
+    if with_res.is_empty() {
+        return 0;
+    }
+    if let Some((index, _)) = with_res
+        .iter()
+        .copied()
+        .filter(|&(_, side)| side <= limit)
+        .max_by(|(i1, s1), (i2, s2)| s1.cmp(s2).then_with(|| i2.cmp(i1)))
+    {
+        return index;
+    }
+    with_res
+        .into_iter()
+        .min_by(|(i1, s1), (i2, s2)| s1.cmp(s2).then_with(|| i1.cmp(i2)))
+        .map_or(0, |(index, _)| index)
+}
+
 /// 画质的取向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Preference {
     /// 同一清晰度先选 H.264 + AAC、SDR：合出的 MP4 在各平台自带的播放器里都能放
     Compatible,
@@ -207,19 +264,26 @@ pub fn choices(media: &Media, preference: Preference) -> Vec<Choice> {
             .iter()
             .copied()
             .filter(|format| format.height == height)
-            .max_by(|a, b| video_rank(a, preference).total_cmp(&video_rank(b, preference)))
+            .max_by(|a, b| compare_video(a, b, preference))
             .expect("这一档至少有一个格式");
         let codec = VideoCodec::of(&best.video);
         // 视频本身就带音频（或没说）时不另配
         let paired = if matches!(best.audio, Track::Absent) {
-            best_audio(&pairable, Some(&codec))
+            best_audio(&pairable, Some(&codec), preference)
         } else {
             None
         };
         found.push(choice_of(best, paired));
     }
-    if let Some(audio) = best_audio(&audio_only, None) {
+    if let Some(audio) = best_audio(&audio_only, None, preference) {
         found.push(choice_of(audio, None));
+    } else if let Some(extracted) = extractable_audio(&with_video, preference) {
+        found.push(extracted);
+    }
+    for asset in usable.iter().copied().filter(|format| {
+        matches!(format.video, Track::Absent) && matches!(format.audio, Track::Absent)
+    }) {
+        found.push(generic_asset_choice(asset));
     }
     found
 }
@@ -296,59 +360,110 @@ fn mergeable(format: &Format) -> bool {
     }
 }
 
-/// 同一档清晰度里比较视频的分数：自己下的先于交回插件的；兼容优先时 H.264、SDR 在前；再比帧率与码率。
-fn video_rank(format: &Format, preference: Preference) -> f64 {
-    let own = if route(format) == Route::Own {
-        1e12
-    } else {
-        0.0
-    };
-    let compatible = match preference {
-        Preference::Compatible => {
-            let h264 = if VideoCodec::of(&format.video) == VideoCodec::H264 {
-                1e10
-            } else {
-                0.0
-            };
-            let sdr = if format
+/// 同一档清晰度里比较视频：自己下的先于交回插件的；兼容优先时 H.264、SDR 在前；帧率只分是否超过 30 fps
+/// （同核心 `VariantOrder` 规则，避免 30 fps 压过 29.97 fps 高码率），同类再比码率。
+fn compare_video(a: &Format, b: &Format, preference: Preference) -> Ordering {
+    let key = |format: &Format| {
+        let own = route(format) == Route::Own;
+        let compatible = preference == Preference::Compatible;
+        let h264 = compatible && VideoCodec::of(&format.video) == VideoCodec::H264;
+        let sdr = compatible
+            && format
                 .dynamic_range
                 .as_deref()
-                .is_none_or(|range| range.eq_ignore_ascii_case("SDR"))
-            {
-                1e9
-            } else {
-                0.0
-            };
-            h264 + sdr
-        }
-        Preference::Quality => 0.0,
+                .is_none_or(|range| range.eq_ignore_ascii_case("SDR"));
+        let high_fps = format.fps.is_some_and(|fps| fps > 30.0);
+        let bitrate = format.bitrate.unwrap_or(0.0);
+        (own, h264, sdr, high_fps, bitrate)
     };
-    let fps = format.fps.unwrap_or(0.0).min(999.0) * 1e5;
-    own + compatible + fps + format.bitrate.unwrap_or(0.0).min(99_999.0)
+    let (a_own, a_h264, a_sdr, a_fps, a_br) = key(a);
+    let (b_own, b_h264, b_sdr, b_fps, b_br) = key(b);
+    (a_own, a_h264, a_sdr, a_fps)
+        .cmp(&(b_own, b_h264, b_sdr, b_fps))
+        .then_with(|| a_br.total_cmp(&b_br))
 }
 
-/// 配给 `video` 编码的音频（`video` 为 None 时为只要音频的选项）：本来的语言在前；配 H.264、HEVC 或只要音频时 AAC 在前
-/// （MP4 与各平台的播放器都认），配 VP9、AV1 时 Opus 在前（同码率下音质好）；自己下的先于交回插件的；再比码率。
-fn best_audio<'a>(audio: &[&'a Format], video: Option<&VideoCodec>) -> Option<&'a Format> {
-    let wants_aac = !matches!(video, Some(VideoCodec::Vp9 | VideoCodec::Av1));
-    let rank = |format: &Format| {
-        let language = f64::from(format.language_preference.unwrap_or(-1).clamp(-100, 100)) * 1e13;
-        let own = if route(format) == Route::Own {
-            1e12
-        } else {
-            0.0
-        };
-        let codec = match AudioCodec::of(&format.audio) {
-            AudioCodec::Aac if wants_aac => 1e10,
-            AudioCodec::Opus if !wants_aac => 1e10,
-            _ => 0.0,
-        };
-        language + own + codec + format.bitrate.unwrap_or(0.0).min(99_999.0)
+/// 配给 `video` 编码的音频（`video` 为 None 时为只要音频的选项）：本来的语言在前；自己下的先于交回插件的；
+/// 配 H.264、HEVC 时 AAC 在前，配 VP9、AV1 时 Opus 在前；只要音频时兼容优先选 AAC、画质优先不偏编码直接比码率。
+fn best_audio<'a>(
+    audio: &[&'a Format],
+    video: Option<&VideoCodec>,
+    preference: Preference,
+) -> Option<&'a Format> {
+    let preferred_codec = match (video, preference) {
+        (Some(VideoCodec::Vp9 | VideoCodec::Av1), _) => Some(AudioCodec::Opus),
+        (Some(_), _) | (None, Preference::Compatible) => Some(AudioCodec::Aac),
+        (None, Preference::Quality) => None,
     };
-    audio
+    let rank = |format: &Format| {
+        let language = format.language_preference.unwrap_or(-1).clamp(-100, 100);
+        let own = route(format) == Route::Own;
+        let codec = preferred_codec
+            .as_ref()
+            .is_some_and(|wanted| AudioCodec::of(&format.audio) == *wanted);
+        let bitrate = format.bitrate.unwrap_or(0.0);
+        (language, own, codec, bitrate)
+    };
+    audio.iter().copied().max_by(|a, b| {
+        let (a_lang, a_own, a_codec, a_br) = rank(a);
+        let (b_lang, b_own, b_codec, b_br) = rank(b);
+        (a_lang, a_own, a_codec)
+            .cmp(&(b_lang, b_own, b_codec))
+            .then_with(|| a_br.total_cmp(&b_br))
+    })
+}
+
+/// 来源没有独立纯音频格式时，从带音频且可无损提取原音轨的混流格式中合成「只要音频」选项（输出 `.m4a` 或 `.mka`）。
+fn extractable_audio(with_video: &[&Format], preference: Preference) -> Option<Choice> {
+    let candidates: Vec<&Format> = with_video
         .iter()
         .copied()
-        .max_by(|a, b| rank(a).total_cmp(&rank(b)))
+        .filter(|format| {
+            format.audio.maybe()
+                && mergeable(format)
+                && !matches!(
+                    AudioCodec::of(&format.audio),
+                    AudioCodec::Other(_) | AudioCodec::Unknown
+                )
+        })
+        .collect();
+    let best = best_audio(&candidates, None, preference)?;
+    let audio_codec = AudioCodec::of(&best.audio);
+    let (container, ext) = if audio_codec == AudioCodec::Vorbis {
+        (Container::Matroska, "mka".to_owned())
+    } else {
+        (Container::Mp4, "m4a".to_owned())
+    };
+    Some(Choice {
+        video: None,
+        audio: Some(best.key()),
+        width: None,
+        height: None,
+        fps: None,
+        video_codec: None,
+        audio_codec: Some(audio_codec),
+        size: best.size,
+        container,
+        ext,
+        dynamic_range: None,
+    })
+}
+
+/// 显式声明无音视频轨（`video: "none", audio: "none"`）的单文件通用资产选项：保持原始扩展名与 `Container::Original`。
+fn generic_asset_choice(asset: &Format) -> Choice {
+    Choice {
+        video: Some(asset.key()),
+        audio: None,
+        width: None,
+        height: None,
+        fps: None,
+        video_codec: None,
+        audio_codec: None,
+        size: asset.size,
+        container: Container::Original,
+        ext: asset.ext.clone().unwrap_or_else(|| "bin".to_owned()),
+        dynamic_range: None,
+    }
 }
 
 /// 由视频（或只要音频时的音频）`main` 与另配的音频 `audio` 组成的选项。
@@ -384,9 +499,18 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
                 (Container::Matroska, "mkv".to_owned())
             }
         }
-        // HLS 下完的内容随下载方式不同：自己的引擎写 MP4，交回插件的是各分片接起来的（多为 TS）；下载方式每次运行
-        // 按重新解析的结果定，建任务时定不下来，所以一律转封装成 MP4（插件给 HLS 的扩展名可能是 `m3u8`）
+        // 单路 HLS：纯音频出 M4A，视频出 MP4。插件可能返回拼接的 TS，扩展名可能是 `m3u8`。
+        None if main.protocol == Protocol::Hls && !has_video => (Container::Mp4, "m4a".to_owned()),
         None if main.protocol == Protocol::Hls => (Container::Mp4, "mp4".to_owned()),
+        // 单路纯音频 MP4 直接保存为 M4A（标准纯音频 MP4），其余纯音频（如 `.m4a`、`.opus`、`.webm`）保持原样。
+        None if !has_video
+            && main
+                .ext
+                .as_deref()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) =>
+        {
+            (Container::Original, "m4a".to_owned())
+        }
         None => (
             Container::Original,
             main.ext.clone().unwrap_or_else(|| "bin".to_owned()),
@@ -399,8 +523,9 @@ fn choice_of(main: &Format, audio: Option<&Format>) -> Choice {
             None if !has_video => Some(main.key()),
             None => None,
         },
-        height: main.height,
-        fps: main.fps,
+        width: has_video.then_some(main.width).flatten(),
+        height: has_video.then_some(main.height).flatten(),
+        fps: has_video.then_some(main.fps).flatten(),
         video_codec,
         audio_codec,
         size,
@@ -708,5 +833,110 @@ mod tests {
         );
         assert_eq!(found[0].container, Container::Matroska);
         assert_eq!(found[0].ext, "mkv");
+    }
+
+    /// 帧率只分是否超过 30 fps，同类比码率：29.97 fps 高码率优先于 30 fps 低码率；60 fps 优先于 30 fps。
+    #[test]
+    fn frame_rate_only_splits_above_30_fps_like_core() {
+        let mut f2997 = format(
+            "high-br",
+            Some("avc1"),
+            Some("mp4a.40.2"),
+            Some(1080),
+            6000.0,
+        );
+        f2997.fps = Some(29.97);
+        let mut f30 = format(
+            "low-br",
+            Some("avc1"),
+            Some("mp4a.40.2"),
+            Some(1080),
+            3000.0,
+        );
+        f30.fps = Some(30.0);
+        let found = choices(&info(vec![f2997.clone(), f30.clone()]), Preference::Quality);
+        assert_eq!(
+            found[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("high-br")
+        );
+
+        let mut f60 = format("fps60", Some("avc1"), Some("mp4a.40.2"), Some(1080), 2500.0);
+        f60.fps = Some(60.0);
+        let found = choices(&info(vec![f2997, f30, f60]), Preference::Quality);
+        assert_eq!(
+            found[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("fps60")
+        );
+    }
+
+    /// 画质上限按短边判断（含竖屏），超限时自动回退到最接近上限的最低档；无独立音频时从混流合成 M4A 音频提取选项。
+    #[test]
+    fn limit_uses_short_side_and_muxed_video_offers_lossless_audio_extraction() {
+        let mut portrait = format("v1080", Some("avc1"), Some("mp4a.40.2"), Some(1920), 4000.0);
+        portrait.width = Some(1080);
+        let uhd = format("v2160", Some("avc1"), Some("mp4a.40.2"), Some(2160), 8000.0);
+        let found = choices(&info(vec![uhd, portrait]), Preference::Compatible);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].short_side(), Some(2160));
+        assert_eq!(found[1].short_side(), Some(1080));
+        assert_eq!(found[2].video, None);
+        assert_eq!(found[2].container, Container::Mp4);
+        assert_eq!(found[2].ext, "m4a");
+        assert_eq!(pick_preferred(&found, NonZeroU32::new(1080)), 1);
+        // 全部超限时自动选短边最小的最低档（1080p，下标 1，而非 2160p）
+        assert_eq!(pick_preferred(&found, NonZeroU32::new(720)), 1);
+        // 混合竖屏（720×1280，短边 720）与未知宽 1080p 时，上限 1080 应选短边更大的 1080p 而非 720p
+        let mut portrait_720 = format("p720", Some("avc1"), Some("mp4a.40.2"), Some(1280), 2000.0);
+        portrait_720.width = Some(720);
+        let unknown_w_1080 = format("h1080", Some("avc1"), Some("mp4a.40.2"), Some(1080), 3500.0);
+        let mixed = choices(
+            &info(vec![portrait_720, unknown_w_1080]),
+            Preference::Compatible,
+        );
+        assert_eq!(pick_preferred(&mixed, NonZeroU32::new(1080)), 1);
+        // 全部超限（上限 480）时选短边最小的 720p（下标 0）
+        assert_eq!(pick_preferred(&mixed, NonZeroU32::new(480)), 0);
+    }
+
+    /// 画质优先下的纯音频选项优先高码率（如 Opus）；兼容优先选 AAC（M4A）。
+    #[test]
+    fn audio_only_choice_respects_preference_and_keeps_lossless_extension() {
+        let mut opus = format("251", Some("none"), Some("opus"), None, 135.0);
+        opus.ext = Some("opus".to_owned());
+        let aac = format("140", Some("none"), Some("mp4a.40.2"), None, 129.0);
+        let compat = choices(
+            &info(vec![opus.clone(), aac.clone()]),
+            Preference::Compatible,
+        );
+        assert_eq!(compat[0].audio.as_ref().map(|k| k.id.as_str()), Some("140"));
+        assert_eq!(compat[0].ext, "m4a");
+        let qual = choices(&info(vec![opus, aac]), Preference::Quality);
+        assert_eq!(qual[0].audio.as_ref().map(|k| k.id.as_str()), Some("251"));
+        assert_eq!(qual[0].ext, "opus");
+    }
+
+    /// 显式无音视频轨（`video: "none", audio: "none"`）的单文件通用资产生成 `Container::Original` 选项，无音频轨。
+    #[test]
+    fn explicit_trackless_single_file_assets_yield_original_choices() {
+        let mut archive = format("rel-zip", Some("none"), Some("none"), None, 0.0);
+        archive.ext = Some("zip".to_owned());
+        archive.download = DownloadBy::Plugin;
+        archive.size = Some(Size {
+            bytes: 4096,
+            exact: true,
+        });
+        let found = choices(&info(vec![archive]), Preference::Compatible);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].is_generic_asset());
+        assert_eq!(found[0].container, Container::Original);
+        assert_eq!(found[0].ext, "zip");
+        assert_eq!(found[0].video_codec, None);
+        assert_eq!(found[0].audio_codec, None);
+        assert_eq!(found[0].height, None);
+        assert_eq!(found[0].audio, None);
+        assert_eq!(
+            found[0].video.as_ref().map(|k| k.id.as_str()),
+            Some("rel-zip")
+        );
     }
 }

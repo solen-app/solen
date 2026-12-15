@@ -8,7 +8,8 @@ use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use solen_app::{InstallFrom, PluginInfo, PluginState};
+use solen_app::plugin::ChannelSelectionError;
+use solen_app::{InstallFrom, PluginInfo, PluginSource, PluginState};
 
 use super::text::{self, Category};
 use super::{IndexState, PluginItem, PluginsEvent, PluginsView, SIDE, ViewTab};
@@ -37,7 +38,7 @@ impl PluginsView {
                 div()
                     .text_size(px(20.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("插件"),
+                    .child(tr!("插件", "外掛", "Plugins")),
             )
             .child(
                 div()
@@ -45,34 +46,50 @@ impl PluginsView {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        Button::new("plugins-repos", "插件仓库", Kind::Secondary)
-                            .size(Size::Small)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_repos_modal(window, cx);
-                            })),
+                        Button::new(
+                            "plugins-repos",
+                            tr!("插件仓库", "外掛儲存庫", "Repositories"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_repos_modal(window, cx);
+                        })),
                     )
                     .child(
-                        Button::new("plugins-external", "手动安装", Kind::Secondary)
-                            .size(Size::Small)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_external_modal(window, cx);
-                            })),
+                        Button::new(
+                            "plugins-external",
+                            tr!("手动安装", "手動安裝", "Manual install"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_external_modal(window, cx);
+                        })),
                     )
                     .child(
-                        Button::new("plugins-refresh", "刷新", Kind::Text)
-                            .size(Size::Small)
-                            .disabled(matches!(self.index, IndexState::Loading))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.load_index(true, window, cx);
-                            })),
+                        Button::new(
+                            "plugins-refresh",
+                            tr!("刷新", "重新整理", "Refresh"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .disabled(matches!(self.index, IndexState::Loading))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.load_index(true, window, cx);
+                        })),
                     )
                     .when(single, |right| {
                         right.child(
-                            Button::new("plugins-close-single", "关闭", Kind::Text)
-                                .size(Size::Small)
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(PluginsEvent::Dismissed);
-                                })),
+                            Button::new(
+                                "plugins-close-single",
+                                tr!("关闭", "關閉", "Close"),
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(PluginsEvent::Dismissed);
+                            })),
                         )
                     }),
             );
@@ -95,43 +112,65 @@ impl PluginsView {
                     )
                     .when(!self.search_query.is_empty(), |row| {
                         row.child(
-                            Button::new("plugins-clear-search", "清除", Kind::Text)
-                                .size(Size::Small)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            Button::new(
+                                "plugins-clear-search",
+                                tr!("清除", "清除", "Clear"),
+                                Kind::Text,
+                            )
+                            .size(Size::Small)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.search_query.clear();
                                     this.search.update(cx, |input, cx| {
                                         input.set_value("", window, cx);
                                     });
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                     }),
             )
             .when_some(url_match, |box_div, (host, drm)| {
                 let text = if drm {
-                    format!("按网址匹配 {host}：该网址受 DRM 保护，不支持下载")
+                    tr_format!(
+                        "按网址匹配 {host}：该网址受 DRM 保护，不支持下载",
+                        "按網址匹配 {host}：該網址受 DRM 保護，不支援下載",
+                        "{host} uses DRM. Downloading is unsupported."
+                    )
                 } else {
-                    format!("按网址匹配 {host}：仅列出支持该网址的插件")
+                    tr_format!(
+                        "按网址匹配 {host}：仅列出支持该网址的插件",
+                        "按網址匹配 {host}：僅列出支援該網址的外掛",
+                        "Showing plugins that support this URL on {host}"
+                    )
                 };
                 box_div.child(widgets::note(text, drm))
             });
 
         let tabs = [
-            (ViewTab::Repo, "仓库".to_owned()),
+            (ViewTab::Repo, tr!("仓库", "儲存庫", "Browse").to_owned()),
             (
                 ViewTab::Installed,
                 if installed_count > 0 {
-                    format!("已安装 · {installed_count}")
+                    tr_format!(
+                        "已安装 · {installed_count}",
+                        "已安裝 · {installed_count}",
+                        "Installed · {installed_count}"
+                    )
                 } else {
-                    "已安装".to_owned()
+                    tr!("已安装", "已安裝", "Installed").to_owned()
                 },
             ),
             (
                 ViewTab::Updates,
                 if updates_count > 0 {
-                    format!("有更新 · {updates_count}")
+                    tr_format!(
+                        "有更新 · {updates_count}",
+                        "有更新 · {updates_count}",
+                        "Updates · {updates_count}"
+                    )
                 } else {
-                    "有更新".to_owned()
+                    tr!("有更新", "有更新", "Updates").to_owned()
                 },
             ),
         ];
@@ -163,7 +202,7 @@ impl PluginsView {
                 .child(
                     widgets::chip(
                         "repo-filter-all",
-                        "全部仓库",
+                        tr!("全部仓库", "全部儲存庫", "All repositories"),
                         self.repo_filter.is_none(),
                         Toward::Right,
                         cx.listener(|this, _, _, cx| {
@@ -226,7 +265,11 @@ impl PluginsView {
                     .bg(theme::wash())
                     .text_size(px(12.))
                     .text_color(theme::ink_2())
-                    .child("正在获取插件仓库索引…"),
+                    .child(tr!(
+                        "正在获取插件仓库索引…",
+                        "正在獲取外掛儲存庫索引…",
+                        "Fetching plugin index…"
+                    )),
             ),
             IndexState::Ready(list) if self.tab != ViewTab::Installed => {
                 let failed: Vec<(&str, &str)> = list
@@ -243,14 +286,25 @@ impl PluginsView {
                     None
                 } else {
                     let message = if failed.len() == 1 {
-                        format!("无法获取 {} 的索引：{}", failed[0].0, failed[0].1)
+                        tr_format!(
+                            "无法获取 {} 的索引：{}",
+                            "無法獲取 {} 的索引：{}",
+                            "Could not fetch the index for {}. {}",
+                            failed[0].0,
+                            failed[0].1
+                        )
                     } else {
                         let names = failed
                             .iter()
                             .map(|(repo, _)| *repo)
                             .collect::<Vec<_>>()
-                            .join("、");
-                        format!("{} 个插件仓库索引获取失败（{names}）", failed.len())
+                            .join(tr!("、", "、", ", "));
+                        tr_format!(
+                            "{} 个插件仓库索引获取失败（{names}）",
+                            "{} 個外掛儲存庫索引獲取失敗（{names}）",
+                            "Failed to fetch {} indexes ({names})",
+                            failed.len()
+                        )
                     };
                     Some(
                         div()
@@ -275,11 +329,17 @@ impl PluginsView {
                                     .child(message),
                             )
                             .child(
-                                Button::new("plugins-retry-index", "重试", Kind::Warn)
-                                    .size(Size::Small)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                Button::new(
+                                    "plugins-retry-index",
+                                    tr!("重试", "重試", "Retry"),
+                                    Kind::Warn,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.load_index(true, window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                 }
@@ -289,21 +349,43 @@ impl PluginsView {
 
         let list_body: AnyElement = if items.is_empty() {
             let empty_text = if !self.search_query.trim().is_empty() {
-                "没有找到匹配的插件"
+                tr!(
+                    "没有找到匹配的插件",
+                    "沒有找到匹配的外掛",
+                    "No matching plugins"
+                )
             } else {
                 match self.tab {
                     ViewTab::Repo => match &self.index {
-                        IndexState::Loading => "正在加载插件列表…",
+                        IndexState::Loading => {
+                            tr!("正在加载插件列表…", "正在載入外掛清單…", "Loading plugins…")
+                        }
                         IndexState::Ready(list)
                             if !list.is_empty()
                                 && list.iter().all(|entry| entry.result.is_err()) =>
                         {
-                            "插件仓库索引暂不可用，可切换到「已安装」管理本机插件"
+                            tr!(
+                                "插件仓库索引暂不可用，可切换到「已安装」管理本机插件",
+                                "外掛儲存庫索引暫不可用，可切換到「已安裝」管理本機外掛",
+                                "Index unavailable. Open Installed to manage local plugins."
+                            )
                         }
-                        IndexState::Ready(_) => "当前筛选下没有插件",
+                        IndexState::Ready(_) => tr!(
+                            "当前筛选下没有插件",
+                            "目前篩選下沒有外掛",
+                            "No plugins match these filters"
+                        ),
                     },
-                    ViewTab::Installed => "尚未安装任何插件",
-                    ViewTab::Updates => "已安装的插件均为最新版本",
+                    ViewTab::Installed => tr!(
+                        "尚未安装任何插件",
+                        "尚未安裝任何外掛",
+                        "No plugins installed"
+                    ),
+                    ViewTab::Updates => tr!(
+                        "已安装的插件均为最新版本",
+                        "已安裝的外掛均為最新版本",
+                        "All plugins are up to date"
+                    ),
                 }
             };
             div()
@@ -372,28 +454,63 @@ impl PluginsView {
             Some(repo) => format!("{id}@{repo}"),
             None => id.clone(),
         };
-        let version = row_version(&item);
+        let current_channel = item.installed.and_then(|info| match &info.source {
+            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
+            _ => None,
+        });
+        let channel_selection = item.listing.map(|l| {
+            let channel = current_channel.unwrap_or(&l.default_channel);
+            l.select_release(channel, &self.host_compat)
+        });
+        let selected_release = channel_selection
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .copied();
+        let incompatible = matches!(
+            channel_selection,
+            Some(Err(ChannelSelectionError::Incompatible { .. }))
+        );
+        let version = row_version(&item, &self.host_compat);
         let description = item
             .installed
-            .and_then(|info| info.description.as_deref())
+            .and_then(|info| {
+                info.description_i18n
+                    .get(crate::i18n::current().tag())
+                    .or(info.description.as_deref())
+            })
             .or_else(|| {
-                item.listing
-                    .and_then(|listing| listing.description.as_deref())
+                item.listing.and_then(|listing| {
+                    let (desc, i18n) = selected_release.map_or(
+                        (listing.description.as_deref(), &listing.description_i18n),
+                        |r| r.display_description(listing),
+                    );
+                    i18n.get(crate::i18n::current().tag()).or(desc)
+                })
             });
         let ops = item
             .installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
+            .or_else(|| selected_release.map(|r| r.ops.as_slice()))
             .or_else(|| item.listing.map(|listing| listing.ops.as_slice()))
             .unwrap_or(&[]);
         let author = item
             .installed
             .and_then(|info| info.author.as_deref())
-            .or_else(|| item.listing.and_then(|listing| listing.author.as_deref()));
+            .or_else(|| {
+                item.listing.and_then(|listing| {
+                    selected_release
+                        .and_then(|r| r.display_author(listing))
+                        .or(listing.author.as_deref())
+                })
+            });
         let (hosts_count, any_host) = if let Some(info) = item.installed
             && (!info.hosts.is_empty() || info.any_host)
         {
             (info.hosts.len(), info.any_host)
+        } else if let Some(release) = selected_release {
+            let (hosts, any_host) = text::claims_hosts(&release.claims);
+            (hosts.len(), any_host)
         } else if let Some(listing) = item.listing {
             let (hosts, any_host) = text::listing_hosts(listing);
             (hosts.len(), any_host)
@@ -419,10 +536,18 @@ impl PluginsView {
         }
 
         let status_badge = item.installed.and_then(status_tag).or_else(|| {
-            item.installed_elsewhere
-                .then_some(("已装自其他来源", false))
+            if item.installed_elsewhere {
+                Some((
+                    tr!("已装自其他来源", "已裝自其他來源", "From another source"),
+                    false,
+                ))
+            } else if item.installed.is_none() && incompatible {
+                Some((tr!("不兼容", "不相容", "Incompatible"), true))
+            } else {
+                None
+            }
         });
-        let action = self.render_row_action(&item, &row_key, cx);
+        let action = self.render_row_action(&item, &row_key, incompatible, cx);
 
         let click_id = id;
         let click_repo = item.repository.map(str::to_owned);
@@ -522,6 +647,7 @@ impl PluginsView {
         &self,
         item: &PluginItem<'_>,
         row_key: &str,
+        incompatible: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = item.id.to_owned();
@@ -534,7 +660,7 @@ impl PluginsView {
                 .flex_none()
                 .text_size(px(11.5))
                 .text_color(theme::ink_3())
-                .child("正在检查…")
+                .child(tr!("正在检查…", "正在檢查…", "Checking…"))
                 .into_any_element();
         }
         if let Some(info) = item.installed {
@@ -557,7 +683,7 @@ impl PluginsView {
                         .child(
                             Button::new(
                                 SharedString::from(format!("row-cancel-{row_key}")),
-                                "取消",
+                                tr!("取消", "取消", "Cancel"),
                                 Kind::Text,
                             )
                             .size(Size::Small)
@@ -572,17 +698,22 @@ impl PluginsView {
                 }
                 PluginState::Broken(_) | PluginState::Failed(_) | PluginState::Pending => {
                     let action_id = id.clone();
-                    let label = match &info.state {
-                        PluginState::Broken(_) => "重装",
-                        _ => "安装",
-                    };
                     let from = repo_install_from(&id, info, item.repository, item.listing);
+                    let repair_incompat = incompatible && matches!(from, InstallFrom::Repo { .. });
+                    let label = if repair_incompat {
+                        tr!("不兼容", "不相容", "Incompatible")
+                    } else if matches!(info.state, PluginState::Broken(_)) {
+                        tr!("重装", "重裝", "Reinstall")
+                    } else {
+                        tr!("安装", "安裝", "Install")
+                    };
                     return Button::new(
                         SharedString::from(format!("row-repair-{row_key}")),
                         label,
                         Kind::Warn,
                     )
                     .size(Size::Small)
+                    .disabled(repair_incompat)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.begin_install(action_id.clone(), from.clone(), window, cx);
@@ -594,7 +725,7 @@ impl PluginsView {
                         let update_id = id.clone();
                         return Button::new(
                             SharedString::from(format!("row-update-{row_key}")),
-                            "更新",
+                            tr!("更新", "更新", "Update"),
                             Kind::Secondary,
                         )
                         .size(Size::Small)
@@ -605,9 +736,9 @@ impl PluginsView {
                         .into_any_element();
                     }
                     let text = if info.enabled {
-                        "已安装"
+                        tr!("已安装", "已安裝", "Installed")
                     } else {
-                        "已停用"
+                        tr!("已停用", "已停用", "Disabled")
                     };
                     return div()
                         .flex_none()
@@ -618,6 +749,14 @@ impl PluginsView {
                 }
             }
         }
+        if incompatible {
+            return div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(theme::ink_3())
+                .child(tr!("不兼容", "不相容", "Incompatible"))
+                .into_any_element();
+        }
         let install_id = id.clone();
         let from = InstallFrom::Repo {
             repository: item.repository.map(str::to_owned),
@@ -625,9 +764,9 @@ impl PluginsView {
             channel: None,
         };
         let (label, kind) = if item.installed_elsewhere {
-            ("替换安装", Kind::Secondary)
+            (tr!("替换安装", "替換安裝", "Replace"), Kind::Secondary)
         } else {
-            ("安装", Kind::Primary)
+            (tr!("安装", "安裝", "Install"), Kind::Primary)
         };
         Button::new(
             SharedString::from(format!("row-install-{row_key}")),
@@ -643,24 +782,30 @@ impl PluginsView {
     }
 }
 
-fn row_version(item: &PluginItem<'_>) -> Option<String> {
+fn row_version(item: &PluginItem<'_>, host: &solen_app::plugin::HostCompat) -> Option<String> {
     if let Some(ver) = item.installed.and_then(|info| info.version.as_ref()) {
         return Some(ver.clone());
     }
     item.listing.and_then(|listing| {
         listing
-            .release(&listing.default_channel)
+            .default_release(host)
+            .ok()
+            .or_else(|| {
+                listing
+                    .releases(&listing.default_channel)
+                    .and_then(|list| list.first())
+            })
             .map(|release| release.version.clone())
     })
 }
 
 fn status_tag(info: &PluginInfo) -> Option<(&'static str, bool)> {
     match &info.state {
-        PluginState::Broken(_) => Some(("已损坏", true)),
-        PluginState::Failed(_) => Some(("安装失败", true)),
-        PluginState::UpdateFailed(_) => Some(("更新失败", true)),
-        PluginState::Pending => Some(("待安装", true)),
-        PluginState::Ready if !info.enabled => Some(("已停用", false)),
+        PluginState::Broken(_) => Some((tr!("已损坏", "已損壞", "Broken"), true)),
+        PluginState::Failed(_) => Some((tr!("安装失败", "安裝失敗", "Install failed"), true)),
+        PluginState::UpdateFailed(_) => Some((tr!("更新失败", "更新失敗", "Update failed"), true)),
+        PluginState::Pending => Some((tr!("待安装", "待安裝", "Pending"), true)),
+        PluginState::Ready if !info.enabled => Some((tr!("已停用", "已停用", "Disabled"), false)),
         PluginState::Ready | PluginState::Installing(_) | PluginState::Updating(_) => None,
     }
 }

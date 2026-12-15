@@ -14,12 +14,12 @@
 //! 格式的选画质，是直播的取它的 HLS 格式交给自己的引擎录；要登录的开登录用的网页；它不支持这个网址、给的是播放列表或没有
 //! 能下的格式时到网页里找流；装坏了时停下等用户重装。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hs_m3u8_core::hls::{AudioChoice, Preference, VariantChoice};
+use hs_m3u8_core::hls::{Preference, RenditionChoice, Renditions, VariantChoice};
 use hs_m3u8_core::{
     CancellationToken, Error as CoreError, FileInfo, Probe, Proxy, Resource, Source, Url,
     check_option_header,
@@ -37,9 +37,10 @@ use crate::store::{self, NewPending};
 use crate::task::{Draft, DraftKind, WebDraft};
 use crate::web::{Route, no_choice_reason, route};
 use crate::{
-    Accept, Ask, CloudProvider, Error, Expected, Failure, FailureKind, MetadataProgress,
-    OfferState, OutputKind, PageAsk, PluginOffer, PluginState, Settings, Status, Task, TaskId,
-    TaskSpec, TorrentInfo, maybe_a_page, naming, torrent,
+    Accept, AccountOffer, AccountWait, AccountWaitTarget, Ask, CloudProvider, Error, Expected,
+    Failure, FailureKind, MetadataProgress, OfferState, OutputKind, PageAsk, PluginAccountState,
+    PluginOffer, PluginState, Settings, Status, Task, TaskId, TorrentInfo, maybe_a_page, naming,
+    torrent,
 };
 
 /// 种子文件的链接最多取回多少字节：再大的不当种子，按普通文件下。
@@ -56,6 +57,7 @@ pub enum Step {
     Installing {
         plugin: String,
         name: String,
+        name_i18n: solen_plugin::Translations,
         progress: InstallProgress,
     },
     /// 磁力链接在取种子信息
@@ -81,10 +83,34 @@ pub enum Stage {
     Asking(Offer),
 }
 
+/// 重名文件询问时的可选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateOffer {
+    /// 目标保存目录
+    pub folder: PathBuf,
+    /// 发生重名的原文件名/主名
+    pub name: String,
+    /// 自动编号后的建议文件名/主名
+    pub suggested: String,
+    /// 是否允许覆盖（当且仅当没有其他未完成任务占用此路径或任务目录时为 true）
+    pub can_overwrite: bool,
+}
+
+/// 用户对重名询问的决定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DuplicateChoice {
+    /// 自动编号另存为（如 `a 2.mp4`）
+    AutoNumber,
+    /// 覆盖目标位置已有文件
+    Overwrite,
+    /// 改名为指定的新名称（文件名或主名）
+    Rename(String),
+}
+
 /// 停下等用户时给出的可选项；在等什么（[`Ask`]）由它得出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
-    /// HLS 有两档以上：各档变体、音轨、时长、是否直播
+    /// HLS / DASH 有两档以上：各档变体、音轨、时长、是否直播
     Quality(Box<Probe>),
     /// 网页视频解析出的各档画质
     WebQuality(Box<Resolved>),
@@ -106,6 +132,10 @@ pub enum Offer {
     /// 用户自己打开了网页（[`Answer::OpenPage`]）：网页由宿主显示着，找到的流随时列在里面；任务不自己往下走，等用户说
     /// 找好了（[`Answer::Found`]）
     Browsing(Vec<StreamOption>),
+    /// 目标目录已有同名文件（设置「重名时 = 询问」），等用户选另存、覆盖或改名
+    Duplicate(DuplicateOffer),
+    /// 插件要求登录或重登账号后才能继续访问（仅含非敏感插件与等待目标摘要，不含交互表单或二维码）
+    AccountRequired(AccountOffer),
 }
 
 /// 网页里找到的一条流。
@@ -140,6 +170,8 @@ impl Offer {
             Offer::Streams(_) => Ask::Stream,
             Offer::Page(ask) => Ask::Page(*ask),
             Offer::Browsing(_) => Ask::Page(PageAsk::Play),
+            Offer::Duplicate(_) => Ask::Duplicate,
+            Offer::AccountRequired(_) => Ask::AccountRequired,
         }
     }
 }
@@ -147,11 +179,12 @@ impl Offer {
 /// 用户对可选项的选择（[`crate::Handle::choose`]）。保存目录都须是绝对路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
-    /// HLS（[`Offer::Quality`] 与认出 HLS 的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
-    /// 下标）、输出种类与保存目录
+    /// HLS / DASH（[`Offer::Quality`] 与认出播放列表的 [`Offer::Confirm`]）：选轨（变体须是可选项里的或最高画质，不能按
+    /// 下标）、输出种类、是否只要音频与保存目录
     Hls {
         preference: Preference,
         output: OutputKind,
+        audio_only: bool,
         folder: PathBuf,
     },
     /// 网页视频（[`Offer::WebQuality`]）：画质在可选项里的下标与保存目录
@@ -179,6 +212,8 @@ pub enum Answer {
     SkipLogin,
     /// 换掉任务的请求头并从头准备；对哪种可选项都可以，来源是磁力链接或种子文件的任务没有请求头
     Headers(Vec<(String, String)>),
+    /// 重名询问的决定（[`Offer::Duplicate`]）
+    Duplicate(DuplicateChoice),
 }
 
 /// 一轮准备从哪里走起。
@@ -210,6 +245,10 @@ pub(super) struct Asked {
     streams: Vec<Option<Origin>>,
     /// 登录用的网页开着（[`PageAsk::Login`]）时：用户的回答经它交给开着网页的那一轮
     pub login: Option<mpsc::UnboundedSender<LoginAnswer>>,
+    /// [`Offer::Duplicate`] 时保留已准备好的草稿，用户决定后直接按该草稿定下
+    pending_draft: Option<Box<Draft>>,
+    /// [`Offer::AccountRequired`] 时随状态落盘持久化的等待插件与目标条件
+    pub account_wait: Option<AccountWait>,
 }
 
 /// 用户对登录用的网页的回答。
@@ -245,6 +284,16 @@ impl Asked {
             origin: None,
             streams: Vec::new(),
             login: None,
+            pending_draft: None,
+            account_wait: None,
+        }
+    }
+
+    /// 停在插件账号登录等待态的可选项与等待目标。
+    pub fn account_required(offer: Offer, wait: AccountWait) -> Asked {
+        Asked {
+            account_wait: Some(wait),
+            ..Asked::plain(offer)
         }
     }
 
@@ -294,6 +343,8 @@ impl Asked {
             origin: None,
             streams,
             login: None,
+            pending_draft: None,
+            account_wait: None,
         }
     }
 }
@@ -333,9 +384,13 @@ impl Stop {
         let kind = match error {
             Error::Core(error) => return Stop::Failed(Failure::of(error)),
             // 种子已在别的任务里：再试也一样
-            Error::InvalidInput(_) | Error::Corrupt(_) | Error::TorrentTaken(_) => {
-                FailureKind::Unrecoverable
-            }
+            Error::Intake(_)
+            | Error::InvalidInput(_)
+            | Error::RelativeFolder(_)
+            | Error::Repository(_)
+            | Error::WebPages(_)
+            | Error::Corrupt(_)
+            | Error::TorrentTaken(_) => FailureKind::Unrecoverable,
             Error::Io { .. } | Error::TimedOut { .. } => FailureKind::Disk,
             Error::PathTaken(_) => FailureKind::OutputTaken,
             Error::NotLoggedIn => FailureKind::CloudLogin,
@@ -416,22 +471,9 @@ fn live_format(formats: &[Format]) -> Option<&Format> {
         })
 }
 
-/// 还没定下的任务在知道更好的名字之前的标题：磁力链接为显示名（`dn`，整理成文件主名），没有时为「磁力链接」；种子
-/// 文件为去掉 `.torrent` 的文件名；其余由地址得出（[`naming::task_title`]）。
+/// 种子文件取文件主名，其余由地址得出。磁力链接在校验时取显示名或信息哈希。
 pub(super) fn pending_title(url: &Url) -> String {
     match url.scheme() {
-        "magnet" => {
-            let name = url
-                .query_pairs()
-                .find(|(key, _)| key == "dn")
-                .map(|(_, name)| naming::clean_title(&name))
-                .unwrap_or_default();
-            if name.is_empty() {
-                "磁力链接".to_owned()
-            } else {
-                name
-            }
-        }
         "file" => url
             .to_file_path()
             .ok()
@@ -440,56 +482,107 @@ pub(super) fn pending_title(url: &Url) -> String {
                     .map(|stem| naming::clean_title(&stem.to_string_lossy()))
             })
             .filter(|stem| !stem.is_empty())
-            .unwrap_or_else(|| "种子文件".to_owned()),
+            .unwrap_or_else(|| "torrent".to_owned()),
         _ => naming::task_title(url, None),
     }
 }
 
-/// 没让用户选轨时 HLS 的选轨：来源默认选中的变体与音频（按身份）；来源本身是媒体播放列表时为最高画质、默认音频。
+/// 没让用户选轨时 HLS / DASH 的选轨：锁定探测时按设置偏好与上限选出的变体及其默认独立音轨（按身份）；
+/// 来源本身是媒体播放列表时为最高画质、默认音频。
 fn default_preference(probe: &Probe) -> Preference {
-    match &probe.master {
-        Some(master) => Preference {
-            variant: master.selected.variant.choice(),
-            audio: master
-                .selected
-                .audio
-                .as_ref()
-                .map_or(AudioChoice::Default, |audio| audio.choice()),
-        },
-        None => Preference {
-            variant: VariantChoice::Best,
-            audio: AudioChoice::Default,
-        },
+    let Some(master) = &probe.master else {
+        return Preference::default();
+    };
+    let audio = match master.selected.audio.as_slice() {
+        [] => Renditions::Default,
+        [audio] => Renditions::These(vec![audio.choice()]),
+        _ => unreachable!("来源默认最多选中一条独立音轨"),
+    };
+    Preference {
+        variant: master.selected.variant.choice(),
+        audio,
+        ..Preference::default()
     }
 }
 
-/// 选轨 `preference` 的变体与音频是不是 `probe` 给出的可选项：变体为最高画质或其中一个的身份，音频为默认、按语言或
-/// 其中一个的身份。
-fn offered(probe: &Probe, preference: &Preference) -> bool {
-    let variants = probe.master.iter().flat_map(|master| &master.variants);
-    let audio = probe.master.iter().flat_map(|master| &master.audio);
-    let variant = preference.variant == VariantChoice::Best
-        || variants
-            .into_iter()
-            .any(|variant| variant.choice() == preference.variant);
-    let audio = matches!(
-        preference.audio,
-        AudioChoice::Default | AudioChoice::Language(_)
-    ) || audio
-        .into_iter()
-        .any(|audio| audio.choice() == preference.audio);
-    variant && audio
+/// 只接受本次探测提供的画质与所属音轨。未指定画质时按探测的默认画质核对音频组。
+pub(super) fn offered(probe: &Probe, preference: &Preference) -> bool {
+    if preference.subtitles != Renditions::None {
+        return false;
+    }
+    let variant = if preference.variant == VariantChoice::Best {
+        probe.master.as_ref().map(|master| &master.selected.variant)
+    } else {
+        let Some(variant) = probe
+            .master
+            .iter()
+            .flat_map(|master| &master.variants)
+            .find(|variant| variant.choice() == preference.variant)
+        else {
+            return false;
+        };
+        Some(variant)
+    };
+    let Renditions::These(choices) = &preference.audio else {
+        return preference.audio == Renditions::Default;
+    };
+    let [choice] = choices.as_slice() else {
+        return false;
+    };
+    let Some(group) = variant.and_then(|v| v.audio_group.as_ref()) else {
+        // 没有音频组时，核心忽略语言偏好，保留混在变体中的音频。
+        return matches!(choice, RenditionChoice::Language(_));
+    };
+    probe
+        .master
+        .iter()
+        .flat_map(|master| &master.audio)
+        .any(|audio| {
+            &audio.group == group
+                && match choice {
+                    RenditionChoice::Language(language) => {
+                        !audio.alternate
+                            && audio
+                                .language
+                                .as_ref()
+                                .is_some_and(|found| found.eq_ignore_ascii_case(language))
+                    }
+                    _ => audio.choice() == *choice,
+                }
+        })
 }
 
 fn absolute(folder: &Path) -> Result<(), Error> {
     if folder.is_absolute() {
         Ok(())
     } else {
-        Err(Error::InvalidInput(format!(
-            "保存目录应为绝对路径：{}",
-            folder.display()
-        )))
+        Err(Error::RelativeFolder(folder.to_owned()))
     }
+}
+
+/// 从来源网页（如网页找流、插件重定向）保留可打开的来源页地址。
+fn source_page_of(task: &Task, origin: Option<&Origin>) -> Option<Url> {
+    if let Some(page) = &task.spec.source_page {
+        return Some(page.clone());
+    }
+    if let Some(origin) = origin
+        && origin.url != task.spec.url
+        && matches!(task.spec.url.scheme(), "http" | "https")
+    {
+        return Some(task.spec.url.clone());
+    }
+    None
+}
+
+/// 按设置「按类型分目录」决定自动定下时的实际目录。
+fn categorized(
+    task: &Task,
+    fallback: PathBuf,
+    settings: &Settings,
+    cat: crate::Category,
+) -> PathBuf {
+    let auto = task.spec.pending().is_some_and(|p| p.auto_categorize);
+    settings.resolve_folder(&fallback, auto, cat)
 }
 
 /// 把还没定下的任务 `task` 定下为 HLS 任务的草稿：地址、请求头照 `origin`（网页里找到的流；任务照网页的标题取名），
@@ -499,6 +592,7 @@ fn hls_draft(
     probe: &Probe,
     preference: Preference,
     output: OutputKind,
+    audio_only: bool,
     folder: PathBuf,
     origin: Option<&Origin>,
 ) -> Draft {
@@ -509,24 +603,69 @@ fn hls_draft(
             |origin| origin.headers.clone(),
         ),
         folder,
+        source_page: source_page_of(task, origin),
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
+        plugin_account: None,
         kind: DraftKind::Hls {
             title: origin.and_then(|origin| origin.title.clone()),
             preference,
             output,
             live: probe.live,
+            audio_only,
         },
     }
 }
 
-/// 认出 HLS（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：有两档以上时停下选画质，设置了开始前确认时停下
-/// 确认，否则照来源默认的选轨定下，存成 MP4。
-pub(super) fn hls_next(
+/// 认出 HLS / DASH（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：
+/// - 设了画质上限且主播放列表有标明分辨率的变体、未开开始前确认时，直接沿用核心按上限与取向选定的变体
+///   （合规最高档，全部超限时自动回退为短边最小的最低档）并锁定具体身份开始；
+/// - 未设上限或开启开始前确认时，两档以上停在 [`Offer::Quality`]，单档按开始前确认决定停下或直接开始。
+fn hls_next_with_rule(
     task: &Task,
     probe: Box<Probe>,
     origin: Option<Origin>,
     folder: PathBuf,
     settings: &Settings,
+    batch_rule: Option<&crate::BatchTaskRule>,
 ) -> Next {
+    if let Some(rule) = batch_rule {
+        let preference = default_preference(&probe);
+        let cat = if rule.audio_only {
+            crate::Category::Audio
+        } else {
+            crate::Category::Video
+        };
+        let folder = categorized(task, folder, settings, cat);
+        return Next::Settle(Box::new(hls_draft(
+            task,
+            &probe,
+            preference,
+            OutputKind::Mp4,
+            rule.audio_only,
+            folder,
+            origin.as_ref(),
+        )));
+    }
+    let has_sized_variant = probe
+        .master
+        .as_ref()
+        .is_some_and(|master| master.variants.iter().any(|v| v.resolution.is_some()));
+    if settings.max_height.is_some() && has_sized_variant && !settings.confirm_before_start {
+        let preference = default_preference(&probe);
+        let folder = categorized(task, folder, settings, crate::Category::Video);
+        return Next::Settle(Box::new(hls_draft(
+            task,
+            &probe,
+            preference,
+            OutputKind::Mp4,
+            false,
+            folder,
+            origin.as_ref(),
+        )));
+    }
     let several = probe
         .master
         .as_ref()
@@ -537,11 +676,13 @@ pub(super) fn hls_next(
         Offer::Confirm(Recognized::Hls(probe))
     } else {
         let preference = default_preference(&probe);
+        let folder = categorized(task, folder, settings, crate::Category::Video);
         return Next::Settle(Box::new(hls_draft(
             task,
             &probe,
             preference,
             OutputKind::Mp4,
+            false,
             folder,
             origin.as_ref(),
         )));
@@ -552,8 +693,8 @@ pub(super) fn hls_next(
     })
 }
 
-/// 文件任务的文件名：来自网页找流且有网页标题时以网页标题为主名并补齐视频扩展名；否则取服务器给的或最终地址里的。
-fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>) -> String {
+/// 文件任务的文件名：来自网页找流且有网页标题时以网页标题为主名并补齐视频扩展名；否则优先取服务器给的、浏览器建议名或最终地址里的。
+fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>, suggested: Option<&str>) -> String {
     if let Some(name) = origin
         .and_then(|o| o.title.as_deref())
         .map(naming::clean_title)
@@ -569,12 +710,23 @@ fn resolved_file_name(info: &FileInfo, origin: Option<&Origin>) -> String {
     {
         return name;
     }
-    naming::file_name(&info.url, info.file_name.as_deref())
+    let preferred = info
+        .file_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| suggested.filter(|s| !s.trim().is_empty()));
+    naming::file_name(&info.url, preferred)
 }
 
 /// 把还没定下的任务 `task` 定下为文件任务的草稿：地址与请求头照 `origin`（网页里找到的流、插件重定向到的地址，
 /// 或带着网页引擎 Cookie 取到的地址），没有时照任务自己的；文件名见 [`resolved_file_name`]。
-fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Origin>) -> Draft {
+fn file_draft(
+    task: &Task,
+    info: &FileInfo,
+    folder: PathBuf,
+    origin: Option<&Origin>,
+    suggested: Option<&str>,
+) -> Draft {
     Draft {
         url: origin.map_or_else(|| task.spec.url.clone(), |origin| origin.url.clone()),
         headers: origin.map_or_else(
@@ -582,8 +734,14 @@ fn file_draft(task: &Task, info: &FileInfo, folder: PathBuf, origin: Option<&Ori
             |origin| origin.headers.clone(),
         ),
         folder,
+        source_page: source_page_of(task, origin),
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
+        plugin_account: None,
         kind: DraftKind::File {
-            name: Some(resolved_file_name(info, origin)),
+            name: Some(resolved_file_name(info, origin, suggested)),
             expected: Expected::from(info),
             chunk_size: None,
         },
@@ -601,6 +759,7 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
         .and_then(|page| hs_m3u8_core::Url::parse(page).ok())
         .filter(|page| matches!(page.scheme(), "http" | "https"))
         .unwrap_or_else(|| task.spec.url.clone());
+    let source_page = task.spec.source_page.clone().or_else(|| Some(url.clone()));
     Draft {
         url,
         headers: task
@@ -611,6 +770,12 @@ fn web_draft(task: &Task, resolved: &Resolved, choice: usize, folder: PathBuf) -
             .cloned()
             .collect(),
         folder,
+        source_page,
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
+        plugin_account: resolved.account_id.clone(),
         kind: DraftKind::Web(Box::new(WebDraft {
             plugin: resolved.plugin.clone(),
             title: resolved.media.title.clone(),
@@ -630,8 +795,26 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
         url: task.spec.url.clone(),
         headers: Vec::new(),
         folder,
+        source_page: task.spec.source_page.clone(),
+        source_browser: task.spec.source_browser,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
+        plugin_account: None,
         kind: DraftKind::Torrent { resume, wanted },
     }
+}
+
+/// 内部建任务时的来源与隐私元数据。
+pub(super) struct AddMeta {
+    pub auto_categorize: bool,
+    pub source_page: Option<Url>,
+    pub source_browser: Option<crate::BrowserKind>,
+    pub suggested_filename: Option<String>,
+    pub incognito: bool,
+    pub force_auto_number: bool,
+    pub plugin_account: Option<String>,
+    pub redownload_preset: Option<super::replace::RedownloadPreset>,
 }
 
 impl Shared {
@@ -641,11 +824,87 @@ impl Shared {
         intake: Intake,
         created_at: i64,
     ) -> Result<Task, Error> {
+        self.add_with_categorize(intake, created_at, true).await
+    }
+
+    pub(super) async fn add_with_categorize(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        auto_categorize: bool,
+    ) -> Result<Task, Error> {
+        self.add_internal(
+            intake,
+            created_at,
+            AddMeta {
+                auto_categorize,
+                source_page: None,
+                source_browser: None,
+                suggested_filename: None,
+                incognito: false,
+                force_auto_number: false,
+                plugin_account: None,
+                redownload_preset: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn add_from_browser(
+        self: &Arc<Self>,
+        submission: crate::BrowserSubmission,
+        created_at: i64,
+    ) -> Result<Task, Error> {
+        let source_page = submission
+            .source_page
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        let suggested_filename = submission
+            .filename
+            .map(|name| naming::clean_file_name(&name))
+            .filter(|name| !name.is_empty());
+        let intake = Intake {
+            url: submission.url,
+            headers: submission.headers,
+            folder: submission.folder,
+        };
+        self.add_internal(
+            intake,
+            created_at,
+            AddMeta {
+                auto_categorize: submission.auto_categorize,
+                source_page,
+                source_browser: Some(submission.browser),
+                suggested_filename,
+                incognito: submission.incognito,
+                force_auto_number: false,
+                plugin_account: None,
+                redownload_preset: None,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn add_internal(
+        self: &Arc<Self>,
+        intake: Intake,
+        created_at: i64,
+        meta: AddMeta,
+    ) -> Result<Task, Error> {
         let Intake {
             url,
             headers,
             folder,
         } = intake;
+        let AddMeta {
+            auto_categorize,
+            source_page,
+            source_browser,
+            suggested_filename,
+            incognito,
+            force_auto_number,
+            plugin_account,
+            redownload_preset,
+        } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
@@ -657,7 +916,7 @@ impl Shared {
         }
         // 规整成与核心算任务目录时相同的写法（去掉 `.` 与重复的分隔符）
         let folder = std::path::absolute(&folder).map_err(|cause| Error::Io {
-            action: "规整",
+            action: crate::IoAction::Normalize,
             path: folder.clone(),
             cause,
         })?;
@@ -680,7 +939,7 @@ impl Shared {
                     // 大种子有几 MB，在阻塞线程上读与解析
                     let (resume, info) = tokio::task::spawn_blocking(move || {
                         let bytes = std::fs::read(&path).map_err(|cause| Error::Io {
-                            action: "读",
+                            action: crate::IoAction::Read,
                             path,
                             cause,
                         })?;
@@ -696,7 +955,23 @@ impl Shared {
         } else {
             None
         };
-        let title = pending_title(&url);
+        let title = match (&torrent, suggested_filename.as_deref()) {
+            (Some((info_hash, None)), _) => url
+                .query_pairs()
+                .find(|(key, _)| key == "dn")
+                .map(|(_, name)| naming::clean_title(&name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| info_hash.clone()),
+            (None, Some(name)) => name.to_owned(),
+            _ => pending_title(&url),
+        };
+        // 私密窗口交接：将敏感请求头剥离到纯内存表，严禁写入 SQLite、事件或日志
+        let (stored_headers, ephemeral_secret) = if incognito {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
+            (safe, Some(secret))
+        } else {
+            (headers, None)
+        };
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
@@ -708,16 +983,38 @@ impl Shared {
             &NewPending {
                 title: &title,
                 url: &url,
-                headers: &headers,
+                headers: &stored_headers,
                 folder: &folder,
+                auto_categorize,
+                source_page: source_page.as_ref(),
+                source_browser,
                 torrent: torrent
                     .as_ref()
                     .map(|(info_hash, resume)| (info_hash.as_str(), resume.as_deref())),
+                plugin_account: plugin_account.as_deref(),
             },
             created_at,
         )?;
         let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
-        self.begin_flow(tx, applied, task, Entry::Fresh, true)
+        if let Some(secret) = ephemeral_secret {
+            lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        if let Some(name) = suggested_filename {
+            lock(&self.ephemeral_filenames).insert(id, name);
+        }
+        if force_auto_number {
+            lock(&self.force_auto_number).insert(id);
+        }
+        if let Some(preset) = redownload_preset {
+            lock(&self.redownload_presets).insert(id, preset);
+        }
+        match self.begin_flow(tx, applied, task, Entry::Fresh, true) {
+            Ok(task) => Ok(task),
+            Err(error) => {
+                self.clear_ephemeral(id);
+                Err(error)
+            }
+        }
     }
 
     /// 给还没定下的任务 `task` 开一轮准备，从 `entry` 走起：状态记为准备中（从头走的、来源是 http(s) 地址的，之前从
@@ -729,7 +1026,7 @@ impl Shared {
     pub(super) fn begin_flow(
         self: &Arc<Self>,
         tx: Transaction<'_>,
-        applied: Vec<(TaskId, Ending)>,
+        applied: super::AppliedUnsaved,
         mut task: Task,
         entry: Entry,
         added: bool,
@@ -753,6 +1050,7 @@ impl Shared {
             Entry::Install(offer) => Step::Installing {
                 plugin: offer.id.clone(),
                 name: offer.name.clone(),
+                name_i18n: offer.name_i18n.clone(),
                 progress: InstallProgress::at(InstallStage::Preparing),
             },
             Entry::Page => Step::PageQueued {
@@ -812,8 +1110,8 @@ impl Shared {
                         .map_err(|_| Error::InvalidInput(format!("{id}的登录用的网页已不在")))?;
                     return Ok(task);
                 }
-                // 定下的任务到网页里登录：这一轮在运行表里，别的回答同别的操作一样报在运行
-                if task.spec.pending().is_none() {
+                // 失败态任务到网页里登录：这一轮在运行表里，别的回答同别的操作一样报在运行
+                if !matches!(task.status, Status::Waiting(_)) {
                     return Err(Error::Running(id));
                 }
             }
@@ -823,7 +1121,40 @@ impl Shared {
             let asked = asked.ok_or_else(|| {
                 Error::InvalidInput(format!("{id}的可选项已不在，要先继续、重新准备"))
             })?;
-            entry_for(&tx, &mut task, asked, answer)?
+            if task.spec.pending().is_none() {
+                match (&asked.offer, answer) {
+                    (Offer::AccountRequired(_), Answer::Headers(headers)) => {
+                        for (name, value) in &headers {
+                            check_option_header(name, value).map_err(Error::InvalidInput)?;
+                        }
+                        if task.spec.web().is_some() {
+                            super::web_task::check_headers(&headers)?;
+                        }
+                        let _ = self.persist_headers_respecting_ephemeral(&tx, id, headers)?;
+                        self.commit(tx, applied)?;
+                        drop(offers);
+                        if lock(&self.offers).remove(&id).is_some() {
+                            self.events.send(Event::Stage { id, stage: None });
+                        }
+                        return self.resume_in(&mut store, id, Run::Resume, false);
+                    }
+                    (Offer::AccountRequired(_), _) => {
+                        return Err(Error::InvalidInput(
+                            "请通过插件原生登录入口完成账号授权".to_owned(),
+                        ));
+                    }
+                    _ => {
+                        return Err(Error::InvalidInput(format!("{id}没有在等准备选择")));
+                    }
+                }
+            }
+            let entry = self.entry_for(&tx, &mut task, asked, answer)?;
+            if matches!(entry, Entry::Page) {
+                lock(&self.browsing_pages).insert(id);
+            } else {
+                lock(&self.browsing_pages).remove(&id);
+            }
+            entry
         };
         self.begin_flow(tx, applied, task, entry, false)
     }
@@ -854,10 +1185,23 @@ impl Shared {
         }
         // 没登录时任务照旧
         self.pikpak_session_in(&tx)?;
+        let settings = store::settings(&tx)?;
+        let folder = categorized(
+            &task,
+            pending.folder.clone(),
+            &settings,
+            crate::Category::Torrent,
+        );
         let draft = Draft {
             url: task.spec.url.clone(),
             headers: Vec::new(),
-            folder: pending.folder.clone(),
+            folder,
+            source_page: task.spec.source_page.clone(),
+            source_browser: task.spec.source_browser,
+            overwrite: false,
+            auto_number: false,
+            custom_name: None,
+            plugin_account: None,
             kind: DraftKind::Cloud { provider },
         };
         self.begin_flow(tx, applied, task, Entry::Settle(Box::new(draft)), false)
@@ -884,8 +1228,8 @@ impl Shared {
         }
     }
 
-    /// 启动时：在等选文件的任务（[`Ask::Files`]）存着种子的续传数据，由它得出可选项，各发一次 [`Event::Stage`]。读
-    /// 不出的（存储出错、续传数据认不出）照没有可选项处理：继续时重新准备，那时报出。
+    /// 启动时：在等选文件的任务（[`Ask::Files`]）存着种子的续传数据、在等插件账号登录的任务（[`Ask::AccountRequired`]）
+    /// 存着等待目标，各由存储恢复可选项并发一次 [`Event::Stage`]。读不出的照没有可选项处理。
     pub(super) fn restore_offers(self: &Arc<Self>) {
         let shared = self.clone();
         let _entered = self.runtime.enter();
@@ -898,11 +1242,43 @@ impl Shared {
                         resumes.push((id, resume));
                     }
                 }
-                Ok((pikpak, resumes))
+                let mut account_waits = Vec::new();
+                for id in store::waiting_for(tx, Ask::AccountRequired)? {
+                    if let Some(task) = store::get(tx, id)?
+                        && let Some(wait) = task.account_wait
+                    {
+                        account_waits.push((id, wait));
+                    }
+                }
+                Ok((pikpak, resumes, account_waits))
             });
-            let Ok((pikpak, resumes)) = stored else {
+            let Ok((pikpak, resumes, account_waits)) = stored else {
                 return;
             };
+            for (id, wait) in account_waits {
+                let offer = Offer::AccountRequired(shared.build_account_offer(&wait, None));
+                let mut store = lock(&shared.store);
+                let waiting = store
+                    .transaction()
+                    .and_then(|tx| store::get(&tx, id))
+                    .is_ok_and(|task| {
+                        task.is_some_and(|t| t.status == Status::Waiting(Ask::AccountRequired))
+                    });
+                if !waiting || lock(&shared.running).contains_key(&id) {
+                    continue;
+                }
+                lock(&shared.offers).insert(
+                    id,
+                    Asked {
+                        account_wait: Some(wait),
+                        ..Asked::plain(offer.clone())
+                    },
+                );
+                shared.events.send(Event::Stage {
+                    id,
+                    stage: Some(Box::new(Stage::Asking(offer))),
+                });
+            }
             for (id, resume) in resumes {
                 let info = tokio::task::spawn_blocking(move || TorrentInfo::of(&resume))
                     .await
@@ -937,7 +1313,7 @@ impl Shared {
     }
 
     /// 跑一轮准备到结束：定下并开始（登记换成下载的），或把停下的状态写进存储（见 [`Shared::finish_flow`]）。
-    async fn run_flow(self: Arc<Self>, flow: Flow, entry: Entry) {
+    pub(super) async fn run_flow(self: Arc<Self>, flow: Flow, entry: Entry) {
         let walked = flow
             .cancel
             .run_until_cancelled(self.walk(&flow, entry))
@@ -952,8 +1328,10 @@ impl Shared {
                     .await
                     .unwrap_or(Err(Stop::Cancelled));
                 match settled {
-                    // 登记已换成下载的：这一轮的登记释放时不动它
-                    Ok(()) => return,
+                    // 登记已换成下载的或任务已定下进入排队：这一轮结束
+                    Ok(None) => return,
+                    // 重名询问：停在 Waiting(Ask::Duplicate)
+                    Ok(Some(asked)) => Ok(asked),
                     Err(stop) => Err(stop),
                 }
             }
@@ -1018,7 +1396,8 @@ impl Shared {
             Err(Stop::Failed(failure)) => (Status::Failed(failure), None),
             Err(Stop::Cancelled | Stop::Lapsed) => (Status::Paused, None),
         };
-        let ending = Ending::of(status);
+        let mut ending = Ending::of(status);
+        ending.account_wait = asked.as_ref().and_then(|a| a.account_wait.clone());
         let saved = self.save_in(&mut store, id, &ending);
         let offer = asked.map(|asked| {
             let offer = asked.offer.clone();
@@ -1063,14 +1442,85 @@ impl Shared {
         });
     }
 
-    /// 准备中知道了更好的名字：换掉标题（整理成文件主名，什么都不剩或与 `task` 里的相同时不动），发
+    /// 准备中知道了更好的名字：换掉标题（整理成文件主名，什么都不剩或与 `task` 里的相同时不动；属于批次的任务同步套用批次命名模板），发
     /// [`Event::Changed`]。
     pub(super) fn rename(&self, flow: &Flow, task: &Task, title: &str) -> Result<(), Stop> {
-        let title = naming::clean_title(title);
-        if title.is_empty() || title == task.spec.title {
+        let cleaned = naming::clean_title(title);
+        if cleaned.is_empty() {
             return Ok(());
         }
-        self.retitle(flow, &title)
+        let formatted = if task.batch_id.is_some()
+            && let Ok(Some(rule)) = self.batch_rule(flow.id)
+        {
+            super::format_filename_with_rule(&cleaned, &task.spec.url, &rule)
+        } else {
+            cleaned
+        };
+        if formatted.is_empty() || formatted == task.spec.title {
+            return Ok(());
+        }
+        self.retitle(flow, &formatted)
+    }
+
+    /// 读取批次子任务在 `prepare` 阶段的生效规则；非批次任务返回 `Ok(None)`。
+    pub(super) fn batch_rule(&self, id: TaskId) -> Result<Option<crate::BatchTaskRule>, Error> {
+        let mut store = lock(&self.store);
+        let tx = store.transaction()?;
+        crate::batch_store::task_rule(&tx, id)
+    }
+
+    pub(super) fn hls_next(
+        &self,
+        task: &Task,
+        probe: Box<Probe>,
+        origin: Option<Origin>,
+        folder: PathBuf,
+        settings: &Settings,
+    ) -> Next {
+        let rule = if task.batch_id.is_some() {
+            self.batch_rule(task.id).ok().flatten()
+        } else {
+            None
+        };
+        if rule.is_none()
+            && !settings.confirm_before_start
+            && let Some((preset_output, preset_audio_only)) =
+                self.redownload_preset(task.id).and_then(|p| p.hls_mode)
+        {
+            let several = probe
+                .master
+                .as_ref()
+                .is_some_and(|master| master.variants.len() >= 2);
+            let has_sized_variant = probe
+                .master
+                .as_ref()
+                .is_some_and(|master| master.variants.iter().any(|v| v.resolution.is_some()));
+            if !several || preset_audio_only || (settings.max_height.is_some() && has_sized_variant)
+            {
+                let preference = default_preference(&probe);
+                let cat = if preset_audio_only {
+                    crate::Category::Audio
+                } else {
+                    crate::Category::Video
+                };
+                let folder = categorized(task, folder, settings, cat);
+                let out_kind = if preset_audio_only {
+                    OutputKind::Mp4
+                } else {
+                    preset_output
+                };
+                return Next::Settle(Box::new(hls_draft(
+                    task,
+                    &probe,
+                    preference,
+                    out_kind,
+                    preset_audio_only,
+                    folder,
+                    origin.as_ref(),
+                )));
+            }
+        }
+        hls_next_with_rule(task, probe, origin, folder, settings, rule.as_ref())
     }
 
     /// 把这一轮的任务的标题换成 `title`（已整理成文件主名），发 [`Event::Changed`]；这一轮已被取消或顶掉时不改，为
@@ -1197,7 +1647,7 @@ impl Shared {
                         break;
                     }
                     Claim::Nobody if self.plugins.available() => {
-                        match self.suggest(&task.spec.url).await {
+                        match self.suggest(&task.spec.url, &flow.cancel).await {
                             Suggest::Drm => {
                                 return Err(Stop::failed(
                                     FailureKind::Unsupported,
@@ -1217,6 +1667,9 @@ impl Shared {
                             }
                             Suggest::Nobody => break,
                             Suggest::Unknown(reason) => {
+                                if flow.cancel.is_cancelled() {
+                                    return Err(Stop::Cancelled);
+                                }
                                 unasked = Some(reason);
                                 break;
                             }
@@ -1234,10 +1687,23 @@ impl Shared {
             failure
         };
         let mut source = Source::new(task.spec.url.clone());
-        source.http.headers.clone_from(&task.spec.headers);
+        source.preference = crate::preference::probe_preference(&settings);
+        source.http.headers = self.effective_headers(task.id, &task.spec.headers);
         source.http.proxy = settings.proxy.clone();
-        match self.engine.identify(&source).await {
-            Ok(Resource::Playlist(probe)) => Ok(hls_next(&task, probe, None, folder, &settings)),
+        let identified = {
+            let Some(Ok(_permit)) = flow
+                .cancel
+                .run_until_cancelled(self.prepare_permits.acquire())
+                .await
+            else {
+                return Err(Stop::Cancelled);
+            };
+            self.engine.identify(&source).await
+        };
+        match identified {
+            Ok(Resource::Playlist(probe)) => {
+                Ok(self.hls_next(&task, probe, None, folder, &settings))
+            }
             Ok(Resource::File(info)) => {
                 self.file_or_torrent(flow, &task, info, None, folder, &settings)
                     .await
@@ -1266,11 +1732,13 @@ impl Shared {
             changes.borrow_and_update();
             match self.plugins.state(id) {
                 Some(PluginState::Installing(progress) | PluginState::Updating(progress)) => {
+                    let (name, name_i18n) = self.plugins.name(id);
                     self.step(
                         flow,
                         Step::Installing {
                             plugin: id.to_owned(),
-                            name: self.plugins.name(id),
+                            name,
+                            name_i18n,
                             progress,
                         },
                     );
@@ -1302,9 +1770,10 @@ impl Shared {
                 .as_ref()
                 .map_or_else(|| task.spec.url.clone(), |o| o.url.clone()),
         );
-        source.http.headers = origin
-            .as_ref()
-            .map_or_else(|| task.spec.headers.clone(), |o| o.headers.clone());
+        source.http.headers = match origin.as_ref() {
+            Some(o) => self.effective_headers(task.id, &o.headers),
+            None => self.effective_headers(task.id, &task.spec.headers),
+        };
         source.http.proxy = settings.proxy.clone();
         let fetched = match self.engine.fetch(&source, TORRENT_LIMIT).await {
             Ok(fetched) => fetched,
@@ -1336,7 +1805,7 @@ impl Shared {
         self.torrent(flow, task, folder, settings).await
     }
 
-    /// 这一轮的任务（还没定下）、它的保存目录与此刻的设置。
+    /// 这一轮的任务（还没定下）、它的保存目录与此刻的设置（属于批次的子任务自动叠加批次偏好并免去开始前重复确认）。
     fn unsettled(&self, flow: &Flow) -> Result<(Task, PathBuf, Settings), Stop> {
         let task = self.get(flow.id).map_err(|error| Stop::of(&error))?;
         let folder = task
@@ -1345,11 +1814,18 @@ impl Shared {
             .expect("准备的只会是还没定下的任务")
             .folder
             .clone();
-        let settings = self.settings().map_err(|error| Stop::of(&error))?;
+        let mut settings = self.settings().map_err(|error| Stop::of(&error))?;
+        if task.batch_id.is_some()
+            && let Some(rule) = self.batch_rule(flow.id).map_err(|error| Stop::of(&error))?
+        {
+            settings.max_height = rule.max_height;
+            settings.web_preference = rule.web_preference;
+            settings.confirm_before_start = false;
+        }
         Ok((task, folder, settings))
     }
 
-    /// 采用网页里找到的一条流：HLS 走 [`hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
+    /// 采用网页里找到的一条流：HLS 走 [`Shared::hls_next`]，直链视频文件走 [`Shared::file_next`] 并保留网页标题与请求头。
     pub(super) fn adopt_stream(
         &self,
         flow: &Flow,
@@ -1360,7 +1836,9 @@ impl Shared {
         settings: &Settings,
     ) -> Result<Next, Stop> {
         match media {
-            StreamMedia::Hls(probe) => Ok(hls_next(task, probe, Some(origin), folder, settings)),
+            StreamMedia::Hls(probe) => {
+                Ok(self.hls_next(task, probe, Some(origin), folder, settings))
+            }
             StreamMedia::File(info) => {
                 self.file_next(flow, task, *info, Some(origin), folder, settings)
             }
@@ -1378,8 +1856,11 @@ impl Shared {
         folder: PathBuf,
         settings: &Settings,
     ) -> Result<Next, Stop> {
-        // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题
-        let name = resolved_file_name(&info, origin.as_ref());
+        // 地址经过重定向时，最后的地址里才有真正的文件名；来自网页找流时保留网页标题；另存重下强制沿用原主名
+        let suggested = self.ephemeral_filename(task.id);
+        let forced_name = self.redownload_preset(task.id).map(|p| p.custom_name);
+        let name = forced_name
+            .unwrap_or_else(|| resolved_file_name(&info, origin.as_ref(), suggested.as_deref()));
         self.rename(flow, task, &name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
@@ -1387,7 +1868,15 @@ impl Shared {
                 ..Asked::plain(Offer::Confirm(Recognized::File(Box::new(info))))
             })
         } else {
-            Next::Settle(Box::new(file_draft(task, &info, folder, origin.as_ref())))
+            let cat = settings.categories.classify_file(&name);
+            let folder = categorized(task, folder, settings, cat);
+            Next::Settle(Box::new(file_draft(
+                task,
+                &info,
+                folder,
+                origin.as_ref(),
+                suggested.as_deref(),
+            )))
         })
     }
 
@@ -1404,6 +1893,10 @@ impl Shared {
         plugin: String,
     ) -> Result<Next, Stop> {
         let mut task = task.clone();
+        let mut tried_accounts: BTreeSet<String> = BTreeSet::new();
+        let mut rejected_accounts: Vec<String> = Vec::new();
+        let mut tried_anonymous = false;
+        let mut fallback_to_other_active = false;
         let output = loop {
             if self.plugins.state(&plugin).is_some_and(|s| s.busy()) {
                 self.wait_plugin(flow, &plugin).await;
@@ -1419,22 +1912,131 @@ impl Shared {
                     self.plugins.unavailable_reason(&plugin),
                 ));
             };
+            // 防跨插件账号上下文泄密：若未定稿任务预绑定了插件账号，核对其来源插件批次是否仍与当前认领插件一致；
+            // 一旦站点归属切换或原插件停用/卸载导致由另一插件接管，立即剥离原插件账号并清零落盘。
+            if task.plugin_account.is_some()
+                && let Some(bid) = task.batch_id
+            {
+                let mismatched_source = self
+                    .write(|tx| {
+                        let mismatch = match crate::batch_store::get_batch(tx, bid)? {
+                            Some(batch) => match &batch.source {
+                                crate::BatchSource::Plugin { plugin_id, .. } => {
+                                    plugin_id != &plugin
+                                }
+                                _ => true,
+                            },
+                            None => true,
+                        };
+                        if mismatch {
+                            store::set_task_plugin_account(tx, flow.id, None)?;
+                        }
+                        Ok(mismatch)
+                    })
+                    .map_err(|error| Stop::of(&error))?;
+                if mismatched_source {
+                    task.plugin_account = None;
+                }
+            }
+            let accounts = self
+                .write(|tx| store::plugin_accounts(tx, &plugin))
+                .map_err(|error| Stop::of(&error))?;
+            if let Some(bound) = task.plugin_account.as_ref()
+                && !accounts.iter().any(|a| &a.account_id == bound)
+            {
+                let wait = AccountWait {
+                    plugin: plugin.clone(),
+                    reason: solen_plugin::AccountReason::Expired,
+                    target: AccountWaitTarget::Specific(bound.clone()),
+                    message: String::new(),
+                    prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                };
+                let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                return Ok(Next::ask(Asked::account_required(offer, wait)));
+            }
+            let attempt_account = if let Some(bound) = task.plugin_account.as_ref()
+                && !tried_accounts.contains(bound)
+            {
+                Some(bound.clone())
+            } else {
+                let default_active = accounts
+                    .iter()
+                    .find(|a| {
+                        a.is_default
+                            && a.state == PluginAccountState::Active
+                            && !tried_accounts.contains(&a.account_id)
+                    })
+                    .map(|a| a.account_id.clone());
+                if fallback_to_other_active {
+                    default_active.or_else(|| {
+                        accounts
+                            .iter()
+                            .find(|a| {
+                                a.state == PluginAccountState::Active
+                                    && !tried_accounts.contains(&a.account_id)
+                            })
+                            .map(|a| a.account_id.clone())
+                    })
+                } else {
+                    // 5.4.2：新建未绑定任务首次解析仅使用当前 active 的默认账号；无有效默认账号时首轮先在匿名槽（None）尝试
+                    default_active
+                }
+            };
+            if attempt_account.is_none() && (!rejected_accounts.is_empty() || tried_anonymous) {
+                let (reason, target, prompt) = if !rejected_accounts.is_empty() {
+                    (
+                        solen_plugin::AccountReason::Forbidden,
+                        AccountWaitTarget::OtherAccount(rejected_accounts),
+                        crate::AccountWaitPrompt::OtherAuthorizedAccountRequired,
+                    )
+                } else {
+                    (
+                        solen_plugin::AccountReason::Missing,
+                        AccountWaitTarget::AnyAccount,
+                        crate::AccountWaitPrompt::SignInRequired,
+                    )
+                };
+                let wait = AccountWait {
+                    plugin: plugin.clone(),
+                    reason,
+                    target,
+                    message: String::new(),
+                    prompt: Some(prompt),
+                };
+                let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                return Ok(Next::ask(Asked::account_required(offer, wait)));
+            }
+            if attempt_account.is_none() {
+                tried_anonymous = true;
+            }
             self.step(
                 flow,
                 Step::Resolving {
                     plugin: plugin.clone(),
                 },
             );
+            let effective = self.effective_headers(task.id, &task.spec.headers);
             let resolving = self
-                .resolving(
-                    &plugin,
+                .resolving_with(
                     runner,
                     task.spec.url.clone(),
-                    &task.spec.headers,
+                    &effective,
+                    attempt_account.clone(),
                     flow.cancel.clone(),
+                    (settings.web_preference, settings.max_height),
                 )
                 .map_err(|error| Stop::of(&error))?;
-            match resolving.await {
+            let outcome = {
+                let Some(Ok(_permit)) = flow
+                    .cancel
+                    .run_until_cancelled(self.prepare_permits.acquire())
+                    .await
+                else {
+                    return Err(Stop::Cancelled);
+                };
+                resolving.await
+            };
+            match outcome {
                 Ok(output) => break output,
                 Err(PluginError::Cancelled) => return Err(Stop::Cancelled),
                 Err(PluginError::Unsupported(_)) => {
@@ -1446,6 +2048,102 @@ impl Shared {
                     return Ok(Next::ask(Asked::plain(Offer::Components(
                         self.broken_offer(&plugin, reason),
                     ))));
+                }
+                Err(PluginError::AccountRequired {
+                    reason,
+                    account_id: _,
+                    message,
+                }) => {
+                    // 严格以宿主本轮实际传入的 attempt_account 为准，禁止不可信插件返回的 account_id 破坏轮转收敛性
+                    let used = attempt_account;
+                    if let Some(ref acc) = used {
+                        tried_accounts.insert(acc.clone());
+                    }
+                    let has_untried_active = || -> Result<bool, Stop> {
+                        Ok(self
+                            .write(|tx| store::plugin_accounts(tx, &plugin))
+                            .map_err(|error| Stop::of(&error))?
+                            .into_iter()
+                            .any(|a| {
+                                a.state == PluginAccountState::Active
+                                    && !tried_accounts.contains(&a.account_id)
+                            }))
+                    };
+                    let target = match reason {
+                        solen_plugin::AccountReason::Missing => {
+                            if let Some(ref acc) = used
+                                && task.plugin_account.as_deref() == Some(acc.as_str())
+                            {
+                                AccountWaitTarget::Specific(acc.clone())
+                            } else if used.is_none() && has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            } else {
+                                AccountWaitTarget::AnyAccount
+                            }
+                        }
+                        solen_plugin::AccountReason::Expired => {
+                            if let Some(acc) = used {
+                                self.write(|tx| {
+                                    store::mark_plugin_account_expired(tx, &plugin, &acc)
+                                })
+                                .map_err(|error| Stop::of(&error))?;
+                                self.plugin_changed(&plugin);
+                                if task.plugin_account.as_deref() == Some(acc.as_str()) {
+                                    AccountWaitTarget::Specific(acc)
+                                } else if has_untried_active()? {
+                                    fallback_to_other_active = true;
+                                    continue;
+                                } else {
+                                    AccountWaitTarget::AnyAccount
+                                }
+                            } else if has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            } else {
+                                AccountWaitTarget::AnyAccount
+                            }
+                        }
+                        solen_plugin::AccountReason::Forbidden => {
+                            if let Some(acc) = used
+                                && !rejected_accounts.iter().any(|r| r == &acc)
+                            {
+                                rejected_accounts.push(acc);
+                            }
+                            if task.plugin_account.is_some() {
+                                self.write(|tx| store::set_task_plugin_account(tx, flow.id, None))
+                                    .map_err(|error| Stop::of(&error))?;
+                                task.plugin_account = None;
+                            }
+                            // 5.5：若插件下还有尚未尝试过的 active 账号，自动继续轮询尝试；全部无权才停在 OtherAccount / AnyAccount
+                            if has_untried_active()? {
+                                fallback_to_other_active = true;
+                                continue;
+                            }
+                            if rejected_accounts.is_empty() {
+                                AccountWaitTarget::AnyAccount
+                            } else {
+                                AccountWaitTarget::OtherAccount(rejected_accounts)
+                            }
+                        }
+                    };
+                    let prompt = message.trim().is_empty().then_some(match &target {
+                        AccountWaitTarget::OtherAccount(_) => {
+                            crate::AccountWaitPrompt::OtherAuthorizedAccountRequired
+                        }
+                        AccountWaitTarget::AnyAccount | AccountWaitTarget::Specific(_) => {
+                            crate::AccountWaitPrompt::SignInRequired
+                        }
+                    });
+                    let wait = AccountWait {
+                        plugin: plugin.clone(),
+                        reason,
+                        target,
+                        message,
+                        prompt,
+                    };
+                    let offer = Offer::AccountRequired(self.build_account_offer(&wait, None));
+                    return Ok(Next::ask(Asked::account_required(offer, wait)));
                 }
                 Err(error @ PluginError::Login(_)) => {
                     let failure = Failure::of_plugin(&error);
@@ -1496,13 +2194,81 @@ impl Shared {
                 .await;
         }
         self.rename(flow, &task, &resolved.media.title)?;
-        Ok(
-            if resolved.choices.len() == 1 && !settings.confirm_before_start {
-                Next::Settle(Box::new(web_draft(&task, &resolved, 0, folder)))
+        let batch_rule = if task.batch_id.is_some() {
+            self.batch_rule(task.id).map_err(|e| Stop::of(&e))?
+        } else {
+            None
+        };
+        if let Some(rule) = &batch_rule {
+            let chosen = if rule.audio_only {
+                resolved
+                    .choices
+                    .iter()
+                    .position(|c| c.video.is_none() && c.audio.is_some())
+                    .unwrap_or(resolved.preferred)
             } else {
-                Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
-            },
-        )
+                resolved.preferred
+            };
+            let option = &resolved.choices[chosen];
+            let cat = if option.video.is_none() && option.audio.is_some() {
+                crate::Category::Audio
+            } else {
+                crate::Category::Video
+            };
+            let folder = categorized(&task, folder, settings, cat);
+            return Ok(Next::Settle(Box::new(web_draft(
+                &task, &resolved, chosen, folder,
+            ))));
+        }
+        if let Some((want_audio_only, _)) = self.redownload_preset(task.id).and_then(|p| p.web_mode)
+            && !settings.confirm_before_start
+            && want_audio_only
+            && let Some(audio_idx) = resolved
+                .choices
+                .iter()
+                .position(|c| c.video.is_none() && c.audio.is_some())
+        {
+            let folder = categorized(&task, folder, settings, crate::Category::Audio);
+            return Ok(Next::Settle(Box::new(web_draft(
+                &task, &resolved, audio_idx, folder,
+            ))));
+        }
+        // 仅有 1 档混流视频及由其合成的无损音频提取项时，未开开始前确认也视为单档直接开始
+        let single_video_only = resolved.choices.len() == 1
+            || (resolved.choices.len() == 2
+                && resolved.choices[0].video.is_some()
+                && resolved.choices[1].video.is_none()
+                && resolved.choices[1]
+                    .audio
+                    .as_ref()
+                    .is_some_and(|key| key.video.maybe()));
+        let has_sized_video = resolved
+            .choices
+            .iter()
+            .any(|c| c.video.is_some() && c.short_side().is_some());
+        let auto_pick = !settings.confirm_before_start
+            && (single_video_only || (settings.max_height.is_some() && has_sized_video));
+        Ok(if auto_pick {
+            let option = &resolved.choices[resolved.preferred];
+            let cat = if option.is_generic_asset() {
+                settings
+                    .categories
+                    .classify_file(&format!("asset.{}", option.ext))
+            } else if option.video.is_none() && option.audio.is_some() {
+                crate::Category::Audio
+            } else {
+                crate::Category::Video
+            };
+            let folder = categorized(&task, folder, settings, cat);
+            Next::Settle(Box::new(web_draft(
+                &task,
+                &resolved,
+                resolved.preferred,
+                folder,
+            )))
+        } else {
+            Next::ask(Asked::plain(Offer::WebQuality(Box::new(resolved))))
+        })
     }
 
     /// 处理插件 `resolve` 返回的 `redirect`（仅放行 `http`、`https`、`magnet`，其余按插件故障报错）：
@@ -1558,18 +2324,23 @@ impl Shared {
             return self.torrent(flow, &updated, folder, settings).await;
         }
 
-        let merged = merge_redirect_headers(
-            &task.spec.url,
-            &target,
-            &task.spec.headers,
-            &redirect.headers,
-        );
+        let effective_base = self.effective_headers(task.id, &task.spec.headers);
+        let merged =
+            merge_redirect_headers(&task.spec.url, &target, &effective_base, &redirect.headers);
         let id = flow.id;
+        let is_ephemeral = self.is_ephemeral(id);
+        let (stored_merged, request_merged) = if is_ephemeral {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&merged);
+            lock(&self.ephemeral_headers).insert(id, secret);
+            (safe, merged)
+        } else {
+            (merged.clone(), merged)
+        };
         let updated = {
             let mut store = lock(&self.store);
             self.live(flow)?;
             self.write_in(&mut store, |tx| {
-                store::set_redirected_url(tx, id, &target, &merged)?;
+                store::set_redirected_url(tx, id, &target, &stored_merged)?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             })
             .map_err(|error| Stop::of(&error))?
@@ -1579,10 +2350,13 @@ impl Shared {
         });
         self.step(flow, Step::Identifying);
         let mut source = Source::new(target.clone());
-        source.http.headers.clone_from(&merged);
+        source.preference = crate::preference::probe_preference(settings);
+        source.http.headers = request_merged;
         source.http.proxy = settings.proxy.clone();
         match self.engine.identify(&source).await {
-            Ok(Resource::Playlist(probe)) => Ok(hls_next(&updated, probe, None, folder, settings)),
+            Ok(Resource::Playlist(probe)) => {
+                Ok(self.hls_next(&updated, probe, None, folder, settings))
+            }
             Ok(Resource::File(info)) => {
                 self.file_or_torrent(flow, &updated, info, None, folder, settings)
                     .await
@@ -1631,6 +2405,7 @@ impl Shared {
         );
         self.step(flow, Step::Probing);
         let mut source = Source::new(url.clone());
+        source.preference = crate::preference::probe_preference(settings);
         source.http.headers.clone_from(&headers);
         source.http.proxy = settings.proxy.clone();
         let probe = self
@@ -1645,13 +2420,7 @@ impl Shared {
             headers,
             title: (!title.is_empty()).then_some(title),
         };
-        Ok(hls_next(
-            task,
-            Box::new(probe),
-            Some(origin),
-            folder,
-            settings,
-        ))
+        Ok(self.hls_next(task, Box::new(probe), Some(origin), folder, settings))
     }
 
     /// 种子：续传数据已存着（种子文件转成的、从任务的地址取回的，或上次取到的）时用它，没有时磁力链接去取、取到即存下；有两个以上文件时
@@ -1698,7 +2467,12 @@ impl Shared {
             .expect("读种子信息不会 panic，运行时关闭时本任务也一起丢弃")
             .map_err(|error| Stop::failed(FailureKind::Malformed, error.to_string()))?;
         self.rename(flow, task, &info.name)?;
-        if info.files.len() >= 2 {
+        let in_batch = task.batch_id.is_some()
+            && self
+                .batch_rule(task.id)
+                .map_err(|e| Stop::of(&e))?
+                .is_some();
+        if !in_batch && info.files.len() >= 2 {
             let pikpak = self
                 .write(store::pikpak_account)
                 .map_err(|error| Stop::of(&error))?
@@ -1714,37 +2488,95 @@ impl Shared {
             )))))
         } else {
             let all = info.files.iter().map(|file| file.index).collect();
+            let folder = categorized(task, folder, settings, crate::Category::Torrent);
             Next::Settle(Box::new(torrent_draft(task, resume, all, folder)))
         })
     }
 
-    /// 都定了：照 `draft` 取名、定任务目录，把任务定下并开始（见 [`Shared::settle_and_start`]）。这一轮已被取消时为
-    /// [`Stop::Cancelled`]。
-    async fn settle(self: &Arc<Self>, flow: &Flow, draft: Draft) -> Result<(), Stop> {
+    /// 都定了：照 `draft` 取名、定任务目录，把任务定下并开始（或进入排队）；命中重名询问时返回 `Ok(Some(Asked))`。
+    async fn settle(
+        self: &Arc<Self>,
+        flow: &Flow,
+        mut draft: Draft,
+    ) -> Result<Option<Asked>, Stop> {
         self.step(flow, Step::Starting);
+        if lock(&self.force_auto_number).remove(&flow.id) {
+            draft.auto_number = true;
+            draft.overwrite = false;
+        }
+        if let Some(preset) = lock(&self.redownload_presets).remove(&flow.id) {
+            draft.auto_number = true;
+            draft.overwrite = false;
+            if draft.custom_name.is_none() {
+                draft.custom_name = Some(preset.custom_name);
+            }
+            if let (
+                Some((preset_out, preset_ao)),
+                DraftKind::Hls {
+                    output, audio_only, ..
+                },
+            ) = (preset.hls_mode, &mut draft.kind)
+            {
+                if preset_ao {
+                    *audio_only = true;
+                    *output = OutputKind::Mp4;
+                } else if !*audio_only {
+                    *output = preset_out;
+                }
+            }
+            if let (Some((_, want_container)), DraftKind::Web(web)) =
+                (preset.web_mode, &mut draft.kind)
+                && want_container == crate::web::Container::Matroska
+                && web.container == crate::web::Container::Mp4
+            {
+                web.container = crate::web::Container::Matroska;
+                web.ext = if web.video.is_none() {
+                    "mka".to_owned()
+                } else {
+                    "mkv".to_owned()
+                };
+            }
+        }
+        let original = draft.clone();
+        let batch_rule = if self.get(flow.id).is_ok_and(|t| t.batch_id.is_some()) {
+            self.batch_rule(flow.id).map_err(|e| Stop::of(&e))?
+        } else {
+            None
+        };
         let settled = self
-            .establish(draft, |spec, work_dir, resume| {
-                self.settle_and_start(flow, spec, work_dir, resume)
+            .establish(draft, batch_rule.as_ref(), |established| {
+                self.settle_and_start(flow, established)
             })
             .await;
         match settled {
-            Ok(_) => Ok(()),
+            Ok(super::EstablishOutcome::Settled) => Ok(None),
+            Ok(super::EstablishOutcome::Duplicate(offer)) => Ok(Some(Asked {
+                offer: Offer::Duplicate(offer),
+                origin: None,
+                streams: Vec::new(),
+                login: None,
+                pending_draft: Some(Box::new(original)),
+                account_wait: None,
+            })),
             Err(_) if flow.cancel.is_cancelled() => Err(Stop::Cancelled),
             Err(error) => Err(Stop::of(&error)),
         }
     }
 
-    /// 把这一轮的任务定下为 `spec`（任务目录 `work_dir`、BT 的续传数据 `resume`）并开始：在 `store` 锁内核对这一轮
-    /// 没被取消、没被顶掉、服务没关闭（都报 [`Error::Closed`]，调用方按取消处理），在一个事务里定下并开始下载，提交后
-    /// 把运行登记换成下载的，发 [`Event::Changed`]。提交不了时任务照旧没定下：已开始的下载取消、它建出的任务目录
-    /// 删掉（见 [`Shared::abandon`]）。调用方须在运行时里。
+    /// 把这一轮的任务定下为 `spec`（任务目录 `work_dir`、BT 的续传数据 `resume`）并开始或进入排队。
     fn settle_and_start(
         self: &Arc<Self>,
         flow: &Flow,
-        spec: &TaskSpec,
-        work_dir: Option<PathBuf>,
-        resume: Option<Vec<u8>>,
+        established: super::Established<'_>,
     ) -> Result<Task, Error> {
+        let super::Established {
+            spec,
+            work_dir,
+            resume,
+            overwrite,
+            renamed_from,
+            plugin_account,
+        } = established;
         let id = flow.id;
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed)
@@ -1755,8 +2587,51 @@ impl Shared {
         }
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;
-        store::settle(&tx, id, spec, work_dir.as_deref(), resume.as_deref())?;
+        let settings = store::settings(&tx)?;
+        let needs_slot = super::spec_occupies_slot(spec, Run::Resume);
+        let queued = needs_slot && self.active_slots() >= usize::from(settings.max_concurrent);
+        let sanitized = self.sanitize_spec_for_storage(id, spec);
+        store::settle_with(
+            &tx,
+            id,
+            &sanitized,
+            work_dir.as_deref(),
+            resume.as_deref(),
+            store::SettleOptions {
+                queued,
+                overwrite,
+                renamed_from,
+                plugin_account,
+            },
+        )?;
         let task = store::get(&tx, id)?.expect("同一事务里刚定下的行读得到");
+        if queued {
+            self.commit(tx, applied)?;
+            // 仍在 store 锁内摘除本轮 Prepare 登记并清空准备阶段，避免与并发的 drain_queue / pause / start_now 竞态
+            let retired = {
+                let mut running = lock(&self.running);
+                if running
+                    .get(&id)
+                    .is_some_and(|r| r.serial == flow.guard.serial)
+                {
+                    running.remove(&id)
+                } else {
+                    None
+                }
+            };
+            drop(retired);
+            self.events.send(Event::Stage { id, stage: None });
+            self.events.send(Event::Changed {
+                task: Box::new(task.clone()),
+            });
+            // 提交瞬间若被用户取消（暂停），在同一锁内立刻落为 Paused，防止暂停丢失
+            if flow.cancel.is_cancelled() {
+                let ending = Ending::of(Status::Paused);
+                let saved = self.save_in(&mut store, id, &ending);
+                self.announce_in(&mut store, id, ending, None, Vec::new(), saved);
+            }
+            return Ok(task);
+        }
         let job = self.launch(&tx, &task, false)?;
         if let Err(error) = self.commit(tx, applied) {
             drop(store);
@@ -1767,7 +2642,7 @@ impl Shared {
         self.events.send(Event::Changed {
             task: Box::new(task.clone()),
         });
-        self.track(&task, job, Run::Resume);
+        self.track(&task, job, Run::Resume, needs_slot);
         // 暂停不经 `store` 锁：换登记之前到的取消的是准备的这一轮，下载照样停下
         if flow.cancel.is_cancelled()
             && let Some(running) = lock(&self.running).get(&id)
@@ -1776,11 +2651,175 @@ impl Shared {
         }
         Ok(task)
     }
+
+    /// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报
+    /// [`Error::InvalidInput`]。选择带来的请求头写进 `tx` 与 `task`（私密任务按内存边界脱敏）。
+    fn entry_for(
+        &self,
+        tx: &Transaction<'_>,
+        task: &mut Task,
+        asked: &Asked,
+        answer: Answer,
+    ) -> Result<Entry, Error> {
+        let id = task.id;
+        let origin = asked.origin.as_ref();
+        let draft = match (&asked.offer, answer) {
+            (_, Answer::Headers(headers)) => {
+                for (name, value) in &headers {
+                    check_option_header(name, value).map_err(Error::InvalidInput)?;
+                }
+                if intake::torrent_source(&task.spec.url) {
+                    return Err(Error::InvalidInput(format!("{id}没有请求头")));
+                }
+                task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
+                return Ok(Entry::Fresh);
+            }
+            (Offer::AccountRequired(_), _) => {
+                return Err(Error::InvalidInput(
+                    "请通过插件原生登录入口完成账号授权".to_owned(),
+                ));
+            }
+            (Offer::Components(offer), Answer::Install) => {
+                return Ok(Entry::Install(Box::new(offer.clone())));
+            }
+            (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
+            (
+                Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
+                Answer::Hls {
+                    preference,
+                    output,
+                    audio_only,
+                    folder,
+                },
+            ) => {
+                absolute(&folder)?;
+                if !offered(probe, &preference) {
+                    return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
+                }
+                if audio_only {
+                    if output != OutputKind::Mp4 {
+                        return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
+                    }
+                    if preference.audio == Renditions::None {
+                        return Err(Error::InvalidInput("只要音频时不能去掉音轨".to_owned()));
+                    }
+                }
+                hls_draft(task, probe, preference, output, audio_only, folder, origin)
+            }
+            (Offer::Streams(options), Answer::Stream(index)) => {
+                let picked = options
+                    .get(index)
+                    .zip(asked.streams.get(index))
+                    .ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "没有第 {index} 条流：只有 {} 条",
+                            options.len()
+                        ))
+                    })?;
+                let (
+                    StreamOption {
+                        probed: Ok(media), ..
+                    },
+                    Some(origin),
+                ) = picked
+                else {
+                    return Err(Error::InvalidInput(format!(
+                        "第 {index} 条流没探测成，不能用"
+                    )));
+                };
+                return Ok(Entry::Stream(Box::new(Adopted {
+                    media: media.clone(),
+                    origin: origin.clone(),
+                })));
+            }
+            (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
+            (Offer::Browsing(options), Answer::Found) => {
+                if options.iter().all(|option| option.probed.is_err()) {
+                    return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
+                }
+                return Ok(Entry::Found(Box::new(Asked {
+                    offer: Offer::Streams(options.clone()),
+                    ..asked.clone()
+                })));
+            }
+            (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
+                absolute(&folder)?;
+                if choice >= resolved.choices.len() {
+                    return Err(Error::InvalidInput(format!(
+                        "没有第 {choice} 个画质：只有 {} 个",
+                        resolved.choices.len()
+                    )));
+                }
+                web_draft(task, resolved, choice, folder)
+            }
+            (
+                Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)),
+                Answer::Files { wanted, folder },
+            ) => {
+                absolute(&folder)?;
+                if wanted.is_empty() {
+                    return Err(Error::InvalidInput("至少要选一个文件".to_owned()));
+                }
+                if let Some(index) = wanted
+                    .iter()
+                    .find(|index| !info.files.iter().any(|file| file.index == **index))
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "种子里没有序号为 {index} 的文件"
+                    )));
+                }
+                let resume = store::pending_torrent(tx, id)?
+                    .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
+                torrent_draft(task, resume, wanted, folder)
+            }
+            (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
+                absolute(&folder)?;
+                let suggested = self.ephemeral_filename(id);
+                file_draft(task, info, folder, origin, suggested.as_deref())
+            }
+            (Offer::Duplicate(offer), Answer::Duplicate(choice)) => {
+                let mut draft = asked
+                    .pending_draft
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| Error::InvalidInput(format!("{id}缺少待定下的重名草稿")))?;
+                match choice {
+                    DuplicateChoice::AutoNumber => {
+                        draft.auto_number = true;
+                        draft.overwrite = false;
+                    }
+                    DuplicateChoice::Overwrite => {
+                        if !offer.can_overwrite {
+                            return Err(Error::InvalidInput(
+                                "目标路径已被其他未完成任务占用，无法覆盖".to_owned(),
+                            ));
+                        }
+                        draft.overwrite = true;
+                        draft.auto_number = false;
+                    }
+                    DuplicateChoice::Rename(name) => {
+                        let cleaned = naming::clean_file_name(&name);
+                        if cleaned.is_empty() {
+                            return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                        }
+                        draft.custom_name = Some(cleaned);
+                        draft.overwrite = false;
+                        draft.auto_number = false;
+                    }
+                }
+                draft
+            }
+            _ => {
+                return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
+            }
+        };
+        Ok(Entry::Settle(Box::new(draft)))
+    }
 }
 
 /// 将插件重定向给出的请求头并入任务原有的请求头：原有的 `Authorization` 仅在同源时保留，原有的 `Cookie` 仅在同站时保留，
 /// 同名项不区分大小写替换为插件显式给出的新值。
-fn merge_redirect_headers(
+pub(super) fn merge_redirect_headers(
     from: &Url,
     to: &Url,
     base: &[(String, String)],
@@ -1812,118 +2851,4 @@ fn merge_redirect_headers(
         }
     }
     merged
-}
-
-/// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报
-/// [`Error::InvalidInput`]。选择带来的请求头写进 `tx` 与 `task`。
-fn entry_for(
-    tx: &Transaction<'_>,
-    task: &mut Task,
-    asked: &Asked,
-    answer: Answer,
-) -> Result<Entry, Error> {
-    let id = task.id;
-    let origin = asked.origin.as_ref();
-    let draft = match (&asked.offer, answer) {
-        (_, Answer::Headers(headers)) => {
-            for (name, value) in &headers {
-                check_option_header(name, value).map_err(Error::InvalidInput)?;
-            }
-            if intake::torrent_source(&task.spec.url) {
-                return Err(Error::InvalidInput(format!("{id}没有请求头")));
-            }
-            store::set_headers(tx, id, &headers)?;
-            task.spec.headers = headers;
-            return Ok(Entry::Fresh);
-        }
-        (Offer::Components(offer), Answer::Install) => {
-            return Ok(Entry::Install(Box::new(offer.clone())));
-        }
-        (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
-        (
-            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
-            Answer::Hls {
-                preference,
-                output,
-                folder,
-            },
-        ) => {
-            absolute(&folder)?;
-            if !offered(probe, &preference) {
-                return Err(Error::InvalidInput("选的变体或音轨不在可选项里".to_owned()));
-            }
-            hls_draft(task, probe, preference, output, folder, origin)
-        }
-        (Offer::Streams(options), Answer::Stream(index)) => {
-            let picked = options
-                .get(index)
-                .zip(asked.streams.get(index))
-                .ok_or_else(|| {
-                    Error::InvalidInput(format!("没有第 {index} 条流：只有 {} 条", options.len()))
-                })?;
-            let (
-                StreamOption {
-                    probed: Ok(media), ..
-                },
-                Some(origin),
-            ) = picked
-            else {
-                return Err(Error::InvalidInput(format!(
-                    "第 {index} 条流没探测成，不能用"
-                )));
-            };
-            return Ok(Entry::Stream(Box::new(Adopted {
-                media: media.clone(),
-                origin: origin.clone(),
-            })));
-        }
-        (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
-        (Offer::Browsing(options), Answer::Found) => {
-            if options.iter().all(|option| option.probed.is_err()) {
-                return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
-            }
-            return Ok(Entry::Found(Box::new(Asked {
-                offer: Offer::Streams(options.clone()),
-                ..asked.clone()
-            })));
-        }
-        (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
-            absolute(&folder)?;
-            if choice >= resolved.choices.len() {
-                return Err(Error::InvalidInput(format!(
-                    "没有第 {choice} 个画质：只有 {} 个",
-                    resolved.choices.len()
-                )));
-            }
-            web_draft(task, resolved, choice, folder)
-        }
-        (
-            Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)),
-            Answer::Files { wanted, folder },
-        ) => {
-            absolute(&folder)?;
-            if wanted.is_empty() {
-                return Err(Error::InvalidInput("至少要选一个文件".to_owned()));
-            }
-            if let Some(index) = wanted
-                .iter()
-                .find(|index| !info.files.iter().any(|file| file.index == **index))
-            {
-                return Err(Error::InvalidInput(format!(
-                    "种子里没有序号为 {index} 的文件"
-                )));
-            }
-            let resume = store::pending_torrent(tx, id)?
-                .ok_or_else(|| Error::Corrupt(format!("{id}在等选文件却没有种子信息")))?;
-            torrent_draft(task, resume, wanted, folder)
-        }
-        (Offer::Confirm(Recognized::File(info)), Answer::File { folder }) => {
-            absolute(&folder)?;
-            file_draft(task, info, folder, origin)
-        }
-        _ => {
-            return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
-        }
-    };
-    Ok(Entry::Settle(Box::new(draft)))
 }

@@ -2,11 +2,11 @@
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Div, IntoElement, ParentElement as _, PathBuilder, SharedString, Styled as _, canvas, div,
-    point, px,
+    App, ClickEvent, Div, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
 };
 
-use crate::theme;
+use crate::{format, theme};
 
 /// 读数里的一格。
 pub struct Stat {
@@ -14,10 +14,14 @@ pub struct Stat {
     value: SharedString,
     /// 小一号写在数后面的单位（`MB/s`、`/ 8`）
     unit: Option<SharedString>,
-    /// 读数是一段文字（保存位置、代理）：字小一号，放不下时截断
+    /// 读数是一段文字（保存位置、代理）：字小一号，放不下时截断或按 `wrap` 换行
     plain: bool,
+    /// 允许文字读数自然换行而不截断（用于插件详情的安全隔离状态与英文长能力摘要）
+    wrap: bool,
     /// 最近一段时间的速度（字节每秒，旧的在前）
     history: Option<Vec<f64>>,
+    /// 单任务限速标签：Some(None) 表示不限，Some(Some(bps)) 表示已限速
+    speed_limit: Option<Option<std::num::NonZeroU64>>,
 }
 
 impl Stat {
@@ -28,7 +32,9 @@ impl Stat {
             value: value.into(),
             unit: None,
             plain: false,
+            wrap: false,
             history: None,
+            speed_limit: None,
         }
     }
 
@@ -38,6 +44,12 @@ impl Stat {
             plain: true,
             ..Stat::new(label, value)
         }
+    }
+
+    /// 允许文字读数自然换行，避免插件详情的长隔离说明或英文能力摘要被省略号截断。
+    pub fn wrap(mut self) -> Stat {
+        self.wrap = true;
+        self
     }
 
     /// 数后面小一号的单位。
@@ -51,17 +63,77 @@ impl Stat {
         self.history = Some(history);
         self
     }
+
+    /// 在标签右侧显示单任务限速入口（`None` 为不限，`Some(bps)` 为限速值）。
+    pub fn speed_limit(mut self, limit: Option<std::num::NonZeroU64>) -> Stat {
+        self.speed_limit = Some(limit);
+        self
+    }
 }
 
 /// 读数，每行 `columns` 格（舞台上一行放下全部，窄的地方两格一行）；每行第一格左边不画竖线。
 pub fn stats(cells: Vec<Stat>, columns: usize) -> Div {
+    render_stats(
+        cells,
+        columns,
+        None::<fn(&ClickEvent, &mut Window, &mut App)>,
+    )
+}
+
+/// 带单任务限速点击回调的读数。
+pub fn stats_with_limit(
+    cells: Vec<Stat>,
+    columns: usize,
+    on_limit: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    render_stats(cells, columns, Some(on_limit))
+}
+
+fn render_stats(
+    cells: Vec<Stat>,
+    columns: usize,
+    on_limit: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+) -> Div {
     let columns = columns.max(1);
+    let mut on_limit = on_limit;
     div()
         .grid()
         .grid_cols(columns as u16)
         .gap_y(px(16.))
         .children(cells.into_iter().enumerate().map(|(index, stat)| {
             let first = index % columns == 0;
+            let limit_el = stat.speed_limit.map(|limit| {
+                let (text, active) = match limit {
+                    Some(bps) => (
+                        tr_format!("限 {}", "限 {}", "Limit {}", format::speed_limit(bps.get())),
+                        true,
+                    ),
+                    None => (
+                        tr!("限速 不限 ▾", "限速 不限 ▾", "Limit None ▾").to_owned(),
+                        false,
+                    ),
+                };
+                let el = div()
+                    .id(("stat-limit", index))
+                    .flex_none()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        theme::accent()
+                    } else {
+                        theme::ink_3()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
+                    .child(text);
+                if let Some(cb) = on_limit.take() {
+                    el.on_click(cb)
+                } else {
+                    el
+                }
+            });
             div()
                 .min_w_0()
                 .pr(px(20.))
@@ -70,20 +142,29 @@ pub fn stats(cells: Vec<Stat>, columns: usize) -> Div {
                 })
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
                         .text_size(px(11.))
                         .text_color(theme::ink_3())
-                        .child(stat.label),
+                        .child(stat.label)
+                        .children(limit_el),
                 )
-                .child(value(stat.value, stat.unit, stat.plain))
+                .child(value(stat.value, stat.unit, stat.plain, stat.wrap))
                 .children(stat.history.map(spark))
         }))
 }
 
-/// 读数：数 20 号，单位 12 号；文字 15 号，与数同高。放不下时截断。
-fn value(value: SharedString, unit: Option<SharedString>, plain: bool) -> Div {
-    div()
+/// 读数：数 20 号，单位 12 号；文字 15 号，与数同高。默认放不下时截断，`wrap` 为真时允许自然换行。
+fn value(value: SharedString, unit: Option<SharedString>, plain: bool, wrap: bool) -> Div {
+    let text_el = if wrap {
+        div().min_w_0().line_height(px(20.)).child(value)
+    } else {
+        div().min_w_0().truncate().child(value)
+    };
+    let box_el = div()
         .mt(px(4.))
-        .h(px(26.))
         .flex()
         .items_center()
         .text_size(px(if plain { 15. } else { 20. }))
@@ -92,7 +173,7 @@ fn value(value: SharedString, unit: Option<SharedString>, plain: bool) -> Div {
                 .min_w_0()
                 .flex()
                 .items_baseline()
-                .child(div().min_w_0().truncate().child(value))
+                .child(text_el)
                 .children(unit.map(|unit| {
                     div()
                         .flex_none()
@@ -101,7 +182,12 @@ fn value(value: SharedString, unit: Option<SharedString>, plain: bool) -> Div {
                         .text_color(theme::ink_2())
                         .child(unit)
                 })),
-        )
+        );
+    if wrap {
+        box_el.min_h(px(26.))
+    } else {
+        box_el.h(px(26.))
+    }
 }
 
 /// 折线的高。

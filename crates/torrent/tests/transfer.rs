@@ -53,7 +53,9 @@ fn session_on(listen: &str) -> Session {
         user_agent: "solen-test".into(),
         peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
+        download_limit: 0,
         proxy: Default::default(),
+        outgoing_utp: true,
         state: Vec::new(),
     })
     .unwrap()
@@ -320,7 +322,9 @@ fn session_state_round_trips() {
         user_agent: "solen-test".into(),
         peer_fingerprint: "-SL0000-".into(),
         upload_limit: 0,
+        download_limit: 0,
         proxy: Default::default(),
+        outgoing_utp: true,
         state,
     };
     Session::new(&config(state)).unwrap();
@@ -800,4 +804,115 @@ fn tracker_message(session: &Session, id: &TorrentId, url: &str) -> String {
         .find(|t| t.url == url)
         .unwrap()
         .message
+}
+
+/// 监听端口修改对运行中会话即时生效；`set_outgoing_utp` 可切换；私有种子严禁追加公共 tracker 且允许遵守 `min_interval` 的 `force_reannounce`。
+#[test]
+fn runtime_listen_port_private_guard_and_reannounce() {
+    let dir = scratch("private-and-port");
+    let file = dir.join("payload.bin");
+    std::fs::write(&file, content(64 << 10, 7)).unwrap();
+    let tracker =
+        LocalTracker::start(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nd8:intervali60ee");
+    let torrent = create_torrent(
+        path_str(&file),
+        &CreateOptions {
+            piece_size: 16 << 10,
+            v1_only: true,
+            private_torrent: true,
+            tracker: tracker.url.clone(),
+        },
+    )
+    .unwrap();
+    let resume = resume_from_torrent_file(&torrent).unwrap();
+    let meta = describe(&resume).unwrap();
+    assert!(meta.private);
+
+    let session = local_session();
+    wait_until(&session, Duration::from_secs(10), |s| s.listen_port() != 0);
+    let initial_port = session.listen_port();
+    // 找一个空闲回环端口并动态切换，验证对运行中会话即时生效
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let new_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    assert_ne!(initial_port, new_port);
+    session.set_listen_interfaces(&format!("127.0.0.1:{new_port}"));
+    wait_until(&session, Duration::from_secs(10), |s| {
+        s.listen_port() == new_port
+    });
+
+    session.set_outgoing_utp(false);
+    session.set_outgoing_utp(true);
+
+    session
+        .add_resume(&resume, &meta.id, path_str(&dir), CHECKED)
+        .unwrap();
+    assert!(session.status(&meta.id).unwrap().private_torrent);
+    // 私有种子调用 add_trackers 必须被 C++ 层直接拒绝并返回 0
+    let added = session
+        .add_trackers(
+            &meta.id,
+            &[
+                "http://public.example:80/announce".to_owned(),
+                "udp://93.158.213.92:1337/announce".to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(added, 0);
+    let urls: Vec<String> = session
+        .trackers(&meta.id)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.url)
+        .collect();
+    assert_eq!(urls, vec![tracker.url.clone()]);
+    session.force_reannounce(&meta.id, true).unwrap();
+    session.force_reannounce(&meta.id, false).unwrap();
+    assert!(solen_torrent::hide_file(path_str(&file)));
+
+    // 裸磁力链接允许追加公共 tracker，之后 force_reannounce 照常可用（不会因已补公共 tracker 而误跳过 DHT/LSD）
+    let bare_id = session
+        .add_magnet(
+            "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            path_str(&dir),
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .add_trackers(&bare_id, &["http://public.example:80/announce".to_owned()])
+            .unwrap(),
+        1
+    );
+    session.force_reannounce(&bare_id, true).unwrap();
+
+    // 显式指定被占用端口时绝不静默漂移或回退到系统随机端口，必须报出 ListenFailed
+    let occupied_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = occupied_tcp.local_addr().unwrap().port();
+    let occupied_udp = std::net::UdpSocket::bind(("127.0.0.1", occupied_port)).unwrap();
+    let failed_session = Session::new(&SessionConfig {
+        listen_interfaces: format!("127.0.0.1:{occupied_port}"),
+        dht: false,
+        dht_bootstrap_nodes: String::new(),
+        upnp: false,
+        natpmp: false,
+        lsd: false,
+        user_agent: "solen-test/0".into(),
+        peer_fingerprint: "-SL0000-".into(),
+        upload_limit: 0,
+        download_limit: 0,
+        proxy: solen_torrent::SocksProxy::default(),
+        outgoing_utp: true,
+        state: Vec::new(),
+    })
+    .unwrap();
+    wait_until(&failed_session, Duration::from_secs(10), |s| {
+        !s.network().listen_error.is_empty()
+    });
+    assert_eq!(
+        failed_session.listen_port(),
+        0,
+        "显式端口被占用时不应静默顺延或回退到其他端口"
+    );
+    drop(occupied_udp);
+    drop(occupied_tcp);
 }

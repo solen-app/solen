@@ -4,13 +4,19 @@
 //! 询问与各块的画法在子模块里。
 
 mod acts;
+mod batch;
 mod choosing;
 mod column;
 mod keys;
+#[cfg(target_os = "macos")]
+pub use keys::OpenSettings;
 mod list;
+mod multi;
 mod notices;
 mod operations;
 mod paste;
+mod plugin_login;
+mod popovers;
 mod quit;
 mod skeleton;
 mod standby;
@@ -23,21 +29,23 @@ pub use self::quit::Leave;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, UniformListScrollHandle, Window, div,
-    px,
+    AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, UniformListScrollHandle, Window, div, px,
 };
 use hs_m3u8_core::Url;
-use solen_app::{Settings, Status, TaskId, curl};
+use solen_app::{BatchId, ChecksumMatch, ChecksumMode, Offer, Settings, Status, TaskId, curl};
 use solen_instance::Handoff;
 
 use self::keys::PasteLink;
 pub use self::list::{By, waiting};
-use self::list::{ListEvent, TaskList};
+use self::list::{ListEvent, SelectedItem, TaskList};
 use self::paste::{PasteBar, PasteEvent};
+use self::popovers::SpeedPopoverState;
 use self::quit::Question;
 use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
@@ -46,7 +54,7 @@ use crate::pages::{Host, Pages};
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
 use crate::stage;
-use crate::tasks::{Pasted, Row, Tasks, TasksEvent};
+use crate::tasks::{Pasted, Row, Submitted, Tasks, TasksEvent};
 use crate::theme;
 use crate::updates::Updates;
 use crate::widgets;
@@ -99,6 +107,17 @@ struct OpenOverlay {
     _subscription: Subscription,
 }
 
+/// 主窗口打开着的轻量弹出层（互斥，Esc 或点外面关闭）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Popover {
+    GlobalSpeed,
+    TaskSpeed(TaskId),
+    MultiSpeed,
+    Concurrency,
+    KindFilter,
+    MultiMore,
+}
+
 /// 主窗口的视图：任务状态在 [`Tasks`] 里，这里是这个窗口自己的（粘贴栏、列表、舞台上的选择、设置页）。
 pub struct Shell {
     tasks: Entity<Tasks>,
@@ -109,6 +128,29 @@ pub struct Shell {
     /// 分组的任务列表，持有选中的任务
     list: Entity<TaskList>,
     paste: Entity<PasteBar>,
+    /// 列表工具行的搜索框
+    search_input: Entity<InputState>,
+    /// 打开着的轻量弹出层
+    popover: Option<Popover>,
+    /// 限速弹出层的编辑状态（与 `popover` 联动）
+    speed_popover: Option<SpeedPopoverState>,
+    /// 多选移除二次确认
+    confirm_multi_remove: bool,
+    /// 完成页核对校验值的输入框与已记录信号的比对记录
+    checksum_input: Option<(TaskId, Entity<InputState>)>,
+    checksum_input_sub: Option<Subscription>,
+    checksum_logged: HashMap<TaskId, String>,
+    /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
+    duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
+    duplicate_input_sub: Option<Subscription>,
+    /// 过期恢复态的换源输入框、脱敏 cURL 命令记录与错误提示
+    replace_input: Option<(TaskId, Entity<InputState>)>,
+    replace_input_sub: Option<Subscription>,
+    replace_command: Option<(TaskId, SharedString, String)>,
+    replace_error: Option<(TaskId, String)>,
+    /// 剪贴板监听状态机与后台定时轮询任务（未开启时严禁读取系统剪贴板）
+    clipboard_monitor: crate::clipboard::ClipboardMonitor,
+    _clipboard_poll: Option<gpui_kit::Task<()>>,
     /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
@@ -140,10 +182,21 @@ pub struct Shell {
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
+    /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
+    reannounce_at: HashMap<TaskId, Instant>,
+    reannounce_error: Option<(TaskId, String)>,
+    _reannounce_tick: Option<gpui_kit::Task<()>>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, stage::Picks>,
     /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
     folded: Option<(TaskId, u64, u64)>,
+    /// 当前选中批次的舞台局部交互状态（筛选、排序、行内编辑与虚拟列表滚动句柄）
+    batch_stage: Option<batch::BatchStageState>,
+    /// 从批次舞台或「等你处理」浮出行进入子任务舞台时记住的父批次编号（供左上 `‹ 批次名` 返回）
+    return_to_batch: Option<BatchId>,
+    /// 舞台当前挂载的单飞插件 `login` 交互状态（稿 `L4`）
+    stage_login: Option<plugin_login::StageLoginState>,
+    _flow_listener: gpui_kit::Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -167,35 +220,71 @@ impl Shell {
             window,
             |this: &mut Self, _, event: &PasteEvent, window, cx| match event {
                 PasteEvent::Submit(text) => this.submit(text.clone(), window, cx),
+                PasteEvent::SubmitPaths(paths) => this.submit_paths(paths.clone(), window, cx),
                 PasteEvent::UseClipboard => this.use_clipboard(window, cx),
+                PasteEvent::Cleared => this.sync_clipboard_baseline_if_enabled(cx),
             },
         );
         let list = cx.new(|cx| TaskList::new(tasks.clone(), cx));
+        let search_input = cx.new(|cx| {
+            crate::i18n::input(window, cx, || tr!("搜索任务", "搜尋任務", "Search tasks"))
+        });
+        let searched = cx.subscribe_in(
+            &search_input,
+            window,
+            |this: &mut Self, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value().to_string();
+                    this.list.update(cx, |list, cx| list.set_search(query, cx));
+                    cx.notify();
+                }
+            },
+        );
         let picked = cx.subscribe_in(
             &list,
             window,
-            |this: &mut Self, _, event: &ListEvent, window, cx| {
-                let ListEvent::Selected { id, by } = *event;
-                this.selected_changed(id, by, window, cx);
+            |this: &mut Self, _, event: &ListEvent, window, cx| match *event {
+                ListEvent::Selected {
+                    item,
+                    from_batch,
+                    by,
+                } => this.selected_changed(item, from_batch, by, window, cx),
+                ListEvent::SelectionChanged => {
+                    this.confirm_multi_remove = false;
+                    cx.notify();
+                }
+                ListEvent::OpenConcurrency => {
+                    this.toggle_popover(Popover::Concurrency, cx);
+                }
             },
         );
-        let activated = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.refresh_clipboard(cx);
-            }
-        });
         let changed = cx.observe(&tasks, |this: &mut Self, _, cx| {
             this.drop_used_clipboard(cx);
             this.drop_stale_picks(cx);
             this.sync_standby(cx);
             cx.notify();
         });
-        let reconfigured = cx.subscribe(&tasks, |this: &mut Self, _, event: &TasksEvent, cx| {
-            if let TasksEvent::Configured(settings) = event {
-                this.configured = Ok((**settings).clone());
-                cx.notify();
-            }
-        });
+        let reconfigured = cx.subscribe_in(
+            &tasks,
+            window,
+            |this: &mut Self, _, event: &TasksEvent, window, cx| match event {
+                TasksEvent::Configured(settings) => {
+                    this.configured = Ok((**settings).clone());
+                    this.sync_clipboard_monitor(window, cx);
+                    cx.notify();
+                }
+                TasksEvent::BatchCreated(id) => {
+                    if this.question.is_none() {
+                        this.select_batch(*id, By::Paste, cx);
+                    }
+                }
+                TasksEvent::HandedOver(_)
+                | TasksEvent::PluginsChanged
+                | TasksEvent::PluginReposChanged
+                | TasksEvent::BrowserChanged
+                | TasksEvent::BrowserUi(_) => {}
+            },
+        );
         let focus = cx.focus_handle();
         // 焦点所在的元素没了（关掉了设置、编辑框）：回到主窗口，粘贴键照样建任务
         let focus_lost = cx.on_focus_lost(window, |this: &mut Self, window, cx| {
@@ -213,9 +302,9 @@ impl Shell {
                         Ok(changed) => changed,
                         Err(backdrop::Stopped { reason, software }) => {
                             let message = if software {
-                                format!("检测到软件渲染（{reason}），已切换为纯色背景")
+                                tr_format!("检测到软件渲染（{reason}），已切换为纯色背景", "檢測到軟體渲染（{reason}），已切換為純色背景", "Software rendering detected ({reason}). Using a solid background.")
                             } else {
-                                format!("动态背景无法启用，已改用纯色背景：{reason}")
+                                tr_format!("动态背景无法启用，已改用纯色背景：{reason}", "動態背景無法啟用，已改用純色背景：{reason}", "Dynamic background unavailable. Using a solid background. {reason}")
                             };
                             this.tell(message, cx);
                             true
@@ -232,6 +321,18 @@ impl Shell {
                 }
             }
         });
+        let mut flow_gen = tasks.read(cx).service().subscribe_plugin_flows();
+        let flow_listener = cx.spawn_in(window, async move |this, cx| {
+            while flow_gen.changed().await.is_ok() {
+                let alive = this.update_in(cx, |this, window, cx| {
+                    this.sync_stage_plugin_login(window, cx);
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
         let configured = read_settings(&tasks, cx);
         let mut shell = Shell {
             tasks,
@@ -239,6 +340,21 @@ impl Shell {
             updates,
             list,
             paste,
+            search_input,
+            popover: None,
+            speed_popover: None,
+            confirm_multi_remove: false,
+            checksum_input: None,
+            checksum_input_sub: None,
+            checksum_logged: HashMap::new(),
+            duplicate_input: None,
+            duplicate_input_sub: None,
+            replace_input: None,
+            replace_input_sub: None,
+            replace_command: None,
+            replace_error: None,
+            clipboard_monitor: crate::clipboard::ClipboardMonitor::new(),
+            _clipboard_poll: None,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
             overlay: None,
@@ -256,21 +372,34 @@ impl Shell {
             more: None,
             editing_headers: None,
             diagnosis: None,
+            reannounce_at: HashMap::new(),
+            reannounce_error: None,
+            _reannounce_tick: None,
             picks: HashMap::new(),
             folded: None,
-            _subscriptions: vec![
-                typed,
-                picked,
-                activated,
-                changed,
-                reconfigured,
-                focus_lost,
-                released,
-                updated,
-                paged,
-            ],
+            batch_stage: None,
+            return_to_batch: None,
+            stage_login: None,
+            _flow_listener: flow_listener,
+            _subscriptions: {
+                let mut subs = vec![
+                    typed,
+                    searched,
+                    picked,
+                    changed,
+                    reconfigured,
+                    focus_lost,
+                    released,
+                    updated,
+                    paged,
+                ];
+                if let Some(guide) = crate::disk_access::DiskAccessGuide::try_get(cx) {
+                    subs.push(cx.observe(&guide, |_, _, cx| cx.notify()));
+                }
+                subs
+            },
         };
-        shell.refresh_clipboard(cx);
+        shell.sync_clipboard_monitor(window, cx);
         shell.sync_standby(cx);
         if let Some(link) = link {
             shell.submit(link, window, cx);
@@ -286,11 +415,38 @@ impl Shell {
         cx.notify();
     }
 
-    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：建任务，结果交回粘贴栏；建出的
-    /// 第一个选中并滚到看得见，同一个种子已在任务里的换到那个任务。
+    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：2 条及以上有效项进入批量预览，
+    /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let pasted = match self.tasks.update(cx, |tasks, cx| tasks.paste(&text, cx)) {
-            Ok(pasted) => pasted,
+        crate::clipboard::mark_consumed(&text);
+        self.clipboard_monitor.note_manual_paste(&text);
+        if self
+            .clipboard_monitor
+            .consume_auto_submitted_duplicate(&text, Instant::now())
+        {
+            self.paste
+                .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+            return;
+        }
+        self.submit_internal(text, window, cx);
+    }
+
+    /// 剪贴板监听发现新可下载内容时的自动提交入口（不走手动粘贴的防重复拦截，底层同样汇入 `submit_text` 支持多行进批量预览）。
+    fn submit_from_clipboard_monitor(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_internal(text, window, cx);
+    }
+
+    fn submit_internal(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let submitted = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
+        {
+            Ok(submitted) => submitted,
             Err(reason) => {
                 self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
                 return;
@@ -304,17 +460,79 @@ impl Shell {
             self.clipboard = None;
         }
         cx.spawn_in(window, async move |this, cx| {
-            // 发送端在后台建完时一定发出，只在应用退出时随之释放
-            let Ok(pasted) = pasted.await else {
+            let Ok(outcome) = submitted.await else {
                 return;
             };
-            // 等待期间窗口关了：建成的已在列表里，没建成的不再显示
-            let _closed = this.update_in(cx, |this, window, cx| {
-                this.pasted(&text, pasted, window, cx);
+            let _closed = this.update_in(cx, |this, window, cx| match outcome {
+                Submitted::Single(pasted) => this.pasted(&text, pasted, window, cx),
+                Submitted::Batch(batch_id) => {
+                    this.paste
+                        .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+                    this.viewing = true;
+                    this.select_batch(batch_id, By::Paste, cx);
+                }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// 提交选定或拖入的一个或多个文件路径（`.torrent` 或 `.txt`）。
+    pub(super) fn submit_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let label = paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let submitted = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.submit_paths(paths, cx))
+        {
+            Ok(submitted) => submitted,
+            Err(reason) => {
+                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = submitted.await else {
+                return;
+            };
+            let _closed = this.update_in(cx, |this, window, cx| match outcome {
+                Submitted::Single(pasted) => this.pasted(&label, pasted, window, cx),
+                Submitted::Batch(batch_id) => {
+                    this.paste
+                        .update(cx, |paste, cx| paste.finish(&label, &[], window, cx));
+                    this.viewing = true;
+                    this.select_batch(batch_id, By::Paste, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 接收从系统文件管理器拖入窗口的外部文件。
+    fn drop_external_paths(
+        &mut self,
+        external: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.question.is_some() {
+            return;
+        }
+        let paths = external.paths().to_vec();
+        if !paths.is_empty() {
+            self.submit_paths(paths, window, cx);
+        }
     }
 
     fn pasted(&mut self, text: &str, pasted: Pasted, window: &mut Window, cx: &mut Context<Self>) {
@@ -336,6 +554,23 @@ impl Shell {
         self.list.update(cx, |list, cx| list.select(id, by, cx));
     }
 
+    /// 选中批次 `id`。
+    pub fn select_batch(&mut self, id: BatchId, by: By, cx: &mut Context<Self>) {
+        self.list
+            .update(cx, |list, cx| list.select_batch(id, by, cx));
+    }
+
+    /// 响应浏览器扩展批量提交：收起设置/插件覆盖面板并立即选中新建的批量预览。
+    pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.is_some() {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        self.select_batch(id, By::Paste, cx);
+    }
+
     /// 粘贴栏空着时按了回车：有剪贴板提示就用它。
     fn use_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(clip) = self.clipboard.take() {
@@ -354,7 +589,15 @@ impl Shell {
         match text.filter(|text| !text.trim().is_empty()) {
             Some(text) => self.submit(text, window, cx),
             None => self.paste.update(cx, |paste, cx| {
-                paste.refuse("剪贴板中没有文字".to_owned(), cx)
+                paste.refuse(
+                    tr!(
+                        "剪贴板中没有文字",
+                        "剪貼簿中沒有文字",
+                        "No text on clipboard"
+                    )
+                    .to_owned(),
+                    cx,
+                )
             }),
         }
     }
@@ -385,6 +628,26 @@ impl Shell {
                 (installable, cookie_settings)
             })
             .unwrap_or((false, false));
+        let other_waiting_for_account = match stage::offer(row) {
+            Some(Offer::AccountRequired(offer)) => {
+                tasks.service().count_other_tasks_waiting_for_account(
+                    &offer.plugin,
+                    &offer.target,
+                    Some(row.task.id),
+                )
+            }
+            _ => 0,
+        };
+        let settings_ref = self.configured.as_ref().ok();
+        let replaceable_plugin = tasks
+            .service()
+            .replaceable_plugin(row.task.id)
+            .ok()
+            .flatten()
+            .map(|(_, name, name_i18n)| crate::i18n::plugin(&name, &name_i18n).to_string());
+        let disk_access = crate::disk_access::DiskAccessGuide::task_state(row.task.id, cx);
+        let cookies_denied_plugin =
+            crate::disk_access::DiskAccessGuide::denied_plugin_id(tasks, row.task.id);
         let around = stage::Around {
             now,
             unix: crate::clock::unix_now(),
@@ -392,13 +655,211 @@ impl Shell {
             pikpak: matches!(tasks.pikpak().user, Some(Ok(_))),
             plugin_installable,
             plugin_cookie_settings,
-            seeding: self
-                .configured
-                .as_ref()
-                .ok()
-                .map(|settings| settings.seeding),
+            seeding: settings_ref.map(|settings| settings.seeding),
+            max_concurrent: tasks.settings().max_concurrent,
+            queue_rank: (row.task.status == Status::Queued)
+                .then(|| tasks.queue_rank(row.task.id).unwrap_or(1)),
+            checksum_enabled: tasks.settings().checksum != ChecksumMode::Off,
+            replaceable_plugin,
+            settings: Some(tasks.settings()),
+            other_waiting_for_account,
+            disk_access,
+            cookies_denied_plugin,
         };
         Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
+    }
+
+    /// 清空搜索框并恢复完整列表。
+    pub(super) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.list
+            .update(cx, |list, cx| list.set_search(String::new(), cx));
+        cx.notify();
+    }
+
+    /// 同步完成页核对输入框与重名询问改名输入框。
+    fn sync_stage_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected(cx);
+        let Some(id) = selected else {
+            self.checksum_input = None;
+            self.checksum_input_sub = None;
+            self.duplicate_input = None;
+            self.duplicate_input_sub = None;
+            self.replace_input = None;
+            self.replace_input_sub = None;
+            self.replace_command = None;
+            self.replace_error = None;
+            return;
+        };
+        let (done_with_checksum, expected_prefill, dup_offer, expired_idle) = {
+            let tasks = self.tasks.read(cx);
+            match tasks.row(id) {
+                Some(row) => {
+                    let dup = match stage::offer(row) {
+                        Some(Offer::Duplicate(offer)) => Some((row.since, offer.suggested.clone())),
+                        _ => None,
+                    };
+                    let expired = solen_app::is_expired_download(&row.task) && !row.logging_in();
+                    (
+                        row.task.status == Status::Done && !row.task.checksums.is_empty(),
+                        row.task.expected_checksum.clone(),
+                        dup,
+                        expired,
+                    )
+                }
+                None => (false, None, None, false),
+            }
+        };
+        if done_with_checksum {
+            if self
+                .checksum_input
+                .as_ref()
+                .is_none_or(|(tid, _)| *tid != id)
+            {
+                let input = cx.new(|cx| {
+                    let mut state = crate::i18n::input(window, cx, || {
+                        tr!("粘贴期望值核对", "貼上期望值核對", "Paste hash to verify")
+                    });
+                    if let Some(prefill) = expected_prefill {
+                        state.set_value(prefill, window, cx);
+                    }
+                    state
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.record_checksum_verdict(id, input.read(cx).value().as_ref(), cx);
+                            cx.notify();
+                        }
+                    },
+                );
+                self.checksum_input = Some((id, input));
+                self.checksum_input_sub = Some(sub);
+            }
+        } else {
+            self.checksum_input = None;
+            self.checksum_input_sub = None;
+        }
+        if let Some((since, suggested)) = dup_offer {
+            if self
+                .duplicate_input
+                .as_ref()
+                .is_none_or(|(tid, s, _)| *tid != id || *s != since)
+            {
+                let input = cx.new(|cx| {
+                    let mut state = crate::i18n::input(window, cx, || {
+                        tr!("输入新文件名", "輸入新檔案名稱", "Enter new file name")
+                    });
+                    state.set_value(suggested, window, cx);
+                    state
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, _, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.submit_duplicate_rename(id, cx);
+                        }
+                    },
+                );
+                self.duplicate_input = Some((id, since, input));
+                self.duplicate_input_sub = Some(sub);
+            }
+        } else {
+            self.duplicate_input = None;
+            self.duplicate_input_sub = None;
+        }
+        if expired_idle {
+            if self
+                .replace_input
+                .as_ref()
+                .is_none_or(|(tid, _)| *tid != id)
+            {
+                let input = cx.new(|cx| {
+                    crate::i18n::input(window, cx, || {
+                        tr!(
+                            "粘贴新链接或 curl 命令，粘贴即核对",
+                            "貼上新連結或 curl 指令，貼上即核對",
+                            "Paste a new link or cURL command to verify"
+                        )
+                    })
+                });
+                let sub = cx.subscribe_in(
+                    &input,
+                    window,
+                    move |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter { .. } => {
+                            this.submit_replace_input(id, window, cx);
+                        }
+                        InputEvent::Change => {
+                            let current = input.read(cx).value();
+                            if this
+                                .replace_command
+                                .as_ref()
+                                .is_some_and(|(tid, shown, _)| *tid != id || *shown != current)
+                            {
+                                this.replace_command = None;
+                            }
+                            this.replace_error = None;
+                            cx.notify();
+                        }
+                        InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    },
+                );
+                self.replace_input = Some((id, input));
+                self.replace_input_sub = Some(sub);
+                self.replace_command = None;
+                self.replace_error = None;
+            }
+        } else {
+            self.replace_input = None;
+            self.replace_input_sub = None;
+            self.replace_command = None;
+            self.replace_error = None;
+        }
+    }
+
+    fn record_checksum_verdict(&mut self, id: TaskId, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .checksum_logged
+            .get(&id)
+            .is_some_and(|val| val == trimmed)
+        {
+            return;
+        }
+        let outcome = {
+            let tasks = self.tasks.read(cx);
+            let Some(row) = tasks.row(id) else {
+                return;
+            };
+            if row.task.checksums.is_empty() {
+                return;
+            }
+            solen_app::compare_checksum(&row.task.checksums, trimmed)
+        };
+        let signal = match outcome {
+            ChecksumMatch::Matched(algo) => Some((
+                crate::signals::Level::Info,
+                crate::signals::Message::ChecksumMatched(algo),
+            )),
+            ChecksumMatch::Mismatched(algo) => Some((
+                crate::signals::Level::Warn,
+                crate::signals::Message::ChecksumMismatch(algo),
+            )),
+            ChecksumMatch::Empty | ChecksumMatch::Pending(_) | ChecksumMatch::Invalid => None,
+        };
+        if let Some((level, message)) = signal {
+            self.checksum_logged.insert(id, trimmed.to_owned());
+            self.tasks
+                .update(cx, |tasks, cx| tasks.push_signal(id, level, message, cx));
+        }
     }
 
     /// 选中的一行。
@@ -411,23 +872,47 @@ impl Shell {
     /// 列表。
     fn selected_changed(
         &mut self,
-        id: Option<TaskId>,
+        item: Option<SelectedItem>,
+        from_batch: Option<BatchId>,
         by: By,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_aux = self.editing_headers.is_some() || self.replace_input.is_some();
         self.confirm_discard = None;
         self.more = None;
         self.editing_headers = None;
         self.diagnosis = None;
         self.folded = None;
+        self.return_to_batch = match item {
+            Some(SelectedItem::Task(_)) => from_batch,
+            _ => None,
+        };
+        self.replace_error = None;
+        if had_aux {
+            self.sync_clipboard_baseline_if_enabled(cx);
+        }
         match by {
             By::Click => self.viewing = true,
+            By::Paste if matches!(item, Some(SelectedItem::Batch(_))) => self.viewing = true,
             By::List => self.viewing = false,
             By::Paste | By::Key => {}
         }
         if matches!(by, By::Click | By::Paste) {
             self.close_overlay(window, cx);
+            if let Some(SelectedItem::Batch(bid)) = item
+                && self
+                    .tasks
+                    .read(cx)
+                    .batch(bid)
+                    .is_some_and(|b| b.phase == solen_app::BatchPhase::Previewing)
+            {
+                self.stage_focus.focus(window, cx);
+            }
+            let id = match item {
+                Some(SelectedItem::Task(tid)) => Some(tid),
+                _ => None,
+            };
             let stale = id
                 .and_then(|id| self.tasks.read(cx).row(id))
                 .is_some_and(|row| {
@@ -450,16 +935,161 @@ impl Shell {
         self.tasks.update(cx, |tasks, cx| tasks.tell(text, cx));
     }
 
-    /// 重读剪贴板：是认得的链接（见 [`clipboard_link`]）、还不是任务时记下，提示用它。
-    fn refresh_clipboard(&mut self, cx: &mut Context<Self>) {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
+    /// 按设置中的 `clipboard_monitor` 同步剪贴板监听：
+    /// - 关闭时停掉后台轮询，绝不读取系统剪贴板；
+    /// - 开启瞬间仅以当前剪贴板摘要作为基线（不自动提交陈旧内容），随后定时轮询新变化。
+    fn sync_clipboard_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = self.tasks.read(cx).settings().clipboard_monitor;
+        if !enabled {
+            self.clipboard_monitor.disable();
+            self._clipboard_poll = None;
+            self.clipboard = None;
+            return;
+        }
+        if self.clipboard_monitor.is_enabled() {
+            return;
+        }
+        let baseline = cx.read_from_clipboard().and_then(|item| item.text());
+        self.clipboard_monitor
+            .enable_with_baseline(baseline.as_deref());
         let service = self.tasks.read(cx).service().clone();
-        self.clipboard = text.and_then(|text| {
+        self.clipboard = baseline.and_then(|text| {
             let url = clipboard_link(&text, |url| service.is_claimed(url))?;
             Some(Clip { text, url })
         });
         self.drop_used_clipboard(cx);
-        cx.notify();
+        self._clipboard_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                let keep_going = this.update_in(cx, |this, window, cx| {
+                    if !this.clipboard_monitor.is_enabled() {
+                        return false;
+                    }
+                    this.poll_clipboard_once(window, cx);
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn poll_clipboard_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.clipboard_monitor.is_enabled() {
+            return;
+        }
+        let current = cx.read_from_clipboard().and_then(|item| item.text());
+        let own = crate::clipboard::own_digest();
+        let suppression = self.clipboard_suppression(window, cx);
+        let service = self.tasks.read(cx).service().clone();
+        match self.clipboard_monitor.poll(
+            current.as_deref(),
+            own.as_deref(),
+            suppression,
+            Instant::now(),
+            |url| service.is_claimed(url),
+        ) {
+            crate::clipboard::ClipboardPollOutcome::Ignore => {}
+            crate::clipboard::ClipboardPollOutcome::Submit(downloadable) => {
+                self.submit_from_clipboard_monitor(downloadable, window, cx);
+            }
+            crate::clipboard::ClipboardPollOutcome::InvalidCurl(err) => {
+                let reason = crate::i18n::curl_error(&err);
+                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 仅当剪贴板监听处于开启状态时，将当前系统剪贴板同步为已见基线（关闭时绝不读取系统剪贴板）。
+    /// 用于关闭请求头面板、离开换源舞台或框内剪切清空时，防止辅助输入态期间的新剪贴板内容在退出瞬间误建单。
+    pub(super) fn sync_clipboard_baseline_if_enabled(&mut self, cx: &mut Context<Self>) {
+        if !self.clipboard_monitor.is_enabled() {
+            return;
+        }
+        if let Some(current) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.clipboard_monitor.note_manual_paste(&current);
+        }
+    }
+
+    /// 判断当前窗口对后台剪贴板监听的抑制形态：
+    /// - 活跃输入框聚焦、换源舞台可见、请求头编辑、舞台插件登录会话或插件页模态框活跃时返回 `ConsumedByInput`（推进基线不自动建单）；
+    /// - 设置页/插件页覆层、退出询问、轻量弹出层或内置网页显示中（未聚焦任何文本输入框）时返回 `DeferredByCover`（暂缓处理而不吞掉外部新复制的未消费链接）。
+    fn clipboard_suppression(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> crate::clipboard::ClipboardSuppression {
+        use crate::clipboard::ClipboardSuppression;
+
+        let replace_stage_visible = self.overlay.is_none()
+            && self.question.is_none()
+            && self.popover.is_none()
+            && self.replace_input.is_some()
+            && !self.list.read(cx).is_multi()
+            && (!single_column(window) || self.viewing);
+        let paste_bar = self.paste.read(cx);
+        let paste_focused_in_active_window =
+            window.is_window_active() && paste_bar.typing(window, cx);
+        let batch_input_active = self.has_open_batch_popup()
+            || self.batch_stage.as_ref().is_some_and(|st| {
+                st.search_input.read(cx).focus_handle(cx).is_focused(window)
+                    || st.naming_input.read(cx).focus_handle(cx).is_focused(window)
+            });
+        let overlay_input_active = match self.overlay.as_ref().map(|open| &open.kind) {
+            Some(Overlay::Plugins(view)) => {
+                view.read(cx).has_active_flow_or_modal()
+                    || window
+                        .focused(cx)
+                        .is_some_and(|fh| fh != self.focus && fh != self.stage_focus)
+            }
+            Some(Overlay::Settings(_)) => window
+                .focused(cx)
+                .is_some_and(|fh| fh != self.focus && fh != self.stage_focus),
+            None => false,
+        };
+        let speed_input_focused = self
+            .speed_popover
+            .as_ref()
+            .is_some_and(|s| s.input.read(cx).focus_handle(cx).is_focused(window));
+
+        if replace_stage_visible
+            || self.editing_headers.is_some()
+            || self.stage_login.is_some()
+            || paste_bar.has_uncommitted_text(cx)
+            || paste_focused_in_active_window
+            || batch_input_active
+            || overlay_input_active
+            || speed_input_focused
+            || self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .checksum_input
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .duplicate_input
+                .as_ref()
+                .is_some_and(|(_, _, input)| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return ClipboardSuppression::ConsumedByInput;
+        }
+
+        if self.question.is_some()
+            || self.overlay.is_some()
+            || self.popover.is_some()
+            || self.web_page(cx).is_some()
+        {
+            return ClipboardSuppression::DeferredByCover;
+        }
+
+        ClipboardSuppression::None
     }
 
     /// 剪贴板提示的链接已是任务了：不再提示。
@@ -474,9 +1104,10 @@ impl Shell {
         }
     }
 
-    /// 待机（没有任务、覆层没开着）时粘贴栏在圆盘下面，高一档。
+    /// 待机（既没有单任务也没有任何批次，且覆层没开着）时粘贴栏在圆盘下面，高一档。
     fn standby(&self, cx: &gpui_kit::App) -> bool {
-        self.tasks.read(cx).rows().is_empty() && self.overlay.is_none()
+        let tasks = self.tasks.read(cx);
+        tasks.rows().is_empty() && tasks.batches().is_empty() && self.overlay.is_none()
     }
 
     fn sync_standby(&mut self, cx: &mut Context<Self>) {
@@ -525,11 +1156,39 @@ impl Shell {
         }
     }
 
+    /// 卸载插件覆层前同步擦除其中的敏感输入框，并回收无当前舞台等待任务接管的后台 `login` / `browse` 会话。
+    fn cleanup_closing_overlay(
+        &self,
+        open: &OpenOverlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Overlay::Plugins(view) = &open.kind else {
+            return;
+        };
+        let keep_plugin = {
+            let tasks = self.tasks.read(cx);
+            self.selected_row(tasks, cx).and_then(|row| {
+                if !row.idle() {
+                    return None;
+                }
+                match stage::offer(row) {
+                    Some(Offer::AccountRequired(offer)) => Some(offer.plugin.clone()),
+                    _ => None,
+                }
+            })
+        };
+        view.update(cx, |v, cx| {
+            v.cleanup_before_close(keep_plugin.as_deref(), window, cx);
+        });
+    }
+
     /// 关上设置页或插件页，焦点回到打开之前的地方；没开着时什么也不做。
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.overlay.take() else {
             return;
         };
+        self.cleanup_closing_overlay(&open, window, cx);
         match &open.before {
             Some(before) => before.focus(window, cx),
             None => self.focus.focus(window, cx),
@@ -557,17 +1216,30 @@ impl Shell {
         if self.settings_open() || self.question.is_some() {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
         let settings = match self.tasks.read(cx).service().settings() {
             Ok(settings) => settings,
             Err(error) => {
-                self.tell(format!("无法读取设置：{error}"), cx);
+                self.tell(
+                    tr_format!(
+                        "无法读取设置：{error}",
+                        "無法讀取設定：{error}",
+                        "Could not read settings. {error}"
+                    ),
+                    cx,
+                );
                 return;
             }
         };
-        let before = self
-            .overlay
-            .as_ref()
-            .map_or_else(|| window.focused(cx), |open| open.before.clone());
+        let before = match self.overlay.take() {
+            Some(prev) => {
+                self.cleanup_closing_overlay(&prev, window, cx);
+                prev.before
+            }
+            None => window.focused(cx),
+        };
         let home = self.home.clone();
         let (tasks, updates) = (self.tasks.clone(), self.updates.clone());
         let view = cx.new(|cx| SettingsView::new(tasks, updates, home, settings, window, cx));
@@ -598,6 +1270,9 @@ impl Shell {
         if self.question.is_some() {
             return;
         }
+        self.popover = None;
+        self.speed_popover = None;
+        self.more = None;
         if let Some(OpenOverlay {
             kind: Overlay::Plugins(view),
             ..
@@ -620,6 +1295,9 @@ impl Shell {
             window,
             |this: &mut Self, _, event: &PluginsEvent, window, cx| match event {
                 PluginsEvent::Dismissed => this.close_overlay(window, cx),
+                PluginsEvent::BrowseFinished(outcome) => {
+                    this.finish_plugin_browse(outcome.clone(), window, cx);
+                }
             },
         );
         self.overlay = Some(OpenOverlay {
@@ -648,6 +1326,35 @@ impl Shell {
         self.open_settings_at(Section::About, window, cx);
     }
 
+    /// 打开设置的「浏览器扩展」一组（待机页底部入口与扩展 `open_app` 动作共用）。
+    pub fn open_browser_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tasks
+            .update(cx, |tasks, cx| tasks.refresh_browser_statuses(cx));
+        self.open_settings_at(Section::Browser, window, cx);
+    }
+
+    /// 插件 `browse` 返回非空候选条目：关闭插件页覆层，新建批量预览并在主窗口选中进入批量预览舞台。
+    fn finish_plugin_browse(
+        &mut self,
+        outcome: solen_app::BrowseOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.create_batch_from_browse(outcome, cx))
+        {
+            Ok(batch_id) => {
+                self.viewing = true;
+                self.select_batch(batch_id, By::Paste, cx);
+            }
+            Err(reason) => {
+                self.tell(reason, cx);
+            }
+        }
+    }
+
     /// 打开设置（已开着时照旧）并换到 `section` 这一组。
     fn open_settings_at(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
@@ -670,8 +1377,9 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
         .map_err(|error| error.to_string())
 }
 
-/// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 m3u8 链接（路径以 `.m3u8` 结尾的 http(s)
-/// 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。其余普通网址不提示。
+/// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 HLS / DASH 链接（路径以 `.m3u8` 或
+/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。
+/// 其余普通网址不提示。
 fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
     let text = text.trim();
     if curl::is_command(text) {
@@ -683,7 +1391,9 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
     let url = Url::parse(text).ok()?;
     let taken = match url.scheme() {
         "magnet" => url.query_pairs().any(|(name, _)| name == "xt"),
-        "http" | "https" => url.path().to_ascii_lowercase().ends_with(".m3u8") || claimed(&url),
+        "http" | "https" => {
+            crate::format::stream_kind(&url) != crate::format::StreamKind::Generic || claimed(&url)
+        }
         _ => false,
     };
     taken.then_some(url)
@@ -691,6 +1401,9 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_stage_inputs(window, cx);
+        self.sync_batch_stage(window, cx);
+        self.sync_stage_plugin_login(window, cx);
         let now = Instant::now();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -701,11 +1414,21 @@ impl Render for Shell {
             column_width(width)
         };
         let standby = self.standby(cx);
-        // 单栏时列表与舞台一次显示一个
-        let staged = !standby && self.overlay.is_none() && (!single || self.viewing);
-        let web = if staged { self.web_page(cx) } else { None };
+        let multi = !standby && self.overlay.is_none() && self.list.read(cx).is_multi();
+        // 单栏多选时不进舞台（底部悬浮操作栏）；双栏多选时展示多选舞台
+        let staged = !standby && self.overlay.is_none() && (!single || (self.viewing && !multi));
+        let selected_batch_id = if staged && !multi {
+            self.list.read(cx).selected_batch()
+        } else {
+            None
+        };
+        let web = if staged && !multi && selected_batch_id.is_none() {
+            self.web_page(cx)
+        } else {
+            None
+        };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
-        let scene = if staged && web.is_none() {
+        let scene = if staged && !multi && selected_batch_id.is_none() && web.is_none() {
             self.scene(now, cx)
         } else {
             None
@@ -715,15 +1438,25 @@ impl Render for Shell {
         } else {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
-        let stage = self
-            .selected_row(self.tasks.read(cx), cx)
-            .and_then(|row| match (web, scene) {
-                (Some((_, heading)), _) => {
-                    Some(self.render_web_page(row, heading, placed, layout, cx))
+        let stage = if multi && !single {
+            Some(self.render_multi_stage(layout, now, cx))
+        } else if let Some(bid) = selected_batch_id {
+            let batch_clone = self.tasks.read(cx).batch(bid).cloned();
+            batch_clone.map(|batch| self.render_batch_stage(&batch, layout, now, cx))
+        } else {
+            self.selected_row(self.tasks.read(cx), cx).and_then(|row| {
+                if let Some(offer) = self.active_stage_account_offer(row) {
+                    return Some(self.render_stage_plugin_login(row, offer, layout, now, cx));
                 }
-                (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
-                (None, None) => None,
-            });
+                match (web, scene) {
+                    (Some((_, heading)), _) => {
+                        Some(self.render_web_page(row, heading, placed, layout, cx))
+                    }
+                    (None, Some(scene)) => Some(self.render_stage(row, scene, layout, cx)),
+                    (None, None) => None,
+                }
+            })
+        };
         let body = if let Some(open) = &self.overlay {
             let content = match &open.kind {
                 Overlay::Settings(view) => view.clone().into_any_element(),
@@ -740,12 +1473,14 @@ impl Render for Shell {
         } else if single && staged {
             div().into_any_element()
         } else {
-            self.render_column(column, cx).into_any_element()
+            self.render_column(column, single, cx).into_any_element()
         };
         let corner = self
             .overlay
             .is_some()
             .then(|| stage::corner_disc(width, height, cx));
+        let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
+        let popover = self.render_popover(column, layout, now, cx);
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
         widgets::typeset(div())
@@ -753,11 +1488,14 @@ impl Render for Shell {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::paste_link))
             .on_action(cx.listener(Self::open_settings_key))
+            .on_action(cx.listener(Self::focus_search_key))
+            .on_action(cx.listener(Self::select_all_key))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))
             .on_action(cx.listener(Self::toggle_pause))
+            .on_drop(cx.listener(Self::drop_external_paths))
             .relative()
             .size_full()
             .flex()
@@ -770,6 +1508,8 @@ impl Render for Shell {
             .child(self.render_header(tasks, now, single, cx))
             .child(body)
             .children(stage)
+            .children(single_multi_bar)
+            .children(popover)
             .child(self.render_notices(tasks, column, cx))
             .children(self.render_question(width, height, cx))
     }
@@ -785,6 +1525,15 @@ mod tests {
         let none = |_: &Url| false;
         let only_video = |url: &Url| url.host_str() == Some("video.example");
         assert!(clipboard_link(" https://a.example/v/index.m3u8?t=1 \n", none).is_some());
+        assert!(clipboard_link("https://a.example/v/manifest.mpd?t=1", none).is_some());
+        assert!(
+            clipboard_link(
+                "https://a.example/video.ism/manifest(format=mpd-time-csf)",
+                none
+            )
+            .is_some()
+        );
+        assert!(clipboard_link("https://a.example/v/STREAM.MPD", none).is_some());
         assert!(clipboard_link(&format!("magnet:?xt=urn:btih:{hash}"), none).is_some());
         assert!(
             clipboard_link(

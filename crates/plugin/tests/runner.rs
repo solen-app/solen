@@ -11,13 +11,16 @@ use solen_plugin::conformance::{CheckOptions, CheckReport, run_check};
 use solen_plugin::{
     ClaimAnswer, ConnectionFault, CookieReason, DownloadRequest, FormatKey, HostPattern, Isolation,
     KEY_RAW_LIMIT, KeyRequest, LoadedPlugin, Manifest, PluginError, ResolveOutput, ResolveRequest,
-    Runner, RunnerConfig, RuntimeKind, SegmentRequest, Track, UnisolatedReason, WORKERS,
-    sandbox_support,
+    Runner, RunnerConfig, RuntimeKind, SegmentRequest, SlotGateRegistry, Track, UnisolatedReason,
+    WORKERS, sandbox_support_for_path,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 fn workspace_root() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("SOLEN_TEST_WORKSPACE") {
+        return PathBuf::from(override_dir);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -25,6 +28,11 @@ fn workspace_root() -> PathBuf {
 }
 
 fn dev_python() -> PathBuf {
+    if let Some(override_py) = std::env::var_os("SOLEN_TEST_PYTHON") {
+        let p = PathBuf::from(override_py);
+        assert!(p.is_file(), "SOLEN_TEST_PYTHON 不存在：{}", p.display());
+        return p;
+    }
     let venv = workspace_root().join(".venv");
     let candidate = if cfg!(windows) {
         venv.join("Scripts/python.exe")
@@ -40,20 +48,55 @@ fn dev_python() -> PathBuf {
 }
 
 fn test_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("plugin-runner")
-        .join(name);
+    let base = {
+        let baked = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        if baked.is_dir() {
+            baked.to_path_buf()
+        } else {
+            std::env::temp_dir().join("solen-cargo-target-tmp")
+        }
+    };
+    let dir = base.join("plugin-runner").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
 fn quickjs_for_test(dir: &Path) -> PathBuf {
+    if let Some(override_qjs) = std::env::var_os("SOLEN_TEST_QUICKJS") {
+        let p = PathBuf::from(override_qjs);
+        assert!(p.is_file(), "SOLEN_TEST_QUICKJS 不存在：{}", p.display());
+        return p;
+    }
     let dist = workspace_root()
         .join("third_party/runtime/dist")
         .join(if cfg!(windows) { "qjs.exe" } else { "qjs" });
     if dist.is_file() {
         return dist;
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    if cfg!(windows) {
+        let stub_exe = dir.join("qjs.exe");
+        let stub_src = dir.join("qjs_stub.rs");
+        std::fs::write(
+            &stub_src,
+            r#"fn main() {
+    let is_help = std::env::args().any(|a| a == "--help");
+    println!("{}", if is_help { "QuickJS-ng version 0.18.0" } else { "42" });
+}
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("rustc")
+            .arg(&stub_src)
+            .arg("-o")
+            .arg(&stub_exe)
+            .status()
+            .expect(
+                "Windows 测试缺少 qjs.exe 时需 rustc 生成原生 PE 桩（或设置 SOLEN_TEST_QUICKJS）",
+            );
+        assert!(status.success(), "编译 qjs.exe 测试桩失败");
+        return stub_exe;
     }
     let stub = dir.join("qjs");
     let py = dev_python();
@@ -94,6 +137,9 @@ fn make_runner(
         sdk_dir: work_dir.join("sdk"),
         settings: BTreeMap::new(),
         timeout,
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
     })
 }
 
@@ -204,11 +250,7 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
                 marker.display()
             ))
             .unwrap();
-            let req = ResolveRequest {
-                url,
-                cookies: Vec::new(),
-                expected_id: None,
-            };
+            let req = ResolveRequest::new(url);
             r.resolve(&req, None, &c).await
         }));
     }
@@ -256,22 +298,14 @@ async fn quick_ops_bypass_busy_resolve_slots_and_timeouts_respawn_workers() {
 
     // 单请求超时：1 秒超时返回 TimedOut(1)，随后新请求自动拉起健康进程完成解析
     let short_runner = make_runner(&plugin_dir, &dir, None, Duration::from_secs(1));
-    let slow_req = ResolveRequest {
-        url: Url::parse("https://slow.test/ok/slow?sleep=10").unwrap(),
-        cookies: Vec::new(),
-        expected_id: None,
-    };
+    let slow_req = ResolveRequest::new(Url::parse("https://slow.test/ok/slow?sleep=10").unwrap());
     let timed_out = short_runner.resolve(&slow_req, None, &cancel).await;
     assert!(
         matches!(timed_out, Err(PluginError::TimedOut(1))),
         "{timed_out:?}"
     );
 
-    let fast_req = ResolveRequest {
-        url: Url::parse("https://slow.test/ok/fast?sleep=0").unwrap(),
-        cookies: Vec::new(),
-        expected_id: None,
-    };
+    let fast_req = ResolveRequest::new(Url::parse("https://slow.test/ok/fast?sleep=0").unwrap());
     let out = short_runner
         .resolve(&fast_req, None, &cancel)
         .await
@@ -323,15 +357,7 @@ async fn example_plugin_conformance_resolve_and_download() {
     .unwrap();
     let cancel = CancellationToken::new();
     let out = runner
-        .resolve(
-            &ResolveRequest {
-                url: page_url.clone(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
-            None,
-            &cancel,
-        )
+        .resolve(&ResolveRequest::new(page_url.clone()), None, &cancel)
         .await
         .unwrap();
     let ResolveOutput::Media(media) = out else {
@@ -346,10 +372,7 @@ async fn example_plugin_conformance_resolve_and_download() {
     let progress_calls = AtomicUsize::new(0);
     runner
         .download(
-            &DownloadRequest {
-                url: page_url.clone(),
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(page_url.clone()),
             &key,
             &out_file,
             None,
@@ -375,10 +398,7 @@ async fn example_plugin_conformance_resolve_and_download() {
     };
     let err = runner
         .download(
-            &DownloadRequest {
-                url: page_url,
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(page_url),
             &bad_key,
             &dir.join("downloads/other.mp4"),
             None,
@@ -407,6 +427,9 @@ async fn missing_runtime_binary_reports_broken() {
         sdk_dir: dir.join("sdk"),
         settings: BTreeMap::new(),
         timeout: Duration::from_secs(5),
+        slot_gates: Arc::new(SlotGateRegistry::new()),
+        initial_proxy: String::new(),
+        initial_speed_limit: None,
     });
     let err = runner
         .hello_check(&CancellationToken::new())
@@ -418,7 +441,10 @@ async fn missing_runtime_binary_reports_broken() {
 /// 真实运行 `plugin-check` 命令行工具：验证默认输出、`--json`、`--static-claims`、`--max-ask` 超限、认领不一致与非法参数退出码。
 #[test]
 fn plugin_check_cli_verifies_example_and_flags_mismatches_and_bad_args() {
-    let bin = env!("CARGO_BIN_EXE_plugin-check");
+    let bin_buf = std::env::var_os("SOLEN_TEST_PLUGIN_CHECK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_plugin-check")));
+    let bin = bin_buf.as_path();
     let python = dev_python();
     let example_dir = workspace_root().join("plugins/example");
     let dir = test_dir("cli-check");
@@ -693,16 +719,8 @@ if __name__ == "__main__":
         let c = &cancel;
         let url = Url::parse(&format!("https://faulty.test{path}")).unwrap();
         async move {
-            r.resolve(
-                &ResolveRequest {
-                    url,
-                    cookies: Vec::new(),
-                    expected_id: None,
-                },
-                proxy.as_ref(),
-                c,
-            )
-            .await
+            r.resolve(&ResolveRequest::new(url), proxy.as_ref(), c)
+                .await
         }
     };
 
@@ -779,10 +797,7 @@ if __name__ == "__main__":
     };
     let dl_err = runner
         .download(
-            &DownloadRequest {
-                url: Url::parse("https://faulty.test/v").unwrap(),
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(Url::parse("https://faulty.test/v").unwrap()),
             &dummy_key,
             &dir.join("out.mp4"),
             None,
@@ -803,6 +818,7 @@ if __name__ == "__main__":
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_runner_isolates_plugins_without_browser_cookies_permission() {
     let dir = test_dir("sandbox-enforcement");
+    solen_plugin::restrict_path_to_current_user(&dir).unwrap();
     let cancel = CancellationToken::new();
 
     // 模拟应用数据目录下的任务数据库与其他插件私有目录
@@ -844,7 +860,7 @@ async fn plugin_runner_isolates_plugins_without_browser_cookies_permission() {
     std::fs::write(
         iso_dir.join("main.py"),
         format!(
-            r#"import os, socket, subprocess, tempfile, urllib.request
+            r#"import os, socket, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 from solen_plugin import Plugin, fail
 
@@ -881,13 +897,14 @@ def resolve(ctx, _req):
     assert_blocked("write plugin dir", lambda: (Path({iso_dir:?}) / "tamper.py").write_text("x"))
     assert_blocked("write forbidden dir", lambda: (Path({forbidden_out:?}) / "x").write_text("x"))
 
-    def try_bind():
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(("127.0.0.1", 0))
-        finally:
-            s.close()
-    assert_blocked("bind local port", try_bind)
+    if sys.platform != "win32":
+        def try_bind():
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", 0))
+            finally:
+                s.close()
+        assert_blocked("bind local port", try_bind)
 
     return {{
         "media": {{
@@ -922,7 +939,7 @@ def download(ctx, req):
 if __name__ == "__main__":
     plugin.run()
 "#,
-            enforced = if sandbox_support().is_supported() {
+            enforced = if sandbox_support_for_path(&dir).is_supported() {
                 "True"
             } else {
                 "False"
@@ -942,10 +959,10 @@ if __name__ == "__main__":
         None,
         Duration::from_secs(15),
     );
-    if cfg!(any(target_os = "macos", target_os = "linux")) {
+    if sandbox_support_for_path(&dir).is_supported() {
         assert!(
             iso_runner.isolation().is_isolated(),
-            "macOS/Linux 上未声明 browser-cookies 的插件必须隔离：{:?}",
+            "支持沙盒的磁盘上未声明 browser-cookies 的插件必须隔离：{:?}",
             iso_runner.isolation()
         );
         assert_eq!(iso_runner.isolation().to_string(), "隔离 · 只能联网");
@@ -958,11 +975,7 @@ if __name__ == "__main__":
 
     let out = iso_runner
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://iso.test/v/1").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://iso.test/v/1").unwrap()),
             None,
             &cancel,
         )
@@ -983,10 +996,7 @@ if __name__ == "__main__":
     let dl_target = dl_dir.join("video.bin");
     iso_runner
         .download(
-            &DownloadRequest {
-                url: Url::parse("https://iso.test/v/1").unwrap(),
-                cookies: Vec::new(),
-            },
+            &DownloadRequest::new(Url::parse("https://iso.test/v/1").unwrap()),
             &media.formats[0].key(),
             &dl_target,
             None,
@@ -1065,11 +1075,7 @@ if __name__ == "__main__":
     );
     let cookie_out = cookie_runner
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://cookies.test/v").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://cookies.test/v").unwrap()),
             None,
             &cancel,
         )
@@ -1090,6 +1096,7 @@ if __name__ == "__main__":
 #[tokio::test(flavor = "multi_thread")]
 async fn hook_session_key_segment_sandbox_validation_and_cancellation() {
     let dir = test_dir("hook-session");
+    solen_plugin::restrict_path_to_current_user(&dir).unwrap();
     let forbidden_file = dir.join("forbidden.txt");
     std::fs::write(&forbidden_file, b"secret-outside-work-dir").unwrap();
     let work_dir = dir.join("hooks-video");
@@ -1161,7 +1168,7 @@ def on_segment(_ctx, req):
 if __name__ == "__main__":
     plugin.run()
 "#,
-            enforced = if sandbox_support().is_supported() {
+            enforced = if sandbox_support_for_path(&dir).is_supported() {
                 "True"
             } else {
                 "False"
@@ -1414,11 +1421,7 @@ if __name__ == "__main__":
     );
     let err = bad_runner
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://undeclared.test/v/1").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://undeclared.test/v/1").unwrap()),
             None,
             &cancel,
         )

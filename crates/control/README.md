@@ -34,13 +34,20 @@ solen --control-port 0    # 0 为由系统分配端口
 | `tasks.choose` | `id`，`answer` | |
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
+| `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
+| `tasks.redownloadUnconfirmed` | `id` | `{ id }`：保持原任务已下数据不动，自动编号另存新建的任务编号 |
+| `tasks.dismissUnconfirmed` | `id` | 清除未确认换源状态，返回 `{}` |
+| `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
+| `tasks.setSpeedLimit` | `id`，`limit`（字节每秒，null 为不限；必填，对直播或超过 `i64::MAX` 报 `invalid-input`） | |
+| `tasks.diagnose` | `id` | `{ checks }`：按 `bad → warn → ok` 排序的 BT 诊断项（`{ item, level, text }`） |
+| `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
 | `settings.get` | | 设置 |
 | `settings.set` | 要改的几项；有一项不对时都不改 | |
-| `plugins.list` | | `{ plugins, sites }` |
+| `plugins.list` | | `{ plugins, sites }`（每项插件含 `protocol`、`uiEntries`［`{ key, op, label, label_i18n, requires_account }`］及只读非敏感 `accounts` 元数据列表：`{ accountId, name, handle, detail, detail_i18n, isDefault, state, loggedInAt }`） |
 | `plugins.repos` | | `{ repos }`：已配置的插件仓库列表（默认仓库及第三方仓库） |
 | `plugins.addRepo` | `repository` | `{ repo, index }`：拉取校验索引后添加第三方 GitHub 插件仓库 |
 | `plugins.removeRepo` | `repository` | 移除第三方插件仓库（默认仓库不可移除） |
-| `plugins.index` | `refresh?`，`repository?` | 指定插件仓库索引（省略 `repository` 为默认仓库） |
+| `plugins.index` | `refresh?`，`repository?` | 指定插件仓库索引（优先 `index-v2.json`，404 时回退 `index.json`；`channels.<渠道>` 为当前宿主选中的兼容版对象、无兼容版时省略，`channelReleases.<渠道>` 按新到旧返回候选版本数组及兼容标记；省略 `repository` 为默认仓库） |
 | `plugins.indexes` | `refresh?` | `{ repos }`：全部已配置插件仓库各自的索引或错误信息 |
 | `plugins.inspect` | `kind: "repo" \| "github" \| "local"` 及来源参数（`repo` 可选 `repository`） | 安装前需确认的清单、权限、依赖大小与重合主机 |
 | `plugins.install` | `id`，`from`，`permissions?`，`sites?` | |
@@ -54,14 +61,34 @@ solen --control-port 0    # 0 为由系统分配端口
 | `plugins.options` | `id`，`key` | `{ options }`：`choice` 设置项的可选项 |
 | `plugins.setSetting` | `id`，`key`，`value` | |
 | `plugins.setSite` | `host`，`plugin` | |
+| `plugins.setDefaultAccount` | `id`，`accountId` | 将已登录账号设为该插件的默认账号（仅作用于此后新打开的 `browse` 与新建未绑定任务） |
+| `plugins.logout` | `id`，`accountId` | 退出登录并清除该账号的本地会话目录（正在使用该账号的任务停入 `account-required` 并清零未核验暂存进度） |
+| `browser.status` | | `{ minExtensionVersion, browsers }`：已安装浏览器的 Native Messaging 注册与扩展连接状态 |
+| `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, browsers }` |
+| `batches.list` | | `{ batches }`：全部批次（预览中与已开始） |
+| `batches.get` | `id` | `{ batch }` |
+| `batches.paste` | `text`，`title?`，`folder?` | 有效链接 ≤ 1 条时为 `{ kind: "single", lines }`，≥ 2 条时进入批量预览 `{ kind: "batch", batch }` |
+| `batches.importPaths` | `paths`，`title?`，`folder?` | 导入 `.txt` 或多个 `.torrent` 文件，分流规则与结果同 `batches.paste` |
+| `batches.rename` | `id`，`title` | `{ batch }` |
+| `batches.setPreferences` | `id`，`maxHeight?`，`webPreference?`，`audioOnly?`，`folder?`，`autoCategorize?`，`namingTemplate?` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.setChecked` | `id`，`itemIds`，`checked` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.setItemOverride` | `id`，`itemId`，`maxHeight?`（正整数、`null` 或 `"inherit"`），`audioOnly?`，`customName?` | `{ batch }`（仅限 `"previewing"` 阶段） |
+| `batches.start` | `id` | `{ batch }`（仅限 `"previewing"` 阶段）：按预览顺序将已勾选项连续排入队列并套用批次偏好与命名模板 |
+| `batches.act` | `id`，`action`，`failureKind?`（同 `status.reason`，如 `"network"` 或 `"status:403"`），`curl?` | `discard` 为 `{ leftovers }`，其余（`pause` / `resume` / `move-to-front` / `retry-failed` / `install-plugin` / `apply-curl` / `discard-failed-group`）为 `{ count }` |
+| `diagnostics.export` | `path?`（输出 `.zip` 的绝对路径；省略时写入默认保存目录下的 `solen-diagnostics-<UTC时间戳>.zip`） | `{ path, bytes, entries, crashLogs, failedTasks }`：脱敏后的诊断包归档摘要（绝不包含插件会话数据、原始数据库、凭据或令牌） |
 | `app.info` | | `{ protocol, version, pid, managedBy }`（`managedBy` 为 `.solen-managed-by` 标识或 `null`） |
 | `app.quit` | `force?` | `{ quitting }`；没有退出时另有 `reason` |
+| `app.diskAccessGuide` | `action?`（`status` \| `open` \| `close` \| `recheck` \| `switch-to-login` \| `relaunch`），`taskId?`，`openSystemSettings?` | `{ supported, open, taskId, needsRelaunch, deniedReason, draggableAppPath, openedSystemSettings, windowNumber }` |
 
-- `tasks.paste` 的 `text` 每行一条链接，最多 50 行，或是一条 curl 命令。`folder` 为绝对路径，不写时为设置里的保存目录。
+- `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
+- `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）。
+- 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `expired`（是否因下载地址过期或上游返回网页而停在待换源恢复态）、`sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）、`pluginAccount`（绑定的插件账号编号或 `null`）、`webSavedBytes`（网页任务低频持久化已下字节数）及 `batchId`（所属批次编号或 `null`）。`tasks.list` 与 `tasks.get` 返回的任务快照另含 `unconfirmedSource`（换源核对未通过时的 `{ reasons: [{ code, text }], downloadedBytes, suggestedSaveAs }` 或 `null`）与 `replaceablePlugin`（可重新解析该任务的插件 `{ id, name, name_i18n }` 或 `null`）。
+- `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 保持逐行直接新建单任务；`batches.paste` 在拆出 2 条及以上有效链接时先进入批量预览（夹杂的无效行以「无法下载」留在预览列表中）。
+- 批次对象 `batch` 包含 `id`、`title`、`source`（`kind: "paste" \| "text-file" \| "torrents" \| "plugin" \| "extension"`，其中 `plugin` 含 `pluginId`、`sourceName`、`accountId`［可为 `null`，仅为非敏感账号标识］，`extension` 含 `browser`、`pageTitle`、`pageUrl`）、`phase`（`"previewing"` 或 `"active"`）、`originalCount`、`mergedDuplicateCount`、`showsVideoPreferences`、`previewFirstFileName`、`createdAt`、`startedAt`、`preferences` 与 `items`。插件 `browse` 返回的非空 `entries`（含单条与多条）均经 `source.kind == "plugin"` 进入批量预览确认，确认开始时仅对仍由同一插件认领的条目继承 `accountId`。每个条目 `items[]` 包含 `id`、`ordinal`、`title`、`rawText`、`mergedLines`、`mergedBasis`、`url`、`headers`、`checked`、`canCheck`、`mediaKind`（`"unknown" \| "file" \| "hls" \| "dash" \| "web-video" \| "web-page" \| "torrent" \| "cloud"`）、`probeState`（`state` 为 `"probing"`、`"ready"`、`"needs-attention"` 或 `"unusable"`）、`meta`（含 `exactSize`、`duration` 毫秒、`selectedVideoKey`、`hasVideo`、`contentId` 等 camelCase 字段）、`duplicate`（`kind` 为 `"none"`、`"existing-task"` 或 `"suspected"`）、`overrides`（`maxHeight` 为 `"inherit"`、`null` 或正整数，另有 `audioOnly`、`customName`）、`hasOverrides` 与 `taskId`（开始下载后指向对应的子任务编号）。找不到批次时与找不到任务共用错误码 `4`（`"not-found"`，`parameters` 携带 `batch`）。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
 
-`action`：`pause`、`resume`、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
+`action`：`pause`、`resume`、`start-now`（排队中的任务绕过并发上限立即开始）、`move-to-front`（移到队列最前）、`reannounce`（刷新正在下载或做种的 BT 任务的节点，遵守 tracker `min_interval`）、`install-plugin`（定下的网页视频任务因插件未安装或损坏失败后，安装插件并重试）、`stop`（停止录制并写出）、`discard`（连同已下载的内容删除）、`forget`（只从列表移除）、`seed`、`stop-seeding`、`write-recorded`、`switch-to-hls`、`switch-to-matroska`、`offload`（把磁力链接交给 PikPak）、`open-page`（到应用的网页中登录）。`switch-to-hls` 与 `switch-to-matroska` 只改输出，再用 `resume` 继续。
 
 `open-page` 用于因网站要求登录而失败（`status.reason` 为 `web-login`）的网页视频任务：应用打开网页显示给用户，任务的 `status` 不变，网页排队与打开由 `task.stage` 报来；用户登录后用 `tasks.choose` 回答 `{ kind: "logged-in" }`，任务带上网页中的 Cookie 继续，回答 `{ kind: "skip-login" }` 或用 `pause` 则关闭网页、任务不变。网页关闭时 `task.stage` 为 `null`。
 
@@ -71,7 +98,7 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output: "mp4" \| "hls" \| "both", folder? }` |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder? }` |
 | `web-quality` | `{ kind: "web", choice, folder? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder? }` |
 | `confirm`（有 `file`） | `{ kind: "file", folder? }` |
@@ -80,10 +107,12 @@ solen --control-port 0    # 0 为由系统分配端口
 | `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
 | `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
 | `page`（其余） | 在应用的网页中操作，不用回答 |
+| `duplicate` | `{ kind: "duplicate", mode: "auto-number" \| "overwrite" \| "rename", name? }`（`offer` 含 `folder`、`name`、`suggested`、`canOverwrite`；`mode: "rename"` 时 `name` 必填） |
+| `account-required` | 在桌面应用的插件原生登录界面完成授权，不经 `tasks.choose` 提交认证输入（`offer` 仅含非敏感插件与等待目标摘要 `{ plugin, name, name_i18n, version, reason, target, message, notice }`，不广播 `login` 交互视图或二维码原文） |
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 
-`variant` 与 `audio` 为可选项里的 `index`，不写时取画质最高的与默认的音轨。`folder` 不写时为添加任务时的保存目录。
+`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。`folder` 不写时为添加任务时的保存目录。
 
 ## 通知
 
@@ -91,16 +120,29 @@ solen --control-port 0    # 0 为由系统分配端口
 |---|---|
 | `task.added`、`task.changed` | `task`（没有 `stage` 与 `actions`） |
 | `task.stage` | `id`，`stage`：准备到哪一步，或可选项；`null` 为可选项已失效，用 `resume` 重新准备（`open-page` 打开的网页关闭时也是 `null`，任务照 `status`） |
-| `task.progress` | `id`，`progress`：没发出的只留最新一条 |
+| `task.progress` | `id`，`progress`：没发出的只留最新一条；完成后校验进度为 `{ kind: "checksum", done, total }`（`done: 0, total: 0` 表示清除校验进度） |
 | `task.ended` | `id`，`status`，`leftovers`（未能删除的内容），`unsaved`（状态未能保存的原因） |
+| `task.sourceReplaced` | `id`：换源身份核对一致，已切换为新来源继续下载 |
+| `task.sourceUnconfirmed` | `id`，`unconfirmedSource`：换源身份核对未通过的差异详情，清除未确认状态时为 `null` |
 | `task.removed` | `id` |
 | `settings.changed` | 用 `settings.get` 取新的 |
 | `plugin.changed` | `id`：插件的状态、设置或记录变了，用 `plugins.list` 取新的 |
 | `plugin.reposChanged` | 插件仓库列表发生了增删，用 `plugins.repos` / `plugins.indexes` 取新的 |
+| `browser.changed` | 浏览器扩展注册状态或最近连接状态变了，用 `browser.status` 取新的 |
+| `batch.added`、`batch.changed` | `batch`：批次创建、后台探测更新、偏好变更或开始下载后的完整批次对象 |
+| `batch.removed` | `id`：批次被放弃或其全部子任务均已移除 |
 | `notice` | `task`（可为 `null`），`text`：要用户知道的事 |
 
-同一任务的通知按发生的先后到。`tasks.list` 与 `tasks.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
+HLS 进度中的 `segments` 与 `bytes` 只合计视频和音频。`tracks` 按轨号列出各轨的种类、分片数、字节数和直播字幕是否中断（`unrecordedTail`）。`refreshErrors` 按轨号列出直播清单最近一次刷新的错误，刷新成功后清空。录制内容无法按当前格式合并时，`mergeUnsupported` 给出原因，录制仍会继续。
+
+同一任务或同一批次的通知按发生的先后到。`tasks.list`、`tasks.get`、`batches.list` 与 `batches.get` 的结果恰好包含此前已收到的通知，之后的通知都发生在它之后。
+
+## 本地化
+
+插件的 `name`、`description`、设置项 `title`、选项 `label`、禁用原因 `reason` 和版本摘要 `summary` 可附带同名的 `_i18n` 对象。按 `effectiveLanguage` 取值，缺少对应键时使用原字段。隔离方式见 `isolation.isolated` 与 `isolation.detail`：已隔离时给出 `backend`（`macOS Seatbelt`、`Linux Landlock ABI v<N>`、`Windows Restricted Token + Job Object`）；未隔离时给出 `reason`（`browser-cookies`、`missing-symbol`、`missing-helper`、`kernel-unsupported`、`kernel-disabled`、`token-unavailable`、`filesystem-lacks-acls`、`unsupported-platform`）及相关的 `symbol`、`path`。
 
 ## 错误
+
+客户端使用 `error.message` 和 `error.data.parameters` 对象生成提示。参数按错误类型包含任务编号 `task`、插件编号 `plugin`、未确认权限 `missing`、路径 `path` 或超时秒数 `seconds` 等。文件操作和超时的 `action` 为语言无关的标识（例如 `read`、`set-permissions`、`check-folder`）。仓库输入错误给出 `reason: "repository"` 和 `cause`，内置网页数量或同时下载数（`maxConcurrent`）越界给出 `reason: "out-of-range"`、`field`、`value`、`min` 和 `max`。粘贴超过行数上限时，`invalid-input` 携带 `{"reason":"too-many-lines","count":2001,"limit":2000}`。cURL 与专用链接解析失败时，`reason` 为 `invalid-curl` 或 `invalid-link`，`cause` 区分具体原因，例如 `{"reason":"invalid-curl","cause":"missing-value","option":"-H"}`。任务失败时 `status.reason` 保持原有写法，`status.parameters.status` 为 HTTP 状态码（如有），浏览器 Cookie 读取失败时 `status.parameters.cause` 给出插件报告的细类（旧记录可能没有），`status.retryHelps` 表示处理故障后重试是否可能成功。诊断原文不参与程序判断。
 
 `error.code` 与 `error.message`（固定的英文名）供程序判断，`error.data.text` 为说明，`error.data.task` 为有关的任务。信封与参数的错误用 JSON-RPC 的标准码，没通过鉴权为 -32001，连接数已满为 -32002，应用的错误从 1 起，见 [`src/rpc.rs`](src/rpc.rs)。

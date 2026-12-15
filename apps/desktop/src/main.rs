@@ -6,14 +6,19 @@
 // CREATE_NO_WINDOW，否则每起一个就弹一个控制台窗口。
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+mod i18n;
 mod backdrop;
+mod clipboard;
 mod clock;
 mod control;
 mod disk_access;
 mod format;
 mod headers;
 mod main_window;
+mod native_messaging;
 mod pages;
+mod plugin_ui;
 mod plugins;
 mod rate;
 mod route;
@@ -126,7 +131,13 @@ fn arguments(given: impl Iterator<Item = OsString>) -> Result<Arguments, String>
     while let Some(argument) = given.next() {
         if argument == CONTROL_PORT {
             let port = given.next().and_then(|port| port.parse().ok());
-            let port = port.ok_or_else(|| format!("{CONTROL_PORT} 后应为 0 到 65535 的端口"))?;
+            let port = port.ok_or_else(|| {
+                tr_format!(
+                    "{CONTROL_PORT} 后应为 0 到 65535 的端口",
+                    "{CONTROL_PORT} 後應為 0 到 65535 的連接埠",
+                    "Enter a port from 0 to 65535 after {CONTROL_PORT}"
+                )
+            })?;
             arguments.control_port = Some(port);
         } else {
             arguments.link.get_or_insert(argument);
@@ -135,8 +146,8 @@ fn arguments(given: impl Iterator<Item = OsString>) -> Result<Arguments, String>
     Ok(arguments)
 }
 
-// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏插件图标（只嵌用到的，不引入整套全量目录）。
-gpui_kit::assets::icon_assets!(ExtraIcons, [Blocks]);
+// 在 `gpui_kit::assets::Assets` 默认组件图标之外额外嵌入的顶栏插件与列表筛选图标（只嵌用到的，不引入整套全量目录）。
+gpui_kit::assets::icon_assets!(ExtraIcons, [Blocks, ListFilter]);
 
 /// 应用的资源源：优先查额外嵌入的图标，再回退到组件库默认图标集。
 struct AppAssets;
@@ -167,6 +178,12 @@ fn application() -> gpui_kit::Application {
 }
 
 fn main() {
+    // 浏览器 Native Messaging 宿主模式必须在初始化 GPUI / wgpu / 托盘之前立即拦截进入，
+    // 且严禁向 stdout 打印任何非协议帧内容（清单 path 为纯可执行文件路径，不附带参数）。
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(caller) = native_messaging::detect_invocation(&raw_args) {
+        std::process::exit(native_messaging::run_stdio_bridge(caller));
+    }
     // panic 是不变量被破坏：照常打印后中止进程，不让界面带着坏掉的状态继续，也不让任务服务里的任务悄悄消失；存储里
     // 还标着运行中的任务下次打开时按暂停处理。背景渲染器等 GPU 画完与释放的那一刻除外：wgpu 把设备丢失等外部故障当 panic
     // 报，渲染器收住后只停掉背景（见 solen_scene::panics_contained）
@@ -188,6 +205,7 @@ fn main() {
     app.on_reopen(main_window::reopen);
     app.run(|cx| {
             gpui_kit::init(cx);
+            i18n::set(solen_app::Language::system(), cx);
             cx.text_system()
                 .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
                 .expect("随应用打包的字体是有效的 TrueType 文件");
@@ -201,10 +219,10 @@ fn main() {
             });
             cx.bind_keys(shell::key_bindings());
             let started = arguments(std::env::args_os().skip(1))
-                .map_err(|reason| Failure::new("启动失败", reason))
+                .map_err(|reason| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), reason))
                 .and_then(|arguments| {
                     let data_dir = resolve_data_dir()
-                        .ok_or_else(|| Failure::new("启动失败", "找不到应用数据目录"))?;
+                        .ok_or_else(|| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), tr!("找不到应用数据目录", "找不到應用程式資料目錄", "Cannot locate the app data folder")))?;
                     solen_app::set_crash_dir(data_dir.crashes());
                     Ok((arguments, data_dir))
                 })
@@ -215,36 +233,34 @@ fn main() {
                         // 已经开着一个：把链接交给它（或请它到前台）就退出
                         Err(solen_app::Error::InUse(_)) if control_port.is_some() => {
                             return Err(Failure::new(
-                                "Solen 已经在运行",
-                                format!("{CONTROL_PORT} 只在启动应用时有效，请先退出已打开的应用"),
+                                tr!("Solen 已经在运行", "Solen 已經在執行", "Solen is already running"),
+                                tr_format!("{CONTROL_PORT} 只在启动应用时有效，请先退出已打开的应用", "{CONTROL_PORT} 只在啟動應用程式時有效，請先結束已開啟的應用程式", "Quit Solen before launching it with {CONTROL_PORT}."),
                             ));
                         }
                         Err(solen_app::Error::InUse(_)) => {
                             return match solen_instance::hand_over(&path, link.as_deref()) {
                                 Ok(()) => Ok(None),
                                 Err(HandOverError::Leaving) => Err(Failure::new(
-                                    "Solen 正在退出",
+                                    tr!("Solen 正在退出", "Solen 正在結束", "Solen is quitting"),
                                     match &link {
                                         Some(link) => {
-                                            format!("请在退出后重新打开这个链接：{link}")
+                                            tr_format!("请在退出后重新打开这个链接：{link}", "請在結束後重新開啟這個連結：{link}", "Reopen this link after Solen quits. {link}")
                                         }
-                                        None => "请在退出后重新打开".to_owned(),
+                                        None => tr!("请在退出后重新打开", "請在結束後重新開啟", "Reopen Solen after it quits.").to_owned(),
                                     },
                                 )),
                                 Err(HandOverError::Failed(reason)) => Err(Failure::new(
-                                    "Solen 已经在运行",
+                                    tr!("Solen 已经在运行", "Solen 已經在執行", "Solen is already running"),
                                     match &link {
-                                        Some(link) => format!(
-                                            "无法把链接交给已打开的窗口（{reason}），请在该窗口中粘贴 {link}"
+                                        Some(link) => tr_format!("无法把链接交给已打开的窗口（{reason}），请在该窗口中粘贴 {link}", "無法把連結交給已開啟的視窗（{reason}），請在該視窗中貼上 {link}", "Could not send the link to the open window ({reason}). Paste {link} there."
                                         ),
-                                        None => format!(
-                                            "无法切换到已打开的窗口（{reason}），请手动切换"
+                                        None => tr_format!("无法切换到已打开的窗口（{reason}），请手动切换", "無法切換到已開啟的視窗（{reason}），請手動切換", "Could not activate the open window ({reason}). Switch to it manually."
                                         ),
                                     },
                                 )),
                             };
                         }
-                        Err(error) => return Err(Failure::new("启动失败", error.to_string())),
+                        Err(error) => return Err(Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), i18n::error(&error))),
                     };
                     let handoffs = solen_instance::listen(&path);
                     let (service, events) = Service::new(
@@ -258,27 +274,30 @@ fn main() {
                             ..solen_app::PluginConfig::official(data_dir.plugins(), bundle())
                         },
                     )
-                        .map_err(|error| Failure::new("启动失败", error.to_string()))?;
+                        .map_err(|error| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), i18n::error(&error)))?;
                     let webview_dir = cfg!(target_os = "windows").then(|| data_dir.webview());
                     let pages = Arc::new(pages::Host::new(webview_dir));
                     service.set_page_host(pages.clone(), PagePace::default());
                     let settings = service
                         .settings()
-                        .map_err(|error| Failure::new("启动失败", error.to_string()))?;
+                        .map_err(|error| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), i18n::error(&error)))?;
                     theme::set(settings.theme);
+                    i18n::set(settings.language.unwrap_or_else(solen_app::Language::system), cx);
                     let folder = settings
                         .folder
+                        .clone()
                         .or_else(default_folder)
-                        .ok_or_else(|| Failure::new("启动失败", "找不到保存视频的目录"))?;
+                        .ok_or_else(|| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), tr!("找不到保存视频的目录", "找不到儲存影片的目錄", "Cannot locate a folder for videos")))?;
+                    let check_updates = settings.check_updates;
                     Ok(Some((
                         service,
                         pages,
                         events,
                         folder,
                         data_dir,
-                        settings.web_pages,
+                        settings,
                         handoffs,
-                        settings.check_updates,
+                        check_updates,
                         link,
                         control_port,
                     )))
@@ -291,7 +310,7 @@ fn main() {
                     events,
                     folder,
                     data_dir,
-                    web_pages,
+                    settings,
                     handoffs,
                     check_updates,
                     link,
@@ -301,9 +320,13 @@ fn main() {
                     cx.set_quit_mode(QuitMode::Explicit);
                     let update_dir = data_dir.update();
                     let control_file = data_dir.control();
-                    let migration_notice = data_dir.notice;
+                    let bridge_file = data_dir.browser_bridge();
+                    let relaunch_retry_file = data_dir.relaunch_retry();
+                    let data_dir_root = data_dir.root.clone();
+                    let portable = data_dir.portable;
+                    let migration_notice = data_dir.notice.clone();
                     let tasks = cx.new(|cx| {
-                        Tasks::new(service, events, folder, data_dir.root, web_pages, handoffs, cx)
+                        Tasks::new(service, events, folder, data_dir, settings, handoffs, cx)
                     });
                     let updates = cx.new(|cx| {
                         Updates::new(
@@ -313,27 +336,38 @@ fn main() {
                             cx,
                         )
                     });
+                    disk_access::DiskAccessGuide::install(
+                        tasks.clone(),
+                        relaunch_retry_file,
+                        control_port,
+                        cx,
+                    );
                     main_window::install(tasks.clone(), pages, updates, cx);
-                    Control::install(tasks.clone(), control_file, control_port, cx);
+                    Control::install(tasks.clone(), control_file, control_port, portable, cx);
+                    native_messaging::BrowserBridge::install(
+                        tasks.clone(),
+                        bridge_file,
+                        data_dir_root,
+                        cx,
+                    );
                     let mut problems = Vec::new();
                     if let Some(notice) = migration_notice {
                         problems.push(notice);
                     }
                     if let Some(reason) = solen_app::take_update_failure(&update_dir) {
-                        problems.push(format!("上次更新失败：{reason}"));
+                        problems.push(tr_format!("上次更新失败：{reason}", "上次更新失敗：{reason}", "Last update failed. {reason}"));
                     }
                     if let Err(left) = solen_app::sweep_update(&update_dir) {
                         problems.push(left);
                     }
                     #[cfg(target_os = "macos")]
                     if let Err(error) = main_window::ask_before_terminate(cx) {
-                        problems.push(format!("从程序坞退出或注销时无法先行询问：{error}"));
+                        problems.push(tr_format!("从程序坞退出或注销时无法先行询问：{error}", "從 Dock 結束或登出時無法先行詢問：{error}", "Unable to confirm before quitting from the Dock or logging out. {error}"));
                     }
                     if let Err(reason) =
                         Tray::install(tasks.clone(), main_window::from_tray, cx)
                     {
-                        problems.push(format!(
-                            "{reason}。任务在后台继续时，再次打开应用可回到窗口"
+                        problems.push(tr_format!("{reason}。任务在后台继续时，再次打开应用可回到窗口", "{reason}。任務在背景繼續時，再次開啟應用程式可回到視窗", "{reason}. Reopen Solen to view tasks running in the background."
                         ));
                     }
                     tasks.update(cx, |tasks, cx| {
@@ -344,6 +378,7 @@ fn main() {
                     main_window::show(link, cx)
                         .expect("任务状态刚装上")
                         .expect("开不了窗口");
+                    disk_access::DiskAccessGuide::consume_relaunch_retry(cx);
                 }
                 Err(failure) => {
                     cx.set_quit_mode(QuitMode::LastWindowClosed);

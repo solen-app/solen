@@ -2,8 +2,8 @@
 
 use hs_m3u8_core::remux::Error as RemuxError;
 use hs_m3u8_core::{
-    Error as CoreError, FetchFailure, HttpErrorKind, RefreshReason, StallReason, Unsupported,
-    WorkDirProblem,
+    Error as CoreError, FetchFailure, HttpErrorKind, MergeUnsupported, RefreshReason, StallReason,
+    Unsupported, WorkDirProblem,
 };
 use solen_plugin::{ConnectionFault, CookieReason, PluginError};
 
@@ -18,17 +18,25 @@ pub struct Failure {
 impl Failure {
     /// 核心报的错误；若内嵌了插件回调错误，按插件错误归类。
     pub fn of(error: &CoreError) -> Failure {
+        Self::classify(error, |_| FailureKind::Mp4Unsupported)
+    }
+
+    /// 网页视频只能改用 MKV，缺少关键帧等与容器无关的问题须直接显示原因。
+    pub(crate) fn of_web(error: &CoreError) -> Failure {
+        Self::classify(error, web_merge)
+    }
+
+    fn classify(error: &CoreError, merge: fn(&MergeUnsupported) -> FailureKind) -> Failure {
         if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
             return Failure::of_plugin(plugin);
         }
         Failure {
-            kind: FailureKind::of(error),
+            kind: FailureKind::classify(error, merge),
             message: error.to_string(),
         }
     }
 
-    /// 插件解析或代下报的错误：连接失败的说明照 [`Connection::explain`] 写，读浏览器的登录信息失败的照细类写怎么办（插件
-    /// 给的原文里有读的是哪个浏览器）。
+    /// Cookie 错误的细类随任务保存，浏览器名称等插件原文单独保留。
     pub(crate) fn of_plugin(error: &PluginError) -> Failure {
         let message = match error {
             PluginError::Connection {
@@ -36,7 +44,6 @@ impl Failure {
                 direct,
                 detail,
             } => Connection::from(*fault).explain(*direct, detail),
-            PluginError::Cookies { reason, message } => cookie_trouble(*reason, message),
             _ => error.to_string(),
         };
         Failure {
@@ -64,33 +71,6 @@ impl Failure {
             kind: failure.kind,
             message: fault.explain(direct, &failure.message),
         }
-    }
-}
-
-/// 读浏览器的登录信息失败时给用户看的说明：按细类 `reason` 写怎么办，`raw` 为插件给的原文。
-fn cookie_trouble(reason: CookieReason, raw: &str) -> String {
-    match reason {
-        CookieReason::Missing => {
-            format!("未找到所选浏览器的 Cookie 数据，请确认已用该浏览器打开过网站（{raw}）")
-        }
-        CookieReason::Denied if cfg!(target_os = "macos") => format!(
-            "系统未允许读取浏览器的数据目录：请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中开启本应用后重试（{raw}）"
-        ),
-        CookieReason::Denied => format!("没有权限读取浏览器的数据目录（{raw}）"),
-        CookieReason::Keychain => format!(
-            "未能取得解密浏览器 Cookie 的钥匙串密钥：请在系统弹出的钥匙串提示中点击「允许」或「始终允许」后重试（{raw}）"
-        ),
-        CookieReason::Keyring => format!("未能从系统密钥环取得解密浏览器 Cookie 的密钥（{raw}）"),
-        CookieReason::Encrypted => format!(
-            "Windows 上的该浏览器使用应用绑定加密存储 Cookie，外部程序无法解密；请改选 Firefox，或在内置网页中登录（{raw}）"
-        ),
-        CookieReason::Locked => {
-            format!("浏览器的 Cookie 数据库正被占用，请先关闭该浏览器后重试（{raw}）")
-        }
-        CookieReason::Stalled => format!(
-            "等待读取浏览器 Cookie 超时：请查看是否有被遮挡的系统授权窗口，或关闭浏览器后重试（{raw}）"
-        ),
-        CookieReason::Other => raw.to_owned(),
     }
 }
 
@@ -141,6 +121,48 @@ impl Connection {
     }
 }
 
+/// 已定下的下载任务是否因下载地址过期、签名失效或上游返回网页而非目标文件/媒体而停在待换源恢复态（稿 R2）。
+/// 未定下的任务（[`crate::Kind::Pending`]）与直播录制不在此列；AES-128 解密填充/密钥长度错误或清单标签语法损坏等非网页
+/// `Malformed` 保留原始错误说明，不归入地址过期。
+pub fn is_expired_download(task: &crate::Task) -> bool {
+    let replaceable_kind = match &task.spec.kind {
+        crate::Kind::File(_) | crate::Kind::Web(_) => true,
+        crate::Kind::Hls(hls) => !hls.live,
+        crate::Kind::Pending(_) | crate::Kind::Torrent(_) | crate::Kind::Cloud(_) => false,
+    };
+    if !replaceable_kind || task.work_dir.is_none() {
+        return false;
+    }
+    match &task.status {
+        crate::Status::Failed(failure) => match failure.kind {
+            FailureKind::Status(401 | 403 | 410)
+            | FailureKind::NotExpected
+            | FailureKind::WebDenied => true,
+            FailureKind::Malformed => malformed_looks_like_expired_page(&failure.message),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn malformed_looks_like_expired_page(message: &str) -> bool {
+    if message.contains("不是 HLS 播放列表：第一行应为 #EXTM3U")
+        || message.contains("重定向失败：")
+        || message.contains("地址返回的是网页")
+    {
+        return true;
+    }
+    if message.contains("不是 TS 或可识别的打包音频") || message.contains("不是 fMP4")
+    {
+        let lower = message.to_ascii_lowercase();
+        return lower.contains("<!doctype")
+            || lower.contains("<html")
+            || lower.contains("<?xml")
+            || lower.contains("<error");
+    }
+    false
+}
+
 /// 探测的错误 `error` 说明地址可能是网页、值得在网页引擎里打开看看：取到的不是播放列表（没有 `#EXTM3U`：网页、视频
 /// 文件之类），或被拒（403、503：网站对不是浏览器发的请求常这样回，如人机验证、按请求特征拦截；也可能就是拒绝，如
 /// 防盗链的地址）。是哪一层（来源本身，还是主播放列表里的变体）的看错误里的地址。
@@ -180,7 +202,7 @@ pub enum FailureKind {
     Stalled,
     /// 没有可写出的：直播没录到可合并的分片，或只写出已录的时任务目录里是点播的下载；接着下载或录制可以，再写出也一样
     NothingToWrite,
-    /// 内容放不进 MP4：改存本地 HLS 可以，已下的分片照样用
+    /// 内容无法写入 MP4。可保留分片改存本地 HLS，网页视频可改用 MKV。
     Mp4Unsupported,
     /// 来源用了不支持的特性或形式：DRM 等加密、只有关键帧的轨、增量更新的播放列表、不是 HLS；网页视频的播放列表、
     /// 直播、没有能下的格式
@@ -216,7 +238,7 @@ pub enum FailureKind {
     WebBlocked,
     /// 网页视频：插件设置里选的浏览器的 Cookie 没读出或没读全（没装、钥匙串没给钥匙、Windows 上加密了等），还没向网站
     /// 发请求。照说明处理或改选浏览器后再继续
-    WebCookies,
+    WebCookies(Option<CookieReason>),
     /// 网页视频：同上，系统不让读浏览器的数据目录（macOS 上缺完全磁盘访问权限）：给了权限后再继续
     WebCookiesDenied,
     /// 插件没装、停用了、进程起不来，或它的回应不合协议：装上或重装这个插件后再继续
@@ -225,19 +247,38 @@ pub enum FailureKind {
     Other,
 }
 
+fn web_merge(reason: &MergeUnsupported) -> FailureKind {
+    use hs_m3u8_core::remux::Container;
+    match reason {
+        MergeUnsupported::Codec {
+            container: Container::Mp4,
+            ..
+        }
+        | MergeUnsupported::Mp3SampleRate { .. }
+        | MergeUnsupported::SubtitleTooLong { .. }
+        | MergeUnsupported::Eac3ShortFrames { .. }
+        | MergeUnsupported::Eac3Substreams { .. } => FailureKind::Mp4Unsupported,
+        _ => FailureKind::Unsupported,
+    }
+}
+
 impl FailureKind {
     pub fn of(error: &CoreError) -> FailureKind {
+        Self::classify(error, |_| FailureKind::Mp4Unsupported)
+    }
+
+    fn classify(error: &CoreError, merge: fn(&MergeUnsupported) -> FailureKind) -> FailureKind {
         if let Some(plugin) = crate::service::hooks::plugin_hook_error(error) {
             return FailureKind::of_plugin(plugin);
         }
         match error {
             CoreError::Http { kind, .. } => FailureKind::of_http(kind),
             CoreError::Segment { cause, .. } | CoreError::Key { cause, .. } => {
-                FailureKind::of(cause)
+                Self::classify(cause, merge)
             }
-            CoreError::Cleanup { failure, .. } => FailureKind::of(failure),
+            CoreError::Cleanup { failure, .. } => Self::classify(failure, merge),
             // 调接口（网盘）没拿到完整的响应：按原因
-            CoreError::Call { cause, .. } => FailureKind::of(cause),
+            CoreError::Call { cause, .. } => Self::classify(cause, merge),
             CoreError::LiveStalled { cause, .. } => match cause {
                 // 刷新或下载一直被服务器拒绝时按状态码
                 StallReason::RefreshFailed(RefreshReason::Http(failure))
@@ -245,9 +286,15 @@ impl FailureKind {
                     HttpErrorKind::Status(code) => FailureKind::Status(code),
                     _ => FailureKind::Stalled,
                 },
-                StallReason::RefreshFailed(_)
+                StallReason::RefreshFailed(
+                    RefreshReason::Empty
+                    | RefreshReason::Truncated
+                    | RefreshReason::Syntax { .. }
+                    | RefreshReason::Mpd { .. }
+                    | RefreshReason::NotAPlaylist,
+                )
                 | StallReason::RefreshPending
-                | StallReason::Unrecordable(_)
+                | StallReason::Unrecordable(FetchFailure::Incomplete | FetchFailure::Rejected(_))
                 | StallReason::TrackStopped(_) => FailureKind::Stalled,
             },
             CoreError::Incomplete { .. } | CoreError::SystemProxy(_) => FailureKind::Network,
@@ -277,10 +324,11 @@ impl FailureKind {
             },
             CoreError::Select(_) => FailureKind::SourceChanged,
             CoreError::Playlist { .. }
+            | CoreError::Mpd { .. }
             | CoreError::KeyLength { .. }
             | CoreError::Integrity { .. } => FailureKind::Malformed,
             CoreError::Unsupported(unsupported) => match unsupported {
-                Unsupported::Mp4(_) => FailureKind::Mp4Unsupported,
+                Unsupported::Merge(reason) => merge(reason),
                 Unsupported::EmptyPlaylist(_)
                 | Unsupported::NoTargetDuration(_)
                 | Unsupported::Encryption { .. }
@@ -288,6 +336,9 @@ impl FailureKind {
                 | Unsupported::IFramesOnly { .. }
                 | Unsupported::DeltaUpdate { .. }
                 | Unsupported::Hls(_)
+                | Unsupported::Dash { .. }
+                | Unsupported::NoSegmentIndex(_)
+                | Unsupported::SubtitleFormat { .. }
                 | Unsupported::InitChangesWithinGroup { .. }
                 | Unsupported::DiscontinuityMismatch { .. }
                 | Unsupported::NoMergeableGroup(_)
@@ -299,9 +350,11 @@ impl FailureKind {
                 FailureKind::Unsupported
             }
             CoreError::NothingRecorded => FailureKind::NothingToWrite,
-            CoreError::InvalidInput(_) | CoreError::LiveNotEnabled | CoreError::Hook { .. } => {
-                FailureKind::Unrecoverable
-            }
+            CoreError::ClipBeyondEnd { .. }
+            | CoreError::ClipLive
+            | CoreError::InvalidInput(_)
+            | CoreError::LiveNotEnabled
+            | CoreError::Hook { .. } => FailureKind::Unrecoverable,
             CoreError::HttpClientInit(_) | CoreError::Cancelled => FailureKind::Other,
         }
     }
@@ -316,9 +369,11 @@ impl FailureKind {
             HttpErrorKind::Certificate(_) => FailureKind::Certificate,
             // 重定向打转、次数过多多为登录状态不对（缺 Cookie），与取到登录页同类
             HttpErrorKind::Redirect(_) => FailureKind::Malformed,
-            HttpErrorKind::RangeIgnored(_)
-            | HttpErrorKind::RangeMismatch(_)
-            | HttpErrorKind::InvalidRequest(_) => FailureKind::Unrecoverable,
+            // 断点续传中途服务器忽略 Range 直接回了整个响应（常见于签名或登录失效后跳转到 200 登录页）
+            HttpErrorKind::RangeIgnored(_) => FailureKind::NotExpected,
+            HttpErrorKind::RangeMismatch(_) | HttpErrorKind::InvalidRequest(_) => {
+                FailureKind::Unrecoverable
+            }
         }
     }
 
@@ -326,6 +381,11 @@ impl FailureKind {
     pub fn of_plugin(error: &PluginError) -> FailureKind {
         match error {
             PluginError::Login(_) => FailureKind::WebLogin,
+            PluginError::AccountRequired {
+                reason: solen_plugin::AccountReason::Forbidden,
+                ..
+            } => FailureKind::WebDenied,
+            PluginError::AccountRequired { .. } => FailureKind::WebLogin,
             PluginError::Geo(_) => FailureKind::WebGeo,
             PluginError::Unavailable(_) => FailureKind::WebGone,
             PluginError::Drm(_) => FailureKind::Unsupported,
@@ -336,11 +396,13 @@ impl FailureKind {
                 reason: CookieReason::Denied,
                 ..
             } => FailureKind::WebCookiesDenied,
-            PluginError::Cookies { .. } => FailureKind::WebCookies,
+            PluginError::Cookies { reason, .. } => FailureKind::WebCookies(Some(*reason)),
             PluginError::Network(_) | PluginError::Connection { .. } | PluginError::TimedOut(_) => {
                 FailureKind::Network
             }
-            PluginError::Broken(_) | PluginError::Crashed(_) => FailureKind::Plugin,
+            PluginError::Broken(_) | PluginError::Crashed(_) | PluginError::CollateralReset(_) => {
+                FailureKind::Plugin
+            }
             PluginError::Disk(_) => FailureKind::Disk,
             PluginError::Unsupported(_) | PluginError::Other(_) => FailureKind::WebExtract,
             PluginError::Proxy(_)
@@ -350,13 +412,13 @@ impl FailureKind {
         }
     }
 
-    /// 合并（写 MP4、核对能否合并）时的错误。
+    /// 合并完整文件时，核心将容器限制也放在 Remux 错误中。
     fn of_remux(error: &RemuxError) -> FailureKind {
         match error {
             RemuxError::Io { .. } | RemuxError::OpenOutput { .. } => FailureKind::Disk,
-            RemuxError::Unsupported(_) => FailureKind::Mp4Unsupported,
+            RemuxError::Unsupported(reason) => web_merge(reason),
             RemuxError::Cancelled => FailureKind::Other,
-            RemuxError::Init(_)
+            RemuxError::Subtitle { .. } | RemuxError::EmptyClip | RemuxError::ClipBeyondEnd { .. }
             | RemuxError::NoGroups
             | RemuxError::StreamsCount { .. }
             | RemuxError::TrackCount { .. }
@@ -368,7 +430,7 @@ impl FailureKind {
             | RemuxError::Fmp4 { .. }
             | RemuxError::Fmp4OpenEnded { .. }
             | RemuxError::OpenInput { .. }
-            | RemuxError::DuplicateKind { .. }
+            | RemuxError::DuplicateVideo { .. }
             | RemuxError::UnplacedPacket { .. }
             | RemuxError::RejectedOptions(_)
             | RemuxError::Read { .. }
@@ -407,7 +469,7 @@ impl FailureKind {
             | FailureKind::WebChanged
             | FailureKind::WebDenied
             | FailureKind::WebBlocked
-            | FailureKind::WebCookies
+            | FailureKind::WebCookies(_)
             | FailureKind::WebCookiesDenied
             | FailureKind::Plugin
             | FailureKind::Other => true,
@@ -440,7 +502,7 @@ impl FailureKind {
             | FailureKind::WebBlocked
             | FailureKind::Other => true,
             FailureKind::Certificate
-            | FailureKind::WebCookies
+            | FailureKind::WebCookies(_)
             | FailureKind::WebCookiesDenied
             | FailureKind::WebGeo
             | FailureKind::WebExtract
@@ -500,7 +562,7 @@ impl FailureKind {
             FailureKind::WebChanged => "web-changed".into(),
             FailureKind::WebDenied => "web-denied".into(),
             FailureKind::WebBlocked => "web-blocked".into(),
-            FailureKind::WebCookies => "web-cookies".into(),
+            FailureKind::WebCookies(_) => "web-cookies".into(),
             FailureKind::WebCookiesDenied => "web-cookies-denied".into(),
             FailureKind::Plugin => "plugin".into(),
             FailureKind::Other => "other".into(),
@@ -508,7 +570,7 @@ impl FailureKind {
     }
 
     /// [`FailureKind::code`] 的反过来；认不出时为 None。
-    pub(crate) fn parse(code: &str) -> Option<FailureKind> {
+    pub fn parse(code: &str) -> Option<FailureKind> {
         Some(match code {
             "network" => FailureKind::Network,
             "certificate" => FailureKind::Certificate,
@@ -534,7 +596,7 @@ impl FailureKind {
             "web-changed" => FailureKind::WebChanged,
             "web-denied" => FailureKind::WebDenied,
             "web-blocked" => FailureKind::WebBlocked,
-            "web-cookies" => FailureKind::WebCookies,
+            "web-cookies" => FailureKind::WebCookies(None),
             "web-cookies-denied" => FailureKind::WebCookiesDenied,
             "plugin" => FailureKind::Plugin,
             "other" => FailureKind::Other,
@@ -573,7 +635,7 @@ pub(crate) fn every() -> Vec<FailureKind> {
         FailureKind::WebChanged,
         FailureKind::WebDenied,
         FailureKind::WebBlocked,
-        FailureKind::WebCookies,
+        FailureKind::WebCookies(None),
         FailureKind::WebCookiesDenied,
         FailureKind::Plugin,
         FailureKind::Other,
@@ -605,7 +667,7 @@ pub(crate) fn every() -> Vec<FailureKind> {
             | FailureKind::WebChanged
             | FailureKind::WebDenied
             | FailureKind::WebBlocked
-            | FailureKind::WebCookies
+            | FailureKind::WebCookies(_)
             | FailureKind::WebCookiesDenied
             | FailureKind::Plugin
             | FailureKind::Other => {}
@@ -723,6 +785,41 @@ mod tests {
                 .message
                 .contains("用户名与密码")
         );
+    }
+
+    #[test]
+    fn dash_errors_and_refresh_reasons_are_classified() {
+        let mpd_url = Url::parse("https://a.example/live/manifest.mpd").unwrap();
+        assert_eq!(
+            FailureKind::of(&CoreError::Mpd {
+                url: Box::new(mpd_url.clone()),
+                line: 3,
+                what: "缺少 Period".to_owned(),
+            }),
+            FailureKind::Malformed
+        );
+        assert_eq!(
+            FailureKind::of(&CoreError::Unsupported(Unsupported::Dash {
+                url: Box::new(mpd_url.clone()),
+                line: 5,
+                what: hs_m3u8_core::DashFeature::MediaTypes(vec!["video/webm".to_owned()]),
+            })),
+            FailureKind::Unsupported
+        );
+        assert_eq!(
+            FailureKind::of(&CoreError::Unsupported(Unsupported::NoSegmentIndex(
+                Box::new(mpd_url)
+            ))),
+            FailureKind::Unsupported
+        );
+        let mpd_refresh = CoreError::LiveStalled {
+            track: 0,
+            cause: StallReason::RefreshFailed(RefreshReason::Mpd {
+                line: 1,
+                what: "标签未闭合".to_owned(),
+            }),
+        };
+        assert_eq!(FailureKind::of(&mpd_refresh), FailureKind::Stalled);
     }
 
     #[test]

@@ -28,8 +28,14 @@ pub fn build(
     cx: &mut App,
 ) -> Result<Built, String> {
     if let Some(dir) = &data_dir {
-        std::fs::create_dir_all(dir)
-            .map_err(|error| format!("无法创建内置网页数据目录 {}：{error}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|error| {
+            tr_format!(
+                "无法创建内置网页数据目录 {}：{error}",
+                "無法建立內建網頁資料目錄 {}：{error}",
+                "Could not create web data folder {}. {error}",
+                dir.display()
+            )
+        })?;
     }
     let (inbox, events) = Inbox::new();
     let on_event = {
@@ -68,17 +74,35 @@ pub fn build(
                         let inbox = inbox.clone();
                         move |title| inbox.offer(Engine::Title(title))
                     })
+                    .with_navigation_handler({
+                        let inbox = inbox.clone();
+                        move |url| {
+                            if let Some(magnet) = magnet_url(&url) {
+                                inbox.offer(Engine::Magnet(magnet));
+                                return false;
+                            }
+                            true
+                        }
+                    })
                     .with_new_window_req_handler({
                         let inbox = inbox.clone();
                         move |url, _| {
-                            inbox.offer(Engine::Popup(script::address(&url)));
+                            if let Some(magnet) = magnet_url(&url) {
+                                inbox.offer(Engine::Magnet(magnet));
+                            } else {
+                                inbox.offer(Engine::Popup(script::address(&url)));
+                            }
                             wry::NewWindowResponse::Deny
                         }
                     })
                     .with_download_started_handler({
                         let inbox = inbox.clone();
                         move |url, _| {
-                            inbox.offer(Engine::Download(script::address(&url)));
+                            if let Some(magnet) = magnet_url(&url) {
+                                inbox.offer(Engine::Magnet(magnet));
+                            } else {
+                                inbox.offer(Engine::Download(script::address(&url)));
+                            }
                             false
                         }
                     })
@@ -104,10 +128,39 @@ pub fn build(
         window,
         cx,
     )
-    .map_err(|error| format!("无法创建网页：{error}"))?;
+    .map_err(|error| {
+        tr_format!(
+            "无法创建网页：{error}",
+            "無法建立網頁：{error}",
+            "Could not open the browser. {error}"
+        )
+    })?;
     Ok(Built {
         webview: cx.new(|_| webview),
         inbox,
         events,
     })
+}
+
+/// 识别通用 `magnet:` 协议跳转链接（带 `xt` 参数且不超过长度上限），不做特定站点判断。
+fn magnet_url(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.len() > script::MAX_MESSAGE {
+        return None;
+    }
+    let url = Url::parse(trimmed).ok()?;
+    (url.scheme() == "magnet" && url.query_pairs().any(|(name, _)| name == "xt")).then_some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::magnet_url;
+
+    #[test]
+    fn magnet_protocol_urls_are_recognized_generically() {
+        let valid = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test";
+        assert_eq!(magnet_url(valid).unwrap().as_str(), valid);
+        assert!(magnet_url("magnet:?dn=missing-xt").is_none());
+        assert!(magnet_url("https://example.com/a").is_none());
+    }
 }

@@ -6,6 +6,16 @@
 #include <filesystem>
 #include <stdexcept>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/create_torrent.hpp>
@@ -95,6 +105,7 @@ lt::settings_pack settings_of(SessionConfig const& config) {
 	pack.set_str(lt::settings_pack::user_agent, string_of(config.user_agent));
 	pack.set_str(lt::settings_pack::peer_fingerprint, string_of(config.peer_fingerprint));
 	pack.set_int(lt::settings_pack::upload_rate_limit, config.upload_limit);
+	pack.set_int(lt::settings_pack::download_rate_limit, config.download_limit);
 	set_proxy_of(pack, config.proxy);
 	// 协议加密：两个方向都允许，优先加密，对方只会明文时照样连
 	pack.set_int(lt::settings_pack::out_enc_policy, lt::settings_pack::pe_enabled);
@@ -103,10 +114,17 @@ lt::settings_pack settings_of(SessionConfig const& config) {
 	pack.set_bool(lt::settings_pack::prefer_rc4, true);
 	// 关会话时向 tracker 报告停止最多等这么久（秒）：释放会话要等它，默认 5 秒，退出应用时界面一直等着
 	pack.set_int(lt::settings_pack::stop_tracker_timeout, 2);
-	// 每层 tracker 各通告一个（uTorrent 的做法）：种子自己的 tracker 能用时，补在后面各层的照样通告；默认按多 tracker
-	// 规范只用最前面能用的那层。同一层里有了能用的，其余的不再通告（torrent.cpp 的 announce_with_tracker），所以补的各占
-	// 一层
+	// 显式指定端口时不静默顺延或回退到系统临时端口（传入 0 首次自动分配端口时不受影响）
+	pack.set_int(lt::settings_pack::max_retry_port_bind, 0);
+	pack.set_bool(lt::settings_pack::listen_system_port_fallback, false);
+	// 节点连接与断流重连调优：容忍更多偶发失败并加快重连与超时切换
+	pack.set_int(lt::settings_pack::max_failcount, 8);
+	pack.set_int(lt::settings_pack::min_reconnect_time, 20);
+	pack.set_int(lt::settings_pack::peer_connect_timeout, 10);
+	pack.set_bool(lt::settings_pack::enable_outgoing_utp, config.outgoing_utp);
+	// 每层及同层所有 tracker 均通告：补的公共 tracker 与多 tracker 种子同时生效，不因单个 tracker 成功而跳过其余
 	pack.set_bool(lt::settings_pack::announce_to_all_tiers, true);
+	pack.set_bool(lt::settings_pack::announce_to_all_trackers, true);
 	// 只要出错、状态、存储与端口映射的事件：tracker 与节点的事件量大；诊断要的统计另由 post_session_stats 要（它的事件
 	// 不受这个设置管）
 	pack.set_int(lt::settings_pack::alert_mask,
@@ -228,6 +246,10 @@ rust::String Session::add_resume(rust::Slice<std::uint8_t const> resume, rust::S
 		params.flags |= lt::torrent_flags::paused;
 	} else {
 		params.flags &= ~lt::torrent_flags::paused;
+	}
+	// 私有种子严格禁用 DHT / PEX / LSD，防止从非官方渠道泄露或拉取节点
+	if (params.ti && params.ti->priv()) {
+		params.flags |= lt::torrent_flags::disable_dht | lt::torrent_flags::disable_pex | lt::torrent_flags::disable_lsd;
 	}
 	return add(std::move(params), expected, save_path);
 }
@@ -378,7 +400,13 @@ NetworkStatus Session::network() const {
 	std::lock_guard<std::mutex> lock(m_network_mutex);
 	NetworkStatus out;
 	out.listen_port = m_session.listen_port();
-	out.listen_error = text_of(m_network.listen_error);
+	std::string combined;
+	for (auto const& entry : m_network.listen_errors) {
+		if (entry.second.empty()) continue;
+		if (!combined.empty()) combined += "；";
+		combined += entry.second;
+	}
+	out.listen_error = text_of(combined);
 	out.upnp_port = m_network.upnp_port;
 	out.upnp_error = text_of(m_network.upnp_error);
 	out.natpmp_port = m_network.natpmp_port;
@@ -434,6 +462,9 @@ std::uint32_t Session::add_trackers(rust::Str id, rust::Slice<rust::String const
 	std::string const key = string_of(id);
 	auto found = m_handles.find(key);
 	if (found == m_handles.end()) throw std::invalid_argument("没有这个种子：" + key);
+	// 已解析的私有种子（priv=1）在底层硬拒绝追加任何公共 tracker；尚未取得元数据的磁力链接由业务层按是否自带 tracker 决定
+	std::shared_ptr<lt::torrent_info const> const info = found->second.torrent_file();
+	if (info && info->priv()) return 0;
 	std::vector<lt::announce_entry> const present = found->second.trackers();
 	// 补在已有的之后，各占一层（层号最大 255，超出的同在 255 层）
 	int tier = 0;
@@ -459,6 +490,13 @@ bool Session::added_tracker(std::string const& id, std::string const& url) const
 	std::lock_guard<std::mutex> lock(m_mutex);
 	auto found = m_added_trackers.find(id);
 	return found != m_added_trackers.end() && found->second.count(url) > 0;
+}
+
+bool Session::has_own_trackers_locked(std::string const& id, std::vector<lt::announce_entry> const& trackers) const {
+	auto const found = m_added_trackers.find(id);
+	return std::any_of(trackers.begin(), trackers.end(), [&](lt::announce_entry const& entry) {
+		return found == m_added_trackers.end() || found->second.count(entry.url) == 0;
+	});
 }
 
 void Session::drop_added_trackers(std::string const& id, lt::add_torrent_params& params) const {
@@ -499,6 +537,60 @@ void Session::set_upload_limit(std::int32_t bytes_per_second) const {
 	lt::settings_pack pack;
 	pack.set_int(lt::settings_pack::upload_rate_limit, bytes_per_second);
 	m_session.apply_settings(std::move(pack));
+}
+
+void Session::set_download_limit(std::int32_t bytes_per_second) const {
+	lt::settings_pack pack;
+	pack.set_int(lt::settings_pack::download_rate_limit, bytes_per_second);
+	m_session.apply_settings(std::move(pack));
+}
+
+void Session::set_torrent_download_limit(rust::Str id, std::int32_t bytes_per_second) const {
+	// libtorrent 单种子限速 <= 0（-1）表示不限
+	handle(id).set_download_limit(bytes_per_second <= 0 ? -1 : bytes_per_second);
+}
+
+void Session::set_listen_interfaces(rust::Str interfaces) const {
+	lt::settings_pack pack;
+	pack.set_str(lt::settings_pack::listen_interfaces, string_of(interfaces));
+	m_session.apply_settings(std::move(pack));
+	std::lock_guard<std::mutex> net(m_network_mutex);
+	m_network.listen_errors.clear();
+}
+
+void Session::set_dht_bootstrap_nodes(rust::Str nodes) const {
+	lt::settings_pack pack;
+	pack.set_str(lt::settings_pack::dht_bootstrap_nodes, string_of(nodes));
+	m_session.apply_settings(std::move(pack));
+}
+
+void Session::set_outgoing_utp(bool enabled) const {
+	lt::settings_pack pack;
+	pack.set_bool(lt::settings_pack::enable_outgoing_utp, enabled);
+	m_session.apply_settings(std::move(pack));
+}
+
+void Session::force_reannounce(rust::Str id, bool announce_dht_lsd) const {
+	std::string const key = string_of(id);
+	lt::torrent_handle h = handle(id);
+	// 不带 ignore_min_interval，严格遵守 tracker 的 min_interval
+	h.force_reannounce(0, -1, lt::reannounce_flags_t{});
+	if (!announce_dht_lsd) return;
+	std::shared_ptr<lt::torrent_info const> const info = h.torrent_file();
+	// 私有种子及自带 tracker 且尚未取得元数据的磁力链接不触达 DHT / LSD；
+	// 仅补入了公共 tracker 的裸磁力链接仍需继续通过 DHT / LSD 寻找节点
+	bool allow_dht_lsd = false;
+	if (info) {
+		allow_dht_lsd = !info->priv();
+	} else {
+		std::vector<lt::announce_entry> const present = trackers_of(h);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		allow_dht_lsd = !has_own_trackers_locked(key, present);
+	}
+	if (allow_dht_lsd) {
+		h.force_dht_announce();
+		h.force_lsd_announce();
+	}
 }
 
 rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
@@ -579,17 +671,26 @@ rust::Vec<Alert> Session::pop_alerts(std::uint32_t wait_ms) const {
 		} else if (lt::alert_cast<lt::alerts_dropped_alert>(a)) {
 			mark_lost();
 			out.push_back(alert_of(AlertKind::AlertsDropped, *a, std::string()));
-		} else if (lt::alert_cast<lt::listen_succeeded_alert>(a)) {
+		} else if (auto* t = lt::alert_cast<lt::listen_succeeded_alert>(a)) {
+			// 仅按 (协议族, socket_type) 清除对应通道的监听错误，避免回环成功或另一协议族/传输协议成功抹除真实端口冲突
+			if (!t->address.is_loopback()) {
+				std::lock_guard<std::mutex> net(m_network_mutex);
+				m_network.listen_errors.erase({t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)});
+			}
 			out.push_back(alert_of(AlertKind::ListenSucceeded, *a, std::string()));
 		} else if (lt::alert_cast<lt::socks5_alert>(a)) {
 			// 经代理的 UDP（DHT、uTP、UDP 的 tracker）连代理或握手失败：连不上、读写出错时 libtorrent 按退避自己重试，
 			// 握手被拒（版本不对、要认证、认证方式不支持）后不再重试
 			std::lock_guard<std::mutex> net(m_network_mutex);
 			m_network.proxy_error = a->message();
-		} else if (lt::alert_cast<lt::listen_failed_alert>(a)) {
-			{
+		} else if (auto* t = lt::alert_cast<lt::listen_failed_alert>(a)) {
+			// 主机未启用 IPv6 协议栈时忽略 IPv6 的 EAFNOSUPPORT / EADDRNOTAVAIL，其余真实绑定错误按协议族与传输类型独立记录
+			bool const no_ipv6_stack = t->address.is_v6()
+				&& (t->error == boost::system::errc::address_family_not_supported
+					|| t->error == boost::system::errc::address_not_available);
+			if (!no_ipv6_stack) {
 				std::lock_guard<std::mutex> net(m_network_mutex);
-				m_network.listen_error = a->message();
+				m_network.listen_errors[{t->address.is_v6(), static_cast<std::uint8_t>(t->socket_type)}] = a->message();
 			}
 			out.push_back(alert_of(AlertKind::ListenFailed, *a, std::string()));
 		} else if (auto* t = lt::alert_cast<lt::portmap_alert>(a)) {
@@ -641,6 +742,44 @@ rust::Vec<std::uint8_t> create_torrent(rust::Str path, CreateOptions const& opti
 	if (!options.tracker.empty()) torrent.add_tracker(string_of(options.tracker));
 	lt::set_piece_hashes(torrent, full.parent_path().string());
 	return bytes_out(torrent.generate_buf());
+}
+
+bool hide_file(rust::Str path) {
+#ifdef _WIN32
+	if (path.empty()) return false;
+	int const needed = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+	if (needed <= 0) return false;
+	std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+	if (MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wide.data(), needed) <= 0) return false;
+	// 超过 MAX_PATH 时先经 GetFullPathNameW 规范化（消除 /、.、.. 与重复分隔符），再补充长路径扩展前缀（\\?\ 或 \\?\UNC\）
+	if (wide.size() >= MAX_PATH && wide.rfind(L"\\\\?\\", 0) != 0) {
+		DWORD const full_len = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+		if (full_len > 0) {
+			std::wstring normalized(static_cast<std::size_t>(full_len), L'\0');
+			DWORD const written = GetFullPathNameW(wide.c_str(), full_len, normalized.data(), nullptr);
+			if (written > 0 && written < full_len) {
+				normalized.resize(written);
+				wide = std::move(normalized);
+			}
+		} else {
+			std::replace(wide.begin(), wide.end(), L'/', L'\\');
+		}
+		if (wide.rfind(L"\\\\?\\", 0) != 0) {
+			if (wide.rfind(L"\\\\", 0) == 0) {
+				wide = L"\\\\?\\UNC\\" + wide.substr(2);
+			} else {
+				wide = L"\\\\?\\" + wide;
+			}
+		}
+	}
+	DWORD const attrs = GetFileAttributesW(wide.c_str());
+	if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+	if ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0) return true;
+	return SetFileAttributesW(wide.c_str(), attrs | FILE_ATTRIBUTE_HIDDEN) != 0;
+#else
+	(void)path;
+	return true;
+#endif
 }
 
 rust::Vec<std::uint8_t> resume_from_torrent_file(rust::Slice<std::uint8_t const> torrent) {

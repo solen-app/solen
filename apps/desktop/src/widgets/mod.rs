@@ -16,7 +16,7 @@ pub use button::{Button, Kind, Size};
 pub use choice::{Toward, chip, lit};
 pub use field::{caption, field, input_frame, kbd, pastes_over};
 pub use record::{Line, record};
-pub use stats::{Stat, stats};
+pub use stats::{Stat, stats, stats_with_limit};
 pub use steps::{Step, steps};
 pub use text::{check_line, copy_link, dot, error_text, mono, note, typeset};
 

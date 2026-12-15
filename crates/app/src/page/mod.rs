@@ -21,7 +21,7 @@ pub(crate) use self::check::{check, document_headers};
 pub(crate) use self::found::drop_parts;
 pub use self::found::{Check, Found, MIN_AUTO_ADOPT_FILE_BYTES, StreamMedia};
 pub use self::request::{Cookie, Stream, cookie_header};
-pub(crate) use self::request::{merge_cookies, same_site};
+pub(crate) use self::request::{headers_for, merge_cookies, same_site};
 use crate::TaskId;
 
 /// 能开网页的一方。没有注册（[`Handle::set_page_host`](crate::Handle::set_page_host)）时，要到网页里找流的任务以失败
@@ -60,6 +60,8 @@ pub enum PageEvent {
     Challenge(bool),
     /// 找到一条流
     Stream(Box<Stream>),
+    /// 网页触发了文件下载（例如用户在来源页点击下载按钮产生了新签名直链）
+    Download(Url),
     /// 当前顶层文档的标题（宿主已截短）
     Title(String),
     /// 顶层开始显示另一个页面（含打开时的第一页）：之前找到的流属于上一个页面，作废

@@ -69,6 +69,7 @@ pub enum CloudPhase {
 /// 备好了的云离线任务。
 pub(super) struct CloudRun {
     pub cancel: CancellationToken,
+    pub speed_limit: tokio::sync::watch::Sender<Option<std::num::NonZeroU64>>,
     /// 停下的结果，连同各文件收尾时核心没删掉的东西
     pub work: Work<(Outcome, Vec<Leftover>)>,
 }
@@ -77,6 +78,8 @@ pub(super) struct CloudRun {
 pub(super) enum Outcome {
     /// 全部文件下完并校验过：字节数
     Finished(u64),
+    /// 网盘离线完成并列完文件后，本地取回阶段因下载名额已满进入排队
+    Queued,
     Paused,
     Failed(Failure),
 }
@@ -191,6 +194,7 @@ impl Shared {
     ) -> Result<CloudRun, Error> {
         let client = self.pikpak_client(self.pikpak_session_in(tx)?, proxy.clone());
         let cancel = CancellationToken::new();
+        let (speed_tx, speed_rx) = tokio::sync::watch::channel(task.speed_limit);
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
@@ -199,16 +203,22 @@ impl Shared {
                 client: &client,
                 proxy: &proxy,
                 cancel: &token,
+                speed_limit: &speed_rx,
                 leftovers: &leftovers,
             };
             let outcome = match shared.run_cloud(&task, ctx).await {
                 Ok(bytes) => Outcome::Finished(bytes),
+                Err(Stop::Queued) => Outcome::Queued,
                 Err(Stop::Paused) => Outcome::Paused,
                 Err(Stop::Failed(failure)) => Outcome::Failed(failure),
             };
             (outcome, lock(&leftovers).split_off(0))
         });
-        Ok(CloudRun { cancel, work })
+        Ok(CloudRun {
+            cancel,
+            speed_limit: speed_tx,
+            work,
+        })
     }
 
     async fn run_cloud(self: &Arc<Self>, task: &Task, ctx: Ctx<'_>) -> Result<u64, Stop> {
@@ -237,7 +247,19 @@ impl Shared {
                     .map_err(Stop::store)?;
                 (root.clone(), work_dir.clone(), files)
             }
-            (None, None) => self.list_cloud(id, &spec, ctx).await?,
+            (None, None) => {
+                let listed = self.list_cloud(id, &spec, ctx).await?;
+                if ctx.cancel.is_cancelled() {
+                    return Err(Stop::Paused);
+                }
+                // 网盘离线完成并定下根后，进入本地取回阶段才申请「同时下载数」名额；名额已满则转入排队
+                match self.acquire_cloud_fetch_slot(id) {
+                    Ok(true) => listed,
+                    Ok(false) => return Err(Stop::Queued),
+                    Err(Error::Closed) => return Err(Stop::Paused),
+                    Err(error) => return Err(Stop::store(error)),
+                }
+            }
             _ => unreachable!("存储的约束保证根与任务目录一起定下"),
         };
         let count = files.len();
@@ -563,6 +585,7 @@ impl Shared {
             options.work_dir = Some(file_dir.to_path_buf());
             let mut request = FileRequest::new(source, options);
             request.identity = Some(format!("pikpak:{}:{}", file.id, file.gcid));
+            request.speed_limit = *ctx.speed_limit.borrow();
             request.expected = Some(hs_m3u8_core::Expected {
                 length: Some(file.size),
                 ..hs_m3u8_core::Expected::default()
@@ -571,11 +594,16 @@ impl Shared {
             let control = job.control();
             let finished = CancellationToken::new();
             let events = self.events.clone();
+            let speed = self.speed.clone();
             let before = at.received + received;
+            let mut last_received = 0u64;
             let forwarding = tokio::spawn(throttled(
                 control.progress(),
                 finished.clone(),
                 move |progress: FileProgress| {
+                    let delta = progress.received.saturating_sub(last_received);
+                    last_received = progress.received;
+                    speed.record_core_bytes(delta);
                     events.send(Event::CloudProgress {
                         id: at.id,
                         progress: Box::new(CloudProgress::Fetching {
@@ -589,13 +617,19 @@ impl Shared {
                     });
                 },
             ));
+            let mut speed_rx = ctx.speed_limit.clone();
             let waiting = job.wait();
             tokio::pin!(waiting);
-            let result = tokio::select! {
-                result = &mut waiting => result,
-                () = cancel.cancelled() => {
-                    control.cancel();
-                    waiting.await
+            let result = loop {
+                tokio::select! {
+                    result = &mut waiting => break result,
+                    Ok(()) = speed_rx.changed() => {
+                        control.set_speed_limit(*speed_rx.borrow_and_update());
+                    }
+                    () = cancel.cancelled() => {
+                        control.cancel();
+                        break waiting.await;
+                    }
                 }
             };
             finished.cancel();
@@ -922,6 +956,7 @@ struct Ctx<'a> {
     client: &'a Client,
     proxy: &'a Proxy,
     cancel: &'a CancellationToken,
+    speed_limit: &'a tokio::sync::watch::Receiver<Option<std::num::NonZeroU64>>,
     /// 各文件收尾时核心没删掉的东西，任务停下时一并报出
     leftovers: &'a Mutex<Vec<Leftover>>,
 }
@@ -940,6 +975,7 @@ struct Position {
 
 /// 云离线任务没跑完的原因。
 enum Stop {
+    Queued,
     Paused,
     Failed(Failure),
 }
@@ -1114,6 +1150,8 @@ pub(super) fn draft_spec(spec: CloudSpec, url: hs_m3u8_core::Url) -> TaskSpec {
         title,
         url,
         headers: Vec::new(),
+        source_page: None,
+        source_browser: None,
         kind: crate::Kind::Cloud(spec),
     }
 }
@@ -1129,6 +1167,9 @@ pub(super) fn ending(outcome: Outcome) -> (Status, Option<crate::Finished>) {
                 resolution: None,
             }),
         ),
+        Outcome::Queued => {
+            unreachable!("Outcome::Queued 在 track_cloud 单独入队处理，不走结束事件")
+        }
         Outcome::Paused => (Status::Paused, None),
         Outcome::Failed(failure) => (Status::Failed(failure), None),
     }

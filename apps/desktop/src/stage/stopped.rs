@@ -17,15 +17,44 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         Kind::Pending(_) => String::new(),
         _ => kept.line,
     };
-    let state = |text: &'static str| if row.resuming { "正在继续" } else { text };
+    let state = |text: &'static str| {
+        if row.resuming {
+            tr!("正在继续", "正在繼續", "Resuming")
+        } else if row.replacing_source {
+            tr!("正在核对", "正在核對", "Verifying")
+        } else {
+            text
+        }
+    };
     let share = kept.share.unwrap_or(0.);
+    let expired = solen_app::is_expired_download(&row.task);
     let mut notes = kept.note.map(Note::warn).into_iter().collect::<Vec<_>>();
     let (readout, mode, step, trouble) = match &row.task.status {
+        Status::Failed(_) if expired => (
+            Readout {
+                state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
+                tone: theme::warn(),
+                big: Big::Phrase(tr!("地址过期", "位址過期", "Link expired").to_owned()),
+                line: expired_kept_line(row, &line),
+            },
+            Mode::Failed {
+                progress: kept.share.filter(|share| *share > 0.),
+            },
+            Step::Stopped,
+            row.unconfirmed_source
+                .is_none()
+                .then(|| expired_trouble(row, around)),
+        ),
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
+            let line = if line.is_empty() && failure.kind == FailureKind::WebCookiesDenied {
+                tr!("尚未开始下载", "尚未開始下載", "Download has not started").to_owned()
+            } else {
+                line
+            };
             (
                 Readout {
-                    state: state("需要处理").into(),
+                    state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
                     tone: theme::warn(),
                     big: Big::Phrase(text.short.clone()),
                     line,
@@ -38,12 +67,18 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             )
         }
         Status::DiscardUnfinished => {
-            notes.push(Note::warn("部分文件没有删除，原因见提示。处理后再放弃一次"));
+            notes.push(Note::warn(tr!(
+                "部分文件没有删除，原因见提示。处理后再放弃一次",
+                "部分檔案沒有刪除，原因見提示。處理後再放棄一次",
+                "Some files remain. Check the notice, resolve the issue and discard again."
+            )));
             (
                 Readout {
-                    state: "需要处理".into(),
+                    state: tr!("需要处理", "需要處理", "Needs attention").into(),
                     tone: theme::warn(),
-                    big: Big::Phrase("放弃未完成".to_owned()),
+                    big: Big::Phrase(
+                        tr!("放弃未完成", "放棄未完成", "Discard incomplete").to_owned(),
+                    ),
                     line: String::new(),
                 },
                 Mode::Failed { progress: None },
@@ -53,7 +88,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         }
         _ => (
             Readout {
-                state: state("已暂停").into(),
+                state: state(tr!("已暂停", "已暫停", "Paused")).into(),
                 tone: theme::ink_2(),
                 big: kept.big,
                 line,
@@ -63,18 +98,78 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             None,
         ),
     };
-    let mut cells = if row.task.status == Status::DiscardUnfinished {
+    let cells = if row.task.status == Status::DiscardUnfinished
+        || (expired && row.unconfirmed_source.is_some())
+    {
         Vec::new()
     } else {
-        kept.cells
+        let mut cells = kept.cells;
+        cells.push(stats::saved_to(row, around));
+        cells
     };
-    cells.push(stats::saved_to(row, around));
     Scene {
         stats: cells,
         notes,
         trouble,
         files: files::lines(row),
+        expired_recovery: expired,
         ..Scene::new(readout, mode, steps::halted(row, step))
+    }
+}
+
+/// 过期恢复态（稿 R2）盘内底行：明确告诉用户已下进度完整保留。
+fn expired_kept_line(row: &Row, fallback: &str) -> String {
+    if let Some(amount) = FileAmount::of(row).filter(|amount| amount.bytes > 0) {
+        let done = format::bytes(amount.bytes);
+        return match amount.total {
+            Some(total) => {
+                let total = format::bytes(total);
+                tr_format!(
+                    "已下 {done} / {total} · 都保留着",
+                    "已下 {done} / {total} · 都保留著",
+                    "Kept {done} / {total}"
+                )
+            }
+            None => tr_format!(
+                "已下 {done} · 都保留着",
+                "已下 {done} · 都保留著",
+                "Kept {done}"
+            ),
+        };
+    }
+    if let Some(amount) = Amount::of(row).filter(|amount| amount.done > 0) {
+        let done = format::bytes(amount.bytes);
+        return tr_format!(
+            "已下 {done} · 都保留着",
+            "已下 {done} · 都保留著",
+            "Kept {done}"
+        );
+    }
+    fallback.to_owned()
+}
+
+/// 过期恢复态（稿 R2）待换源时的标题与指引说明。
+fn expired_trouble(row: &Row, around: &Around<'_>) -> Trouble {
+    let advice = if row.task.spec.openable_source_page().is_some()
+        || around.replaceable_plugin.is_some()
+    {
+        tr!(
+            "从原来源重新获取，或粘贴新的下载链接 / curl 命令；核对是同一份内容后从已下载处接着下",
+            "從原來源重新取得，或貼上新的下載連結 / curl 指令；核對是同一份內容後從已下載處接著下",
+            "Refresh from the source or paste a new link or cURL command to verify and resume."
+        )
+    } else {
+        tr!(
+            "粘贴新的下载链接或 curl 命令；核对是同一个文件后从已下载处接着下",
+            "貼上新的下載連結或 curl 指令；核對是同一個檔案後從已下載處接著下",
+            "Paste a new download link or cURL command. Solen will verify and resume where it stopped."
+        )
+    };
+    Trouble {
+        reason: tr!("下载地址已过期", "下載位址已過期", "Download link expired"),
+        advice: advice.to_owned(),
+        warning: None,
+        plugin: None,
     }
 }
 
@@ -86,35 +181,161 @@ fn trouble(
     around: &Around<'_>,
 ) -> Trouble {
     let advice = match (&row.task.spec.kind, failure.kind) {
-        (Kind::Web(web), FailureKind::Mp4Unsupported) => Some(match web.container {
-            Container::Original => "放弃后重新粘贴网页，选择其他画质",
-            Container::Mp4 | Container::Matroska => "可以改用 MKV，已下载的内容保留",
-        }),
-        (Kind::Web(_), FailureKind::WebLogin) => Some(
+        (Kind::Hls(hls), FailureKind::Mp4Unsupported) if hls.audio_only => Some(tr!(
+            "该音轨编码无法写入 M4A，请放弃或改选其他音轨",
+            "該音軌編碼無法寫入 M4A，請放棄或改選其他音軌",
+            "This audio codec cannot be saved as M4A. Discard the task or choose another track."
+        )),
+        (Kind::Web(web), FailureKind::Mp4Unsupported) => match web.container {
+            Container::Original => Some(tr!(
+                "放弃后重新粘贴网页，选择其他画质",
+                "放棄後重新貼上網頁，選擇其他畫質",
+                "Discard the task, paste the URL again and choose a different quality."
+            )),
+            Container::Mp4 if web.video.is_none() => Some(tr!(
+                "可以改用 MKA，已下载的内容保留",
+                "可以改用 MKA，已下載的內容保留",
+                "Switch to MKA and keep your downloaded data."
+            )),
+            Container::Mp4 => Some(tr!(
+                "可以改用 MKV，已下载的内容保留",
+                "可以改用 MKV，已下載的內容保留",
+                "Switch to MKV and keep your downloaded data."
+            )),
+            Container::Matroska => None,
+        },
+        (Kind::Web(_), FailureKind::WebLogin) => Some(tr!(
             "在网页中登录后自动继续；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
-        ),
-        (Kind::Pending(_), FailureKind::WebLogin) => Some(
+            "在網頁中登入後自動繼續；也可以把 Cookie 加入請求標頭，或在外掛設定中選擇已登入的瀏覽器",
+            "Sign in on the page to resume automatically. You can also add a Cookie header or select a signed-in browser in plugin settings."
+        )),
+        (Kind::Pending(_), FailureKind::WebLogin) => Some(tr!(
             "重试时会打开网页供登录；也可以把 Cookie 加入请求头，或在插件设置中选择已登录的浏览器",
-        ),
+            "重試時會開啟網頁供登入；也可以把 Cookie 加入請求標頭，或在外掛設定中選擇已登入的瀏覽器",
+            "Retry to open the sign-in page. You can also add a Cookie header or select a signed-in browser in plugin settings."
+        )),
         _ => text.advice,
     };
-    let plugin = match (&row.task.spec.kind, failure.kind) {
-        (Kind::Web(web), FailureKind::WebCookies | FailureKind::WebCookiesDenied) => {
-            Some((web.plugin.clone(), true))
+    let macos_cookies_denied =
+        cfg!(target_os = "macos") && failure.kind == FailureKind::WebCookiesDenied;
+    let plugin = if macos_cookies_denied {
+        // macOS 失败页 D3 已将「打开插件设置」纳入底部操作栏 / 「更多」菜单
+        None
+    } else {
+        match (&row.task.spec.kind, failure.kind) {
+            (Kind::Web(web), FailureKind::WebCookies(_) | FailureKind::WebCookiesDenied) => {
+                Some((web.plugin.clone(), true))
+            }
+            (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
+                Some((web.plugin.clone(), true))
+            }
+            (Kind::Web(web), FailureKind::Plugin | FailureKind::WebExtract) => {
+                Some((web.plugin.clone(), false))
+            }
+            _ => None,
         }
-        (Kind::Web(web), FailureKind::WebLogin) if around.plugin_cookie_settings => {
-            Some((web.plugin.clone(), true))
-        }
-        (Kind::Web(web), FailureKind::Plugin | FailureKind::WebExtract) => {
-            Some((web.plugin.clone(), false))
-        }
-        _ => None,
+    };
+    let warning = if macos_cookies_denied {
+        around
+            .disk_access
+            .recheck_denied
+            .as_deref()
+            .map(|reason| {
+                let reason = if reason.is_empty() {
+                    failure.message.as_str()
+                } else {
+                    reason
+                }
+                .trim_end_matches(['.', '。']);
+                if around.disk_access.needs_relaunch {
+                    tr_format!(
+                        "仍无法读取：{reason}。若已在系统设置中打开开关，需要重新打开 Solen 才能生效。",
+                        "仍無法讀取：{reason}。若已在系統設定中開啟開關，需要重新開啟 Solen 才能生效。",
+                        "Still denied: {reason}. If you turned on the switch in System Settings, reopen Solen for it to take effect."
+                    )
+                } else {
+                    tr_format!(
+                        "仍无法读取：{reason}",
+                        "仍無法讀取：{reason}",
+                        "Still denied: {reason}"
+                    )
+                }
+            })
+    } else {
+        None
     };
     Trouble {
         reason: text.reason,
-        advice: advice.map_or_else(|| failure.message.clone(), str::to_owned),
-        cookies: failure.kind == FailureKind::WebCookiesDenied,
+        advice: if macos_cookies_denied {
+            tr!(
+                "macOS 要求为 Solen 打开「完全磁盘访问权限」。授权对象是 Solen 整个应用，范围超出浏览器数据。",
+                "macOS 要求為 Solen 開啟「完整磁碟存取權」。授權對象是 Solen 整個應用程式，範圍超出瀏覽器資料。",
+                "macOS requires Full Disk Access for Solen. Permission applies to Solen as a whole and reaches beyond browser data."
+            )
+            .to_owned()
+        } else {
+            match failure.kind {
+                FailureKind::WebCookies(Some(reason)) => cookie_help(reason, &failure.message),
+                FailureKind::WebCookiesDenied => {
+                    cookie_help(solen_app::plugin::CookieReason::Denied, &failure.message)
+                }
+                _ => advice.map_or_else(|| failure.message.clone(), str::to_owned),
+            }
+        },
+        warning,
         plugin,
+    }
+}
+
+fn cookie_help(reason: solen_app::plugin::CookieReason, raw: &str) -> String {
+    use solen_app::plugin::CookieReason as R;
+    let help = match reason {
+        R::Missing => tr!(
+            "未找到 Cookie，请确认已用所选浏览器打开过网站",
+            "找不到 Cookie，請確認已使用所選瀏覽器開啟過網站",
+            "No cookies found. Open the site in the selected browser."
+        ),
+        R::Denied if cfg!(target_os = "macos") => tr!(
+            "系统未允许 Solen 读取浏览器数据，请检查「系统设置 → 隐私与安全性 → 完全磁盘访问权限」",
+            "系統不允許 Solen 讀取瀏覽器資料，請檢查「系統設定 → 隱私權與安全性 → 完整磁碟存取權」",
+            "Solen cannot read browser data. Check System Settings → Privacy & Security → Full Disk Access."
+        ),
+        R::Denied => tr!(
+            "没有权限读取浏览器的数据目录",
+            "沒有權限讀取瀏覽器的資料目錄",
+            "Access to the browser data folder was denied."
+        ),
+        R::Keychain => tr!(
+            "请在钥匙串提示中允许读取浏览器 Cookie 密钥后重试",
+            "請在鑰匙圈提示中允許讀取瀏覽器 Cookie 密鑰後再試",
+            "Allow access to the browser cookie key in Keychain and retry."
+        ),
+        R::Keyring => tr!(
+            "无法从系统密钥环获取 Cookie 解密密钥",
+            "無法從系統金鑰環取得 Cookie 解密金鑰",
+            "Could not retrieve the cookie decryption key from the system keyring."
+        ),
+        R::Encrypted => tr!(
+            "应用绑定加密限制了 Cookie 读取，请改用 Firefox 或在内置网页中登录",
+            "應用程式繫結加密限制了 Cookie 讀取，請改用 Firefox 或透過內建網頁登入",
+            "App-bound encryption prevents cookie access. Try Firefox or sign in using the built-in browser."
+        ),
+        R::Locked => tr!(
+            "Cookie 数据库正被占用，请关闭浏览器后重试",
+            "Cookie 資料庫使用中，請關閉瀏覽器後再試",
+            "The cookie database is locked. Close the browser and retry."
+        ),
+        R::Stalled => tr!(
+            "读取 Cookie 超时，请检查系统授权窗口或关闭浏览器后重试",
+            "讀取 Cookie 逾時，請檢查系統授權視窗或關閉瀏覽器後再試",
+            "Reading cookies timed out. Check for a permission prompt or close the browser and retry."
+        ),
+        R::Other => return raw.to_owned(),
+    };
+    if raw.is_empty() {
+        help.to_owned()
+    } else {
+        format!("{help} · {raw}")
     }
 }
 
@@ -142,15 +363,26 @@ impl Kept {
     }
 }
 
-/// 读数里停着的速度与剩余。
-fn idle_cells() -> Vec<Stat> {
-    vec![Stat::new("速度", "—"), stats::left_time(None)]
+/// 读数里停着的速度与剩余。暂停的非直播任务可在速度格预设单任务限速。
+fn idle_cells(row: &Row) -> Vec<Stat> {
+    let mut speed = Stat::new(tr!("速度", "速度", "Speed"), "—");
+    if row.task.status == Status::Paused
+        && !row.task.spec.is_live()
+        && row.task.spec.pending().is_none()
+    {
+        speed = speed.speed_limit(row.task.speed_limit);
+    }
+    vec![speed, stats::left_time(None)]
 }
 
 fn kept(row: &Row) -> Kept {
     if let Disk::Unreadable(reason) = &row.disk {
         return Kept {
-            note: Some(format!("无法读取已下载的内容：{reason}")),
+            note: Some(tr_format!(
+                "无法读取已下载的内容：{reason}",
+                "無法讀取已下載的內容：{reason}",
+                "Could not read downloaded data. {reason}"
+            )),
             ..Kept::nothing("")
         };
     }
@@ -158,17 +390,36 @@ fn kept(row: &Row) -> Kept {
         Kind::Pending(_) => Kept::nothing(""),
         Kind::Hls(_) => kept_hls(row),
         Kind::File(_) if !row.resumable() => Kept {
-            note: Some("服务器不支持续传，继续时从头下载".to_owned()),
+            note: Some(
+                tr!(
+                    "服务器不支持续传，继续时从头下载",
+                    "伺服器不支援續傳，繼續時從頭下載",
+                    "The server cannot resume. Continuing restarts the download."
+                )
+                .to_owned(),
+            ),
             ..Kept::nothing("")
         },
         Kind::Torrent(_) if matches!(&row.disk, Disk::Torrent(saved) if !saved.trusted) => {
-            Kept::nothing("继续时重新校验")
+            Kept::nothing(tr!(
+                "继续时重新校验",
+                "繼續時重新驗證",
+                "Files will be verified on resume"
+            ))
         }
         Kind::Cloud(cloud) if matches!(&row.disk, Disk::Cloud(files) if files.is_empty()) => {
             Kept::nothing(if cloud.job.is_some() {
-                "PikPak 尚未下载完成"
+                tr!(
+                    "PikPak 尚未下载完成",
+                    "PikPak 尚未下載完成",
+                    "PikPak download incomplete"
+                )
             } else {
-                "尚未提交到 PikPak"
+                tr!(
+                    "尚未提交到 PikPak",
+                    "尚未提交到 PikPak",
+                    "Not yet sent to PikPak"
+                )
             })
         }
         Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => kept_bytes(row),
@@ -179,8 +430,8 @@ fn kept(row: &Row) -> Kept {
 fn kept_bytes(row: &Row) -> Kept {
     let Some(amount) = FileAmount::of(row).filter(|amount| amount.bytes > 0) else {
         return Kept::nothing(match row.disk {
-            Disk::Unread => "正在读取",
-            _ => "还没有下载内容",
+            Disk::Unread => tr!("正在读取", "正在讀取", "Reading"),
+            _ => tr!("还没有下载内容", "還沒有下載內容", "Nothing downloaded yet"),
         });
     };
     let share = amount.fraction();
@@ -189,22 +440,26 @@ fn kept_bytes(row: &Row) -> Kept {
         big: share.map_or_else(|| Big::bytes(amount.bytes), Big::percent),
         line: match amount.total {
             Some(total) => format!("{} / {}", format::bytes(amount.bytes), format::bytes(total)),
-            None => "已下载".to_owned(),
+            None => tr!("已下载", "已下載", "Downloaded").to_owned(),
         },
         note: None,
-        cells: idle_cells(),
+        cells: idle_cells(row),
     }
 }
 
 fn kept_hls(row: &Row) -> Kept {
     let Some(amount) = Amount::of(row).filter(|amount| amount.done > 0) else {
         return Kept::nothing(match row.disk {
-            Disk::Unread => "正在读取",
+            Disk::Unread => tr!("正在读取", "正在讀取", "Reading"),
             // 存储里记着总片数说明下过；macOS 上外接盘卸下与目录被删分不出来
             Disk::Read(None) if row.task.total.is_some() => {
-                "找不到任务目录，磁盘未连接或目录已删除"
+                tr!(
+                    "找不到任务目录，磁盘未连接或目录已删除",
+                    "找不到任務目錄，磁碟未連接或目錄已刪除",
+                    "Task folder missing. The drive may be disconnected or the folder deleted."
+                )
             }
-            _ => "还没有下载内容",
+            _ => tr!("还没有下载内容", "還沒有下載內容", "Nothing downloaded yet"),
         });
     };
     let (done, size) = (amount.done, format::bytes(amount.bytes));
@@ -212,17 +467,17 @@ fn kept_hls(row: &Row) -> Kept {
         return Kept {
             share: None,
             big: time(amount.duration),
-            line: format!("已录 · {size}"),
+            line: tr_format!("已录 · {size}", "已錄 · {size}", "Recorded · {size}"),
             note: None,
             cells: vec![
-                stats::bytes("大小", amount.bytes),
-                stats::count("分片", done, None),
+                stats::bytes(tr!("大小", "大小", "Size"), amount.bytes),
+                stats::count(tr!("分片", "分片", "Segment"), done, None),
             ],
         };
     }
     let total = (amount.total > 0).then_some(amount.total);
-    let mut cells = idle_cells();
-    cells.push(stats::count("分片", done, total));
+    let mut cells = idle_cells(row);
+    cells.push(stats::count(tr!("分片", "分片", "Segment"), done, total));
     Kept {
         share: total.map(|_| amount.fraction()),
         big: if total.is_some() {
@@ -231,8 +486,16 @@ fn kept_hls(row: &Row) -> Kept {
             Big::bytes(amount.bytes)
         },
         line: match total {
-            Some(total) => format!("{done} / {total} 片 · {size}"),
-            None => format!("已下载 {done} 片"),
+            Some(total) => tr_format!(
+                "{done} / {total} 片 · {size}",
+                "{done} / {total} 片 · {size}",
+                "Segments · {done} / {total} · {size}"
+            ),
+            None => tr_format!(
+                "已下载 {done} 片",
+                "已下載 {done} 片",
+                "Segments downloaded · {done}"
+            ),
         },
         note: None,
         cells,
@@ -279,26 +542,40 @@ mod tests {
         assert_eq!(scene(&paused, &around()).readout.line, "已下载 40 片");
     }
 
-    /// 继续后在准备阶段就失败：这次运行的进度是 0/0，读到任务目录后按目录里已有的写。
+    /// 继续后遇到 403 进入过期恢复态（稿 R2）：这次运行的进度是 0/0，读到任务目录后按目录里保留的内容写；
+    /// 非过期的普通失败（如 500）仍写原始状态码与分片读数。
     #[test]
     fn a_resume_that_fails_early_still_shows_the_work_dir() {
         let forbidden = Failure {
             kind: FailureKind::Status(403),
             message: "HTTP 状态 403".into(),
         };
-        let mut failed = row(Status::Failed(forbidden), false, Some(420));
-        failed.progress = Some(Progress::default());
-        failed.disk = Disk::Read(Some(saved(105, false)));
-        let seen = scene(&failed, &around());
+        let mut expired = row(Status::Failed(forbidden), false, Some(420));
+        expired.progress = Some(Progress::default());
+        expired.disk = Disk::Read(Some(saved(105, false)));
+        let seen = scene(&expired, &around());
+        assert!(seen.expired_recovery);
         assert_eq!(
             seen.mode,
             Mode::Failed {
                 progress: Some(0.25)
             }
         );
-        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "403"));
-        assert_eq!(seen.readout.line, "105 / 420 片 · 4.0 MB");
-        assert!(seen.trouble.unwrap().advice.contains("Referer"));
+        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "地址过期"));
+        assert_eq!(seen.readout.line, "已下 4.0 MB · 都保留着");
+        assert_eq!(seen.trouble.unwrap().reason, "下载地址已过期");
+
+        let server_err = Failure {
+            kind: FailureKind::Status(500),
+            message: "HTTP 状态 500".into(),
+        };
+        let mut failed = row(Status::Failed(server_err), false, Some(420));
+        failed.progress = Some(Progress::default());
+        failed.disk = Disk::Read(Some(saved(105, false)));
+        let seen_500 = scene(&failed, &around());
+        assert!(!seen_500.expired_recovery);
+        assert!(matches!(&seen_500.readout.big, Big::Phrase(text) if text == "500"));
+        assert_eq!(seen_500.readout.line, "105 / 420 片 · 4.0 MB");
     }
 
     /// 暂停的直播录制写已录的时长，不写百分比。
@@ -309,5 +586,32 @@ mod tests {
         let seen = scene(&paused, &around());
         assert_eq!(number(&seen), "00:40");
         assert_eq!(seen.readout.line, "已录 · 4.0 MB");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cookies_denied_shows_scope_explanation_and_recheck_warning() {
+        let denied = Failure {
+            kind: FailureKind::WebCookiesDenied,
+            message: "系统拒绝访问 Chrome 的数据目录".into(),
+        };
+        let failed = row(Status::Failed(denied), false, None);
+        let mut ctx = around();
+        let initial = scene(&failed, &ctx).trouble.unwrap();
+        assert_eq!(initial.reason, "没有权限读取浏览器的登录信息");
+        assert!(initial.advice.contains("完全磁盘访问权限"));
+        assert!(initial.advice.contains("范围超出浏览器数据"));
+        assert!(initial.warning.is_none());
+        assert!(initial.plugin.is_none());
+
+        ctx.disk_access = crate::disk_access::TaskGuideState {
+            opened: true,
+            recheck_denied: Some("系统拒绝访问 Chrome 的数据目录".into()),
+            needs_relaunch: true,
+        };
+        let rechecked = scene(&failed, &ctx).trouble.unwrap();
+        let warning = rechecked.warning.unwrap();
+        assert!(warning.contains("仍无法读取：系统拒绝访问 Chrome 的数据目录"));
+        assert!(warning.contains("重新打开 Solen"));
     }
 }

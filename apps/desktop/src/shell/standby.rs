@@ -1,7 +1,10 @@
 //! 待机：没有任务时。没有列表一栏；圆盘在窗口正中（日冕从它边上放出），粘贴栏在它下面居中，再下面是剪贴板提示，
 //! 窗口底部一行写新任务存到哪、经哪里走、PikPak 登录了没有。有了第一个任务，圆盘滑到右边，列表出现。
 
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, Window, div, point, px};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
+};
 use hs_m3u8_core::Proxy;
 use solen_scene::Mode;
 
@@ -32,15 +35,21 @@ impl Shell {
         let bar_width = BAR_WIDTH.min(width - 2. * SIDE);
         let tasks = self.tasks.read(cx);
         let network = match self.configured.as_ref().map(|settings| &settings.proxy) {
-            Ok(Proxy::System) => "网络跟随系统".to_owned(),
-            Ok(Proxy::Direct) => "网络直连".to_owned(),
-            Ok(Proxy::Url(_)) => "网络使用指定代理".to_owned(),
-            Err(reason) => format!("无法读取网络设置：{reason}"),
+            Ok(Proxy::System) => tr!("网络跟随系统", "網路跟隨系統", "System proxy").to_owned(),
+            Ok(Proxy::Direct) => tr!("网络直连", "網路直接連線", "Direct connection").to_owned(),
+            Ok(Proxy::Url(_)) => {
+                tr!("网络使用指定代理", "網路使用指定代理", "Custom proxy").to_owned()
+            }
+            Err(reason) => tr_format!(
+                "无法读取网络设置：{reason}",
+                "無法讀取網路設定：{reason}",
+                "Could not read network settings. {reason}"
+            ),
         };
         let pikpak = match &tasks.pikpak().user {
-            Some(Ok(_)) => "PikPak 已登录".to_owned(),
+            Some(Ok(_)) => tr!("PikPak 已登录", "PikPak 已登入", "PikPak signed in").to_owned(),
             Some(Err(reason)) => reason.clone(),
-            None => "PikPak 未登录".to_owned(),
+            None => tr!("PikPak 未登录", "PikPak 未登入", "PikPak signed out").to_owned(),
         };
         let disc = stage::disc(
             point(px(center.0), px(center.1)),
@@ -48,10 +57,17 @@ impl Shell {
             Mode::Standby,
             stage::readout(
                 &Readout {
-                    state: "就绪".into(),
+                    state: tr!("就绪", "就緒", "Ready").into(),
                     tone: theme::accent(),
-                    big: Big::Phrase("粘贴链接开始".to_owned()),
-                    line: "m3u8、有视频的网页、文件、磁力与种子".to_owned(),
+                    big: Big::Phrase(
+                        tr!("粘贴链接开始", "貼上連結開始", "Paste a link").to_owned(),
+                    ),
+                    line: tr!(
+                        "m3u8、有视频的网页、文件、磁力与种子",
+                        "m3u8、有影片的網頁、檔案、磁力與種子",
+                        "HLS, web video, files, magnets and torrents"
+                    )
+                    .to_owned(),
                 },
                 radius,
             ),
@@ -67,6 +83,36 @@ impl Shell {
             .gap(px(14.))
             .child(self.paste.clone())
             .children(self.clipboard.as_ref().map(|clip| clipboard_hint(clip, cx)));
+        let browser_connected = tasks.any_browser_connected();
+        let browser_item = div()
+            .id("standby-browser-status")
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .hover(|s| s.text_color(theme::ink()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_browser_settings(window, cx);
+            }))
+            .child(tr!("浏览器", "瀏覽器", "Browser"))
+            .child(if browser_connected {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().size(px(6.)).rounded_full().bg(theme::accent()))
+                    .child(div().text_color(theme::ink_2()).child(tr!(
+                        "已连接",
+                        "已連線",
+                        "Connected"
+                    )))
+            } else {
+                div().text_color(theme::ink_3()).child(tr!(
+                    "· 未连接",
+                    "· 未連線",
+                    "· Not connected"
+                ))
+            });
         let foot = div()
             .absolute()
             .left_0()
@@ -74,14 +120,24 @@ impl Shell {
             .bottom(px(FOOT_BOTTOM))
             .flex()
             .justify_center()
+            .items_center()
             .gap(px(22.))
             .text_size(px(12.))
             .text_color(theme::ink_3())
-            .child(format!(
-                "保存到 {}",
-                format::path(tasks.folder(), self.home.as_deref())
-            ))
+            .child({
+                let base = format::path(tasks.folder(), self.home.as_deref());
+                if tasks.settings().categorize {
+                    tr_format!(
+                        "保存到 {base} · 按类型",
+                        "儲存到 {base} · 依類型",
+                        "Save to {base} · By type"
+                    )
+                } else {
+                    tr_format!("保存到 {base}", "儲存到 {base}", "Save to {base}")
+                }
+            })
             .child(network)
+            .child(browser_item)
             .child(pikpak);
         div()
             .absolute()

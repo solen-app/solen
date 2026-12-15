@@ -26,12 +26,56 @@ pub enum Act {
         id: String,
         settings: bool,
     },
+    /// 在任务舞台内打开协议 2 插件的原生登录会话（稿 `L4`）
+    PluginLogin {
+        plugin: String,
+    },
     /// 从选流打开网页，由用户在里面找
     OpenPage,
     /// 再打开用户收起了的网页
     ShowPage,
     /// 不在登录用的网页里登录了：关掉网页
     SkipLogin,
+    /// 重名询问：自动编号另存为推荐名
+    DuplicateAutoNumber(String),
+    /// 重名询问：覆盖已有文件（仅当无进行中任务占用该路径时可用）
+    DuplicateOverwrite {
+        allowed: bool,
+    },
+    /// 重名询问：用输入框里的新文件名保存
+    DuplicateRename,
+    /// 过期恢复：从来源页重新取址
+    ReplaceFromSourcePage {
+        primary: bool,
+    },
+    /// 过期恢复：交给认领插件重新解析
+    ReplaceViaPlugin {
+        name: String,
+        primary: bool,
+    },
+    /// 过期恢复：核对换源输入框中的新链接或 cURL 命令
+    ReplaceSubmitInput,
+    /// 过期恢复核对未通过：另存为新文件重新下载（警告样式，保留原任务已下部分）
+    ReplaceRedownload,
+    /// 过期恢复核对未通过：清除未确认记录，换一个地址重试
+    ReplaceTryAnother,
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：打开系统设置并显示原生悬浮窗
+    OpenDiskAccessSettings {
+        primary: bool,
+    },
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：按原任务重新检查并继续
+    RecheckDiskAccess,
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：重新打开 Solen 并在重开后自动重试一次
+    RelaunchForDiskAccess,
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：改用内置网页登录
+    SwitchToBuiltinLogin {
+        rank: Rank,
+    },
+    /// macOS 完全磁盘访问权限失败页（稿 D3）：「更多 ▾」菜单（收纳改用内置网页登录、打开插件设置与重开入口）
+    DiskAccessMore {
+        plugin: Option<String>,
+        relaunch: bool,
+    },
 }
 
 /// 一个操作画得多重。
@@ -81,6 +125,9 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
     let mut acts = vec![Act::Do(last, Rank::Minor)];
     match more[..] {
         [] => {}
+        [action] if row.task.status == Status::Done && action == Action::OpenSourcePage => {
+            acts.push(Act::More(more));
+        }
         [action] => acts.push(Act::Do(action, Rank::Minor)),
         _ => acts.push(Act::More(more)),
     }
@@ -93,6 +140,76 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
         };
         Act::Do(action, rank)
     }));
+    acts
+}
+
+/// macOS「完全磁盘访问权限」失败页（稿 `D3`）的操作排布：
+/// - 未点过「打开系统设置」：`[放弃任务, (打开插件设置)?, 改用内置网页登录, 打开系统设置(主)]`；
+/// - 点过「打开系统设置」：`[放弃任务, 更多 ▾(改用内置网页登录、打开插件设置、需重开时含重新打开 Solen), 打开系统设置(次), 重新检查并继续(主)]`。
+pub(super) fn disk_access_acts(
+    state: &crate::disk_access::TaskGuideState,
+    plugin: Option<String>,
+) -> Vec<Act> {
+    let mut acts = vec![DISCARD];
+    if state.opened {
+        acts.push(Act::DiskAccessMore {
+            plugin,
+            relaunch: state.needs_relaunch,
+        });
+        acts.push(Act::OpenDiskAccessSettings { primary: false });
+        acts.push(Act::RecheckDiskAccess);
+    } else {
+        if let Some(id) = plugin {
+            acts.push(Act::ViewPlugin { id, settings: true });
+        }
+        acts.push(Act::SwitchToBuiltinLogin {
+            rank: Rank::Secondary,
+        });
+        acts.push(Act::OpenDiskAccessSettings { primary: true });
+    }
+    acts
+}
+
+/// 过期恢复态（稿 R2）的操作排布：
+/// - 存在未确认差异时：`[放弃任务, 换一个地址, 重新下载 · 另存]`；
+/// - 待换源时保留直接「重试」（及有来源页时的系统浏览器「打开来源页」）在操作栏左侧次要/更多槽位，
+///   右侧按实际具备的来源依次展示：① 有 `source_page` 时「从来源页重新取址」为主操作；
+///   ② 有认领插件时展示「交给〈插件名〉重新解析」（与 ① 并列时为次操作，单独存在时为主操作）；
+///   ③ 两者皆无时以提交换源输入框的「核对并继续」为主操作。
+pub(super) fn expired_acts(row: &Row, replaceable_plugin: Option<&str>) -> Vec<Act> {
+    let mut acts = vec![DISCARD];
+    if row.unconfirmed_source.is_some() {
+        acts.push(Act::ReplaceTryAnother);
+        acts.push(Act::ReplaceRedownload);
+        return acts;
+    }
+    let has_source_page = row.task.spec.openable_source_page().is_some();
+    if has_source_page {
+        acts.push(Act::More(vec![Action::Resume, Action::OpenSourcePage]));
+    } else {
+        acts.push(Act::Do(Action::Resume, Rank::Minor));
+    }
+    match (has_source_page, replaceable_plugin) {
+        (true, Some(name)) => {
+            acts.push(Act::ReplaceViaPlugin {
+                name: name.to_owned(),
+                primary: false,
+            });
+            acts.push(Act::ReplaceFromSourcePage { primary: true });
+        }
+        (true, None) => {
+            acts.push(Act::ReplaceFromSourcePage { primary: true });
+        }
+        (false, Some(name)) => {
+            acts.push(Act::ReplaceViaPlugin {
+                name: name.to_owned(),
+                primary: true,
+            });
+        }
+        (false, None) => {
+            acts.push(Act::ReplaceSubmitInput);
+        }
+    }
     acts
 }
 
@@ -142,6 +259,78 @@ mod tests {
         assert_eq!(
             planned(&done, false),
             [Act::Do(Action::Forget, Rank::Primary)]
+        );
+    }
+
+    #[test]
+    fn expired_acts_preserve_retry_and_open_source_page_alongside_replace_entries() {
+        let mut expired = row(
+            Status::Failed(Failure {
+                kind: FailureKind::Status(403),
+                message: "HTTP 状态 403".into(),
+            }),
+            false,
+            Some(10),
+        );
+        // 无来源页、无插件：保留低调「重试」与主操作「核对并继续」
+        assert_eq!(
+            expired_acts(&expired, None),
+            [
+                DISCARD,
+                Act::Do(Action::Resume, Rank::Minor),
+                Act::ReplaceSubmitInput,
+            ]
+        );
+        // 有来源页与认领插件：「更多」收纳「重试 + 系统浏览器打开来源页」，右侧并列插件重解析与来源页重取址
+        expired.task.spec.source_page =
+            Some(hs_m3u8_core::Url::parse("https://portal.example/dl").unwrap());
+        assert_eq!(
+            expired_acts(&expired, Some("示例插件")),
+            [
+                DISCARD,
+                Act::More(vec![Action::Resume, Action::OpenSourcePage]),
+                Act::ReplaceViaPlugin {
+                    name: "示例插件".into(),
+                    primary: false,
+                },
+                Act::ReplaceFromSourcePage { primary: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn disk_access_acts_promote_recheck_after_opening_system_settings() {
+        let initial = crate::disk_access::TaskGuideState::default();
+        assert_eq!(
+            disk_access_acts(&initial, Some("demo".into())),
+            [
+                DISCARD,
+                Act::ViewPlugin {
+                    id: "demo".into(),
+                    settings: true,
+                },
+                Act::SwitchToBuiltinLogin {
+                    rank: Rank::Secondary,
+                },
+                Act::OpenDiskAccessSettings { primary: true },
+            ]
+        );
+        let opened = crate::disk_access::TaskGuideState {
+            opened: true,
+            recheck_denied: Some("系统拒绝访问 Chrome 数据目录".into()),
+            needs_relaunch: true,
+        };
+        assert_eq!(
+            disk_access_acts(&opened, Some("demo".into())),
+            [
+                DISCARD,
+                Act::DiskAccessMore {
+                    plugin: Some("demo".into()),
+                    relaunch: true,
+                },
+                Act::OpenDiskAccessSettings { primary: false },
+                Act::RecheckDiskAccess,
+            ]
         );
     }
 }

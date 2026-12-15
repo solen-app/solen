@@ -371,6 +371,7 @@ fn a_task_is_pasted_chosen_and_downloaded() {
             .unwrap();
         let id = pasted["lines"][0]["id"].as_i64().unwrap();
         assert_eq!(pasted["lines"][1]["error"]["message"], "invalid-input");
+        assert_eq!(pasted["lines"][1]["error"]["data"]["parameters"]["reason"], "unsupported-link");
         let asked = client
             .until(|method, params| method == "task.stage" && params["stage"]["kind"] == "asking")
             .await;
@@ -410,10 +411,15 @@ fn settings_change_together_or_not_at_all() {
     rig.rt.block_on(async {
         let mut client = rig.client().await;
         let before = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(before["language"], "system");
         for wrong in [
+            json!({ "theme": "blood-moon", "language": "zh-TW" }),
+            json!({ "theme": "blood-moon", "language": null }),
+            json!({ "language": "en", "webPages": 9 }),
             json!({ "theme": "blood-moon", "torrentProxy": "socks5://" }),
             json!({ "theme": "blood-moon", "proxy": "不是地址" }),
             json!({ "theme": "blood-moon", "webPages": 9 }),
+            json!({ "theme": "blood-moon", "maxHeight": 0 }),
         ] {
             client.call("settings.set", wrong).await.unwrap_err();
         }
@@ -421,11 +427,129 @@ fn settings_change_together_or_not_at_all() {
             client.call("settings.get", json!({})).await.unwrap(),
             before
         );
-        let right = json!({ "theme": "blood-moon", "webPages": 1 });
+        assert_eq!(before["maxHeight"], Value::Null);
+        let right =
+            json!({ "theme": "blood-moon", "webPages": 1, "language":"zh-Hant", "maxHeight": 720 });
         client.call("settings.set", right).await.unwrap();
+        let saved = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(saved["language"], "zh-Hant");
+        assert_eq!(saved["effectiveLanguage"], "zh-Hant");
+        assert_eq!(saved["maxHeight"], 720);
         // 一起改只报一次
         let changed = |(method, _): &&(String, Value)| method == "settings.changed";
         assert_eq!(client.notices.iter().filter(changed).count(), 1);
+        client
+            .call("settings.set", json!({ "maxHeight": null }))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.call("settings.get", json!({})).await.unwrap()["maxHeight"],
+            Value::Null
+        );
+    });
+}
+
+#[test]
+fn quality_limit_and_audio_only_work_over_ws() {
+    const MASTER: &str = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080\nindex.m3u8?hd\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160\nindex.m3u8?uhd\n";
+    const PLAYLIST: &str =
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    let segment = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
+    )
+    .unwrap();
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let playlist = |text: &'static str| {
+            axum::routing::get(move || async move {
+                ([(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")], text).into_response()
+            })
+        };
+        let router = axum::Router::new()
+            .route("/master.m3u8", playlist(MASTER))
+            .route("/index.m3u8", playlist(PLAYLIST))
+            .route("/seg0.ts", axum::routing::get(async move || segment));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let mut client = rig.client().await;
+        // 设定画质上限 720p 且不开启确认：全部候选高于上限时自动选最低档（1080p）直接完成
+        client
+            .call("settings.set", json!({ "maxHeight": 720 }))
+            .await
+            .unwrap();
+        let auto_pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{address}/master.m3u8") }),
+            )
+            .await
+            .unwrap();
+        let auto_id = auto_pasted["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == auto_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 开启开始前确认：停在 quality 且 selectedVariant 指向最接近上限的最低档（0 = 1080p）
+        client
+            .call("settings.set", json!({ "confirmBeforeStart": true }))
+            .await
+            .unwrap();
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{address}/master.m3u8") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let asked = client
+            .until(|method, params| {
+                method == "task.stage"
+                    && params["id"] == id
+                    && params["stage"]["kind"] == "asking"
+            })
+            .await;
+        assert_eq!(asked["stage"]["offer"]["kind"], "quality");
+        assert_eq!(asked["stage"]["offer"]["hls"]["selectedVariant"], 0);
+
+        // 只要音频禁止搭配本地 HLS 输出
+        assert_eq!(
+            client
+                .call(
+                    "tasks.choose",
+                    json!({ "id": id, "answer": { "kind": "hls", "output": "hls", "audioOnly": true } })
+                )
+                .await,
+            Err("invalid-input".to_owned())
+        );
+        // 省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        client
+            .call(
+                "tasks.choose",
+                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true } }),
+            )
+            .await
+            .unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+        let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(got["task"]["audioOnly"], true);
+        let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
+        assert_eq!(output.extension().and_then(|e| e.to_str()), Some("m4a"));
+        assert!(output.is_file());
     });
 }
 
@@ -506,7 +630,11 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .await
             .unwrap();
         assert_eq!(inspected["id"], "example");
-        assert_eq!(inspected["isolation"]["isolated"], cfg!(unix));
+        assert_eq!(inspected["name_i18n"]["en"], "Example site");
+        assert_eq!(
+            inspected["isolation"]["isolated"],
+            solen_app::plugin::sandbox_support_for_path(&dir).is_supported()
+        );
 
         client
             .call(
@@ -539,7 +667,8 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .call("plugins.options", json!({ "id": "example", "key": "line" }))
             .await
             .unwrap();
-        assert!(!opts["options"].as_array().unwrap().is_empty());
+        assert_eq!(opts["options"][0]["label_i18n"]["zh-Hant"], "主線路");
+        assert_eq!(opts["options"][0]["value"], "main");
 
         client
             .call(
@@ -557,6 +686,9 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             .unwrap();
         let after_disable = client.call("plugins.list", json!({})).await.unwrap();
         assert_eq!(after_disable["plugins"][0]["enabled"], false);
+        let line = &after_disable["plugins"][0]["settings"][0];
+        assert_eq!(line["title_i18n"]["en"], "Download route");
+        assert_eq!(line["value"], "backup");
 
         client
             .call("plugins.uninstall", json!({ "id": "example" }))
@@ -676,6 +808,7 @@ fn plugin_repos_and_indexes_over_ws() {
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_app::plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -712,6 +845,19 @@ fn plugin_repos_and_indexes_over_ws() {
         assert_eq!(added["repo"]["repository"], "third-org/plugins");
         assert_eq!(added["repo"]["builtin"], false);
         assert_eq!(added["index"]["plugins"][0]["id"], "third-one");
+        // 控制协议 v1 向后兼容：`channels.stable` 保持选中兼容版对象，`channelReleases.stable` 为候选数组
+        assert_eq!(
+            added["index"]["plugins"][0]["channels"]["stable"]["version"],
+            "2.0.0"
+        );
+        assert_eq!(
+            added["index"]["plugins"][0]["channels"]["stable"]["compatible"],
+            true
+        );
+        assert_eq!(
+            added["index"]["plugins"][0]["channelReleases"]["stable"][0]["version"],
+            "2.0.0"
+        );
         client
             .until(|method, _| method == "plugin.reposChanged")
             .await;
@@ -928,4 +1074,936 @@ fn stream_offer_exposes_direct_video_and_accepts_selection() {
         let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
         assert_eq!(std::fs::metadata(&output).unwrap().len(), video_len as u64);
     });
+}
+
+#[test]
+fn batches_preview_preferences_and_retry_work_over_ws() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let router = axum::Router::new()
+            .route(
+                "/one.bin",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_LENGTH, "8"),
+                        ],
+                        b"12345678".to_vec(),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/two.bin",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    if headers.get("x-key").and_then(|v| v.to_str().ok()) != Some("ok") {
+                        return axum::http::StatusCode::FORBIDDEN.into_response();
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::CONTENT_LENGTH, "8"),
+                        ],
+                        b"abcdefgh".to_vec(),
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut client = rig.client().await;
+
+        // 1 条有效链接走 single 分支
+        let single = client
+            .call(
+                "batches.paste",
+                json!({ "text": format!("http://{addr}/one.bin") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single["kind"], "single");
+        let first_id = single["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == first_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 2 条及以上有效链接进入批量预览（其中 /one.bin 已在列表中，/two.bin 返回 403 需要处理，再加一条带 query 的新链接）
+        let text = format!(
+            "http://{addr}/one.bin\nhttp://{addr}/one.bin?v=2\nhttp://{addr}/two.bin\n无效行"
+        );
+        let created = client
+            .call(
+                "batches.paste",
+                json!({ "text": text, "title": "协议批次测试" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["kind"], "batch");
+        let batch_id = created["batch"]["id"].as_i64().unwrap();
+        assert_eq!(created["batch"]["phase"], "previewing");
+        assert_eq!(created["batch"]["source"]["kind"], "paste");
+
+        // 等待后台探测收敛
+        let probed_batch = loop {
+            let got = client
+                .call("batches.get", json!({ "id": batch_id }))
+                .await
+                .unwrap();
+            let items = got["batch"]["items"].as_array().unwrap();
+            let all_probed = items
+                .iter()
+                .all(|item| item["probeState"]["state"].as_str().unwrap() != "probing");
+            if all_probed {
+                break got["batch"].clone();
+            }
+            client
+                .until(|method, params| {
+                    method == "batch.changed" && params["batch"]["id"] == batch_id
+                })
+                .await;
+        };
+
+        // 校验 wire 字段名均为 camelCase、枚举取值均为 kebab-case
+        let probed_items = probed_batch["items"].as_array().unwrap();
+        let existing_item = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/one.bin"))
+            .unwrap();
+        assert_eq!(existing_item["mediaKind"], "file");
+        assert_eq!(existing_item["probeState"]["state"], "ready");
+        assert_eq!(existing_item["duplicate"]["kind"], "existing-task");
+        assert_eq!(existing_item["duplicate"]["torrentLocked"], false);
+        assert!(existing_item["duplicate"]["taskId"].as_i64().is_some());
+        assert_eq!(existing_item["meta"]["exactSize"], true);
+        assert_eq!(existing_item["overrides"]["maxHeight"], "inherit");
+
+        let auth_item = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/two.bin"))
+            .unwrap();
+        assert_eq!(auth_item["probeState"]["state"], "needs-attention");
+        assert_eq!(
+            auth_item["probeState"]["attention"]["kind"],
+            "auth-or-challenge"
+        );
+        assert_eq!(auth_item["probeState"]["attention"]["status"], 403);
+
+        let bad_item = probed_items
+            .iter()
+            .find(|i| i["rawText"] == "无效行")
+            .unwrap();
+        assert_eq!(bad_item["probeState"]["state"], "unusable");
+        assert_eq!(bad_item["probeState"]["reason"]["kind"], "invalid-link");
+
+        // 校验单条覆盖的三态 maxHeight 与 camelCase customName 往返
+        let fresh_item_id = probed_items
+            .iter()
+            .find(|i| i["rawText"].as_str().unwrap().ends_with("/one.bin?v=2"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let overridden = client
+            .call(
+                "batches.setItemOverride",
+                json!({
+                    "id": batch_id,
+                    "itemId": fresh_item_id,
+                    "maxHeight": null,
+                    "customName": "自定义名",
+                }),
+            )
+            .await
+            .unwrap();
+        let ov_item = overridden["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == fresh_item_id)
+            .unwrap();
+        assert!(ov_item["overrides"]["maxHeight"].is_null());
+        assert_eq!(ov_item["overrides"]["customName"], "自定义名");
+
+        let reset_ov = client
+            .call(
+                "batches.setItemOverride",
+                json!({
+                    "id": batch_id,
+                    "itemId": fresh_item_id,
+                    "maxHeight": "inherit",
+                    "customName": null,
+                }),
+            )
+            .await
+            .unwrap();
+        let reset_item = reset_ov["batch"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == fresh_item_id)
+            .unwrap();
+        assert_eq!(reset_item["overrides"]["maxHeight"], "inherit");
+        assert!(reset_item["overrides"]["customName"].is_null());
+
+        // 中 3 回归：查询不存在的批次应返回标准错误码 4 ("not-found") 且 parameters 携带 batch 编号
+        let req_id = client.send("batches.get", json!({ "id": 999_999 })).await;
+        let missing_resp = loop {
+            let msg = client.receive().await.unwrap();
+            if msg["id"] == req_id {
+                break msg;
+            }
+        };
+        assert_eq!(missing_resp["error"]["code"], 4);
+        assert_eq!(missing_resp["error"]["message"], "not-found");
+        assert_eq!(
+            missing_resp["error"]["data"]["parameters"]["batch"],
+            999_999
+        );
+
+        // 高 4 回归：在 settings.folder 保持默认未改写时，
+        // 1) 省略 folder 调用 batches.paste 应记录 autoCategorize = true（即使此刻全局 categorize = false 亦不静态清零）；
+        // 2) 开启全局 categorize = true 后显式传入自定义 folder 调用 batches.paste，应记录 autoCategorize = false。
+        client
+            .call("settings.set", json!({ "categorize": false }))
+            .await
+            .unwrap();
+        let default_dir_batch = client
+            .call(
+                "batches.paste",
+                json!({
+                    "text": format!("http://{addr}/one.bin\nhttp://{addr}/two.bin"),
+                    "title": "默认目录批次",
+                }),
+            )
+            .await
+            .unwrap();
+        let def_bid = default_dir_batch["batch"]["id"].as_i64().unwrap();
+        assert_eq!(
+            default_dir_batch["batch"]["preferences"]["autoCategorize"],
+            true
+        );
+        client
+            .call("batches.act", json!({ "id": def_bid, "action": "discard" }))
+            .await
+            .unwrap();
+
+        client
+            .call("settings.set", json!({ "categorize": true }))
+            .await
+            .unwrap();
+        let custom_dir = rig.dir.join("explicit-custom-out");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let explicit_dir_batch = client
+            .call(
+                "batches.paste",
+                json!({
+                    "text": format!("http://{addr}/one.bin\nhttp://{addr}/two.bin"),
+                    "title": "显式目录批次",
+                    "folder": custom_dir,
+                }),
+            )
+            .await
+            .unwrap();
+        let exp_bid = explicit_dir_batch["batch"]["id"].as_i64().unwrap();
+        assert_eq!(
+            explicit_dir_batch["batch"]["preferences"]["autoCategorize"],
+            false
+        );
+        client
+            .call("batches.act", json!({ "id": exp_bid, "action": "discard" }))
+            .await
+            .unwrap();
+        client
+            .call("settings.set", json!({ "categorize": false }))
+            .await
+            .unwrap();
+
+        let updated = client
+            .call(
+                "batches.setPreferences",
+                json!({
+                    "id": batch_id,
+                    "namingTemplate": "{序号} {标题}",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["batch"]["preferences"]["namingTemplate"],
+            "{序号} {标题}"
+        );
+
+        let started = client
+            .call("batches.start", json!({ "id": batch_id }))
+            .await
+            .unwrap();
+        assert_eq!(started["batch"]["phase"], "active");
+
+        // 等待新文件完成、two.bin 因 403 失败
+        loop {
+            let listed = client.call("tasks.list", json!({})).await.unwrap();
+            let batch_tasks: Vec<&Value> = listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["batchId"] == batch_id)
+                .collect();
+            let done = batch_tasks
+                .iter()
+                .filter(|t| t["status"]["kind"] == "done")
+                .count();
+            let failed = batch_tasks
+                .iter()
+                .filter(|t| t["status"]["kind"] == "failed")
+                .count();
+            if done == 1 && failed == 1 {
+                break;
+            }
+            let _ = client.receive().await.unwrap();
+        }
+
+        // 批量粘贴同源 cURL 修复 403 项
+        let fixed = client
+            .call(
+                "batches.act",
+                json!({
+                    "id": batch_id,
+                    "action": "apply-curl",
+                    "curl": format!("curl 'http://{addr}/two.bin' -H 'X-Key: ok'")
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixed["count"], 1);
+
+        loop {
+            let listed = client.call("tasks.list", json!({})).await.unwrap();
+            let all_done = listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["batchId"] == batch_id)
+                .all(|t| t["status"]["kind"] == "done");
+            if all_done {
+                break;
+            }
+            let _ = client.receive().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn protocol_v2_accounts_and_account_required_confidentiality_over_ws() {
+    let dir =
+        std::env::temp_dir().join(format!("solen-control-v2-accounts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("downloads")).unwrap();
+
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dist = workspace.join("third_party/runtime/dist");
+    let env_text = std::fs::read_to_string(dist.join("bundle.env")).unwrap();
+    let get = |key: &str| {
+        env_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap()
+            .to_owned()
+    };
+    let qjs = get("QUICKJS_FILE");
+    let bundle = solen_app::plugin::Bundle {
+        python: solen_app::plugin::Bundled {
+            id: get("PYTHON_ID"),
+            bytes: std::fs::read(dist.join("python.tar.zst")).unwrap().into(),
+            executable: get("PYTHON_EXECUTABLE"),
+        },
+        quickjs: solen_app::plugin::Bundled {
+            id: get("QUICKJS_ID"),
+            bytes: std::fs::read(dist.join(&qjs)).unwrap().into(),
+            executable: qjs,
+        },
+    };
+
+    let rt = Runtime::new().unwrap();
+    let media_addr = rt.block_on(async {
+        let router = axum::Router::new().route(
+            "/a.mp4",
+            axum::routing::get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "video/mp4")],
+                    b"ctrl-v2-mp4-data".to_vec(),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        addr
+    });
+
+    let pdir = dir.join("v2-plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(
+        pdir.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2,
+            "min_solen_version": "0.7.0",
+            "id": "ctrl-v2",
+            "name": "控制协议二版样例",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve", "login", "logout", "browse"],
+            "runtimes": ["python"],
+            "claims": [{ "hosts": ["ctrlv2.test"] }],
+            "ui": {
+                "version": 1,
+                "entries": [{
+                    "key": "releases",
+                    "op": "browse",
+                    "label": "浏览资源",
+                    "label_i18n": { "en": "Browse assets" }
+                }]
+            },
+            "session": { "mode": "multiplex", "scope": "account" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("main.py"),
+        format!(
+            r#"from pathlib import Path
+from solen_plugin import Plugin, fail
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("resolve")
+def on_resolve(_ctx, req):
+    acc = req.get("account_id")
+    if not acc:
+        fail("account_required", "请先登录账号", reason="missing")
+    return {{"media": {{"id": "m1", "title": f"Item-{{acc}}", "formats": [
+        {{"id": "f1", "url": "http://{media_addr}/a.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
+    ]}}}}
+
+@plugin.on("login")
+def on_login(_ctx, req):
+    ev = req.get("event")
+    if ev == "open":
+        return {{"view": {{
+            "rev": 1,
+            "title": "扫码或填码",
+            "blocks": [
+                {{"type": "qr", "payload": "https://auth.ctrlv2.test/qr/SECRET_QR_PAYLOAD_DO_NOT_BROADCAST", "expires_in": 60, "poll_ms": 5000}},
+                {{"type": "form", "fields": [
+                    {{"key": "uid", "type": "text", "label": "账号编号", "value": "", "required": True}},
+                    {{"key": "pw", "type": "password", "label": "口令", "required": True}},
+                ]}}
+            ],
+            "actions": [{{"id": "go", "label": "登录", "send": ["uid", "pw"]}}]
+        }}}}
+    if ev == "poll":
+        return {{"pending": True}}
+    if ev == "submit":
+        vals = req.get("values") or {{}}
+        uid = str(vals.get("uid") or "u1")
+        return {{"account": {{"id": uid, "name": f"User {{uid}}", "handle": f"@{{uid}}", "detail": "Pro"}}}}
+    return {{"cancelled": True}}
+
+@plugin.on("logout")
+def on_logout(_ctx, _req):
+    return {{}}
+
+@plugin.on("browse")
+def on_browse(_ctx, _req):
+    return {{"cancelled": True}}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        ),
+    )
+    .unwrap();
+
+    let (service, _events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        solen_app::TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        solen_app::PluginConfig {
+            update_every: None,
+            ..solen_app::PluginConfig::official(dir.join("plugins"), Some(bundle))
+        },
+    )
+    .unwrap();
+    service.set_proxy(&hs_m3u8_core::Proxy::Direct).unwrap();
+    let token = new_token().unwrap();
+    let options = Options {
+        port: 0,
+        token: token.clone(),
+        folder: dir.join("downloads"),
+        file: dir.join("control.json"),
+    };
+    let server =
+        Server::start(solen_app::Handle::clone(&service), Arc::new(Busy), options).unwrap();
+
+    rt.block_on(async {
+        let mut client = Client::connect(&format!("ws://127.0.0.1:{}/v1", server.port())).await;
+        client
+            .call("auth", json!({ "token": token }))
+            .await
+            .unwrap();
+
+        client
+            .call(
+                "plugins.install",
+                json!({
+                    "id": "ctrl-v2",
+                    "from": { "kind": "local", "dir": pdir },
+                }),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let listed = client.call("plugins.list", json!({})).await.unwrap();
+                if !listed["plugins"].as_array().unwrap().is_empty() {
+                    let st = &listed["plugins"][0]["state"];
+                    if st["kind"] == "ready" {
+                        assert_eq!(listed["plugins"][0]["protocol"], 2);
+                        assert_eq!(listed["plugins"][0]["uiEntries"][0]["key"], "releases");
+                        assert_eq!(listed["plugins"][0]["uiEntries"][0]["requires_account"], false);
+                        assert_eq!(listed["plugins"][0]["accounts"], json!([]));
+                        break;
+                    }
+                    assert!(
+                        st["kind"] == "installing" || st["kind"] == "updating",
+                        "插件安装失败：{listed}"
+                    );
+                }
+                client
+                    .until(|method, params| method == "plugin.changed" && params["id"] == "ctrl-v2")
+                    .await;
+            }
+        })
+        .await
+        .expect("等待插件安装超时");
+
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": "https://ctrlv2.test/item/1" }),
+            )
+            .await
+            .unwrap();
+        let tid = pasted["lines"][0]["id"].as_i64().unwrap();
+        let asked = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.until(|method, params| {
+                method == "task.stage"
+                    && params["id"] == tid
+                    && params["stage"]["kind"] == "asking"
+            }),
+        )
+        .await
+        .expect("等待 account-required stage 超时");
+        assert_eq!(asked["stage"]["offer"]["kind"], "account-required");
+        assert_eq!(asked["stage"]["offer"]["plugin"], "ctrl-v2");
+        assert_eq!(asked["stage"]["offer"]["reason"], "missing");
+
+        // 控制协议严禁接受鉴权提交（tasks.choose 必须拒绝）
+        assert!(
+            client
+                .call(
+                    "tasks.choose",
+                    json!({ "id": tid, "answer": { "kind": "account-required", "password": "secret" } }),
+                )
+                .await
+                .is_err()
+        );
+
+        // 宿主内部跑两次 login 登录 u1 与 u2，检查首个账号登录后任务自动继续完成，且控制协议通知绝不泄露二维码载荷与口令
+        for uid in ["u1", "u2"] {
+            let mut rx = service.open_plugin_login("ctrl-v2", true).unwrap();
+            let flow_id = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match &rx.borrow().phase {
+                        solen_app::PluginFlowPhase::Showing { view, .. } => {
+                            assert_eq!(view.rev, 1);
+                            break rx.borrow().flow_id.clone();
+                        }
+                        solen_app::PluginFlowPhase::Failed { message, .. } => {
+                            panic!("打开登录失败：{message}");
+                        }
+                        _ => {}
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("等待 open_plugin_login 首屏超时");
+            let mut values = std::collections::BTreeMap::new();
+            values.insert("uid".to_owned(), serde_json::json!(uid));
+            values.insert(
+                "pw".to_owned(),
+                serde_json::json!("SECRET_PW_DO_NOT_BROADCAST"),
+            );
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                service.submit_plugin_login("ctrl-v2", &flow_id, "go", values),
+            )
+            .await
+            .expect("等待 submit_plugin_login 超时")
+            .unwrap()
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if matches!(
+                        rx.borrow().phase,
+                        solen_app::PluginFlowPhase::LoginDone { .. }
+                    ) {
+                        break;
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("等待 LoginDone 超时");
+        }
+
+        let listed = client.call("plugins.list", json!({})).await.unwrap();
+        let accounts = listed["plugins"][0]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+
+        // 等待 u1 登录后自动唤醒的 tid 下载完成
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.until(|method, params| {
+                method == "task.ended" && params["id"] == tid && params["status"]["kind"] == "done"
+            }),
+        )
+        .await
+        .expect("等待 tid 自动恢复下载完成超时");
+        let serialized_notices = serde_json::to_string(&client.notices).unwrap();
+        assert!(!serialized_notices.contains("SECRET_QR_PAYLOAD_DO_NOT_BROADCAST"));
+        assert!(!serialized_notices.contains("SECRET_PW_DO_NOT_BROADCAST"));
+        assert!(!serde_json::to_string(&listed).unwrap().contains("SECRET_"));
+
+        client
+            .call(
+                "plugins.setDefaultAccount",
+                json!({ "id": "ctrl-v2", "accountId": "u1" }),
+            )
+            .await
+            .unwrap();
+        let after_def = client.call("plugins.list", json!({})).await.unwrap();
+        let u1 = after_def["plugins"][0]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["accountId"] == "u1")
+            .unwrap();
+        assert_eq!(u1["isDefault"], true);
+
+        client
+            .call(
+                "plugins.logout",
+                json!({ "id": "ctrl-v2", "accountId": "u1" }),
+            )
+            .await
+            .unwrap();
+        let after_logout = client.call("plugins.list", json!({})).await.unwrap();
+        let remaining = after_logout["plugins"][0]["accounts"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["accountId"], "u2");
+        assert_eq!(remaining[0]["isDefault"], true);
+    });
+
+    drop(server);
+    service.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_monitor_setting_and_expired_source_replacement_rpcs_work_end_to_end() {
+    let rig = Rig::new();
+    let payload: Vec<u8> = (0..128 * 1024u32)
+        .map(|i| (i.wrapping_mul(1_103_515_245) >> 16) as u8)
+        .collect();
+    let bigger: Vec<u8> = (0..160 * 1024u32)
+        .map(|i| (i.wrapping_mul(1_103_515_245) >> 16) as u8)
+        .collect();
+
+    rig.rt.block_on(async {
+        let mut client = rig.client().await;
+
+        // 1. clipboardMonitor 默认 false，可通过 settings.set 持久化读写
+        let initial_settings = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(initial_settings["clipboardMonitor"], false);
+        client
+            .call("settings.set", json!({ "clipboardMonitor": true }))
+            .await
+            .unwrap();
+        let updated_settings = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(updated_settings["clipboardMonitor"], true);
+        client
+            .call("settings.set", json!({ "clipboardMonitor": false }))
+            .await
+            .unwrap();
+        let reset_settings = client.call("settings.get", json!({})).await.unwrap();
+        assert_eq!(reset_settings["clipboardMonitor"], false);
+
+        // 2. 启动带 Range 支持的测试 HTTP 服务：/old.bin 在发完前 72 KiB 后对后续分段请求返回 403 模拟中途签名过期
+        let p_old = Arc::new(payload.clone());
+        let p_fresh = Arc::new(payload.clone());
+        let p_big = Arc::new(bigger.clone());
+
+        let range_reply = |headers: axum::http::HeaderMap, data: &[u8], cap: Option<usize>| {
+            let total = data.len();
+            if let Some(r) = headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("bytes="))
+                && let Some((s, e)) = r.split_once('-')
+                && let Ok(start) = s.trim().parse::<usize>()
+                && start < total
+            {
+                if let Some(cutoff) = cap
+                    && start >= cutoff
+                {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                let max_end = cap.map_or(total - 1, |c| c.min(total) - 1);
+                let end = if e.trim().is_empty() {
+                    max_end
+                } else {
+                    e.trim().parse::<usize>().unwrap_or(max_end).min(max_end)
+                };
+                let slice = data[start..=end].to_vec();
+                return (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                        (header::ACCEPT_RANGES, "bytes".to_owned()),
+                        (
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        ),
+                        (header::CONTENT_LENGTH, slice.len().to_string()),
+                    ],
+                    slice,
+                )
+                    .into_response();
+            }
+            (
+                axum::http::StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::ACCEPT_RANGES, "bytes".to_owned()),
+                    (header::CONTENT_LENGTH, total.to_string()),
+                ],
+                data.to_vec(),
+            )
+                .into_response()
+        };
+
+        let router = axum::Router::new()
+            .route(
+                "/old.bin",
+                axum::routing::any(
+                    move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                        let data = p_old.clone();
+                        async move {
+                            if method == axum::http::Method::HEAD {
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    [
+                                        (
+                                            header::CONTENT_TYPE,
+                                            "application/octet-stream".to_owned(),
+                                        ),
+                                        (header::ACCEPT_RANGES, "bytes".to_owned()),
+                                        (header::CONTENT_LENGTH, data.len().to_string()),
+                                    ],
+                                    Vec::<u8>::new(),
+                                )
+                                    .into_response();
+                            }
+                            range_reply(headers, &data, Some(72 * 1024))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/big.bin",
+                axum::routing::any(move |headers: axum::http::HeaderMap| {
+                    let d = p_big.clone();
+                    async move { range_reply(headers, &d, None) }
+                }),
+            )
+            .route(
+                "/fresh.bin",
+                axum::routing::any(move |headers: axum::http::HeaderMap| {
+                    let d = p_fresh.clone();
+                    async move { range_reply(headers, &d, None) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let pasted = client
+            .call(
+                "tasks.paste",
+                json!({ "text": format!("http://{addr}/old.bin") }),
+            )
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "failed"
+            })
+            .await;
+
+        let got_expired = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert_eq!(got_expired["task"]["expired"], true);
+
+        // 3. 提交异大小新地址 → unconfirmed + dismissUnconfirmed + redownloadUnconfirmed
+        let unconfirmed_res = client
+            .call(
+                "tasks.replaceSource",
+                json!({
+                    "id": id,
+                    "source": { "kind": "paste", "text": format!("http://{addr}/big.bin") }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unconfirmed_res["outcome"], "unconfirmed");
+        assert_eq!(
+            unconfirmed_res["unconfirmedSource"]["reasons"][0]["code"],
+            "size-changed"
+        );
+        assert_eq!(
+            unconfirmed_res["unconfirmedSource"]["suggestedSaveAs"],
+            "old 2.bin"
+        );
+
+        let snap_with_unconfirmed = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert!(snap_with_unconfirmed["task"]["unconfirmedSource"].is_object());
+
+        client
+            .call("tasks.dismissUnconfirmed", json!({ "id": id }))
+            .await
+            .unwrap();
+        let snap_dismissed = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        assert!(snap_dismissed["task"]["unconfirmedSource"].is_null());
+
+        // 再次提交异大小并调用 redownloadUnconfirmed 另存重下
+        client
+            .call(
+                "tasks.replaceSource",
+                json!({
+                    "id": id,
+                    "source": { "kind": "paste", "text": format!("http://{addr}/big.bin") }
+                }),
+            )
+            .await
+            .unwrap();
+        let redown = client
+            .call("tasks.redownloadUnconfirmed", json!({ "id": id }))
+            .await
+            .unwrap();
+        let new_id = redown["id"].as_i64().unwrap();
+        assert_ne!(new_id, id);
+        client
+            .until(|method, params| {
+                method == "task.ended"
+                    && params["id"] == new_id
+                    && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        // 4. 原任务换上一致的新签名地址 → resumed + task.sourceReplaced + 续传完成
+        let resumed_res = client
+            .call(
+                "tasks.replaceSource",
+                json!({
+                    "id": id,
+                    "source": { "kind": "paste", "text": format!("http://{addr}/fresh.bin") }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed_res["outcome"], "resumed");
+        client
+            .until(|method, params| {
+                method == "task.ended" && params["id"] == id && params["status"]["kind"] == "done"
+            })
+            .await;
+
+        let got_done = client.call("tasks.get", json!({ "id": id })).await.unwrap();
+        let final_path = PathBuf::from(got_done["task"]["outputs"][0].as_str().unwrap());
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    });
+}
+
+#[test]
+fn diagnostics_export_via_control_protocol_writes_redacted_zip() {
+    let rig = Rig::new();
+    rig.service.record_diagnostic_log(
+        "control-test",
+        "Authorization: Bearer CTRL_CANARY_BEARER_99",
+    );
+    let out_zip = rig.dir.join("exported-diag.zip");
+
+    let result = rig.rt.block_on(async {
+        let mut client = rig.client().await;
+        client
+            .call(
+                "diagnostics.export",
+                json!({ "path": out_zip.to_string_lossy() }),
+            )
+            .await
+            .unwrap()
+    });
+
+    assert_eq!(result["path"], out_zip.to_string_lossy().as_ref());
+    assert!(result["bytes"].as_u64().unwrap() > 0);
+    assert!(out_zip.is_file());
+
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out_zip).unwrap()).unwrap();
+    let mut found_app_log = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+        assert!(
+            !content.contains("CTRL_CANARY_BEARER_99"),
+            "entry {name} leaked bearer canary"
+        );
+        if name == "logs/app.log" {
+            found_app_log = true;
+            assert!(content.contains("<redacted>"), "{content}");
+        }
+    }
+    assert!(found_app_log);
 }

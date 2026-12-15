@@ -119,6 +119,7 @@ fn service_with_plugins(
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -280,6 +281,66 @@ fn example_plugin_end_to_end_resolve_download_ask_and_redirect() {
         }
         other => panic!("file:// 重定向应以 Plugin 失败：{other:?}"),
     }
+
+    // 6. 批量预览后台探测处理 PluginResolved::Redirect：
+    //    - 跨站跳转剥离原 cURL 的 Cookie 与 Authorization，并携带插件附加 X-Token 探测成功；
+    //    - 自重定向环不重入插件认领，不会无界递归占死探测信号量；
+    //    - 非法 file:// 重定向直接判为 Unusable 且不可勾选。
+    let batch_redirect_input = [
+        format!(
+            "curl 'https://example.test/jump/b1?to={base}/protected.mp4&header=X-Token:pass123' \
+             -H 'Cookie: sid=secret' -H 'Authorization: Bearer secret-tok'"
+        ),
+        "https://example.test/jump/b2?to=https://example.test/jump/b2".to_owned(),
+        "https://example.test/jump/b3?to=file:///etc/passwd".to_owned(),
+    ]
+    .join("\n");
+    let solen_app::SubmitOutcome::Batch(redir_batch) = rt
+        .block_on(service.submit_text(
+            &batch_redirect_input,
+            Some("插件重定向预览".to_owned()),
+            solen_app::BatchSource::Paste,
+            &out_dir,
+            true,
+            100,
+        ))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("3 条链接应进入批量预览");
+    };
+    let probed_redir = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let b = service.batch(redir_batch.id).unwrap();
+            if b.items
+                .iter()
+                .all(|i| !matches!(i.probe_state, solen_app::BatchProbeState::Probing))
+            {
+                return b;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    });
+    assert_eq!(
+        probed_redir.items[0].probe_state,
+        solen_app::BatchProbeState::Ready,
+        "跨源重定向剥离 Cookie/Authorization 后 /protected.mp4 探测应就绪"
+    );
+    assert_eq!(
+        probed_redir.items[0].media_kind,
+        solen_app::BatchMediaKind::File
+    );
+    assert!(matches!(
+        probed_redir.items[2].probe_state,
+        solen_app::BatchProbeState::Unusable { .. }
+    ));
+    assert!(!probed_redir.items[2].can_check());
+    let _ = rt
+        .block_on(service.discard_batch(redir_batch.id))
+        .unwrap()
+        .unwrap();
 }
 
 fn write_simple_plugin(parent: &Path, id: &str, host: &str, media_url: &str) -> PathBuf {
@@ -849,6 +910,7 @@ if __name__ == "__main__":
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1147,6 +1209,8 @@ if __name__ == "__main__":
     );
 
     // 卸载 repo-vid 并立即原地重装同一编号：后台删目录不会误删紧随其后的新装版本，旧 data/state.db 已被清理
+    *index_doc.lock().unwrap() = build_index("2.1.0", "/pkg/v21.zip", v21_bytes.len(), &v21_sha);
+    rt.block_on(service.plugin_index(true)).unwrap().unwrap();
     let data_file = dir.join("plugins/installed/repo-vid/data/state.db");
     assert!(data_file.is_file());
     service.uninstall_plugin("repo-vid").unwrap();
@@ -1564,6 +1628,7 @@ if __name__ == "__main__":
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1621,6 +1686,7 @@ if __name__ == "__main__":
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1810,6 +1876,7 @@ fn legacy_05x_database_and_components_migrate_and_recover_offline_tasks() {
             },
             legacy: Some(clean_dir.join("components")),
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -1912,7 +1979,7 @@ def on_options(_ctx, _req):
 def resolve(ctx, _req):
     if ctx.settings.get("browser") != "chrome:/Users/u/Profile 1":
         fail("other", f"browser 设置未迁移成功：{{ctx.settings!r}}")
-    return {{"media": {{"id": "leg1", "title": "LegacyPaused", "formats": [
+    return {{"media": {{"source": "LegacyExt", "id": "leg1", "title": "LegacyPaused", "formats": [
         {{"id": "mp4", "url": "{base}/v.mp4", "protocol": "http", "ext": "mp4", "video": "avc1", "audio": "mp4a"}}
     ]}}}}
 if __name__ == "__main__":
@@ -1994,6 +2061,7 @@ if __name__ == "__main__":
             },
             legacy: Some(comp_dir.clone()),
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -2171,6 +2239,7 @@ fn plugin_page_queries_match_urls_enable_overlaps_data_dir_and_readme() {
             },
             legacy: None,
             update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
         },
     )
     .unwrap();
@@ -2972,6 +3041,7 @@ if __name__ == "__main__":
                 "name": "Shared Off",
                 "ops": ["resolve"],
                 "runtimes": ["python"],
+                "permissions": ["any-host"],
                 "default_channel": "stable",
                 "claims": [{ "hosts": ["shared-off.test"] }],
                 "channels": {
@@ -3000,6 +3070,7 @@ if __name__ == "__main__":
                 "name": "Shared OrgA",
                 "ops": ["resolve"],
                 "runtimes": ["python"],
+                "permissions": ["any-host"],
                 "default_channel": "stable",
                 "claims": [{ "hosts": ["shared-a.test"] }],
                 "channels": {
@@ -3039,6 +3110,7 @@ if __name__ == "__main__":
                 },
                 legacy: None,
                 update_every: None,
+                host_compat: solen_plugin::HostCompat::current(),
             },
         )
         .unwrap();
@@ -3183,7 +3255,7 @@ if __name__ == "__main__":
     // 6. 默认仓库不可移除；重开 Service 后第三方仓库列表持久化；移除第三方仓库不影响已装插件运行
     assert!(matches!(
         service.remove_plugin_repo("solen-app/plugins"),
-        Err(Error::InvalidInput(_))
+        Err(Error::Repository(solen_app::RepositoryError::Builtin))
     ));
     service.close().unwrap();
     drop(events);
@@ -3214,5 +3286,1268 @@ if __name__ == "__main__":
         std::fs::read(out_dir.join("OrgA11.mp4")).unwrap(),
         media_bytes
     );
+    service.close().unwrap();
+}
+
+/// 0.7.0 第 4 批验收：
+/// - `index-v2.json` 同渠道共存 0.7.0 与 0.7.1 两个包：0.7.0 宿主只选前者，不提示升到 0.7.1，0.7.1 宿主可选后者；
+/// - 最低版本满足但界面版本不兼容、索引与包内清单冲突、手动安装（本地/GitHub）不兼容、回退到不兼容上一版
+///   均在装依赖和启动插件之前拒绝，且保留当前已安装可用版本；
+/// - `index-v2.json` 404 时平滑回退 `index.json`，500/损坏时不静默降级。
+#[test]
+fn plugin_version_compat_selection_mismatch_manual_and_rollback_preserve_working_version() {
+    use solen_app::Error;
+    use solen_plugin::{
+        HostCompat, IncompatReason, InstallError, Permission, RuntimeKind, SolenVersion,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    let dir = test_dir("compat-selection");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let media_bytes = b"COMPAT-VIDEO-STREAM".to_vec();
+    let media_server_bytes = media_bytes.clone();
+
+    let (media_base, _media_task) = rt.block_on(async move {
+        let app = axum::Router::new().route(
+            "/video.mp4",
+            axum::routing::get(move || {
+                let bytes = media_server_bytes.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "video/mp4")], bytes) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), task)
+    });
+
+    let make_script = |title: &str, version: &str| -> String {
+        format!(
+            r#"from solen_plugin import Plugin
+plugin = Plugin("compat-demo", {version:?})
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    ctx.stage("resolving")
+    return {{
+        "media": {{
+            "id": "v1",
+            "title": {title:?},
+            "formats": [{{
+                "id": "mp4",
+                "url": "{media_base}/video.mp4",
+                "protocol": "http",
+                "ext": "mp4",
+                "video": "avc1",
+                "audio": "mp4a",
+            }}],
+        }}
+    }}
+
+if __name__ == "__main__":
+    plugin.run()
+"#
+        )
+    };
+
+    // 1. 构造 3 个发布包：
+    //    - 1.0.0：旧协议 1（无 min_solen_version、无 _i18n，0.6.x 兼容）
+    //    - 1.1.0：协议 1 + 三语清单 + min_solen_version = 0.7.0
+    //    - 2.0.0：协议 1 + 三语清单 + min_solen_version = 0.7.1 + 新增 any-host 权限
+    //    - 1.2.0-conflict：索引宣称无权限，但包内清单声明了 any-host（索引与包冲突）
+    let manifest_100 = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "name": "兼容演示",
+        "version": "1.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["legacy-compat.test"] }]
+    })
+    .to_string();
+    let (zip_100, sha_100) = make_zip(
+        &dir.join("pkg-100.zip"),
+        &[
+            ("plugin.json", manifest_100.as_bytes()),
+            ("main.py", make_script("Compat100", "1.0.0").as_bytes()),
+        ],
+    );
+
+    let manifest_110 = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.0",
+        "name": "兼容演示三语",
+        "name_i18n": { "en": "Compat Demo i18n", "zh-Hant": "相容展示三語" },
+        "version": "1.1.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "claims": [{ "hosts": ["compat070.test"] }]
+    })
+    .to_string();
+    let (zip_110, sha_110) = make_zip(
+        &dir.join("pkg-110.zip"),
+        &[
+            ("plugin.json", manifest_110.as_bytes()),
+            ("main.py", make_script("Compat110", "1.1.0").as_bytes()),
+        ],
+    );
+
+    let manifest_200 = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.1",
+        "name": "兼容演示071",
+        "name_i18n": { "en": "Compat Demo 071" },
+        "version": "2.0.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "permissions": ["any-host"],
+        "claims": [{ "any_host": true, "pattern": "^https://compat071\\.test/" }]
+    })
+    .to_string();
+    let (zip_200, sha_200) = make_zip(
+        &dir.join("pkg-200.zip"),
+        &[
+            ("plugin.json", manifest_200.as_bytes()),
+            ("main.py", make_script("Compat200", "2.0.0").as_bytes()),
+        ],
+    );
+
+    let manifest_conflict = serde_json::json!({
+        "protocol": 1,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.0",
+        "name": "冲突包",
+        "version": "1.2.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "permissions": ["any-host"],
+        "claims": [{ "hosts": ["compat070.test"] }]
+    })
+    .to_string();
+    let (zip_conflict, sha_conflict) = make_zip(
+        &dir.join("pkg-conflict.zip"),
+        &[
+            ("plugin.json", manifest_conflict.as_bytes()),
+            ("main.py", make_script("Conflict", "1.2.0").as_bytes()),
+        ],
+    );
+
+    // GitHub 不兼容源码包（协议 2，要求 ui.version = 2，min_solen_version = 0.7.0）
+    let gh_commit = "a".repeat(40);
+    let manifest_gh_ui = serde_json::json!({
+        "protocol": 2,
+        "id": "compat-demo",
+        "min_solen_version": "0.7.0",
+        "name": "界面不兼容",
+        "version": "1.3.0",
+        "entry": "main.py",
+        "ops": ["resolve"],
+        "runtimes": ["python"],
+        "ui": { "version": 2, "entries": [] }
+    })
+    .to_string();
+    let (gh_zip, _gh_sha) = make_zip(
+        &dir.join("gh-ui-incompat.zip"),
+        &[
+            ("repo-top/plugin.json", manifest_gh_ui.as_bytes()),
+            ("repo-top/main.py", b"raise SystemExit('must not run')\n"),
+        ],
+    );
+
+    // 本地目录：不兼容界面版本（含哨兵脚本，验证绝不启动）
+    let sentinel = dir.join("must-not-run.sentinel");
+    let sentinel_script = format!(
+        "from pathlib import Path\nPath({:?}).write_text('ran')\n",
+        sentinel.to_string_lossy()
+    );
+    let local_ui_incompat = dir.join("local-ui-incompat");
+    std::fs::create_dir_all(&local_ui_incompat).unwrap();
+    std::fs::write(local_ui_incompat.join("plugin.json"), &manifest_gh_ui).unwrap();
+    std::fs::write(local_ui_incompat.join("main.py"), &sentinel_script).unwrap();
+
+    // 动态可控的索引服务端
+    #[derive(Clone)]
+    struct IndexResp {
+        v2_status: axum::http::StatusCode,
+        v2_body: String,
+        v1_body: String,
+    }
+    let state = Arc::new(Mutex::new(IndexResp {
+        v2_status: axum::http::StatusCode::OK,
+        v2_body: String::new(),
+        v1_body: String::new(),
+    }));
+
+    let (base, _server_task) = {
+        let state = state.clone();
+        let z100 = zip_100.clone();
+        let z110 = zip_110.clone();
+        let z200 = zip_200.clone();
+        let zconf = zip_conflict.clone();
+        let zgh = gh_zip.clone();
+        let gh_sha_path = format!("/owner/repo/zip/{gh_commit}");
+        let gh_commit_json = serde_json::json!({ "sha": gh_commit }).to_string();
+        rt.block_on(async move {
+            let s_v2 = state.clone();
+            let s_v1 = state.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/index-v2.json",
+                    axum::routing::get(move || {
+                        let resp = s_v2.lock().unwrap().clone();
+                        async move { (resp.v2_status, resp.v2_body) }
+                    }),
+                )
+                .route(
+                    "/index.json",
+                    axum::routing::get(move || {
+                        let body = s_v1.lock().unwrap().v1_body.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    "/pkg/100.zip",
+                    axum::routing::get(move || {
+                        let b = z100.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/pkg/110.zip",
+                    axum::routing::get(move || {
+                        let b = z110.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/pkg/200.zip",
+                    axum::routing::get(move || {
+                        let b = z200.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/pkg/conflict.zip",
+                    axum::routing::get(move || {
+                        let b = zconf.clone();
+                        async move { b }
+                    }),
+                )
+                .route(
+                    "/repos/owner/repo/commits/v1.3.0",
+                    axum::routing::get(move || {
+                        let body = gh_commit_json.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    &gh_sha_path,
+                    axum::routing::get(move || {
+                        let b = zgh.clone();
+                        async move { b }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), task)
+        })
+    };
+
+    // 写入 v1（仅含 0.6.x 兼容包 1.0.0）与 v2（同渠道含 2.0.0[0.7.1]、1.1.0[0.7.0]、1.0.0[0.6.x] 与仅界面不兼容插件）
+    let v1_index = serde_json::json!({
+        "version": 1,
+        "repository": "solen-app/plugins",
+        "generated_at": 100,
+        "plugins": [{
+            "id": "compat-demo",
+            "name": "兼容演示",
+            "ops": ["resolve"],
+            "runtimes": ["python"],
+            "default_channel": "stable",
+            "claims": [{ "hosts": ["legacy-compat.test"] }],
+            "channels": {
+                "stable": {
+                    "version": "1.0.0",
+                    "commit": "1".repeat(40),
+                    "url": format!("{base}/pkg/100.zip"),
+                    "size": zip_100.len(),
+                    "sha256": sha_100,
+                    "updated_at": 100
+                }
+            }
+        }]
+    })
+    .to_string();
+
+    let v2_index_normal = serde_json::json!({
+        "version": 2,
+        "repository": "solen-app/plugins",
+        "generated_at": 300,
+        "plugins": [
+            {
+                "id": "compat-demo",
+                "name": "兼容演示三语",
+                "name_i18n": { "en": "Compat Demo i18n" },
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [
+                        {
+                            "version": "2.0.0",
+                            "commit": "2".repeat(40),
+                            "url": format!("{base}/pkg/200.zip"),
+                            "size": zip_200.len(),
+                            "sha256": sha_200,
+                            "updated_at": 300,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.1",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": ["any-host"],
+                            "claims": [{ "any_host": true, "pattern": "^https://compat071\\.test/" }]
+                        },
+                        {
+                            "version": "1.1.0",
+                            "commit": "1".repeat(40),
+                            "url": format!("{base}/pkg/110.zip"),
+                            "size": zip_110.len(),
+                            "sha256": sha_110,
+                            "updated_at": 200,
+                            "protocol": 1,
+                            "min_solen_version": "0.7.0",
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["compat070.test"] }],
+                            "name": "兼容演示三语",
+                            "name_i18n": { "en": "Compat Demo i18n", "zh-Hant": "相容展示三語" }
+                        },
+                        {
+                            "version": "1.0.0",
+                            "commit": "0".repeat(40),
+                            "url": format!("{base}/pkg/100.zip"),
+                            "size": zip_100.len(),
+                            "sha256": sha_100,
+                            "updated_at": 100,
+                            "protocol": 1,
+                            "ops": ["resolve"],
+                            "runtimes": ["python"],
+                            "permissions": [],
+                            "claims": [{ "hosts": ["legacy-compat.test"] }]
+                        }
+                    ]
+                }
+            },
+            {
+                "id": "ui-mismatch",
+                "name": "界面版本不兼容插件",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [{
+                        "version": "1.0.0",
+                        "commit": "3".repeat(40),
+                        "url": format!("{base}/pkg/110.zip"),
+                        "size": zip_110.len(),
+                        "sha256": sha_110,
+                        "updated_at": 250,
+                        "protocol": 2,
+                        "min_solen_version": "0.7.0",
+                        "ui_version": 2,
+                        "ops": ["resolve"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "claims": [{ "hosts": ["ui-mismatch.test"] }]
+                    }]
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v1_body = v1_index.clone();
+        guard.v2_body = v2_index_normal.clone();
+    }
+
+    let host_070 = HostCompat {
+        solen_version: SolenVersion::new(0, 7, 0),
+        protocols: vec![1, 2],
+        ui_versions: vec![1],
+        runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+    };
+    let host_071 = HostCompat {
+        solen_version: SolenVersion::new(0, 7, 1),
+        ..host_070.clone()
+    };
+
+    let open_service = |compat: HostCompat| {
+        let (service, events) = Service::new(
+            Store::open(&dir.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig {
+                root: dir.join("plugins"),
+                bundle: Some(runtime_bundle()),
+                repository: "solen-app/plugins".to_owned(),
+                index: Url::parse(&format!("{base}/index-v2.json")).unwrap(),
+                repo_index_base: None,
+                github: GitHub {
+                    api: Url::parse(&format!("{base}/")).unwrap(),
+                    archive: Url::parse(&format!("{base}/")).unwrap(),
+                },
+                legacy: None,
+                update_every: None,
+                host_compat: compat,
+            },
+        )
+        .unwrap();
+        service.set_proxy(&Proxy::Direct).unwrap();
+        (service, events)
+    };
+
+    // --- 阶段 1：0.7.0 宿主面对 index-v2.json（同渠道 0.7.1 + 0.7.0 + 0.6.x） ---
+    let (service, mut events) = open_service(host_070.clone());
+
+    // 1a. 先测试仅存在旧索引（v2 返回 404 时平滑回退 index.json 并安装旧包 1.0.0）
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_status = axum::http::StatusCode::NOT_FOUND;
+    }
+    let idx_v1 = rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    assert_eq!(idx_v1.version, 1);
+    service
+        .install_plugin(
+            "compat-demo",
+            InstallFrom::Repo {
+                repository: None,
+                id: "compat-demo".to_owned(),
+                channel: None,
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let installed_100 = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(installed_100.version.as_deref(), Some("1.0.0"));
+    assert_eq!(installed_100.state, PluginState::Ready);
+
+    // 1b. v2 返回 500 时绝不静默降级到 index.json
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    assert!(matches!(
+        rt.block_on(service.plugin_index(true)).unwrap(),
+        Err(Error::PluginIndex(_))
+    ));
+
+    // 1c. 恢复 v2：0.7.0 宿主只选中 1.1.0（跳过 2.0.0[0.7.1]），并以此版本计算更新与权限
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_status = axum::http::StatusCode::OK;
+    }
+    let idx_v2 = rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    assert_eq!(idx_v2.version, 2);
+
+    let inspect_repo = rt
+        .block_on(service.inspect_plugin(InstallFrom::Repo {
+            repository: None,
+            id: "compat-demo".to_owned(),
+            channel: None,
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inspect_repo.version, "1.1.0");
+    assert!(inspect_repo.permissions.is_empty());
+
+    // 界面版本不兼容插件：最低版本满足(0.7.0)但 ui_version=2 不兼容，明确报错
+    let ui_err = rt
+        .block_on(service.inspect_plugin(InstallFrom::Repo {
+            repository: None,
+            id: "ui-mismatch".to_owned(),
+            channel: None,
+        }))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        ui_err,
+        Error::Install(InstallError::Incompatible(IncompatReason::UiVersion {
+            required: 2,
+            ..
+        }))
+    ));
+
+    // 从 1.0.0 更新：应检测到 1.1.0（而非 2.0.0），更新后 1.1.0 为当前、1.0.0 为上一版
+    let before_update = service
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "compat-demo")
+        .unwrap();
+    assert_eq!(
+        before_update.update.as_ref().map(|u| u.version.as_str()),
+        Some("1.1.0")
+    );
+    service
+        .update_plugin("compat-demo", Accept::default())
+        .unwrap();
+    let installed_110 = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(installed_110.version.as_deref(), Some("1.1.0"));
+    assert_eq!(installed_110.previous.as_deref(), Some("1.0.0"));
+    assert_eq!(installed_110.state, PluginState::Ready);
+    assert_eq!(installed_110.update, None);
+
+    // 验证 1.1.0（三语清单）真实可下载
+    let tid = paste_one(&rt, &service, "https://compat070.test/v/1", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, tid)), Status::Done);
+    assert_eq!(
+        std::fs::read(out_dir.join("Compat110.mp4")).unwrap(),
+        media_bytes
+    );
+
+    // 1d. 索引与包冲突：索引声称 1.2.0 无权限，但包内声明 any-host → 拒绝安装并保留 1.1.0
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_body = serde_json::json!({
+            "version": 2,
+            "repository": "solen-app/plugins",
+            "generated_at": 400,
+            "plugins": [{
+                "id": "compat-demo",
+                "name": "冲突包",
+                "default_channel": "stable",
+                "channels": {
+                    "stable": [{
+                        "version": "1.2.0",
+                        "commit": "4".repeat(40),
+                        "url": format!("{base}/pkg/conflict.zip"),
+                        "size": zip_conflict.len(),
+                        "sha256": sha_conflict,
+                        "updated_at": 400,
+                        "protocol": 1,
+                        "min_solen_version": "0.7.0",
+                        "ops": ["resolve"],
+                        "runtimes": ["python"],
+                        "permissions": [],
+                        "claims": [{ "hosts": ["compat070.test"] }]
+                    }]
+                }
+            }]
+        })
+        .to_string();
+    }
+    let _ = rt.block_on(service.plugin_index(true)).unwrap().unwrap();
+    service
+        .update_plugin("compat-demo", Accept::default())
+        .unwrap();
+    let after_conflict = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_conflict.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_conflict.state, PluginState::UpdateFailed(_)));
+
+    // 1e. 手动安装（本地目录与 GitHub 标签）不兼容界面版本：在启动插件前拒绝，且保留 1.1.0
+    let local_err = rt
+        .block_on(service.inspect_plugin(InstallFrom::Local(local_ui_incompat.clone())))
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        local_err,
+        Error::Install(InstallError::Incompatible(IncompatReason::UiVersion {
+            required: 2,
+            ..
+        }))
+    ));
+    service
+        .install_plugin(
+            "compat-demo",
+            InstallFrom::Local(local_ui_incompat.clone()),
+            Accept::default(),
+        )
+        .unwrap();
+    let after_local = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_local.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_local.state, PluginState::UpdateFailed(_)));
+    assert!(!sentinel.exists(), "不兼容的本地插件不应启动子进程");
+
+    service
+        .install_plugin(
+            "compat-demo",
+            InstallFrom::GitHub {
+                repository: "owner/repo".to_owned(),
+                tag: "v1.3.0".to_owned(),
+                path: String::new(),
+            },
+            Accept::default(),
+        )
+        .unwrap();
+    let after_gh = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_gh.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_gh.state, PluginState::UpdateFailed(_)));
+
+    // 1f. 篡改上一版槽位为不兼容清单 + 哨兵脚本，验证回退在启动前被拒绝，不运行子进程且保留 1.1.0
+    let installed_root = dir.join("plugins/installed/compat-demo");
+    let prev_slot_dir = std::fs::read_dir(&installed_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("v1.0.0-"))
+        })
+        .expect("应存在 1.0.0 上一版槽位");
+    std::fs::write(
+        prev_slot_dir.join("package/plugin.json"),
+        serde_json::json!({
+            "protocol": 1,
+            "id": "compat-demo",
+            "min_solen_version": "0.7.1",
+            "name": "高版本上一版",
+            "version": "1.0.0",
+            "entry": "main.py",
+            "ops": ["resolve"],
+            "runtimes": ["python"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(prev_slot_dir.join("package/main.py"), &sentinel_script).unwrap();
+
+    service.rollback_plugin("compat-demo").unwrap();
+    let after_rb = wait_plugin_settled(&rt, &service, &mut events, "compat-demo");
+    assert_eq!(after_rb.version.as_deref(), Some("1.1.0"));
+    assert!(matches!(after_rb.state, PluginState::UpdateFailed(_)));
+    assert!(!sentinel.exists(), "不兼容的上一版在回退时不得启动子进程");
+
+    // 确认 1.1.0 依旧完好可用
+    let tid2 = paste_one(&rt, &service, "https://compat070.test/v/2", &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, tid2)), Status::Done);
+    service.close().unwrap();
+    drop(events);
+    drop(service);
+
+    // --- 阶段 2：升级宿主到 0.7.1，确认同一 index-v2.json 立即识别 2.0.0 并可安装 ---
+    {
+        let mut guard = state.lock().unwrap();
+        guard.v2_body = v2_index_normal;
+    }
+    let (service_071, mut events_071) = open_service(host_071);
+    let _ = rt
+        .block_on(service_071.plugin_index(true))
+        .unwrap()
+        .unwrap();
+    let info_071 = service_071
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "compat-demo")
+        .unwrap();
+    assert_eq!(
+        info_071.update.as_ref().map(|u| u.version.as_str()),
+        Some("2.0.0")
+    );
+    assert!(info_071.update.as_ref().unwrap().confirm);
+    service_071
+        .update_plugin(
+            "compat-demo",
+            Accept {
+                permissions: vec![Permission::AnyHost],
+                sites: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let installed_200 = wait_plugin_settled(&rt, &service_071, &mut events_071, "compat-demo");
+    assert_eq!(installed_200.version.as_deref(), Some("2.0.0"));
+    assert_eq!(installed_200.state, PluginState::Ready);
+    service_071.close().unwrap();
+    drop(events_071);
+    drop(service_071);
+
+    // --- 阶段 3：把已装 2.0.0 的数据目录交回 0.7.0 宿主，且索引中 2.0.0 已被 2.1.0 顶出、无 history，
+    //     验证绝不自动降级到 1.1.0 ---
+    {
+        let mut guard = state.lock().unwrap();
+        let mut evicted: serde_json::Value = serde_json::from_str(&guard.v2_body).unwrap();
+        evicted["plugins"][0]["channels"]["stable"][0]["version"] = serde_json::json!("2.1.0");
+        evicted["plugins"][0]["history"] = serde_json::json!([]);
+        guard.v2_body = evicted.to_string();
+    }
+    let (service_back, _events_back) = open_service(host_070);
+    let _ = rt
+        .block_on(service_back.plugin_index(true))
+        .unwrap()
+        .unwrap();
+    let back_info = service_back
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == "compat-demo")
+        .unwrap();
+    assert_eq!(back_info.version.as_deref(), Some("2.0.0"));
+    assert!(
+        matches!(back_info.state, PluginState::Broken(_)),
+        "启动加载不兼容的 2.0.0 应标为不可运行"
+    );
+    assert_eq!(
+        back_info.update, None,
+        "即使 2.0.0 已被顶出且无 history，也绝不自动降级到 1.1.0"
+    );
+    service_back.close().unwrap();
+}
+
+/// 回归验证 13b P1：
+/// 1. 冷启动时代理拒绝 GitHub 索引（502），后台更新检查与新任务 `suggest`、非强制 `plugin_index(false)` 并发合并单飞、共享失败，
+///    总代理连接次数受 `INDEX_RETRY`（2 次）严格约束，本地直链下载在数秒内完成（不再串行耗时 137 秒 / 32 次连接）；
+/// 2. 负缓存窗口内非强制调用与后续直链任务 0 新增代理连接且不掩盖错误；
+/// 3. 手动 `refresh: true`、修改代理设置与增删第三方仓库均立即清除负缓存，允许立刻重试恢复。
+#[test]
+fn index_single_flight_negative_cache_and_invalidation_under_refusing_proxy() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = test_dir("index-single-flight-backoff");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let connect_hits = Arc::new(AtomicUsize::new(0));
+    let index_hits = Arc::new(AtomicUsize::new(0));
+    let index_healthy = Arc::new(AtomicBool::new(false));
+
+    let valid_index_json = |repo: &str| {
+        serde_json::json!({
+            "version": 2,
+            "repository": repo,
+            "generated_at": 1_796_621_898,
+            "plugins": []
+        })
+        .to_string()
+    };
+
+    let (media_base, index_base, proxy_url) = rt.block_on(async {
+        // 1. 本地媒体服务器
+        let body = payload.clone();
+        let media_app = axum::Router::new().route(
+            "/cold_test.bin",
+            get(move || {
+                let b = body.clone();
+                async move { ([("content-type", "application/octet-stream")], b) }
+            }),
+        );
+        let media_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let media_addr = media_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(media_listener, media_app).await.unwrap() });
+
+        // 2. 可控故障/恢复的本地索引服务器（含第三方仓库端点）
+        let hits = index_hits.clone();
+        let healthy = index_healthy.clone();
+        let default_doc = valid_index_json("solen-app/plugins");
+        let extra_doc = valid_index_json("third/repo");
+        let index_app = axum::Router::new()
+            .route(
+                "/index-v2.json",
+                get(move || {
+                    let hits = hits.clone();
+                    let healthy = healthy.clone();
+                    let doc = default_doc.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if healthy.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                [("content-type", "application/json")],
+                                doc,
+                            )
+                        } else {
+                            (
+                                StatusCode::BAD_GATEWAY,
+                                [("content-type", "text/plain")],
+                                "upstream proxy error".to_owned(),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/third/repo/index-v2.json",
+                get(move || {
+                    let doc = extra_doc.clone();
+                    async move { (StatusCode::OK, [("content-type", "application/json")], doc) }
+                }),
+            );
+        let index_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let index_addr = index_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(index_listener, index_app).await.unwrap() });
+
+        // 3. 本地代理：对 CONNECT（如 github.com:443）计数并回 502，对本地媒体 GET 透传到 media_addr
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let c_hits = connect_hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let c_hits = c_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = client.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("CONNECT ") {
+                        c_hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    // 明文代理转发本地媒体请求（重写绝对 URI 为路径）
+                    let mut parts = first_line.split_whitespace();
+                    let (Some(method), Some(uri), Some(ver)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return;
+                    };
+                    let Ok(parsed) = Url::parse(uri) else {
+                        return;
+                    };
+                    if parsed.port() != Some(media_addr.port()) {
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let Ok(mut upstream) = tokio::net::TcpStream::connect(media_addr).await else {
+                        return;
+                    };
+                    let path = parsed.path();
+                    let rest = req.split_once("\r\n").map_or("", |(_, r)| r);
+                    let rewritten = format!("{method} {path} {ver}\r\n{rest}");
+                    if upstream.write_all(rewritten.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+
+        (
+            format!("http://{media_addr}"),
+            format!("http://{index_addr}"),
+            Url::parse(&format!("http://{proxy_addr}")).unwrap(),
+        )
+    });
+
+    // --- 阶段 1：预写 502 代理配置后冷启动（开启后台更新检查），模拟 13b 冷启动场景 ---
+    let cold_db = dir.join("cold/tasks.sqlite");
+    std::fs::create_dir_all(cold_db.parent().unwrap()).unwrap();
+    {
+        let (init_svc, _) = Service::new(
+            Store::open(&cold_db).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig::without_plugins(dir.join("cold/plugins")),
+        )
+        .unwrap();
+        init_svc.set_proxy(&Proxy::Url(proxy_url.clone())).unwrap();
+        init_svc.close().unwrap();
+    }
+
+    let started = Instant::now();
+    let (cold_svc, mut cold_ev) = Service::new(
+        Store::open(&cold_db).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("cold/plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(
+                "https://github.com/solen-app/plugins/releases/download/index/index-v2.json",
+            )
+            .unwrap(),
+            repo_index_base: None,
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: Some(Duration::from_secs(3600)),
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+
+    // 紧接着并发触发：粘贴本地直链（走 suggest）+ 2 个非强制 plugin_index(false)
+    let f1 = cold_svc.plugin_index(false);
+    let f2 = cold_svc.plugin_index(false);
+    let tid = paste_one(
+        &rt,
+        &cold_svc,
+        &format!("{media_base}/cold_test.bin"),
+        &out_dir,
+    );
+    assert_eq!(rt.block_on(wait_ended(&mut cold_ev, tid)), Status::Done);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "冷启动 502 代理下本地直链下载耗时过长：{elapsed:?}"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.join("cold_test.bin")).unwrap(),
+        payload
+    );
+
+    let r1 = rt.block_on(f1).unwrap();
+    let r2 = rt.block_on(f2).unwrap();
+    assert!(matches!(r1, Err(solen_app::Error::PluginIndex(_))));
+    assert!(matches!(r2, Err(solen_app::Error::PluginIndex(_))));
+    let hits_after_burst = connect_hits.load(Ordering::SeqCst);
+    assert!(
+        hits_after_burst <= 2,
+        "后台检查 + suggest + 并发非强制索引查询应合并为单飞 1 轮（<=2 次连接），实测 {hits_after_burst}"
+    );
+
+    // 负缓存窗口内再调用 3 次非强制查询与 1 次本地直链下载：0 新增代理连接
+    for _ in 0..3 {
+        let err = rt.block_on(cold_svc.plugin_index(false)).unwrap();
+        assert!(matches!(err, Err(solen_app::Error::PluginIndex(_))));
+    }
+    let tid2 = paste_one(
+        &rt,
+        &cold_svc,
+        &format!("{media_base}/cold_test.bin?second=1"),
+        &out_dir,
+    );
+    assert_eq!(rt.block_on(wait_ended(&mut cold_ev, tid2)), Status::Done);
+    assert_eq!(
+        connect_hits.load(Ordering::SeqCst),
+        hits_after_burst,
+        "负缓存窗口内非强制调用不应新增任何代理连接"
+    );
+
+    // 手动 refresh: true 跳过负缓存重新尝试并如实上抛错误
+    let refresh_err = rt.block_on(cold_svc.plugin_index(true)).unwrap();
+    assert!(matches!(refresh_err, Err(solen_app::Error::PluginIndex(_))));
+    assert!(
+        connect_hits.load(Ordering::SeqCst) > hits_after_burst,
+        "手动 refresh: true 必须清除负缓存重新请求代理"
+    );
+    cold_svc.close().unwrap();
+
+    // --- 阶段 2：无成功缓存前提下，分别验证 refresh: true、增删仓库、代理变更清除负缓存即时恢复 ---
+    let open_recover_service = |name: &str| {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let (svc, _ev) = Service::new(
+            Store::open(&sub.join("tasks.sqlite")).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+            TorrentNetwork::Loopback {
+                public_trackers: Vec::new(),
+            },
+            solen_app::pikpak::Endpoints::official(),
+            PluginConfig {
+                root: sub.join("plugins"),
+                bundle: Some(runtime_bundle()),
+                repository: "solen-app/plugins".to_owned(),
+                index: Url::parse(&format!("{index_base}/index-v2.json")).unwrap(),
+                repo_index_base: Some(Url::parse(&format!("{index_base}/")).unwrap()),
+                github: GitHub {
+                    api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                    archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+                },
+                legacy: None,
+                update_every: None,
+                host_compat: solen_plugin::HostCompat::current(),
+            },
+        )
+        .unwrap();
+        svc.set_proxy(&Proxy::Direct).unwrap();
+        svc
+    };
+
+    // 2a. 502 失败写入负缓存 -> 服务端恢复 -> 非强制仍在负缓存 -> 手动 refresh: true 立即成功
+    {
+        index_healthy.store(false, Ordering::SeqCst);
+        let svc = open_recover_service("recover-refresh");
+        let before = index_hits.load(Ordering::SeqCst);
+        let err = rt.block_on(svc.plugin_index(false)).unwrap();
+        assert!(matches!(err, Err(solen_app::Error::PluginIndex(_))));
+        let after_fail = index_hits.load(Ordering::SeqCst);
+        assert!(after_fail - before <= 2);
+
+        index_healthy.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(
+                rt.block_on(svc.plugin_index(false)).unwrap(),
+                Err(solen_app::Error::PluginIndex(_))
+            ),
+            "负缓存窗口内非强制调用应直接返回失败"
+        );
+        assert_eq!(index_hits.load(Ordering::SeqCst), after_fail);
+
+        let ok_idx = rt.block_on(svc.plugin_index(true)).unwrap().unwrap();
+        assert_eq!(ok_idx.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), after_fail + 1);
+        svc.close().unwrap();
+    }
+
+    // 2b. 添加第三方仓库清除负缓存：默认仓库失败进负缓存后添加 third/repo，非强制查询立即重拉成功
+    {
+        index_healthy.store(false, Ordering::SeqCst);
+        let svc = open_recover_service("recover-add-repo");
+        assert!(matches!(
+            rt.block_on(svc.plugin_index(false)).unwrap(),
+            Err(solen_app::Error::PluginIndex(_))
+        ));
+        let before_add_hits = index_hits.load(Ordering::SeqCst);
+        index_healthy.store(true, Ordering::SeqCst);
+        let _added = rt
+            .block_on(svc.add_plugin_repo("third/repo"))
+            .unwrap()
+            .unwrap();
+        let after_add = rt.block_on(svc.plugin_index(false)).unwrap().unwrap();
+        assert_eq!(after_add.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), before_add_hits + 1);
+        svc.close().unwrap();
+    }
+
+    // 2c. 移除第三方仓库清除负缓存：先预加 third/repo，再让默认仓库失败进负缓存，移除 third/repo 后非强制查询立即重拉成功
+    {
+        index_healthy.store(false, Ordering::SeqCst);
+        let svc = open_recover_service("recover-remove-repo");
+        let _added = rt
+            .block_on(svc.add_plugin_repo("third/repo"))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rt.block_on(svc.plugin_index(false)).unwrap(),
+            Err(solen_app::Error::PluginIndex(_))
+        ));
+        let before_rm_hits = index_hits.load(Ordering::SeqCst);
+        index_healthy.store(true, Ordering::SeqCst);
+        svc.remove_plugin_repo("third/repo").unwrap();
+        let after_rm = rt.block_on(svc.plugin_index(false)).unwrap().unwrap();
+        assert_eq!(after_rm.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), before_rm_hits + 1);
+        svc.close().unwrap();
+    }
+
+    // 2d. 代理指向关闭端口（Connection Refused）写入负缓存 -> 改回 Direct 立即清负缓存，非强制查询立刻重拉成功
+    {
+        index_healthy.store(true, Ordering::SeqCst);
+        let svc = open_recover_service("recover-proxy-change");
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let closed_proxy = Url::parse(&format!("http://127.0.0.1:{closed_port}")).unwrap();
+        svc.set_proxy(&Proxy::Url(closed_proxy)).unwrap();
+        assert!(matches!(
+            rt.block_on(svc.plugin_index(false)).unwrap(),
+            Err(solen_app::Error::PluginIndex(_))
+        ));
+        let before_switch = index_hits.load(Ordering::SeqCst);
+        svc.set_proxy(&Proxy::Direct).unwrap();
+        let recovered = rt.block_on(svc.plugin_index(false)).unwrap().unwrap();
+        assert_eq!(recovered.repository, "solen-app/plugins");
+        assert_eq!(index_hits.load(Ordering::SeqCst), before_switch + 1);
+        svc.close().unwrap();
+    }
+}
+
+/// 验证新任务 `suggest` 在索引挂死/极慢时受短时上限超时约束、响应任务取消，且单仓库慢/失败不拖垮其他健康仓库。
+#[test]
+fn suggest_respects_short_timeout_and_cancellation_on_stalled_index() {
+    use std::time::{Duration, Instant};
+
+    use solen_app::{Ask, Offer, Stage};
+
+    let dir = test_dir("suggest-timeout-cancel");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let rt = Runtime::new().unwrap();
+
+    let clip = b"fast-local-file-body-0123456789".to_vec();
+    let extra_index_doc = serde_json::json!({
+        "version": 2,
+        "repository": "fast/repo",
+        "generated_at": 1_796_621_898,
+        "plugins": [{
+            "id": "fast-vid",
+            "name": "快速推荐插件",
+            "default_channel": "stable",
+            "channels": {
+                "stable": [{
+                    "version": "1.0.0",
+                    "protocol": 1,
+                    "commit": "4444444444444444444444444444444444444444",
+                    "url": "https://example.invalid/fast.zip",
+                    "size": 128,
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "ops": ["resolve"],
+                    "runtimes": ["python"],
+                    "permissions": [],
+                    "claims": [{ "hosts": ["fast-suggest.test"] }],
+                    "wheels": {},
+                    "updated_at": 1_796_621_898
+                }]
+            }
+        }]
+    })
+    .to_string();
+
+    let base = rt.block_on(async {
+        let body = clip.clone();
+        let fast_doc = extra_index_doc.clone();
+        let app = axum::Router::new()
+            .route(
+                "/stalled/index-v2.json",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    (StatusCode::OK, "{}")
+                }),
+            )
+            .route(
+                "/fast/repo/index-v2.json",
+                get(move || {
+                    let doc = fast_doc.clone();
+                    async move { (StatusCode::OK, [("content-type", "application/json")], doc) }
+                }),
+            )
+            .route(
+                "/fast.bin",
+                get(move || {
+                    let b = body.clone();
+                    async move { ([("content-type", "application/octet-stream")], b) }
+                }),
+            )
+            .route(
+                "/plain-page",
+                get(|| async {
+                    (
+                        [("content-type", "text/html")],
+                        "<html><body>plain</body></html>",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+
+    let (service, mut events) = Service::new(
+        Store::open(&dir.join("tasks.sqlite")).unwrap(),
+        NonZeroUsize::new(4).unwrap(),
+        TorrentNetwork::Loopback {
+            public_trackers: Vec::new(),
+        },
+        solen_app::pikpak::Endpoints::official(),
+        PluginConfig {
+            root: dir.join("plugins"),
+            bundle: Some(runtime_bundle()),
+            repository: "solen-app/plugins".to_owned(),
+            index: Url::parse(&format!("{base}/stalled/index-v2.json")).unwrap(),
+            repo_index_base: Some(Url::parse(&format!("{base}/")).unwrap()),
+            github: GitHub {
+                api: Url::parse("http://127.0.0.1:9/").unwrap(),
+                archive: Url::parse("http://127.0.0.1:9/").unwrap(),
+            },
+            legacy: None,
+            update_every: None,
+            host_compat: solen_plugin::HostCompat::current(),
+        },
+    )
+    .unwrap();
+    service.set_proxy(&Proxy::Direct).unwrap();
+
+    // 1. 索引挂死 30 秒时，本地直链在约 2.5 秒（SUGGEST_TIMEOUT）跳过推荐并完成下载
+    let t0 = Instant::now();
+    let fast_id = paste_one(&rt, &service, &format!("{base}/fast.bin"), &out_dir);
+    assert_eq!(rt.block_on(wait_ended(&mut events, fast_id)), Status::Done);
+    let fast_elapsed = t0.elapsed();
+    assert!(
+        fast_elapsed < Duration::from_secs(6),
+        "挂死索引下 suggest 应在短超时内放行本地直链，实测 {fast_elapsed:?}"
+    );
+    assert_eq!(std::fs::read(out_dir.join("fast.bin")).unwrap(), clip);
+
+    // 2. 索引挂死期间暂停任务：suggest 立即响应取消（远快于 2.5s 超时）
+    let t_cancel = Instant::now();
+    let cancel_id = paste_one(&rt, &service, &format!("{base}/fast.bin?c=1"), &out_dir);
+    std::thread::sleep(Duration::from_millis(120));
+    service.pause(cancel_id);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, cancel_id)),
+        Status::Paused
+    );
+    let cancel_elapsed = t_cancel.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(1500),
+        "任务暂停时 suggest 应立即取消，不应等满超时，实测 {cancel_elapsed:?}"
+    );
+
+    // 3. 索引超时时粘贴未认领网页：错误说明仍保留「未能查询插件仓库」与超时信息
+    let page_id = paste_one(&rt, &service, &format!("{base}/plain-page"), &out_dir);
+    match rt.block_on(wait_ended(&mut events, page_id)) {
+        Status::Failed(f) => {
+            assert!(
+                f.message.contains("未能查询插件仓库") && f.message.contains("超时"),
+                "超时跳过推荐后网页失败信息应提示仓库查询超时：{}",
+                f.message
+            );
+        }
+        other => panic!("预期网页失败：{other:?}"),
+    }
+
+    // 4. 添加健康的第三方仓库：即使默认仓库挂死超时，仍能命中第三方仓库推荐插件
+    let _added = rt
+        .block_on(service.add_plugin_repo("fast/repo"))
+        .unwrap()
+        .unwrap();
+    let sug_id = paste_one(&rt, &service, "https://fast-suggest.test/watch/1", &out_dir);
+    assert_eq!(
+        rt.block_on(wait_ended(&mut events, sug_id)),
+        Status::Waiting(Ask::Components)
+    );
+    match service.stage(sug_id).unwrap() {
+        Some(Stage::Asking(Offer::Components(offer))) => {
+            assert_eq!(offer.id, "fast-vid");
+            assert_eq!(offer.repository.as_deref(), Some("fast/repo"));
+        }
+        other => panic!("预期来自健康第三方仓库的 Offer::Components：{other:?}"),
+    }
     service.close().unwrap();
 }

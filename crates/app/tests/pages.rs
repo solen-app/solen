@@ -394,7 +394,12 @@ impl Rig {
     fn wait_within(&mut self, limit: usize, what: &str, done: impl Fn(&Rig) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done(self) {
-            assert!(Instant::now() < deadline, "没等到：{what}");
+            assert!(
+                Instant::now() < deadline,
+                "没等到：{what}（open={:?}, tasks={:?}）",
+                self.host.open(),
+                self.model.tasks
+            );
             let received = self.rt.block_on(async {
                 tokio::time::timeout(Duration::from_millis(50), self.events.recv()).await
             });
@@ -544,6 +549,7 @@ fn several_streams_stop_for_a_choice() {
     let answer = Answer::Hls {
         preference: Preference::default(),
         output: OutputKind::Mp4,
+        audio_only: false,
         folder: rig.folder.clone(),
     };
     rig.service.choose(id, answer).unwrap();
@@ -925,7 +931,7 @@ fn tasks_take_turns_at_the_page_seats() {
     rig.service.set_web_pages(1).unwrap();
     assert!(matches!(
         rig.service.set_web_pages(4),
-        Err(Error::InvalidInput(_))
+        Err(Error::WebPages(4))
     ));
     settle(&mut rig, 3, &[c, d, a], &[(e, queued(0))]);
 
@@ -1256,4 +1262,82 @@ fn a_refused_status_after_a_small_direct_video_still_stops_at_streams() {
                 if options.len() == 1 && matches!(options[0].probed, Ok(StreamMedia::File(_)))
         )
     });
+}
+
+/// 网页并发验收：默认 2 个网页名额下，先打开 2 个都会停在等用户点播放的网页，再加 1 个可自动检出的网页和 1 个直链
+/// 文件；后两者无需暂停前两个即可完成，前两个保持等用户状态（未变为已暂停）且随后仍能在原任务继续下完，全程同时打开
+/// 的内置网页绝不超过并发上限 2。
+#[test]
+fn idle_waiting_pages_yield_to_auto_page_and_direct_file_then_resume_in_place() {
+    let mut rig = Rig::new("yield-idle-pages", quick());
+    let play = Status::Waiting(Ask::Page(PageAsk::Play));
+
+    // 1. 先依次让 2 个网页进入等用户点播放（确保 first 先于 second 进入等用户），占满默认的 2 个网页名额
+    let first = rig.paste("watch/1");
+    rig.page_loaded(first);
+    rig.status(first, &play);
+    let second = rig.paste("watch/2");
+    rig.page_loaded(second);
+    rig.status(second, &play);
+    assert_eq!(
+        rig.host.open(),
+        HashSet::from([first, second]),
+        "前两个网页均开着等用户"
+    );
+
+    // 2. 不暂停前两个，再加 1 个可自动检出的网页和 1 个直链文件
+    let auto_page = rig.paste("watch/3");
+    let direct_file = rig.paste("ad.mp4");
+
+    // 最早进入等用户的 first 自动让出网页名额（状态仍保持 Waiting(Page(Play))，绝不变为 Paused），auto_page 随即开页
+    rig.wait("auto_page 打开网页且 first 保持等用户", |rig| {
+        rig.host.open().contains(&auto_page) && !rig.host.open().contains(&first)
+    });
+    assert_eq!(rig.service.task(first).unwrap().status, play);
+    assert_eq!(rig.service.stage(first).unwrap(), None);
+    assert_eq!(rig.service.task(second).unwrap().status, play);
+    assert!(
+        rig.host.open().contains(&second),
+        "只需腾出 1 个名额时，第二个等用户网页保持不关"
+    );
+
+    // auto_page 自动检出单条流并连同直链文件一起完成下载
+    rig.host.send(auto_page, PageEvent::Navigated);
+    rig.host.send(auto_page, PageEvent::Verdict(Verdict::Page));
+    rig.host
+        .send(auto_page, PageEvent::Title("自动检出网页".to_owned()));
+    rig.stream(auto_page, "index.m3u8");
+
+    rig.status(direct_file, &Status::Done);
+    rig.status(auto_page, &Status::Done);
+    assert!(rig.folder.join("ad.mp4").is_file());
+    assert!(rig.folder.join("自动检出网页.mp4").is_file());
+
+    // 再次确认前两个从未变成已暂停
+    assert_eq!(rig.service.task(first).unwrap().status, play);
+    assert_eq!(rig.service.task(second).unwrap().status, play);
+
+    // 3. 前两个随后仍能在原任务继续并完成（first 重开网页点播放，second 直接在仍在开着的网页点播放）
+    rig.service.resume(first).unwrap();
+    rig.page_loaded(first);
+    rig.status(first, &play);
+    rig.host
+        .send(first, PageEvent::Title("第一条原任务".to_owned()));
+    rig.stream(first, "index.m3u8");
+    rig.host
+        .send(second, PageEvent::Title("第二条原任务".to_owned()));
+    rig.stream(second, "index.m3u8");
+
+    rig.status(first, &Status::Done);
+    rig.status(second, &Status::Done);
+    assert!(rig.folder.join("第一条原任务.mp4").is_file());
+    assert!(rig.folder.join("第二条原任务.mp4").is_file());
+    assert!(rig.host.open().is_empty());
+
+    // 全程物理宿主与事件模型中同时打开的内置网页均不超过默认上限 2
+    assert!(
+        rig.host.state.lock().unwrap().peak <= 2,
+        "宿主同时打开网页峰值超出上限"
+    );
+    assert!(rig.model.peak <= 2, "事件模型同时开页峰值超出上限");
 }

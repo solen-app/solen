@@ -1,0 +1,1097 @@
+//! 浏览器扩展的通用模型、接管规则、敏感头剥离、三端 Native Messaging 自动注册与连接状态。
+//!
+//! 扩展与主程序通过 Native Messaging 通信：
+//! - 清单 `"path"` 直接指向 `solen` 主程序二进制（不带命令行参数），由主程序入口识别浏览器传入的调用参数进入轻量
+//!   无界面桥接模式，再通过仅本用户可读的本机 IPC 通道与运行中的 Solen 主实例通信。
+//! - 接管规则保存在应用设置里，扩展经 Native Messaging 读取；私密窗口的敏感请求头不落盘。
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+
+/// Native Messaging 宿主名（Chrome / Edge / Firefox 共用，三端一致）。
+pub const NATIVE_HOST_NAME: &str = "org.solenapp.solen";
+
+/// 随仓库发布的 Chromium（Chrome / Edge）固定扩展 ID（由 `extensions/browser/src/manifest.chromium.json`
+/// 中的确定性 RSA 公钥计算得出，32 位 `a`–`p` 字符）。
+pub const CHROMIUM_EXTENSION_ID: &str = "pmollacndcnpihhfnhlmakahlehhinhg";
+
+/// Firefox 扩展固定 ID（`browser_specific_settings.gecko.id`）。
+pub const FIREFOX_EXTENSION_ID: &str = "browser-extension@solenapp.org";
+
+/// 本版应用要求的最低浏览器扩展版本号（低于此版本时界面提示升级）。
+pub const MIN_EXTENSION_VERSION: &str = "0.7.0";
+
+/// 默认自动接管的最小文件大小：2 MB（与设计稿 E2 一致，采用十进制 2_000_000 还是二进制 2 MiB？
+/// 界面统一使用 1000 进制显示，2 MB = 2_000_000 字节；允许 0 表示不限制最小大小）。
+pub const DEFAULT_MIN_SIZE_BYTES: u64 = 2_000_000;
+
+/// 支持的浏览器种类（0.7.0 覆盖 Chrome、Edge、Firefox）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserKind {
+    Chrome,
+    Edge,
+    Firefox,
+}
+
+impl BrowserKind {
+    /// 全部支持的浏览器（按界面展示顺序）。
+    pub const ALL: [BrowserKind; 3] =
+        [BrowserKind::Chrome, BrowserKind::Edge, BrowserKind::Firefox];
+
+    /// 存储与协议中的小写编码。
+    pub fn code(self) -> &'static str {
+        match self {
+            BrowserKind::Chrome => "chrome",
+            BrowserKind::Edge => "edge",
+            BrowserKind::Firefox => "firefox",
+        }
+    }
+
+    /// 按编码解析（不区分 ASCII 大小写）。
+    pub fn parse(code: &str) -> Option<BrowserKind> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "chrome" => Some(BrowserKind::Chrome),
+            "edge" => Some(BrowserKind::Edge),
+            "firefox" => Some(BrowserKind::Firefox),
+            _ => None,
+        }
+    }
+
+    /// 面向用户的浏览器名称（专有名词，三语一致）。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            BrowserKind::Chrome => "Chrome",
+            BrowserKind::Edge => "Edge",
+            BrowserKind::Firefox => "Firefox",
+        }
+    }
+
+    /// 对应浏览器扩展商店安装页地址。
+    pub fn store_url(self) -> &'static str {
+        match self {
+            BrowserKind::Chrome => "https://solenapp.org/extensions/chrome",
+            BrowserKind::Edge => "https://solenapp.org/extensions/edge",
+            BrowserKind::Firefox => "https://solenapp.org/extensions/firefox",
+        }
+    }
+
+    /// 是否使用 Chromium Native Messaging 清单格式（`allowed_origins`）。
+    pub fn is_chromium(self) -> bool {
+        matches!(self, BrowserKind::Chrome | BrowserKind::Edge)
+    }
+}
+
+/// 浏览器扩展接管规则，保存在应用设置中，扩展经 Native Messaging 读取。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSettings {
+    /// 是否自动接管浏览器发起的幂等 GET 下载
+    pub auto_takeover: bool,
+    /// 自动接管的最小文件大小（字节，0 表示不限；默认 2 MB）
+    pub min_size_bytes: u64,
+    /// 自动接管的文件扩展名列表（小写、无前导点、已去重）
+    pub extensions: Vec<String>,
+    /// 不接管的站点主机列表（小写、已去重；填 `example.com` 同时匹配 `*.example.com`）
+    pub excluded_sites: Vec<String>,
+}
+
+impl BrowserSettings {
+    /// 默认接管的文件扩展名列表。
+    pub fn default_extensions() -> Vec<String> {
+        [
+            "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "dmg", "pkg", "exe", "msi", "deb",
+            "rpm", "appimage", "iso", "img", "apk", "mp4", "mkv", "webm", "mov", "avi", "flv",
+            "ts", "mp3", "m4a", "opus", "flac", "wav", "pdf", "epub",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    /// 规范化当前设置中的扩展名与站点列表（去空白、小写、去重，过滤空项）。
+    pub fn normalized(&self) -> Result<BrowserSettings, Error> {
+        let extensions = normalize_extensions(&self.extensions)?;
+        let excluded_sites = normalize_excluded_sites(&self.excluded_sites)?;
+        Ok(BrowserSettings {
+            auto_takeover: self.auto_takeover,
+            min_size_bytes: self.min_size_bytes,
+            extensions,
+            excluded_sites,
+        })
+    }
+
+    /// 校验站点或下载链接是否在「不接管的网站」列表中。
+    pub fn is_site_excluded(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return false;
+        }
+        self.excluded_sites.iter().any(|pattern| {
+            host == *pattern
+                || host
+                    .strip_suffix(pattern.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    /// 判断给定的文件名或扩展名是否在接管列表中（列表为空时不按扩展名过滤，全部放行由其他条件决定）。
+    pub fn matches_extension(&self, filename_or_ext: &str) -> bool {
+        if self.extensions.is_empty() {
+            return true;
+        }
+        let lower = filename_or_ext.trim().to_ascii_lowercase();
+        let ext = lower
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .unwrap_or(lower.as_str());
+        !ext.is_empty() && self.extensions.iter().any(|allowed| allowed == ext)
+    }
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        BrowserSettings {
+            auto_takeover: true,
+            min_size_bytes: DEFAULT_MIN_SIZE_BYTES,
+            extensions: BrowserSettings::default_extensions(),
+            excluded_sites: Vec::new(),
+        }
+    }
+}
+
+/// 规范化扩展名列表：去掉前导点与首尾空白，转小写并保序去重；含路径分隔符或非法字符时报错。
+pub fn normalize_extensions<S: AsRef<str>>(items: &[S]) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed = raw.as_ref().trim().trim_start_matches('.');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))
+        {
+            return Err(Error::InvalidInput(format!(
+                "文件扩展名包含非法字符：{trimmed}"
+            )));
+        }
+        if seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+    }
+    Ok(out)
+}
+
+/// 从空格或逗号分隔文本解析扩展名列表（同 `parse_extensions` 风格，但校验非法字符）。
+pub fn parse_browser_extensions(text: &str) -> Result<Vec<String>, Error> {
+    let raw: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalize_extensions(&raw)
+}
+
+/// 规范化「不接管的网站」主机列表：支持用户直接贴完整 URL、带 `*.` 前缀或纯主机名，统一提取小写主机名并去重。
+pub fn normalize_excluded_sites<S: AsRef<str>>(items: &[S]) -> Result<Vec<String>, Error> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let host = parse_site_host(trimmed)?;
+        if seen.insert(host.clone()) {
+            out.push(host);
+        }
+    }
+    Ok(out)
+}
+
+/// 将单条站点输入解析为规范化小写主机名（不含协议、端口、路径或通配符前缀）。
+pub fn parse_site_host(input: &str) -> Result<String, Error> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidInput("站点地址不能为空".to_owned()));
+    }
+    let host = if trimmed.contains("://") {
+        let parsed = hs_m3u8_core::Url::parse(trimmed)
+            .map_err(|_| Error::InvalidInput(format!("站点地址无效：{trimmed}")))?;
+        parsed
+            .host_str()
+            .ok_or_else(|| Error::InvalidInput(format!("站点地址缺少主机名：{trimmed}")))?
+            .to_owned()
+    } else {
+        let stripped = trimmed
+            .strip_prefix("*.")
+            .or_else(|| trimmed.strip_prefix('.'))
+            .unwrap_or(trimmed);
+        let without_path = stripped
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(stripped)
+            .trim();
+        // 去掉可选端口（IPv6 用 `[...]` 包裹）
+        let host_part = if let Some(rest) = without_path.strip_prefix('[') {
+            rest.split_once(']')
+                .map(|(h, _)| h)
+                .ok_or_else(|| Error::InvalidInput(format!("站点主机名无效：{trimmed}")))?
+        } else {
+            without_path
+                .split_once(':')
+                .map_or(without_path, |(h, _)| h)
+        };
+        host_part.to_owned()
+    };
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.contains("..")
+        || normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(Error::InvalidInput(format!("站点主机名无效：{trimmed}")));
+    }
+    Ok(normalized)
+}
+
+/// 请求头名是否属于敏感登录/鉴权凭据（私密窗口下载严禁写入 SQLite、日志或事件）。
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cookie"
+            | "cookie2"
+            | "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "x-auth-token"
+            | "x-access-token"
+            | "x-api-key"
+            | "x-session-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+    )
+}
+
+/// HTTP 请求头键值对列表。
+pub type HeaderList = Vec<(String, String)>;
+
+/// 将请求头拆分为 `(可持久化非敏感头, 仅限内存的敏感头)`。
+pub fn split_sensitive_headers(headers: &[(String, String)]) -> (HeaderList, HeaderList) {
+    let mut persistent = Vec::new();
+    let mut ephemeral = Vec::new();
+    for (name, value) in headers {
+        if is_sensitive_header_name(name) {
+            ephemeral.push((name.clone(), value.clone()));
+        } else {
+            persistent.push((name.clone(), value.clone()));
+        }
+    }
+    (persistent, ephemeral)
+}
+
+/// 合并持久化头与内存敏感头（同名时以内存敏感头为准）。
+pub fn merge_ephemeral_headers(
+    persistent: &[(String, String)],
+    ephemeral: &[(String, String)],
+) -> Vec<(String, String)> {
+    if ephemeral.is_empty() {
+        return persistent.to_vec();
+    }
+    let mut merged: Vec<(String, String)> = persistent
+        .iter()
+        .filter(|(name, _)| {
+            !ephemeral
+                .iter()
+                .any(|(eph, _)| eph.eq_ignore_ascii_case(name))
+        })
+        .cloned()
+        .collect();
+    merged.extend(ephemeral.iter().cloned());
+    merged
+}
+
+/// 比较三段语义版本号（`major.minor.patch`，允许带 `-prerelease` / `+build` 后缀），
+/// 返回 `version < minimum` 时为 `true`（无法解析的版本也视为过旧）。
+pub fn is_extension_version_outdated(version: &str, minimum: &str) -> bool {
+    let Some(v) = parse_semver_triple(version) else {
+        return true;
+    };
+    let Some(min) = parse_semver_triple(minimum) else {
+        return false;
+    };
+    v < min
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let core = raw.trim().split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Native Messaging 清单的注册状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserRegistration {
+    /// 清单已就位且指向当前可执行文件与正确扩展 ID
+    Registered,
+    /// 未注册或清单已过时/损坏
+    NotRegistered(RegistrationIssue),
+}
+
+/// 未注册或注册校验失败的结构化原因（供各端按语言渲染）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistrationIssue {
+    /// 没有找到 Native Messaging 清单或注册表项
+    MissingManifest,
+    /// 清单指向的可执行文件路径与当前程序不一致
+    PathMismatch,
+    /// 清单内容不是合法 JSON 或缺少必需字段 / 扩展 ID
+    InvalidManifest,
+    /// 读写清单或注册表失败（附系统错误详情）
+    Io(String),
+}
+
+/// 运行期间记录的某浏览器扩展最近一次活跃连接信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserConnection {
+    /// 扩展上报的版本号
+    pub version: String,
+    /// 最近一次收到扩展消息的 Unix 时间戳（秒）
+    pub last_seen: i64,
+}
+
+/// 单个浏览器的完整状态（用于设置页 E2、待机页 A1 与控制协议）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserStatus {
+    pub browser: BrowserKind,
+    pub installed: bool,
+    pub registration: BrowserRegistration,
+    pub connection: Option<BrowserConnection>,
+    pub version_outdated: bool,
+}
+
+impl BrowserStatus {
+    /// 该浏览器是否处于有效已连接状态（已连上且版本满足最低要求）。
+    pub fn is_connected(&self) -> bool {
+        self.connection.is_some() && !self.version_outdated
+    }
+}
+
+/// 扩展提交单条下载的参数（由 Native Messaging 桥接传入 `Service::add_from_browser`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSubmission {
+    pub browser: BrowserKind,
+    pub url: hs_m3u8_core::Url,
+    pub headers: Vec<(String, String)>,
+    pub folder: PathBuf,
+    pub source_page: Option<hs_m3u8_core::Url>,
+    pub filename: Option<String>,
+    pub incognito: bool,
+    pub auto_categorize: bool,
+}
+
+/// 浏览器扩展 Native Messaging 允许的 Chromium 扩展 ID 列表（固定开发 ID + 额外商店 ID）。
+pub fn allowed_chromium_origins(extra_ids: &[&str]) -> Vec<String> {
+    let mut origins = Vec::with_capacity(1 + extra_ids.len());
+    origins.push(format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/"));
+    for id in extra_ids {
+        let id = id.trim();
+        if is_valid_chromium_extension_id(id) {
+            let origin = format!("chrome-extension://{id}/");
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+    }
+    origins
+}
+
+/// 校验字符串是否为合法 32 位 Chromium 扩展 ID（字符限定 `a`–`p`）。
+pub fn is_valid_chromium_extension_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+/// 生成 Native Messaging 宿主清单 JSON（`path` 仅含纯可执行文件路径，绝不附带命令行参数）。
+pub fn build_native_manifest_json(
+    browser: BrowserKind,
+    host_exe: &Path,
+    extra_chromium_ids: &[&str],
+) -> Result<String, Error> {
+    let exe_str = host_exe.to_str().ok_or_else(|| {
+        Error::InvalidInput(format!("程序路径不是 UTF-8：{}", host_exe.display()))
+    })?;
+    let value = if browser.is_chromium() {
+        serde_json::json!({
+            "name": NATIVE_HOST_NAME,
+            "description": "Solen Native Messaging Host",
+            "path": exe_str,
+            "type": "stdio",
+            "allowed_origins": allowed_chromium_origins(extra_chromium_ids),
+        })
+    } else {
+        serde_json::json!({
+            "name": NATIVE_HOST_NAME,
+            "description": "Solen Native Messaging Host",
+            "path": exe_str,
+            "type": "stdio",
+            "allowed_extensions": [FIREFOX_EXTENSION_ID],
+        })
+    };
+    serde_json::to_string_pretty(&value)
+        .map(|s| format!("{s}\n"))
+        .map_err(|error| Error::InvalidInput(format!("序列化 Native Messaging 清单失败：{error}")))
+}
+
+/// 校验已有 Native Messaging 清单 JSON 是否合法且指向当前可执行文件 `expected_exe`。
+pub fn validate_native_manifest_json(
+    browser: BrowserKind,
+    content: &str,
+    expected_exe: &Path,
+) -> BrowserRegistration {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) else {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest);
+    };
+    let name_ok = parsed
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|n| n == NATIVE_HOST_NAME);
+    let type_ok = parsed
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t == "stdio");
+    if !name_ok || !type_ok {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest);
+    }
+    let Some(path_str) = parsed.get("path").and_then(serde_json::Value::as_str) else {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest);
+    };
+    let id_ok = if browser.is_chromium() {
+        let expected_origin = format!("chrome-extension://{CHROMIUM_EXTENSION_ID}/");
+        parsed
+            .get("allowed_origins")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|item| item.as_str() == Some(expected_origin.as_str()))
+            })
+    } else {
+        parsed
+            .get("allowed_extensions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|item| item.as_str() == Some(FIREFOX_EXTENSION_ID))
+            })
+    };
+    if !id_ok {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::InvalidManifest);
+    }
+    let manifest_exe = Path::new(path_str);
+    if !same_executable(manifest_exe, expected_exe) {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::PathMismatch);
+    }
+    BrowserRegistration::Registered
+}
+
+fn same_executable(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Unix 平台（macOS / Linux）各浏览器的 Native Messaging 清单文件路径。
+pub fn unix_manifest_path(browser: BrowserKind, home: &Path, macos: bool) -> PathBuf {
+    let filename = format!("{NATIVE_HOST_NAME}.json");
+    if macos {
+        let app_support = home.join("Library").join("Application Support");
+        match browser {
+            BrowserKind::Chrome => app_support
+                .join("Google")
+                .join("Chrome")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            BrowserKind::Edge => app_support
+                .join("Microsoft Edge")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            BrowserKind::Firefox => app_support
+                .join("Mozilla")
+                .join("NativeMessagingHosts")
+                .join(filename),
+        }
+    } else {
+        match browser {
+            BrowserKind::Chrome => home
+                .join(".config")
+                .join("google-chrome")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            BrowserKind::Edge => home
+                .join(".config")
+                .join("microsoft-edge")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            BrowserKind::Firefox => home
+                .join(".mozilla")
+                .join("native-messaging-hosts")
+                .join(filename),
+        }
+    }
+}
+
+/// Windows 平台存放在应用数据目录内的清单文件路径（遵循程序旁 `data/` 便携规则）。
+pub fn windows_manifest_path(browser: BrowserKind, data_dir: &Path) -> PathBuf {
+    let suffix = if browser.is_chromium() {
+        "chromium"
+    } else {
+        "firefox"
+    };
+    data_dir
+        .join("native-messaging")
+        .join(format!("{NATIVE_HOST_NAME}.{suffix}.json"))
+}
+
+/// Windows `HKCU` 下各浏览器的 Native Messaging 注册表子键路径。
+pub fn windows_registry_subkey(browser: BrowserKind) -> String {
+    let prefix = match browser {
+        BrowserKind::Chrome => r"Software\Google\Chrome\NativeMessagingHosts",
+        BrowserKind::Edge => r"Software\Microsoft\Edge\NativeMessagingHosts",
+        BrowserKind::Firefox => r"Software\Mozilla\NativeMessagingHosts",
+    };
+    format!(r"{prefix}\{NATIVE_HOST_NAME}")
+}
+
+/// 探测本机已安装的浏览器。
+pub fn detect_installed_browsers() -> Vec<BrowserKind> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        detect_installed_macos(home.as_deref(), Path::new("/Applications"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let path_env = std::env::var_os("PATH");
+        detect_installed_linux(home.as_deref(), path_env.as_deref())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        detect_installed_windows()
+    }
+}
+
+/// macOS 浏览器安装探测（可注入 `home` 与 `/Applications` 路径供测试）。
+pub fn detect_installed_macos(home: Option<&Path>, applications_dir: &Path) -> Vec<BrowserKind> {
+    let mut installed = Vec::new();
+    for browser in BrowserKind::ALL {
+        let app_name = match browser {
+            BrowserKind::Chrome => "Google Chrome.app",
+            BrowserKind::Edge => "Microsoft Edge.app",
+            BrowserKind::Firefox => "Firefox.app",
+        };
+        let profile_rel = match browser {
+            BrowserKind::Chrome => "Library/Application Support/Google/Chrome",
+            BrowserKind::Edge => "Library/Application Support/Microsoft Edge",
+            BrowserKind::Firefox => "Library/Application Support/Firefox",
+        };
+        let has_system_app = applications_dir.join(app_name).exists();
+        let has_user_app = home.is_some_and(|h| h.join("Applications").join(app_name).exists());
+        let has_profile = home.is_some_and(|h| h.join(profile_rel).exists());
+        if has_system_app || has_user_app || has_profile {
+            installed.push(browser);
+        }
+    }
+    installed
+}
+
+/// Linux 浏览器安装探测（可注入 `home` 与 `PATH` 供测试）。
+pub fn detect_installed_linux(
+    home: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Vec<BrowserKind> {
+    let mut installed = Vec::new();
+    let bins: Vec<PathBuf> = path_env
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let has_bin = |names: &[&str]| {
+        bins.iter()
+            .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+    };
+    for browser in BrowserKind::ALL {
+        let (candidates, profile_rel): (&[&str], &str) = match browser {
+            BrowserKind::Chrome => (
+                &["google-chrome", "google-chrome-stable"],
+                ".config/google-chrome",
+            ),
+            BrowserKind::Edge => (
+                &["microsoft-edge", "microsoft-edge-stable"],
+                ".config/microsoft-edge",
+            ),
+            BrowserKind::Firefox => (&["firefox", "firefox-esr"], ".mozilla/firefox"),
+        };
+        let has_profile = home.is_some_and(|h| h.join(profile_rel).exists());
+        if has_bin(candidates) || has_profile {
+            installed.push(browser);
+        }
+    }
+    installed
+}
+
+#[cfg(target_os = "windows")]
+fn detect_installed_windows() -> Vec<BrowserKind> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    let has_app_path = |exe: &str| -> bool {
+        let subkey = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(&subkey, KEY_READ)
+            .is_ok()
+            || RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey_with_flags(&subkey, KEY_READ)
+                .is_ok()
+    };
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let program_files = [
+        std::env::var_os("PROGRAMFILES").map(PathBuf::from),
+        std::env::var_os("PROGRAMFILES(X86)").map(PathBuf::from),
+    ];
+    let mut installed = Vec::new();
+    for browser in BrowserKind::ALL {
+        let found = match browser {
+            BrowserKind::Chrome => {
+                has_app_path("chrome.exe")
+                    || program_files
+                        .iter()
+                        .flatten()
+                        .any(|dir| dir.join(r"Google\Chrome\Application\chrome.exe").is_file())
+                    || local
+                        .as_deref()
+                        .is_some_and(|dir| dir.join(r"Google\Chrome\User Data").is_dir())
+            }
+            BrowserKind::Edge => {
+                has_app_path("msedge.exe")
+                    || program_files
+                        .iter()
+                        .flatten()
+                        .any(|dir| dir.join(r"Microsoft\Edge\Application\msedge.exe").is_file())
+                    || local
+                        .as_deref()
+                        .is_some_and(|dir| dir.join(r"Microsoft\Edge\User Data").is_dir())
+            }
+            BrowserKind::Firefox => {
+                has_app_path("firefox.exe")
+                    || program_files
+                        .iter()
+                        .flatten()
+                        .any(|dir| dir.join(r"Mozilla Firefox\firefox.exe").is_file())
+                    || roaming
+                        .as_deref()
+                        .is_some_and(|dir| dir.join(r"Mozilla\Firefox").is_dir())
+            }
+        };
+        if found {
+            installed.push(browser);
+        }
+    }
+    installed
+}
+
+/// 检查指定浏览器的 Native Messaging 注册状态（当前平台默认位置）。
+pub fn inspect_registration(
+    browser: BrowserKind,
+    host_exe: &Path,
+    data_dir: &Path,
+) -> BrowserRegistration {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = data_dir;
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return BrowserRegistration::NotRegistered(RegistrationIssue::Io(
+                "找不到用户主目录".to_owned(),
+            ));
+        };
+        inspect_unix_registration(browser, &home, true, host_exe)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = data_dir;
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return BrowserRegistration::NotRegistered(RegistrationIssue::Io(
+                "找不到用户主目录".to_owned(),
+            ));
+        };
+        inspect_unix_registration(browser, &home, false, host_exe)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        inspect_windows_registration(browser, host_exe, data_dir)
+    }
+}
+
+/// 在指定 `home` 下检查 Unix（macOS / Linux）Native Messaging 注册状态。
+pub fn inspect_unix_registration(
+    browser: BrowserKind,
+    home: &Path,
+    macos: bool,
+    host_exe: &Path,
+) -> BrowserRegistration {
+    let path = unix_manifest_path(browser, home, macos);
+    match fs::read_to_string(&path) {
+        Ok(content) => validate_native_manifest_json(browser, &content, host_exe),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest)
+        }
+        Err(error) => BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string())),
+    }
+}
+
+/// 为指定浏览器注册用户级 Native Messaging 清单（当前平台）。
+pub fn register_native_host(
+    browser: BrowserKind,
+    host_exe: &Path,
+    data_dir: &Path,
+) -> Result<PathBuf, Error> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = data_dir;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::InvalidInput("找不到用户主目录".to_owned()))?;
+        register_unix_native_host(browser, &home, true, host_exe)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = data_dir;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::InvalidInput("找不到用户主目录".to_owned()))?;
+        register_unix_native_host(browser, &home, false, host_exe)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        register_windows_native_host(browser, host_exe, data_dir)
+    }
+}
+
+/// 在指定 `home` 下写入 Unix（macOS / Linux）Native Messaging 清单文件。
+pub fn register_unix_native_host(
+    browser: BrowserKind,
+    home: &Path,
+    macos: bool,
+    host_exe: &Path,
+) -> Result<PathBuf, Error> {
+    let manifest_path = unix_manifest_path(browser, home, macos);
+    let content = build_native_manifest_json(browser, host_exe, &[])?;
+    write_manifest_atomic(&manifest_path, &content)?;
+    Ok(manifest_path)
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_windows_registration(
+    browser: BrowserKind,
+    host_exe: &Path,
+    data_dir: &Path,
+) -> BrowserRegistration {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+
+    let subkey = windows_registry_subkey(browser);
+    let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(&subkey, KEY_READ) {
+        Ok(key) => key,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest);
+        }
+        Err(error) => {
+            return BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string()));
+        }
+    };
+    let manifest_path: String = match key.get_value("") {
+        Ok(val) => val,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest);
+        }
+        Err(error) => {
+            return BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string()));
+        }
+    };
+    let path = PathBuf::from(&manifest_path);
+    // 核对注册表指向的清单路径与当前 data_dir 下的期望路径一致（防止便携模式与安装模式切换后静默沿用旧清单）
+    let expected_manifest = windows_manifest_path(browser, data_dir);
+    if !same_executable(&path, &expected_manifest) {
+        return BrowserRegistration::NotRegistered(RegistrationIssue::PathMismatch);
+    }
+    match fs::read_to_string(&path) {
+        Ok(content) => validate_native_manifest_json(browser, &content, host_exe),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest)
+        }
+        Err(error) => BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string())),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_native_host(
+    browser: BrowserKind,
+    host_exe: &Path,
+    data_dir: &Path,
+) -> Result<PathBuf, Error> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let manifest_path = windows_manifest_path(browser, data_dir);
+    let content = build_native_manifest_json(browser, host_exe, &[])?;
+    write_manifest_atomic(&manifest_path, &content)?;
+    let manifest_str = manifest_path.to_str().ok_or_else(|| {
+        Error::InvalidInput(format!("清单路径不是 UTF-8：{}", manifest_path.display()))
+    })?;
+    let subkey = windows_registry_subkey(browser);
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(&subkey)
+        .map_err(|cause| Error::Io {
+            action: crate::IoAction::Create,
+            path: PathBuf::from(&subkey),
+            cause,
+        })?;
+    key.set_value("", &manifest_str)
+        .map_err(|cause| Error::Io {
+            action: crate::IoAction::Create,
+            path: PathBuf::from(&subkey),
+            cause,
+        })?;
+    Ok(manifest_path)
+}
+
+/// 原子写入 Native Messaging 清单文件（父目录不存在时自动创建）。
+pub fn write_manifest_atomic(path: &Path, content: &str) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|cause| Error::Io {
+            action: crate::IoAction::Create,
+            path: parent.to_path_buf(),
+            cause,
+        })?;
+    }
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp_path = PathBuf::from(temp);
+    fs::write(&temp_path, content.as_bytes()).map_err(|cause| Error::Io {
+        action: crate::IoAction::Create,
+        path: temp_path.clone(),
+        cause,
+    })?;
+    fs::rename(&temp_path, path).map_err(|cause| {
+        let _cleaned = fs::remove_file(&temp_path);
+        Error::Io {
+            action: crate::IoAction::Create,
+            path: path.to_path_buf(),
+            cause,
+        }
+    })?;
+    Ok(())
+}
+
+/// 一次为所有已安装的浏览器自动注册 Native Messaging 清单，返回各浏览器的检查结果。
+pub fn register_all_installed(
+    host_exe: &Path,
+    data_dir: &Path,
+) -> Vec<(BrowserKind, BrowserRegistration)> {
+    let installed = detect_installed_browsers();
+    let mut results = Vec::with_capacity(installed.len());
+    for browser in installed {
+        let reg = match register_native_host(browser, host_exe, data_dir) {
+            Ok(_) => inspect_registration(browser, host_exe, data_dir),
+            Err(error) => {
+                BrowserRegistration::NotRegistered(RegistrationIssue::Io(error.to_string()))
+            }
+        };
+        results.push((browser, reg));
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "solen-browser-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn browser_kind_roundtrip_and_metadata() {
+        for kind in BrowserKind::ALL {
+            assert_eq!(BrowserKind::parse(kind.code()), Some(kind));
+            assert_eq!(
+                BrowserKind::parse(&kind.display_name().to_uppercase()),
+                Some(kind)
+            );
+            assert!(kind.store_url().starts_with("https://"));
+        }
+        assert_eq!(BrowserKind::parse("safari"), None);
+        assert!(BrowserKind::Chrome.is_chromium());
+        assert!(BrowserKind::Edge.is_chromium());
+        assert!(!BrowserKind::Firefox.is_chromium());
+    }
+
+    #[test]
+    fn extension_and_site_rules_normalize_and_match() {
+        let exts = parse_browser_extensions(" .ZIP, rar  7z ; .MP4 zip ").unwrap();
+        assert_eq!(exts, vec!["zip", "rar", "7z", "mp4"]);
+        assert!(parse_browser_extensions("bad/ext").is_err());
+
+        let sites = normalize_excluded_sites(&[
+            "https://Docs.Google.com/document/d/1",
+            "*.example.test",
+            "mail.example.test:8443/inbox",
+            "docs.google.com",
+        ])
+        .unwrap();
+        assert_eq!(
+            sites,
+            vec!["docs.google.com", "example.test", "mail.example.test"]
+        );
+        assert!(parse_site_host("   ").is_err());
+        assert!(parse_site_host("bad host").is_err());
+
+        let settings = BrowserSettings {
+            auto_takeover: true,
+            min_size_bytes: DEFAULT_MIN_SIZE_BYTES,
+            extensions: exts,
+            excluded_sites: sites,
+        };
+        assert!(settings.is_site_excluded("docs.google.com"));
+        assert!(settings.is_site_excluded("sub.docs.google.com"));
+        assert!(settings.is_site_excluded("sub.example.test"));
+        assert!(!settings.is_site_excluded("notexample.test"));
+        assert!(settings.matches_extension("archive.ZIP"));
+        assert!(settings.matches_extension("mp4"));
+        assert!(!settings.matches_extension("readme.txt"));
+    }
+
+    #[test]
+    fn sensitive_headers_split_and_merge() {
+        let input = vec![
+            ("User-Agent".to_owned(), "Mozilla/5.0".to_owned()),
+            ("Cookie".to_owned(), "sid=secret123".to_owned()),
+            ("Authorization".to_owned(), "Bearer top-secret".to_owned()),
+            ("Referer".to_owned(), "https://example.test/p".to_owned()),
+        ];
+        let (safe, secret) = split_sensitive_headers(&input);
+        assert_eq!(safe.len(), 2);
+        assert_eq!(secret.len(), 2);
+        assert!(safe.iter().all(|(k, _)| !is_sensitive_header_name(k)));
+        let merged = merge_ephemeral_headers(&safe, &secret);
+        assert_eq!(merged.len(), 4);
+        assert!(
+            merged
+                .iter()
+                .any(|(k, v)| k == "Cookie" && v == "sid=secret123")
+        );
+    }
+
+    #[test]
+    fn version_outdated_comparison() {
+        assert!(!is_extension_version_outdated("0.7.0", "0.7.0"));
+        assert!(!is_extension_version_outdated("0.7.1", "0.7.0"));
+        assert!(!is_extension_version_outdated("1.0.0", "0.7.0"));
+        assert!(is_extension_version_outdated("0.6.9", "0.7.0"));
+        assert!(is_extension_version_outdated("invalid", "0.7.0"));
+    }
+
+    #[test]
+    fn native_manifest_build_validate_and_unix_registration() {
+        let root = temp_dir("unix-reg");
+        let home = root.join("home");
+        let exe = root.join("solen");
+        fs::write(&exe, b"bin").unwrap();
+        let other_exe = root.join("solen-old");
+        fs::write(&other_exe, b"old").unwrap();
+
+        assert!(is_valid_chromium_extension_id(CHROMIUM_EXTENSION_ID));
+        for macos in [true, false] {
+            for browser in BrowserKind::ALL {
+                assert_eq!(
+                    inspect_unix_registration(browser, &home, macos, &exe),
+                    BrowserRegistration::NotRegistered(RegistrationIssue::MissingManifest)
+                );
+                let written = register_unix_native_host(browser, &home, macos, &exe).unwrap();
+                assert!(written.is_file());
+                let raw = fs::read_to_string(&written).unwrap();
+                // 确认 path 字段为纯可执行文件路径，不含命令行参数
+                let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(json["path"].as_str(), exe.to_str());
+                assert_eq!(json["type"].as_str(), Some("stdio"));
+                assert_eq!(json["name"].as_str(), Some(NATIVE_HOST_NAME));
+                assert_eq!(
+                    inspect_unix_registration(browser, &home, macos, &exe),
+                    BrowserRegistration::Registered
+                );
+                assert_eq!(
+                    inspect_unix_registration(browser, &home, macos, &other_exe),
+                    BrowserRegistration::NotRegistered(RegistrationIssue::PathMismatch)
+                );
+            }
+        }
+        // Windows 路径与注册表键格式校验
+        assert!(
+            windows_manifest_path(BrowserKind::Chrome, &root)
+                .ends_with(format!("native-messaging/{NATIVE_HOST_NAME}.chromium.json"))
+        );
+        assert!(
+            windows_manifest_path(BrowserKind::Firefox, &root)
+                .ends_with(format!("native-messaging/{NATIVE_HOST_NAME}.firefox.json"))
+        );
+        assert!(windows_registry_subkey(BrowserKind::Edge).contains("Microsoft\\Edge"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn detect_installed_macos_and_linux_paths() {
+        let root = temp_dir("detect");
+        let apps = root.join("Applications");
+        let home = root.join("home");
+        fs::create_dir_all(apps.join("Google Chrome.app")).unwrap();
+        fs::create_dir_all(home.join("Library/Application Support/Firefox")).unwrap();
+        let found_mac = detect_installed_macos(Some(&home), &apps);
+        assert_eq!(found_mac, vec![BrowserKind::Chrome, BrowserKind::Firefox]);
+
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("microsoft-edge"), b"").unwrap();
+        fs::create_dir_all(home.join(".mozilla/firefox")).unwrap();
+        let found_linux = detect_installed_linux(Some(&home), Some(bin.as_os_str()));
+        assert_eq!(found_linux, vec![BrowserKind::Edge, BrowserKind::Firefox]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

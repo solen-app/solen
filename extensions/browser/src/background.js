@@ -1,0 +1,1505 @@
+// Solen 浏览器扩展后台脚本（Chrome / Edge MV3 Service Worker 与 Firefox MV3 Event Page 共用）。
+//
+// 职责：
+// 1. 维护与 Solen 桌面端的 Native Messaging 握手与规则同步（仅存内存，私密窗口零持久化）；
+// 2. 自动接管幂等 GET 下载（按应用设置过滤总开关/最小大小/扩展名/排除站点、支持 Option/Alt 临时放行）；
+//    - 仅在主程序明确返回 { ok: true, accepted: true } 后才取消浏览器下载；
+//    - 主程序未运行、超时、拒绝或建单失败时严禁取消浏览器下载，实现零丢单；
+// 3. 右键菜单「用 Solen 下载」单条链接/媒体，以及「用 Solen 下载全部链接」（选区优先，严格按目标源隔离 Cookie，
+//    严禁向第三方跨站外链混发主页面 Cookie，提交至宿主批量预览且默认批次标题为网页标题）；
+// 4. 嗅探当前标签页媒体流（HLS / DASH / MP4 / FLV 等），合并页面 DOM 与 EME DRM 信号，
+//    支持弹窗多选批量提交（DRM/不可下载项禁选禁提交）与可按站点关闭的视频悬浮按钮（无痕站点开关绝不写 storage.local）。
+
+import {
+  ALT_BYPASS_WINDOW_MS,
+  CONTEXT_MENU_DOWNLOAD_ALL_ID,
+  CONTEXT_MENU_DOWNLOAD_ID,
+  DEFAULT_RULES,
+  EXTENSION_VERSION,
+  MAX_BATCH_ITEMS,
+  MAX_MEDIA_PER_TAB,
+  METHOD_CACHE_TTL_MS,
+  STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
+} from "./shared/constants.js";
+import {
+  MAX_BATCH_FRAME_BYTES,
+  buildTargetHeaders,
+  collectDownloadableLinks,
+  filterSelectableMediaItems,
+  isHttpsDowngrade,
+  isSameSiteForCookies,
+  packBatchItemsWithHeaderTable,
+  utf8JsonByteLength,
+} from "./shared/batch.js";
+import {
+  classifyMediaResource,
+  formatDrmSystem,
+  inspectDashManifest,
+  inspectHlsManifest,
+  resolveSupportStatus,
+} from "./shared/media.js";
+import { NativeBridgeClient, api } from "./shared/native.js";
+import {
+  applyOverlaySiteToggle,
+  isOverlayDisabledForHost,
+} from "./shared/overlay.js";
+import {
+  extractHttpHost,
+  isPrivateCookieStore,
+  resolveEffectiveDownloadMethod,
+  shouldAutoTakeover,
+} from "./shared/rules.js";
+
+const bridge = new NativeBridgeClient();
+
+/** 运行态宿主连接状态（仅内存，不持久化任何私密信息） */
+const hostState = {
+  reachable: false,
+  appRunning: false,
+  hostVersion: null,
+  rules: { ...DEFAULT_RULES },
+  lastCheckedAt: 0,
+  lastError: null,
+};
+
+/** 普通窗口持久化的禁用视频悬浮按钮站点列表 */
+let persistedDisabledOverlayHosts = [];
+let overlayPrefsLoaded = false;
+
+/** 无痕/私密会话内按站点覆盖视频悬浮按钮开关（仅存内存，绝不写入 storage.local） */
+let sessionOverlayOverrides = {};
+
+/** @type {Map<number, { text: string, at: number }>} 纯内存记录标签页最近一次交接失败原因，供弹窗展示 */
+const tabLastFeedback = new Map();
+
+/** @type {Map<string, { method: string, at: number }>} 短期记录 URL 对应请求方法，识别 POST 下载并放行 */
+const recentRequestMethods = new Map();
+
+/** @type {Map<string, { method: string, at: number }>} 按 requestId 固定记录重定向链初始方法，防止 302/303 重定向后被 GET 覆盖 */
+const requestMethodById = new Map();
+
+/** @type {Map<number, number>} 按 tabId 记录 Option/Alt 按下放行截止时间戳 */
+const altBypassByTab = new Map();
+let globalAltBypassUntil = 0;
+
+/** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
+const tabMedia = new Map();
+
+/** @type {Map<number, ReturnType<typeof setTimeout>>} 按 tabId 防抖推送媒体更新给视频悬浮条 */
+const overlayPushTimers = new Map();
+
+/** @type {Set<number>} 已完成最终判定的浏览器下载 ID，避免重复接管 */
+const handledDownloads = new Set();
+
+/** @type {Set<number>} 正在异步评估/交接中的浏览器下载 ID，防重入 */
+const inFlightDownloads = new Set();
+
+/** @type {Map<number, string>} Firefox 异步评估窗口期收到的新文件名，评估结束后补评一次 */
+const pendingFilenames = new Map();
+
+function i18nMsg(key, fallback) {
+  try {
+    const text = api.i18n?.getMessage?.(key);
+    if (text) return text;
+  } catch {
+    // 忽略
+  }
+  return fallback;
+}
+
+function promisify(fn, ...args) {
+  if (typeof globalThis.browser !== "undefined") {
+    return fn(...args);
+  }
+  return new Promise((resolve, reject) => {
+    fn(...args, (result) => {
+      if (api.runtime.lastError) {
+        reject(new Error(api.runtime.lastError.message));
+      } else {
+        resolve(result);
+      }
+    });
+  });
+}
+
+function sendTabMessage(tabId, message, options) {
+  if (!api.tabs?.sendMessage || typeof tabId !== "number" || tabId < 0) {
+    return Promise.resolve(null);
+  }
+  try {
+    if (typeof globalThis.browser !== "undefined") {
+      return options ? api.tabs.sendMessage(tabId, message, options) : api.tabs.sendMessage(tabId, message);
+    }
+    return new Promise((resolve) => {
+      const cb = (res) => {
+        if (api.runtime.lastError) {
+          resolve(null);
+        } else {
+          resolve(res ?? null);
+        }
+      };
+      if (options) {
+        api.tabs.sendMessage(tabId, message, options, cb);
+      } else {
+        api.tabs.sendMessage(tabId, message, cb);
+      }
+    });
+  } catch {
+    return Promise.resolve(null);
+  }
+}
+
+async function ensureOverlayPrefsLoaded() {
+  if (overlayPrefsLoaded) {
+    return persistedDisabledOverlayHosts;
+  }
+  overlayPrefsLoaded = true;
+  if (!api.storage?.local) {
+    return persistedDisabledOverlayHosts;
+  }
+  try {
+    const stored = await promisify(
+      api.storage.local.get.bind(api.storage.local),
+      [STORAGE_KEY_OVERLAY_DISABLED_HOSTS],
+    );
+    const list = stored?.[STORAGE_KEY_OVERLAY_DISABLED_HOSTS];
+    if (Array.isArray(list)) {
+      persistedDisabledOverlayHosts = list.filter((s) => typeof s === "string" && s.trim());
+    }
+  } catch {
+    // 忽略存储读取错误，默认全部站点开启
+  }
+  return persistedDisabledOverlayHosts;
+}
+
+function isOverlayEnabledForTab(pageUrl, incognito) {
+  const host = extractHttpHost(pageUrl);
+  if (!host) {
+    return false;
+  }
+  const overrides = incognito ? sessionOverlayOverrides : {};
+  return !isOverlayDisabledForHost(host, persistedDisabledOverlayHosts, overrides);
+}
+
+async function setOverlaySiteEnabled(host, enabled, incognito) {
+  await ensureOverlayPrefsLoaded();
+  const next = applyOverlaySiteToggle({
+    host,
+    enabled: Boolean(enabled),
+    incognito: Boolean(incognito),
+    persistedDisabledHosts: persistedDisabledOverlayHosts,
+    sessionOverrides: sessionOverlayOverrides,
+  });
+  persistedDisabledOverlayHosts = next.persistedDisabledHosts;
+  sessionOverlayOverrides = next.sessionOverrides;
+  // 私密窗口零持久化铁律：incognito === true 时 shouldPersist 恒为 false，绝不触碰 storage.local
+  if (next.shouldPersist && api.storage?.local) {
+    try {
+      await promisify(api.storage.local.set.bind(api.storage.local), {
+        [STORAGE_KEY_OVERLAY_DISABLED_HOSTS]: persistedDisabledOverlayHosts,
+      });
+    } catch {
+      // 存储写入失败不影响当前内存态
+    }
+  }
+  await broadcastOverlayStateToHost(host, !next.disabled, Boolean(incognito));
+  return !next.disabled;
+}
+
+async function broadcastOverlayStateToHost(targetHost, enabled, incognito) {
+  if (!api.tabs?.query) {
+    return;
+  }
+  try {
+    const tabs = await promisify(api.tabs.query.bind(api.tabs), {});
+    if (!Array.isArray(tabs)) {
+      return;
+    }
+    for (const tab of tabs) {
+      if (!tab || typeof tab.id !== "number") continue;
+      if (Boolean(tab.incognito) !== incognito && incognito) continue;
+      if (extractHttpHost(tab.url || "") !== targetHost) continue;
+      const tabEnabled = isOverlayEnabledForTab(tab.url || "", Boolean(tab.incognito));
+      void sendTabMessage(tab.id, {
+        type: "overlay_state_updated",
+        enabled: incognito ? enabled : tabEnabled,
+      });
+    }
+  } catch {
+    // 忽略广播错误
+  }
+}
+
+async function maybeClearSessionOverlayOverrides(removedTabId = -1) {
+  if (Object.keys(sessionOverlayOverrides).length === 0 || !api.tabs?.query) {
+    return;
+  }
+  try {
+    const tabs = await promisify(api.tabs.query.bind(api.tabs), {});
+    const hasIncognito =
+      Array.isArray(tabs) &&
+      tabs.some((t) => t && t.id !== removedTabId && Boolean(t.incognito));
+    if (!hasIncognito) {
+      sessionOverlayOverrides = {};
+    }
+  } catch {
+    // 忽略查询异常
+  }
+}
+
+function recordTabFeedback(tabId, text) {
+  if (typeof tabId !== "number" || tabId < 0 || !text) {
+    return;
+  }
+  tabLastFeedback.set(tabId, { text: String(text), at: Date.now() });
+}
+
+function consumeTabFeedback(tabId) {
+  const entry = tabLastFeedback.get(tabId);
+  if (!entry) {
+    return null;
+  }
+  tabLastFeedback.delete(tabId);
+  if (Date.now() - entry.at > 120_000) {
+    return null;
+  }
+  return entry.text;
+}
+
+async function syncHostAndRules() {
+  try {
+    const reply = await bridge.request("hello", {}, 3000);
+    hostState.reachable = true;
+    hostState.appRunning = Boolean(reply.appRunning);
+    hostState.hostVersion = typeof reply.hostVersion === "string" ? reply.hostVersion : null;
+    hostState.lastError = null;
+    if (reply.rules && typeof reply.rules === "object") {
+      hostState.rules = {
+        autoTakeover: Boolean(reply.rules.autoTakeover),
+        minSizeBytes: Number(reply.rules.minSizeBytes ?? DEFAULT_RULES.minSizeBytes),
+        extensions: Array.isArray(reply.rules.extensions) ? reply.rules.extensions : DEFAULT_RULES.extensions,
+        excludedSites: Array.isArray(reply.rules.excludedSites) ? reply.rules.excludedSites : [],
+      };
+    }
+  } catch (err) {
+    hostState.reachable = false;
+    hostState.appRunning = false;
+    hostState.lastError = err instanceof Error ? err.message : String(err);
+  } finally {
+    hostState.lastCheckedAt = Date.now();
+  }
+  return { ...hostState };
+}
+
+function setupContextMenu() {
+  try {
+    api.contextMenus.removeAll(() => {
+      api.contextMenus.create({
+        id: CONTEXT_MENU_DOWNLOAD_ID,
+        title: api.i18n.getMessage("contextDownloadLink") || "Download with Solen",
+        contexts: ["link", "video", "audio"],
+      });
+      api.contextMenus.create({
+        id: CONTEXT_MENU_DOWNLOAD_ALL_ID,
+        title: api.i18n.getMessage("contextDownloadAllLinks") || "Download all links with Solen",
+        contexts: ["page", "selection", "link"],
+      });
+    });
+  } catch {
+    // 忽略重复创建或浏览器不支持的上下文错误
+  }
+}
+
+function pruneMethodCache(now) {
+  for (const [key, entry] of recentRequestMethods) {
+    if (now - entry.at > METHOD_CACHE_TTL_MS) {
+      recentRequestMethods.delete(key);
+    }
+  }
+  for (const [reqId, entry] of requestMethodById) {
+    if (now - entry.at > METHOD_CACHE_TTL_MS) {
+      requestMethodById.delete(reqId);
+    }
+  }
+}
+
+function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
+  let bucket = tabMedia.get(tabId);
+  if (!bucket) {
+    bucket = {
+      pageUrl,
+      incognito,
+      drmDetected: false,
+      drmSystem: null,
+      items: new Map(),
+    };
+    tabMedia.set(tabId, bucket);
+  } else {
+    if (pageUrl) bucket.pageUrl = pageUrl;
+    if (incognito) bucket.incognito = true;
+  }
+  return bucket;
+}
+
+function scheduleOverlayMediaPush(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) {
+    return;
+  }
+  if (overlayPushTimers.has(tabId)) {
+    return;
+  }
+  const timer = setTimeout(() => {
+    overlayPushTimers.delete(tabId);
+    const bucket = tabMedia.get(tabId);
+    if (!bucket) return;
+    void sendTabMessage(tabId, {
+      type: "overlay_media_updated",
+      drmDetected: Boolean(bucket.drmDetected),
+      drmSystem: bucket.drmSystem || null,
+      media: Array.from(bucket.items.values()),
+    });
+  }, 150);
+  overlayPushTimers.set(tabId, timer);
+}
+
+function recordMediaItem(tabId, rawItem) {
+  if (tabId < 0 || !rawItem || !rawItem.url) {
+    return;
+  }
+  const bucket = getTabMediaBucket(tabId, rawItem.pageUrl || "", Boolean(rawItem.incognito));
+  const existing = bucket.items.get(rawItem.url);
+  const drm = Boolean(rawItem.drm || existing?.drm || bucket.drmDetected);
+  const drmSystem = rawItem.drmSystem || existing?.drmSystem || bucket.drmSystem || null;
+  const downloadable = rawItem.downloadable ?? existing?.downloadable ?? true;
+  const merged = {
+    url: rawItem.url,
+    format: rawItem.format || existing?.format || "MEDIA",
+    filename: rawItem.filename || existing?.filename || deriveNameFromUrl(rawItem.url),
+    sizeBytes: rawItem.sizeBytes ?? existing?.sizeBytes ?? null,
+    durationSec: rawItem.durationSec ?? existing?.durationSec ?? null,
+    quality: rawItem.quality || existing?.quality || null,
+    width: rawItem.width ?? existing?.width ?? null,
+    height: rawItem.height ?? existing?.height ?? null,
+    contentType: rawItem.contentType || existing?.contentType || null,
+    pageUrl: rawItem.pageUrl || existing?.pageUrl || bucket.pageUrl || "",
+    downloadable,
+    drm,
+    drmSystem,
+    status: resolveSupportStatus({ downloadable, drm }),
+    seenAt: existing?.seenAt || Date.now(),
+  };
+  bucket.items.set(rawItem.url, merged);
+  if (bucket.items.size > MAX_MEDIA_PER_TAB) {
+    const oldestKey = bucket.items.keys().next().value;
+    if (oldestKey) bucket.items.delete(oldestKey);
+  }
+  scheduleOverlayMediaPush(tabId);
+}
+
+function deriveNameFromUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const seg = parsed.pathname.split("/").filter(Boolean).pop();
+    return seg ? decodeURIComponent(seg) : parsed.hostname;
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
+ * 解析标签页对应的 Cookie Store ID：
+ * - Chromium 往往不提供 `tab.cookieStoreId`，需要经 `cookies.getAllCookieStores()` 按 `tabId` 查找；
+ * - 无痕/私密窗口（`incognito === true`）严禁回退普通默认 store（`"0"` / `"firefox-default"`）
+ *   或 Firefox Multi-Account Containers（`"firefox-container-*"`），仅允许匹配独立私密 store；
+ *   找不到私密 store 时返回 `null`，避免把普通窗口登录态混入无痕下载。
+ */
+async function resolveCookieStoreId(tabId, incognito, explicitStoreId) {
+  if (explicitStoreId && (!incognito || isPrivateCookieStore(explicitStoreId))) {
+    return explicitStoreId;
+  }
+  if (!api.cookies?.getAllCookieStores) {
+    return incognito ? null : undefined;
+  }
+  try {
+    const stores = await promisify(api.cookies.getAllCookieStores.bind(api.cookies));
+    if (!Array.isArray(stores)) {
+      return incognito ? null : undefined;
+    }
+    if (typeof tabId === "number" && tabId >= 0) {
+      const matched = stores.find(
+        (store) => Array.isArray(store.tabIds) && store.tabIds.includes(tabId),
+      );
+      if (matched?.id) {
+        if (incognito && !isPrivateCookieStore(matched.id)) {
+          return null;
+        }
+        return matched.id;
+      }
+    }
+    if (incognito) {
+      const privateStore = stores.find((store) => isPrivateCookieStore(store.id));
+      return privateStore ? privateStore.id : null;
+    }
+    return undefined;
+  } catch {
+    return incognito ? null : undefined;
+  }
+}
+
+/**
+ * 为单条目标地址收集请求头（严格按目标源隔离 Cookie）：
+ * - 始终使用 `query = { url: downloadUrl }` 查询严格匹配目标 URL 自身的 Cookie，绝不把 `pageUrl` 域名的 Cookie 套给其他域名；
+ * - 当 `strictSameSiteCookies === true`（批量「下载全部链接」）时，额外校验 `isSameSiteForCookies(pageUrl, downloadUrl)`，
+ *   对跨站第三方外链与 HTTPS->HTTP 降级链接绝不附加任何 Cookie；
+ * - 无痕窗口未能定位独立私密 Cookie Store 时绝不读取普通/容器 Store。
+ */
+async function collectHeaders(
+  downloadUrl,
+  pageUrl,
+  cookieStoreId,
+  incognito = false,
+  { strictSameSiteCookies = false } = {},
+) {
+  if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+    return [];
+  }
+  const userAgent = typeof navigator !== "undefined" && navigator.userAgent ? navigator.userAgent : "";
+  let cookieHeader = "";
+  const downgrade = isHttpsDowngrade(pageUrl, downloadUrl);
+  const allowCookies =
+    Boolean(api.cookies) &&
+    !downgrade &&
+    (!incognito || isPrivateCookieStore(cookieStoreId)) &&
+    (!strictSameSiteCookies || isSameSiteForCookies(pageUrl, downloadUrl));
+  if (allowCookies) {
+    try {
+      const query = { url: downloadUrl };
+      if (cookieStoreId) {
+        query.storeId = cookieStoreId;
+      }
+      const cookies = await promisify(api.cookies.getAll.bind(api.cookies), query);
+      if (Array.isArray(cookies) && cookies.length > 0) {
+        cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+      }
+    } catch {
+      // 无权读取 Cookie 时照常提交，不阻断交接
+    }
+  }
+  return buildTargetHeaders({
+    targetUrl: downloadUrl,
+    pageUrl,
+    userAgent,
+    cookieHeader,
+    strictSameSiteCookies,
+  });
+}
+
+async function resolveTabContext(tabId, fallbackIncognito = false) {
+  if (typeof tabId === "number" && tabId >= 0) {
+    try {
+      const tab = await promisify(api.tabs.get.bind(api.tabs), tabId);
+      if (tab) {
+        const incognito = Boolean(tab.incognito || fallbackIncognito);
+        const cookieStoreId = await resolveCookieStoreId(tabId, incognito, tab.cookieStoreId);
+        return {
+          pageUrl: tab.url || "",
+          pageTitle: tab.title || "",
+          incognito,
+          cookieStoreId,
+        };
+      }
+    } catch {
+      // 标签页可能已关闭
+    }
+  }
+  const incognito = Boolean(fallbackIncognito);
+  const cookieStoreId = await resolveCookieStoreId(-1, incognito, undefined);
+  return {
+    pageUrl: "",
+    pageTitle: "",
+    incognito,
+    cookieStoreId,
+  };
+}
+
+/**
+ * 将单条下载提交给 Solen 桌面端（自动接管 / 右键 / 弹窗 / 悬浮条共用）。
+ * 返回主程序原始应答；调用方仅在 `reply.ok && reply.accepted` 时才可取消浏览器下载。
+ */
+async function submitSingleDownload({
+  mode,
+  url,
+  pageUrl,
+  filename,
+  incognito,
+  cookieStoreId,
+  method = "GET",
+  strictSameSiteCookies = false,
+}) {
+  const headers = await collectHeaders(url, pageUrl, cookieStoreId, Boolean(incognito), {
+    strictSameSiteCookies,
+  });
+  const reply = await bridge.request(
+    "download",
+    {
+      mode,
+      url,
+      pageUrl: pageUrl || null,
+      filename: filename || null,
+      headers,
+      incognito: Boolean(incognito),
+      method,
+    },
+    6000,
+  );
+  if (typeof reply.appRunning === "boolean") {
+    hostState.appRunning = reply.appRunning;
+    hostState.reachable = true;
+  }
+  return reply;
+}
+
+/**
+ * 将批量链接或多选媒体提交给 Solen 桌面端进入第 7 批批量预览。
+ */
+async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
+  const packed = packBatchItemsWithHeaderTable(items);
+  const payload = {
+    pageUrl: pageUrl || null,
+    pageTitle: pageTitle || null,
+    incognito: Boolean(incognito),
+    headerTable: packed.headerTable,
+    items: packed.items,
+  };
+  if (utf8JsonByteLength(payload) > MAX_BATCH_FRAME_BYTES) {
+    return {
+      ok: false,
+      accepted: false,
+      appRunning: hostState.appRunning,
+      code: "frame-too-large",
+      message: i18nMsg(
+        "errBatchTooLarge",
+        "Batch payload exceeds messaging frame limit. Select fewer links and retry.",
+      ),
+    };
+  }
+  const reply = await bridge.request("download_batch", payload, 10_000);
+  if (typeof reply.appRunning === "boolean") {
+    hostState.appRunning = reply.appRunning;
+    hostState.reachable = true;
+  }
+  return reply;
+}
+
+/**
+ * 分批并发收集多条链接/媒体的请求头，严格按目标源隔离 Cookie。
+ */
+async function buildBatchSubmissionItems(rawEntries, { pageUrl, cookieStoreId, incognito, strictSameSiteCookies }) {
+  const out = new Array(rawEntries.length);
+  const CONCURRENCY = 16;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < rawEntries.length) {
+      const idx = cursor++;
+      const entry = rawEntries[idx];
+      const itemPageUrl = entry.pageUrl || pageUrl;
+      const headers = await collectHeaders(entry.url, itemPageUrl, cookieStoreId, Boolean(incognito), {
+        strictSameSiteCookies,
+      });
+      out[idx] = {
+        url: entry.url,
+        filename: entry.filename || null,
+        format: entry.format || null,
+        mediaKind: entry.mediaKind || entry.format || null,
+        sizeBytes: entry.sizeBytes ?? null,
+        durationSec: entry.durationSec ?? null,
+        width: entry.width ?? null,
+        height: entry.height ?? null,
+        headers,
+      };
+    }
+  }
+  const workers = [];
+  const count = Math.min(CONCURRENCY, rawEntries.length);
+  for (let i = 0; i < count; i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  return out;
+}
+
+async function handleContextDownloadAllLinks(info, tab) {
+  const tabId = tab?.id ?? -1;
+  if (tabId < 0) {
+    return;
+  }
+  const ctx = await resolveTabContext(tabId, Boolean(tab?.incognito));
+  const pageUrl = ctx.pageUrl || info.pageUrl || "";
+  const pageTitle = ctx.pageTitle || tab?.title || "";
+
+  let rawLinks = [];
+  // 若右键发生在子 frame，优先尝试采集该 frame 的选区链接
+  if (typeof info.frameId === "number" && info.frameId > 0) {
+    const subResp = await sendTabMessage(
+      tabId,
+      { type: "collect_page_links", selectionOnly: true },
+      { frameId: info.frameId },
+    );
+    if (subResp && Array.isArray(subResp.links) && subResp.links.length > 0) {
+      rawLinks = subResp.links;
+    }
+  }
+  if (rawLinks.length === 0) {
+    const topResp = await sendTabMessage(
+      tabId,
+      { type: "collect_page_links", selectionOnly: false },
+      { frameId: 0 },
+    );
+    if (topResp && Array.isArray(topResp.links)) {
+      rawLinks = topResp.links;
+    }
+  }
+
+  const collected = collectDownloadableLinks(rawLinks, pageUrl, MAX_BATCH_ITEMS);
+  if (collected.length === 0) {
+    recordTabFeedback(
+      tabId,
+      api.i18n.getMessage("batchNoLinks") || "No downloadable links found on this page or selection",
+    );
+    return;
+  }
+
+  try {
+    if (collected.length === 1) {
+      const reply = await submitSingleDownload({
+        mode: "manual",
+        url: collected[0].url,
+        pageUrl,
+        filename: collected[0].filename || "",
+        incognito: ctx.incognito,
+        cookieStoreId: ctx.cookieStoreId,
+        method: "GET",
+        strictSameSiteCookies: true,
+      });
+      if (!reply || !reply.ok || !reply.accepted) {
+        recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+      }
+      return;
+    }
+    const items = await buildBatchSubmissionItems(collected, {
+      pageUrl,
+      cookieStoreId: ctx.cookieStoreId,
+      incognito: ctx.incognito,
+      strictSameSiteCookies: true,
+    });
+    const reply = await submitBatchDownload({
+      pageUrl,
+      pageTitle,
+      incognito: ctx.incognito,
+      items,
+    });
+    if (!reply || !reply.ok || !reply.accepted) {
+      recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+    }
+  } catch (err) {
+    recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
+  }
+}
+
+function markDownloadHandled(id) {
+  handledDownloads.add(id);
+  setTimeout(() => handledDownloads.delete(id), 60_000);
+}
+
+async function evaluateAndTakeoverDownload(item, options = {}) {
+  if (!item || typeof item.id !== "number") {
+    return;
+  }
+  if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) {
+    return;
+  }
+  const downloadUrl = item.finalUrl || item.url;
+  if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+    markDownloadHandled(item.id);
+    return;
+  }
+
+  let deferredMissingFilename = false;
+  inFlightDownloads.add(item.id);
+  try {
+    if (!hostState.appRunning || Date.now() - hostState.lastCheckedAt > 5000) {
+      await syncHostAndRules();
+    }
+
+    const now = Date.now();
+    pruneMethodCache(now);
+    const method = resolveEffectiveDownloadMethod({
+      itemMethod: item.method,
+      initialUrlMethod: item.url ? recentRequestMethods.get(item.url)?.method : "",
+      finalUrlMethod: recentRequestMethods.get(downloadUrl)?.method || "",
+    });
+
+    const itemIncognito = Boolean(item.incognito);
+    const activeTab = await getActiveTabSafe(itemIncognito);
+    const tabAltUntil = activeTab ? altBypassByTab.get(activeTab.id) || 0 : 0;
+    const altBypass = now < Math.max(tabAltUntil, globalAltBypassUntil);
+    const resolvedFilename =
+      options.filename || pendingFilenames.get(item.id) || item.filename || "";
+
+    const verdict = shouldAutoTakeover({
+      url: downloadUrl,
+      referrer: item.referrer || activeTab?.url || "",
+      filename: resolvedFilename,
+      fileSize: typeof item.fileSize === "number" ? item.fileSize : item.totalBytes,
+      method,
+      altBypass,
+      appRunning: hostState.appRunning,
+      rules: hostState.rules,
+    });
+
+    if (!verdict.takeover) {
+      if (options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
+        deferredMissingFilename = true;
+        return;
+      }
+      markDownloadHandled(item.id);
+      pendingFilenames.delete(item.id);
+      return;
+    }
+
+    markDownloadHandled(item.id);
+    pendingFilenames.delete(item.id);
+    const incognito = Boolean(itemIncognito || activeTab?.incognito);
+    const cookieStoreId = await resolveCookieStoreId(
+      activeTab?.id ?? -1,
+      incognito,
+      activeTab?.cookieStoreId,
+    );
+    const pageUrl = item.referrer || activeTab?.url || "";
+
+    const reply = await submitSingleDownload({
+      mode: "auto",
+      url: downloadUrl,
+      pageUrl,
+      filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
+      incognito,
+      cookieStoreId,
+      method,
+    });
+    // 严格零丢单红线：只有主程序明确接受建单后，才取消并移除浏览器自身下载
+    if (reply && reply.ok === true && reply.accepted === true) {
+      try {
+        await promisify(api.downloads.cancel.bind(api.downloads), item.id);
+      } catch {
+        // 下载可能已极快完成
+      }
+      try {
+        await promisify(api.downloads.erase.bind(api.downloads), { id: item.id });
+      } catch {
+        // 清理下载历史失败不影响主程序下载
+      }
+    }
+  } catch {
+    // 通信失败或超时：严禁取消浏览器下载，由浏览器继续完成
+  } finally {
+    inFlightDownloads.delete(item.id);
+  }
+
+  if (deferredMissingFilename && !handledDownloads.has(item.id) && pendingFilenames.has(item.id)) {
+    const arrivedFilename = pendingFilenames.get(item.id);
+    pendingFilenames.delete(item.id);
+    if (arrivedFilename) {
+      await evaluateAndTakeoverDownload(item, { filename: arrivedFilename });
+    }
+  }
+}
+
+async function getActiveTabSafe(preferIncognito = undefined) {
+  try {
+    const tabs = await promisify(api.tabs.query.bind(api.tabs), {
+      active: true,
+      lastFocusedWindow: true,
+    });
+    if (Array.isArray(tabs) && tabs.length > 0) {
+      if (preferIncognito === undefined || Boolean(tabs[0].incognito) === preferIncognito) {
+        return tabs[0];
+      }
+    }
+    if (preferIncognito !== undefined) {
+      const allActive = await promisify(api.tabs.query.bind(api.tabs), { active: true });
+      if (Array.isArray(allActive)) {
+        const matched = allActive.find((t) => Boolean(t.incognito) === preferIncognito);
+        if (matched) {
+          return matched;
+        }
+      }
+      return null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function inspectManifestForTab(tabId, url, format, incognito) {
+  // 私密窗口不额外发起持久化侧探测，仅使用已有响应/EME 信号
+  if (incognito || (format !== "HLS" && format !== "DASH")) {
+    return;
+  }
+  try {
+    const resp = await fetch(url, { method: "GET", credentials: "include" });
+    if (!resp.ok) return;
+    const text = await resp.text();
+    if (text.length > 512 * 1024) return;
+    const parsed = format === "HLS" ? inspectHlsManifest(text) : inspectDashManifest(text);
+    recordMediaItem(tabId, {
+      url,
+      format,
+      quality: parsed.quality,
+      width: parsed.width,
+      height: parsed.height,
+      durationSec: parsed.durationSec,
+      drm: parsed.drm,
+      drmSystem: parsed.drmSystem,
+    });
+  } catch {
+    // 跨域或鉴权限制时保持已有基础识别信息
+  }
+}
+
+// ---------- 事件监听注册 ----------
+
+api.runtime.onInstalled.addListener(() => {
+  setupContextMenu();
+  void ensureOverlayPrefsLoaded();
+  void syncHostAndRules();
+});
+
+api.runtime.onStartup.addListener(() => {
+  setupContextMenu();
+  void ensureOverlayPrefsLoaded();
+  void syncHostAndRules();
+});
+
+if (api.alarms) {
+  api.alarms.create("solen-keepalive", { periodInMinutes: 5 });
+  api.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === "solen-keepalive") {
+      void syncHostAndRules();
+    }
+  });
+}
+
+if (api.downloads?.onDeterminingFilename) {
+  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    try {
+      suggest();
+    } catch {
+      // 忽略浏览器已接管或重复调用
+    }
+    void evaluateAndTakeoverDownload(item, { filename: item?.filename || "" });
+  });
+} else {
+  if (api.downloads?.onCreated) {
+    api.downloads.onCreated.addListener((item) => {
+      void evaluateAndTakeoverDownload(item, { deferIfFilenameMissing: true });
+    });
+  }
+  if (api.downloads?.onChanged) {
+    api.downloads.onChanged.addListener((delta) => {
+      if (!delta || typeof delta.id !== "number" || !delta.filename?.current) {
+        return;
+      }
+      if (handledDownloads.has(delta.id)) {
+        return;
+      }
+      if (inFlightDownloads.has(delta.id)) {
+        pendingFilenames.set(delta.id, delta.filename.current);
+        setTimeout(() => pendingFilenames.delete(delta.id), 60_000);
+        return;
+      }
+      void (async () => {
+        try {
+          const found = await promisify(api.downloads.search.bind(api.downloads), { id: delta.id });
+          if (Array.isArray(found) && found.length > 0) {
+            await evaluateAndTakeoverDownload(found[0], { filename: delta.filename.current });
+          }
+        } catch {
+          // 忽略已移除的下载条目
+        }
+      })();
+    });
+  }
+}
+
+if (api.contextMenus?.onClicked) {
+  api.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === CONTEXT_MENU_DOWNLOAD_ALL_ID) {
+      void handleContextDownloadAllLinks(info, tab);
+      return;
+    }
+    if (info.menuItemId !== CONTEXT_MENU_DOWNLOAD_ID) {
+      return;
+    }
+    const targetUrl = info.linkUrl || info.srcUrl;
+    if (!targetUrl) {
+      return;
+    }
+    void (async () => {
+      const ctx = await resolveTabContext(tab?.id ?? -1, Boolean(tab?.incognito));
+      const pageUrl = info.pageUrl || ctx.pageUrl;
+      try {
+        const reply = await submitSingleDownload({
+          mode: "manual",
+          url: targetUrl,
+          pageUrl,
+          filename: "",
+          incognito: ctx.incognito,
+          cookieStoreId: ctx.cookieStoreId,
+          method: "GET",
+        });
+        if (!reply || !reply.ok || !reply.accepted) {
+          recordTabFeedback(tab?.id ?? -1, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+        }
+      } catch (err) {
+        recordTabFeedback(tab?.id ?? -1, err instanceof Error ? err.message : String(err));
+      }
+    })();
+  });
+}
+
+if (api.webRequest) {
+  api.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (!details || !details.url) return;
+      const now = Date.now();
+      const rawMethod = (details.method || "").toUpperCase();
+      const reqId = details.requestId != null ? String(details.requestId) : "";
+      const chainMethod = reqId ? requestMethodById.get(reqId)?.method : "";
+      const effectiveMethod =
+        chainMethod && chainMethod !== "GET" ? chainMethod : rawMethod || chainMethod;
+      if (reqId && effectiveMethod) {
+        requestMethodById.set(reqId, { method: effectiveMethod, at: now });
+      }
+      if (effectiveMethod) {
+        recentRequestMethods.set(details.url, { method: effectiveMethod, at: now });
+      }
+      if (recentRequestMethods.size > 512 || requestMethodById.size > 512) {
+        pruneMethodCache(now);
+      }
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+  );
+
+  if (api.webRequest.onBeforeRedirect) {
+    api.webRequest.onBeforeRedirect.addListener(
+      (details) => {
+        if (!details || !details.redirectUrl) return;
+        const now = Date.now();
+        const reqId = details.requestId != null ? String(details.requestId) : "";
+        const chainMethod = reqId ? requestMethodById.get(reqId)?.method : "";
+        const prior = details.url ? recentRequestMethods.get(details.url)?.method : "";
+        const rawMethod = (details.method || "").toUpperCase();
+        const effectiveMethod =
+          (chainMethod && chainMethod !== "GET" && chainMethod) ||
+          (prior && prior !== "GET" && prior) ||
+          rawMethod ||
+          chainMethod ||
+          prior;
+        if (effectiveMethod) {
+          if (reqId) {
+            requestMethodById.set(reqId, { method: effectiveMethod, at: now });
+          }
+          recentRequestMethods.set(details.redirectUrl, { method: effectiveMethod, at: now });
+        }
+      },
+      { urls: ["http://*/*", "https://*/*"] },
+    );
+  }
+
+  api.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      if (!details || details.tabId < 0 || !details.url) return;
+      if (details.statusCode < 200 || details.statusCode >= 400) return;
+      const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
+      let contentType = "";
+      let sizeBytes = null;
+      for (const h of headers) {
+        const name = String(h.name || "").toLowerCase();
+        if (name === "content-type") contentType = String(h.value || "");
+        if (name === "content-length") {
+          const parsed = Number(h.value);
+          if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
+        }
+      }
+      const classified = classifyMediaResource(details.url, contentType);
+      if (!classified) return;
+      void (async () => {
+        const ctx = await resolveTabContext(details.tabId);
+        recordMediaItem(details.tabId, {
+          url: details.url,
+          format: classified.format,
+          downloadable: classified.downloadable,
+          sizeBytes,
+          contentType: contentType.split(";")[0].trim() || null,
+          pageUrl: ctx.pageUrl,
+          incognito: ctx.incognito,
+        });
+        if (classified.format === "HLS" || classified.format === "DASH") {
+          void inspectManifestForTab(details.tabId, details.url, classified.format, ctx.incognito);
+        }
+      })();
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+    ["responseHeaders"],
+  );
+}
+
+if (api.tabs) {
+  api.tabs.onRemoved.addListener((tabId) => {
+    tabMedia.delete(tabId);
+    altBypassByTab.delete(tabId);
+    tabLastFeedback.delete(tabId);
+    const t = overlayPushTimers.get(tabId);
+    if (t) {
+      clearTimeout(t);
+      overlayPushTimers.delete(tabId);
+    }
+    void maybeClearSessionOverlayOverrides(tabId);
+  });
+  api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status === "loading" && changeInfo.url) {
+      tabMedia.delete(tabId);
+      tabLastFeedback.delete(tabId);
+      getTabMediaBucket(tabId, changeInfo.url, Boolean(tab?.incognito));
+    }
+  });
+}
+
+api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== "object") {
+    return false;
+  }
+
+  // 来自内容脚本：Option / Alt 临时放行按键
+  if (msg.type === "alt_bypass") {
+    const until = Date.now() + ALT_BYPASS_WINDOW_MS;
+    globalAltBypassUntil = until;
+    if (sender.tab && typeof sender.tab.id === "number") {
+      altBypassByTab.set(sender.tab.id, until);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  // 来自内容脚本：DOM 媒体元素元信息
+  if (msg.type === "dom_media" && sender.tab && typeof sender.tab.id === "number") {
+    const tabId = sender.tab.id;
+    const incognito = Boolean(sender.tab.incognito);
+    const pageUrl = sender.tab.url || msg.pageUrl || "";
+    const entries = Array.isArray(msg.items) ? msg.items : [];
+    for (const entry of entries) {
+      const classified = classifyMediaResource(entry.url, entry.contentType || "");
+      if (classified) {
+        recordMediaItem(tabId, {
+          url: entry.url,
+          format: classified.format,
+          downloadable: classified.downloadable,
+          quality: entry.quality || null,
+          width: entry.width ?? null,
+          height: entry.height ?? null,
+          durationSec: entry.durationSec || null,
+          pageUrl,
+          incognito,
+        });
+      } else if (entry.drm) {
+        const bucket = getTabMediaBucket(tabId, pageUrl, incognito);
+        bucket.drmDetected = true;
+        bucket.drmSystem = entry.drmSystem || bucket.drmSystem || "DRM";
+        scheduleOverlayMediaPush(tabId);
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  // 来自内容脚本：EME DRM 信号（Widevine / FairPlay / PlayReady）
+  if (msg.type === "drm_detected" && sender.tab && typeof sender.tab.id === "number") {
+    const tabId = sender.tab.id;
+    const bucket = getTabMediaBucket(tabId, sender.tab.url || "", Boolean(sender.tab.incognito));
+    bucket.drmDetected = true;
+    bucket.drmSystem = formatDrmSystem(msg.keySystem || "");
+    for (const [url, item] of bucket.items) {
+      bucket.items.set(url, {
+        ...item,
+        drm: true,
+        drmSystem: item.drmSystem || bucket.drmSystem,
+        status: "drm",
+      });
+    }
+    scheduleOverlayMediaPush(tabId);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  // 来自内容脚本：查询当前页视频悬浮按钮状态与嗅探到的媒体列表
+  if (msg.type === "overlay_get_state" && sender.tab && typeof sender.tab.id === "number") {
+    void (async () => {
+      await ensureOverlayPrefsLoaded();
+      const tabId = sender.tab.id;
+      const pageUrl = sender.tab.url || msg.pageUrl || "";
+      const incognito = Boolean(sender.tab.incognito);
+      const host = extractHttpHost(pageUrl);
+      const enabled = isOverlayEnabledForTab(pageUrl, incognito);
+      const bucket = tabMedia.get(tabId);
+      sendResponse({
+        ok: true,
+        enabled,
+        host,
+        incognito,
+        appRunning: hostState.appRunning,
+        drmDetected: Boolean(bucket?.drmDetected),
+        drmSystem: bucket?.drmSystem || null,
+        media: bucket ? Array.from(bucket.items.values()) : [],
+      });
+    })();
+    return true;
+  }
+
+  // 来自内容脚本或弹窗：切换当前站点视频悬浮按钮开关（无痕窗口绝不写入 storage.local）
+  if (msg.type === "overlay_set_site_enabled") {
+    void (async () => {
+      let host = "";
+      // 默认按最保守无痕态兜底：除非明确解析到非无痕目标标签页，否则绝不允许写入 storage.local
+      let incognito = true;
+      if (sender.tab && typeof sender.tab.id === "number") {
+        host = extractHttpHost(sender.tab.url || msg.pageUrl || "");
+        incognito = Boolean(sender.tab.incognito);
+      } else {
+        let targetTab = null;
+        if (typeof msg.tabId === "number" && msg.tabId >= 0) {
+          try {
+            targetTab = await promisify(api.tabs.get.bind(api.tabs), msg.tabId);
+          } catch {
+            targetTab = null;
+          }
+        }
+        if (!targetTab) {
+          targetTab = await getActiveTabSafe();
+        }
+        if (targetTab && targetTab.url) {
+          host = extractHttpHost(targetTab.url);
+          incognito = Boolean(targetTab.incognito || msg.incognito);
+        } else {
+          // 查不到有效目标标签页时即使回退 msg.pageUrl，也强制视为无痕态不落盘
+          host = extractHttpHost(msg.pageUrl || "");
+          incognito = true;
+        }
+      }
+      if (!host) {
+        sendResponse({ ok: false, message: i18nMsg("errNoActiveSite", "Current tab is not a configurable website") });
+        return;
+      }
+      const nextEnabled = await setOverlaySiteEnabled(host, Boolean(msg.enabled), incognito);
+      sendResponse({ ok: true, host, enabled: nextEnabled, incognito });
+    })();
+    return true;
+  }
+
+  // 来自视频悬浮按钮：下载单条媒体流
+  if (msg.type === "overlay_download_media" && sender.tab && typeof sender.tab.id === "number") {
+    void (async () => {
+      const tabId = sender.tab.id;
+      const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
+      const bucket = tabMedia.get(tabId);
+      const targetUrl = String(msg.url || "");
+      const item = bucket?.items.get(targetUrl);
+      if (bucket?.drmDetected || item?.drm || item?.status === "drm") {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
+        return;
+      }
+      if (item && item.status !== "supported") {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "unsupported-media",
+          message: i18nMsg("errUnsupportedMedia", "This media format is not supported for direct download"),
+        });
+        return;
+      }
+      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "invalid-url",
+          message: i18nMsg("errInvalidUrl", "Invalid download URL"),
+        });
+        return;
+      }
+      // 未在 tabMedia 命中的直链必须经 classifyMediaResource 二次核验，严禁放行 FLV / 切片 / 未知格式
+      if (!item) {
+        const classified = classifyMediaResource(targetUrl, "");
+        if (!classified || !classified.downloadable) {
+          sendResponse({
+            ok: false,
+            accepted: false,
+            code: "unsupported-media",
+            message: i18nMsg("errUnsupportedMedia", "This media format is not supported for direct download"),
+          });
+          return;
+        }
+      }
+      try {
+        const reply = await submitSingleDownload({
+          mode: "media",
+          url: targetUrl,
+          pageUrl: item?.pageUrl || ctx.pageUrl,
+          filename: item?.filename || msg.filename || "",
+          incognito: ctx.incognito,
+          cookieStoreId: ctx.cookieStoreId,
+          method: "GET",
+        });
+        sendResponse(reply);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
+  // 来自视频悬浮按钮：将该视频对应的多条可下载流全部提交进批量预览
+  if (msg.type === "overlay_download_batch" && sender.tab && typeof sender.tab.id === "number") {
+    void (async () => {
+      const tabId = sender.tab.id;
+      const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
+      const bucket = tabMedia.get(tabId);
+      if (bucket?.drmDetected) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
+        return;
+      }
+      const allItems = bucket ? Array.from(bucket.items.values()) : [];
+      const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
+      if (selected.length === 0) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "no-downloadable-media",
+          message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"),
+        });
+        return;
+      }
+      try {
+        if (selected.length === 1) {
+          const reply = await submitSingleDownload({
+            mode: "media",
+            url: selected[0].url,
+            pageUrl: selected[0].pageUrl || ctx.pageUrl,
+            filename: selected[0].filename || "",
+            incognito: ctx.incognito,
+            cookieStoreId: ctx.cookieStoreId,
+            method: "GET",
+          });
+          sendResponse(reply);
+          return;
+        }
+        const items = await buildBatchSubmissionItems(selected, {
+          pageUrl: ctx.pageUrl,
+          cookieStoreId: ctx.cookieStoreId,
+          incognito: ctx.incognito,
+          strictSameSiteCookies: false,
+        });
+        const reply = await submitBatchDownload({
+          pageUrl: ctx.pageUrl,
+          pageTitle: ctx.pageTitle,
+          incognito: ctx.incognito,
+          items,
+        });
+        sendResponse(reply);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
+  // 来自弹窗：获取当前状态、本页嗅探到的媒体列表与当前站点视频悬浮按钮开关
+  if (msg.type === "popup_state") {
+    void (async () => {
+      await ensureOverlayPrefsLoaded();
+      const state = await syncHostAndRules();
+      const tab = await getActiveTabSafe();
+      const tabId = tab?.id ?? -1;
+      const bucket = tabMedia.get(tabId);
+      const items = bucket ? Array.from(bucket.items.values()) : [];
+      const tabUrl = tab?.url || "";
+      const incognito = Boolean(tab?.incognito);
+      const siteHost = extractHttpHost(tabUrl);
+      sendResponse({
+        ok: true,
+        extensionVersion: EXTENSION_VERSION,
+        browser: bridge.browser,
+        host: state,
+        tab: tab
+          ? {
+              id: tab.id,
+              url: tabUrl,
+              title: tab.title || "",
+              incognito,
+              host: siteHost,
+            }
+          : null,
+        overlayEnabled: siteHost ? isOverlayEnabledForTab(tabUrl, incognito) : false,
+        lastFeedback: tabId >= 0 ? consumeTabFeedback(tabId) : null,
+        drmDetected: Boolean(bucket?.drmDetected),
+        drmSystem: bucket?.drmSystem || null,
+        media: items,
+      });
+    })();
+    return true;
+  }
+
+  // 来自弹窗：单条媒体下载交接（DRM 条目与仅识别条目严禁提交）
+  if (msg.type === "popup_download_media") {
+    void (async () => {
+      const tab = await getActiveTabSafe();
+      const tabId = tab?.id ?? -1;
+      const bucket = tabMedia.get(tabId);
+      const item = bucket?.items.get(msg.url);
+      if (!item) {
+        sendResponse({ ok: false, message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected") });
+        return;
+      }
+      if (item.status === "drm" || item.drm) {
+        sendResponse({
+          ok: false,
+          code: "drm-restricted",
+          message: i18nMsg("errDrmRestricted", "DRM-protected media cannot be downloaded"),
+        });
+        return;
+      }
+      if (item.status !== "supported") {
+        sendResponse({
+          ok: false,
+          code: "unsupported-media",
+          message: i18nMsg("errUnsupportedMedia", "This media format is not supported for direct download"),
+        });
+        return;
+      }
+      const ctx = await resolveTabContext(tabId, Boolean(tab?.incognito));
+      try {
+        const reply = await submitSingleDownload({
+          mode: "media",
+          url: item.url,
+          pageUrl: item.pageUrl || ctx.pageUrl,
+          filename: item.filename || "",
+          incognito: ctx.incognito,
+          cookieStoreId: ctx.cookieStoreId,
+          method: "GET",
+        });
+        sendResponse(reply);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
+  // 来自弹窗：多选媒体批量提交（1 条走单任务，2+ 条进批量预览；严禁 DRM 与不可下载项通过）
+  if (msg.type === "popup_download_media_batch") {
+    void (async () => {
+      const tab = await getActiveTabSafe();
+      const tabId = tab?.id ?? -1;
+      const bucket = tabMedia.get(tabId);
+      const allItems = bucket ? Array.from(bucket.items.values()) : [];
+      const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
+      if (selected.length === 0) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          code: "no-downloadable-media",
+          message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"),
+        });
+        return;
+      }
+      const ctx = await resolveTabContext(tabId, Boolean(tab?.incognito));
+      try {
+        if (selected.length === 1) {
+          const one = selected[0];
+          const reply = await submitSingleDownload({
+            mode: "media",
+            url: one.url,
+            pageUrl: one.pageUrl || ctx.pageUrl,
+            filename: one.filename || "",
+            incognito: ctx.incognito,
+            cookieStoreId: ctx.cookieStoreId,
+            method: "GET",
+          });
+          sendResponse({ ...reply, kind: "single" });
+          return;
+        }
+        const items = await buildBatchSubmissionItems(selected, {
+          pageUrl: ctx.pageUrl,
+          cookieStoreId: ctx.cookieStoreId,
+          incognito: ctx.incognito,
+          strictSameSiteCookies: false,
+        });
+        const reply = await submitBatchDownload({
+          pageUrl: ctx.pageUrl,
+          pageTitle: ctx.pageTitle || tab?.title || "",
+          incognito: ctx.incognito,
+          items,
+        });
+        sendResponse(reply);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          accepted: false,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
+  // 来自弹窗：打开 Solen 桌面端设置「浏览器扩展」组
+  if (msg.type === "popup_open_settings") {
+    void (async () => {
+      try {
+        const reply = await bridge.request("open_app", { section: "browser" }, 3000);
+        sendResponse(reply);
+      } catch (err) {
+        sendResponse({ ok: false, message: err instanceof Error ? err.message : String(err) });
+      }
+    })();
+    return true;
+  }
+
+  return false;
+});
+
+// 启动时同步一次状态、菜单与站点悬浮开关
+setupContextMenu();
+void ensureOverlayPrefsLoaded();
+void syncHostAndRules();

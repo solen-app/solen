@@ -45,6 +45,7 @@ CloseApplicationsFilter=solen.exe
 RestartApplications=no
 ShowLanguageDialog=no
 LanguageDetectionMethod=uilanguage
+UsePreviousLanguage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 OutputDir={#OutDir}
@@ -66,9 +67,9 @@ VersionInfoProductVersion={#AppVersion}
 VersionInfoDescription=Solen Installer
 
 [Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "chinesetraditional"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
-Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
 chinesesimplified.SelectDirSubtitle=任务库、插件与内置网页数据将保存在安装目录的 data 文件夹中。

@@ -35,6 +35,7 @@ pub enum ManagedBy {
     Homebrew,
     Deb,
     Rpm,
+    Unknown,
     Other(String),
 }
 
@@ -73,6 +74,7 @@ impl ManagedBy {
             ManagedBy::Homebrew => "homebrew",
             ManagedBy::Deb => "deb",
             ManagedBy::Rpm => "rpm",
+            ManagedBy::Unknown => "unknown",
             ManagedBy::Other(name) => name.as_str(),
         }
     }
@@ -85,6 +87,7 @@ impl ManagedBy {
             ManagedBy::Homebrew => "Homebrew",
             ManagedBy::Deb => ".deb 软件包",
             ManagedBy::Rpm => ".rpm 软件包",
+            ManagedBy::Unknown => "外部包管理器",
             ManagedBy::Other(name) => name.as_str(),
         }
     }
@@ -94,7 +97,11 @@ impl ManagedBy {
         match self {
             ManagedBy::Scoop => Some("scoop update solen"),
             ManagedBy::Homebrew => Some("brew upgrade --cask solen"),
-            ManagedBy::Portable | ManagedBy::Deb | ManagedBy::Rpm | ManagedBy::Other(_) => None,
+            ManagedBy::Portable
+            | ManagedBy::Deb
+            | ManagedBy::Rpm
+            | ManagedBy::Unknown
+            | ManagedBy::Other(_) => None,
         }
     }
 
@@ -116,6 +123,7 @@ impl ManagedBy {
             ManagedBy::Rpm => {
                 "由系统 .rpm 软件包安装，请下载新版软件包或通过系统包管理器升级".to_owned()
             }
+            ManagedBy::Unknown => "请通过安装来源更新".to_owned(),
             ManagedBy::Other(name) => {
                 format!("由 {name} 管理安装与升级，请通过该渠道更新（已禁用应用内覆盖安装）")
             }
@@ -146,13 +154,14 @@ fn is_macos_app_macos_dir(dir: &Path) -> bool {
         .is_some_and(|ext| ext == "app")
 }
 
-/// 最多读取 `MANAGED_BY_LIMIT` 字节（不依赖全量 `fs::read`，防止大文件或特殊文件耗尽内存）。
-fn read_bounded_marker(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_marker(file: std::fs::File) -> std::io::Result<Option<ManagedBy>> {
     use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     file.take(MANAGED_BY_LIMIT as u64).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok(ManagedBy::parse(&String::from_utf8_lossy(&bytes)))
 }
 
 /// 在给定可执行文件目录 `exe_dir`（以及 macOS `*.app/Contents/MacOS` 对应的 `../Resources`）查找 `.solen-managed-by` 标记。
@@ -166,17 +175,15 @@ pub fn detect_managed_by_in(exe_dir: Option<&Path>) -> Option<ManagedBy> {
         candidates.push(dir.join("../Resources").join(MANAGED_BY_FILE));
     }
     for path in candidates {
-        match read_bounded_marker(&path) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                return Some(
-                    ManagedBy::parse(&text)
-                        .unwrap_or_else(|| ManagedBy::Other("外部包管理器".to_owned())),
-                );
-            }
+        let marker = match crate::file::open_no_follow(&path) {
+            Ok(file) => read_marker(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Some(ManagedBy::Other("外部包管理器".to_owned())),
-        }
+            Err(error) => Err(error),
+        };
+        return Some(match marker {
+            Ok(Some(source)) => source,
+            Ok(None) | Err(_) => ManagedBy::Unknown,
+        });
     }
     None
 }
@@ -286,7 +293,7 @@ fn url_of(text: &str) -> Result<Url, Error> {
         .map_err(|error| Error::Update(format!("最新版本的信息里的地址认不出：{text}（{error}）")))
 }
 
-/// 查 `feed` 上最新的 Release，经代理 `proxy`；不比 `current` 新时为 None。取不到、不是 GitHub 的 Release、版本号认不出，
+/// 查 `feed` 上最新的 Release，经代理 `proxy`；不比 `current` 新时为 None。取不到时报 [`Error::UpdateCheck`]，不是 GitHub 的 Release、版本号认不出，
 /// 或本平台能自动装而 Release 里没有本平台的安装包与签名时报 [`Error::Update`]。
 pub(crate) async fn check(
     engine: &Engine,
@@ -306,7 +313,7 @@ pub(crate) async fn check(
     let fetched = engine
         .fetch(&source, RELEASE_LIMIT)
         .await
-        .map_err(|error| Error::Update(format!("无法获取最新版本：{error}")))?;
+        .map_err(Error::UpdateCheck)?;
     release_of(&fetched.body, current, PACKAGE_SHAPE)
 }
 
@@ -471,6 +478,14 @@ pub const INSTALLED_BEFORE_RESTART: bool = cfg!(target_os = "macos");
 pub struct Restart(Command);
 
 impl Restart {
+    /// 构造「等本进程退出后重新打开当前应用」的重启指令（供 macOS 授权生效等需重开应用的场景）。
+    ///
+    /// macOS 下在 `.app` 包内运行时由 `open` 拉起当前 `.app`（使新进程获得最新 TCC 授权）；
+    /// 非 `.app` 裸二进制开发态则拉起当前可执行文件，并沿用 `control_port`（若有）。
+    pub fn relaunch_current(control_port: Option<u16>) -> Result<Restart, Error> {
+        platform::relaunch_current(control_port)
+    }
+
     /// 起等待的进程（独立于本进程，本进程退出后照样运行）：等本进程退出后打开新版本（Windows 先装）。只在为重启而退出、
     /// 且退出已不可撤回时调用（Windows 上不在注销、关机等别的退出里装：安装可能被系统中途结束）；起不来时报
     /// [`Error::Update`]。
@@ -708,6 +723,48 @@ mod platform {
             .arg(super::failure_file(dir));
         Ok(Restart(command))
     }
+
+    pub(super) fn relaunch_current(control_port: Option<u16>) -> Result<Restart, Error> {
+        let mut command = Command::new("/bin/sh");
+        if let Some(bundle) = bundle() {
+            if let Some(port) = control_port {
+                command
+                    .arg("-c")
+                    .arg("/usr/bin/caffeinate -w \"$1\"; /usr/bin/open -n \"$2\" --args --control-port \"$3\"")
+                    .arg("solen-relaunch")
+                    .arg(std::process::id().to_string())
+                    .arg(bundle)
+                    .arg(port.to_string());
+            } else {
+                command
+                    .arg("-c")
+                    .arg("/usr/bin/caffeinate -w \"$1\"; /usr/bin/open -n \"$2\"")
+                    .arg("solen-relaunch")
+                    .arg(std::process::id().to_string())
+                    .arg(bundle);
+            }
+            return Ok(Restart(command));
+        }
+        let exe = std::env::current_exe()
+            .map_err(|error| Error::Update(format!("找不到当前程序的位置：{error}")))?;
+        if let Some(port) = control_port {
+            command
+                .arg("-c")
+                .arg("/usr/bin/caffeinate -w \"$1\"; exec \"$2\" --control-port \"$3\"")
+                .arg("solen-relaunch")
+                .arg(std::process::id().to_string())
+                .arg(exe)
+                .arg(port.to_string());
+        } else {
+            command
+                .arg("-c")
+                .arg("/usr/bin/caffeinate -w \"$1\"; exec \"$2\"")
+                .arg("solen-relaunch")
+                .arg(std::process::id().to_string())
+                .arg(exe);
+        }
+        Ok(Restart(command))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -769,6 +826,10 @@ mod platform {
             .creation_flags(DETACHED);
         Ok(Restart(command))
     }
+
+    pub(super) fn relaunch_current(_control_port: Option<u16>) -> Result<Restart, Error> {
+        Err(Error::Update("此平台无需自动重开当前应用".to_owned()))
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -790,6 +851,10 @@ mod platform {
         Err(Error::Update(
             "此平台不支持自动更新，请到下载页下载新版本".to_owned(),
         ))
+    }
+
+    pub(super) fn relaunch_current(_control_port: Option<u16>) -> Result<Restart, Error> {
+        Err(Error::Update("此平台无需自动重开当前应用".to_owned()))
     }
 }
 
@@ -982,16 +1047,24 @@ mod tests {
 
         // 标记文件存在但内容为空时保守拦截原地更新
         std::fs::write(dir.join(MANAGED_BY_FILE), "   \n").unwrap();
-        assert_eq!(
-            detect_managed_by_in(Some(&dir)),
-            Some(ManagedBy::Other("外部包管理器".to_owned()))
-        );
+        assert_eq!(detect_managed_by_in(Some(&dir)), Some(ManagedBy::Unknown));
 
         // 超长标记文件只读前 MANAGED_BY_LIMIT 字节即可识别
         let mut oversized = b"\xef\xbb\xbfportable\n".to_vec();
         oversized.extend(std::iter::repeat_n(b'x', 4096));
         std::fs::write(dir.join(MANAGED_BY_FILE), oversized).unwrap();
         assert_eq!(detect_managed_by_in(Some(&dir)), Some(ManagedBy::Portable));
+
+        #[cfg(unix)]
+        {
+            let marker = dir.join(MANAGED_BY_FILE);
+            std::fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink(dir.join("missing"), marker).unwrap();
+            assert!(matches!(
+                detect_managed_by_in(Some(&dir)),
+                Some(ManagedBy::Unknown)
+            ));
+        }
 
         // 仅真正的 *.app/Contents/MacOS 目录判定为 macOS app 包结构
         assert!(is_macos_app_macos_dir(Path::new(

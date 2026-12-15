@@ -111,14 +111,25 @@ impl WebRoute {
     pub fn acquire(&mut self, setting: &Proxy) -> Result<(Rc<Lease>, Option<String>), String> {
         let system = *setting == Proxy::System;
         if let Some(open) = self.open.upgrade() {
-            let note = (open.upstream.is_none() != system)
-                .then(|| "代理设置已更改，内置网页全部关闭后再次打开时生效".to_owned());
+            let note = (open.upstream.is_none() != system).then(|| {
+                tr!(
+                    "代理设置已更改，内置网页全部关闭后再次打开时生效",
+                    "代理伺服器設定已更改，內建網頁全部關閉後再次開啟時生效",
+                    "Proxy changed. Close and reopen all pages to apply."
+                )
+                .to_owned()
+            });
             return Ok((open, note));
         }
         if solen_webview::PROXY_FIXED_FOR_PROCESS
             && self.first_system.is_some_and(|first| first != system)
         {
-            return Err("代理设置已更改，重启应用后才能打开内置网页".to_owned());
+            return Err(tr!(
+                "代理设置已更改，重启应用后才能打开内置网页",
+                "代理伺服器設定已更改，重新啟動應用程式後才能開啟內建網頁",
+                "Proxy changed. Restart Solen to open web pages."
+            )
+            .to_owned());
         }
         let lease = match upstream_of(setting) {
             None => Lease {
@@ -126,8 +137,13 @@ impl WebRoute {
                 upstream: None,
             },
             Some(upstream) => {
-                solen_webview::custom_proxy_supported()
-                    .map_err(|reason| format!("{reason}，将代理改为跟随系统后才能打开内置网页"))?;
+                solen_webview::custom_proxy_supported().map_err(|reason| {
+                    tr_format!(
+                        "{reason}，将代理改为跟随系统后才能打开内置网页",
+                        "{reason}，將代理改為跟隨系統後才能開啟內建網頁",
+                        "{reason}. Switch to the system proxy to open web pages."
+                    )
+                })?;
                 let (port, current) = self.relay()?;
                 *current.write().expect(POISON) = Some(upstream);
                 Lease {
@@ -165,11 +181,9 @@ impl WebRoute {
         let route: solen_relay::Route = {
             let current = current.clone();
             Arc::new(move |_: &Target| {
-                current
-                    .read()
-                    .expect(POISON)
-                    .clone()
-                    .ok_or_else(|| "内置网页都已关掉".to_owned())
+                current.read().expect(POISON).clone().ok_or_else(|| {
+                    tr!("内置网页都已关掉", "內建網頁都已關掉", "All pages closed").to_owned()
+                })
             })
         };
         let failed = self.failed.clone();

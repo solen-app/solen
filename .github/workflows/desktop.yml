@@ -23,8 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 固定镜像版本，升级时显式修改；与 check.yml 相同。各平台的格式与 Makefile 的打包方式一致（Windows 的 make 只在
-        # MSYS2 里，它的 link.exe 会遮住 MSVC 的链接器，所以这里不经 make 打包）
+        # 固定镜像版本，升级时显式修改；与 check.yml 相同。各平台的格式与 Makefile 的打包方式一致（Windows 在 MSVC 环境里直接运行打包脚本）
         include:
           - os: macos-26
             formats: app,dmg
@@ -44,27 +43,32 @@ jobs:
         if: runner.os == 'Windows'
         uses: ./.github/actions/msvc-env
 
-      - name: MSYS2（Windows）
+      - name: libtorrent 的 MSYS2 环境（Windows）
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: MSYS
           path-type: inherit
           update: false
-          install: make diffutils xz
+          install: xz
 
       # 与 check.yml 相同的桌面界面系统库
       - name: 桌面界面的系统库（Linux）
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwebkit2gtk-4.1-dev libgtk-3-dev
 
-      # 找 FFmpeg 的构建脚本要用；uv 的版本取 pyproject.toml 的 required-version
+      # 随应用带的运行时与 Windows 打包脚本使用 uv；uv 的版本取 pyproject.toml 的 required-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
-      - name: FFmpeg
-        uses: ./.github/actions/ffmpeg
+      - name: 缓存 FFmpeg 预编译包
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          cache-key: ${{ runner.os }}-${{ runner.arch }}
+          path: |
+            ~/Library/Caches/hs-m3u8-ffmpeg
+            ~/AppData/Local/hs-m3u8-ffmpeg
+            ~/.cache/hs-m3u8-ffmpeg
+          key: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: hs-m3u8-ffmpeg-${{ runner.os }}-${{ runner.arch }}-
 
       # BT 引擎静态链接；Windows 上要上面的 MSVC 环境与 MSYS2
       - name: libtorrent

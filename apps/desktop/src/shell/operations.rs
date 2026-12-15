@@ -1,8 +1,8 @@
 //! 窗口里对一个任务的操作：交给 [`crate::tasks::Tasks`] 做，这里管窗口自己的那部分（放弃要再点一次确认、
 //! 请求头编辑框的开关）。
 
-use gpui_kit::{AppContext as _, Context, Window};
-use solen_app::{Situation, TaskId, plan};
+use gpui_kit::{AppContext as _, Context, SharedString, Window};
+use solen_app::{ReplaceInput, ReplaceOutcome, Situation, TaskId, curl, plan};
 
 use super::Shell;
 use crate::headers::HeadersEditor;
@@ -109,6 +109,8 @@ impl Shell {
             .read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default();
+        crate::clipboard::mark_consumed(&text);
+        self.clipboard_monitor.note_manual_paste(&text);
         if editor.update(cx, |editor, cx| editor.paste_command(&text, cx)) {
             self.save_headers(true, window, cx);
         }
@@ -133,7 +135,196 @@ impl Shell {
             .update(cx, |tasks, cx| tasks.set_headers(id, headers, resume, cx));
         if saved {
             self.editing_headers = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         }
         cx.notify();
+    }
+
+    /// 读取任务 `id` 换源输入框当前的完整待提交文本（若框内显示的是脱敏后的 cURL 地址，则还原为整条命令）。
+    pub(super) fn replace_submission(&self, id: TaskId, cx: &gpui_kit::App) -> String {
+        let Some((_, input)) = self.replace_input.as_ref().filter(|(tid, _)| *tid == id) else {
+            return String::new();
+        };
+        let value = input.read(cx).value();
+        match &self.replace_command {
+            Some((tid, shown, command)) if *tid == id && *shown == value => command.clone(),
+            _ => value.to_string(),
+        }
+    }
+
+    /// 换源输入框整段粘贴：curl 命令在框内只脱敏显示 URL，同时立即触发后台身份核对。
+    pub(super) fn paste_into_replace_input(
+        &mut self,
+        id: TaskId,
+        raw: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::clipboard::mark_consumed(&raw);
+        self.clipboard_monitor.note_manual_paste(&raw);
+        if let Some((_, input)) = self
+            .replace_input
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .cloned()
+        {
+            let shown_curl = curl::is_command(&raw)
+                .then(|| curl::parse(&raw).ok())
+                .flatten()
+                .map(|req| SharedString::from(req.url.to_string()));
+            match shown_curl {
+                Some(shown) => {
+                    let display = shown.to_string();
+                    input.update(cx, |state, cx| state.set_value(display, window, cx));
+                    self.replace_command = Some((id, shown, raw.clone()));
+                }
+                None => {
+                    let trimmed = raw.trim().to_owned();
+                    input.update(cx, |state, cx| state.set_value(trimmed, window, cx));
+                    self.replace_command = None;
+                }
+            }
+        }
+        self.replace_source_with(id, ReplaceInput::Pasted(raw), true, window, cx);
+    }
+
+    /// 提交换源输入框中的新链接或 cURL 命令进行核对。
+    pub(super) fn submit_replace_input(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.replace_submission(id, cx);
+        if text.trim().is_empty() {
+            return;
+        }
+        crate::clipboard::mark_consumed(&text);
+        self.clipboard_monitor.note_manual_paste(&text);
+        self.replace_source_with(id, ReplaceInput::Pasted(text), true, window, cx);
+    }
+
+    /// 发起一次换源核对，结果回写到舞台换源区。
+    pub(super) fn replace_source_with(
+        &mut self,
+        id: TaskId,
+        input: ReplaceInput,
+        clear_on_settled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_error = None;
+        let rx = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.replace_source(id, input, cx))
+        {
+            Ok(rx) => rx,
+            Err(reason) => {
+                self.replace_error = Some((id, reason));
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _closed = this.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(ReplaceOutcome::Resumed(_)) => {
+                        this.replace_error = None;
+                        this.clear_replace_input(id, false, window, cx);
+                    }
+                    Ok(ReplaceOutcome::Unconfirmed(_)) => {
+                        this.replace_error = None;
+                        if clear_on_settled {
+                            this.clear_replace_input(id, false, window, cx);
+                        }
+                    }
+                    Ok(ReplaceOutcome::OpeningPage) => {
+                        this.replace_error = None;
+                    }
+                    Err(reason) => {
+                        this.replace_error = Some((id, reason));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 换源核对不符时点击「重新下载 · 另存」：保留原任务全部已下数据，新建自动编号任务并选中新任务。
+    pub(super) fn redownload_unconfirmed(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_error = None;
+        let rx = match self
+            .tasks
+            .update(cx, |tasks, cx| tasks.redownload_unconfirmed(id, cx))
+        {
+            Ok(rx) => rx,
+            Err(reason) => {
+                self.replace_error = Some((id, reason));
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _closed = this.update_in(cx, |this, window, cx| {
+                if let Ok(new_id) = result {
+                    this.clear_replace_input(id, false, window, cx);
+                    this.return_to_batch = None;
+                    this.select(new_id, super::By::Paste, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 换源核对不符时点击「换一个地址」：清除未确认警告面板并聚焦换源输入框。
+    pub(super) fn try_another_replace_link(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_error = None;
+        self.tasks
+            .update(cx, |tasks, cx| tasks.dismiss_unconfirmed(id, cx));
+        self.clear_replace_input(id, true, window, cx);
+        cx.notify();
+    }
+
+    fn clear_replace_input(
+        &mut self,
+        id: TaskId,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_command = None;
+        if let Some((_, input)) = self
+            .replace_input
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .cloned()
+        {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+                if focus {
+                    state.focus(window, cx);
+                }
+            });
+        }
     }
 }

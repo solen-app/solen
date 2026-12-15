@@ -20,9 +20,18 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     };
     // 各路分开时视频一路在先、音频在后（见服务的网页视频任务）
     let lanes: &[&'static str] = if parts > 1 {
-        &["解析网页", "下载视频", "下载音频", "合并"]
+        &[
+            tr!("解析网页", "解析網頁", "Resolving page"),
+            tr!("下载视频", "下載影片", "Downloading video"),
+            tr!("下载音频", "下載音訊", "Downloading audio"),
+            tr!("合并", "合併", "Merge"),
+        ]
     } else {
-        &["解析网页", "下载", "合并"]
+        &[
+            tr!("解析网页", "解析網頁", "Resolving page"),
+            tr!("下载", "下載", "Download"),
+            tr!("合并", "合併", "Merge"),
+        ]
     };
     let at = match progress {
         None | Some(WebProgress::Resolving | WebProgress::Waiting { .. }) => 0,
@@ -34,24 +43,30 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         None => format::bytes(amount.bytes),
     };
     let (state, big, line) = match (progress, &amount) {
-        (None | Some(WebProgress::Resolving), _) => {
-            ("下载中", Big::none(), "重新解析网页".to_owned())
-        }
+        (None | Some(WebProgress::Resolving), _) => (
+            tr!("下载中", "下載中", "Downloading"),
+            Big::none(),
+            tr!("重新解析网页", "重新解析網頁", "Resolving again").to_owned(),
+        ),
         (Some(WebProgress::Waiting { until }), _) => {
             let at = crate::clock::local(*until, "%H:%M:%S").unwrap_or_default();
             (
-                "下载中",
+                tr!("下载中", "下載中", "Downloading"),
                 Big::none(),
-                format!("网站要求等待，{at} 开始下载"),
+                tr_format!(
+                    "网站要求等待，{at} 开始下载",
+                    "網站要求等待，{at} 開始下載",
+                    "The site requires a wait. Download starts at {at}."
+                ),
             )
         }
         (Some(WebProgress::Merging { .. }), Some(amount)) => (
-            "合并中",
+            tr!("合并中", "合併中", "Merging"),
             Big::percent(fraction.unwrap_or(0.)),
-            format!("不联网 · {}", bytes(amount)),
+            tr_format!("不联网 · {}", "不聯網 · {}", "Offline · {}", bytes(amount)),
         ),
         (Some(WebProgress::Fetching { .. }), Some(amount)) => (
-            "下载中",
+            tr!("下载中", "下載中", "Downloading"),
             fraction.map_or_else(|| Big::bytes(amount.bytes), Big::percent),
             bytes(amount),
         ),
@@ -67,12 +82,19 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 around.now,
                 amount.total.map(|total| total.saturating_sub(amount.bytes)),
             ),
-            Stat::new("正在下载", lanes[1 + part]).unit(format!("第 {} / {parts} 路", part + 1)),
+            Stat::new(tr!("正在下载", "正在下載", "Downloading"), lanes[1 + part]).unit(
+                tr_format!(
+                    "第 {} / {parts} 路",
+                    "第 {} / {parts} 路",
+                    "Track {} / {parts}",
+                    part + 1
+                ),
+            ),
             stats::saved_to(row, around),
         ],
         (Some(WebProgress::Merging { .. }), Some(amount)) => {
             vec![
-                stats::bytes("已写", amount.bytes),
+                stats::bytes(tr!("已写", "已寫", "Written"), amount.bytes),
                 stats::saved_to(row, around),
             ]
         }

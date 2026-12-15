@@ -1,6 +1,6 @@
 //! 读与改设置：各项先都校验过，再在一个事务里写，然后生效。
 
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +9,10 @@ use rusqlite::Transaction;
 
 use super::{Event, Handle, Shared, lock};
 use crate::web::Preference;
-use crate::{Error, Seeding, Settings, Theme, store};
+use crate::{
+    BrowserSettings, CategoryRules, ChecksumMode, DuplicatePolicy, Error, Seeding, Settings, Theme,
+    store,
+};
 
 /// 要改的一项设置，各项说明见 [`Settings`] 与 [`Handle`] 上改它的方法。
 #[derive(Clone)]
@@ -17,36 +20,58 @@ pub enum Setting {
     Folder(PathBuf),
     Proxy(Proxy),
     Theme(Theme),
+    Language(Option<crate::Language>),
     Seeding(Seeding),
     UploadLimit(Option<NonZeroU32>),
     CheckUpdates(bool),
     TorrentProxy(Option<Url>),
+    TorrentPort(Option<u16>),
+    DhtBootstrapNodes(Vec<String>),
     WebPreference(Preference),
+    MaxHeight(Option<NonZeroU32>),
     ConfirmBeforeStart(bool),
     WebPages(u8),
     ControlEnabled(bool),
     ControlPort(NonZeroU16),
+    MaxConcurrent(u8),
+    DownloadLimit(Option<NonZeroU64>),
+    Categorize(bool),
+    Categories(CategoryRules),
+    OnDuplicate(DuplicatePolicy),
+    Checksum(ChecksumMode),
+    ClipboardMonitor(bool),
+    Browser(BrowserSettings),
 }
 
 impl Setting {
     fn check(&self) -> Result<(), Error> {
         match self {
-            Setting::Folder(folder) if !folder.is_absolute() => Err(Error::InvalidInput(format!(
-                "保存目录应为绝对路径：{}",
-                folder.display()
-            ))),
+            Setting::Folder(folder) if !folder.is_absolute() => {
+                Err(Error::RelativeFolder(folder.clone()))
+            }
             Setting::Proxy(Proxy::Url(url)) => {
                 Proxy::check_url(url).map_err(|error| Error::InvalidInput(error.to_string()))
             }
             Setting::TorrentProxy(Some(url)) => {
                 crate::socks::check(url).map_err(Error::InvalidInput)
             }
+            Setting::TorrentPort(Some(port)) if !Settings::TORRENT_PORT.contains(port) => {
+                Err(Error::TorrentPort(*port))
+            }
+            Setting::DhtBootstrapNodes(nodes) => {
+                crate::settings::normalize_dht_bootstrap_nodes(nodes)?;
+                Ok(())
+            }
             Setting::WebPages(pages) if !Settings::WEB_PAGES.contains(pages) => {
-                Err(Error::InvalidInput(format!(
-                    "内置网页同时开 {} 到 {} 个：{pages}",
-                    Settings::WEB_PAGES.start(),
-                    Settings::WEB_PAGES.end()
-                )))
+                Err(Error::WebPages(*pages))
+            }
+            Setting::MaxConcurrent(count) if !Settings::MAX_CONCURRENT.contains(count) => {
+                Err(Error::MaxConcurrent(*count))
+            }
+            Setting::Categories(rules) => rules.check(),
+            Setting::Browser(browser) => {
+                browser.normalized()?;
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -56,23 +81,61 @@ impl Setting {
         match self {
             Setting::Folder(folder) => store::set_folder(tx, folder),
             Setting::Proxy(proxy) => store::set_proxy(tx, proxy),
+            Setting::Language(language) => store::set_language(tx, *language),
             Setting::Theme(theme) => store::set_theme(tx, *theme),
             Setting::Seeding(seeding) => store::set_seeding(tx, *seeding),
             Setting::UploadLimit(limit) => store::set_upload_limit(tx, *limit),
             Setting::CheckUpdates(check) => store::set_check_updates(tx, *check),
             Setting::TorrentProxy(proxy) => store::set_torrent_proxy(tx, proxy.as_ref()),
+            Setting::TorrentPort(port) => store::set_torrent_port(tx, *port),
+            Setting::DhtBootstrapNodes(nodes) => {
+                let normalized = crate::settings::normalize_dht_bootstrap_nodes(nodes)?;
+                store::set_dht_bootstrap_nodes(tx, &normalized)
+            }
             Setting::WebPreference(preference) => store::set_web_preference(tx, *preference),
+            Setting::MaxHeight(max_height) => store::set_max_height(tx, *max_height),
             Setting::ConfirmBeforeStart(confirm) => store::set_confirm_before_start(tx, *confirm),
             Setting::WebPages(pages) => store::set_web_pages(tx, *pages),
             Setting::ControlEnabled(enabled) => store::set_control_enabled(tx, *enabled),
             Setting::ControlPort(port) => store::set_control_port(tx, *port),
+            Setting::MaxConcurrent(count) => store::set_max_concurrent(tx, *count),
+            Setting::DownloadLimit(limit) => store::set_download_limit(tx, *limit),
+            Setting::Categorize(enabled) => store::set_categorize(tx, *enabled),
+            Setting::Categories(rules) => store::set_categories(tx, rules),
+            Setting::OnDuplicate(policy) => store::set_on_duplicate(tx, *policy),
+            Setting::Checksum(mode) => store::set_checksum(tx, *mode),
+            Setting::ClipboardMonitor(enabled) => store::set_clipboard_monitor(tx, *enabled),
+            Setting::Browser(browser) => store::set_browser_settings(tx, browser),
         }
     }
 }
 
 impl Shared {
-    fn configure(self: &Arc<Self>, changes: Vec<Setting>) -> Result<(), Error> {
+    fn configure(self: &Arc<Self>, mut changes: Vec<Setting>) -> Result<(), Error> {
         changes.iter().try_for_each(Setting::check)?;
+        let mut using_proxy = self.bt.proxy_url().is_some();
+        for change in &changes {
+            if let Setting::TorrentProxy(proxy) = change {
+                using_proxy = proxy.is_some();
+            }
+        }
+        // 修改监听端口前预检端口占用（直连模式）：占用时直接报错，不落库也不影响运行中会话；传入 None 时立即挑新随机端口落库
+        for change in &mut changes {
+            match change {
+                Setting::TorrentPort(Some(port)) => {
+                    self.bt.check_listen_port_change(*port, using_proxy)?;
+                }
+                Setting::TorrentPort(slot @ None) => {
+                    *slot = Some(crate::torrent::pick_random_port());
+                }
+                Setting::DhtBootstrapNodes(nodes) => {
+                    *nodes = crate::settings::normalize_dht_bootstrap_nodes(nodes)?;
+                }
+                _ => {}
+            }
+        }
+        let mut drain_queue = false;
+        let mut update_speed = false;
         {
             let mut store = lock(&self.store);
             self.write_in(&mut store, |tx| {
@@ -80,23 +143,57 @@ impl Shared {
             })?;
             self.events.send(Event::SettingsChanged);
             for change in &changes {
-                if let Setting::WebPages(pages) = change {
-                    self.pages.set_limit(usize::from(*pages));
+                match change {
+                    Setting::WebPages(pages) => self.pages.set_limit(usize::from(*pages)),
+                    Setting::MaxConcurrent(_) => drain_queue = true,
+                    Setting::DownloadLimit(_) => update_speed = true,
+                    _ => {}
                 }
             }
         }
         for change in changes {
             match change {
-                Setting::Proxy(_) => self.proxy_changed.notify_one(),
+                Setting::Proxy(ref proxy) => {
+                    self.proxy_changed.notify_one();
+                    self.plugins.on_proxy_changed();
+                    for (plugin_id, runner) in self.plugins.active_runners() {
+                        if runner.is_multiplex() {
+                            let probe = self.plugins.probe_url_for_proxy(&plugin_id);
+                            if let Ok(resolved) = super::resolve::proxy_url_for(proxy, &probe) {
+                                self.runtime.spawn(async move {
+                                    runner
+                                        .update_control(Some(resolved.as_ref()), None, None)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                }
                 Setting::Seeding(seeding) => {
                     self.seeding.send_replace(seeding);
+                }
+                Setting::Language(language) => {
+                    self.language.send_replace(language);
                 }
                 Setting::UploadLimit(limit) => self.bt.set_upload_limit(limit),
                 Setting::TorrentProxy(proxy) => {
                     self.bt.set_proxy(proxy);
+                    // 公共 tracker 拉取失败时也可回退经 BT 代理重试
+                    self.proxy_changed.notify_one();
                     // 重新开始看着（存的与之前相同时也随即再探）：BT 会话已建时随即开始；还没建时等建起时
                     drop(lock(&self.proxy_probe).take());
                     if self.bt.existing().is_some() {
+                        self.watch_torrent_proxy();
+                    }
+                }
+                Setting::TorrentPort(port) => {
+                    self.bt.set_listen_port(port);
+                }
+                Setting::DhtBootstrapNodes(nodes) => {
+                    self.bt.set_dht_bootstrap(nodes);
+                    // 自定义引导节点改变后，正在监控代理的探测任务换用新列表
+                    if self.bt.existing().is_some() && self.bt.proxy_url().is_some() {
+                        drop(lock(&self.proxy_probe).take());
                         self.watch_torrent_proxy();
                     }
                 }
@@ -105,11 +202,26 @@ impl Shared {
                 | Setting::Theme(_)
                 | Setting::CheckUpdates(_)
                 | Setting::WebPreference(_)
+                | Setting::MaxHeight(_)
                 | Setting::ConfirmBeforeStart(_)
                 | Setting::WebPages(_)
                 | Setting::ControlEnabled(_)
-                | Setting::ControlPort(_) => {}
+                | Setting::ControlPort(_)
+                | Setting::MaxConcurrent(_)
+                | Setting::DownloadLimit(_)
+                | Setting::Categorize(_)
+                | Setting::Categories(_)
+                | Setting::OnDuplicate(_)
+                | Setting::Checksum(_)
+                | Setting::ClipboardMonitor(_)
+                | Setting::Browser(_) => {}
             }
+        }
+        if drain_queue {
+            self.drain_queue();
+        }
+        if update_speed {
+            self.speed.notify();
         }
         Ok(())
     }
@@ -127,7 +239,7 @@ impl Handle {
         self.shared.configure(changes)
     }
 
-    /// 记下新建任务默认保存到的目录；不是绝对路径时报 [`Error::InvalidInput`]。
+    /// 记下新建任务默认保存到的目录；不是绝对路径时报 [`Error::RelativeFolder`]。
     pub fn set_folder(&self, folder: &Path) -> Result<(), Error> {
         self.configure(vec![Setting::Folder(folder.to_path_buf())])
     }
@@ -164,9 +276,25 @@ impl Handle {
         self.configure(vec![Setting::TorrentProxy(proxy)])
     }
 
-    /// 记下网页视频的画质取向：之后的解析照它挑画质选项。
+    /// 记下 BT 监听端口（1024–65535；None 表示随机挑选一个空闲端口），对运行中会话即时生效；端口被本机其他程序占用时
+    /// 报 [`Error::TorrentPortInUse`]。
+    pub fn set_torrent_port(&self, port: Option<u16>) -> Result<(), Error> {
+        self.configure(vec![Setting::TorrentPort(port)])
+    }
+
+    /// 记下自定义 DHT 引导节点（为空时恢复内置多组引导节点）。
+    pub fn set_dht_bootstrap_nodes(&self, nodes: Vec<String>) -> Result<(), Error> {
+        self.configure(vec![Setting::DhtBootstrapNodes(nodes)])
+    }
+
+    /// 记下画质取向：之后的直链流媒体探测与网页视频解析照它排序与选择。
     pub fn set_web_preference(&self, preference: Preference) -> Result<(), Error> {
         self.configure(vec![Setting::WebPreference(preference)])
+    }
+
+    /// 记下画质短边上限（像素，None 为不限）：所有标明分辨率的候选均高于上限时自动回退选最低档。
+    pub fn set_max_height(&self, max_height: Option<NonZeroU32>) -> Result<(), Error> {
+        self.configure(vec![Setting::MaxHeight(max_height)])
     }
 
     /// 记下没有要选的任务开始前要不要先停下确认（见 [`Settings::confirm_before_start`]）：之后开始的准备照它。
@@ -175,7 +303,7 @@ impl Handle {
     }
 
     /// 记下同时最多开几个内置网页（见 [`Settings::web_pages`]）：调大时排着的随即放行，调小时已开着的不关、等它们
-    /// 自己结束。不在 1 到 3 之间时报 [`Error::InvalidInput`]。
+    /// 自己结束。不在 1 到 3 之间时报 [`Error::WebPages`]。
     pub fn set_web_pages(&self, pages: u8) -> Result<(), Error> {
         self.configure(vec![Setting::WebPages(pages)])
     }
@@ -200,5 +328,45 @@ impl Handle {
     /// 记下控制协议的令牌：32 个随机字节的十六进制（小写）。
     pub fn set_control_token(&self, token: &str) -> Result<(), Error> {
         self.shared.write(|tx| store::set_control_token(tx, token))
+    }
+
+    /// 记下同时下载任务数上限（1 到 10）：调大时排队的任务随即按顺序启动，调小时已在下载的不受影响。
+    pub fn set_max_concurrent(&self, count: u8) -> Result<(), Error> {
+        self.configure(vec![Setting::MaxConcurrent(count)])
+    }
+
+    /// 记下全局下载限速（字节每秒；None 为不限），即时生效。
+    pub fn set_download_limit(&self, limit: Option<NonZeroU64>) -> Result<(), Error> {
+        self.configure(vec![Setting::DownloadLimit(limit)])
+    }
+
+    /// 记下是否启用按类型分目录。
+    pub fn set_categorize(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::Categorize(enabled)])
+    }
+
+    /// 记下按类型分目录规则。
+    pub fn set_categories(&self, rules: CategoryRules) -> Result<(), Error> {
+        self.configure(vec![Setting::Categories(rules)])
+    }
+
+    /// 记下重名文件处理策略。
+    pub fn set_on_duplicate(&self, policy: DuplicatePolicy) -> Result<(), Error> {
+        self.configure(vec![Setting::OnDuplicate(policy)])
+    }
+
+    /// 记下完成后校验模式。
+    pub fn set_checksum(&self, mode: ChecksumMode) -> Result<(), Error> {
+        self.configure(vec![Setting::Checksum(mode)])
+    }
+
+    /// 记下是否启用剪贴板监听。
+    pub fn set_clipboard_monitor(&self, enabled: bool) -> Result<(), Error> {
+        self.configure(vec![Setting::ClipboardMonitor(enabled)])
+    }
+
+    /// 记下浏览器扩展接管规则。
+    pub fn set_browser_settings(&self, browser: BrowserSettings) -> Result<(), Error> {
+        self.configure(vec![Setting::Browser(browser)])
     }
 }

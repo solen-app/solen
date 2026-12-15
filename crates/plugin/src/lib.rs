@@ -2,41 +2,59 @@
 
 mod archive;
 pub mod claims;
+pub mod compat;
 pub mod conformance;
 pub mod install;
 pub mod lock;
 pub mod manifest;
+pub mod multiplex;
 pub mod protocol;
 pub mod registry;
 pub mod runner;
 pub mod runtime;
+pub mod ui;
 
 pub use crate::claims::{
     ClaimDecision, ClaimIndex, HostOverlap, InvariantViolation, LookupError, PluginClaims,
     RuleTrace,
 };
+pub use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
 pub use crate::install::{
     BoxFuture, Fetch, FetchError, FetchRequest, Home, InstallError, InstallProgress, InstallStage,
     Package, Staged,
 };
 pub use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
 pub use crate::manifest::{
-    ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadedPlugin,
-    Manifest, ManifestError, Op, PROTOCOL_VERSION, Permission, Refuse, RuntimeKind, SettingDef,
-    SettingKind, UnisolatedReason, validate_rel_path,
+    ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadError,
+    LoadedPlugin, Manifest, ManifestError, Op, PROTOCOL_V2, PROTOCOL_VERSION, Permission, Refuse,
+    RuntimeKind, SessionMode, SessionScope, SessionSpec, SettingDef, SettingKind, Translations,
+    UI_PROTOCOL_V1, UiEntry, UiEntryOp, UiSpec, UnisolatedReason, validate_rel_path,
 };
+pub use crate::multiplex::{SessionRole, SlotGateRegistry, SlotKey};
 pub use crate::protocol::{
     ClaimAnswer, ConnectionFault, Cookie, CookieReason, DownloadBy, DownloadRequest, Entry, Format,
     FormatKey, HelloAck, HookKind, KEY_RAW_LIMIT, KeyRequest, Live, Media, OptionItem, PluginError,
     Protocol, Redirect, ResolveOutput, ResolveRequest, SearchItem, SearchOutput, SegmentRequest,
     Size, Track,
 };
-pub use crate::registry::{History, Index, Listing, Release, Wheels};
+pub use crate::registry::{
+    ChannelSelectionError, History, Index, Listing, Release, UpdateCandidate, Wheels,
+};
 pub use crate::runner::{
-    HookSession, PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_command, materialize_sdk, site_of,
+    FlowSession, HookSession, PYTHON_SDK, Runner, RunnerConfig, WORKERS, clean_spawn_spec,
+    materialize_sdk, site_of,
 };
 pub use crate::runtime::{Bundle, Bundled};
+pub use crate::ui::{
+    AccountMeta, AccountReason, BrowseStep, LoginStep, MAX_QR_EXPIRES_SECS, MAX_QR_PAYLOAD_BYTES,
+    MAX_VIEW_JSON_BYTES, MIN_QR_EXPIRES_SECS, MIN_QR_POLL_MS, NoteTone, UiAction, UiBlock,
+    UiEnumOption, UiField, UiListItem, UiSubmitError, UiView, account_dir_key, parse_browse_step,
+    parse_login_step, validate_account_id, validate_ui_key,
+};
 pub use solen_sandbox::{
     Backend as SandboxBackend, Support as SandboxSupport,
-    UnsupportedReason as SandboxUnsupportedReason, support as sandbox_support,
+    UnsupportedReason as SandboxUnsupportedReason, VerifiedFileProblem, ensure_verified_dir,
+    open_verified_regular_file, restrict_path_to_current_user, support as sandbox_support,
+    support_for_path as sandbox_support_for_path, verify_dir_tree_no_reparse,
+    verify_no_reparse_under,
 };

@@ -858,11 +858,7 @@ if __name__ == "__main__":
     );
     let resolved = runner_v1
         .resolve(
-            &ResolveRequest {
-                url: Url::parse("https://demo.test/watch/1").unwrap(),
-                cookies: Vec::new(),
-                expected_id: None,
-            },
+            &ResolveRequest::new(Url::parse("https://demo.test/watch/1").unwrap()),
             None,
             &cancel,
         )
@@ -1018,7 +1014,12 @@ fn index_and_lock_validation_contracts() {
     });
     let parsed = Index::parse(good_index.to_string().as_bytes()).unwrap();
     assert_eq!(
-        parsed.get("demo").unwrap().release("stable").unwrap().size,
+        parsed
+            .get("demo")
+            .unwrap()
+            .select_release("stable", &solen_plugin::HostCompat::current())
+            .unwrap()
+            .size,
         512
     );
 

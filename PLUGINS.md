@@ -1,6 +1,6 @@
-# Solen 插件协议（第 1 版）
+# Solen 插件协议（第 1 版与第 2 版）
 
-插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、HLS 密钥与分片回调以及资源搜索能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
+插件是由 Solen 按需拉起的独立子进程，通过标准输入与标准输出按行收发 JSON 消息，为应用提供网页媒体解析、专有协议下载、账号授权、目录浏览、HLS 密钥与分片回调以及资源搜索能力。协议不绑定实现语言；当前桌面端随带 CPython 与 QuickJS-NG 运行时，可直接运行 Python 插件。
 
 ---
 
@@ -45,14 +45,17 @@
 
 | 字段 | 必填 | 类型与取值范围 |
 |---|---|---|
-| `protocol` | 是 | 固定整数 `1` |
+| `protocol` | 是 | 协议主版本号：`1`（无状态单请求模式）或 `2`（支持原生交互界面 `ui`、账号管理与全双工多路复用常驻会话 `session`） |
 | `id` | 是 | 插件唯一编号：小写 ASCII 字母或数字开头，仅含 `[a-z0-9_-]`，长度 1–64；在插件仓库中须与目录名 `plugins/<id>/` 一致 |
+| `min_solen_version` | 条件必填 | 最低 Solen 版本（含该版本），格式为 `主.次.修订` 三段非负整数（无前导零与后缀），不得低于 `0.7.0`。纯 0.6.x 兼容的协议 1 插件请省略此字段；使用了 `*_i18n` 译文字段、协议 2 或界面协议等 0.7.0 及以上能力的插件必须声明 |
 | `name` | 是 | 显示名称，非空字符串 |
 | `version` | 是 | 插件版本号，仅含 `[A-Za-z0-9.+-_]`，长度 1–64 |
 | `description` | 否 | 一句话说明，存在时不可为空白 |
 | `author` | 否 | 作者名称，存在时不可为空白 |
 | `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径），须以 `.py` 结尾 |
-| `ops` | 是 | 非空数组，元素不重复，取值见第 4 节：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search` |
+| `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`） |
+| `ui` | 条件必填 | 仅允许 `protocol >= 2` 声明；当 `ops` 含 `login` 或 `browse` 时必填：`{"version": 1, "entries"?: [{"key": "...", "op": "browse", "label": "...", "label_i18n"?: {...}}]}` |
+| `session` | 否 | 仅允许 `protocol >= 2` 声明：`{"mode": "stateless"}`（默认）或 `{"mode": "multiplex", "scope": "plugin" \| "account"}` |
 | `runtimes` | 否 | 默认为 `["python"]`；必须包含 `"python"`，需要解 JavaScript 挑战的插件可加 `"quickjs"`。插件包内不得自带可执行二进制文件 |
 | `permissions` | 否 | 数组，元素取 `"browser-cookies"` 或 `"any-host"`，不可重复 |
 | `requires` | 否 | PyPI 依赖声明数组（PEP 508 写法）；有此项时发布包须带对应的 `requirements.lock.json` |
@@ -61,6 +64,22 @@
 | `claims` | 否 | 认领规则数组，或指向包内 JSON 文件的相对路径（如 `"claims.json"`，文件内容为同构数组）；省略时为空数组 |
 | `build` | 否 | 插件仓库 CI 打包前运行的构建脚本相对路径（如 `"build.py"`）；从本地目录或 GitHub 标签安装时不执行构建脚本，生成物须已在目录中 |
 | `follow` | 否 | `requires` 中某一个包的名称；声明后插件仓库定时 CI 会在该上游包发新版时自动更新锁定文件、重新构建并运行一致性检查 |
+
+### 显示语言
+
+宿主按当前语言读取同名的 `_i18n` 对象，缺少译文时使用原字段。译文键限 `zh-Hans`、`zh-Hant`、`en`，值为非空白、无控制字符的字符串。例子如下。
+
+```json
+{
+  "value": "main",
+  "label": "主线路",
+  "label_i18n": {"zh-Hant": "主線路", "en": "Primary"}
+}
+```
+
+- 清单和索引条目支持 `name_i18n` 与 `description_i18n`，索引的版本记录支持 `summary_i18n`。
+- 设置项支持 `title_i18n`，固定和动态选项支持 `label_i18n`，动态选项的禁用原因支持 `reason_i18n`。
+- 译文只影响显示。切换语言保持 `key`、`value`、权限与握手内容不变。协议仍为第 1 版，旧插件可以省略全部译文。需要兼容会拒绝未知清单字段的旧宿主时，发布包中应省略这些新增清单字段。
 
 ### 权限（`permissions`）
 
@@ -139,10 +158,13 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - **启动方式**：宿主在插件专属的 `data_dir` 工作目录下以 Python 隔离模式（`-I -X utf8`）启动入口脚本，等价于命令行参数 `<entry> serve`。模块搜索路径仅含 Python 标准库、随应用分发的 `solen_plugin` 辅助模块目录、插件包目录与该插件的 `site-packages` 目录（工作目录 `data_dir` 不加入 `sys.path`）。环境变量中的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`（含小写）已由宿主清除，`TMPDIR` / `TEMP` / `TMP` 指向 `<cache_dir>/tmp`，网络请求一律只走请求体里的 `proxy` 字段。
 - **进程沙盒隔离**：未声明 `browser-cookies` 权限的插件在支持的操作系统上（macOS：`responsibility_spawnattrs_setdisclaim` 脱离宿主 TCC 责任链 + Seatbelt；Linux：Landlock）运行于沙盒中——仅可只读访问声明的运行时、插件包与第三方依赖目录，仅可读写自身 `data_dir`、`cache_dir` 以及 `download` 操作显式传入的任务目录 `dir`（禁止执行可写目录中的文件或调用未声明的系统命令），允许出站 IP 网络连接与系统 DNS 解析，禁止监听本地端口或连接其他本地 Unix 域套接字。
 - **流约定**：
-  - `stdout` 专用于输出协议消息：每行一个 JSON 对象，仅含 ASCII 字符（非 ASCII 字符写成 `\uXXXX` 转义，禁止 `NaN` / `Infinity`），以 `\n` 结尾并立即 `flush`，单行上限 64 MiB。第三方库往 `sys.stdout` 的打印必须重定向到 `sys.stderr`。
-  - `stderr` 用于诊断日志；进程非预期退出或输出非法 JSON 时，宿主取 `stderr` 末尾 8192 字节附在崩溃原因中。
-  - `stdin` 读到 EOF 时进程必须立即退出（包括正在执行的下载任务）。
-- **并发与超时**：单个进程一次只处理一个请求。宿主为每个插件维护至多 2 个常驻 `resolve` 进程、1 个专跑 `claim` / `options` 的快速查询进程（不被耗时解析阻塞），每次 `download` 另起独占进程并在结束或取消时终止整个进程组。超时或取消时宿主直接强杀进程组，下次请求另起新进程。
+  - `stdout` 专用于输出协议消息：每行一个 JSON 对象，仅含 ASCII 字符（非 ASCII 字符写成 `\uXXXX` 转义，禁止 `NaN` / `Infinity`），以 `\n` 结尾并立即 `flush`，单行上限 64 MiB（交互 `view` 响应单行上限 256 KiB）。第三方库往 `sys.stdout` 的打印必须重定向到 `sys.stderr`。
+  - `stderr` 用于诊断日志；进程非预期退出或输出非法 JSON 时，宿主取 `stderr` 末尾 8192 字节附在崩溃原因中（**保密例外**：`login` 会话执行期间及失败时，宿主完全屏蔽该子进程的 `stderr`，绝不采集、入库或对外展示）。
+  - `stdin` 读到 EOF 时进程必须立即退出（`multiplex` 模式可在 2 秒看门狗时限内完成会话库刷盘后退出）。
+- **会话拓扑、隔离槽与优雅关停**：
+  - **无状态模式（`protocol: 1` 或 `session.mode == "stateless"`）**：单个进程同一时刻只处理 1 条请求。宿主维护至多 2 个常驻 `resolve` 进程、1 个专跑 `claim` / `options` 的 `quick` 进程，每次 `download` 另起独占进程（无状态协议 2 插件运行 `login` / `browse` 时借出 1 个独占进程绑定至该 `flow` 结束）。
+  - **全双工多路复用模式（`protocol: 2` 且 `session.mode == "multiplex"`）**：宿主拆分 `stdin` 与 `stdout`，按单调递增 `id` 全双工并发交错收发多条请求与通知，支持 `op: "cancel"`（请求级协作取消 `target_id`）、`op: "control"`（实时推送代理与进程级/单下载级限速）与 `op: "shutdown"`（3 秒优雅刷盘退出；所有 `protocol >= 2` 子进程在自检、空闲 300 秒回收、热换、退登、停用/卸载与应用退出时均先发送 `shutdown`）。
+  - **账号级物理与沙盒隔离（`scope: "account"`）**：按最小权限原则划分为四类进程槽——账号槽 `accounts/<account_key>/`（`<account_key> = "acct-" + hex(sha256(account_id))[0..32]`，每账号至多 1 个常驻进程，跨 `Runner` 代际全局互斥确保新旧进程零重叠）、临时登录槽 `ephemeral/<flow>/`（登录成功后先 `shutdown` 释放文件锁再原子移交至正式账号目录，同号重登采用 `.bak` 三步崩溃安全替换）、匿名槽 `anonymous/` 与无网络快速查询槽 `shared/`。未声明 `browser-cookies` 时，操作系统沙盒仅向子进程开放其所属单槽的数据与缓存目录。
 - **信封格式**：
   - 请求：`{"id": <无符号整数>, "op": "<操作名>", ...}`
   - 中间阶段通知（可选，0 条或多条）：`{"id": <同请求>, "stage": "<阶段名>"}`
@@ -253,7 +275,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | `url` | `string` | 必填，流地址 |
 | `protocol` | `string` | 必填：`"http"`、`"hls"`、`"dash"` 或其他协议名（如 `"rtmp"`） |
 | `ext` | `string?` | 容器扩展名（不带点号，1–16 位 ASCII 字母数字；可执行后缀与临时后缀会被宿主置空） |
-| `video` | `string?` | 视频编码（如 `"avc1.640028"`）；明确无视频轨写 `"none"`，未知写 `null` 或省略 |
+| `video` | `string?` | 视频编码（如 `"avc1.640028"`）；明确无视频轨写 `"none"`，未知写 `null` 或省略。当 `video` 与 `audio` 均显式写为 `"none"` 时，宿主按单文件通用资产（如压缩归档、PDF 附件，保留拦截可执行后缀）生成 `Container::Original` 下载项 |
 | `audio` | `string?` | 音频编码（如 `"mp4a.40.2"`、`"opus"`）；明确无音频轨写 `"none"`，未知写 `null` 或省略 |
 | `width` / `height` | `number?` | 像素宽高 |
 | `fps` | `number?` | 帧率 |
@@ -276,13 +298,13 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 当插件只负责从分享页或跳转页提取真实资源地址（HLS 播放列表、直链文件或 `magnet:` 磁力链接）时返回此结构。目标 `url` 只允许 `http`、`https` 或 `magnet` 协议（拒绝 `file:` 等其他协议）；宿主合并 `headers` 后直接交由自身探测与下载流程处理（不再触发插件解析）。
 
-#### （3）条目列表：`{"entries": [{"url": "...", "id": "...", "title": "...", "duration": 60.0}]}`
+#### （3）条目列表：`{"entries": [{"url": "...", "id": "...", "title": "...", "duration": 60.0, "size": 10485760}]}`
 
-表示输入网址是一个播放列表或多P合集。
+表示输入网址是一个播放列表或多条目合集（`size` 为可选字节数）。
 
 ### 4.3 `download`（插件代下单个格式）
 
-当选定格式的 `download` 标为 `"plugin"` 时，宿主在独立进程中发送：
+当选定格式的 `download` 标为 `"plugin"` 时，宿主在沙盒已授权的每任务专属暂存目录 `dir = <proc_cache_dir>/staging/task-<task_id>` 下发送（协议第 2 版额外携带 `account_id`、`media_id` 与初始 `speed_limit`）：
 
 ```json
 {
@@ -306,8 +328,8 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 }
 ```
 
-- 插件必须在 `dir` 目录下以临时文件（如 `<name>.part`）支持断点续传，完整写完后再重命名为 `<name>`；若本次解析后找不到与 `format` 各项完全一致的格式，返回 `changed` 错误。
-- 下载期间定期发送 `{"id": 1, "progress": {"bytes": 1048576, "total": 10485760}}`（连续 300 秒无任何进度输出时宿主按卡死终止），完成后返回 `{"id": 1, "ok": {}}`。
+- 插件必须在 `dir` 目录下支持断点续传（如 `<name>.part` 或插件内部块缓存），传输完成并刷盘关闭后置于 `dir/<name>` 普通文件，并在返回 `ok` 前释放内部缓存目录中的重复硬链接（保持最终成品 `nlink == 1`）。宿主收到 `ok` 后立即将其同卷移入不在任何子进程沙盒白名单内的宿主私有 `verified/` 目录，并在同一打开句柄上核验普通文件、`nlink == 1` 与精确字节长度，通过后再崩溃安全落盘至最终用户目录。
+- 下载期间定期发送 `{"id": 1, "progress": {"bytes": 1048576, "total": 10485760}}`（连续 300 秒无任何进度输出时宿主按卡死进入两阶段超时处置），完成后返回 `{"id": 1, "ok": {}}`。
 
 ### 4.4 `claim`（动态认领确认）
 
@@ -347,6 +369,8 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ### 4.7 `search`（关键词搜索）
 
+> 说明：`search` 操作已在插件协议与清单层（`ops` 中的 `"search"` 及对应消息结构）提供定义；桌面端搜索界面与调用入口排在 `0.9.x`。
+
 - 请求：`{"id": 6, "op": "search", "query": "关键词", "page": 1, "proxy": ""}`
 - 响应：
   ```json
@@ -368,6 +392,20 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
   }
   ```
 
+### 4.8 协议第 2 版交互与控制操作（`login`、`logout`、`browse`、`cancel`、`control`、`cleanup`、`shutdown`）
+
+- **握手扩展（`protocol: 2`）**：`hello` 额外携带 `"ui_versions": [1]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`；`HelloAck` 返回 `"protocol": 2`、协商后的 `"ui_version": 1 | null` 与 `"session": "stateless" | "multiplex"`。
+- **原生界面模型（`ui.version = 1`）**：交互步骤返回的 `view` 对象包含严格递增的 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（`1..=16` 个，支持 `note`、`form`、`list` 及仅限 `login` 最多 1 个由宿主本地离线编码渲染的 `qr` 二维码块）与 `actions`（`0..=4` 个，每项显式声明 `send: [<输入键>...]`）。表单字段支持 `text`、`bool`、`enum`、`otp`、`password`；其中 `otp` 与 `password` **严禁携带任何初始值属性**，宿主界面提交后立即原地清零。
+- **`login` 与 `logout`**：
+  - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
+  - `logout`：`{"id": M, "op": "logout", "account_id": "<id>", "proxy": "<url>"}`（5 秒尽最大努力吊销服务端会话，随后宿主关停进程并整目录清除本地会话与缓存）。
+- **`browse`**：支持 `event: "open" | "submit" | "cancel"`（`open` 携带 `entry` 与当前默认 `account_id`），终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`；宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
+- **控制面与清理**：
+  - `{"id": M, "op": "cancel", "target_id": N}`：置位在途请求 `N` 的取消信号并在 5 秒内回 `{"cancelled": true}`，`N` 结束底层传输后返回 `error.kind = "cancelled"`。
+  - `{"id": M, "op": "control", "proxy"?: "...", "speed_limit"?: ..., "downloads"?: {"<req_id>": ...}}`：动态更新代理与进程级/单下载级限速配额。
+  - `{"id": M, "op": "cleanup", "url": "...", "account_id": ..., "media_id": "...", "format_id": "..."}`：放弃未完成任务后 5 秒限时清理插件内部残留缓存块。
+  - `{"id": M, "op": "shutdown"}`：停止接收新请求、刷盘关闭内部数据库后返回 `{}` 并以退出码 `0` 结束。
+
 ---
 
 ## 5. 错误种类（`error.kind`）
@@ -375,7 +413,9 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | `kind` | 含义与宿主处理 |
 |---|---|
 | `unsupported` | 插件不支持该网址（准备阶段转入内置网页抓流） |
-| `login` | 站点要求登录、人机验证或会员权限（准备阶段可引导打开内置网页登录） |
+| `login` | 站点要求网页 Cookie 登录或人机验证（协议 1 / 网页插件引导打开内置网页登录） |
+| `account_required` | 协议 2 声明了 `login` 的插件要求原生账号登录或重登；可带 `"reason": "missing" \| "expired" \| "forbidden"` 与 `"account_id"`，任务转入跨重启保留的等待登录态并支持单飞合并授权 |
+| `cancelled` | 请求响应 `op: "cancel"` 协作取消退出 |
 | `cookies` | 读取本机浏览器 Cookie 失败；可带 `reason`：`missing`、`denied`、`encrypted`、`locked`、`keychain`、`keyring`、`other` |
 | `geo` | 地区限制 |
 | `blocked` | 出口 IP 被站点风控拦截（403 / 412 等） |
@@ -394,7 +434,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ## 6. Python 辅助模块（`solen_plugin`）
 
-应用运行时自动注入 `solen_plugin` 模块，封装了 `stdout` 重定向、EOF 守护、`hello` 握手、JSON 编码与异常兜底。最小完整插件（参见仓库 `plugins/example/`）：
+应用运行时自动注入 `solen_plugin` 模块，同时支持协议第 1 版与第 2 版，封装了 `stdout` 重定向、全局线程安全输出写锁、`multiplex` 控制面高优分发与工作线程池/`async def` 协程适配、`Context.throttle(num_bytes)` 双层令牌桶动态限速、`ctx.is_cancelled` / `ctx.check_cancelled()` / `ctx.on_cancel(cb)`、2 秒 `stdin` EOF 看门狗与 `login` 异常参数脱敏。最小完整插件（参见仓库 `plugins/example/`）：
 
 ```python
 from collections.abc import Mapping
@@ -496,9 +536,14 @@ python solen_plugin.py verify-lock plugins/<id> --channel stable
 - **跟随上游发版（`follow`）**：若清单声明了 `"follow": "<包名>"`（须在 `requires` 中），插件仓库定时 CI 对各渠道重新解析依赖；当该上游包版本变化时，自动更新 `locks/<渠道>.json`、执行构建与全套一致性检查，通过后自动提交并以 `<清单 version>+<上游包版本>`（如 `1.0.0+2026.12.6`）上架；检查未通过时自动创建告警 Issue，该渠道保留上一版。新增或修改 `follow` 的 PR 会在检查报告中显著标出。
 - **确定性 `.zip` 包**：每个渠道独立打包。包内剔除 `locks/`、`tests/`、`claims.tests.json`、`__pycache__/` 与隐藏文件；若存在 `locks/<渠道>.json` 则写入包内根部 `requirements.lock.json`；包内 `plugin.json` 的 `version` 写为实际上架版本号；所有条目按 POSIX 相对路径字典序排列、时间戳与权限固定，同一提交连续打包两次产出的字节与 SHA-256 完全一致。
 
-### 7.3 仓库索引（`index.json`）
+### 7.3 仓库索引（`index.json` 与 `index-v2.json`）
 
-合并入主干或 `follow` 自动更新后，仓库 CI 将各渠道 `.zip` 上传至 GitHub Release，并重新生成 `index.json` 发布到固定标签 `index` 的 Release（直链 `https://github.com/<owner>/<repo>/releases/download/index/index.json`）：
+合并入主干或 `follow` 自动更新后，仓库 CI 将各渠道 `.zip` 上传至 GitHub Release，并在固定标签 `index` 的 Release 下同时维护两份索引：
+
+- `index.json`（格式版本 `1`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index.json`）：供 0.6.x 旧版宿主使用，只列出旧客户端可解析、可安装的协议 1 兼容包（不含 `min_solen_version`、`*_i18n` 等 0.7.0 新增清单字段）。
+- `index-v2.json`（格式版本 `2`，直链 `https://github.com/<owner>/<repo>/releases/download/index/index-v2.json`）：供 0.7.0 及以上宿主使用，每条渠道按发布先后从新到旧保留多个可安装版本（按 `(protocol, min_solen_version, ui_version)` 兼容基线各保留最新一版），每版独立记录兼容要求、操作、运行时、权限、认领规则、包地址、大小、SHA-256、依赖信息与 README 地址。新宿主优先拉取 `index-v2.json`（仅在 HTTP 404 时回退 `index.json`），按当前渠道筛选最新兼容版并核对包内清单。
+
+`index.json`（version 1）示例：
 
 ```json
 {

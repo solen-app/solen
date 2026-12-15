@@ -7,9 +7,10 @@ mod external;
 mod list;
 mod readme;
 mod repos;
-mod text;
+pub(crate) mod text;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,16 +18,17 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, IntoElement, ParentElement as _,
     Render, Styled as _, Subscription, Task, Window, div, px,
 };
-use solen_app::plugin::{HostOverlap, Listing, OptionItem, SettingKind};
+use solen_app::plugin::{HostCompat, HostOverlap, Listing, OptionItem, SettingKind};
 use solen_app::{
-    Accept, Inspection, InstallFrom, PluginInfo, PluginRepo, PluginSource, PluginState, RepoIndex,
-    SiteChoice,
+    Accept, BrowseOutcome, Inspection, InstallFrom, PluginFlowPhase, PluginFlowSnapshot,
+    PluginInfo, PluginRepo, PluginSource, PluginState, RepoIndex, SiteChoice,
 };
 
 use self::confirm::ConfirmModal;
 use self::external::ExternalModal;
 use self::repos::ReposModal;
 use self::text::Category;
+use crate::plugin_ui::{self, FlowKind, FlowViewInputs};
 use crate::tasks::{Tasks, TasksEvent};
 use crate::theme;
 
@@ -39,6 +41,19 @@ const COLUMN_GAP: f32 = 28.;
 /// 发给主窗口的事件。
 pub enum PluginsEvent {
     Dismissed,
+    BrowseFinished(BrowseOutcome),
+}
+
+/// 详情右栏正在进行的插件交互会话（`L2` 登录或 `L3` 浏览）。
+pub(super) struct ActiveDetailFlow {
+    pub plugin_id: String,
+    pub kind: FlowKind,
+    pub entry_key: Option<String>,
+    pub fallback_title: String,
+    pub snapshot: PluginFlowSnapshot,
+    pub inputs: Option<FlowViewInputs>,
+    _watcher: Task<()>,
+    _qr_ticker: Task<()>,
 }
 
 /// 打开插件页时的定位目标（任务舞台「查看」或失败页「打开插件设置」）。
@@ -127,6 +142,7 @@ pub(super) struct PluginItem<'a> {
 
 pub struct PluginsView {
     pub(super) tasks: Entity<Tasks>,
+    pub(super) host_compat: HostCompat,
     pub(super) installed: Vec<PluginInfo>,
     pub(super) sites: Vec<SiteChoice>,
     pub(super) repos: Vec<PluginRepo>,
@@ -146,8 +162,16 @@ pub struct PluginsView {
     pub(super) expanded_hosts: bool,
     /// 等待二次点击确认卸载的插件编号
     pub(super) confirm_uninstall: Option<String>,
+    /// 等待二次确认退出登录的账号：`(插件编号, 账号编号, 正在使用该账号的任务数)`
+    pub(super) confirm_logout: Option<(String, String, usize)>,
+    /// 详情页最近一次操作的成功提示：`(插件编号, 提示文案)`
+    pub(super) detail_notice: Option<(String, String)>,
     /// 详情页最近一次操作的失败原因
     pub(super) detail_error: Option<String>,
+    /// 详情右栏当前打开的原生交互会话（`L2` / `L3`）
+    pub(super) active_flow: Option<ActiveDetailFlow>,
+    /// 本次打开插件页期间发起或挂载过单飞 `login` 的插件集合（关闭插件页且无舞台任务接管时统一取消回收）
+    pub(super) touched_logins: BTreeSet<String>,
     /// 当前选中插件的 README 加载状态：`(选中目标, 上次取用的地址, 状态)`
     pub(super) readme: Option<(SelectedPlugin, Option<String>, ReadmeState)>,
     /// `string` / `secret` 设置项的输入框实体：`(插件编号, 设置键)`
@@ -167,28 +191,43 @@ pub struct PluginsView {
     _search_sub: Subscription,
     _index_task: Task<()>,
     _readme_task: Task<()>,
+    _account_task: Task<()>,
+    _flow_submit_task: Task<()>,
+    _release_sub: Subscription,
     _choice_tasks: HashMap<(String, String), Task<()>>,
 }
 
 impl EventEmitter<PluginsEvent> for PluginsView {}
 
 impl PluginsView {
+    /// 当前插件页是否打开了原生登录/浏览交互会话或模态弹窗（供剪贴板监听判断是否应抑制自动建单）。
+    pub(crate) fn has_active_flow_or_modal(&self) -> bool {
+        self.active_flow.is_some() || self.modal.is_some()
+    }
+
     pub fn new(
         tasks: Entity<Tasks>,
         target: Option<PluginTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (installed, sites, repos) = {
+        let (host_compat, installed, sites, repos) = {
             let service = tasks.read(cx).service();
             (
+                service.host_compat(),
                 service.plugins(),
                 service.plugin_sites(),
                 service.plugin_repos(),
             )
         };
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索插件，或粘贴网址查找支持的插件")
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "搜索插件，或粘贴网址查找支持的插件",
+                    "搜尋外掛，或貼上網址查找支援的外掛",
+                    "Search plugins or paste a URL"
+                )
+            })
         });
         let search_sub = cx.subscribe_in(
             &search,
@@ -220,8 +259,34 @@ impl PluginsView {
                 _ => {}
             },
         );
+        cx.observe_global_in::<crate::i18n::LocaleChanged>(
+            window,
+            |this: &mut Self, window, cx| {
+                if let Some(selected) = this.selected.clone() {
+                    this.sync_settings_for(&selected.id, window, cx);
+                }
+            },
+        )
+        .detach();
+        let release_sub = cx.on_release(|this: &mut Self, cx| {
+            let service = this.tasks.read(cx).service().clone();
+            if let Some(active) = this.active_flow.take() {
+                match active.kind {
+                    FlowKind::Browse => {
+                        drop(service.cancel_plugin_browse(&active.snapshot.flow_id));
+                    }
+                    FlowKind::Login => {
+                        this.touched_logins.insert(active.plugin_id);
+                    }
+                }
+            }
+            for pid in std::mem::take(&mut this.touched_logins) {
+                drop(service.cancel_plugin_login(&pid, None));
+            }
+        });
         let mut view = PluginsView {
             tasks,
+            host_compat,
             installed,
             sites,
             repos,
@@ -236,7 +301,11 @@ impl PluginsView {
             single_viewing: false,
             expanded_hosts: false,
             confirm_uninstall: None,
+            confirm_logout: None,
+            detail_notice: None,
             detail_error: None,
+            active_flow: None,
+            touched_logins: BTreeSet::new(),
             readme: None,
             settings_inputs: HashMap::new(),
             settings_subs: HashMap::new(),
@@ -249,6 +318,9 @@ impl PluginsView {
             _search_sub: search_sub,
             _index_task: Task::ready(()),
             _readme_task: Task::ready(()),
+            _account_task: Task::ready(()),
+            _flow_submit_task: Task::ready(()),
+            _release_sub: release_sub,
             _choice_tasks: HashMap::new(),
         };
         if let Some(target) = target {
@@ -276,10 +348,18 @@ impl PluginsView {
         self.pick_selected(target.id, None, window, cx);
     }
 
-    /// 如果插件页上盖着确认面板或外部安装面板，则关掉它并返回 true；否则返回 false 交由主窗口关闭插件页。
-    pub fn dismiss_modal(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// 如果插件页上盖着确认面板、外部安装面板或正在进行详情内交互流，则先关闭/取消它并返回 true；否则返回 false 交由主窗口关闭插件页。
+    pub fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.modal.take().is_some() {
             self.inspecting = None;
+            cx.notify();
+            return true;
+        }
+        if self.active_flow.is_some() {
+            self.cancel_active_flow(window, cx);
+            return true;
+        }
+        if self.confirm_logout.take().is_some() {
             cx.notify();
             return true;
         }
@@ -311,7 +391,11 @@ impl PluginsView {
                         .cloned()
                         .map(|repo| RepoIndex {
                             repo,
-                            result: Err(format!("获取插件仓库索引时出错：{join}")),
+                            result: Err(tr_format!(
+                                "获取插件仓库索引时出错：{join}",
+                                "獲取外掛儲存庫索引時出錯：{join}",
+                                "Could not fetch the plugin index. {join}"
+                            )),
                         })
                         .collect(),
                 };
@@ -362,8 +446,13 @@ impl PluginsView {
         let changed = self.selected.as_ref().is_none_or(|prev| !prev.same(&next));
         self.selected = Some(next.clone());
         if changed {
+            if self.active_flow.as_ref().is_some_and(|f| f.plugin_id != id) {
+                self.detach_or_cancel_flow_on_switch(window, cx);
+            }
             self.expanded_hosts = false;
             self.confirm_uninstall = None;
+            self.confirm_logout = None;
+            self.detail_notice = None;
             self.detail_error = None;
             if self.focus_settings_for.as_deref() != Some(id.as_str()) {
                 self.focus_settings_for = None;
@@ -465,8 +554,11 @@ impl PluginsView {
     /// 插件 `id` 给人看的名字（优先已装清单，其次仓库索引，再次编号）。
     pub(super) fn plugin_name(&self, id: &str) -> String {
         self.installed_info(id)
-            .map(|info| info.name.clone())
-            .or_else(|| self.listing_for(id, None).map(|(_, l)| l.name.clone()))
+            .map(|info| crate::i18n::plugin(&info.name, &info.name_i18n).to_owned())
+            .or_else(|| {
+                self.listing_for(id, None)
+                    .map(|(_, l)| crate::i18n::plugin(&l.name, &l.name_i18n).to_owned())
+            })
             .unwrap_or_else(|| id.to_owned())
     }
 
@@ -488,7 +580,7 @@ impl PluginsView {
                     }
                     let item = PluginItem {
                         id: &info.id,
-                        name: &info.name,
+                        name: crate::i18n::plugin(&info.name, &info.name_i18n),
                         repository: found.map(|(repo, _)| repo),
                         installed: Some(info),
                         installed_elsewhere: false,
@@ -544,7 +636,7 @@ impl PluginsView {
                             let found = self.listing_for_installed(info);
                             items.push(PluginItem {
                                 id: &info.id,
-                                name: &info.name,
+                                name: crate::i18n::plugin(&info.name, &info.name_i18n),
                                 repository: found.map(|(repo, _)| repo),
                                 installed: Some(info),
                                 installed_elsewhere: false,
@@ -559,7 +651,7 @@ impl PluginsView {
                     let found = self.listing_for_installed(info);
                     items.push(PluginItem {
                         id: &info.id,
-                        name: &info.name,
+                        name: crate::i18n::plugin(&info.name, &info.name_i18n),
                         repository: found.map(|(repo, _)| repo),
                         installed: Some(info),
                         installed_elsewhere: false,
@@ -573,7 +665,7 @@ impl PluginsView {
                         let found = self.listing_for_installed(info);
                         items.push(PluginItem {
                             id: &info.id,
-                            name: &info.name,
+                            name: crate::i18n::plugin(&info.name, &info.name_i18n),
                             repository: found.map(|(repo, _)| repo),
                             installed: Some(info),
                             installed_elsewhere: false,
@@ -611,9 +703,21 @@ impl PluginsView {
             }
             None => (None, false),
         };
+        let name = installed.map_or_else(
+            || {
+                let (n, i18n) = listing
+                    .default_release(&self.host_compat)
+                    .ok()
+                    .map_or((listing.name.as_str(), &listing.name_i18n), |rel| {
+                        rel.display_name(listing)
+                    });
+                crate::i18n::plugin(n, i18n)
+            },
+            |i| crate::i18n::plugin(&i.name, &i.name_i18n),
+        );
         PluginItem {
             id: &listing.id,
-            name: installed.map_or(listing.name.as_str(), |i| i.name.as_str()),
+            name,
             repository: Some(repo),
             installed,
             installed_elsewhere,
@@ -639,7 +743,14 @@ impl PluginsView {
             .installed
             .filter(|info| !info.ops.is_empty())
             .map(|info| info.ops.as_slice())
-            .or_else(|| item.listing.map(|listing| listing.ops.as_slice()))
+            .or_else(|| {
+                item.listing.map(|listing| {
+                    listing
+                        .default_release(&self.host_compat)
+                        .ok()
+                        .map_or(listing.ops.as_slice(), |rel| rel.ops.as_slice())
+                })
+            })
             .unwrap_or(&[]);
         self.category.matches(ops)
     }
@@ -666,8 +777,12 @@ impl PluginsView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(inspection)) => Ok(inspection),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("检查插件信息时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "检查插件信息时出错：{join}",
+                    "檢查外掛資訊時出錯：{join}",
+                    "Plugin check failed. {join}"
+                )),
             };
             let _closed = this.update_in(cx, |this, window, cx| {
                 this.inspecting = None;
@@ -722,8 +837,12 @@ impl PluginsView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(inspection)) => Ok(inspection),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("检查插件更新时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "检查插件更新时出错：{join}",
+                    "檢查外掛更新時出錯：{join}",
+                    "Update check failed. {join}"
+                )),
             };
             let _closed = this.update_in(cx, |this, window, cx| {
                 this.inspecting = None;
@@ -795,7 +914,7 @@ impl PluginsView {
             .service()
             .update_plugin(&id, Accept::default())
         {
-            self.detail_error = Some(error.to_string());
+            self.detail_error = Some(crate::i18n::error(&error));
         }
     }
 
@@ -811,11 +930,9 @@ impl PluginsView {
         if enable {
             match self.tasks.read(cx).service().plugin_enable_overlaps(&id) {
                 Ok(overlaps) if !overlaps.is_empty() => {
-                    let name = self.plugin_name(&id);
                     let sites = default_overlap_picks(&overlaps, &id);
                     self.modal = Some(Modal::Confirm(Box::new(ConfirmModal::Enable {
                         id,
-                        name,
                         overlaps,
                         sites,
                         error: None,
@@ -826,7 +943,7 @@ impl PluginsView {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    self.detail_error = Some(error.to_string());
+                    self.detail_error = Some(crate::i18n::error(&error));
                     cx.notify();
                     return;
                 }
@@ -838,7 +955,7 @@ impl PluginsView {
                 .service()
                 .set_plugin_enabled(&id, enable, &BTreeMap::new())
         {
-            self.detail_error = Some(error.to_string());
+            self.detail_error = Some(crate::i18n::error(&error));
         }
         cx.notify();
     }
@@ -898,11 +1015,19 @@ impl PluginsView {
                 SettingKind::Secret => {
                     let has_value = setting.value.as_bool().unwrap_or(false);
                     let placeholder = if has_value {
-                        "已设置，输入新值以替换"
+                        tr!(
+                            "已设置，输入新值以替换",
+                            "已設定，輸入新值以替換",
+                            "Saved. Enter a new value to replace it."
+                        )
                     } else {
-                        "输入密钥"
+                        tr!("输入密钥", "輸入金鑰", "Enter a secret")
                     };
-                    if !self.settings_inputs.contains_key(&key) {
+                    if let Some(input) = self.settings_inputs.get(&key) {
+                        input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx)
+                        });
+                    } else {
                         let input = cx.new(|cx| {
                             InputState::new(window, cx)
                                 .placeholder(placeholder)
@@ -961,8 +1086,12 @@ impl PluginsView {
             let task = cx.spawn(async move |this, cx| {
                 let result = match handle.await {
                     Ok(Ok(options)) => Ok(options),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(join) => Err(format!("读取可选项时出错：{join}")),
+                    Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                    Err(join) => Err(tr_format!(
+                        "读取可选项时出错：{join}",
+                        "讀取可選項時出錯：{join}",
+                        "Could not load options. {join}"
+                    )),
                 };
                 let _closed = this.update(cx, |this, cx| {
                     let state = match result {
@@ -986,9 +1115,21 @@ impl PluginsView {
     ) {
         let id = sel.id.as_str();
         let (installed_same, _) = self.split_installed(sel);
+        let current_channel = installed_same.and_then(|info| match &info.source {
+            Some(PluginSource::Repo { channel, .. }) => Some(channel.as_str()),
+            _ => None,
+        });
         let url_str = self
             .listing_for(id, sel.repository.as_deref())
-            .and_then(|(_, listing)| listing.readme_url.clone());
+            .and_then(|(_, listing)| {
+                let channel = current_channel.unwrap_or(&listing.default_channel);
+                listing
+                    .select_release(channel, &self.host_compat)
+                    .ok()
+                    .and_then(|rel| rel.effective_readme_url(listing))
+                    .or(listing.readme_url.as_deref())
+                    .map(str::to_owned)
+            });
         if !force
             && let Some((cached_sel, cached_url, _)) = &self.readme
             && cached_sel.same(sel)
@@ -1008,7 +1149,14 @@ impl PluginsView {
                     self.readme = Some((
                         sel.clone(),
                         url_str,
-                        ReadmeState::Failed("仓库索引中的说明文档地址无效".to_owned()),
+                        ReadmeState::Failed(
+                            tr!(
+                                "仓库索引中的说明文档地址无效",
+                                "儲存庫索引中的說明文件位址無效",
+                                "Invalid documentation URL in repository index"
+                            )
+                            .to_owned(),
+                        ),
                     ));
                     return;
                 }
@@ -1022,8 +1170,12 @@ impl PluginsView {
         self._readme_task = cx.spawn(async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(body)) => Ok(body),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("读取说明文档时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "读取说明文档时出错：{join}",
+                    "讀取說明文件時出錯：{join}",
+                    "Could not load documentation. {join}"
+                )),
             };
             let _closed = this.update(cx, |this, cx| {
                 if this
@@ -1066,8 +1218,15 @@ impl PluginsView {
         };
         let value = input.read(cx).value().to_string();
         if value.is_empty() {
-            self.settings_errors
-                .insert(pair, "请输入密钥，或点击「清除」移除已存的值".to_owned());
+            self.settings_errors.insert(
+                pair,
+                tr!(
+                    "请输入密钥，或点击「清除」移除已存的值",
+                    "請輸入金鑰，或按一下「清除」移除已存的值",
+                    "Enter a secret or select Clear to remove the saved value."
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
@@ -1097,12 +1256,471 @@ impl PluginsView {
                 true
             }
             Err(error) => {
-                self.settings_errors.insert(pair, error.to_string());
+                self.settings_errors
+                    .insert(pair, crate::i18n::error(&error));
                 cx.notify();
                 false
             }
         }
     }
+
+    /// 在插件详情页打开或挂载单飞 `login` 交互流（`L2`）。
+    pub(super) fn start_login_flow(
+        &mut self,
+        plugin_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detail_error = None;
+        self.detail_notice = None;
+        self.confirm_logout = None;
+        let rx = match self
+            .tasks
+            .read(cx)
+            .service()
+            .open_plugin_login(&plugin_id, true)
+        {
+            Ok(rx) => rx,
+            Err(err) => {
+                self.detail_error = Some(crate::i18n::error(&err));
+                cx.notify();
+                return;
+            }
+        };
+        self.touched_logins.insert(plugin_id.clone());
+        let fallback_title = tr!("登录账号", "登入帳號", "Sign in").to_owned();
+        self.bind_detail_flow(
+            DetailFlowMeta {
+                plugin_id,
+                kind: FlowKind::Login,
+                entry_key: None,
+                fallback_title,
+            },
+            rx,
+            window,
+            cx,
+        );
+    }
+
+    /// 在插件详情页打开指定入口的 `browse` 交互流（`L3`）。
+    pub(super) fn start_browse_flow(
+        &mut self,
+        plugin_id: String,
+        entry_key: String,
+        fallback_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detail_error = None;
+        self.detail_notice = None;
+        self.confirm_logout = None;
+        let rx = match self
+            .tasks
+            .read(cx)
+            .service()
+            .open_plugin_browse(&plugin_id, &entry_key)
+        {
+            Ok(rx) => rx,
+            Err(err) => {
+                self.detail_error = Some(crate::i18n::error(&err));
+                cx.notify();
+                return;
+            }
+        };
+        self.bind_detail_flow(
+            DetailFlowMeta {
+                plugin_id,
+                kind: FlowKind::Browse,
+                entry_key: Some(entry_key),
+                fallback_title,
+            },
+            rx,
+            window,
+            cx,
+        );
+    }
+
+    fn bind_detail_flow(
+        &mut self,
+        meta: DetailFlowMeta,
+        mut rx: tokio::sync::watch::Receiver<PluginFlowSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.detach_or_cancel_flow_on_switch(window, cx);
+        let initial = rx.borrow_and_update().clone();
+        let flow_id = initial.flow_id.clone();
+        let mut inputs = None;
+        FlowViewInputs::sync(
+            &mut inputs,
+            Some(&initial),
+            window,
+            cx,
+            |this: &mut Self, act_id, window, cx| {
+                this.submit_active_flow(act_id, window, cx);
+            },
+        );
+        let watcher = cx.spawn_in(window, async move |this, cx| {
+            while rx.changed().await.is_ok() {
+                let next = rx.borrow_and_update().clone();
+                let keep = this.update_in(cx, |this, window, cx| {
+                    this.on_detail_flow_updated(&flow_id, next, window, cx)
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        let qr_flow_id = initial.flow_id.clone();
+        let qr_ticker = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(plugin_ui::QR_TICK_INTERVAL)
+                    .await;
+                let keep = this.update_in(cx, |this, _, cx| {
+                    let Some(active) = &this.active_flow else {
+                        return false;
+                    };
+                    if active.snapshot.flow_id != qr_flow_id {
+                        return false;
+                    }
+                    if plugin_ui::needs_qr_countdown_tick(&active.snapshot, Instant::now()) {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.active_flow = Some(ActiveDetailFlow {
+            plugin_id: meta.plugin_id,
+            kind: meta.kind,
+            entry_key: meta.entry_key,
+            fallback_title: meta.fallback_title,
+            snapshot: initial,
+            inputs,
+            _watcher: watcher,
+            _qr_ticker: qr_ticker,
+        });
+        cx.notify();
+    }
+
+    fn on_detail_flow_updated(
+        &mut self,
+        flow_id: &str,
+        next: PluginFlowSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let matches_active = self
+            .active_flow
+            .as_ref()
+            .is_some_and(|a| a.snapshot.flow_id == flow_id);
+        if !matches_active {
+            return false;
+        }
+        match &next.phase {
+            PluginFlowPhase::LoginDone { resumed_tasks, .. } => {
+                let resumed = *resumed_tasks;
+                let pid = next.plugin_id.clone();
+                self.touched_logins.remove(&pid);
+                if let Some(mut finished) = self.active_flow.take()
+                    && let Some(mut inp) = finished.inputs.take()
+                {
+                    inp.wipe_all(window, cx);
+                }
+                if resumed > 0 {
+                    self.detail_notice = Some((
+                        pid,
+                        tr_format!(
+                            "{resumed} 个任务已继续",
+                            "{resumed} 個任務已繼續",
+                            "{resumed} tasks resumed"
+                        ),
+                    ));
+                }
+                self.refresh_installed(window, cx);
+                false
+            }
+            PluginFlowPhase::BrowseDone(outcome) => {
+                let outcome = outcome.clone();
+                if let Some(mut finished) = self.active_flow.take()
+                    && let Some(mut inp) = finished.inputs.take()
+                {
+                    inp.wipe_all(window, cx);
+                }
+                cx.emit(PluginsEvent::BrowseFinished(outcome));
+                cx.notify();
+                false
+            }
+            PluginFlowPhase::Cancelled { timed_out } => {
+                let timed_out = *timed_out;
+                if let Some(mut finished) = self.active_flow.take()
+                    && let Some(mut inp) = finished.inputs.take()
+                {
+                    inp.wipe_all(window, cx);
+                }
+                if timed_out {
+                    self.detail_error = Some(
+                        tr!(
+                            "插件取消会话超时，已重置该插件子进程",
+                            "外掛取消工作階段逾時，已重設該外掛子處理序",
+                            "Plugin session cancel timed out. The worker process was reset."
+                        )
+                        .to_owned(),
+                    );
+                }
+                cx.notify();
+                false
+            }
+            PluginFlowPhase::Opening
+            | PluginFlowPhase::Showing { .. }
+            | PluginFlowPhase::Failed { .. } => {
+                if let Some(active) = self.active_flow.as_mut() {
+                    active.snapshot = next;
+                    let snap_clone = active.snapshot.clone();
+                    let mut slot = active.inputs.take();
+                    FlowViewInputs::sync(
+                        &mut slot,
+                        Some(&snap_clone),
+                        window,
+                        cx,
+                        |this: &mut Self, act_id, window, cx| {
+                            this.submit_active_flow(act_id, window, cx);
+                        },
+                    );
+                    if let Some(active_after) = self.active_flow.as_mut() {
+                        active_after.inputs = slot;
+                    }
+                }
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    pub(super) fn select_flow_value(
+        &mut self,
+        key: String,
+        value: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self.active_flow.as_mut()
+            && let Some(inputs) = active.inputs.as_mut()
+        {
+            inputs.set_value(key, value);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_active_flow(
+        &mut self,
+        action_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.active_flow.as_mut() else {
+            return;
+        };
+        let PluginFlowPhase::Showing {
+            view, busy_action, ..
+        } = &active.snapshot.phase
+        else {
+            return;
+        };
+        if busy_action.is_some() {
+            return;
+        }
+        let values = active
+            .inputs
+            .as_mut()
+            .map(|inp| inp.collect_for_action(view, &action_id, window, cx))
+            .unwrap_or_default();
+        let plugin_id = active.plugin_id.clone();
+        let flow_id = active.snapshot.flow_id.clone();
+        let kind = active.kind;
+        let service = self.tasks.read(cx).service().clone();
+        let handle = match kind {
+            FlowKind::Login => {
+                service.submit_plugin_login(&plugin_id, &flow_id, &action_id, values)
+            }
+            FlowKind::Browse => service.submit_plugin_browse(&flow_id, &action_id, values),
+        };
+        self._flow_submit_task = cx.spawn(async move |this, cx| {
+            let _ = handle.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        });
+        cx.notify();
+    }
+
+    pub(super) fn reopen_active_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prev) = self.active_flow.take() else {
+            return;
+        };
+        let plugin_id = prev.plugin_id;
+        let kind = prev.kind;
+        let entry_key = prev.entry_key;
+        let fallback_title = prev.fallback_title;
+        let flow_id = prev.snapshot.flow_id;
+        if let Some(mut inp) = prev.inputs {
+            inp.wipe_all(window, cx);
+        }
+        let service = self.tasks.read(cx).service().clone();
+        match kind {
+            FlowKind::Login => {
+                let cancel_handle = service.cancel_plugin_login(&plugin_id, Some(&flow_id));
+                self._flow_submit_task = cx.spawn_in(window, async move |this, cx| {
+                    let _ = cancel_handle.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.start_login_flow(plugin_id, window, cx);
+                    });
+                });
+            }
+            FlowKind::Browse => {
+                drop(service.cancel_plugin_browse(&flow_id));
+                if let Some(entry_key) = entry_key {
+                    self.start_browse_flow(plugin_id, entry_key, fallback_title, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_active_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut prev) = self.active_flow.take() else {
+            return;
+        };
+        if let Some(mut inp) = prev.inputs.take() {
+            inp.wipe_all(window, cx);
+        }
+        let service = self.tasks.read(cx).service();
+        match prev.kind {
+            FlowKind::Login => {
+                self.touched_logins.remove(&prev.plugin_id);
+                drop(service.cancel_plugin_login(&prev.plugin_id, Some(&prev.snapshot.flow_id)));
+            }
+            FlowKind::Browse => {
+                drop(service.cancel_plugin_browse(&prev.snapshot.flow_id));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 关闭插件页或切换到设置页前执行同步擦除与后台会话回收：
+    /// 1. 立即擦除当前活跃视图输入框中的敏感凭据缓冲；
+    /// 2. 取消任何未完成的 `browse` 会话；
+    /// 3. 对本页打开过的 `login` 会话，除主窗口当前选中任务正处于 `Offer::AccountRequired` 等待接管的插件外，全部取消释放。
+    pub(crate) fn cleanup_before_close(
+        &mut self,
+        keep_stage_login_plugin: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let service = self.tasks.read(cx).service().clone();
+        if let Some(mut prev) = self.active_flow.take() {
+            if let Some(mut inp) = prev.inputs.take() {
+                inp.wipe_all(window, cx);
+            }
+            match prev.kind {
+                FlowKind::Browse => {
+                    drop(service.cancel_plugin_browse(&prev.snapshot.flow_id));
+                }
+                FlowKind::Login => {
+                    self.touched_logins.insert(prev.plugin_id);
+                }
+            }
+        }
+        let touched = std::mem::take(&mut self.touched_logins);
+        for pid in touched {
+            if keep_stage_login_plugin != Some(pid.as_str()) {
+                drop(service.cancel_plugin_login(&pid, None));
+            }
+        }
+    }
+
+    fn detach_or_cancel_flow_on_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut prev) = self.active_flow.take() else {
+            return;
+        };
+        if let Some(mut inp) = prev.inputs.take() {
+            inp.wipe_all(window, cx);
+        }
+        if prev.kind == FlowKind::Browse {
+            drop(
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .cancel_plugin_browse(&prev.snapshot.flow_id),
+            );
+        }
+    }
+
+    /// 请求退出登录指定账号：若当前有正在使用该账号的任务则先展示影响提示要求二次确认，否则直接退出。
+    pub(super) fn request_logout_account(
+        &mut self,
+        plugin_id: String,
+        account_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.detail_error = None;
+        self.detail_notice = None;
+        let active_count = self
+            .tasks
+            .read(cx)
+            .service()
+            .active_tasks_using_account(&plugin_id, &account_id)
+            .unwrap_or(0);
+        if active_count > 0 {
+            self.confirm_logout = Some((plugin_id, account_id, active_count));
+            cx.notify();
+            return;
+        }
+        self.execute_logout_account(plugin_id, account_id, cx);
+    }
+
+    pub(super) fn execute_logout_account(
+        &mut self,
+        plugin_id: String,
+        account_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_logout = None;
+        self.detail_error = None;
+        let handle = self
+            .tasks
+            .read(cx)
+            .service()
+            .logout_plugin_account(&plugin_id, &account_id);
+        self._account_task = cx.spawn(async move |this, cx| {
+            let res = handle.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        this.detail_error = Some(crate::i18n::error(&err));
+                    }
+                    Err(join) => {
+                        this.detail_error = Some(tr_format!(
+                            "退出登录时出错：{join}",
+                            "登出時出錯：{join}",
+                            "Sign-out failed. {join}"
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+}
+
+struct DetailFlowMeta {
+    plugin_id: String,
+    kind: FlowKind,
+    entry_key: Option<String>,
+    fallback_title: String,
 }
 
 impl Render for PluginsView {
@@ -1167,8 +1785,18 @@ fn matches_text_query(item: &PluginItem<'_>, query: &str) -> bool {
     }
     let desc = item
         .installed
-        .and_then(|info| info.description.as_deref())
-        .or_else(|| item.listing.and_then(|l| l.description.as_deref()));
+        .and_then(|info| {
+            info.description_i18n
+                .get(crate::i18n::current().tag())
+                .or(info.description.as_deref())
+        })
+        .or_else(|| {
+            item.listing.and_then(|l| {
+                l.description_i18n
+                    .get(crate::i18n::current().tag())
+                    .or(l.description.as_deref())
+            })
+        });
     if desc.is_some_and(contains) {
         return true;
     }

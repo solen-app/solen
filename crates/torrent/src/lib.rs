@@ -30,8 +30,12 @@ mod ffi {
         peer_fingerprint: String,
         /// 整个会话的上传限速，字节每秒；0 为不限
         upload_limit: i32,
+        /// 整个会话的下载限速，字节每秒；0 为不限
+        download_limit: i32,
         /// 节点连接、tracker、DHT 与 uTP 经的 SOCKS5 代理；`host` 为空时直连
         proxy: SocksProxy,
+        /// 是否允许出站 uTP 连接（代理不支持 UDP 时应关闭，避免新节点先等 uTP 超时再切 TCP）
+        outgoing_utp: bool,
         /// 上次 [`Session::session_state`] 写出的 DHT 状态（路由表里的节点），启动时载入就不必从头找节点；空时从头找
         state: Vec<u8>,
     }
@@ -286,6 +290,16 @@ mod ffi {
         fn save_resume_data(self: &Session, id: &str) -> Result<()>;
         fn listen_port(self: &Session) -> u16;
         fn set_upload_limit(self: &Session, bytes_per_second: i32);
+        fn set_download_limit(self: &Session, bytes_per_second: i32);
+        fn set_torrent_download_limit(
+            self: &Session,
+            id: &str,
+            bytes_per_second: i32,
+        ) -> Result<()>;
+        fn set_listen_interfaces(self: &Session, interfaces: &str);
+        fn set_dht_bootstrap_nodes(self: &Session, nodes: &str);
+        fn set_outgoing_utp(self: &Session, enabled: bool);
+        fn force_reannounce(self: &Session, id: &str, announce_dht_lsd: bool) -> Result<()>;
         fn set_proxy(self: &Session, proxy: &SocksProxy);
         fn reconnect_proxy(self: &Session, proxy: &SocksProxy);
         fn network(self: &Session) -> NetworkStatus;
@@ -294,6 +308,7 @@ mod ffi {
         fn add_trackers(self: &Session, id: &str, urls: &[String]) -> Result<u32>;
         fn pop_alerts(self: &Session, wait_ms: u32) -> Result<Vec<Alert>>;
         fn create_torrent(path: &str, options: &CreateOptions) -> Result<Vec<u8>>;
+        fn hide_file(path: &str) -> bool;
         fn resume_from_torrent_file(torrent: &[u8]) -> Result<Vec<u8>>;
         fn magnet_id(uri: &str) -> Result<String>;
         fn describe(resume: &[u8]) -> Result<Described>;
@@ -480,6 +495,46 @@ impl Session {
         self.inner().set_upload_limit(bytes_per_second);
     }
 
+    /// 改整个会话的下载限速，字节每秒；0 为不限。
+    pub fn set_download_limit(&self, bytes_per_second: i32) {
+        self.inner().set_download_limit(bytes_per_second);
+    }
+
+    /// 改单个种子的下载限速，字节每秒；0 或负数为不限。没有这个种子时报错。
+    pub fn set_torrent_download_limit(
+        &self,
+        id: &TorrentId,
+        bytes_per_second: i32,
+    ) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .set_torrent_download_limit(id.as_str(), bytes_per_second)?)
+    }
+
+    /// 改监听的地址与端口（libtorrent 的写法，如 `0.0.0.0:51413,[::]:51413`），对运行中的会话即时生效；
+    /// 同时清除之前记录的监听错误。
+    pub fn set_listen_interfaces(&self, interfaces: &str) {
+        self.inner().set_listen_interfaces(interfaces);
+    }
+
+    /// 改 DHT 引导节点（`主机:端口` 以逗号相连）；libtorrent 在 DHT 已启动时更新配置，主要在下次 DHT 重启或冷启动时生效。
+    pub fn set_dht_bootstrap_nodes(&self, nodes: &str) {
+        self.inner().set_dht_bootstrap_nodes(nodes);
+    }
+
+    /// 开关出站 uTP 连接（`enable_outgoing_utp`）：代理不支持 UDP 时关闭可避免每个新节点先等 uTP 超时才回退 TCP。
+    pub fn set_outgoing_utp(&self, enabled: bool) {
+        self.inner().set_outgoing_utp(enabled);
+    }
+
+    /// 向 tracker 重新通告（严格遵守 tracker 的 `min_interval`，不传 `ignore_min_interval`）；当 `announce_dht_lsd` 为真
+    /// 且种子确认非私有（或无自带 tracker 的磁力链接）时同步触发 DHT 与本地发现通告。没有这个种子时报错。
+    pub fn force_reannounce(&self, id: &TorrentId, announce_dht_lsd: bool) -> Result<(), Error> {
+        Ok(self
+            .inner()
+            .force_reannounce(id.as_str(), announce_dht_lsd)?)
+    }
+
     /// 改经的代理（见 [`SocksProxy`]；`host` 为空时改回直连）：libtorrent 随即重开监听，之后的连接照它，已连着的不断；
     /// 清掉记着的代理出错（[`NetworkStatus::proxy_error`]）。
     pub fn set_proxy(&self, proxy: &SocksProxy) {
@@ -578,6 +633,11 @@ pub fn place(resume: &[u8], root: &str, wanted: &[i32]) -> Result<Vec<u8>, Error
 /// 照 `options` 为 `path`（文件或目录）建种子文件，返回 bencode 写出的内容。
 pub fn create_torrent(path: &str, options: &CreateOptions) -> Result<Vec<u8>, Error> {
     Ok(ffi::create_torrent(path, options)?)
+}
+
+/// 在 Windows 上为 `path` 设置隐藏属性（`FILE_ATTRIBUTE_HIDDEN`，支持超 `MAX_PATH` 长路径），已隐藏或设置成功（及非 Windows 平台）返回 `true`。
+pub fn hide_file(path: &str) -> bool {
+    ffi::hide_file(path)
 }
 
 impl fmt::Debug for Alert {

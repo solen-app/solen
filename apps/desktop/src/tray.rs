@@ -79,6 +79,7 @@ struct Shown {
     recording: bool,
     /// 图标的颜色随主题（macOS 上是模板图，不用主题色）
     theme: theme::Theme,
+    language: solen_app::Language,
     /// 进行中的数量与速度
     status: String,
     /// 有能暂停的任务
@@ -108,7 +109,7 @@ pub struct Tray {
     /// [`Head`] 此刻占菜单最上面几项（连同它下面的分隔线）
     head: usize,
     status: MenuItem,
-    pausing: MenuItem,
+    actions: [MenuItem; 4],
     /// 上次推给系统的；推的时候出错时为 None，下次整份重推
     shown: Option<Shown>,
     refreshed_at: Option<Instant>,
@@ -124,14 +125,30 @@ pub struct Tray {
     _tasks: Subscription,
 }
 
+fn actions() -> [(&'static str, &'static str); 4] {
+    [
+        (OPEN, tr!("打开主窗口", "開啟主視窗", "Open main window")),
+        (
+            PASTE,
+            tr!(
+                "粘贴剪贴板中的链接",
+                "貼上剪貼簿中的連結",
+                "Paste links from clipboard"
+            ),
+        ),
+        (PAUSE, tr!("全部暂停", "全部暫停", "Pause all")),
+        (QUIT, tr!("退出 Solen", "結束 Solen", "Quit Solen")),
+    ]
+}
+
 impl Tray {
     /// 托盘建起来了（Linux 上建得起也可能看不见，见模块说明）。
     pub fn installed(cx: &App) -> bool {
         cx.has_global::<Installed>()
     }
 
-    /// 主题换了：托盘装着时按 `tasks` 立即刷新一次，图标换成新主题的颜色。
-    pub fn theme_changed(tasks: &Entity<Tasks>, cx: &mut App) {
+    /// 语言与主题变动立即生效。
+    pub fn appearance_changed(tasks: &Entity<Tasks>, cx: &mut App) {
         if let Some(installed) = cx.try_global::<Installed>() {
             let tray = installed.tray.clone();
             tray.update(cx, |tray, cx| tray.refresh(tasks, cx));
@@ -146,18 +163,25 @@ impl Tray {
         cx: &mut App,
     ) -> Result<(), String> {
         let status = MenuItem::new("", false, None);
-        let pausing = MenuItem::with_id(PAUSE, "全部暂停", false, None);
+        let buttons = actions().map(|(id, label)| MenuItem::with_id(id, label, id != PAUSE, None));
+        let [open, paste, pause, quit] = &buttons;
         let menu = Menu::new();
         menu.append_items(&[
             &status,
             &PredefinedMenuItem::separator(),
-            &MenuItem::with_id(OPEN, "打开主窗口", true, None),
-            &MenuItem::with_id(PASTE, "粘贴剪贴板中的链接", true, None),
-            &pausing,
+            open,
+            paste,
+            pause,
             &PredefinedMenuItem::separator(),
-            &MenuItem::with_id(QUIT, "退出 Solen", true, None),
+            quit,
         ])
-        .map_err(|error| format!("无法创建托盘菜单：{error}"))?;
+        .map_err(|error| {
+            tr_format!(
+                "无法创建托盘菜单：{error}",
+                "無法建立系統匣選單：{error}",
+                "Could not create tray menu. {error}"
+            )
+        })?;
         let logo = ring_icon(LOGO_ARC, false)?;
         // macOS 上是模板图：只看透明度，系统按菜单栏的深浅配色
         #[cfg(target_os = "macos")]
@@ -170,7 +194,13 @@ impl Tray {
             // macOS 上点图标照例弹菜单；别处左键打开窗口、右键弹菜单
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build()
-            .map_err(|error| format!("无法创建托盘图标：{error}"))?;
+            .map_err(|error| {
+                tr_format!(
+                    "无法创建托盘图标：{error}",
+                    "無法建立系統匣圖示：{error}",
+                    "Could not create tray icon. {error}"
+                )
+            })?;
 
         // 系统在自己的线程或回调里报点击：转进通道，在界面线程上处理。通道随应用存在，发送不会失败；收的一方先
         // 不在时（应用正在退出）丢掉即可
@@ -207,7 +237,7 @@ impl Tray {
                 menu,
                 head: 0,
                 status,
-                pausing,
+                actions: buttons,
                 shown: None,
                 refreshed_at: None,
                 pending: None,
@@ -252,14 +282,16 @@ impl Tray {
         self.refreshed_at = Some(Instant::now());
         let read = tasks.read(cx);
         let activity = read.activity(Instant::now());
-        let status = format::activity(activity.running, activity.speed)
-            .unwrap_or_else(|| "没有进行中的任务".to_owned());
+        let status = format::activity(activity.running, activity.speed).unwrap_or_else(|| {
+            tr!("没有进行中的任务", "沒有進行中的任務", "No active tasks").to_owned()
+        });
         let shown = Shown {
             percent: activity
                 .progress
                 .map(|progress| (progress.clamp(0., 1.) * 100.).floor() as u8),
             recording: activity.recording,
             theme: theme::current(),
+            language: crate::i18n::current(),
             status,
             running: activity.running > 0,
             head: Head {
@@ -280,7 +312,14 @@ impl Tray {
                 if !self.reported {
                     self.reported = true;
                     tasks.update(cx, |tasks, cx| {
-                        tasks.tell(format!("托盘图标更新失败：{error}"), cx)
+                        tasks.tell(
+                            tr_format!(
+                                "托盘图标更新失败：{error}",
+                                "系統匣圖示更新失敗：{error}",
+                                "Could not update tray icon. {error}"
+                            ),
+                            cx,
+                        )
                     });
                 }
                 let wait = self.retry_after;
@@ -323,17 +362,30 @@ impl Tray {
         if was.is_none_or(|was| was.status != shown.status) {
             self.status.set_text(&shown.status);
         }
-        if was.is_none_or(|was| was.running != shown.running) {
-            self.pausing.set_enabled(shown.running);
+        let language_changed = was.is_none_or(|was| was.language != shown.language);
+        if language_changed || was.is_none_or(|was| was.running != shown.running) {
+            for (item, (id, label)) in self.actions.iter().zip(actions()) {
+                if language_changed {
+                    item.set_text(label);
+                }
+                if id == PAUSE {
+                    item.set_enabled(shown.running);
+                }
+            }
         }
-        if was.is_none_or(|was| was.head != shown.head) {
+        if language_changed || was.is_none_or(|was| was.head != shown.head) {
             self.list_head(&shown.head)?;
         }
         let tooltip = |shown: &Shown| match shown.head.waiting.len() {
             0 => format!("Solen · {}", shown.status),
-            waiting => format!("Solen · {} · {waiting} 个等你处理", shown.status),
+            waiting => tr_format!(
+                "Solen · {} · {waiting} 个等你处理",
+                "Solen · {} · {waiting} 個等你處理",
+                "Solen · {} · Needs attention · {waiting}",
+                shown.status
+            ),
         };
-        if was.is_none_or(|was| tooltip(was) != tooltip(shown)) {
+        if language_changed || was.is_none_or(|was| tooltip(was) != tooltip(shown)) {
             self.icon
                 .set_tooltip(Some(tooltip(shown)))
                 .map_err(|error| error.to_string())?;
@@ -354,8 +406,23 @@ impl Tray {
         }
         let more = head.waiting.len().saturating_sub(WAITING_LISTED);
         for (count, text) in [
-            (more, format!("还有 {more} 个等你处理")),
-            (head.notices, format!("{} 条提示待查看", head.notices)),
+            (
+                more,
+                tr_format!(
+                    "还有 {more} 个等你处理",
+                    "還有 {more} 個等你處理",
+                    "More awaiting input · {more}"
+                ),
+            ),
+            (
+                head.notices,
+                tr_format!(
+                    "{} 条提示待查看",
+                    "{} 條提示待查看",
+                    "Unread notices · {}",
+                    head.notices
+                ),
+            ),
         ] {
             if count > 0 {
                 items.push(Box::new(MenuItem::with_id(OPEN, text, true, None)));
@@ -398,8 +465,13 @@ fn ring_icon(arc: f32, dot: bool) -> Result<Icon, String> {
             rgba8(theme::live()),
         )
     };
-    Icon::from_rgba(ring(ICON, arc, dot, ink, track, mark), ICON, ICON)
-        .map_err(|error| format!("无法绘制托盘图标：{error}"))
+    Icon::from_rgba(ring(ICON, arc, dot, ink, track, mark), ICON, ICON).map_err(|error| {
+        tr_format!(
+            "无法绘制托盘图标：{error}",
+            "無法繪製系統匣圖示：{error}",
+            "Could not draw tray icon. {error}"
+        )
+    })
 }
 
 fn rgba8(color: gpui_kit::Hsla) -> [u8; 4] {

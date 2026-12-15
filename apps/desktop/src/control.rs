@@ -7,23 +7,53 @@ use std::sync::Arc;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 use solen_app::Handle;
-use solen_control::{Host, Options, Quitting, Server};
+use solen_control::{
+    DiskAccessGuideAction, DiskAccessGuideStatus, Host, Options, Quitting, Server,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::tasks::{Departure, Quit, Tasks};
 
 /// 外部程序要退出应用：有任务在运行时也退出，与答复的一端。
 type QuitRequest = (bool, oneshot::Sender<Quitting>);
+/// 外部程序查询或驱动 macOS 权限引导悬浮窗的请求。
+type GuideRequest = (
+    DiskAccessGuideAction,
+    oneshot::Sender<Result<DiskAccessGuideStatus, String>>,
+);
 
-/// 把退出的请求交给界面线程。
-struct Exit(mpsc::UnboundedSender<QuitRequest>);
+/// 把退出的请求与权限引导请求交给界面线程，并向诊断包导出提供宿主运行信息。
+struct Exit {
+    quit: mpsc::UnboundedSender<QuitRequest>,
+    guide: mpsc::UnboundedSender<GuideRequest>,
+    portable: bool,
+}
 
 impl Host for Exit {
     fn quit(&self, force: bool) -> oneshot::Receiver<Quitting> {
         let (reply, receiver) = oneshot::channel();
         // 应用已在退出、没人收时答复的一端随之释放，请求方得到错误
-        let _leaving = self.0.send((force, reply));
+        let _leaving = self.quit.send((force, reply));
         receiver
+    }
+
+    fn disk_access_guide(
+        &self,
+        action: DiskAccessGuideAction,
+    ) -> oneshot::Receiver<Result<DiskAccessGuideStatus, String>> {
+        let (reply, receiver) = oneshot::channel();
+        let _leaving = self.guide.send((action, reply));
+        receiver
+    }
+
+    fn diagnostics_context(&self) -> solen_app::DiagnosticsContext {
+        solen_app::DiagnosticsContext {
+            portable: Some(self.portable),
+            managed_by: None,
+            renderer: Some(crate::backdrop::renderer_summary()),
+            home_dir: dirs::home_dir(),
+            extra_logs: Vec::new(),
+        }
     }
 }
 
@@ -45,6 +75,7 @@ pub struct Control {
     connected: usize,
     _connected: Task<()>,
     _quitting: Task<()>,
+    _guiding: Task<()>,
     _closing: Subscription,
 }
 
@@ -55,9 +86,16 @@ impl Global for Installed {}
 impl Control {
     /// 照 `port`（启动参数给的，0 为由系统分配）或设置开，并留到应用退出；`file` 为告诉外部程序怎么连的文件。没能开成时
     /// 提示原因，可在设置里再开。
-    pub fn install(tasks: Entity<Tasks>, file: PathBuf, port: Option<u16>, cx: &mut App) {
+    pub fn install(
+        tasks: Entity<Tasks>,
+        file: PathBuf,
+        port: Option<u16>,
+        portable: bool,
+        cx: &mut App,
+    ) {
         let control = cx.new(|cx| {
             let (sender, mut requests) = mpsc::unbounded_channel::<QuitRequest>();
+            let (guide_tx, mut guide_rx) = mpsc::unbounded_channel::<GuideRequest>();
             let quitting = cx.spawn(async move |this, cx| {
                 while let Some((force, reply)) = requests.recv().await {
                     let asked = this.update(cx, |this: &mut Control, cx| {
@@ -69,6 +107,18 @@ impl Control {
                     }
                 }
             });
+            let guiding = cx.spawn(async move |this, cx| {
+                while let Some((action, reply)) = guide_rx.recv().await {
+                    let alive = this.update(cx, |_, cx| {
+                        let outcome =
+                            crate::disk_access::DiskAccessGuide::handle_control(action, cx);
+                        let _gone = reply.send(outcome);
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
             // 先于应用退出停下：各连接收完已有的消息
             let closing = cx.on_app_quit(|this: &mut Control, _| {
                 this.running = None;
@@ -76,13 +126,18 @@ impl Control {
             });
             Control {
                 tasks,
-                host: Arc::new(Exit(sender)),
+                host: Arc::new(Exit {
+                    quit: sender,
+                    guide: guide_tx,
+                    portable,
+                }),
                 file,
                 running: None,
                 by_argument: port.is_some(),
                 connected: 0,
                 _connected: Task::ready(()),
                 _quitting: quitting,
+                _guiding: guiding,
                 _closing: closing,
             }
         });
@@ -90,7 +145,14 @@ impl Control {
         control.update(cx, |control, cx| {
             if let Err(error) = control.open(port, cx) {
                 control.tasks.update(cx, |tasks, cx| {
-                    tasks.tell(format!("外部控制未能开启：{error}"), cx);
+                    tasks.tell(
+                        tr_format!(
+                            "外部控制未能开启：{error}",
+                            "外部控制未能開啟：{error}",
+                            "Could not start external control. {error}"
+                        ),
+                        cx,
+                    );
                 });
             }
         });
@@ -103,12 +165,18 @@ impl Control {
 
     fn open(&mut self, port: Option<u16>, cx: &mut Context<Self>) -> Result<(), String> {
         // 上次异常退出留下的，里面的端口已连不上
-        solen_control::forget(&self.file)
-            .map_err(|error| format!("无法删除 {}：{error}", self.file.display()))?;
+        solen_control::forget(&self.file).map_err(|error| {
+            tr_format!(
+                "无法删除 {}：{error}",
+                "無法刪除 {}：{error}",
+                "Could not delete {}. {error}",
+                self.file.display()
+            )
+        })?;
         let settings = self
             .service(cx)
             .settings()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::i18n::error(&error))?;
         let port = match port {
             Some(port) => port,
             None if settings.control_enabled => settings.control_port.get(),
@@ -125,7 +193,10 @@ impl Control {
     /// 存着的令牌；还没有时生成一个存进去。
     fn token(&self, cx: &App) -> Result<String, String> {
         let service = self.service(cx);
-        match service.control_token().map_err(|error| error.to_string())? {
+        match service
+            .control_token()
+            .map_err(|error| crate::i18n::error(&error))?
+        {
             Some(token) => Ok(token),
             None => self.renew(cx),
         }
@@ -136,7 +207,7 @@ impl Control {
         let token = solen_control::new_token()?;
         self.service(cx)
             .set_control_token(&token)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::i18n::error(&error))?;
         Ok(token)
     }
 
@@ -178,7 +249,11 @@ impl Control {
             return Ok(());
         };
         match before.map(|(port, token)| self.start(port, token, cx)) {
-            Some(Err(again)) => Err(format!("{reason}；也未能恢复：{again}")),
+            Some(Err(again)) => Err(tr_format!(
+                "{reason}；也未能恢复：{again}",
+                "{reason}；也未能恢復：{again}",
+                "{reason}. Recovery also failed. {again}"
+            )),
             Some(Ok(())) | None => Err(reason),
         }
     }
@@ -201,7 +276,9 @@ impl Control {
     /// 开或关，成了才存进设置。
     pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let service = self.service(cx);
-        let settings = service.settings().map_err(|error| error.to_string())?;
+        let settings = service
+            .settings()
+            .map_err(|error| crate::i18n::error(&error))?;
         if !self.by_argument {
             if !enabled {
                 self.running = None;
@@ -213,7 +290,7 @@ impl Control {
         cx.notify();
         service
             .set_control_enabled(enabled)
-            .map_err(|error| error.to_string())
+            .map_err(|error| crate::i18n::error(&error))
     }
 
     /// 换端口，开着时换成了才存进设置。
@@ -227,7 +304,7 @@ impl Control {
         }
         self.service(cx)
             .set_control_port(port)
-            .map_err(|error| error.to_string())
+            .map_err(|error| crate::i18n::error(&error))
     }
 
     /// 换一个令牌：旧的不再能用，连着的程序断开。

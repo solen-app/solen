@@ -19,6 +19,7 @@ pub struct Fault {
     pub code: i32,
     pub name: &'static str,
     pub text: String,
+    pub parameters: Box<Value>,
     /// 错误说的是哪个任务
     pub task: Option<TaskId>,
 }
@@ -30,6 +31,7 @@ impl Fault {
             name,
             text: text.into(),
             task: None,
+            parameters: Box::new(json!({})),
         }
     }
 
@@ -39,6 +41,12 @@ impl Fault {
 
     pub fn unknown_method(method: &str) -> Fault {
         Fault::new(-32601, "unknown-method", format!("没有方法 {method}"))
+            .with_parameters(json!({"method":method}))
+    }
+
+    pub fn with_parameters(mut self, parameters: Value) -> Self {
+        *self.parameters = parameters;
+        self
     }
 
     pub fn invalid_params(text: impl Into<String>) -> Fault {
@@ -61,7 +69,15 @@ impl Fault {
 impl From<Error> for Fault {
     fn from(error: Error) -> Fault {
         let (code, name, task) = match &error {
-            Error::InvalidInput(_) => (1, "invalid-input", None),
+            Error::Intake(_)
+            | Error::Batch(_)
+            | Error::Repository(_)
+            | Error::RelativeFolder(_)
+            | Error::WebPages(_)
+            | Error::MaxConcurrent(_)
+            | Error::TorrentPort(_)
+            | Error::DhtBootstrap(_)
+            | Error::InvalidInput(_) => (1, "invalid-input", None),
             Error::Store(_) => (2, "store", None),
             Error::Corrupt(_) => (3, "corrupt", None),
             Error::NotFound(id) => (4, "not-found", Some(*id)),
@@ -79,8 +95,8 @@ impl From<Error> for Fault {
             Error::DiscardUnfinished(id) => (16, "discard-unfinished", Some(*id)),
             Error::InUse(_) => (17, "in-use", None),
             Error::Core(_) => (18, "core", None),
-            Error::Torrent(_) => (19, "torrent", None),
-            Error::Update(_) => (20, "update", None),
+            Error::Torrent(_) | Error::TorrentPortInUse(_) => (19, "torrent", None),
+            Error::Update(_) | Error::UpdateCheck(_) => (20, "update", None),
             Error::UpdateStranded(_) => (21, "update-stranded", None),
             Error::Seeding(id) => (22, "seeding", Some(*id)),
             Error::TorrentTaken(id) => (23, "torrent-taken", Some(*id)),
@@ -95,14 +111,158 @@ impl From<Error> for Fault {
             Error::Permissions { .. } => (32, "permissions", None),
             Error::Install(_) => (33, "install", None),
             Error::SitePlugin(_) => (34, "site-plugin", None),
+            Error::BatchNotFound(_) => (4, "not-found", None),
         };
+        use solen_app::intake::{InputError, MAX_LINES};
+        let mut parameters = match &error {
+            Error::UpdateCheck(_) => json!({"action":"check"}),
+            Error::Intake(problem) => match problem {
+                InputError::Empty => json!({"reason":"empty"}),
+                InputError::TooMany(n) => {
+                    json!({"reason":"too-many-lines","count":n,"limit":MAX_LINES})
+                }
+                InputError::Unsupported => json!({"reason":"unsupported-link"}),
+                InputError::Scheme(_) => json!({"reason":"unsupported-scheme"}),
+                InputError::InvalidLink(link) => {
+                    use solen_app::special_link::SpecialLinkError::*;
+                    let (cause, prefix) = match link {
+                        NotBase64(prefix) => ("base64", prefix),
+                        NotUtf8(prefix) => ("utf8", prefix),
+                        Unwrapped(prefix) => ("format", prefix),
+                    };
+                    json!({"reason":"invalid-link","cause":cause,"prefix":prefix})
+                }
+                InputError::Curl(problem) => curl_parameters(problem),
+            },
+            Error::PathTaken(path) | Error::InUse(path) => json!({"path":path.to_string_lossy()}),
+            Error::Io {
+                path,
+                cause,
+                action,
+            } => {
+                json!({"path":path.to_string_lossy(),"action":action,"osError":cause.raw_os_error()})
+            }
+            Error::TimedOut { action, after } => {
+                use solen_app::TimeoutAction::*;
+                let mut params = match action {
+                    Network => json!({"action":"network"}),
+                    Inspect(id) => json!({"action":"inspect","task":id.0}),
+                    Discard(id) => json!({"action":"discard","task":id.0}),
+                    CheckFolder(path) => {
+                        json!({"action":"check-folder","path":path.to_string_lossy()})
+                    }
+                };
+                params["seconds"] = json!(after.as_secs());
+                params
+            }
+            Error::RelativeFolder(path) => {
+                json!({"reason":"relative-folder","path":path.to_string_lossy()})
+            }
+            Error::WebPages(value) => {
+                json!({"reason":"out-of-range","field":"webPages","value":value,"min":solen_app::Settings::WEB_PAGES.start(),"max":solen_app::Settings::WEB_PAGES.end()})
+            }
+            Error::MaxConcurrent(value) => {
+                json!({"reason":"out-of-range","field":"maxConcurrent","value":value,"min":solen_app::Settings::MAX_CONCURRENT.start(),"max":solen_app::Settings::MAX_CONCURRENT.end()})
+            }
+            Error::TorrentPort(value) => {
+                json!({"reason":"out-of-range","field":"torrentPort","value":value,"min":solen_app::Settings::TORRENT_PORT.start(),"max":solen_app::Settings::TORRENT_PORT.end()})
+            }
+            Error::TorrentPortInUse(port) => {
+                json!({"reason":"port-in-use","port":port})
+            }
+            Error::Repository(problem) => {
+                use solen_app::RepositoryError::*;
+                match problem {
+                    Parse(_) => json!({"reason":"repository","cause":"parse"}),
+                    Duplicate(name) => {
+                        json!({"reason":"repository","cause":"duplicate","repository":name})
+                    }
+                    Missing(name) => {
+                        json!({"reason":"repository","cause":"missing","repository":name})
+                    }
+                    Limit(max) => json!({"reason":"repository","cause":"limit","max":max}),
+                    Empty | Host | Query | Format | Builtin => {
+                        json!({"reason":"repository","cause":problem})
+                    }
+                }
+            }
+            Error::PluginBusy(id) | Error::PluginNotFound(id) => json!({"plugin":id}),
+            Error::Permissions { id, missing } => json!({"plugin":id,"missing":missing}),
+            Error::Install(solen_app::plugin::InstallError::Incompatible(reason)) => {
+                json!({"reason":"incompatible","requirement":reason})
+            }
+            Error::WorkDirLeft { leftovers, .. } | Error::RecordNotDeleted { leftovers, .. } => {
+                json!({"count":leftovers.len()})
+            }
+            Error::BatchNotFound(id) => json!({"batch": id.0}),
+            Error::Batch(problem) => {
+                use solen_app::BatchError as B;
+                match problem {
+                    B::AlreadyStarted(id) => json!({"reason":"batch-already-started","batch":id.0}),
+                    B::ItemNotFound { batch, item } => {
+                        json!({"reason":"batch-item-not-found","batch":batch.0,"item":item.0})
+                    }
+                    B::NothingChecked => json!({"reason":"nothing-checked"}),
+                    B::NoMatchingCurlTarget => json!({"reason":"no-matching-curl-target"}),
+                    B::InvalidTorrentSource(_) => json!({"reason":"invalid-torrent-source"}),
+                }
+            }
+            _ => json!({}),
+        };
+        if let Some(id) = task {
+            parameters["task"] = json!(id.0);
+        }
         Fault {
             code,
             name,
+            parameters: Box::new(parameters),
             text: error.to_string(),
             task,
         }
     }
+}
+
+fn curl_parameters(problem: &solen_app::curl::CurlError) -> Value {
+    use solen_app::curl::CurlError as E;
+    let mut params = json!({"reason":"invalid-curl"});
+    let cause = match problem {
+        E::NotCurl => "not-curl",
+        E::Unclosed => "unclosed",
+        E::Shell(_) => "shell",
+        E::MultipleCommands => "multiple-commands",
+        E::NoUrl => "no-url",
+        E::MultipleUrls => "multiple-urls",
+        E::Glob => "glob",
+        E::BadUrl(_) => "bad-url",
+        E::MissingValue(_) => "missing-value",
+        E::Method(method) => {
+            params["method"] = json!(method);
+            "method"
+        }
+        E::Data(_) => "body",
+        E::CookieFile(_) => "cookie-file",
+        E::FromFile(_) => "from-file",
+        E::NoPassword => "no-password",
+        E::UnknownOption(_) => "unknown-option",
+        E::HeaderFormat(_) => "header-format",
+        E::Header(_) => "header",
+        E::DuplicateHeader(name) => {
+            params["header"] = json!(name);
+            "duplicate-header"
+        }
+        E::NotUtf8 => "utf8",
+        E::CrossOrigin { .. } => "cross-origin",
+    };
+    params["cause"] = json!(cause);
+    if let E::MissingValue(opt)
+    | E::Data(opt)
+    | E::FromFile(opt)
+    | E::HeaderFormat(opt)
+    | E::UnknownOption(opt) = problem
+    {
+        params["option"] = json!(opt.split('=').next());
+    }
+    params
 }
 
 /// 读不出的请求：答复要带的编号（认不出编号时为 null）与错误。
@@ -160,7 +320,7 @@ pub fn error(fault: &Fault) -> Value {
     json!({
         "code": fault.code,
         "message": fault.name,
-        "data": { "text": fault.text, "task": fault.task.map(|id| id.0) },
+        "data": { "parameters":fault.parameters, "text": fault.text, "task": fault.task.map(|id| id.0) },
     })
 }
 

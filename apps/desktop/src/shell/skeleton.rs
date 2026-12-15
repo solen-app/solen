@@ -7,6 +7,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -14,7 +15,7 @@ use gpui_kit::{
     Pixels, Point, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle,
     canvas, div, point, px, uniform_list,
 };
-use solen_app::{Check, Status, TaskId};
+use solen_app::{Check, ChecksumMatch, Status, TaskId};
 use solen_scene::Mode;
 
 use super::Shell;
@@ -26,7 +27,7 @@ use crate::stage::{
 use crate::tasks::{Row, resume_label};
 use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward, ring};
-use crate::{disk_access, format, theme};
+use crate::{format, theme};
 
 /// 列表一栏右边到舞台的内容的间距、舞台的内容离窗口右边多远；单栏时离窗口左右两边多远。
 const STAGE_GAP: f32 = 44.;
@@ -40,7 +41,7 @@ pub(super) const STAGE_ROOM: f32 = STAGE_GAP + STAGE_MIN_WIDTH + STAGE_RIGHT;
 const TITLE_TOP: f32 = 20.;
 const TITLE_WIDTH: f32 = 360.;
 /// 单栏时：返回按钮与标题块离窗口顶多远、标题块（名字一行）到哪为止。
-const BACK_TOP: f32 = 64.;
+pub(super) const BACK_TOP: f32 = 64.;
 const SINGLE_TITLE_TOP: f32 = 106.;
 const SINGLE_TITLE_BOTTOM: f32 = 160.;
 /// 下半部离窗口底边多远、最高到圆盘下方多远：内容多时内容区在这之间滚动，不压到圆盘上。
@@ -179,6 +180,9 @@ impl Shell {
             diagnose,
             gaps,
             choosing,
+            duplicate,
+            show_checksum,
+            expired_recovery,
             acts,
         } = scene;
         let id = row.task.id;
@@ -226,6 +230,7 @@ impl Shell {
         let mut reach = radius;
         let mut content: Vec<AnyElement> = Vec::new();
         let mut placed: Vec<AnyElement> = Vec::new();
+        let mut deferred_notes = notes;
         if let Some(Choosing { options, groups }) = choosing {
             match options {
                 Options::None => {}
@@ -263,11 +268,35 @@ impl Shell {
                     }
                 }
                 Options::Files(items) => {
-                    placed.push(self.file_list(id, items, layout, cx).into_any_element());
+                    let (has_videos, has_junk) = match crate::stage::offer(row) {
+                        Some(solen_app::Offer::Files { info, .. }) => (
+                            crate::stage::has_video_files(&info.files),
+                            crate::stage::has_excludable_junk(&info.files),
+                        ),
+                        _ => (false, false),
+                    };
+                    placed.push(
+                        self.file_list(id, items, (has_videos, has_junk), layout, cx)
+                            .into_any_element(),
+                    );
                 }
                 Options::Streams(items) => {
                     content.push(self.options_list(id, items, cx).into_any_element());
                 }
+            }
+            if !deferred_notes.is_empty() {
+                content.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(
+                            deferred_notes
+                                .drain(..)
+                                .map(|note| widgets::note(note.text, note.warn)),
+                        )
+                        .into_any_element(),
+                );
             }
             if !groups.is_empty() {
                 content.push(self.groups_row(id, groups, cx).into_any_element());
@@ -276,18 +305,59 @@ impl Shell {
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
+        if expired_recovery {
+            content.push(self.expired_recovery_section(row, cx).into_any_element());
+        }
         if !stats.is_empty() {
             let columns = if layout.single { 2 } else { stats.len() };
-            content.push(widgets::stats(stats, columns).into_any_element());
+            content.push(
+                widgets::stats_with_limit(
+                    stats,
+                    columns,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_task_speed_popover(id, window, cx);
+                    }),
+                )
+                .into_any_element(),
+            );
         }
-        if !notes.is_empty() {
+        if show_checksum {
+            content.push(self.checksum_section(row, cx).into_any_element());
+        }
+        if duplicate.is_some()
+            && let Some((_, _, input)) = self
+                .duplicate_input
+                .as_ref()
+                .filter(|(tid, _, _)| *tid == id)
+        {
+            content.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.5))
+                            .text_color(theme::ink_3())
+                            .child(tr!("新文件名", "新檔案名稱", "New file name")),
+                    )
+                    .child(
+                        widgets::input_frame()
+                            .flex_1()
+                            .child(Input::new(input).appearance(false)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if !deferred_notes.is_empty() {
             content.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .children(
-                        notes
+                        deferred_notes
                             .into_iter()
                             .map(|note| widgets::note(note.text, note.warn)),
                     )
@@ -312,9 +382,11 @@ impl Shell {
             Mode::Seeding { .. } => theme::deep(),
             _ => theme::accent(),
         };
+        let compact_unconfirmed = expired_recovery && row.unconfirmed_source.is_some();
+        let below_disc_gap = if compact_unconfirmed { 16. } else { BELOW_DISC };
         let below_top = match at {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
-            DiscAt::Stage { .. } => center.1 + reach + BELOW_DISC,
+            DiscAt::Stage { .. } => center.1 + reach + below_disc_gap,
         };
         let below = div()
             .absolute()
@@ -325,7 +397,7 @@ impl Shell {
             .flex()
             .flex_col()
             .justify_end()
-            .gap(px(20.))
+            .gap(px(if compact_unconfirmed { 12. } else { 20. }))
             .child(widgets::steps(steps, now).flex_none())
             .when(!content.is_empty(), |below| {
                 below.child(
@@ -387,7 +459,7 @@ impl Shell {
                     .bg(theme::bg())
                     .border_1()
                     .border_color(theme::outline())
-                    .child(widgets::caption("请求头"))
+                    .child(widgets::caption(tr!("请求头", "請求標頭", "Headers")))
                     .child(
                         div()
                             .flex_1()
@@ -400,12 +472,20 @@ impl Shell {
                             .flex()
                             .justify_end()
                             .gap(px(10.))
-                            .child(Button::new("headers-cancel", "取消", Kind::Text).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.editing_headers = None;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                Button::new(
+                                    "headers-cancel",
+                                    tr!("取消", "取消", "Cancel"),
+                                    Kind::Text,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.editing_headers = None;
+                                        this.sync_clipboard_baseline_if_enabled(cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                             .child(
                                 Button::new("headers-save", save_label(row), Kind::Primary)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -414,6 +494,7 @@ impl Shell {
                             ),
                     )
             });
+        let parent_batch = self.active_parent_batch(row.task.id, cx);
         div()
             .absolute()
             .top_0()
@@ -423,7 +504,17 @@ impl Shell {
             .when(layout.single, |stage| {
                 stage.child(self.back_to_list(id, layout.left, cx))
             })
-            .child(title(row, layout))
+            .when(!layout.single && parent_batch.is_some(), |stage| {
+                let (bid, btitle) = parent_batch.clone().expect("上方已判断非空");
+                stage.child(self.back_to_batch_button(
+                    bid,
+                    btitle,
+                    layout.left,
+                    TITLE_HEIGHT + 12.,
+                    cx,
+                ))
+            })
+            .child(title(row, layout, !layout.single && parent_batch.is_some()))
             .children(placed)
             .children(disc)
             // 点别处收起「更多」
@@ -545,7 +636,7 @@ impl Shell {
                         .gap(px(8.))
                         .child(widgets::field(path).w(px(220.)))
                         .child(
-                            Button::new("folder", "更改", Kind::Secondary)
+                            Button::new("folder", tr!("更改", "更改", "Change"), Kind::Secondary)
                                 .size(Size::Small)
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.pick_folder(id, cx)),
@@ -563,7 +654,7 @@ impl Shell {
     }
 
     /// 舞台的底：点舞台上没有控件的地方，键盘焦点落到舞台上（上下键换一档，见 keys）。
-    fn stage_ground(&self, layout: Layout) -> impl IntoElement {
+    pub(super) fn stage_ground(&self, layout: Layout) -> impl IntoElement {
         div()
             .id("stage")
             .track_focus(&self.stage_focus)
@@ -574,8 +665,47 @@ impl Shell {
             .bottom_0()
     }
 
-    /// 单栏时标题块上面的一行：返回列表，旁边写另外有几个任务等用户。
+    /// 若当前单任务由某个现存批次下钻进入（或属于某个现存批次且记下了返回标记），返回 `(批次编号, 批次名)`。
+    pub(super) fn active_parent_batch(
+        &self,
+        task_id: TaskId,
+        cx: &gpui_kit::App,
+    ) -> Option<(solen_app::BatchId, String)> {
+        let bid = self.return_to_batch?;
+        let tasks = self.tasks.read(cx);
+        let batch = tasks.batch(bid)?;
+        let related = tasks
+            .row(task_id)
+            .is_some_and(|r| r.task.batch_id == Some(bid))
+            || batch
+                .items
+                .iter()
+                .any(|i| i.task_id == Some(task_id) || matches!(i.duplicate, solen_app::BatchDuplicate::ExistingTask { task_id: tid, .. } if tid == task_id));
+        related.then(|| (bid, batch.title.clone()))
+    }
+
+    pub(super) fn back_to_batch_button(
+        &self,
+        batch_id: solen_app::BatchId,
+        batch_title: String,
+        left: f32,
+        top: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        div().absolute().left(px(left)).top(px(top)).child(
+            Button::new("back-to-batch", format!("‹ {batch_title}"), Kind::Secondary)
+                .size(Size::Small)
+                .max_w(px(260.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.return_to_batch = None;
+                    this.select_batch(batch_id, super::list::By::Click, cx);
+                })),
+        )
+    }
+
+    /// 单栏时标题块上面的一行：若从批次下钻则返回批次，否则返回任务列表，旁边写另外有几个任务等用户。
     pub(super) fn back_to_list(&self, id: TaskId, left: f32, cx: &Context<Self>) -> Div {
+        let parent_batch = self.active_parent_batch(id, cx);
         let others = self
             .tasks
             .read(cx)
@@ -583,6 +713,29 @@ impl Shell {
             .iter()
             .filter(|row| row.task.id != id && row.needs_user())
             .count();
+        let back_btn = match parent_batch {
+            Some((bid, btitle)) => Button::new(
+                "back-to-parent-batch",
+                format!("‹ {btitle}"),
+                Kind::Secondary,
+            )
+            .size(Size::Small)
+            .max_w(px(240.))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.return_to_batch = None;
+                this.select_batch(bid, super::list::By::Click, cx);
+            })),
+            None => Button::new(
+                "back-to-list",
+                tr!("‹ 任务", "‹ 任務", "‹ Tasks"),
+                Kind::Secondary,
+            )
+            .size(Size::Small)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.viewing = false;
+                cx.notify();
+            })),
+        };
         div()
             .absolute()
             .left(px(left))
@@ -590,29 +743,27 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(12.))
-            .child(
-                Button::new("back-to-list", "‹ 任务", Kind::Secondary)
-                    .size(Size::Small)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.viewing = false;
-                        cx.notify();
-                    })),
-            )
+            .child(back_btn)
             .when(others > 0, |line| {
                 line.child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme::warn())
-                        .child(format!("{others} 个等你处理")),
+                        .child(tr_format!(
+                            "{others} 个等你处理",
+                            "{others} 個等你處理",
+                            "{others} need attention"
+                        )),
                 )
             })
     }
 
-    /// 种子里的文件：上面是全选、全不选，下面按行列出（上千个文件时只画看得见的行），点一行勾上或去掉。
+    /// 种子里的文件：上面是快捷筛选（全选、仅视频、排除小杂项、全不选），下面按行列出（上千个文件时只画看得见的行），点一行勾上或去掉。
     fn file_list(
         &self,
         id: TaskId,
         items: Vec<FileItem>,
+        (has_videos, has_junk): (bool, bool),
         layout: Layout,
         cx: &Context<Self>,
     ) -> Div {
@@ -683,20 +834,48 @@ impl Shell {
                     .items_center()
                     .gap(px(4.))
                     .px(px(12.))
-                    .child(widgets::caption("文件").flex_1())
+                    .child(widgets::caption(tr!("文件", "檔案", "File")).flex_1())
                     .child(
-                        Button::new("all-files", "全选", Kind::Text)
+                        Button::new("all-files", tr!("全选", "全選", "Select all"), Kind::Text)
                             .size(Size::Small)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pick(id, Pick::AllFiles(true), cx)
                             })),
                     )
                     .child(
-                        Button::new("no-files", "全不选", Kind::Text)
-                            .size(Size::Small)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick(id, Pick::AllFiles(false), cx)
-                            })),
+                        Button::new(
+                            "only-videos",
+                            tr!("仅视频", "僅影片", "Videos only"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .disabled(!has_videos)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.pick(id, Pick::OnlyVideos, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new(
+                            "exclude-junk",
+                            tr!("排除小杂项", "排除小雜項", "Exclude small junk"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .disabled(!has_junk)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick(id, Pick::ExcludeSmallJunk, cx)
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "no-files",
+                            tr!("全不选", "全不選", "Deselect all"),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pick(id, Pick::AllFiles(false), cx)
+                        })),
                     ),
             )
             .child(
@@ -710,19 +889,14 @@ impl Shell {
             )
     }
 
-    /// 失败的原因与怎么办；没有权限读浏览器的数据时另给打开系统设置的按钮，与插件相关的失败另给打开插件页的入口。
+    /// 失败的原因与怎么办；与插件相关的失败另给打开插件页的入口。
     fn trouble_section(&self, trouble: Trouble, cx: &Context<Self>) -> Div {
         let mut extras: Vec<AnyElement> = Vec::new();
-        if trouble.cookies
-            && let Some(button) = disk_access::button()
-        {
-            extras.push(button.into_any_element());
-        }
         if let Some((plugin_id, settings)) = trouble.plugin {
             let label = if settings {
-                "打开插件设置"
+                tr!("打开插件设置", "開啟外掛設定", "Plugin settings")
             } else {
-                "查看插件详情"
+                tr!("查看插件详情", "查看外掛詳情", "Plugin details")
             };
             extras.push(
                 Button::new("trouble-plugin", label, Kind::Secondary)
@@ -751,6 +925,15 @@ impl Shell {
                     .text_color(theme::ink_2())
                     .child(trouble.advice),
             )
+            .when_some(trouble.warning, |section, warning| {
+                section.child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(theme::warn())
+                        .child(warning),
+                )
+            })
             .when(!extras.is_empty(), |section| {
                 section.child(
                     div()
@@ -764,7 +947,321 @@ impl Shell {
             })
     }
 
-    /// 在下或做种的 BT 任务的诊断一节：没诊断过时是「诊断」按钮，诊断中写在诊断，诊断过的逐项列出结论（可再诊断）。
+    /// 过期恢复态（稿 R2）的未确认差异警告面板与换源输入框。
+    fn expired_recovery_section(&self, row: &Row, cx: &Context<Self>) -> Div {
+        let id = row.task.id;
+        let mut section = div().flex().flex_col().gap(px(8.));
+        if let Some(unconfirmed) = &row.unconfirmed_source {
+            let lang = crate::i18n::current();
+            let reasons = unconfirmed.reasons.iter().map(|item| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(widgets::dot(theme::warn(), 5.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(theme::ink())
+                            .child(item.text(lang)),
+                    )
+            });
+            let save_as = &unconfirmed.suggested_save_as;
+            let footer_note = if unconfirmed.downloaded_bytes > 0 {
+                let kept = format::bytes(unconfirmed.downloaded_bytes);
+                tr_format!(
+                    "已下的 {kept} 保留。重新下载另存为 {save_as}，不删已下的部分。",
+                    "已下的 {kept} 保留。重新下載另存為 {save_as}，不刪已下的部分。",
+                    "Kept {kept}. Redownloading saves as {save_as} without deleting existing data."
+                )
+            } else {
+                tr_format!(
+                    "重新下载将另存为 {save_as}，原任务保持不变。",
+                    "重新下載將另存為 {save_as}，原任務保持不變。",
+                    "Redownloading saves as {save_as} and leaves this task untouched."
+                )
+            };
+            section = section
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(16.))
+                                .line_height(px(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr!(
+                                    "下载地址已过期",
+                                    "下載位址已過期",
+                                    "Download link expired"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .text_color(theme::ink_2())
+                                .child(tr!(
+                                    "新地址核对结果：",
+                                    "新位址核對結果：",
+                                    "Verification of new link:"
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .py(px(10.))
+                        .px(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .rounded(px(widgets::CONTAINER_RADIUS))
+                        .border_1()
+                        .border_color(theme::alpha(theme::warn(), 0.35))
+                        .bg(theme::alpha(theme::warn(), 0.06))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::warn())
+                                .child(tr!(
+                                    "无法确认是同一个文件",
+                                    "無法確認是同一個檔案",
+                                    "Cannot confirm this is the same file"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(20.))
+                                .gap_y(px(3.))
+                                .children(reasons),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(theme::ink_3())
+                                .child(footer_note),
+                        ),
+                );
+        }
+
+        if let Some((_, input)) = self.replace_input.as_ref().filter(|(tid, _)| *tid == id) {
+            let label = if row.unconfirmed_source.is_some() {
+                tr!("换一个地址", "換一個位址", "Try another link")
+            } else {
+                tr!("粘贴新地址", "貼上新位址", "Paste new link")
+            };
+            let has_text = !self.replace_submission(id, cx).trim().is_empty();
+            let shell_weak = cx.entity().downgrade();
+            let input_clone = input.clone();
+            section =
+                section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .text_color(theme::ink_3())
+                                .child(label),
+                        )
+                        .child(widgets::input_frame().flex_1().child(
+                            Input::new(input).appearance(false).on_paste(
+                                move |item, window, cx| {
+                                    let raw = item.text();
+                                    if let Some(raw) = &raw {
+                                        crate::clipboard::mark_consumed(raw);
+                                    }
+                                    let Some(text) = raw
+                                        .filter(|t| !t.trim().is_empty())
+                                        .filter(|_| widgets::pastes_over(&input_clone, cx))
+                                    else {
+                                        return false;
+                                    };
+                                    shell_weak
+                                        .update(cx, |this, cx| {
+                                            this.paste_into_replace_input(id, text, window, cx);
+                                        })
+                                        .is_ok()
+                                },
+                            ),
+                        ))
+                        .when(has_text && row.idle(), |line| {
+                            line.child(
+                                Button::new(
+                                    "replace-inline-verify",
+                                    tr!("核对", "核對", "Verify"),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.submit_replace_input(id, window, cx);
+                                    },
+                                )),
+                            )
+                        }),
+                );
+        }
+
+        if let Some((_, reason)) = self.replace_error.as_ref().filter(|(tid, _)| *tid == id) {
+            section = section.child(widgets::error_text(reason.clone()).text_size(px(12.)));
+        }
+        section
+    }
+
+    /// 完成页的单文件哈希与实时核对区域（稿 R1）。
+    fn checksum_section(&self, row: &Row, cx: &Context<Self>) -> Div {
+        let id = row.task.id;
+        if let Some((done, total)) = row.checksum_progress {
+            let pct = (done.min(total) * 100).checked_div(total).unwrap_or(0) as u32;
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_none()
+                        .text_color(theme::ink_3())
+                        .child(tr!("校验", "驗證", "Checksum")),
+                )
+                .child(div().text_color(theme::ink_2()).child(tr_format!(
+                    "校验中 {pct}%",
+                    "驗證中 {pct}%",
+                    "Verifying {pct}%"
+                )));
+        }
+        let checksums = &row.task.checksums;
+        if checksums.is_empty() {
+            return div();
+        }
+        let verify_input = self
+            .checksum_input
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .map(|(_, input)| input.clone());
+        let typed = verify_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        let verdict_el = match solen_app::compare_checksum(checksums, typed.as_str()) {
+            ChecksumMatch::Empty => None,
+            ChecksumMatch::Matched(_) => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .text_color(theme::accent())
+                    .child(tr!("✓ 一致", "✓ 一致", "✓ Match")),
+            ),
+            ChecksumMatch::Mismatched(_) => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.5))
+                    .text_color(theme::warn())
+                    .child(tr!("不一致", "不一致", "Mismatch")),
+            ),
+            ChecksumMatch::Pending(_) => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(tr!("未计算该算法", "未計算該演算法", "Not computed")),
+            ),
+            ChecksumMatch::Invalid => Some(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(theme::ink_3())
+                    .child(tr!(
+                        "输入完整 SHA-256 或 MD5",
+                        "輸入完整 SHA-256 或 MD5",
+                        "Enter SHA-256 or MD5"
+                    )),
+            ),
+        };
+
+        let mut col = div().flex().flex_col().gap(px(8.));
+        if let Some(sha256) = &checksums.sha256 {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_color(theme::ink_3())
+                            .child("SHA-256"),
+                    )
+                    .child(
+                        widgets::mono(div())
+                            .text_color(theme::ink())
+                            .child(format::checksum_short(sha256)),
+                    )
+                    .child(widgets::copy_link("copy-sha256", sha256.clone()))
+                    .when_some(verify_input, |line, input| {
+                        line.child(div().w(px(16.)).flex_none())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(theme::ink_3())
+                                    .child(tr!("核对", "核對", "Verify")),
+                            )
+                            .child(
+                                widgets::input_frame()
+                                    .w(px(210.))
+                                    .h(px(30.))
+                                    .child(Input::new(&input).appearance(false)),
+                            )
+                            .children(verdict_el)
+                    }),
+            );
+        }
+        if let Some(md5) = &checksums.md5 {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_none()
+                            .text_color(theme::ink_3())
+                            .child("MD5"),
+                    )
+                    .child(
+                        widgets::mono(div())
+                            .text_color(theme::ink())
+                            .child(format::checksum_short(md5)),
+                    )
+                    .child(widgets::copy_link("copy-md5", md5.clone())),
+            );
+        }
+        col
+    }
+
+    /// 在下或做种的 BT 任务的诊断一节：按 `Bad → Warn → Ok` 置顶异常项，并附带冷却的手动「刷新节点」按钮。
     pub(super) fn diagnosis_section(&self, row: &Row, cx: &Context<Self>) -> Option<Div> {
         let active = row.task.status == Status::Running || row.task.seeding;
         if row.task.spec.torrent().is_none() || !active {
@@ -781,38 +1278,133 @@ impl Shell {
                 .size(Size::Small)
                 .on_click(cx.listener(move |this, _, _, cx| this.diagnose(id, run, cx)))
         };
-        let body: AnyElement =
-            match shown.map(|diagnosis| &diagnosis.result) {
-                None => button("诊断网络与节点").into_any_element(),
-                Some(None) => widgets::note("正在诊断…", false).into_any_element(),
-                Some(Some(Err(reason))) => div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(widgets::error_text(reason.clone()))
-                    .child(button("重新诊断"))
-                    .into_any_element(),
-                Some(Some(Ok(checks))) => div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(8.))
-                    .children(checks.iter().map(|check| {
-                        widgets::check_line(check.level, &check.text).into_any_element()
-                    }))
-                    .child(button("重新诊断"))
-                    .into_any_element(),
-            };
+        let remaining = self.reannounce_cooldown_secs(id);
+        let reannounce_label: String = match remaining {
+            Some(secs) => tr_format!(
+                "刷新节点 ({secs}s)",
+                "重新整理節點 ({secs}s)",
+                "Refresh peers ({secs}s)"
+            ),
+            None => tr!("刷新节点", "重新整理節點", "Refresh peers").to_owned(),
+        };
+        let reannounce_btn = || {
+            Button::new("reannounce", reannounce_label.clone(), Kind::Secondary)
+                .size(Size::Small)
+                .disabled(remaining.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| this.reannounce(id, cx)))
+        };
+        let actions = |label: &'static str| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .child(button(label))
+                .child(reannounce_btn())
+        };
+        let reannounce_err = self
+            .reannounce_error
+            .as_ref()
+            .filter(|(tid, _)| *tid == id)
+            .map(|(_, msg)| widgets::error_text(msg.clone()));
+        let body: AnyElement = match shown.map(|diagnosis| &diagnosis.result) {
+            None => actions(tr!(
+                "诊断网络与节点",
+                "診斷網路與節點",
+                "Check network and peers"
+            ))
+            .into_any_element(),
+            Some(None) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(widgets::note(
+                    tr!("正在诊断…", "正在診斷…", "Checking…"),
+                    false,
+                ))
+                .child(reannounce_btn())
+                .into_any_element(),
+            Some(Some(Err(reason))) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(widgets::error_text(reason.clone()))
+                .child(actions(tr!("重新诊断", "重新診斷", "Check again")))
+                .into_any_element(),
+            Some(Some(Ok(checks))) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .children(checks.iter().map(|check| {
+                    widgets::check_line(check.level, check.text.get(crate::i18n::current()))
+                        .into_any_element()
+                }))
+                .child(actions(tr!("重新诊断", "重新診斷", "Check again")))
+                .into_any_element(),
+        };
         Some(
             div()
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(px(8.))
-                .child(widgets::caption("诊断"))
-                .child(body),
+                .child(widgets::caption(tr!("诊断", "診斷", "Diagnostics")))
+                .child(body)
+                .children(reannounce_err),
         )
+    }
+
+    /// 手动刷新节点冷却时长（秒）。
+    fn reannounce_cooldown_secs(&self, id: TaskId) -> Option<u64> {
+        const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+        let at = *self.reannounce_at.get(&id)?;
+        let elapsed = at.elapsed();
+        if elapsed >= COOLDOWN {
+            None
+        } else {
+            Some(
+                (COOLDOWN - elapsed)
+                    .saturating_sub(std::time::Duration::from_nanos(1))
+                    .as_secs()
+                    + 1,
+            )
+        }
+    }
+
+    /// 手动触发 BT 任务 `id` 刷新节点，并启动 15 秒界面冷却倒计时。
+    fn reannounce(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        if self.reannounce_cooldown_secs(id).is_some() {
+            return;
+        }
+        match self.tasks.read(cx).service().reannounce_torrent(id) {
+            Ok(()) => {
+                self.reannounce_at.insert(id, std::time::Instant::now());
+                self.reannounce_error = None;
+                self._reannounce_tick = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(1))
+                            .await;
+                        let keep = this.update(cx, |this, cx| {
+                            this.reannounce_at
+                                .retain(|_, at| at.elapsed() < std::time::Duration::from_secs(15));
+                            cx.notify();
+                            !this.reannounce_at.is_empty()
+                        });
+                        if !matches!(keep, Ok(true)) {
+                            break;
+                        }
+                    }
+                }));
+            }
+            Err(error) => {
+                self.reannounce_error = Some((id, crate::i18n::error(&error)));
+            }
+        }
+        cx.notify();
     }
 
     /// 诊断 BT 任务 `id`（这时的运行为 `run`），结果写进诊断一节；之前的结果作废。
@@ -821,8 +1413,12 @@ impl Shell {
         let running = cx.spawn(async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(checks)) => Ok(checks),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("诊断时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "诊断时出错：{join}",
+                    "診斷時出錯：{join}",
+                    "Diagnostics failed. {join}"
+                )),
             };
             // 诊断期间窗口关掉时不再需要结果
             let _closed = this.update(cx, |this, cx| {
@@ -883,7 +1479,7 @@ fn cloud_files(files: Vec<FileLine>, scroll: &UniformListScrollHandle) -> impl I
                     .child(
                         div()
                             .flex_none()
-                            .w(px(110.))
+                            .w(px(160.))
                             .text_color(state)
                             .child(file.state.clone()),
                     )
@@ -931,12 +1527,17 @@ fn gap_ring(gaps: Vec<f32>, center: (f32, f32), radius: f32, cx: &Context<Shell>
 /// 改请求头的面板上保存按钮写什么：还没定下的从头准备；停着的看改了请求头要不要接着跑。
 fn save_label(row: &Row) -> String {
     if !super::operations::resumes_after_headers(row) {
-        "保存".to_owned()
+        tr!("保存", "儲存", "Save").to_owned()
     } else if row.task.spec.pending().is_some() {
-        "保存并重新检测".to_owned()
+        tr!("保存并重新检测", "儲存並重新檢測", "Save and recheck").to_owned()
     } else {
         let failed = matches!(row.task.status, Status::Failed(_));
-        format!("保存并{}", resume_label(failed, row.task.write_only))
+        tr_format!(
+            "保存并{}",
+            "儲存並{}",
+            "Save and {}",
+            resume_label(failed, row.task.write_only)
+        )
     }
 }
 
@@ -993,19 +1594,25 @@ fn rings_around(
 }
 
 /// 标题块：任务名（20 号，最多两行，单栏时一行）与下面一行来源与种类。
-fn title(row: &Row, layout: Layout) -> Div {
+fn title(row: &Row, layout: Layout, shifted_for_batch_back: bool) -> Div {
     let spec = &row.task.spec;
     let kind = match &spec.kind {
         solen_app::Kind::Pending(_) => None,
-        solen_app::Kind::Hls(_) => Some("HLS"),
-        solen_app::Kind::File(_) => Some("文件"),
+        solen_app::Kind::Hls(_) => Some(format::stream_kind(&spec.url).label()),
+        solen_app::Kind::File(_) => Some(tr!("文件", "檔案", "File")),
         solen_app::Kind::Torrent(_) => Some("BT"),
-        solen_app::Kind::Cloud(_) => Some("PikPak 云离线"),
-        solen_app::Kind::Web(_) => Some("网页视频"),
+        solen_app::Kind::Cloud(_) => Some(tr!(
+            "PikPak 云离线",
+            "PikPak 雲離線",
+            "PikPak cloud download"
+        )),
+        solen_app::Kind::Web(_) => Some(tr!("网页视频", "網頁影片", "Web video")),
     };
-    let source = format::source(&spec.url);
+    let source = format::task_source(spec);
     let (top, width, lines) = if layout.single {
         (SINGLE_TITLE_TOP, layout.right - layout.left, 1)
+    } else if shifted_for_batch_back {
+        (TITLE_HEIGHT + TITLE_TOP + 30., TITLE_WIDTH, 2)
     } else {
         (TITLE_HEIGHT + TITLE_TOP, TITLE_WIDTH, 2)
     };

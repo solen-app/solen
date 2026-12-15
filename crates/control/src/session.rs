@@ -11,13 +11,13 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, SplitSink};
 use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
-use hs_m3u8_core::hls::{AudioChoice, Preference as Tracks, VariantChoice};
+use hs_m3u8_core::hls::Preference as Tracks;
 use hs_m3u8_core::{Probe, Proxy, Url};
 use serde_json::{Value, json};
 use solen_app::web::Preference;
 use solen_app::{
-    Accept, Answer, CloudProvider, Error, Events, Handle, Offer, Recognized, Seeding, Setting,
-    Stage, TaskId, Theme,
+    Accept, Answer, BatchId, BatchItemId, BatchSource, CloudProvider, Error, Events, FailureKind,
+    Handle, Offer, Recognized, Seeding, Setting, Stage, SubmitOutcome, TaskId, Theme,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
@@ -44,6 +44,8 @@ pub struct Context {
     pub token: String,
     /// 设置里没设过保存目录时用的
     pub folder: PathBuf,
+    /// 应用数据根目录（用于 Native Messaging 注册与校验）
+    pub data_dir: PathBuf,
     /// 通过了鉴权的连接各占一个
     pub slots: Arc<Semaphore>,
     /// 通过了鉴权的连接数
@@ -94,12 +96,12 @@ pub async fn run(
             biased;
             Some((id, result)) = working.next() => {
                 let before = events.len();
-                answer(&queue, &mut events, id.as_ref(), result, before)
+                answer(&queue, &mut events, &context.handle, id.as_ref(), result, before)
             }
             _ = stopped.wait_for(|stopped| *stopped) => break,
             _ = &mut writer => return,
             event = events.recv() => match event {
-                Some(event) => forward(&queue, &event),
+                Some(event) => forward(&queue, &event, effective_language(&context.handle)),
                 None => break,
             },
             message = incoming.next(), if reading => match message {
@@ -193,8 +195,8 @@ async fn write(mut sink: SplitSink<WebSocket, Message>, queue: Arc<Queue>) {
     let _closed = sink.close().await;
 }
 
-fn forward(queue: &Queue, event: &solen_app::Event) -> Result<(), Full> {
-    match wire::event(event) {
+fn forward(queue: &Queue, event: &solen_app::Event, lang: solen_app::Language) -> Result<(), Full> {
+    match wire::event(event, lang) {
         Notice::Progress(id, params) => {
             queue.progress(id, rpc::notification("task.progress", &params))
         }
@@ -211,15 +213,17 @@ fn forward(queue: &Queue, event: &solen_app::Event) -> Result<(), Full> {
 fn answer(
     queue: &Queue,
     events: &mut Events,
+    handle: &Handle,
     id: Option<&Value>,
     result: Result<Value, Fault>,
     before: usize,
 ) -> Result<(), Full> {
+    let lang = effective_language(handle);
     for _ in 0..before {
         let event = events
             .try_recv()
             .expect("只有这里取事件，数过的都还在队列里");
-        forward(queue, &event)?;
+        forward(queue, &event, lang)?;
     }
     if let Some(id) = id {
         queue.reply(rpc::reply(id, result));
@@ -250,16 +254,37 @@ fn receive(
     match done {
         Ok(Done::Now(value)) => {
             let before = events.len();
-            answer(queue, events, id.as_ref(), Ok(value), before)
+            answer(
+                queue,
+                events,
+                &context.handle,
+                id.as_ref(),
+                Ok(value),
+                before,
+            )
         }
-        Ok(Done::Snapshot(value, before)) => answer(queue, events, id.as_ref(), Ok(value), before),
+        Ok(Done::Snapshot(value, before)) => answer(
+            queue,
+            events,
+            &context.handle,
+            id.as_ref(),
+            Ok(value),
+            before,
+        ),
         Ok(Done::Later(result)) => {
             working.push(async move { (id, result.await) }.boxed());
             Ok(())
         }
         Err(fault) => {
             let before = events.len();
-            answer(queue, events, id.as_ref(), Err(fault), before)
+            answer(
+                queue,
+                events,
+                &context.handle,
+                id.as_ref(),
+                Err(fault),
+                before,
+            )
         }
     }
 }
@@ -291,17 +316,19 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
     let handle = &context.handle;
     Ok(match call {
         Call::List => {
+            let lang = effective_language(handle);
             let (tasks, before) = handle.snapshot(events)?;
-            let tasks: Vec<Value> = tasks.iter().map(wire::snapshot).collect();
+            let tasks: Vec<Value> = tasks.iter().map(|s| wire::snapshot(s, lang)).collect();
             Done::Snapshot(json!({ "tasks": tasks }), before)
         }
         Call::Get(call::Id { id }) => {
+            let lang = effective_language(handle);
             let (tasks, before) = handle.snapshot(events)?;
             let task = tasks
                 .iter()
                 .find(|snapshot| snapshot.task.id == TaskId(id))
                 .ok_or(Error::NotFound(TaskId(id)))?;
-            Done::Snapshot(json!({ "task": wire::snapshot(task) }), before)
+            Done::Snapshot(json!({ "task": wire::snapshot(task, lang) }), before)
         }
         Call::Paste(call::Paste { text, folder }) => paste(context, &text, folder)?,
         Call::Choose(call::Choose { id, answer }) => {
@@ -319,6 +346,60 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 handle.set_headers(id, headers)?;
             }
             Done::Now(json!({}))
+        }
+        Call::ReplaceSource(call::ReplaceSource { id, source }) => {
+            let lang = effective_language(handle);
+            let input = match source {
+                call::ReplaceSourceParam::SourcePage {} => solen_app::ReplaceInput::FromSourcePage,
+                call::ReplaceSourceParam::Plugin {} => solen_app::ReplaceInput::ReResolvePlugin,
+                call::ReplaceSourceParam::Paste { text } => solen_app::ReplaceInput::Pasted(text),
+            };
+            later(handle.replace_source(TaskId(id), input), move |outcome| {
+                wire::replace_outcome(&outcome, lang)
+            })
+        }
+        Call::RedownloadUnconfirmed(call::Id { id }) => {
+            let at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_secs()).ok())
+                .ok_or_else(|| Fault::internal("系统时间不对"))?;
+            later(
+                handle.redownload_unconfirmed(TaskId(id), at),
+                |new_task| json!({ "id": new_task.id.0 }),
+            )
+        }
+        Call::DismissUnconfirmed(call::Id { id }) => {
+            handle.dismiss_unconfirmed(TaskId(id))?;
+            Done::Now(json!({}))
+        }
+        Call::Reorder(call::Reorder { id, before }) => {
+            handle.move_in_queue(TaskId(id), before.map(TaskId))?;
+            Done::Now(json!({}))
+        }
+        Call::SetSpeedLimit(call::SetSpeedLimit { id, limit }) => {
+            handle.set_task_speed_limit(TaskId(id), limit)?;
+            Done::Now(json!({}))
+        }
+        Call::Diagnose(call::Id { id }) => {
+            let lang = effective_language(handle);
+            later(handle.diagnose(TaskId(id)), move |checks| {
+                wire::checks(&checks, lang)
+            })
+        }
+        Call::CheckNetwork => {
+            let lang = effective_language(handle);
+            let task = handle.check_network();
+            Done::Later(
+                async move {
+                    match task.await {
+                        Ok(Ok(report)) => Ok(wire::network_report(&report, lang)),
+                        Ok(Err(error)) => Err(Fault::from(error)),
+                        Err(error) => Err(Fault::internal(error.to_string())),
+                    }
+                }
+                .boxed(),
+            )
         }
         Call::Settings => Done::Now(wire::settings(&handle.settings()?)),
         Call::SetSettings(patch) => {
@@ -343,10 +424,11 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             Done::Now(json!({ "repos": repos }))
         }
         Call::AddPluginRepo(call::PluginRepoParam { repository }) => {
-            later(handle.add_plugin_repo(&repository), |(repo, index)| {
+            let host = handle.host_compat();
+            later(handle.add_plugin_repo(&repository), move |(repo, index)| {
                 json!({
                     "repo": wire::plugin_repo(&repo),
-                    "index": wire::plugin_index(&index),
+                    "index": wire::plugin_index(&index, &host),
                 })
             })
         }
@@ -357,16 +439,24 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
         Call::PluginIndex(call::PluginIndex {
             refresh,
             repository,
-        }) => later(handle.plugin_repo_index(repository, refresh), |index| {
-            wire::plugin_index(&index)
-        }),
+        }) => {
+            let host = handle.host_compat();
+            later(
+                handle.plugin_repo_index(repository, refresh),
+                move |index| wire::plugin_index(&index, &host),
+            )
+        }
         Call::PluginIndexes(call::PluginIndexes { refresh }) => {
+            let host = handle.host_compat();
             let task = handle.plugin_indexes(refresh);
             Done::Later(
                 async move {
                     match task.await {
                         Ok(list) => {
-                            let repos: Vec<Value> = list.iter().map(wire::repo_index).collect();
+                            let repos: Vec<Value> = list
+                                .iter()
+                                .map(|entry| wire::repo_index(entry, &host))
+                                .collect();
                             Ok(json!({ "repos": repos }))
                         }
                         Err(error) => Err(Fault::internal(error.to_string())),
@@ -432,6 +522,116 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             handle.set_site_plugin(&host, &plugin)?;
             Done::Now(json!({}))
         }
+        Call::SetPluginDefaultAccount(call::PluginAccountParam { id, account_id }) => {
+            handle.set_default_plugin_account(&id, &account_id)?;
+            Done::Now(json!({}))
+        }
+        Call::LogoutPluginAccount(call::PluginAccountParam { id, account_id }) => {
+            later(handle.logout_plugin_account(&id, &account_id), |()| {
+                json!({})
+            })
+        }
+        Call::BrowserStatus => {
+            let statuses = match std::env::current_exe() {
+                Ok(exe) => handle.refresh_browser_statuses(&exe, &context.data_dir),
+                Err(_) => handle.browser_statuses(),
+            };
+            Done::Now(wire::browser_statuses(&statuses))
+        }
+        Call::BrowserRegister(call::BrowserRegister { browser }) => {
+            let exe = std::env::current_exe()
+                .map_err(|error| Fault::internal(format!("找不到程序路径：{error}")))?;
+            let statuses = match browser {
+                Some(code) => {
+                    let kind = solen_app::BrowserKind::parse(&code).ok_or_else(|| {
+                        Fault::invalid_params(format!("unknown browser: {code}"))
+                            .with_parameters(json!({"field": "browser"}))
+                    })?;
+                    handle.register_browser_host(kind, &exe, &context.data_dir)?
+                }
+                None => handle.register_browser_hosts(&exe, &context.data_dir),
+            };
+            Done::Now(wire::browser_statuses(&statuses))
+        }
+        Call::Batches => {
+            let (batches, before) = handle.batches_snapshot(events)?;
+            let batches: Vec<Value> = batches.iter().map(wire::batch).collect();
+            Done::Snapshot(json!({ "batches": batches }), before)
+        }
+        Call::GetBatch(call::Id { id }) => {
+            let (batches, before) = handle.batches_snapshot(events)?;
+            let batch = batches
+                .iter()
+                .find(|b| b.id == BatchId(id))
+                .ok_or(Error::BatchNotFound(BatchId(id)))?;
+            Done::Snapshot(json!({ "batch": wire::batch(batch) }), before)
+        }
+        Call::BatchPaste(call::BatchPaste {
+            text,
+            title,
+            folder,
+        }) => batch_paste(context, &text, title, folder)?,
+        Call::BatchImportPaths(call::BatchImportPaths {
+            paths,
+            title,
+            folder,
+        }) => batch_import_paths(context, paths, title, folder)?,
+        Call::RenameBatch(call::RenameBatch { id, title }) => {
+            let batch = handle.rename_batch(BatchId(id), &title)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::SetBatchPreferences(patch) => {
+            let batch = set_batch_preferences(handle, patch)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::SetBatchChecked(call::SetBatchChecked {
+            id,
+            item_ids,
+            checked,
+        }) => {
+            let ids: Vec<BatchItemId> = item_ids.into_iter().map(BatchItemId).collect();
+            let batch = handle.set_batch_checked(BatchId(id), &ids, checked)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::SetBatchItemOverride(patch) => {
+            let batch = set_batch_item_override(handle, patch)?;
+            Done::Now(json!({ "batch": wire::batch(&batch) }))
+        }
+        Call::StartBatch(call::Id { id }) => {
+            let at = unix_seconds()?;
+            later(
+                handle.start_batch(BatchId(id), at),
+                |batch| json!({ "batch": wire::batch(&batch) }),
+            )
+        }
+        Call::BatchAct(act) => batch_act(handle, act)?,
+        Call::ExportDiagnostics(call::ExportDiagnostics { path }) => {
+            let dest = match path {
+                Some(path) => path,
+                None => default_or_folder(context, None)?
+                    .join(solen_app::default_diagnostics_filename()),
+            };
+            let handle = handle.clone();
+            let diag_ctx = context.host.diagnostics_context();
+            let task =
+                tokio::task::spawn_blocking(move || handle.export_diagnostics(&dest, diag_ctx));
+            Done::Later(
+                async move {
+                    match task.await {
+                        Ok(Ok(report)) => Ok(json!({
+                            "path": report.path,
+                            "bytes": report.bytes,
+                            "entries": report.entries,
+                            "crashLogs": report.crash_logs,
+                            "failedTasks": report.failed_tasks,
+                        })),
+                        Ok(Err(error)) => Err(Fault::from(error)),
+                        Err(error) => Err(Fault::internal(error.to_string())),
+                    }
+                }
+                .boxed(),
+            )
+        }
         Call::Info => Done::Now(json!({
             "protocol": PROTOCOL,
             "version": env!("CARGO_PKG_VERSION"),
@@ -462,40 +662,250 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .boxed(),
             )
         }
+        Call::DiskAccessGuide(req) => {
+            let action = match req.action {
+                call::DiskAccessGuideOp::Status => crate::DiskAccessGuideAction::Status,
+                call::DiskAccessGuideOp::Open => {
+                    let Some(id) = req.task_id else {
+                        return Err(Fault::invalid_params("action 为 open 时必须提供 taskId"));
+                    };
+                    crate::DiskAccessGuideAction::Open {
+                        task: TaskId(id),
+                        open_system_settings: req.open_system_settings.unwrap_or(true),
+                    }
+                }
+                call::DiskAccessGuideOp::Close => crate::DiskAccessGuideAction::Close,
+                call::DiskAccessGuideOp::Recheck => crate::DiskAccessGuideAction::Recheck,
+                call::DiskAccessGuideOp::SwitchToLogin => {
+                    crate::DiskAccessGuideAction::SwitchToLogin
+                }
+                call::DiskAccessGuideOp::Relaunch => crate::DiskAccessGuideAction::Relaunch,
+            };
+            let reply = context.host.disk_access_guide(action);
+            Done::Later(
+                async move {
+                    match reply.await {
+                        Ok(Ok(status)) => Ok(json!({
+                            "supported": status.supported,
+                            "open": status.open,
+                            "taskId": status.task_id.map(|id| id.0),
+                            "needsRelaunch": status.needs_relaunch,
+                            "deniedReason": status.denied_reason,
+                            "draggableAppPath": status.draggable_app_path,
+                            "openedSystemSettings": status.opened_system_settings,
+                            "windowNumber": status.window_number,
+                        })),
+                        Ok(Err(reason)) => Err(Fault::invalid_params(reason)),
+                        Err(_) => Err(Fault::internal("应用没有回应引导悬浮窗请求")),
+                    }
+                }
+                .boxed(),
+            )
+        }
     })
 }
 
-fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
-    let folder = match folder {
+fn unix_seconds() -> Result<i64, Fault> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .ok_or_else(|| Fault::internal("系统时间不对"))
+}
+
+fn default_or_folder(context: &Context, folder: Option<PathBuf>) -> Result<PathBuf, Fault> {
+    Ok(match folder {
         Some(folder) => folder,
         None => context
             .handle
             .settings()?
             .folder
             .unwrap_or_else(|| context.folder.clone()),
-    };
-    let at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_secs()).ok())
-        .ok_or_else(|| Fault::internal("系统时间不对"))?;
-    let pasting = context.handle.paste(text, &folder, at);
+    })
+}
+
+fn format_pasted_lines(lines: Vec<Result<solen_app::Task, solen_app::Rejected>>) -> Vec<Value> {
+    lines
+        .into_iter()
+        .map(|line| match line {
+            Ok(task) => json!({ "id": task.id.0 }),
+            Err(rejected) => json!({
+                "text": rejected.text,
+                "error": rpc::error(&Fault::from(*rejected.reason)),
+            }),
+        })
+        .collect()
+}
+
+fn format_submit_outcome(outcome: SubmitOutcome) -> Value {
+    match outcome {
+        SubmitOutcome::Single(lines) => json!({
+            "kind": "single",
+            "lines": format_pasted_lines(lines),
+        }),
+        SubmitOutcome::Batch(batch) => json!({
+            "kind": "batch",
+            "batch": wire::batch(&batch),
+        }),
+    }
+}
+
+fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
+    let pasting = context
+        .handle
+        .paste_with_categorize(text, &folder, at, auto_categorize);
     Ok(later(
         async move { pasting.await.map(Ok::<_, Error>) },
-        |lines| {
-            let lines: Vec<Value> = lines
-                .into_iter()
-                .map(|line| match line {
-                    Ok(task) => json!({ "id": task.id.0 }),
-                    Err(rejected) => json!({
-                        "text": rejected.text,
-                        "error": rpc::error(&Fault::from(*rejected.reason)),
-                    }),
-                })
-                .collect();
-            json!({ "lines": lines })
-        },
+        |lines| json!({ "lines": format_pasted_lines(lines) }),
     ))
+}
+
+fn batch_paste(
+    context: &Context,
+    text: &str,
+    title: Option<String>,
+    folder: Option<PathBuf>,
+) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
+    let job = context.handle.submit_text(
+        text,
+        title,
+        BatchSource::Paste,
+        &folder,
+        auto_categorize,
+        at,
+    );
+    Ok(later(job, format_submit_outcome))
+}
+
+fn batch_import_paths(
+    context: &Context,
+    paths: Vec<PathBuf>,
+    title: Option<String>,
+    folder: Option<PathBuf>,
+) -> Result<Done, Fault> {
+    let auto_categorize = folder.is_none();
+    let folder = default_or_folder(context, folder)?;
+    let at = unix_seconds()?;
+    let job = context
+        .handle
+        .submit_paths(paths, title, folder, auto_categorize, at);
+    Ok(later(job, format_submit_outcome))
+}
+
+fn set_batch_preferences(
+    handle: &Handle,
+    patch: call::SetBatchPreferences,
+) -> Result<solen_app::Batch, Fault> {
+    let batch_id = BatchId(patch.id);
+    Ok(handle.update_batch_preferences(batch_id, |prefs| {
+        if let Some(max_height) = patch.max_height {
+            prefs.max_height = max_height;
+        }
+        if let Some(pref) = patch.web_preference {
+            prefs.web_preference = match pref {
+                call::Preference::Compatible => Preference::Compatible,
+                call::Preference::Quality => Preference::Quality,
+            };
+        }
+        if let Some(audio_only) = patch.audio_only {
+            prefs.audio_only = audio_only;
+        }
+        if let Some(folder) = patch.folder {
+            prefs.folder = folder;
+        }
+        if let Some(auto_categorize) = patch.auto_categorize {
+            prefs.auto_categorize = auto_categorize;
+        }
+        if let Some(naming_template) = patch.naming_template {
+            prefs.naming_template = naming_template;
+        }
+    })?)
+}
+
+fn set_batch_item_override(
+    handle: &Handle,
+    patch: call::SetBatchItemOverride,
+) -> Result<solen_app::Batch, Fault> {
+    let batch_id = BatchId(patch.id);
+    let item_id = BatchItemId(patch.item_id);
+    Ok(handle.update_batch_item_override(batch_id, item_id, |ov| {
+        if let Some(mh) = patch.max_height {
+            ov.max_height = match mh {
+                call::ItemMaxHeightPatch::Inherit => None,
+                call::ItemMaxHeightPatch::Unlimited => Some(None),
+                call::ItemMaxHeightPatch::Cap(h) => Some(Some(h)),
+            };
+        }
+        if let Some(audio_only) = patch.audio_only {
+            ov.audio_only = audio_only;
+        }
+        if let Some(custom_name) = patch.custom_name {
+            ov.custom_name = custom_name;
+        }
+    })?)
+}
+
+fn parse_failure_kind(code: &str) -> Result<FailureKind, Fault> {
+    FailureKind::parse(code)
+        .ok_or_else(|| Fault::invalid_params(format!("unknown failureKind: {code}")))
+}
+
+fn batch_act(handle: &Handle, act: call::BatchAct) -> Result<Done, Fault> {
+    let id = BatchId(act.id);
+    Ok(match act.action {
+        call::BatchAction::Pause => {
+            let count = handle.pause_batch(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::Resume => {
+            let count = handle.resume_batch(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::MoveToFront => {
+            let count = handle.move_batch_to_front(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::RetryFailed => {
+            let only = match act.failure_kind.as_deref() {
+                Some(code) => Some(parse_failure_kind(code)?),
+                None => None,
+            };
+            let count = handle.retry_batch_failed(id, only)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::InstallPlugin => {
+            let count = handle.reinstall_batch_failed_plugins(id)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::ApplyCurl => {
+            let curl_text = act
+                .curl
+                .as_deref()
+                .ok_or_else(|| Fault::invalid_params("apply-curl requires curl parameter"))?;
+            let count = handle.apply_curl_to_batch_failed(id, curl_text)?;
+            Done::Now(json!({ "count": count }))
+        }
+        call::BatchAction::DiscardFailedGroup => {
+            let code = act.failure_kind.as_deref().ok_or_else(|| {
+                Fault::invalid_params("discard-failed-group requires failureKind parameter")
+            })?;
+            let kind = parse_failure_kind(code)?;
+            later(
+                handle.discard_batch_failed_group(id, kind),
+                |count| json!({ "count": count }),
+            )
+        }
+        call::BatchAction::Discard => later(handle.discard_batch(id), |leftovers| {
+            let leftovers: Vec<String> = leftovers.iter().map(ToString::to_string).collect();
+            json!({ "leftovers": leftovers })
+        }),
+    })
 }
 
 fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault> {
@@ -513,6 +923,9 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
         call::Action::SwitchToMatroska => drop(handle.switch_web_to_matroska(id)?),
         call::Action::Offload => drop(handle.offload(id, CloudProvider::PikPak)?),
         call::Action::OpenPage => handle.open_page(id)?,
+        call::Action::StartNow => drop(handle.start_now(id)?),
+        call::Action::MoveToFront => handle.move_to_front(&[id])?,
+        call::Action::Reannounce => handle.reannounce_torrent(id)?,
         call::Action::Forget => return Ok(later(handle.forget(id), |()| json!({}))),
         call::Action::Discard => {
             return Ok(later(handle.discard(id), |leftovers| {
@@ -524,18 +937,28 @@ fn act(handle: &Handle, id: TaskId, action: call::Action) -> Result<Done, Fault>
     Ok(Done::Now(json!({})))
 }
 
-/// 协议里的选择对应的服务的：变体与音轨由可选项里的下标换成身份，没给保存目录的用建任务时给的。
+/// 协议里的选择对应的服务的：变体与音轨由可选项里的下标换成身份，没给保存目录的按建任务时目录与分目录设置解析。
 fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, Fault> {
-    let place = |folder: Option<PathBuf>| -> Result<PathBuf, Fault> {
+    let place = |folder: Option<PathBuf>,
+                 category: Option<solen_app::Category>|
+     -> Result<PathBuf, Fault> {
         Ok(match folder {
             Some(folder) => folder,
-            None => handle
-                .task(id)?
-                .spec
-                .pending()
-                .ok_or_else(|| Fault::invalid_params(format!("{id}没有在等选择")))?
-                .folder
-                .clone(),
+            None => {
+                let task = handle.task(id)?;
+                let pending = task
+                    .spec
+                    .pending()
+                    .ok_or_else(|| Fault::invalid_params(format!("{id}没有在等选择")))?;
+                if pending.auto_categorize
+                    && let Some(cat) = category
+                {
+                    let settings = handle.settings()?;
+                    settings.resolve_folder(&pending.folder, true, cat)
+                } else {
+                    pending.folder.clone()
+                }
+            }
         })
     };
     Ok(match answer {
@@ -543,23 +966,60 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             variant,
             audio,
             output,
+            audio_only,
             folder,
         } => Answer::Hls {
             preference: tracks(handle, id, variant, audio)?,
             output: output.into(),
-            folder: place(folder)?,
+            audio_only,
+            folder: place(
+                folder,
+                Some(if audio_only {
+                    solen_app::Category::Audio
+                } else {
+                    solen_app::Category::Video
+                }),
+            )?,
         },
-        call::Answer::Web { choice, folder } => Answer::Web {
-            choice,
-            folder: place(folder)?,
-        },
+        call::Answer::Web { choice, folder } => {
+            let cat = match handle.stage(id)? {
+                Some(Stage::Asking(Offer::WebQuality(resolved))) => {
+                    match resolved.choices.get(choice) {
+                        Some(c) if c.is_generic_asset() => Some(
+                            handle
+                                .settings()?
+                                .categories
+                                .classify_file(&format!("asset.{}", c.ext)),
+                        ),
+                        Some(c) if c.video.is_none() => Some(solen_app::Category::Audio),
+                        _ => Some(solen_app::Category::Video),
+                    }
+                }
+                _ => Some(solen_app::Category::Video),
+            };
+            Answer::Web {
+                choice,
+                folder: place(folder, cat)?,
+            }
+        }
         call::Answer::Files { wanted, folder } => Answer::Files {
             wanted,
-            folder: place(folder)?,
+            folder: place(folder, Some(solen_app::Category::Torrent))?,
         },
-        call::Answer::File { folder } => Answer::File {
-            folder: place(folder)?,
-        },
+        call::Answer::File { folder } => {
+            let name = match handle.stage(id)? {
+                Some(Stage::Asking(Offer::Confirm(Recognized::File(file)))) => file.file_name,
+                _ => None,
+            };
+            let name = match name {
+                Some(name) => name,
+                None => handle.task(id)?.spec.title,
+            };
+            let cat = Some(handle.settings()?.categories.classify_file(&name));
+            Answer::File {
+                folder: place(folder, cat)?,
+            }
+        }
         call::Answer::Stream { index } => Answer::Stream(index),
         call::Answer::OpenPage {} => Answer::OpenPage,
         call::Answer::Found {} => Answer::Found,
@@ -567,6 +1027,16 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
         call::Answer::SkipInstall {} => Answer::SkipInstall,
         call::Answer::LoggedIn {} => Answer::LoggedIn,
         call::Answer::SkipLogin {} => Answer::SkipLogin,
+        call::Answer::Duplicate { mode, name } => Answer::Duplicate(match mode {
+            call::DuplicateMode::AutoNumber => solen_app::DuplicateChoice::AutoNumber,
+            call::DuplicateMode::Overwrite => solen_app::DuplicateChoice::Overwrite,
+            call::DuplicateMode::Rename => {
+                let name = name.ok_or_else(|| {
+                    Fault::invalid_params("duplicate rename requires a non-empty name")
+                })?;
+                solen_app::DuplicateChoice::Rename(name)
+            }
+        }),
     })
 }
 
@@ -576,35 +1046,23 @@ fn tracks(
     variant: Option<usize>,
     audio: Option<usize>,
 ) -> Result<Tracks, Fault> {
-    if variant.is_none() && audio.is_none() {
-        return Ok(Tracks::default());
-    }
     let probe: Box<Probe> = match handle.stage(id)? {
         Some(Stage::Asking(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))) => {
             probe
         }
+        _ if variant.is_none() && audio.is_none() => return Ok(Tracks::default()),
         _ => return Err(Fault::invalid_params(format!("{id}没有在等选画质"))),
     };
-    let master = probe.master.as_ref();
-    let missing = |what: &str, index: usize| {
-        Fault::invalid_params(format!("可选项中没有第 {index} 个{what}"))
-    };
-    Ok(Tracks {
-        variant: match variant {
-            None => VariantChoice::Best,
-            Some(index) => master
-                .and_then(|master| master.variants.get(index))
-                .ok_or_else(|| missing("变体", index))?
-                .choice(),
-        },
-        audio: match audio {
-            None => AudioChoice::Default,
-            Some(index) => master
-                .and_then(|master| master.audio.get(index))
-                .ok_or_else(|| missing("音轨", index))?
-                .choice(),
-        },
-    })
+    solen_app::track_preference(&probe, variant, audio).map_err(Fault::invalid_params)
+}
+
+/// 当前有效界面语言（用于诊断与网络检测结果本地化）。
+fn effective_language(handle: &Handle) -> solen_app::Language {
+    handle
+        .settings()
+        .ok()
+        .and_then(|s| s.language)
+        .unwrap_or_else(solen_app::Language::system)
 }
 
 /// 要改的设置；有一项不对时都不改。
@@ -616,13 +1074,25 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         folder,
         proxy,
         theme,
+        language,
         seeding,
         upload_limit,
         torrent_proxy,
+        torrent_port,
+        dht_bootstrap_nodes,
         check_updates,
         web_preference,
+        max_height,
         confirm_before_start,
         web_pages,
+        max_concurrent,
+        download_limit,
+        categorize,
+        categories,
+        on_duplicate,
+        checksum,
+        clipboard_monitor,
+        browser,
     } = patch;
     let proxy = match proxy.as_deref() {
         None => None,
@@ -633,6 +1103,16 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
     let torrent_proxy = match torrent_proxy {
         None => None,
         Some(address) => Some(address.as_deref().map(url).transpose()?),
+    };
+    let language = match language.as_deref() {
+        None => None,
+        Some("system") => Some(Setting::Language(None)),
+        Some(tag) => Some(Setting::Language(Some(
+            solen_app::Language::from_tag(tag).ok_or_else(|| {
+                Fault::invalid_params("language must be system, zh-Hans, zh-Hant or en")
+                    .with_parameters(json!({"field":"language"}))
+            })?,
+        ))),
     };
     let theme = theme.map(|theme| match theme {
         call::Theme::Eclipse => Theme::Eclipse,
@@ -652,17 +1132,78 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         call::Preference::Compatible => Preference::Compatible,
         call::Preference::Quality => Preference::Quality,
     });
+    let categories = match categories {
+        None => None,
+        Some(patch_map) => {
+            let mut rules = handle.settings()?.categories;
+            for (key, item) in patch_map {
+                let cat = solen_app::Category::parse(&key).ok_or_else(|| {
+                    Fault::invalid_params(format!("unknown category: {key}"))
+                        .with_parameters(json!({"field":"categories"}))
+                })?;
+                let mut current = rules.get(cat).clone();
+                if let Some(exts) = item.extensions {
+                    current.extensions = exts;
+                }
+                if let Some(folder) = item.folder {
+                    current.folder = folder;
+                }
+                rules.set(cat, current);
+            }
+            Some(rules)
+        }
+    };
+    let on_duplicate = on_duplicate.map(|policy| match policy {
+        call::DuplicatePolicy::AutoNumber => solen_app::DuplicatePolicy::AutoNumber,
+        call::DuplicatePolicy::Ask => solen_app::DuplicatePolicy::Ask,
+    });
+    let checksum = checksum.map(|mode| match mode {
+        call::ChecksumMode::Sha256 => solen_app::ChecksumMode::Sha256,
+        call::ChecksumMode::Sha256AndMd5 => solen_app::ChecksumMode::Sha256AndMd5,
+        call::ChecksumMode::Off => solen_app::ChecksumMode::Off,
+    });
+    let browser = match browser {
+        None => None,
+        Some(patch) => {
+            let mut current = handle.settings()?.browser;
+            if let Some(auto_takeover) = patch.auto_takeover {
+                current.auto_takeover = auto_takeover;
+            }
+            if let Some(min_size_bytes) = patch.min_size_bytes {
+                current.min_size_bytes = min_size_bytes;
+            }
+            if let Some(extensions) = patch.extensions {
+                current.extensions = extensions;
+            }
+            if let Some(excluded_sites) = patch.excluded_sites {
+                current.excluded_sites = excluded_sites;
+            }
+            Some(current)
+        }
+    };
     let changes = [
         folder.map(Setting::Folder),
         proxy.map(Setting::Proxy),
         theme.map(Setting::Theme),
+        language,
         seeding.map(Setting::Seeding),
         upload_limit.map(Setting::UploadLimit),
         torrent_proxy.map(Setting::TorrentProxy),
+        torrent_port.map(Setting::TorrentPort),
+        dht_bootstrap_nodes.map(Setting::DhtBootstrapNodes),
         check_updates.map(Setting::CheckUpdates),
         preference.map(Setting::WebPreference),
+        max_height.map(Setting::MaxHeight),
         confirm_before_start.map(Setting::ConfirmBeforeStart),
         web_pages.map(Setting::WebPages),
+        max_concurrent.map(Setting::MaxConcurrent),
+        download_limit.map(Setting::DownloadLimit),
+        categorize.map(Setting::Categorize),
+        categories.map(Setting::Categories),
+        on_duplicate.map(Setting::OnDuplicate),
+        checksum.map(Setting::Checksum),
+        clipboard_monitor.map(Setting::ClipboardMonitor),
+        browser.map(Setting::Browser),
     ];
     Ok(handle.configure(changes.into_iter().flatten().collect())?)
 }

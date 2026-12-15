@@ -49,6 +49,7 @@ pub fn record(id: &'static str, lines: impl IntoIterator<Item = Line>) -> Div {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .truncate()
                         .text_color(if line.warn {
                             theme::warn()
                         } else {

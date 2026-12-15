@@ -2,6 +2,7 @@
 //! 的一切 GPUI 内容，所以同时最多一个在屏幕上：选中的任务停在网页上、用户没收起、没有别的盖着舞台时
 //! 的那一个。
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Styled as _, div,
     point, px,
@@ -84,8 +85,11 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Div {
         let (id, since) = (row.task.id, row.since);
+        let parent_batch = self.active_parent_batch(id, cx);
         let (left, down, bottom) = if layout.single {
             (layout.left, SINGLE_DOWN, WEB_RIGHT)
+        } else if parent_batch.is_some() {
+            (layout.left - WEB_OUT, 28., WEB_BOTTOM)
         } else {
             (layout.left - WEB_OUT, 0., WEB_BOTTOM)
         };
@@ -95,6 +99,7 @@ impl Shell {
             steps,
             usable,
             login,
+            can_continue_login,
         } = heading;
         let answer = |answer: Answer| {
             cx.listener(move |this, _, _, cx| {
@@ -104,12 +109,25 @@ impl Shell {
                 });
             })
         };
-        // 登录用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录
+        // 登录或换源取址用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录/返回
         let leave = if login {
-            Button::new("skip-login", "不登录", Kind::Text).on_click(answer(Answer::SkipLogin))
+            Button::new(
+                "skip-login",
+                if can_continue_login {
+                    tr!("不登录", "不登入", "Skip sign-in")
+                } else {
+                    tr!("返回", "返回", "Back")
+                },
+                Kind::Text,
+            )
+            .on_click(answer(Answer::SkipLogin))
         } else {
-            Button::new("discard", "放弃任务", Kind::Text)
-                .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
+            Button::new(
+                "discard",
+                tr!("放弃任务", "放棄任務", "Discard"),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
         };
         let disc = stage::disc(
             point(px(left + DISC_LEFT), px(DISC_TOP + down)),
@@ -151,22 +169,33 @@ impl Shell {
             )
             .child(leave)
             .child(
-                Button::new("fold-page", "收起网页", Kind::Secondary).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.folded = Some((id, tab_id, since));
-                        cx.notify();
-                    },
-                )),
+                Button::new(
+                    "fold-page",
+                    tr!("收起网页", "收起網頁", "Hide page"),
+                    Kind::Secondary,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.folded = Some((id, tab_id, since));
+                    cx.notify();
+                })),
             )
             .children(usable.map(|usable| {
-                Button::new("streams-found", "选择视频流", Kind::Primary)
-                    .detail(format!("{usable} 条"))
-                    .disabled(usable == 0)
-                    .on_click(answer(Answer::Found))
+                Button::new(
+                    "streams-found",
+                    tr!("选择视频流", "選擇影音串流", "Choose stream"),
+                    Kind::Primary,
+                )
+                .detail(tr_format!("{usable} 条", "{usable} 條", "{usable}"))
+                .disabled(usable == 0)
+                .on_click(answer(Answer::Found))
             }))
-            .children(login.then(|| {
-                Button::new("logged-in", "已登录，继续", Kind::Primary)
-                    .on_click(answer(Answer::LoggedIn))
+            .children((login && can_continue_login).then(|| {
+                Button::new(
+                    "logged-in",
+                    tr!("已登录，继续", "已登入，繼續", "Signed in, continue"),
+                    Kind::Primary,
+                )
+                .on_click(answer(Answer::LoggedIn))
             }));
         // 原生网页盖住下边的圆角，下边不留圆角
         let web = div()
@@ -219,6 +248,10 @@ impl Shell {
                     .single
                     .then(|| self.back_to_list(id, layout.left, cx)),
             )
+            .when(!layout.single && parent_batch.is_some(), |el| {
+                let (bid, btitle) = parent_batch.expect("上方已判断非空");
+                el.child(self.back_to_batch_button(bid, btitle, left, 56., cx))
+            })
             .child(disc)
             .child(heading)
             .child(web)
@@ -252,8 +285,21 @@ impl Shell {
     /// 网页要做而没放行的事。
     fn blocked_bar(&self, id: TaskId, blocked: &Blocked, cx: &Context<Self>) -> Div {
         let (what, url, label) = match blocked {
-            Blocked::Popup(url) => ("已拦截新窗口", url, "在此打开"),
-            Blocked::Download(url) => ("已拦截下载", url, "新建任务"),
+            Blocked::Popup(url) => (
+                tr!("已拦截新窗口", "已攔截新視窗", "Pop-up blocked"),
+                url,
+                tr!("在此打开", "在此開啟", "Open here"),
+            ),
+            Blocked::Download(url) => (
+                tr!("已拦截下载", "已攔截下載", "Download blocked"),
+                url,
+                tr!("新建任务", "新建任務", "New task"),
+            ),
+            Blocked::Magnet(url) => (
+                tr!("已拦截磁力链接", "已攔截磁力連結", "Magnet link blocked"),
+                url,
+                tr!("新建磁力任务", "新建磁力任務", "New magnet task"),
+            ),
         };
         let blocked = blocked.clone();
         bar()
@@ -272,7 +318,7 @@ impl Shell {
                         this.pages.update(cx, |pages, cx| {
                             pages.act(id, |tab, cx| tab.take_blocked(cx), cx)
                         });
-                        if let Blocked::Download(url) = &blocked {
+                        if let Blocked::Download(url) | Blocked::Magnet(url) = &blocked {
                             this.submit(url.to_string(), window, cx);
                         }
                     })),

@@ -2,13 +2,21 @@
 //! solen-torrent（BT）之上，不依赖界面框架。
 
 mod actions;
+pub mod batch;
+mod batch_store;
+pub mod browser;
+mod category;
+mod checksum;
 mod crash;
 pub mod curl;
 mod data_dir;
 mod diagnosis;
+mod diagnostics;
 mod error;
 mod failure;
+mod file;
 pub mod intake;
+mod language;
 mod legacy;
 mod naming;
 mod netcheck;
@@ -17,6 +25,7 @@ mod plugins;
 mod preference;
 mod proxy_probe;
 mod public_trackers;
+pub mod redact;
 mod service;
 mod settings;
 mod socks;
@@ -28,39 +37,68 @@ mod update;
 pub mod web;
 
 pub use actions::{Action, Plan, Situation, plan};
+pub use batch::{
+    Batch, BatchAttention, BatchDraft, BatchDuplicate, BatchEntryInput, BatchId, BatchItem,
+    BatchItemId, BatchItemOverride, BatchMediaKind, BatchParsedInput, BatchPhase, BatchPreferences,
+    BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, EffectiveTrack,
+    MergedBasis, RawContentId, SuspectedBasis, apply_naming_template, magnet_info_hash,
+    preview_first_file_name, strong_origin_etag,
+};
+pub use browser::{
+    BrowserConnection, BrowserKind, BrowserRegistration, BrowserSettings, BrowserStatus,
+    BrowserSubmission, CHROMIUM_EXTENSION_ID, DEFAULT_MIN_SIZE_BYTES, FIREFOX_EXTENSION_ID,
+    MIN_EXTENSION_VERSION, NATIVE_HOST_NAME, RegistrationIssue, normalize_excluded_sites,
+    normalize_extensions, parse_browser_extensions, parse_site_host,
+};
+pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
+pub use checksum::{
+    ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
+    parse_expected as parse_expected_checksum, sha256_hex,
+};
 pub use crash::{set_crash_dir, write_crash_log};
-pub use data_dir::DataDir;
+pub use data_dir::{DataDir, clear_relaunch_retry, take_relaunch_retry, write_relaunch_retry};
 pub use diagnosis::{Check, CheckItem, CheckLevel};
-pub use error::Error;
-pub use failure::{Failure, FailureKind, maybe_a_page};
+pub use diagnostics::{
+    BUILD_COMMIT, DiagnosticsContext, DiagnosticsReport, RendererSummary,
+    default_diagnostics_filename, is_excluded_path,
+};
+pub use error::{BatchError, Error, IoAction, RepositoryError, TimeoutAction};
+pub use failure::{Failure, FailureKind, is_expired_download, maybe_a_page};
 pub use intake::{Intake, Rejected};
+pub use language::{Language, ReportText};
 pub use naming::{file_name, task_title, title_of};
-pub use netcheck::{NetCheck, NetItem, NetworkReport};
+pub use netcheck::{NetCheck, NetItem, NetworkReport, default_dht_bootstrap_nodes, fuzz_bencode};
 pub use page::{
     MIN_AUTO_ADOPT_FILE_BYTES, Page, PageEvent, PageHost, PagePace, PageSession, StreamMedia,
     Verdict,
 };
 pub use plugins::{
-    Accept, Available, DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginInfo,
-    PluginOffer, PluginRepo, PluginSource, PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch,
-    SettingValue, SiteChoice, parse_github_repository,
+    Accept, AccountMismatchNotice, AccountOffer, Available, BrowseEntryItem, BrowseOutcome,
+    DEFAULT_REPOSITORY, Inspection, InstallFrom, OfferState, PluginAccountInfo, PluginAccountState,
+    PluginFlowPhase, PluginFlowSnapshot, PluginInfo, PluginOffer, PluginRepo, PluginSource,
+    PluginState, PluginUrlMatch, RepoIndex, RepoPluginMatch, SettingValue, SiteChoice,
+    parse_github_repository,
 };
-pub use preference::StoredPreference;
+pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use service::{
-    Answer, CloudPhase, CloudProgress, Downloaded, Event, Events, GitHub, Handle, Offer,
-    PikPakLogin, PluginConfig, Recognized, Resolved, Service, Setting, Snapshot, Stage, Step,
-    StreamOption, UpdateDownload, WebProgress,
+    Answer, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events,
+    GitHub, Handle, MismatchItem, Offer, PikPakLogin, PluginConfig, Recognized, ReplaceInput,
+    ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, SubmitOutcome,
+    UnconfirmedSource, UpdateDownload, WebProgress,
 };
-pub use settings::{Seeding, Settings, Theme};
+pub use settings::{
+    DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
+    parse_dht_bootstrap_text,
+};
 /// PikPak 的接口（登录、进度阶段、接口地址等界面要用的类型）。
 pub use solen_cloud::pikpak;
 pub use solen_plugin as plugin;
 pub use store::Store;
 pub use task::{
-    Ask, CloudFile, CloudProvider, CloudSpec, Expected, FileSpec, Finished, HlsSpec, Kind,
-    OutputKind, OutputSpec, PageAsk, PendingSpec, Status, Task, TaskId, TaskSpec, TorrentSpec,
-    WebSpec,
+    AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
+    Expected, FileSpec, Finished, HlsSpec, Kind, OutputKind, OutputSpec, PageAsk, PendingSpec,
+    Status, Task, TaskId, TaskSpec, TorrentSpec, WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

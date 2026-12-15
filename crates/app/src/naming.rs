@@ -19,16 +19,23 @@ pub fn path_key(path: &str) -> String {
         .into_owned()
 }
 
-/// 地址路径里不足以当名字、要取上一级目录名的末段（不分大小写，已去掉 `.m3u8`）。
-const GENERIC: [&str; 5] = ["index", "master", "playlist", "prog_index", "main"];
+/// 地址路径里不足以当名字、要取上一级目录名的末段（不分大小写，已去掉 `.m3u8` / `.mpd`）。
+const GENERIC: [&str; 6] = [
+    "index",
+    "master",
+    "playlist",
+    "prog_index",
+    "main",
+    "manifest",
+];
 
 /// 主名最多多少字节：常见文件系统的文件名上限是 255 字节，给编号（` 99999`）与最长的后缀（文件任务的任务目录
 /// `.<扩展名，至多 16 字节>.hsdl`，22 字节）留出余量。
 const STEM_LIMIT: usize = 200;
 
-/// 列表与文件名用的标题：地址路径的最后一段（百分号解码、去掉 `.m3u8`）；是 index、master 之类的通用名时取上一级
-/// 目录名；整理成文件主名（不能出现在文件名里的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，截到 200 字节），
-/// 什么都不剩时用主机名。
+/// 列表与文件名用的标题：地址路径的最后一段（百分号解码、去掉 `.m3u8` / `.mpd`）；是 index、master、manifest 之
+/// 类的通用名时取上一级目录名；整理成文件主名（不能出现在文件名里的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，
+/// 截到 200 字节），什么都不剩时用主机名。
 pub fn title_of(url: &Url) -> String {
     let segments: Vec<String> = url
         .path_segments()
@@ -41,17 +48,21 @@ pub fn title_of(url: &Url) -> String {
         .unwrap_or_default();
     let stem = |s: &str| {
         let lower = s.to_ascii_lowercase();
-        match lower.strip_suffix(".m3u8") {
-            Some(_) => s[..s.len() - ".m3u8".len()].to_owned(),
-            None => s.to_owned(),
+        for suffix in [".m3u8", ".mpd"] {
+            if lower.ends_with(suffix) {
+                return s[..s.len() - suffix.len()].to_owned();
+            }
         }
+        s.to_owned()
     };
     let last = segments.last().map(|s| stem(s)).unwrap_or_default();
-    let name = if GENERIC.contains(&last.to_ascii_lowercase().as_str()) && segments.len() >= 2 {
-        segments[segments.len() - 2].clone()
-    } else {
-        last
-    };
+    let generic_base = last.split_once('(').map_or(last.as_str(), |(head, _)| head);
+    let name =
+        if GENERIC.contains(&generic_base.to_ascii_lowercase().as_str()) && segments.len() >= 2 {
+            segments[segments.len() - 2].clone()
+        } else {
+            last
+        };
     let clean = clean_title(&name);
     if clean.is_empty() {
         url.host_str().unwrap_or("视频").to_owned()
@@ -69,8 +80,35 @@ pub fn task_title(url: &Url, title: Option<&str>) -> String {
         .unwrap_or_else(|| title_of(url))
 }
 
-/// 把 `text` 整理成能当文件主名的标题：文件名里不能出现的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，超过 200
-/// 字节时在字符边界截断（给编号与后缀留出文件名上限 255 字节的余量）。可能为空。
+/// 判断主名（或带扩展名时首个 `.` 之前的主名段）是否大小写不敏感命中 Windows 保留设备名。
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(|c: char| c.is_whitespace());
+    if base.is_empty() {
+        return false;
+    }
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    if base.len() == 4
+        && let Some(digit) = base.as_bytes().get(3)
+        && matches!(digit, b'1'..=b'9')
+        && (base[..3].eq_ignore_ascii_case("COM") || base[..3].eq_ignore_ascii_case("LPT"))
+    {
+        return true;
+    }
+    false
+}
+
+/// 把 `text` 整理成能当文件主名的标题：文件名里不能出现的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，对命中
+/// Windows 保留设备名的主名加 `_` 前缀转义，超过 200 字节时在字符边界截断（给编号与后缀留出文件名上限 255 字节的余量）。可能为空。
 pub(crate) fn clean_title(text: &str) -> String {
     let clean: String = text
         .chars()
@@ -83,9 +121,16 @@ pub(crate) fn clean_title(text: &str) -> String {
         })
         .collect();
     let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    truncate(trimmed, STEM_LIMIT)
-        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
-        .to_owned()
+    let capped =
+        truncate(trimmed, STEM_LIMIT).trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+    if is_windows_reserved_device_name(capped) {
+        let escaped = format!("_{capped}");
+        truncate(&escaped, STEM_LIMIT)
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+            .to_owned()
+    } else {
+        capped.to_owned()
+    }
 }
 
 /// `text` 的前缀，不超过 `limit` 字节、落在字符边界上。
@@ -121,7 +166,7 @@ pub fn file_name(url: &Url, given: Option<&str>) -> String {
 
 /// 把 `name` 整理成能用的文件名：主名照 [`clean_title`]，扩展名里不能出现在文件名里的字符换成 `_`。主名什么都不剩
 /// 时为空。
-fn clean_file_name(name: &str) -> String {
+pub(crate) fn clean_file_name(name: &str) -> String {
     let (stem, extension) = split_extension(name.trim());
     let stem = clean_title(stem);
     match extension {
@@ -259,6 +304,29 @@ pub fn file_work_dir(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// 检查 `folder` 中 `names` 的任意一项是否已被 `taken` 集合或磁盘上已存在的文件/目录占用。
+pub(crate) fn any_occupied(
+    folder: &Path,
+    names: &[String],
+    taken: &HashSet<String>,
+) -> Result<bool, Error> {
+    for name in names {
+        let path = folder.join(name);
+        if taken.contains(&path_key(&path.to_string_lossy())) {
+            return Ok(true);
+        }
+        let exists = path.try_exists().map_err(|cause| Error::Io {
+            action: crate::IoAction::Check,
+            path: path.clone(),
+            cause,
+        })?;
+        if exists {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `folder` 里不被占用的主名：`stem`，被占用时依次加 ` 2`、` 3`……；`names` 给出一个主名占用的各个文件名，其中任一个
 /// 在磁盘上已存在、或键（[`path_key`]）在 `taken` 里即算占用。
 fn free_stem(
@@ -267,26 +335,9 @@ fn free_stem(
     taken: &HashSet<String>,
     names: impl Fn(&str) -> Vec<String>,
 ) -> Result<String, Error> {
-    let occupied = |stem: &str| -> Result<bool, Error> {
-        for name in names(stem) {
-            let path = folder.join(name);
-            if taken.contains(&path_key(&path.to_string_lossy())) {
-                return Ok(true);
-            }
-            let exists = path.try_exists().map_err(|cause| Error::Io {
-                action: "检查",
-                path: path.clone(),
-                cause,
-            })?;
-            if exists {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
     let mut chosen = stem.to_owned();
     let mut number = 1;
-    while occupied(&chosen)? {
+    while any_occupied(folder, &names(&chosen), taken)? {
         number += 1;
         chosen = format!("{stem} {number}");
     }
@@ -294,21 +345,30 @@ fn free_stem(
 }
 
 /// 在 `folder` 里给标题 `title` 选主名并拼出输出，返回主名与输出：主名为 `title`，被占用时依次加 ` 2`、` 3`……。
-/// 主名下的 MP4、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储里已有
-/// 任务的输出与任务目录）里，都算占用；这样新任务不会与已有任务共用任务目录，即使那个任务还没在磁盘上留下任何东西。
+/// 主名下的 MP4 / M4A、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储
+/// 里已有任务的输出与任务目录）里，都算占用；这样新任务不会与已有任务共用任务目录，即使那个任务还没在磁盘上留下任何东西。
+/// `audio_only` 为真时只输出无损提取的 `.m4a` 文件（`OutputKind` 须为 `OutputKind::Mp4`）。
 pub fn output_for(
     folder: &Path,
     title: &str,
     kind: OutputKind,
+    audio_only: bool,
     taken: &HashSet<String>,
 ) -> Result<(String, OutputSpec), Error> {
     let stem = free_stem(folder, title, taken, |stem| {
         vec![
             format!("{stem}.mp4"),
+            format!("{stem}.m4a"),
             stem.to_owned(),
             format!("{stem}.hsdl"),
         ]
     })?;
+    if audio_only {
+        return Ok((
+            stem.clone(),
+            OutputSpec::Mp4(folder.join(format!("{stem}.m4a"))),
+        ));
+    }
     let mp4 = folder.join(format!("{stem}.mp4"));
     let hls = folder.join(&stem);
     let output = match kind {
@@ -470,6 +530,11 @@ mod tests {
         assert_eq!(title("https://a.example/v/keynote.m3u8?t=1"), "keynote");
         assert_eq!(title("https://a.example/v/Keynote.M3U8"), "Keynote");
         assert_eq!(title("https://a.example/coast/ep3/master.m3u8"), "ep3");
+        assert_eq!(title("https://a.example/coast/ep3/manifest.mpd"), "ep3");
+        assert_eq!(
+            title("https://a.example/video.ism/manifest(format=mpd-time-csf)"),
+            "video.ism"
+        );
         assert_eq!(title("https://a.example/a:b.m3u8"), "a_b");
         assert_eq!(title("https://a.example/影片/index.m3u8"), "影片");
         assert_eq!(title("https://a.example/%E5%BD%B1%E7%89%87.m3u8"), "影片");
@@ -670,13 +735,17 @@ mod tests {
         std::fs::create_dir_all(dir.join("talk 2.hsdl")).unwrap();
         let none = HashSet::new();
         assert_eq!(
-            output_for(&dir, "talk", OutputKind::Mp4, &none).unwrap(),
+            output_for(&dir, "talk", OutputKind::Mp4, false, &none).unwrap(),
             ("talk".to_owned(), OutputSpec::Mp4(dir.join("talk.mp4")))
+        );
+        assert_eq!(
+            output_for(&dir, "talk", OutputKind::Mp4, true, &none).unwrap(),
+            ("talk".to_owned(), OutputSpec::Mp4(dir.join("talk.m4a")))
         );
         // 存储里的路径与这次的只差大小写，也算占用（Unicode 写法见 path_keys_ignore_case_and_unicode_forms）
         let taken = HashSet::from([path_key(&dir.join("TALK.hsdl").to_string_lossy())]);
         assert_eq!(
-            output_for(&dir, "talk", OutputKind::Both, &taken).unwrap(),
+            output_for(&dir, "talk", OutputKind::Both, false, &taken).unwrap(),
             (
                 "talk 3".to_owned(),
                 OutputSpec::Both {
@@ -687,9 +756,19 @@ mod tests {
         );
         std::fs::write(dir.join("talk.mp4"), b"").unwrap();
         assert_eq!(
-            output_for(&dir, "talk", OutputKind::Hls, &none).unwrap(),
+            output_for(&dir, "talk", OutputKind::Hls, false, &none).unwrap(),
             ("talk 3".to_owned(), OutputSpec::Hls(dir.join("talk 3")))
         );
+        assert_eq!(title("https://a.example/movie/manifest.mpd"), "movie");
+        assert_eq!(title("https://a.example/clip.MPD"), "clip");
+        // Windows 保留设备名大小写不敏感加下划线前缀转义，非保留前缀如 console / COM10 不受影响
+        assert_eq!(clean_title("CON"), "_CON");
+        assert_eq!(clean_title("nul"), "_nul");
+        assert_eq!(clean_title("com1"), "_com1");
+        assert_eq!(clean_title("LPT9"), "_LPT9");
+        assert_eq!(clean_title("aux.mp4"), "_aux.mp4");
+        assert_eq!(clean_title("console"), "console");
+        assert_eq!(clean_title("COM10"), "COM10");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

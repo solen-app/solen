@@ -47,14 +47,15 @@ impl Shared {
             )
             .await?;
         // 网页已关掉：让出名额，之后的解析不占它
-        self.leave_page(flow, step)?;
-        let headers = merge_cookies(&task.spec.headers, &cookies);
         let id = flow.id;
+        self.leave_page(flow, step)?;
+        let effective = self.effective_headers(id, &task.spec.headers);
+        let headers = merge_cookies(&effective, &cookies);
         let mut store = lock(&self.store);
         self.live(flow)?;
         let task = self
             .write_in(&mut store, |tx| {
-                store::set_headers(tx, id, &headers)?;
+                self.persist_headers_respecting_ephemeral(tx, id, headers.clone())?;
                 store::get(tx, id)?.ok_or(Error::NotFound(id))
             })
             .map_err(|error| Stop::of(&error))?;
@@ -93,14 +94,24 @@ impl Shared {
                 None => self.host_away(flow, order, since, false)?,
             }
         };
+        let mut pages_changed = self.pages.subscribe();
         let (answers, mut answered) = mpsc::unbounded_channel();
         let asked = Asked::login(answers);
         if settled {
-            self.offer_login(flow, asked)?;
+            self.offer_login(flow, order, asked)?;
         } else {
-            self.ask_in_page(flow, asked)?;
+            self.ask_in_page(flow, order, asked)?;
         }
         loop {
+            pages_changed.borrow_and_update();
+            if self.pages.should_yield(order) {
+                if let Ok(cookies) = within_cookie_timeout(session.page.cookies(url)).await
+                    && !cookies.is_empty()
+                {
+                    self.stash_yielded_page_cookies(flow, &cookies);
+                }
+                return Err(Stop::Lapsed);
+            }
             tokio::select! {
                 event = session.events.recv() => match event {
                     Some(PageEvent::Unbuilt(reason)) => {
@@ -118,6 +129,7 @@ impl Shared {
                         PageEvent::Verdict(_)
                         | PageEvent::Challenge(_)
                         | PageEvent::Stream(_)
+                        | PageEvent::Download(_)
                         | PageEvent::Title(_)
                         | PageEvent::Navigated
                         | PageEvent::Failed(_),
@@ -135,12 +147,13 @@ impl Shared {
                     // 发送端在记着的可选项里：可选项只随这一轮结束、被顶掉或被取消去掉
                     None => return Err(Stop::Cancelled),
                 },
+                Ok(()) = pages_changed.changed() => {}
             }
         }
         if settled {
-            self.login_answered(flow, then)?;
+            self.login_answered(flow, order, then)?;
         } else {
-            self.answered_in_page(flow, then)?;
+            self.answered_in_page(flow, order, then)?;
         }
         let cookies = within_cookie_timeout(session.page.cookies(url)).await;
         drop(session);
@@ -153,20 +166,22 @@ impl Shared {
     }
 
     /// 定下的任务的登录用的网页开着了：记下可选项 `asked`，发 [`Event::Stage`]；任务的状态不动。
-    fn offer_login(&self, flow: &Flow, asked: Asked) -> Result<(), Stop> {
+    fn offer_login(&self, flow: &Flow, order: u64, asked: Asked) -> Result<(), Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
         if let Some(running) = lock(&self.running).get_mut(&flow.id) {
             running.step = None;
         }
         self.offer_in(flow, asked);
+        self.pages.set_waiting(order, true);
         Ok(())
     }
 
     /// 定下的任务的用户说登录好了：去掉可选项，步骤记为 `step`，发 [`Event::Stage`]。
-    fn login_answered(&self, flow: &Flow, step: Step) -> Result<(), Stop> {
+    fn login_answered(&self, flow: &Flow, order: u64, step: Step) -> Result<(), Stop> {
         let _store = lock(&self.store);
         self.live(flow)?;
+        self.pages.set_waiting(order, false);
         lock(&self.offers).remove(&flow.id);
         self.step_in(flow, step);
         Ok(())
@@ -182,12 +197,22 @@ impl Shared {
         let applied = self.apply_unsaved(&tx)?;
         let task = self.stopped(&tx, id)?;
         let failure = match (&task.spec.kind, &task.status) {
-            (Kind::Web(_), Status::Failed(failure)) if failure.kind == FailureKind::WebLogin => {
+            (Kind::Web(_), Status::Failed(failure))
+                if matches!(
+                    failure.kind,
+                    FailureKind::WebLogin | FailureKind::WebCookiesDenied
+                ) =>
+            {
+                failure.clone()
+            }
+            (Kind::Pending(_), Status::Failed(failure))
+                if failure.kind == FailureKind::WebCookiesDenied =>
+            {
                 failure.clone()
             }
             _ => {
                 return Err(Error::InvalidInput(format!(
-                    "{id}不是因网站要求登录而失败的网页视频任务"
+                    "{id}不是因网站要求登录或浏览器登录信息被拒而失败的网页视频任务"
                 )));
             }
         };
@@ -245,11 +270,15 @@ impl Shared {
         self.events.send(Event::Stage { id, stage: None });
         let failed = match ended {
             Ok(cookies) => {
-                let headers = merge_cookies(&task.spec.headers, &cookies);
-                let saved = self.write_in(&mut store, |tx| store::set_headers(tx, id, &headers));
+                let effective = self.effective_headers(id, &task.spec.headers);
+                let headers = merge_cookies(&effective, &cookies);
+                let saved = self.write_in(&mut store, |tx| {
+                    self.persist_headers_respecting_ephemeral(tx, id, headers.clone())
+                        .map(drop)
+                });
                 // 继续要任务不在运行表里：先撤掉这一轮的登记，同一把锁内接着继续
                 drop(flow);
-                match saved.and_then(|()| self.resume_in(&mut store, id, Run::Resume)) {
+                match saved.and_then(|()| self.resume_in(&mut store, id, Run::Resume, false)) {
                     Ok(_) | Err(Error::Closed | Error::Discarding(_)) => None,
                     // 开始了而状态没写进存储：这次运行已登记，由它停下时收尾
                     Err(_) if lock(&self.running).contains_key(&id) => None,

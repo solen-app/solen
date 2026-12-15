@@ -16,17 +16,25 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
     let fraction = amount.as_ref().and_then(FileAmount::fraction);
     let speed = row.rate.bytes_per_second(around.now);
     let (state, big, line) = match (&amount, writing) {
-        (_, true) => ("写入文件", Big::percent(1.), "不联网".to_owned()),
-        (None, false) => ("下载中", Big::none(), "连接服务器".to_owned()),
+        (_, true) => (
+            tr!("写入文件", "寫入檔案", "Saving file"),
+            Big::percent(1.),
+            tr!("不联网", "不聯網", "Offline").to_owned(),
+        ),
+        (None, false) => (
+            tr!("下载中", "下載中", "Downloading"),
+            Big::none(),
+            tr!("连接服务器", "連接伺服器", "Connecting").to_owned(),
+        ),
         (Some(amount), false) => {
             let resume = if row.resumable() {
                 ""
             } else {
-                " · 不支持续传"
+                tr!(" · 不支持续传", " · 不支援續傳", " · Cannot resume")
             };
             match amount.total {
                 Some(total) => (
-                    "下载中",
+                    tr!("下载中", "下載中", "Downloading"),
                     Big::percent(fraction.unwrap_or(0.)),
                     format!(
                         "{} / {}{resume}",
@@ -35,9 +43,13 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                     ),
                 ),
                 None => (
-                    "下载中",
+                    tr!("下载中", "下載中", "Downloading"),
                     Big::bytes(amount.bytes),
-                    format!("服务器未提供大小{resume}"),
+                    tr_format!(
+                        "服务器未提供大小{resume}",
+                        "伺服器未提供大小{resume}",
+                        "Size unavailable{resume}"
+                    ),
                 ),
             }
         }
@@ -50,8 +62,11 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 around.now,
                 amount.total.map(|total| total.saturating_sub(amount.bytes)),
             ),
-            Stat::new("连接", progress.connections.to_string())
-                .unit(format!("/ {}", progress.limit)),
+            Stat::new(
+                tr!("连接", "連接", "Connections"),
+                progress.connections.to_string(),
+            )
+            .unit(format!("/ {}", progress.limit)),
             stats::saved_to(row, around),
         ],
         _ => vec![stats::saved_to(row, around)],
@@ -71,7 +86,13 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             },
             steps::running(
                 row,
-                steps::sequence(&["下载", "写入文件"], usize::from(writing)),
+                steps::sequence(
+                    &[
+                        tr!("下载", "下載", "Download"),
+                        tr!("写入文件", "寫入檔案", "Saving file"),
+                    ],
+                    usize::from(writing),
+                ),
             ),
         )
     }

@@ -4,9 +4,11 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use hs_m3u8_core::hls::Preference;
-use hs_m3u8_core::{OutputOptions, Target, Url};
+use hs_m3u8_core::{MergedFile, OutputOptions, Target, Url, remux::Container};
 
 use crate::Failure;
+use crate::browser::BrowserKind;
+use crate::checksum::Checksums;
 use crate::preference::StoredPreference;
 
 /// 输出要哪几种。
@@ -18,7 +20,10 @@ pub enum OutputKind {
 }
 
 /// 任务存储里的编号，新建时由 SQLite 分配。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct TaskId(pub i64);
 
 impl std::fmt::Display for TaskId {
@@ -35,13 +40,25 @@ pub(crate) struct Draft {
     pub headers: Vec<(String, String)>,
     /// 输出放在哪个目录，须是绝对路径
     pub folder: PathBuf,
+    /// 来源网页地址（网页找流、插件重定向等保留原网页）
+    pub source_page: Option<Url>,
+    /// 来源浏览器（从浏览器扩展交接的任务记录对应浏览器，如 Chrome / Edge / Firefox）
+    pub source_browser: Option<BrowserKind>,
+    /// 是否允许覆盖磁盘上已有的同名输出（用户在重名询问中选择覆盖时为 true）
+    pub overwrite: bool,
+    /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
+    pub auto_number: bool,
+    /// 用户在重名询问中指定的自定义文件名/主名
+    pub custom_name: Option<String>,
+    /// 网页视频任务定稿时固化绑定的插件账号 ID
+    pub plugin_account: Option<String>,
     pub kind: DraftKind,
 }
 
 /// 定下的是哪种任务，及这种任务特有的选择。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DraftKind {
-    /// HLS 的点播或直播
+    /// HLS / DASH 的点播或直播
     Hls {
         /// 视频所在网页的标题，任务的标题与主名照它取（见 [`crate::task_title`]）；None 时由地址得出
         title: Option<String>,
@@ -50,6 +67,8 @@ pub(crate) enum DraftKind {
         output: OutputKind,
         /// 来源是直播时录制；点播时不起作用
         live: bool,
+        /// 只要音频（原音轨无损提取为 `.m4a`）；不能与本地 HLS 输出同用
+        audio_only: bool,
     },
     /// 单个文件
     File {
@@ -99,6 +118,10 @@ pub struct TaskSpec {
     pub url: Url,
     /// 额外的请求头，原样存储（含凭据时同样明文，存储文件只有本人可读写）
     pub headers: Vec<(String, String)>,
+    /// 来源网页地址（从网页找流、插件解析或重定向而来时保留原网页）
+    pub source_page: Option<Url>,
+    /// 来源浏览器（从浏览器扩展交接的任务记录对应浏览器）
+    pub source_browser: Option<BrowserKind>,
     pub kind: Kind,
 }
 
@@ -119,15 +142,21 @@ pub enum Kind {
 pub struct PendingSpec {
     /// 保存目录（绝对路径）：建任务时给的；定下时没另选保存目录的任务存到这里
     pub folder: PathBuf,
+    /// 按设置「按类型分目录」自动归入子目录；用户显式指定特定保存目录时为 false
+    pub auto_categorize: bool,
+    /// 来源是磁力链接或本机 `.torrent` 文件时的信息哈希（40 位小写十六进制），供批量预览在任务尚未定稿前查重锁定
+    pub torrent_info_hash: Option<String>,
 }
 
-/// HLS 任务特有的内容。
+/// HLS / DASH 任务特有的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlsSpec {
     pub preference: StoredPreference,
     pub output: OutputSpec,
     /// 来源是直播时录制；点播时不起作用
     pub live: bool,
+    /// 只要音频（原音轨无损提取为 `.m4a`），续传时须给核心相同的值
+    pub audio_only: bool,
 }
 
 /// 文件任务特有的内容。
@@ -221,6 +250,8 @@ pub struct Expected {
     /// 支持范围请求：第一次下载据此带 If-Range 核对验证器（不支持的服务器一律回整个文件）
     pub accepts_ranges: bool,
     pub etag: Option<String>,
+    /// 颁发 `etag` 与响应头的实际落地 HTTP(S) 源（`scheme://host[:port]`，302 跨源跳转时区分于跳转前的入口 URL）；旧记录为 None
+    pub etag_origin: Option<String>,
     pub last_modified: Option<String>,
     pub content_type: Option<String>,
 }
@@ -298,6 +329,20 @@ impl TaskSpec {
             }
         }
     }
+
+    /// 可用系统浏览器打开的来源网页（仅 `http` / `https`）：优先 [`TaskSpec::source_page`]，网页视频任务未单独记时为 [`TaskSpec::url`]。
+    pub fn openable_source_page(&self) -> Option<&Url> {
+        let page = self.source_page.as_ref().or(match &self.kind {
+            Kind::Web(_) => Some(&self.url),
+            _ => None,
+        })?;
+        matches!(page.scheme(), "http" | "https").then_some(page)
+    }
+
+    /// 此任务是否是直播录制（不含点播）。
+    pub fn is_live(&self) -> bool {
+        self.hls().is_some_and(|hls| hls.live)
+    }
 }
 
 /// 输出：路径都是以文件名结尾的绝对路径。
@@ -312,10 +357,17 @@ impl OutputSpec {
     /// 核心的输出选项，任务目录取核心的默认位置（与输出同级的 `<主名>.hsdl`）。新建任务时由此定下任务目录，记在
     /// [`Task::work_dir`]，之后照它指定。
     pub fn options(&self) -> OutputOptions {
+        let file = |path| MergedFile {
+            path,
+            container: Container::Mp4,
+        };
         OutputOptions::new(match self.clone() {
-            OutputSpec::Mp4(path) => Target::Mp4(path),
+            OutputSpec::Mp4(path) => Target::File(file(path)),
             OutputSpec::Hls(path) => Target::Hls(path),
-            OutputSpec::Both { mp4, hls } => Target::Both { mp4, hls },
+            OutputSpec::Both { mp4, hls } => Target::Both {
+                file: file(mp4),
+                hls,
+            },
         })
     }
 }
@@ -333,7 +385,9 @@ pub enum Status {
     Waiting(Ask),
     /// 在下载或录制
     Running,
-    /// 用户暂停；任务目录保留，继续时续传（还没定下的从头准备）。应用异常退出时还在运行或准备中的，重开后也是这个状态
+    /// 排队中：已定下，等待同时下载名额
+    Queued,
+    /// 用户暂停；任务目录保留，继续时续传（还没定下的从头准备）。应用异常退出时还在运行、准备或排队中的，重开后也是这个状态
     Paused,
     /// 以错误结束；任务目录保留。还没定下的继续时从头准备
     Failed(Failure),
@@ -358,6 +412,10 @@ pub enum Ask {
     Page(PageAsk),
     /// 认这个网址的插件没装或坏了，等用户同意安装（见 [`crate::PluginOffer`]）
     Components,
+    /// 目标位置已有同名文件（设置「重名时 = 询问」），等用户选择另存为、覆盖或改名
+    Duplicate,
+    /// 插件返回 `account_required`，等待原生登录对应插件账号后核对恢复
+    AccountRequired,
 }
 
 /// 要用户在网页里做什么。
@@ -383,6 +441,8 @@ impl Ask {
             Ask::Page(PageAsk::Login) => "page-login",
             Ask::Page(PageAsk::Play) => "page-play",
             Ask::Components => "components",
+            Ask::Duplicate => "duplicate",
+            Ask::AccountRequired => "account-required",
         }
     }
 
@@ -397,13 +457,15 @@ impl Ask {
             "page-login" => Ask::Page(PageAsk::Login),
             "page-play" => Ask::Page(PageAsk::Play),
             "components" => Ask::Components,
+            "duplicate" => Ask::Duplicate,
+            "account-required" => Ask::AccountRequired,
             _ => return None,
         })
     }
 
     /// 全部取值：存储的测试逐个写入读回。
     #[cfg(test)]
-    pub(crate) const EVERY: [Ask; 8] = [
+    pub(crate) const EVERY: [Ask; 10] = [
         Ask::Quality,
         Ask::Files,
         Ask::Stream,
@@ -412,7 +474,86 @@ impl Ask {
         Ask::Page(PageAsk::Login),
         Ask::Page(PageAsk::Play),
         Ask::Components,
+        Ask::Duplicate,
+        Ask::AccountRequired,
     ];
+}
+
+/// 因 `account_required` 暂停的任务等待哪种插件账号授权。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum AccountWaitTarget {
+    /// 尚未登录任何账号，任意新登录的有效账号均可尝试恢复。
+    AnyAccount,
+    /// 已绑定特定账号（会话过期或已退出登录），仅当重新登录同一 `account_id` 时恢复。
+    Specific(String),
+    /// 列表中的账号均无目标资源访问权限（`forbidden`），需登录不在列表中的其他账号。
+    OtherAccount(Vec<String>),
+}
+
+impl AccountWaitTarget {
+    /// 判断新登录的 `account_id` 是否满足该等待目标。
+    pub fn matches(&self, account_id: &str) -> bool {
+        match self {
+            AccountWaitTarget::AnyAccount => true,
+            AccountWaitTarget::Specific(expected) => expected == account_id,
+            AccountWaitTarget::OtherAccount(rejected) => {
+                !rejected.iter().any(|item| item == account_id)
+            }
+        }
+    }
+}
+
+/// 宿主侧合成的账号等待兜底提示种类（按生效语言渲染简/繁/英文案，避免硬编码单语种穿透）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AccountWaitPrompt {
+    /// 匿名访问需要登录任意插件账号。
+    SignInRequired,
+    /// 当前已登录账号均无权访问（`Forbidden`），需要登录其他有权账号。
+    OtherAuthorizedAccountRequired,
+    /// 任务绑定的原账号已退出登录，需要重新登录该原账号。
+    BoundAccountLoggedOut,
+}
+
+impl AccountWaitPrompt {
+    pub const fn text(self, lang: crate::Language) -> &'static str {
+        match (self, lang) {
+            (Self::SignInRequired, crate::Language::Hans) => "此内容需要登录插件账号后才能访问",
+            (Self::SignInRequired, crate::Language::Hant) => "此內容需要登入外掛帳號後才能存取",
+            (Self::SignInRequired, crate::Language::English) => {
+                "Sign in to a plugin account to access this content."
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::Hans) => {
+                "当前已登录账号无权访问此内容，请登录其他有权访问的账号"
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::Hant) => {
+                "目前已登入帳號無權存取此內容，請登入其他有權存取的帳號"
+            }
+            (Self::OtherAuthorizedAccountRequired, crate::Language::English) => {
+                "Signed-in accounts cannot access this content. Sign in with another authorized account."
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::Hans) => {
+                "原绑定账号已退出登录，请重新登录该账号后继续"
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::Hant) => {
+                "原綁定帳號已登出，請重新登入該帳號後繼續"
+            }
+            (Self::BoundAccountLoggedOut, crate::Language::English) => {
+                "The bound account was signed out. Sign in to that account again to continue."
+            }
+        }
+    }
+}
+
+/// 因 `account_required` 暂停任务的跨重启持久化等待上下文。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountWait {
+    pub plugin: String,
+    pub reason: solen_plugin::AccountReason,
+    pub target: AccountWaitTarget,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<AccountWaitPrompt>,
 }
 
 /// 存储里的一个任务。
@@ -442,6 +583,26 @@ pub struct Task {
     pub finished_at: Option<i64>,
     /// 处于 [`Status::Running`] 的累计时长，每次停下时累加（准备中的不算）；第 13 版之前的各次运行不在内
     pub active: std::time::Duration,
+    /// 队列顺序键（越小越先开始）；暂停后保留，继续时恢复到原位置
+    pub queue_pos: i64,
+    /// 单任务下载限速，字节每秒；None 为不限（直播录制不适用）
+    pub speed_limit: Option<NonZeroU64>,
+    /// 重名询问中用户明确选择了覆盖已有输出
+    pub overwrite: bool,
+    /// 自动编号避开重名时的原始名称；用于完成页提示「已有同名文件，保存为 …」
+    pub renamed_from: Option<String>,
+    /// 完成后算出的单文件哈希值
+    pub checksums: Checksums,
+    /// 来源或元数据给出的期望哈希值（如有，完成页自动比对）
+    pub expected_checksum: Option<String>,
+    /// 所属的批次编号；单独新建的任务为 None
+    pub batch_id: Option<crate::BatchId>,
+    /// 固化绑定的插件账号 ID（退登删除账号记录后仍保留原值供 `Specific` 核对）
+    pub plugin_account: Option<String>,
+    /// 当且仅当状态为 `Status::Waiting(Ask::AccountRequired)` 时持有的等待授权上下文
+    pub account_wait: Option<AccountWait>,
+    /// 网页视频任务低频持久化的已下载字节数（暂停、失败、`account_required` 或关闭落盘时写入，退登时归零）
+    pub web_saved_bytes: u64,
 }
 
 /// 完成时写出的结果，供之后显示。
@@ -461,6 +622,7 @@ impl From<&hs_m3u8_core::FileInfo> for Expected {
             length: info.length,
             accepts_ranges: info.accepts_ranges,
             etag: info.etag.clone(),
+            etag_origin: crate::batch::http_origin_key(&info.url),
             last_modified: info.last_modified.clone(),
             content_type: info.content_type.clone(),
         }

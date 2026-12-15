@@ -21,28 +21,38 @@ pub(super) fn scene(
         Recognized::File(info) => {
             let name = row.task.spec.title.as_str();
             let resume = if info.accepts_ranges {
-                "可续传"
+                tr!("可续传", "可續傳", "Resumable")
             } else {
-                "不支持续传"
+                tr!("不支持续传", "不支援續傳", "Cannot resume")
             };
             (
-                "识别为文件",
+                tr!("识别为文件", "識別為檔案", "File detected"),
                 info.length.map_or_else(Big::none, Big::bytes),
                 format!("{name} · {resume}"),
             )
         }
         Recognized::Hls(probe) => {
             live = probe.live;
-            groups.push(outputs(picks.output));
+            groups.push(outputs(picks.output, picks.audio_only));
             let big = if probe.live {
-                Big::Phrase("直播".to_owned())
+                Big::Phrase(tr!("直播", "直播", "Live").to_owned())
             } else {
                 Big::Phrase(format::clock(format::probe_duration(probe)))
             };
-            ("识别为 HLS", big, format::describe(probe).join(" · "))
+            (
+                match format::stream_kind(&row.task.spec.url) {
+                    format::StreamKind::Dash => tr!("识别为 DASH", "識別為 DASH", "DASH detected"),
+                    format::StreamKind::Hls => tr!("识别为 HLS", "識別為 HLS", "HLS detected"),
+                    format::StreamKind::Generic => {
+                        tr!("识别为视频流", "識別為影音串流", "Stream detected")
+                    }
+                },
+                big,
+                format::describe(probe).join(" · "),
+            )
         }
         Recognized::Torrent(info) => (
-            "识别为种子",
+            tr!("识别为种子", "識別為種子", "Torrent detected"),
             Big::bytes(info.files.iter().map(|file| file.size).sum()),
             info.name.clone(),
         ),
@@ -55,7 +65,7 @@ pub(super) fn scene(
             big,
             line,
         },
-        steps::waiting(row, Ask::Confirm, &["下载"]),
+        steps::waiting(row, Ask::Confirm, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
             options: Options::None,
             groups,
@@ -65,15 +75,22 @@ pub(super) fn scene(
             .chain([
                 DISCARD,
                 Act::Start {
-                    label: if live { "开始录制" } else { "开始下载" }.to_owned(),
+                    label: if live {
+                        tr!("开始录制", "開始錄製", "Start recording")
+                    } else {
+                        tr!("开始下载", "開始下載", "Start download")
+                    }
+                    .to_owned(),
                     detail: None,
                     ready: true,
                 },
             ])
             .collect(),
     );
-    scene
-        .notes
-        .push(Note::plain("设置中已开启「开始前先停下确认」"));
+    scene.notes.push(Note::plain(tr!(
+        "设置中已开启「开始前先停下确认」",
+        "設定中已開啟「開始前先停下確認」",
+        "Confirmation is enabled in Settings"
+    )));
     scene
 }

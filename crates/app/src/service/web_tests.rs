@@ -28,7 +28,11 @@ use crate::{
 const TEST_PLUGIN: &str = "html5";
 
 fn test_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("solen-web-tests").join(name);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join(format!("solen-web-tests-{}", std::process::id()))
+        .join(format!("{name}-{seq}"));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -124,12 +128,22 @@ def resolve(ctx, req):
         full = urllib.parse.urljoin(url, src)
         path_part = urllib.parse.urlparse(full).path
         ext = path_part.rsplit(".", 1)[-1] if "." in path_part else "bin"
-        formats.append({
-            "id": str(idx),
-            "url": full,
-            "protocol": "http",
-            "ext": ext,
-        })
+        if ext == "m3u8":
+            formats.append({
+                "id": str(idx),
+                "url": full,
+                "protocol": "hls",
+                "ext": "m4a",
+                "video": "none",
+                "audio": "mp4a.40.2",
+            })
+        else:
+            formats.append({
+                "id": str(idx),
+                "url": full,
+                "protocol": "http",
+                "ext": ext,
+            })
     return {
         "media": {
             "id": "page-1",
@@ -184,6 +198,7 @@ fn plugin_config(plugins_root: PathBuf, index_url: Url) -> PluginConfig {
         },
         legacy: None,
         update_every: None,
+        host_compat: solen_plugin::HostCompat::current(),
     }
 }
 
@@ -240,12 +255,13 @@ fn plugins_that_cannot_start_are_marked_broken() {
     let resolving = service
         .handle
         .shared
-        .resolving(
-            TEST_PLUGIN,
+        .resolving_with(
             runner,
             page,
             &[],
+            None,
             hs_m3u8_core::CancellationToken::new(),
+            (crate::web::Preference::Compatible, None),
         )
         .unwrap();
     let result = service.handle.shared.runtime.block_on(resolving);
@@ -332,6 +348,12 @@ fn web_draft(
         url: base.join("page").unwrap(),
         headers: Vec::new(),
         folder,
+        source_page: None,
+        source_browser: None,
+        overwrite: false,
+        auto_number: false,
+        custom_name: None,
+        plugin_account: None,
         kind: DraftKind::Web(Box::new(WebDraft {
             plugin: TEST_PLUGIN.to_owned(),
             title: "两路".to_owned(),
@@ -355,12 +377,22 @@ fn create(service: &Service, draft: Draft) -> TaskId {
         url: &draft.url,
         headers: &draft.headers,
         folder: &draft.folder,
+        auto_categorize: false,
+        source_page: None,
+        source_browser: None,
         torrent: None,
+        plugin_account: None,
     };
     let id = store::insert_pending(&tx, &pending, 1).unwrap();
     let task = store::get(&tx, id).unwrap().unwrap();
     shared
-        .begin_flow(tx, Vec::new(), task, Entry::Settle(Box::new(draft)), true)
+        .begin_flow(
+            tx,
+            super::AppliedUnsaved::default(),
+            task,
+            Entry::Settle(Box::new(draft)),
+            true,
+        )
         .unwrap();
     id
 }
@@ -370,7 +402,7 @@ fn refused(service: &Service, draft: Draft) -> Error {
     shared
         .runtime
         .clone()
-        .block_on(shared.establish(draft, |_, _, _| unreachable!("应当定不下")))
+        .block_on(shared.establish(draft, None, |_| unreachable!("应当定不下")))
         .unwrap_err()
 }
 
@@ -422,7 +454,7 @@ fn a_single_format_is_repacked_when_asked() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let base = runtime.block_on(start_page());
     let folder = dir.join("out");
-    let draft = web_draft(
+    let mut draft = web_draft(
         &base,
         folder.clone(),
         Some(key("0")),
@@ -430,9 +462,12 @@ fn a_single_format_is_repacked_when_asked() {
         Container::Mp4,
         "mp4",
     );
+    if let DraftKind::Web(web) = &mut draft.kind {
+        web.title = "...".into();
+    }
     let id = create(&service, draft);
     assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
-    let output = std::fs::read(folder.join("两路.mp4")).unwrap();
+    let output = std::fs::read(folder.join("page.mp4")).unwrap();
     assert_eq!(&output[4..8], b"ftyp");
 }
 
@@ -594,6 +629,8 @@ fn a_stopped_merging_task_switches_to_matroska() {
     let web = switched.spec.web().unwrap();
     assert_eq!(web.container, Container::Matroska);
     assert_eq!(web.path, dir.join("out").join("两路.mkv"));
+    assert_eq!(switched.spec.title, "两路.mkv");
+    assert!(matches!(switched.status, Status::Failed(_)));
     assert_eq!(service.task(ids[0]).unwrap().spec, switched.spec);
     assert!(matches!(
         service.switch_web_to_matroska(ids[1]),
@@ -921,4 +958,441 @@ fn a_failed_web_task_logs_in_through_a_page_and_resumes() {
         )]
     );
     assert_eq!(std::fs::read(folder.join("两路.ts")).unwrap(), samples().0);
+}
+
+/// 浏览器登录信息被拒（`web-cookies-denied`）后，任务（含尚在准备阶段的 `Pending` 与已定稿的 `Web`）
+/// 均可通过 `open_page` 转入内置网页登录，拿到网页 Cookie 并入请求头后自动继续。
+#[test]
+fn web_cookies_denied_task_can_switch_to_builtin_login_and_resume() {
+    use axum::http::StatusCode;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = test_dir("cookies-denied-login");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let allowed = Arc::new(AtomicBool::new(false));
+    let base = runtime.block_on(async {
+        let (a, _) = samples();
+        let gate_page = allowed.clone();
+        let gate_seg = allowed.clone();
+        let gate_seg2 = allowed.clone();
+        let app = axum::Router::new()
+            .route(
+                "/index.json",
+                get(|| async { r#"{"version":1,"plugins":{}}"# }),
+            )
+            .route(
+                "/page",
+                get(move || async move {
+                    if gate_page.load(Ordering::SeqCst) {
+                        Html(
+                            "<html><head><title>两路</title></head><body><video>\
+                             <source src=\"/a.ts\" type=\"video/mp2t\"></video></body></html>",
+                        )
+                        .into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/file.bin",
+                get(move || async move {
+                    if gate_seg.load(Ordering::SeqCst) {
+                        (
+                            [
+                                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                                (
+                                    axum::http::header::CONTENT_DISPOSITION,
+                                    "attachment; filename=\"file.bin\"",
+                                ),
+                            ],
+                            vec![0xABu8; 2048],
+                        )
+                            .into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/a.ts",
+                get(move || async move {
+                    if gate_seg2.load(Ordering::SeqCst) {
+                        a.clone().into_response()
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+    let plugins_root = dir.join("plugins");
+    let mut store = Store::open(&dir.join("tasks.sqlite")).unwrap();
+    lay_out(&plugins_root, &mut store);
+    let (service, mut events) = open_with_events(
+        store,
+        plugin_config(plugins_root, base.join("index.json").unwrap()),
+    );
+    let folder = dir.join("out");
+    std::fs::create_dir_all(&folder).unwrap();
+    let denied = Status::Failed(Failure {
+        kind: FailureKind::WebCookiesDenied,
+        message: "系统拒绝访问 Chrome 数据目录".to_owned(),
+    });
+
+    // 1. 准备阶段（Pending）以 WebCookiesDenied 停下，改用内置网页登录并保留/合并 Cookie 后自动继续下载完成
+    async fn timed<F: Future>(fut: F, label: &'static str) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(3), fut)
+            .await
+            .unwrap_or_else(|_| panic!("timeout at {label}"))
+    }
+    let pending_id = runtime
+        .block_on(service.paste(base.join("file.bin").unwrap().as_str(), &folder, 1))
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap()
+        .id;
+    service.pause(pending_id);
+    let _ = runtime.block_on(timed(
+        ended(&mut events, pending_id),
+        "initial pending paused",
+    ));
+    service
+        .handle
+        .shared
+        .write(|tx| store::set_status(tx, pending_id, &denied))
+        .unwrap();
+
+    let open = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(LoginHost {
+        pages: Mutex::new(Vec::new()),
+        open: open.clone(),
+        cookies: vec![crate::page::Cookie {
+            name: "sid".to_owned(),
+            value: "from-builtin".to_owned(),
+            cross_site: false,
+        }],
+    });
+    service.set_page_host(host, PagePace::default());
+    assert!(
+        service
+            .actions(pending_id)
+            .unwrap()
+            .actions
+            .contains(&Action::OpenPage)
+    );
+
+    let asking = Stage::Asking(Offer::Page(crate::PageAsk::Login));
+    service.open_page(pending_id).unwrap();
+    runtime.block_on(timed(
+        staged(&mut events, pending_id, Some(&asking)),
+        "pending asking 1",
+    ));
+    assert_eq!(open.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        service.actions(pending_id).unwrap().actions,
+        [Action::Pause, Action::Discard]
+    );
+    assert!(matches!(
+        service.choose(pending_id, Answer::Headers(Vec::new())),
+        Err(Error::Running(_))
+    ));
+    service.choose(pending_id, Answer::SkipLogin).unwrap();
+    assert_eq!(
+        runtime.block_on(timed(ended(&mut events, pending_id), "pending skip login")),
+        denied
+    );
+    assert_eq!(open.load(Ordering::SeqCst), 0);
+
+    service.open_page(pending_id).unwrap();
+    runtime.block_on(timed(
+        staged(&mut events, pending_id, Some(&asking)),
+        "pending asking 2",
+    ));
+    allowed.store(true, Ordering::SeqCst);
+    service.choose(pending_id, Answer::LoggedIn).unwrap();
+    // 登录拿到 Cookie 后自动回到准备流程并持久化了 Cookie 请求头
+    let after = runtime.block_on(timed(ended(&mut events, pending_id), "pending after login"));
+    assert_eq!(after, Status::Done);
+    assert_eq!(
+        service.task(pending_id).unwrap().spec.headers,
+        [("Cookie".to_owned(), "sid=from-builtin".to_owned())]
+    );
+
+    // 2. 已定稿（Web）任务以 WebCookiesDenied 停下，同样支持转入内置网页登录并继续下载完成
+    allowed.store(false, Ordering::SeqCst);
+    let web_id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.join("web"),
+            Some(key("0")),
+            None,
+            Container::Original,
+            "ts",
+        ),
+    );
+    let _ = runtime.block_on(timed(ended(&mut events, web_id), "initial web ended"));
+    service
+        .handle
+        .shared
+        .write(|tx| store::set_status(tx, web_id, &denied))
+        .unwrap();
+    assert!(
+        service
+            .actions(web_id)
+            .unwrap()
+            .actions
+            .contains(&Action::OpenPage)
+    );
+    service.open_page(web_id).unwrap();
+    runtime.block_on(timed(
+        staged(&mut events, web_id, Some(&asking)),
+        "web asking",
+    ));
+    allowed.store(true, Ordering::SeqCst);
+    service.choose(web_id, Answer::LoggedIn).unwrap();
+    assert_eq!(
+        runtime.block_on(timed(ended(&mut events, web_id), "web after login")),
+        Status::Done
+    );
+}
+
+/// 网页视频从混流格式无损提取原音轨：仅保留音频流写出 `.m4a`，返回时长且无视频分辨率。
+#[test]
+fn single_muxed_web_format_extracts_audio_only_to_m4a() {
+    let dir = test_dir("web-audio-extract");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = runtime.block_on(start_page());
+    let folder = dir.join("out");
+    let id = create(
+        &service,
+        web_draft(
+            &base,
+            folder.clone(),
+            None,
+            Some(key("0")),
+            Container::Mp4,
+            "m4a",
+        ),
+    );
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    let task = service.task(id).unwrap();
+    let finished = task.result.as_ref().unwrap();
+    assert!(finished.resolution.is_none());
+    assert!(finished.duration.is_some());
+    let out = folder.join("两路.m4a");
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(bytes.windows(4).any(|w| w == b"soun"));
+    assert!(!bytes.windows(4).any(|w| w == b"vide"));
+}
+
+/// 升级前遗留的纯音频 HLS 网页任务（`media.hsdl/job.json` 记着 `audio_only = false` 且已有已完成分片）
+/// 续传时不触发 `TracksMismatch`，直接复用已下载分片完成。
+#[test]
+fn legacy_hls_audio_lane_resumes_without_tracks_mismatch() {
+    use axum::http::header;
+    use axum::response::{Html, IntoResponse as _};
+    use axum::routing::get;
+    use tokio::sync::Notify;
+
+    let dir = test_dir("legacy-hls-audio-resume");
+    let (service, mut events) = with_events(&dir, dir.join("plugins"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let audio_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/fmp4_a/audio");
+    let init = std::fs::read(audio_dir.join("init.mp4")).unwrap();
+    let seg0 = std::fs::read(audio_dir.join("seg0.m4s")).unwrap();
+    let seg1 = std::fs::read(audio_dir.join("seg1.m4s")).unwrap();
+    let seg2 = std::fs::read(audio_dir.join("seg2.m4s")).unwrap();
+    let done_hits = Arc::new(AtomicUsize::new(0));
+    let gate_arrived = Arc::new(Notify::new());
+    let gate_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate_open = Arc::new(Notify::new());
+
+    let base = runtime.block_on(async {
+        let hits0 = done_hits.clone();
+        let hits1 = done_hits.clone();
+        let arrived = gate_arrived.clone();
+        let release = gate_release.clone();
+        let open = gate_open.clone();
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
+            #EXT-X-MAP:URI=\"init.mp4\"\n\
+            #EXTINF:1,\nseg0.m4s\n#EXTINF:1,\nseg1.m4s\n#EXTINF:1,\nseg2.m4s\n#EXT-X-ENDLIST\n";
+        let app = axum::Router::new()
+            .route(
+                "/page",
+                get(|| async {
+                    Html(
+                        "<html><head><title>两路</title></head><body><video>\
+                         <source src=\"/audio.m3u8\" type=\"application/vnd.apple.mpegurl\">\
+                         </video></body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/audio.m3u8",
+                get(move || async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        playlist,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/init.mp4",
+                get(move || {
+                    let init = init.clone();
+                    async move { init.into_response() }
+                }),
+            )
+            .route(
+                "/seg0.m4s",
+                get(move || {
+                    let seg0 = seg0.clone();
+                    let hits = hits0.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        seg0.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/seg1.m4s",
+                get(move || {
+                    let seg1 = seg1.clone();
+                    let hits = hits1.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        seg1.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/seg2.m4s",
+                get(move || {
+                    let seg2 = seg2.clone();
+                    let arrived = arrived.clone();
+                    let release = release.clone();
+                    let open = open.clone();
+                    async move {
+                        arrived.notify_one();
+                        while !release.load(Ordering::SeqCst) {
+                            open.notified().await;
+                        }
+                        seg2.into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    });
+
+    let folder = dir.join("out");
+    let work_dir = folder.join("两路.m4a.hsdl");
+    let media_dir = work_dir.join("media.hsdl");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 先以 v0.6.1 的方式（audio_only = false）下载 seg0 并在 seg1 阻塞时取消，留下带已完成分片的旧 job.json
+    runtime.block_on(async {
+        let engine = hs_m3u8_core::Engine::new(NonZeroUsize::new(4).unwrap());
+        let source = hs_m3u8_core::Source::new(base.join("audio.m3u8").unwrap());
+        let mut output = hs_m3u8_core::OutputOptions::new(hs_m3u8_core::Target::File(
+            hs_m3u8_core::MergedFile {
+                path: work_dir.join("media.m4a"),
+                container: hs_m3u8_core::remux::Container::Mp4,
+            },
+        ));
+        output.work_dir = Some(media_dir.clone());
+        let mut req = hs_m3u8_core::JobRequest::new(source, output);
+        req.audio_only = false;
+        let job = engine.start(req).unwrap();
+        let control = job.control();
+        let mut progress = control.progress();
+        // 等待 seg0、seg1 落盘且 seg2 请求已到达门控
+        gate_arrived.notified().await;
+        while progress.borrow().segments.done < 2 {
+            progress.changed().await.unwrap();
+        }
+        control.cancel();
+        let res = job.wait().await;
+        assert!(
+            matches!(res, Err(hs_m3u8_core::Error::Cancelled)),
+            "{res:?}"
+        );
+    });
+    assert!(media_dir.join("job.json").is_file());
+    assert_eq!(done_hits.load(Ordering::SeqCst), 2);
+
+    // 放行 seg2 并清零计数；把已暂停的旧版纯音频 HLS 网页任务写入 store（指向上述 work_dir）并 resume
+    done_hits.store(0, Ordering::SeqCst);
+    gate_release.store(true, Ordering::SeqCst);
+    gate_open.notify_waiters();
+
+    let out = folder.join("两路.m4a");
+    let audio_key = FormatKey {
+        id: "0".to_owned(),
+        ext: Some("m4a".to_owned()),
+        video: Track::Absent,
+        audio: Track::Codec("mp4a.40.2".to_owned()),
+        height: None,
+        language: None,
+        size: None,
+    };
+    let spec = crate::TaskSpec {
+        title: "两路.m4a".to_owned(),
+        url: base.join("page").unwrap(),
+        headers: Vec::new(),
+        source_page: None,
+        source_browser: None,
+        kind: crate::Kind::Web(crate::WebSpec {
+            plugin: TEST_PLUGIN.to_owned(),
+            extractor: "HTML5MediaEmbed".to_owned(),
+            video_id: "page-1".to_owned(),
+            video: None,
+            audio: Some(audio_key),
+            container: Container::Mp4,
+            path: out.clone(),
+        }),
+    };
+    let id = service
+        .handle
+        .shared
+        .write(|tx| {
+            let pending = NewPending {
+                title: &spec.title,
+                url: &spec.url,
+                headers: &spec.headers,
+                folder: &folder,
+                torrent: None,
+                source_page: None,
+                source_browser: None,
+                auto_categorize: false,
+                plugin_account: None,
+            };
+            let id = store::insert_pending(tx, &pending, 1)?;
+            store::settle(tx, id, &spec, Some(&work_dir), None)?;
+            store::set_status(tx, id, &Status::Paused)?;
+            Ok(id)
+        })
+        .unwrap();
+    service.resume(id).unwrap();
+    assert_eq!(runtime.block_on(ended(&mut events, id)), Status::Done);
+    // 续传时核心最多重取 1 片核对内容一致性，不重下全部已完成分片，且不报 TracksMismatch
+    assert_eq!(done_hits.load(Ordering::SeqCst), 1);
+    let bytes = std::fs::read(&out).unwrap();
+    assert_eq!(&bytes[4..8], b"ftyp");
+    assert!(bytes.windows(4).any(|w| w == b"soun"));
+    assert!(!bytes.windows(4).any(|w| w == b"vide"));
 }

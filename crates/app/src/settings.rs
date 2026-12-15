@@ -1,9 +1,40 @@
 //! 应用的设置，与任务一起存在任务存储里。
 
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
 use hs_m3u8_core::Proxy;
+
+use crate::browser::BrowserSettings;
+use crate::category::CategoryRules;
+use crate::checksum::ChecksumMode;
+
+/// 重名文件的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DuplicatePolicy {
+    /// 自动在主名后编号（` 2`、` 3`……），默认
+    #[default]
+    AutoNumber,
+    /// 停在「等你处理」询问用户（另存为、覆盖或改名）
+    Ask,
+}
+
+impl DuplicatePolicy {
+    pub fn code(self) -> &'static str {
+        match self {
+            DuplicatePolicy::AutoNumber => "auto-number",
+            DuplicatePolicy::Ask => "ask",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<DuplicatePolicy> {
+        match code {
+            "auto-number" => Some(DuplicatePolicy::AutoNumber),
+            "ask" => Some(DuplicatePolicy::Ask),
+            _ => None,
+        }
+    }
+}
 
 /// 应用的设置。
 #[derive(Clone, PartialEq, Eq)]
@@ -13,6 +44,8 @@ pub struct Settings {
     /// 探测与开始任务时请求经的代理；任务开始后不随设置改变，暂停再继续后才换
     pub proxy: Proxy,
     pub theme: Theme,
+    /// None 跟随系统首选语言。
+    pub language: Option<crate::Language>,
     /// BT 任务下完之后做不做种
     pub seeding: Seeding,
     /// 整个 BT 会话的上传限速，字节每秒；None 为不限
@@ -22,8 +55,14 @@ pub struct Settings {
     /// BT 的节点连接、tracker 与 DHT 经的 SOCKS5 代理（`socks5://` 或 `socks5h://`，带端口，可带用户名与密码）；None
     /// 为直连。与 `proxy` 无关：那个只管 HTTP 的请求
     pub torrent_proxy: Option<hs_m3u8_core::Url>,
-    /// 网页视频的画质选项按什么挑（见 [`crate::web::choices`]）
+    /// BT 监听端口（1024–65535）；None 表示尚未固定，首次启动 BT 会话时随机挑选并持久化沿用
+    pub torrent_port: Option<u16>,
+    /// 自定义 DHT 引导节点列表（`主机:端口`）；为空时使用内置多组引导节点
+    pub dht_bootstrap_nodes: Vec<String>,
+    /// 网页视频与直链流媒体的画质取向（见 [`crate::web::choices`] 与 [`hs_m3u8_core::hls::VariantOrder`]）
     pub web_preference: crate::web::Preference,
+    /// 画质短边上限，像素（如 1080；竖屏视频按短边比）；None 为不限。所有候选均高于上限时自动回退选最低档
+    pub max_height: Option<NonZeroU32>,
     /// 没有要选的任务（单个文件、只有一档的 HLS、直播、单文件种子）开始前先停下确认（[`crate::Ask::Confirm`]）；为否
     /// 时它们粘贴后直接开始，存到建任务时给的保存目录
     pub confirm_before_start: bool,
@@ -33,13 +72,47 @@ pub struct Settings {
     pub control_enabled: bool,
     /// 控制协议监听的端口
     pub control_port: NonZeroU16,
+    /// 同时下载任务数上限（1 到 10，默认 3）；超出上限的任务进入排队
+    pub max_concurrent: u8,
+    /// 全局下载限速，字节每秒；None 为不限（直播录制不受此限速约束，但计入总速度）
+    pub download_limit: Option<NonZeroU64>,
+    /// 是否按文件/任务类型自动归入对应子目录
+    pub categorize: bool,
+    /// 各类型的扩展名与目录规则
+    pub categories: CategoryRules,
+    /// 目标文件重名时的处理方式
+    pub on_duplicate: DuplicatePolicy,
+    /// 单输出文件完成后的哈希校验策略
+    pub checksum: ChecksumMode,
+    /// 是否监听系统剪贴板中的下载链接、磁力链接与 curl 命令（默认关闭，关闭时不读取系统剪贴板）
+    pub clipboard_monitor: bool,
+    /// 浏览器扩展的自动接管与过滤规则
+    pub browser: BrowserSettings,
 }
 
 impl Settings {
     /// [`Settings::web_pages`] 能取的值。
     pub const WEB_PAGES: std::ops::RangeInclusive<u8> = 1..=3;
+    /// [`Settings::max_concurrent`] 能取的值。
+    pub const MAX_CONCURRENT: std::ops::RangeInclusive<u8> = 1..=10;
+    /// [`Settings::torrent_port`] 能取的值。
+    pub const TORRENT_PORT: std::ops::RangeInclusive<u16> = 1024..=65535;
     /// 没设过时的 [`Settings::control_port`]：在各平台自动分配的端口范围之外，不与临时连接相撞。
     pub const CONTROL_PORT: NonZeroU16 = NonZeroU16::new(27680).unwrap();
+
+    /// 按「按类型分目录」规则计算任务的实际保存目录；未开启或 `auto_categorize` 为 false 时返回 `base`。
+    pub fn resolve_folder(
+        &self,
+        base: &std::path::Path,
+        auto_categorize: bool,
+        category: crate::Category,
+    ) -> PathBuf {
+        if !self.categorize || !auto_categorize {
+            return base.to_path_buf();
+        }
+        let lang = self.language.unwrap_or_else(crate::Language::system);
+        self.categories.folder_for(category, base, lang)
+    }
 }
 
 impl Default for Settings {
@@ -48,15 +121,27 @@ impl Default for Settings {
             folder: None,
             proxy: Proxy::System,
             theme: Theme::Eclipse,
+            language: None,
             seeding: Seeding::default(),
             upload_limit: None,
             check_updates: true,
             torrent_proxy: None,
+            torrent_port: None,
+            dht_bootstrap_nodes: Vec::new(),
             web_preference: crate::web::Preference::Compatible,
+            max_height: None,
             confirm_before_start: false,
             web_pages: 2,
             control_enabled: false,
             control_port: Settings::CONTROL_PORT,
+            max_concurrent: 3,
+            download_limit: None,
+            categorize: false,
+            categories: CategoryRules::default(),
+            on_duplicate: DuplicatePolicy::AutoNumber,
+            checksum: ChecksumMode::Sha256,
+            clipboard_monitor: false,
+            browser: BrowserSettings::default(),
         }
     }
 }
@@ -114,6 +199,86 @@ pub enum Theme {
     BloodMoon,
 }
 
+/// 自定义 DHT 引导节点格式错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DhtBootstrapError {
+    #[error("DHT 引导节点格式应为「主机:端口」：{0}")]
+    Format(String),
+    #[error("DHT 引导节点 IPv6 地址无效：{0}")]
+    Ipv6(String),
+    #[error("DHT 引导节点主机无效：{0}")]
+    Host(String),
+    #[error("DHT 引导节点端口应在 1 到 65535 之间：{0}")]
+    Port(String),
+}
+
+/// 解析与校验自定义 DHT 引导节点列表：每项须为 `主机:端口`（IPv6 为 `[地址]:端口`），端口在 `1..=65535`，
+/// 自动去首尾空白与去重；任一项格式无效或主机含非法字符时返回 [`DhtBootstrapError`]。
+pub fn normalize_dht_bootstrap_nodes<S: AsRef<str>>(
+    nodes: &[S],
+) -> Result<Vec<String>, DhtBootstrapError> {
+    let mut out = Vec::new();
+    for raw in nodes {
+        let entry = raw.as_ref().trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (host, port) = parse_dht_bootstrap_node(entry)?;
+        let normalized = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if !out.iter().any(|existing| existing == &normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+/// 从多行或逗号分隔文本解析自定义 DHT 引导节点列表。
+pub fn parse_dht_bootstrap_text(text: &str) -> Result<Vec<String>, DhtBootstrapError> {
+    let raw: Vec<&str> = text
+        .split(['\n', '\r', ',', '，', ';', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalize_dht_bootstrap_nodes(&raw)
+}
+
+/// 解析单个 DHT 引导节点（`主机:端口` 或 `[IPv6]:端口`），返回 `(host, port)`。
+pub fn parse_dht_bootstrap_node(entry: &str) -> Result<(String, u16), DhtBootstrapError> {
+    let entry = entry.trim();
+    let (host, port_str) = if let Some(rest) = entry.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once("]:")
+            .ok_or_else(|| DhtBootstrapError::Format(entry.to_owned()))?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(DhtBootstrapError::Ipv6(entry.to_owned()));
+        }
+        (host, tail)
+    } else {
+        let (host, port) = entry
+            .rsplit_once(':')
+            .ok_or_else(|| DhtBootstrapError::Format(entry.to_owned()))?;
+        if host.is_empty()
+            || host.contains(':')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(DhtBootstrapError::Host(entry.to_owned()));
+        }
+        (host, port)
+    };
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| DhtBootstrapError::Port(entry.to_owned()))?;
+    Ok((host.to_ascii_lowercase(), port))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +307,26 @@ mod tests {
         assert!(Seeding::Off.reached(0, wanted, 0));
         // 大数不溢出
         assert!(!until(u32::MAX, 0).reached(u64::MAX, u64::MAX, 0));
+    }
+
+    #[test]
+    fn dht_bootstrap_nodes_parse_dedup_and_reject_invalid_entries() {
+        let parsed = parse_dht_bootstrap_text(
+            "DHT.Libtorrent.Org:25401, router.bt.ouinet.work:6881\n[2001:db8::1]:6881\ndht.libtorrent.org:25401",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "dht.libtorrent.org:25401",
+                "router.bt.ouinet.work:6881",
+                "[2001:db8::1]:6881",
+            ]
+        );
+        assert!(parse_dht_bootstrap_text("").unwrap().is_empty());
+        assert!(parse_dht_bootstrap_text("no-port").is_err());
+        assert!(parse_dht_bootstrap_text("host:0").is_err());
+        assert!(parse_dht_bootstrap_text("bad host:6881").is_err());
+        assert!(parse_dht_bootstrap_text("[not-ipv6]:6881").is_err());
     }
 }

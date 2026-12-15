@@ -35,11 +35,24 @@ pub(super) struct ExternalModal {
 
 impl ExternalModal {
     pub fn new(window: &mut Window, cx: &mut Context<PluginsView>) -> Self {
-        let repo = cx.new(|cx| InputState::new(window, cx).placeholder("例如 owner/repo"));
-        let tag = cx.new(|cx| InputState::new(window, cx).placeholder("例如 v1.0.0"));
+        let repo = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!("例如 owner/repo", "例如 owner/repo", "e.g. owner/repo")
+            })
+        });
+        let tag = cx.new(|cx| {
+            crate::i18n::input(window, cx, || {
+                tr!("例如 v1.0.0", "例如 v1.0.0", "e.g. v1.0.0")
+            })
+        });
         let path = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("可选，如 plugins/my-plugin（留空为仓库根目录）")
+            crate::i18n::input(window, cx, || {
+                tr!(
+                    "可选，如 plugins/my-plugin（留空为仓库根目录）",
+                    "可選，如 plugins/my-plugin（留空為儲存庫根目錄）",
+                    "e.g. plugins/my-plugin (blank for repository root)"
+                )
+            })
         });
         let sub = |input: &Entity<InputState>, cx: &mut Context<PluginsView>| {
             cx.subscribe_in(
@@ -75,8 +88,16 @@ impl PluginsView {
         cx: &Context<Self>,
     ) -> Div {
         let tabs = [
-            ("ext-github", "GitHub 仓库", ExternalMode::GitHub),
-            ("ext-local", "本地目录", ExternalMode::Local),
+            (
+                "ext-github",
+                tr!("GitHub 仓库", "GitHub 儲存庫", "GitHub repository"),
+                ExternalMode::GitHub,
+            ),
+            (
+                "ext-local",
+                tr!("本地目录", "本地目錄", "Local folder"),
+                ExternalMode::Local,
+            ),
         ]
         .map(|(id, label, mode)| {
             widgets::chip(
@@ -104,7 +125,7 @@ impl PluginsView {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(widgets::caption("GitHub 仓库（<所有者>/<仓库>）"))
+                        .child(widgets::caption(tr!("GitHub 仓库（<所有者>/<仓库>）", "GitHub 儲存庫（<所有者>/<儲存庫>）", "GitHub repository (owner/repo)")))
                         .child(
                             widgets::input_frame()
                                 .px(px(8.))
@@ -116,7 +137,7 @@ impl PluginsView {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(widgets::caption("标签（Tag）"))
+                        .child(widgets::caption(tr!("标签（Tag）", "標籤（Tag）", "Tag")))
                         .child(
                             widgets::input_frame()
                                 .px(px(8.))
@@ -128,7 +149,7 @@ impl PluginsView {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(widgets::caption("插件目录（可选）"))
+                        .child(widgets::caption(tr!("插件目录（可选）", "外掛目錄（可選）", "Plugin folder (optional)")))
                         .child(
                             widgets::input_frame()
                                 .px(px(8.))
@@ -136,18 +157,18 @@ impl PluginsView {
                         ),
                 )
                 .child(widgets::caption(
-                    "将下载指定标签的源码包并记录提交哈希；不会自动检查更新。",
+                    tr!("将下载指定标签的源码包并记录提交哈希；不会自动检查更新。", "將下載指定標籤的原始碼包並記錄提交雜湊值；不會自動檢查更新。", "Solen downloads the source at this tag and records the commit hash. Automatic updates are unavailable."),
                 )),
             ExternalMode::Local => {
                 let path_text = external.local_dir.as_ref().map_or_else(
-                    || "尚未选择目录".to_owned(),
+                    || tr!("尚未选择目录", "尚未選擇目錄", "No folder selected").to_owned(),
                     |dir| dir.display().to_string(),
                 );
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(widgets::caption("包含 plugin.json 的本地目录"))
+                    .child(widgets::caption(tr!("包含 plugin.json 的本地目录", "包含 plugin.json 的本地目錄", "Local folder containing plugin.json")))
                     .child(
                         div()
                             .flex()
@@ -155,7 +176,7 @@ impl PluginsView {
                             .gap(px(8.))
                             .child(widgets::field(path_text).flex_1())
                             .child(
-                                Button::new("ext-pick-dir", "选择目录", Kind::Secondary)
+                                Button::new("ext-pick-dir", tr!("选择目录", "選擇目錄", "Choose folder"), Kind::Secondary)
                                     .size(Size::Small)
                                     .disabled(external.checking)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -164,7 +185,7 @@ impl PluginsView {
                             ),
                     )
                     .child(widgets::caption(
-                        "安装时会复制到应用的插件目录中，适合开发和调试插件；不会自动检查更新。",
+                        tr!("安装时会复制到应用的插件目录中，适合开发和调试插件；不会自动检查更新。", "安裝時會複製到應用程式的外掛目錄中，適合開發和偵錯外掛；不會自動檢查更新。", "Solen copies the folder to its plugin directory. Automatic updates are unavailable."),
                     ))
             }
         };
@@ -183,7 +204,11 @@ impl PluginsView {
                 div()
                     .text_size(px(19.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("从本地目录或 GitHub 安装"),
+                    .child(tr!(
+                        "从本地目录或 GitHub 安装",
+                        "從本地目錄或 GitHub 安裝",
+                        "Install from a folder or GitHub"
+                    )),
             )
             .child(div().flex().gap(px(8.)).children(tabs))
             .child(form)
@@ -200,20 +225,19 @@ impl PluginsView {
                     .justify_end()
                     .gap(px(10.))
                     .child(
-                        Button::new("ext-cancel", "取消", Kind::Text).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        Button::new("ext-cancel", tr!("取消", "取消", "Cancel"), Kind::Text)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = None;
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .child(
                         Button::new(
                             "ext-next",
                             if external.checking {
-                                "正在检查插件包…"
+                                tr!("正在检查插件包…", "正在檢查外掛包…", "Checking package…")
                             } else {
-                                "下一步"
+                                tr!("下一步", "下一步", "Next")
                             },
                             Kind::Primary,
                         )
@@ -230,7 +254,7 @@ impl PluginsView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择插件目录".into()),
+            prompt: Some(tr!("选择插件目录", "選擇外掛目錄", "Choose plugin folder").into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -243,10 +267,21 @@ impl PluginsView {
                         }
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
-                            ext.error = Some(format!("无法打开目录选择：{error}"));
+                            ext.error = Some(tr_format!(
+                                "无法打开目录选择：{error}",
+                                "無法開啟目錄選擇：{error}",
+                                "Could not open the folder picker. {error}"
+                            ));
                         }
                         Err(_) => {
-                            ext.error = Some("目录选择没有返回结果".to_owned());
+                            ext.error = Some(
+                                tr!(
+                                    "目录选择没有返回结果",
+                                    "目錄選擇沒有回傳結果",
+                                    "The folder picker did not respond"
+                                )
+                                .to_owned(),
+                            );
                         }
                     }
                     cx.notify();
@@ -275,15 +310,24 @@ impl PluginsView {
                             .to_owned();
                         if repository.is_empty() {
                             if let Some(Modal::External(ext)) = &mut self.modal {
-                                ext.error =
-                                    Some("请填写 GitHub 仓库（<所有者>/<仓库>）".to_owned());
+                                ext.error = Some(
+                                    tr!(
+                                        "请填写 GitHub 仓库（<所有者>/<仓库>）",
+                                        "請填寫 GitHub 儲存庫（<所有者>/<儲存庫>）",
+                                        "Enter a GitHub repository (owner/repo)"
+                                    )
+                                    .to_owned(),
+                                );
                             }
                             cx.notify();
                             return;
                         }
                         if tag.is_empty() {
                             if let Some(Modal::External(ext)) = &mut self.modal {
-                                ext.error = Some("请填写标签（Tag）".to_owned());
+                                ext.error = Some(
+                                    tr!("请填写标签（Tag）", "請填寫標籤（Tag）", "Enter a tag")
+                                        .to_owned(),
+                                );
                             }
                             cx.notify();
                             return;
@@ -298,7 +342,14 @@ impl PluginsView {
                         Some(dir) => InstallFrom::Local(dir.clone()),
                         None => {
                             if let Some(Modal::External(ext)) = &mut self.modal {
-                                ext.error = Some("请先选择一个本地插件目录".to_owned());
+                                ext.error = Some(
+                                    tr!(
+                                        "请先选择一个本地插件目录",
+                                        "請先選擇一個本地外掛目錄",
+                                        "Choose a local plugin folder"
+                                    )
+                                    .to_owned(),
+                                );
                             }
                             cx.notify();
                             return;
@@ -313,8 +364,12 @@ impl PluginsView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = match handle.await {
                 Ok(Ok(inspection)) => Ok(inspection),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("检查插件包时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "检查插件包时出错：{join}",
+                    "檢查外掛包時出錯：{join}",
+                    "Package check failed. {join}"
+                )),
             };
             let _closed = this.update_in(cx, |this, window, cx| match result {
                 Ok(inspection) => {

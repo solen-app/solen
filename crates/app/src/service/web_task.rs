@@ -5,23 +5,29 @@
 //! `<路>.hsdl`（续传用；交回插件下载的那一路是插件的 `.part`），合并出的 `merged.<扩展名>`（core 先写临时文件、写完
 //! 才换上）。
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hs_m3u8_core::remux::{FileInput, Streams, WriteProgress};
+use hs_m3u8_core::remux::{Container as Mux, FileInput, Streams, WriteProgress};
 use hs_m3u8_core::{
-    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, OutputOptions, Proxy,
-    Source, Target, Url,
+    CancellationToken, FileOutputOptions, FileRequest, JobRequest, Leftover, MergedFile,
+    OutputOptions, Proxy, Source, Target, Url,
 };
 use solen_plugin::{
-    Cookie, Format, FormatKey, Media, PluginError, Protocol, ResolveOutput, ResolveRequest, Runner,
-    Track,
+    AccountReason, Cookie, Format, FormatKey, Media, Op, PluginError, Protocol, ResolveOutput,
+    ResolveRequest, Runner, Track,
 };
 
 use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
+use crate::store;
 use crate::web::{Container, Route, route};
-use crate::{Failure, FailureKind, Finished, Task, TaskId, WebSpec};
+use crate::{
+    AccountWait, AccountWaitTarget, Ask, DuplicatePolicy, Failure, FailureKind, Finished, Task,
+    TaskId, WebSpec, naming,
+};
 
 /// 换上输出前在任务目录里写下的标记（见 [`placed`]）。
 const PLACING: &str = "placing";
@@ -53,6 +59,9 @@ pub enum WebProgress {
 /// 备好了的网页视频任务。
 pub(super) struct WebRun {
     pub cancel: CancellationToken,
+    pub speed_limit: tokio::sync::watch::Sender<Option<NonZeroU64>>,
+    /// 运行期最新观测到的已下字节数（仅在暂停/失败/等待登录停下时低频落盘）
+    pub saved_bytes: Arc<AtomicU64>,
     /// 停下的结果，连同收尾时核心没删掉的东西
     pub work: Work<(Outcome, Vec<Leftover>)>,
 }
@@ -62,12 +71,15 @@ pub(super) enum Outcome {
     Finished(Finished),
     Paused,
     Failed(Failure),
+    AccountRequired(AccountWait),
 }
 
 /// 一次运行停下的原因。
 enum Stop {
     Paused,
     Failed(Failure),
+    AccountRequired(AccountWait),
+    CollateralReset(String),
 }
 
 impl Stop {
@@ -79,21 +91,23 @@ impl Stop {
     }
 
     fn core(error: &hs_m3u8_core::Error) -> Stop {
-        if matches!(
-            super::hooks::plugin_hook_error(error),
-            Some(PluginError::Cancelled)
-        ) {
-            return Stop::Paused;
+        match super::hooks::plugin_hook_error(error) {
+            Some(PluginError::Cancelled) => return Stop::Paused,
+            Some(PluginError::CollateralReset(reason)) => {
+                return Stop::CollateralReset(reason.clone());
+            }
+            _ => {}
         }
         match error {
             hs_m3u8_core::Error::Cancelled => Stop::Paused,
-            error => Stop::Failed(Failure::of(error)),
+            error => Stop::Failed(Failure::of_web(error)),
         }
     }
 
     fn plugin(error: &PluginError) -> Stop {
         match error {
             PluginError::Cancelled => Stop::Paused,
+            PluginError::CollateralReset(reason) => Stop::CollateralReset(reason.clone()),
             error => Stop::Failed(Failure::of_plugin(error)),
         }
     }
@@ -104,11 +118,11 @@ impl Stop {
 }
 
 /// 一路：任务记着的格式、它在任务目录里的名字与合并时取的流。
-struct Lane<'a> {
-    key: &'a FormatKey,
+pub(super) struct Lane<'a> {
+    pub(super) key: &'a FormatKey,
     /// `video`、`audio`；只有一路时为 `media`
-    role: &'static str,
-    streams: Streams,
+    pub(super) role: &'static str,
+    pub(super) streams: Streams,
 }
 
 impl Lane<'_> {
@@ -117,20 +131,21 @@ impl Lane<'_> {
         match self.streams {
             Streams::Video => "视频",
             Streams::Audio => "音频",
+            Streams::Subtitles => "字幕",
             Streams::All => "唯一",
         }
     }
 
     /// 这一路下完的文件：`<路>.<扩展名>`（扩展名新建时校验过，只有字母与数字；没有时为 `bin`）。在即这一路下完了：
     /// 核心与插件都是写完才装上。
-    fn file(&self, work_dir: &Path) -> PathBuf {
+    pub(super) fn file(&self, work_dir: &Path) -> PathBuf {
         let ext = self.key.ext.as_deref().unwrap_or("bin");
         work_dir.join(format!("{}.{ext}", self.role))
     }
 }
 
 /// 任务的各路：视频与另配的音频，或只有一路。
-fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
+pub(super) fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
     match (&spec.video, &spec.audio) {
         (Some(video), Some(audio)) => vec![
             Lane {
@@ -144,25 +159,51 @@ fn lanes(spec: &WebSpec) -> Vec<Lane<'_>> {
                 streams: Streams::Audio,
             },
         ],
-        (Some(only), None) | (None, Some(only)) => vec![Lane {
+        (Some(only), None) => vec![Lane {
             key: only,
             role: "media",
             streams: Streams::All,
+        }],
+        (None, Some(only)) => vec![Lane {
+            key: only,
+            role: "media",
+            streams: Streams::Audio,
         }],
         (None, None) => unreachable!("存储的约束保证视频与音频至少有一个"),
     }
 }
 
-/// 一次运行里各步共用的。
+impl Container {
+    /// 分轨与合并使用相同容器，改用 MKV 后可直接重试未写出的 HLS 分轨。
+    pub(super) fn mux(self) -> Mux {
+        match self {
+            Container::Matroska => Mux::Matroska,
+            Container::Mp4 | Container::Original => Mux::Mp4,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WebExec<'a> {
+    proxy: &'a Proxy,
+    speed_limit: &'a tokio::sync::watch::Receiver<Option<NonZeroU64>>,
+    saved_bytes: &'a Arc<AtomicU64>,
+    cancel: &'a CancellationToken,
+    leftovers: &'a Mutex<Vec<Leftover>>,
+}
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
     id: TaskId,
     spec: &'a WebSpec,
-    /// 重新解析用的（网页地址、Cookie、期望的视频编号）
+    account_id: Option<&'a str>,
+    /// 重新解析用的（网页地址、Cookie、期望的视频编号与账号）
     request: &'a ResolveRequest,
     work_dir: &'a Path,
+    verified_dir: &'a Path,
     runner: &'a Arc<Runner>,
     proxy: &'a Proxy,
+    speed_limit: &'a tokio::sync::watch::Receiver<Option<NonZeroU64>>,
+    saved_bytes: &'a Arc<AtomicU64>,
     cancel: &'a CancellationToken,
     leftovers: &'a Mutex<Vec<Leftover>>,
 }
@@ -189,6 +230,9 @@ impl Shared {
         install_first: bool,
     ) -> WebRun {
         let cancel = CancellationToken::new();
+        let (speed_tx, speed_rx) = tokio::sync::watch::channel(task.speed_limit);
+        let saved_bytes = Arc::new(AtomicU64::new(task.web_saved_bytes));
+        let saved_for_run = saved_bytes.clone();
         let shared = self.clone();
         let (task, token) = (task.clone(), cancel.clone());
         let work = Box::pin(async move {
@@ -199,22 +243,41 @@ impl Shared {
             {
                 Ok(runner) => {
                     let leftovers = Mutex::new(Vec::new());
-                    let outcome = match shared
-                        .run_web(&task, runner, &proxy, &token, &leftovers)
-                        .await
-                    {
+                    let exec = WebExec {
+                        proxy: &proxy,
+                        speed_limit: &speed_rx,
+                        saved_bytes: &saved_for_run,
+                        cancel: &token,
+                        leftovers: &leftovers,
+                    };
+                    let outcome = match shared.run_web(&task, runner, exec).await {
                         Ok(finished) => Outcome::Finished(finished),
                         Err(Stop::Paused) => Outcome::Paused,
                         Err(Stop::Failed(failure)) => Outcome::Failed(failure),
+                        Err(Stop::AccountRequired(wait)) => Outcome::AccountRequired(wait),
+                        Err(Stop::CollateralReset(reason)) => Outcome::Failed(Failure {
+                            kind: FailureKind::Plugin,
+                            message: reason,
+                        }),
                     };
                     return (outcome, lock(&leftovers).split_off(0));
                 }
                 Err(Stop::Paused) => Outcome::Paused,
                 Err(Stop::Failed(failure)) => Outcome::Failed(failure),
+                Err(Stop::AccountRequired(wait)) => Outcome::AccountRequired(wait),
+                Err(Stop::CollateralReset(reason)) => Outcome::Failed(Failure {
+                    kind: FailureKind::Plugin,
+                    message: reason,
+                }),
             };
             (outcome, Vec::new())
         });
-        WebRun { cancel, work }
+        WebRun {
+            cancel,
+            speed_limit: speed_tx,
+            saved_bytes,
+            work,
+        }
     }
 
     async fn prepare_web_runner(
@@ -256,101 +319,277 @@ impl Shared {
         })
     }
 
-    /// 跑一次：上次已换上输出（换上后、写进存储前中断）的直接算完成；输出位置被占的先报出；有没下完的路时才解析网页、
-    /// 下它们；两路时合并；再换上输出。任务目录留到完成写进存储之后再删（见 `Shared::track_web`）。
+    /// 跑一次（若常驻进程被其他卡死请求连带终止则自动续传恢复至多 1 次）。
     async fn run_web(
         self: &Arc<Self>,
         task: &Task,
         runner: Arc<Runner>,
-        proxy: &Proxy,
-        cancel: &CancellationToken,
-        leftovers: &Mutex<Vec<Leftover>>,
+        exec: WebExec<'_>,
     ) -> Result<Finished, Stop> {
-        let spec = task.spec.web().expect("只为网页视频任务开始");
-        let work_dir = task
+        let mut collateral_resets = 0usize;
+        loop {
+            match self.run_web_once(task, runner.clone(), exec).await {
+                Err(Stop::CollateralReset(_))
+                    if !exec.cancel.is_cancelled() && collateral_resets < 1 =>
+                {
+                    collateral_resets += 1;
+                    let refreshed = self
+                        .plugins
+                        .runner(&task.spec.web().expect("网页任务").plugin)
+                        .unwrap_or_else(|| runner.clone());
+                    if !Arc::ptr_eq(&refreshed, &runner) {
+                        return self.run_web_once(task, refreshed, exec).await;
+                    }
+                }
+                Err(Stop::CollateralReset(reason)) => {
+                    return Err(Stop::failed(FailureKind::Plugin, reason));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn run_web_once(
+        self: &Arc<Self>,
+        task: &Task,
+        runner: Arc<Runner>,
+        exec: WebExec<'_>,
+    ) -> Result<Finished, Stop> {
+        let WebExec {
+            proxy,
+            speed_limit,
+            saved_bytes,
+            cancel,
+            leftovers,
+        } = exec;
+        let current_task = self.task(task.id).unwrap_or_else(|_| task.clone());
+        // 若此前该任务因取消逾 10s 将常驻槽置入排干态，须等待旧进程上该任务的残余阻塞 I/O 落定后再访问暂存与核验目录
+        tokio::select! {
+            () = cancel.cancelled() => return Err(Stop::Paused),
+            () = runner.wait_task_settled(current_task.id.0) => {}
+        }
+        let spec = current_task.spec.web().expect("只为网页视频任务开始");
+        let work_dir = current_task
             .work_dir
             .clone()
             .expect("网页视频任务新建时定下任务目录");
-        let output = &spec.path;
+        let verified_dir = self
+            .plugins
+            .home()
+            .verified_task_dir(&spec.plugin, task.id.0);
+        let mut target_output = spec.path.clone();
         let lanes = lanes(spec);
-        let files: Vec<PathBuf> = lanes.iter().map(|lane| lane.file(&work_dir)).collect();
-        // 一路且保持原样时直接换上它，别的合并（或转封装）进任务目录里的 `merged.<输出的扩展名>` 再换上
-        let source = match files.as_slice() {
-            [only] if spec.container == Container::Original => only.clone(),
-            _ => {
-                let ext = output
-                    .extension()
-                    .expect("输出的名字新建时带扩展名")
-                    .to_string_lossy();
-                work_dir.join(format!("merged.{ext}"))
-            }
+        let single_original = lanes.len() == 1 && spec.container == Container::Original;
+        let merged_target = if single_original {
+            None
+        } else {
+            let ext = target_output
+                .extension()
+                .filter(|ext| !ext.is_empty())
+                .ok_or_else(|| {
+                    Stop::failed(
+                        FailureKind::Malformed,
+                        format!("输出文件缺少扩展名 · {}", target_output.display()),
+                    )
+                })?
+                .to_string_lossy();
+            Some(work_dir.join(format!("merged.{ext}")))
         };
-        if placed(&work_dir, &source, output).await? {
+
+        let candidate_sources: Vec<PathBuf> = match &merged_target {
+            Some(merged) => vec![merged.clone()],
+            None => vec![lanes[0].file(&verified_dir), lanes[0].file(&work_dir)],
+        };
+        if placed(&work_dir, &candidate_sources, &target_output).await? {
             return Ok(Finished {
                 duration: None,
-                bytes: size_of(output).await?,
+                bytes: size_of(&target_output).await?,
                 resolution: None,
             });
         }
-        if exists(output).await? {
-            return Err(output_taken(output));
+
+        if let Some(parent) = target_output.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| Stop::disk(parent, &error))?;
         }
         tokio::fs::create_dir_all(&work_dir)
             .await
             .map_err(|error| Stop::disk(&work_dir, &error))?;
+        let account_id = current_task.plugin_account.clone();
+        if let Some(ref bound) = account_id {
+            let exists = {
+                let mut store = lock(&self.store);
+                let tx = store
+                    .transaction()
+                    .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?;
+                store::plugin_accounts(&tx, &spec.plugin)
+                    .map_err(|error| Stop::failed(FailureKind::Disk, error.to_string()))?
+                    .iter()
+                    .any(|a| &a.account_id == bound)
+            };
+            if !exists {
+                return Err(Stop::AccountRequired(AccountWait {
+                    plugin: spec.plugin.clone(),
+                    reason: AccountReason::Expired,
+                    target: AccountWaitTarget::Specific(bound.clone()),
+                    message: String::new(),
+                    prompt: Some(crate::AccountWaitPrompt::BoundAccountLoggedOut),
+                }));
+            }
+        }
+        let effective = self.effective_headers(current_task.id, &current_task.spec.headers);
         let request = ResolveRequest {
-            url: task.spec.url.clone(),
-            cookies: cookies(&task.spec.url, &task.spec.headers),
+            url: current_task.spec.url.clone(),
+            cookies: cookies(&current_task.spec.url, &effective),
             expected_id: Some(spec.video_id.clone()),
+            account_id: account_id.clone(),
         };
         // 系统代理按网页地址定下一个，解析与下载都走它：直链与出口绑定，而格式地址的主机可能在系统代理的例外里
         let proxy = match proxy {
             Proxy::System => hs_m3u8_core::system_proxy()
                 .map_err(|error| Stop::core(&error))?
-                .and_then(|system| system.proxy_for(&task.spec.url).cloned())
+                .and_then(|system| system.proxy_for(&current_task.spec.url).cloned())
                 .map_or(Proxy::Direct, Proxy::Url),
             Proxy::Direct | Proxy::Url(_) => proxy.clone(),
         };
         let mut resolution = None;
-        // 合并出的还在（上次合并完、换上前中断）时不再合并
-        if !exists(&source).await? {
-            let initial = Ctx {
-                id: task.id,
-                spec,
-                request: &request,
-                work_dir: &work_dir,
-                runner: &runner,
-                proxy: &proxy,
-                cancel,
-                leftovers,
-            };
-            let runner = self.fetch_lanes(initial, &lanes, &files).await?;
-            if source != files[0] {
+        let mut duration = None;
+        let source = match &merged_target {
+            Some(merged) if exists(merged).await? => merged.clone(),
+            Some(merged) => {
+                let initial = Ctx {
+                    id: current_task.id,
+                    spec,
+                    account_id: account_id.as_deref(),
+                    request: &request,
+                    work_dir: &work_dir,
+                    verified_dir: &verified_dir,
+                    runner: &runner,
+                    proxy: &proxy,
+                    speed_limit,
+                    saved_bytes,
+                    cancel,
+                    leftovers,
+                };
+                let (runner, lane_files) = self.fetch_lanes(initial, &lanes).await?;
                 let ctx = Ctx {
                     runner: &runner,
                     ..initial
                 };
-                resolution = self.merge(ctx, &lanes, &files, &source).await?;
+                (resolution, duration) = self.merge(ctx, &lanes, &lane_files, merged).await?;
+                merged.clone()
+            }
+            None => {
+                let initial = Ctx {
+                    id: current_task.id,
+                    spec,
+                    account_id: account_id.as_deref(),
+                    request: &request,
+                    work_dir: &work_dir,
+                    verified_dir: &verified_dir,
+                    runner: &runner,
+                    proxy: &proxy,
+                    speed_limit,
+                    saved_bytes,
+                    cancel,
+                    leftovers,
+                };
+                let (_runner, mut lane_files) = self.fetch_lanes(initial, &lanes).await?;
+                lane_files.remove(0)
+            }
+        };
+
+        // 落盘前对齐第 6 批重名策略：若非覆盖模式下目标路径在下载期间被外部新文件占用，
+        // 自动编号策略生成空闲路径并记录 renamed_from；询问策略报 OutputTaken 并完整保留 verified/ 与 work_dir。
+        if !current_task.overwrite && exists(&target_output).await? {
+            let on_duplicate = self
+                .settings()
+                .map(|s| s.on_duplicate)
+                .unwrap_or(DuplicatePolicy::Ask);
+            match on_duplicate {
+                DuplicatePolicy::Ask => return Err(output_taken(&target_output)),
+                DuplicatePolicy::AutoNumber => {
+                    target_output = self
+                        .auto_number_web_output(current_task.id, spec.container, &target_output)
+                        .await?;
+                }
             }
         }
-        place(&work_dir, &source, output).await?;
+
+        place(
+            &work_dir,
+            &source,
+            &target_output,
+            current_task.overwrite,
+            current_task.id,
+        )
+        .await?;
         Ok(Finished {
-            duration: None,
-            bytes: size_of(output).await?,
+            duration,
+            bytes: size_of(&target_output).await?,
             resolution,
         })
     }
 
-    /// 解析网页，核对还是同一个视频（视频编号）；以多为插件过时的种类失败时，开着自动更新的先升到新版再试一次。
+    /// 当非覆盖模式的网页任务在落盘前发现目标路径已被外部文件占用且设置为「自动编号」时，选出新文件名并更新存储。
+    async fn auto_number_web_output(
+        &self,
+        id: TaskId,
+        container: Container,
+        occupied_output: &Path,
+    ) -> Result<PathBuf, Stop> {
+        let folder = occupied_output
+            .parent()
+            .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出路径缺少父目录"))?
+            .to_path_buf();
+        let orig_name = occupied_output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出文件名不是 UTF-8"))?
+            .to_owned();
+        let taken = self
+            .write(|tx| store::taken_except(tx, Some(id)))
+            .map_err(|err| Stop::failed(FailureKind::Disk, err.to_string()))?;
+        let folder_c = folder.clone();
+        let orig_c = orig_name.clone();
+        let (_new_name, new_path) = tokio::task::spawn_blocking(move || {
+            naming::file_output_for(&folder_c, &orig_c, &taken)
+        })
+        .await
+        .expect("自动编号不会 panic")
+        .map_err(|err| Stop::failed(FailureKind::Disk, err.to_string()))?;
+        let mut store_guard = lock(&self.store);
+        let updated = self
+            .write_in(&mut store_guard, |tx| {
+                let current = store::get(tx, id)?.ok_or(crate::Error::NotFound(id))?;
+                store::set_web_output(tx, id, container, &new_path)?;
+                if current.renamed_from.is_none() {
+                    store::set_renamed_from(tx, id, Some(&orig_name))?;
+                }
+                store::get(tx, id)?.ok_or(crate::Error::NotFound(id))
+            })
+            .map_err(|err| Stop::failed(FailureKind::Disk, err.to_string()))?;
+        self.events.send(Event::Changed {
+            task: Box::new(updated),
+        });
+        Ok(new_path)
+    }
+
+    /// 解析网页，执行两步核对（解析器 `source` + 资源 `video_id`）；以多为插件过时的种类失败时，开着自动更新的先升到新版再试一次。
     async fn resolve_web(
         self: &Arc<Self>,
-        id: TaskId,
-        spec: &WebSpec,
-        request: &ResolveRequest,
-        proxy: &Proxy,
-        cancel: &CancellationToken,
+        base: Ctx<'_>,
         runner: &mut Arc<Runner>,
     ) -> Result<Media, Stop> {
+        let (id, spec, account_id, request, proxy, cancel) = (
+            base.id,
+            base.spec,
+            base.account_id,
+            base.request,
+            base.proxy,
+            base.cancel,
+        );
         self.web_progress(id, WebProgress::Resolving);
         let proxy_url = super::resolve::proxy_url_for(proxy, &request.url)
             .map_err(|error| Stop::plugin(&error))?;
@@ -364,14 +603,18 @@ impl Shared {
             );
             async move {
                 shared.plugins.ensure_runtimes().await?;
-                using
-                    .resolve(&request, proxy_url.as_ref(), &cancel)
-                    .await
-                    .inspect_err(|error| {
-                        if let PluginError::Broken(reason) = error {
-                            shared.plugin_broken(&plugin, &using, reason.clone());
-                        }
-                    })
+                let first = using.resolve(&request, proxy_url.as_ref(), &cancel).await;
+                let retried = match first {
+                    Err(PluginError::CollateralReset(_)) if !cancel.is_cancelled() => {
+                        using.resolve(&request, proxy_url.as_ref(), &cancel).await
+                    }
+                    other => other,
+                };
+                retried.inspect_err(|error| {
+                    if let PluginError::Broken(reason) = error {
+                        shared.plugin_broken(&plugin, &using, reason.clone());
+                    }
+                })
             }
         };
         let output = match once(runner.clone()).await {
@@ -380,12 +623,14 @@ impl Shared {
                 match newer {
                     Some(newer) => {
                         *runner = newer.clone();
-                        once(newer).await.map_err(|err| Stop::plugin(&err))?
+                        once(newer)
+                            .await
+                            .map_err(|err| self.map_web_plugin_error(spec, account_id, err))?
                     }
-                    None => return Err(Stop::plugin(&error)),
+                    None => return Err(self.map_web_plugin_error(spec, account_id, error)),
                 }
             }
-            other => other.map_err(|error| Stop::plugin(&error))?,
+            other => other.map_err(|error| self.map_web_plugin_error(spec, account_id, error))?,
         };
         let ResolveOutput::Media(media) = output else {
             return Err(Stop::failed(
@@ -393,6 +638,15 @@ impl Shared {
                 "网页返回的内容已不再是单个视频",
             ));
         };
+        if media.source != spec.extractor {
+            return Err(Stop::failed(
+                FailureKind::WebGone,
+                format!(
+                    "网页资源的解析器来源已更换（{}，原为 {}）",
+                    media.source, spec.extractor
+                ),
+            ));
+        }
         if media.id != spec.video_id {
             return Err(Stop::failed(
                 FailureKind::WebGone,
@@ -402,43 +656,139 @@ impl Shared {
         Ok(*media)
     }
 
-    /// 下没下完的各路（`files` 与 `lanes` 一一对应）；都下完了时不解析网页。直链被拒或没了（过期、与出口绑定）时
-    /// 重新解析、换新的直链再下，至多 [`RELINKS`] 次。
+    fn map_web_plugin_error(
+        &self,
+        spec: &WebSpec,
+        task_account: Option<&str>,
+        error: PluginError,
+    ) -> Stop {
+        match error {
+            PluginError::AccountRequired {
+                reason: AccountReason::Forbidden,
+                message,
+                ..
+            } => Stop::failed(FailureKind::WebDenied, message),
+            PluginError::AccountRequired {
+                reason,
+                account_id: _,
+                message,
+            } => {
+                // 严格以宿主任务实际绑定的 task_account 为准，禁止匿名槽不可信插件返回的 account_id 污染其他活跃账号或伪造 Specific 绑定
+                let used = task_account.map(str::to_owned);
+                let target = if let Some(acc) = used {
+                    if reason == AccountReason::Expired {
+                        let _ = self
+                            .write(|tx| store::mark_plugin_account_expired(tx, &spec.plugin, &acc));
+                        self.plugin_changed(&spec.plugin);
+                    }
+                    AccountWaitTarget::Specific(acc)
+                } else {
+                    AccountWaitTarget::AnyAccount
+                };
+                let prompt = message
+                    .trim()
+                    .is_empty()
+                    .then_some(crate::AccountWaitPrompt::SignInRequired);
+                Stop::AccountRequired(AccountWait {
+                    plugin: spec.plugin.clone(),
+                    reason,
+                    target,
+                    message,
+                    prompt,
+                })
+            }
+            other => Stop::plugin(&other),
+        }
+    }
+
+    /// 下没下完的各路（优先复用 `verified/` 或 `work_dir` 中已核验完成的分轨）；都下完了时不解析网页。
     async fn fetch_lanes(
         self: &Arc<Self>,
         base: Ctx<'_>,
         lanes: &[Lane<'_>],
-        files: &[PathBuf],
-    ) -> Result<Arc<Runner>, Stop> {
+    ) -> Result<(Arc<Runner>, Vec<PathBuf>), Stop> {
         let mut runner = base.runner.clone();
-        let mut have = Vec::with_capacity(files.len());
-        for file in files {
-            have.push(if exists(file).await? {
-                Some(size_of(file).await?)
-            } else {
-                None
-            });
+        let staging_dir = runner.slot_staging_task_dir(base.account_id, base.id.0);
+        let mut have: Vec<Option<(PathBuf, u64)>> = Vec::with_capacity(lanes.len());
+        for lane in lanes {
+            let verified_file = lane.file(base.verified_dir);
+            let work_file = lane.file(base.work_dir);
+            let staging_file = lane.file(&staging_dir);
+            if exists(&verified_file).await? {
+                match verify_track_file(&verified_file, lane.key.size).await {
+                    Ok(bytes) => {
+                        have.push(Some((verified_file, bytes)));
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = tokio::fs::remove_file(&verified_file).await;
+                    }
+                }
+            }
+            if exists(&work_file).await? {
+                let bytes = size_of(&work_file).await?;
+                have.push(Some((work_file, bytes)));
+                continue;
+            }
+            if exists(&staging_file).await? {
+                tokio::fs::create_dir_all(base.verified_dir)
+                    .await
+                    .map_err(|err| Stop::disk(base.verified_dir, &err))?;
+                if let Some(verified_root) = base.verified_dir.parent() {
+                    solen_plugin::restrict_path_to_current_user(verified_root)
+                        .map_err(|err| Stop::disk(verified_root, &err))?;
+                }
+                solen_plugin::restrict_path_to_current_user(base.verified_dir)
+                    .map_err(|err| Stop::disk(base.verified_dir, &err))?;
+                match promote_and_verify_staged_track(
+                    &runner,
+                    &staging_file,
+                    &verified_file,
+                    lane.key.size,
+                    runner.is_multiplex(),
+                )
+                .await
+                {
+                    Ok(bytes) => {
+                        have.push(Some((verified_file, bytes)));
+                        continue;
+                    }
+                    Err(_) => {
+                        if runner.verify_staging_file_parent(&staging_file).is_ok() {
+                            let _ = tokio::fs::remove_file(&staging_file).await;
+                        }
+                        let _ = tokio::fs::remove_file(&verified_file).await;
+                    }
+                }
+            }
+            have.push(None);
         }
         if have.iter().all(Option::is_some) {
-            return Ok(runner);
+            let paths = have
+                .into_iter()
+                .map(|opt| opt.expect("上面已核对全部存在").0)
+                .collect();
+            return Ok((runner, paths));
         }
-        let mut info = self
-            .resolve_web(
-                base.id,
-                base.spec,
-                base.request,
-                base.proxy,
-                base.cancel,
-                &mut runner,
-            )
-            .await?;
+
+        let done_sum: u64 = have.iter().flatten().map(|(_, sz)| *sz).sum();
+        base.saved_bytes.fetch_max(done_sum, Ordering::Relaxed);
+
+        let mut info = self.resolve_web(base, &mut runner).await?;
+        // 启动下载前先对所有未完成轨统一核对 FormatKey 仍然匹配，避免下载一半才发现另一轨规格已变
+        for (idx, lane) in lanes.iter().enumerate() {
+            if have[idx].is_none() {
+                find(&info, lane.key)?;
+            }
+        }
+
         let mut received = 0;
-        for (index, (lane, file)) in lanes.iter().zip(files).enumerate() {
+        for (index, lane) in lanes.iter().enumerate() {
             if have[index].is_some() {
                 continue;
             }
             let mut relinks = 0;
-            loop {
+            let (ready_path, ready_size) = loop {
                 let format = find(&info, lane.key)?;
                 // 交回插件的那一路由它重新解析后自己等
                 if let Some(until) = format
@@ -452,8 +802,8 @@ impl Shared {
                 let total = lanes
                     .iter()
                     .zip(&have)
-                    .map(|(lane, size)| {
-                        size.or_else(|| {
+                    .map(|(lane, ready)| {
+                        ready.as_ref().map(|(_, size)| *size).or_else(|| {
                             info.find(lane.key)
                                 .and_then(|format| format.size)
                                 .map(|size| size.bytes)
@@ -463,7 +813,7 @@ impl Shared {
                 let at = Position {
                     part: index,
                     parts: lanes.len(),
-                    done: have.iter().flatten().sum(),
+                    done: have.iter().flatten().map(|(_, sz)| *sz).sum(),
                     total,
                     received,
                 };
@@ -471,10 +821,10 @@ impl Shared {
                     runner: &runner,
                     ..base
                 };
-                match self.fetch_part(ctx, at, lane, &info, format, file).await {
-                    Ok(read) => {
+                match self.fetch_part(ctx, at, lane, &info, format).await {
+                    Ok((path, bytes, read)) => {
                         received += read;
-                        break;
+                        break (path, bytes);
                     }
                     Err(Stop::Failed(failure)) if relinkable(failure.kind) => {
                         if relinks == RELINKS {
@@ -484,27 +834,23 @@ impl Shared {
                             ));
                         }
                         relinks += 1;
-                        info = self
-                            .resolve_web(
-                                base.id,
-                                base.spec,
-                                base.request,
-                                base.proxy,
-                                base.cancel,
-                                &mut runner,
-                            )
-                            .await?;
+                        info = self.resolve_web(base, &mut runner).await?;
                     }
                     Err(stop) => return Err(stop),
                 }
-            }
-            have[index] = Some(size_of(file).await?);
+            };
+            have[index] = Some((ready_path, ready_size));
+            let now_done: u64 = have.iter().flatten().map(|(_, sz)| *sz).sum();
+            base.saved_bytes.store(now_done, Ordering::Relaxed);
         }
-        Ok(runner)
+        let paths = have
+            .into_iter()
+            .map(|opt| opt.expect("所有分轨均已就绪").0)
+            .collect();
+        Ok((runner, paths))
     }
 
-    /// 下一路 `lane`（这次解析的结果 `info` 里认出的格式为 `format`）到 `file`（这一路下完时由核心或插件装上），
-    /// 返回这次从网络读到的字节数（交回插件下时按它报的已下字节、减去开始时已有的算）。
+    /// 下一路 `lane`（这次解析的结果 `media` 里认出的格式为 `format`），返回 `(已核验成品路径, 文件大小, 本次网络读取字节)`。
     async fn fetch_part(
         &self,
         ctx: Ctx<'_>,
@@ -512,12 +858,12 @@ impl Shared {
         lane: &Lane<'_>,
         media: &Media,
         format: &Format,
-        file: &Path,
-    ) -> Result<u64, Stop> {
+    ) -> Result<(PathBuf, u64, u64), Stop> {
         let reporter = Reporter {
             events: self.events.clone(),
             id: ctx.id,
             at,
+            saved_bytes: ctx.saved_bytes.clone(),
         };
         match route(format) {
             Route::Unsupported(reason) => Err(Stop::failed(
@@ -525,40 +871,132 @@ impl Shared {
                 format!("格式 {} {reason}", format.id),
             )),
             Route::Plugin => {
-                // 插件报的已下字节含 `.part` 里原有的：以第一次报的为起点
-                let read = Mutex::new(None::<(u64, u64)>);
-                let request = ctx.request.for_download(media);
-                let proxy_url = super::resolve::proxy_url_for(ctx.proxy, &request.url)
-                    .map_err(|error| Stop::plugin(&error))?;
                 self.plugins
                     .ensure_runtimes()
                     .await
                     .map_err(|error| Stop::plugin(&error))?;
-                ctx.runner
-                    .download(
-                        &request,
-                        lane.key,
-                        file,
-                        proxy_url.as_ref(),
-                        &|bytes, _total| {
-                            let mut read = lock(&read);
-                            let (start, _) = *read.get_or_insert((bytes, bytes));
-                            *read = Some((start, bytes));
-                            reporter.send(bytes, bytes.saturating_sub(start));
-                        },
-                        ctx.cancel,
-                    )
-                    .await
-                    .map_err(|error| {
-                        if let PluginError::Broken(reason) = &error {
-                            self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
+                let staging_dir = ctx.runner.slot_staging_task_dir(ctx.account_id, ctx.id.0);
+                let staging_file = lane.file(&staging_dir);
+                let verified_file = lane.file(ctx.verified_dir);
+                let read = Mutex::new(None::<(u64, u64)>);
+                let current_limit = *ctx.speed_limit.borrow();
+                let mut request = ctx.request.for_download(media);
+                request.speed_limit = current_limit.map(NonZeroU64::get);
+                request.task_id = Some(ctx.id.0);
+
+                let downloaded = if ctx.runner.is_multiplex() {
+                    let proxy_url = super::resolve::proxy_url_for(ctx.proxy, &request.url)
+                        .map_err(|err| Stop::plugin(&err))?;
+                    let _guard = self.speed.enter_multiplex_plugin(
+                        ctx.id,
+                        ctx.spec.plugin.clone(),
+                        ctx.runner.business_slot_key_for(ctx.account_id),
+                        current_limit,
+                    );
+                    if let Some((_, ref snapshot)) = self
+                        .speed
+                        .update_multiplex_task_limit(ctx.id, current_limit)
+                    {
+                        ctx.runner.update_control(None, None, Some(snapshot)).await;
+                    }
+                    let speed_mgr = self.speed.clone();
+                    ctx.runner
+                        .download(
+                            &request,
+                            lane.key,
+                            &staging_file,
+                            proxy_url.as_ref(),
+                            &|bytes, _total| {
+                                let mut read = lock(&read);
+                                let (start, prev) = *read.get_or_insert((bytes, bytes));
+                                let delta = bytes.saturating_sub(prev);
+                                *read = Some((start, bytes));
+                                speed_mgr.record_multiplex_plugin_bytes(delta);
+                                reporter.send(bytes, bytes.saturating_sub(start));
+                            },
+                            ctx.cancel,
+                        )
+                        .await
+                } else {
+                    let task_limit = solen_relay::SpeedLimit::new(current_limit);
+                    let relay = self
+                        .speed
+                        .start_plugin_relay(ctx.proxy, task_limit.clone())
+                        .map_err(|reason| Stop::failed(FailureKind::Other, reason))?;
+                    let mut speed_rx = ctx.speed_limit.clone();
+                    let sync_cancel = CancellationToken::new();
+                    let sync_done = sync_cancel.clone();
+                    let sync_limit = task_limit.clone();
+                    let sync_task = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                () = sync_done.cancelled() => break,
+                                changed = speed_rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    sync_limit.set(*speed_rx.borrow_and_update());
+                                }
+                            }
                         }
-                        Stop::plugin(&error)
-                    })?;
+                    });
+                    let res = ctx
+                        .runner
+                        .download(
+                            &request,
+                            lane.key,
+                            &staging_file,
+                            Some(relay.proxy_url()),
+                            &|bytes, _total| {
+                                let mut read = lock(&read);
+                                let (start, _) = *read.get_or_insert((bytes, bytes));
+                                *read = Some((start, bytes));
+                                reporter.send(bytes, bytes.saturating_sub(start));
+                            },
+                            ctx.cancel,
+                        )
+                        .await;
+                    sync_cancel.cancel();
+                    let _ = sync_task.await;
+                    drop(relay);
+                    res
+                };
+
+                downloaded.map_err(|error| {
+                    if let PluginError::Broken(reason) = &error {
+                        self.plugin_broken(&ctx.spec.plugin, ctx.runner, reason.clone());
+                    }
+                    self.map_web_plugin_error(ctx.spec, ctx.account_id, error)
+                })?;
+
+                // 先同卷移出子进程沙盒白名单至宿主私有 verified/，并在同一已打开句柄上校验普通文件、nlink == 1 与大小；
+                // 常驻 multiplex 子进程跨请求存活，通过已打开干净句柄流式写出全新宿主私有 inode，彻底切断子进程未关闭可写 fd/mmap。
+                tokio::fs::create_dir_all(ctx.verified_dir)
+                    .await
+                    .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
+                if let Some(verified_root) = ctx.verified_dir.parent() {
+                    solen_plugin::restrict_path_to_current_user(verified_root)
+                        .map_err(|err| Stop::disk(verified_root, &err))?;
+                }
+                solen_plugin::restrict_path_to_current_user(ctx.verified_dir)
+                    .map_err(|err| Stop::disk(ctx.verified_dir, &err))?;
+                let verified_size = promote_and_verify_staged_track(
+                    ctx.runner,
+                    &staging_file,
+                    &verified_file,
+                    lane.key.size,
+                    ctx.runner.is_multiplex(),
+                )
+                .await
+                .map_err(|reason| Stop::failed(FailureKind::Integrity, reason))?;
+                let _ = tokio::fs::remove_dir(&staging_dir).await;
                 let read = *lock(&read);
-                Ok(read.map_or(0, |(start, now)| now.saturating_sub(start)))
+                let net_read = read.map_or(0, |(start, now)| now.saturating_sub(start));
+                Ok((verified_file, verified_size, net_read))
             }
             Route::Own => {
+                let _core_web = self.speed.enter_core_web();
+                let work_file = lane.file(ctx.work_dir);
                 let url = Url::parse(&format.url).map_err(|error| {
                     Stop::failed(
                         FailureKind::WebExtract,
@@ -575,45 +1013,57 @@ impl Shared {
                 }
                 source.http.proxy = ctx.proxy.clone();
                 let part_dir = ctx.work_dir.join(format!("{}.hsdl", lane.role));
-                if format.protocol == Protocol::Hls {
+                let net_read = if format.protocol == Protocol::Hls {
                     if !format.hooks.is_empty() {
                         self.plugins
                             .ensure_runtimes()
                             .await
                             .map_err(|error| Stop::plugin(&error))?;
                     }
-                    let hook_guard = super::hooks::HlsHookGuard::build(
-                        &ctx.request.url,
-                        format,
-                        ctx.runner,
-                        ctx.work_dir,
-                        lane.role,
-                        self.runtime.clone(),
-                        ctx.cancel,
-                    )
-                    .await
-                    .map_err(|error| Stop::plugin(&error))?;
+                    let hook_guard =
+                        super::hooks::HlsHookGuard::build(super::hooks::HookBuildContext {
+                            page_url: &ctx.request.url,
+                            format,
+                            runner: ctx.runner,
+                            task_id: ctx.id,
+                            account_id: ctx.account_id,
+                            role: lane.role,
+                            runtime: self.runtime.clone(),
+                            parent_cancel: ctx.cancel,
+                        })
+                        .await
+                        .map_err(|error| Stop::plugin(&error))?;
                     if let Some(guard) = &hook_guard {
                         source.hooks = guard.hooks.clone();
                     }
-                    let mut output = OutputOptions::new(Target::Mp4(file.to_path_buf()));
+                    let mut output = OutputOptions::new(Target::File(MergedFile {
+                        path: work_file.clone(),
+                        container: ctx.spec.container.mux(),
+                    }));
                     output.work_dir = Some(part_dir);
                     let mut request = JobRequest::new(source, output);
+                    // 仅在从混流格式无损提取原音轨时置 audio_only；原本就是纯音频的 HLS 格式保持 false，
+                    // 确保升级前已写盘（audio_only = false）的纯音频 HLS 路可直接续传而不触发 TracksMismatch。
+                    request.audio_only = lane.streams == Streams::Audio && format.video.maybe();
                     request.live = None;
+                    request.speed_limit = *ctx.speed_limit.borrow();
                     let fetched = self.fetch_hls(request, ctx, reporter).await;
                     if let Some(guard) = hook_guard {
                         guard.close().await;
                     }
-                    fetched
+                    fetched?
                 } else {
-                    let mut output = FileOutputOptions::new(file.to_path_buf());
+                    let mut output = FileOutputOptions::new(work_file.clone());
                     output.work_dir = Some(part_dir);
                     let mut request = FileRequest::new(source, output);
-                    request.chunk_size = format.chunk_size.and_then(std::num::NonZeroU64::new);
+                    request.chunk_size = format.chunk_size.and_then(NonZeroU64::new);
+                    request.speed_limit = *ctx.speed_limit.borrow();
                     // 地址每次解析都不同；网站给的大小不一定准，不拿它核对下到的长度
                     request.identity = Some(identity(ctx.spec, lane.key));
-                    self.fetch_file(request, ctx, reporter).await
-                }
+                    self.fetch_file(request, ctx, reporter).await?
+                };
+                let bytes = size_of(&work_file).await?;
+                Ok((work_file, bytes, net_read))
             }
         }
     }
@@ -625,26 +1075,47 @@ impl Shared {
         ctx: Ctx<'_>,
         reporter: Reporter,
     ) -> Result<u64, Stop> {
-        let job = self
-            .engine
-            .start_file(request)
-            .map_err(|error| Stop::core(&error))?;
+        let part_dir = request
+            .output
+            .work_dir
+            .clone()
+            .expect("网页视频分轨总有独立任务目录");
+        let job = crate::file::preflight_and_start_file(
+            &self.engine,
+            request,
+            &part_dir,
+            true,
+            ctx.cancel,
+        )
+        .await
+        .map_err(|error| Stop::core(&error))?;
         let control = job.control();
         let finished = CancellationToken::new();
+        let speed = self.speed.clone();
+        let mut last_received = 0u64;
         let forwarding = tokio::spawn(throttled(
             control.progress(),
             finished.clone(),
             move |progress: hs_m3u8_core::FileProgress| {
+                let delta = progress.received.saturating_sub(last_received);
+                last_received = progress.received;
+                speed.record_core_bytes(delta);
                 reporter.send(progress.bytes, progress.received);
             },
         ));
+        let mut speed_rx = ctx.speed_limit.clone();
         let waiting = job.wait();
         tokio::pin!(waiting);
-        let result = tokio::select! {
-            result = &mut waiting => result,
-            () = ctx.cancel.cancelled() => {
-                control.cancel();
-                waiting.await
+        let result = loop {
+            tokio::select! {
+                result = &mut waiting => break result,
+                Ok(()) = speed_rx.changed() => {
+                    control.set_speed_limit(*speed_rx.borrow_and_update());
+                }
+                () = ctx.cancel.cancelled() => {
+                    control.cancel();
+                    break waiting.await;
+                }
             }
         };
         finished.cancel();
@@ -666,7 +1137,7 @@ impl Shared {
         }
     }
 
-    /// HLS 引擎下一路（点播），写成 MP4。
+    /// HLS 点播的一路，回调在任务结束后关闭。
     async fn fetch_hls(
         &self,
         request: JobRequest,
@@ -679,20 +1150,31 @@ impl Shared {
             .map_err(|error| Stop::core(&error))?;
         let control = job.control();
         let finished = CancellationToken::new();
+        let speed = self.speed.clone();
+        let mut last_received = 0u64;
         let forwarding = tokio::spawn(throttled(
             control.progress(),
             finished.clone(),
             move |progress: hs_m3u8_core::Progress| {
+                let delta = progress.received.saturating_sub(last_received);
+                last_received = progress.received;
+                speed.record_core_bytes(delta);
                 reporter.send(progress.bytes, progress.received);
             },
         ));
+        let mut speed_rx = ctx.speed_limit.clone();
         let waiting = job.wait();
         tokio::pin!(waiting);
-        let result = tokio::select! {
-            result = &mut waiting => result,
-            () = ctx.cancel.cancelled() => {
-                control.cancel();
-                waiting.await
+        let result = loop {
+            tokio::select! {
+                result = &mut waiting => break result,
+                Ok(()) = speed_rx.changed() => {
+                    control.set_speed_limit(*speed_rx.borrow_and_update());
+                }
+                () = ctx.cancel.cancelled() => {
+                    control.cancel();
+                    break waiting.await;
+                }
             }
         };
         finished.cancel();
@@ -702,6 +1184,7 @@ impl Shared {
         let received = control.progress().borrow().received;
         match result {
             Ok(output) => {
+                self.events.report_output(ctx.id, &output);
                 lock(ctx.leftovers).extend(output.leftovers);
                 Ok(received)
             }
@@ -714,19 +1197,15 @@ impl Shared {
         }
     }
 
-    /// 把各路下完的 `files` 合并（一路时转封装）成任务目录里的 `merged`，返回画面的宽高（没有视频时为 None）。合并进度至多每
-    /// [`PROGRESS_INTERVAL`] 报一次。
+    /// 把各路下完的 `files` 合并（一路时转封装或无损提取音频）成任务目录里的 `merged`，返回画面的宽高（没有视频时为 None）
+    /// 与时长。合并进度至多每 [`PROGRESS_INTERVAL`] 报一次。
     async fn merge(
         &self,
         ctx: Ctx<'_>,
         lanes: &[Lane<'_>],
         files: &[PathBuf],
         merged: &Path,
-    ) -> Result<Option<(u32, u32)>, Stop> {
-        let container = match ctx.spec.container {
-            Container::Matroska => hs_m3u8_core::remux::Container::Matroska,
-            Container::Mp4 | Container::Original => hs_m3u8_core::remux::Container::Mp4,
-        };
+    ) -> Result<(Option<(u32, u32)>, Option<Duration>), Stop> {
         let mut total = 0;
         for file in files {
             total += size_of(file).await?;
@@ -762,7 +1241,8 @@ impl Shared {
         let report = match hs_m3u8_core::merge_files(
             inputs,
             merged.to_path_buf(),
-            container,
+            ctx.spec.container.mux(),
+            None,
             ctx.cancel.child_token(),
             progress,
         )
@@ -798,10 +1278,25 @@ impl Shared {
                 ));
             }
         };
-        Ok(report.streams.iter().find_map(|stream| match stream.shape {
-            hs_m3u8_core::remux::Shape::Video { width, height, .. } => Some((width, height)),
-            hs_m3u8_core::remux::Shape::Audio { .. } => None,
-        }))
+        self.events.report_unused(id, &report);
+        let video = report.streams.iter().find_map(|stream| match stream.shape {
+            hs_m3u8_core::remux::Shape::Video { width, height, .. } => {
+                Some(((width, height), stream.duration))
+            }
+            hs_m3u8_core::remux::Shape::Audio { .. }
+            | hs_m3u8_core::remux::Shape::Subtitle { .. } => None,
+        });
+        let audio_duration = report.streams.iter().find_map(|stream| match stream.shape {
+            hs_m3u8_core::remux::Shape::Audio { .. } => Some(stream.duration),
+            hs_m3u8_core::remux::Shape::Video { .. }
+            | hs_m3u8_core::remux::Shape::Subtitle { .. } => None,
+        });
+        let resolution = video.map(|(size, _)| size).filter(|&(w, h)| w > 0 && h > 0);
+        let duration = video
+            .map(|(_, d)| d)
+            .or(audio_duration)
+            .filter(|d| !d.is_zero());
+        Ok((resolution, duration))
     }
 
     fn web_progress(&self, id: TaskId, progress: WebProgress) {
@@ -811,14 +1306,72 @@ impl Shared {
         });
     }
 
-    /// 放弃网页视频任务的文件：任务目录（各路的核心任务目录、下完的各路、合并的半成品）。输出要么不在（没做完），要么
-    /// 已是完整的（做完了的任务不放弃）。删不掉时报 [`crate::Error::ContentLeft`]。
-    pub(super) async fn discard_web(
+    /// 清理网页任务在插件宿主私有 `verified/` 与沙盒 `staging/` 中关联的每任务目录。
+    pub(super) async fn clean_web_plugin_artifacts(
         &self,
+        plugin: &str,
+        account_id: Option<&str>,
         id: TaskId,
-        work_dir: Option<&Path>,
-    ) -> Result<(), crate::Error> {
-        let Some(work_dir) = work_dir else {
+    ) {
+        let verified_dir = self.plugins.home().verified_task_dir(plugin, id.0);
+        let _ = remove_work_dir(&verified_dir).await;
+        if let Some(runner) = self.plugins.runner(plugin) {
+            let staging = runner.slot_staging_task_dir(account_id, id.0);
+            let _ = remove_work_dir(&staging).await;
+        }
+        let cache_root = self.plugins.home().cache_dir(plugin);
+        let task_folder = format!("task-{}", id.0);
+        let mut candidates = vec![
+            cache_root.join("staging").join(&task_folder),
+            cache_root
+                .join("anonymous")
+                .join("staging")
+                .join(&task_folder),
+        ];
+        if let Some(acc) = account_id {
+            candidates.push(
+                cache_root
+                    .join("accounts")
+                    .join(solen_plugin::account_dir_key(acc))
+                    .join("staging")
+                    .join(&task_folder),
+            );
+        }
+        for dir in candidates {
+            let _ = remove_work_dir(&dir).await;
+        }
+    }
+
+    /// 放弃网页视频任务的文件：先确认在途插件 I/O 已收尾，再删任务目录、`verified/task-<id>/`、`staging/task-<id>/`，
+    /// 并对声明了 `cleanup` 的插件尽最大努力发起 5 秒缓存清理。删不掉时报 [`crate::Error::ContentLeft`]。
+    pub(super) async fn discard_web(&self, task: &Task) -> Result<(), crate::Error> {
+        let id = task.id;
+        if let Some(spec) = task.spec.web() {
+            self.plugins
+                .home()
+                .slot_gates()
+                .wait_task_settled(&spec.plugin, id.0)
+                .await;
+            self.clean_web_plugin_artifacts(&spec.plugin, task.plugin_account.as_deref(), id)
+                .await;
+            if let Some(runner) = self.plugins.runner(&spec.plugin)
+                && runner.plugin().manifest.ops.contains(&Op::Cleanup)
+                && self.plugins.ensure_runtimes().await.is_ok()
+            {
+                for lane in lanes(spec) {
+                    let _ = runner
+                        .cleanup(
+                            &task.spec.url,
+                            task.plugin_account.as_deref(),
+                            &spec.video_id,
+                            &lane.key.id,
+                            &CancellationToken::new(),
+                        )
+                        .await;
+                }
+            }
+        }
+        let Some(work_dir) = task.work_dir.as_deref() else {
             return Ok(());
         };
         remove_work_dir(work_dir)
@@ -830,17 +1383,155 @@ impl Shared {
     }
 }
 
-/// 停着的网页视频任务 `spec` 在任务目录 `work_dir` 里已下的字节：下完的各路按文件，没下完的自己下的按核心记着的
-/// （[`hs_m3u8_core::Engine::inspect`]），交回插件下的按它的 `.part`。任务目录不在时为 0。
+/// 将插件写出的 `staging_file` 原子移入宿主私有 `verified/` 目录并执行同句柄防逃逸与大小核验。
+/// 当 `detach_open_fds` 为真（常驻 `multiplex` 模式）时，直接从该已核验句柄流式写出到全新宿主私有 inode `verified_file`
+/// 并删除原 inode，防止存活的常驻子进程利用未关闭的可写文件描述符或 `mmap` 在核验后篡改合并输入或用户最终输出文件。
+async fn promote_and_verify_staged_track(
+    runner: &solen_plugin::Runner,
+    staging_file: &Path,
+    verified_file: &Path,
+    expected_size: Option<u64>,
+    detach_open_fds: bool,
+) -> Result<u64, String> {
+    static VERIFY_STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+    // 在以宿主权限执行 rename 移走暂存文件前，先核验从插件 cache_dir 到暂存父目录的每一级分量均无符号链接或 NTFS Junction。
+    runner.verify_staging_file_parent(staging_file)?;
+
+    let parent = verified_file
+        .parent()
+        .ok_or_else(|| format!("核验路径缺少父目录：{}", verified_file.display()))?;
+    let name = verified_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("核验文件名无效：{}", verified_file.display()))?;
+    let nonce = VERIFY_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let incoming = parent.join(format!(".incoming-{nonce}-{name}"));
+    let isolating = parent.join(format!(".isolating-{nonce}-{name}"));
+    let _ = tokio::fs::remove_file(&incoming).await;
+    tokio::fs::rename(staging_file, &incoming)
+        .await
+        .map_err(|err| format!("插件未写出成品文件 {}：{err}", staging_file.display()))?;
+
+    let incoming_c = incoming.clone();
+    let isolating_c = isolating.clone();
+    let verified_c = verified_file.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<u64, String> {
+        use std::io::{Read as _, Write as _};
+
+        let result = (|| -> Result<u64, String> {
+            let (mut src_file, actual_size) = solen_plugin::open_verified_regular_file(&incoming_c)
+                .map_err(|err| format!("下载核验未通过（{}）：{err}", verified_c.display()))?;
+            if let Some(expected) = expected_size
+                && actual_size != expected
+            {
+                return Err(format!(
+                    "下载文件字节长度不符（{}：实际 {actual_size} 字节，预期 {expected} 字节）",
+                    verified_c.display()
+                ));
+            }
+            if !detach_open_fds {
+                drop(src_file);
+                std::fs::rename(&incoming_c, &verified_c).map_err(|err| {
+                    format!("移入核验成品 {} 失败：{err}", verified_c.display())
+                })?;
+                return Ok(actual_size);
+            }
+
+            let _ = std::fs::remove_file(&isolating_c);
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&isolating_c)
+                .map_err(|err| format!("创建宿主隔离临时文件 {} 失败：{err}", isolating_c.display()))?;
+            let mut copied = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = src_file
+                    .read(&mut buf)
+                    .map_err(|err| format!("读取暂存成品失败：{err}"))?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])
+                    .map_err(|err| format!("写入宿主隔离临时文件失败：{err}"))?;
+                copied = copied.saturating_add(n as u64);
+                if copied > actual_size {
+                    return Err(format!(
+                        "下载文件在核验期间被并发改写（超出 {actual_size} 字节）"
+                    ));
+                }
+            }
+            if copied != actual_size {
+                return Err(format!(
+                    "下载文件在核验期间被并发截断（实际复制 {copied} 字节，预期 {actual_size} 字节）"
+                ));
+            }
+            dst.sync_all()
+                .map_err(|err| format!("刷新宿主隔离临时文件失败：{err}"))?;
+            drop(dst);
+            drop(src_file);
+            std::fs::rename(&isolating_c, &verified_c).map_err(|err| {
+                format!("原子落定宿主隔离成品 {} 失败：{err}", verified_c.display())
+            })?;
+            let _ = std::fs::remove_file(&incoming_c);
+            Ok(actual_size)
+        })();
+
+        if result.is_err() {
+            let _ = std::fs::remove_file(&incoming_c);
+            let _ = std::fs::remove_file(&isolating_c);
+        }
+        result
+    })
+    .await
+    .expect("核验与隔离复制阻塞任务不会 panic")
+}
+
+/// 在同一已打开文件句柄上校验 `verified/task-<id>/<name>` 为非符号链接普通文件、`nlink == 1` 且与 `expected_size`（若有）精确相等。
+async fn verify_track_file(path: &Path, expected_size: Option<u64>) -> Result<u64, String> {
+    let checked = path.to_path_buf();
+    let (_, actual_size) =
+        tokio::task::spawn_blocking(move || solen_plugin::open_verified_regular_file(&checked))
+            .await
+            .expect("句柄级核验阻塞任务不会 panic")
+            .map_err(|err| format!("下载核验未通过（{}）：{err}", path.display()))?;
+    if let Some(expected) = expected_size
+        && actual_size != expected
+    {
+        return Err(format!(
+            "下载文件字节长度不符（{}：实际 {actual_size} 字节，预期 {expected} 字节）",
+            path.display()
+        ));
+    }
+    Ok(actual_size)
+}
+
+/// 统计宿主私有 `verified/task-<id>/` 内已通过句柄核验的完整分轨字节数（供账号退登时保留已核验轨进度使用）。
+pub(super) async fn verified_task_bytes(spec: &WebSpec, verified_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for lane in lanes(spec) {
+        let file = lane.file(verified_dir);
+        if let Ok(bytes) = verify_track_file(&file, lane.key.size).await {
+            total = total.saturating_add(bytes);
+        }
+    }
+    total
+}
+
+/// 停着的网页视频任务 `spec` 在 `verified_dir`、`work_dir` 与 `staging_dir` 里已下的字节（若小于已持久化的 `fallback_saved_bytes` 则取后者）。
 pub(super) async fn saved_web(
     engine: &hs_m3u8_core::Engine,
     spec: &WebSpec,
     work_dir: &Path,
+    verified_dir: &Path,
+    staging_dir: Option<&Path>,
+    fallback_saved_bytes: u64,
 ) -> Result<u64, crate::Error> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |cause| crate::Error::Io {
-            action: "读取",
+            action: crate::IoAction::Read,
             path,
             cause,
         }
@@ -852,8 +1543,13 @@ pub(super) async fn saved_web(
             Err(cause) => Err(io(&path)(cause)),
         }
     };
-    let mut total = 0;
+    let mut total = 0u64;
     for lane in lanes(spec) {
+        let verified_file = lane.file(verified_dir);
+        if let Some(bytes) = size(verified_file).await? {
+            total += bytes;
+            continue;
+        }
         let file = lane.file(work_dir);
         if let Some(bytes) = size(file.clone()).await? {
             total += bytes;
@@ -865,14 +1561,30 @@ pub(super) async fn saved_web(
             Some(hs_m3u8_core::Saved::Hls(saved)) => Some(saved.bytes),
             None => None,
         };
-        let mut part = file.into_os_string();
-        part.push(".part");
-        total += match saved {
-            Some(bytes) => bytes,
-            None => size(PathBuf::from(part)).await?.unwrap_or(0),
-        };
+        if let Some(bytes) = saved {
+            total += bytes;
+            continue;
+        }
+        let mut work_part = file.into_os_string();
+        work_part.push(".part");
+        if let Some(bytes) = size(PathBuf::from(work_part)).await? {
+            total += bytes;
+            continue;
+        }
+        if let Some(staging) = staging_dir {
+            let staging_file = lane.file(staging);
+            if let Some(bytes) = size(staging_file.clone()).await? {
+                total += bytes;
+                continue;
+            }
+            let mut staging_part = staging_file.into_os_string();
+            staging_part.push(".part");
+            if let Some(bytes) = size(PathBuf::from(staging_part)).await? {
+                total += bytes;
+            }
+        }
     }
-    Ok(total)
+    Ok(total.max(fallback_saved_bytes))
 }
 
 /// 删掉网页视频任务的任务目录 `work_dir`（没有时什么也不做）。
@@ -881,7 +1593,7 @@ pub(super) async fn remove_work_dir(work_dir: &Path) -> Result<(), crate::Error>
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(cause) => Err(crate::Error::Io {
-            action: "删除",
+            action: crate::IoAction::Delete,
             path: work_dir.to_path_buf(),
             cause,
         }),
@@ -894,16 +1606,19 @@ struct Reporter {
     events: super::Outbox,
     id: TaskId,
     at: Position,
+    saved_bytes: Arc<AtomicU64>,
 }
 
 impl Reporter {
     fn send(&self, bytes: u64, received: u64) {
+        let total_done = self.at.done + bytes;
+        self.saved_bytes.store(total_done, Ordering::Relaxed);
         self.events.send(Event::WebProgress {
             id: self.id,
             progress: Box::new(WebProgress::Fetching {
                 part: self.at.part,
                 parts: self.at.parts,
-                bytes: self.at.done + bytes,
+                bytes: total_done,
                 total: self.at.total,
                 received: self.at.received + received,
             }),
@@ -987,28 +1702,64 @@ fn output_taken(output: &Path) -> Stop {
     )
 }
 
-/// 上次运行是不是已把 `source` 换上成了 `output`（换上后、完成写进存储前中断）。只有任务目录里有换上的标记
-/// （[`PLACING`]）时才可能是：`source` 不在而输出在（改名或硬链接后删掉了源），或两者是同一个文件（硬链接后没来得及
-/// 删源，这里删掉）。其余情况标记作废、删掉：输出在则是别人的。
-async fn placed(work_dir: &Path, source: &Path, output: &Path) -> Result<bool, Stop> {
+/// 上次运行是不是已把候选源 `sources` 中的成品换上成了 `output`（换上后、完成写进存储前中断）。
+///
+/// 只有任务目录里有换上的标记（[`PLACING`]）时才可能是：所有候选 `source` 均已不在而输出在（改名或硬链接后删掉了源），
+/// 或存在的 `source` 与 `output` 是同一个文件（硬链接后没来得及删源，这里删掉）。若 `source` 仍在且与 `output` 不是同一文件
+/// （如覆盖替换尚未完成），标记作废删掉、绝不误将旧 `output` 判为已换上。
+async fn placed(work_dir: &Path, sources: &[PathBuf], output: &Path) -> Result<bool, Stop> {
     let marker = work_dir.join(PLACING);
-    if !exists(&marker).await? {
+    let file = marker.clone();
+    let output_path = output.to_str().expect("存储中的输出路径是 UTF-8");
+    let limit = output_path.len() as u64 + 1;
+    let target = tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let file = match crate::file::open_no_follow(&file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("placing must be a regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    })
+    .await
+    .expect("读取标记的阻塞任务不会 panic")
+    .map_err(|error| Stop::disk(&marker, &error))?;
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    if !exists(output).await? {
+        remove(&marker).await?;
         return Ok(false);
     }
-    let ours = match (exists(source).await?, exists(output).await?) {
-        (false, true) => true,
-        (true, true) => {
-            let (a, b) = (source.to_path_buf(), output.to_path_buf());
+    let mut existing_source: Option<PathBuf> = None;
+    for candidate in sources {
+        if exists(candidate).await? {
+            existing_source = Some(candidate.clone());
+            break;
+        }
+    }
+    // 空标记没有记录输出路径。切换容器后只有源和输出仍是同一个文件才能证明已经换上。
+    let ours = match existing_source {
+        None if target.is_empty() => {
+            output.file_name().is_some() && crate::naming::file_work_dir(output) == work_dir
+        }
+        None => output_path.as_bytes() == target,
+        Some(source) => {
+            let (a, b) = (source.clone(), output.to_path_buf());
             let same = tokio::task::spawn_blocking(move || same_file::is_same_file(&a, &b))
                 .await
                 .expect("比较文件的阻塞任务不会 panic")
-                .map_err(|error| Stop::disk(source, &error))?;
+                .map_err(|error| Stop::disk(&source, &error))?;
             if same {
-                remove(source).await?;
+                remove(&source).await?;
             }
             same
         }
-        (_, false) => false,
     };
     if !ours {
         remove(&marker).await?;
@@ -1016,29 +1767,150 @@ async fn placed(work_dir: &Path, source: &Path, output: &Path) -> Result<bool, S
     Ok(ours)
 }
 
-/// 把 `source` 换上成 `output`，不覆盖已有的文件：先在任务目录里写下标记（见 [`placed`]），能硬链接时硬链接（输出在
-/// 时失败）再删源；文件系统不支持硬链接时改名前再看一次输出在不在。
-async fn place(work_dir: &Path, source: &Path, output: &Path) -> Result<(), Stop> {
-    let marker = work_dir.join(PLACING);
-    tokio::fs::write(&marker, b"")
+/// 在 `output` 所在目录流式写出独占临时文件 `.solen-place-<id>.tmp`、核对长度并 `sync_all()` 刷盘。
+async fn stage_temp_copy(source: &Path, tmp_path: &Path) -> Result<(), Stop> {
+    let _ = tokio::fs::remove_file(tmp_path).await;
+    let src = source.to_path_buf();
+    let dst = tmp_path.to_path_buf();
+    let copied = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::{Read as _, Write as _};
+        let mut reader = crate::file::open_no_follow(&src)?;
+        let expected = reader.metadata()?.len();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)?;
+        let mut written = 0u64;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            written = written.saturating_add(n as u64);
+        }
+        if written != expected {
+            return Err(std::io::Error::other(format!(
+                "复制字节数不符（实际 {written}，预期 {expected}）"
+            )));
+        }
+        writer.sync_all()?;
+        Ok(())
+    })
+    .await
+    .expect("跨卷落盘复制任务不会 panic");
+    if let Err(err) = copied {
+        let _ = tokio::fs::remove_file(tmp_path).await;
+        return Err(Stop::disk(tmp_path, &err));
+    }
+    Ok(())
+}
+
+/// 把 `source` 崩溃安全地换上成 `output`（支持同卷零拷贝与跨文件系统 `.tmp` 流式刷盘落盘，严禁预删 `output`，且仅在最终落成后才删除 `source`）。
+async fn place(
+    work_dir: &Path,
+    source: &Path,
+    output: &Path,
+    overwrite: bool,
+    task_id: TaskId,
+) -> Result<(), Stop> {
+    tokio::fs::create_dir_all(work_dir)
         .await
-        .map_err(|error| Stop::disk(&marker, &error))?;
+        .map_err(|error| Stop::disk(work_dir, &error))?;
+    if let Some(parent) = output.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| Stop::disk(parent, &error))?;
+    }
+    let marker = work_dir.join(PLACING);
+    let target = output
+        .to_str()
+        .ok_or_else(|| Stop::failed(FailureKind::Malformed, "输出路径无法表示为 UTF-8"))?
+        .to_owned();
+    let path = marker.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(target.as_bytes())
+    })
+    .await
+    .expect("写入标记的阻塞任务不会 panic")
+    .map_err(|error| Stop::disk(&marker, &error))?;
+
+    let tmp_path = output
+        .parent()
+        .unwrap_or(work_dir)
+        .join(format!(".solen-place-{}.tmp", task_id.0));
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+
+    if overwrite {
+        // 先尝试同卷临时硬链接；若跨卷或文件系统不支持硬链接，则在目标目录流式写出 .tmp 并 sync_all()
+        if tokio::fs::hard_link(source, &tmp_path).await.is_err()
+            && let Err(err) = stage_temp_copy(source, &tmp_path).await
+        {
+            let _ = remove(&marker).await;
+            return Err(err);
+        }
+        // 原子替换旧文件（绝不预先 remove_file(output)），成功后才删除 source
+        if let Err(err) = tokio::fs::rename(&tmp_path, output).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = remove(&marker).await;
+            return Err(Stop::disk(output, &err));
+        }
+        remove(source).await?;
+        return Ok(());
+    }
+
     match tokio::fs::hard_link(source, output).await {
         Ok(()) => remove(source).await,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             remove(&marker).await?;
             Err(output_taken(output))
         }
-        // 简化：不支持硬链接的文件系统（FAT、exFAT 等）上先看再改名，两步之间别处写进输出会被覆盖；要杜绝时换成各平台
-        // 不覆盖的改名（renameat2、renamex_np、MoveFileEx）。
         Err(_) => {
             if exists(output).await? {
                 remove(&marker).await?;
                 return Err(output_taken(output));
             }
-            tokio::fs::rename(source, output)
-                .await
-                .map_err(|error| Stop::disk(output, &error))
+            // 同卷不支持硬链接（如 exFAT）时直接 rename；跨文件系统（EXDEV）时在目标目录写出 .tmp + sync_all() 后落盘
+            match tokio::fs::rename(source, output).await {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    if let Err(err) = stage_temp_copy(source, &tmp_path).await {
+                        let _ = remove(&marker).await;
+                        return Err(err);
+                    }
+                    // .tmp 已与 output 同卷：优先用同卷 hard_link 防并发覆盖，不支持硬链接时核对不存在后 rename
+                    match tokio::fs::hard_link(&tmp_path, output).await {
+                        Ok(()) => {
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            remove(source).await
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            remove(&marker).await?;
+                            Err(output_taken(output))
+                        }
+                        Err(_) => {
+                            if exists(output).await? {
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
+                                remove(&marker).await?;
+                                return Err(output_taken(output));
+                            }
+                            if let Err(err) = tokio::fs::rename(&tmp_path, output).await {
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
+                                let _ = remove(&marker).await;
+                                return Err(Stop::disk(output, &err));
+                            }
+                            remove(source).await
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1121,12 +1993,17 @@ pub(super) fn cookies(page: &Url, headers: &[(String, String)]) -> Vec<Cookie> {
         .collect()
 }
 
-/// 网页视频任务停下的结果对应的状态与完成时的结果。
-pub(super) fn ending(outcome: Outcome) -> (crate::Status, Option<Finished>) {
+/// 网页视频任务停下的结果对应的状态、完成结果与可选的账号等待信息。
+pub(super) fn ending(outcome: Outcome) -> (crate::Status, Option<Finished>, Option<AccountWait>) {
     match outcome {
-        Outcome::Finished(finished) => (crate::Status::Done, Some(finished)),
-        Outcome::Paused => (crate::Status::Paused, None),
-        Outcome::Failed(failure) => (crate::Status::Failed(failure), None),
+        Outcome::Finished(finished) => (crate::Status::Done, Some(finished), None),
+        Outcome::Paused => (crate::Status::Paused, None, None),
+        Outcome::Failed(failure) => (crate::Status::Failed(failure), None, None),
+        Outcome::AccountRequired(wait) => (
+            crate::Status::Waiting(Ask::AccountRequired),
+            None,
+            Some(wait),
+        ),
     }
 }
 
@@ -1155,7 +2032,7 @@ mod tests {
         );
         std::fs::write(&source, b"ours").unwrap();
         std::fs::write(&output, b"theirs").unwrap();
-        let taken = place(&work, &source, &output).await;
+        let taken = place(&work, &source, &output, false, TaskId(1)).await;
         assert!(matches!(
             taken,
             Err(Stop::Failed(Failure {
@@ -1167,32 +2044,118 @@ mod tests {
         assert!(source.exists());
         assert!(!work.join(PLACING).exists());
         std::fs::remove_file(&output).unwrap();
-        assert!(place(&work, &source, &output).await.is_ok());
+        assert!(
+            place(&work, &source, &output, false, TaskId(1))
+                .await
+                .is_ok()
+        );
         assert_eq!(std::fs::read(&output).unwrap(), b"ours");
         assert!(!source.exists());
         assert!(work.join(PLACING).exists());
+
+        // 覆盖替换：不预删旧输出，通过 .tmp 原子替换后删除 source
+        std::fs::remove_file(work.join(PLACING)).unwrap();
+        std::fs::write(&source, b"replaced").unwrap();
+        assert!(
+            place(&work, &source, &output, true, TaskId(1))
+                .await
+                .is_ok()
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"replaced");
+        assert!(!source.exists());
     }
 
-    /// 上次换上后中断：有标记、源不在而输出在，或两者是同一个文件（硬链接后没删源），都算换上了；输出是别的文件或
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_marker_link_is_neither_read_nor_overwritten() {
+        let dir = dir("placing-link");
+        let output = dir.join("out.mp4");
+        let work = crate::naming::file_work_dir(&output);
+        std::fs::create_dir(&work).unwrap();
+        let source = work.join("merged.mp4");
+        let target = dir.join("unrelated");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, work.join(PLACING)).unwrap();
+        assert!(
+            placed(&work, std::slice::from_ref(&source), &output)
+                .await
+                .is_err()
+        );
+        std::fs::write(&source, b"ours").unwrap();
+        assert!(
+            place(&work, &source, &output, false, TaskId(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(!output.exists());
+    }
+
+    /// 上次换上后中断：目标匹配、源不在而输出在，或两者是同一个文件（硬链接后没删源），都算换上了；输出是别的文件或
     /// 没有标记时不算，作废的标记删掉。
     #[tokio::test]
     async fn an_interrupted_placing_is_recognized_only_with_the_marker() {
         let dir = dir("placed");
-        let (work, source, output) = (
-            dir.join("work"),
-            dir.join("work/merged.mp4"),
-            dir.join("out.mp4"),
-        );
+        let output = dir.join("out.mp4");
+        let work = crate::naming::file_work_dir(&output);
+        std::fs::create_dir(&work).unwrap();
+        let source = work.join("merged.mp4");
         let marker = work.join(PLACING);
         std::fs::write(&output, b"x").unwrap();
-        assert!(!placed(&work, &source, &output).await.ok().unwrap());
+        assert!(
+            !placed(&work, std::slice::from_ref(&source), &output)
+                .await
+                .ok()
+                .unwrap()
+        );
+        let other = output.with_extension("mkv");
+        std::fs::write(&other, b"unrelated").unwrap();
+        for old in ["", output.to_str().unwrap()] {
+            std::fs::write(&marker, old).unwrap();
+            let mkv_src = work.join("merged.mkv");
+            assert!(
+                !placed(&work, std::slice::from_ref(&mkv_src), &other)
+                    .await
+                    .ok()
+                    .unwrap()
+            );
+            assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        }
+        let merged = work.join("merged.mkv");
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&merged, b"ours").unwrap();
+        std::fs::hard_link(&merged, &other).unwrap();
         std::fs::write(&marker, b"").unwrap();
-        assert!(placed(&work, &source, &output).await.ok().unwrap());
+        assert!(
+            placed(&work, std::slice::from_ref(&merged), &other)
+                .await
+                .ok()
+                .unwrap()
+        );
+        assert!(!merged.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"ours");
+        std::fs::write(&marker, b"").unwrap();
+        assert!(
+            placed(&work, std::slice::from_ref(&source), &output)
+                .await
+                .ok()
+                .unwrap()
+        );
         std::fs::hard_link(&output, &source).unwrap();
-        assert!(placed(&work, &source, &output).await.ok().unwrap());
+        assert!(
+            placed(&work, std::slice::from_ref(&source), &output)
+                .await
+                .ok()
+                .unwrap()
+        );
         assert!(!source.exists(), "同一个文件时删掉源");
         std::fs::write(&source, b"x").unwrap();
-        assert!(!placed(&work, &source, &output).await.ok().unwrap());
+        assert!(
+            !placed(&work, std::slice::from_ref(&source), &output)
+                .await
+                .ok()
+                .unwrap()
+        );
         assert!(!marker.exists(), "输出是别的文件：标记作废");
     }
 

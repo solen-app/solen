@@ -98,6 +98,8 @@ pub struct Row {
     pub cloud_progress: Option<CloudProgress>,
     /// 网页视频任务这次运行最近的进度；继续时清掉
     pub web_progress: Option<WebProgress>,
+    /// 完成后校验的实时进度（已读字节、总字节）；校验完成后随 `task.checksums` 清掉
+    pub checksum_progress: Option<(u64, u64)>,
     /// 任务不在运行时任务目录里已完成的内容；停下时作废重读，运行中留着继续前读到的（云离线的随取回重读）
     pub disk: Disk,
     /// 读任务目录的代次：每次作废 `disk` 时加一，只收发起时代次相同的结果
@@ -111,6 +113,10 @@ pub struct Row {
     pub file_name: String,
     /// 点了继续、还在读任务目录：操作都不可用
     pub resuming: bool,
+    /// 正在后台核对替换的新下载来源：操作都不可用
+    pub replacing_source: bool,
+    /// 换源身份核对未通过时的差异快照；换源通过、放弃未确认或重新开始运行时清掉
+    pub unconfirmed_source: Option<solen_app::UnconfirmedSource>,
     /// 正在放弃（不论由谁放弃）：操作都不可用
     pub discarding: bool,
     /// 正在从列表移除（做种的先停下）：操作都不可用
@@ -140,17 +146,25 @@ impl Row {
         let mut signals = Vec::new();
         signals::push(
             &mut signals,
-            at,
+            Some(at),
             Level::Info,
-            format!("新建 · 保存为 {file_name}"),
+            signals::Message::Added(file_name.clone()),
         );
-        // 打开应用时就已失败的：完整的错误只在存储里，补进信号
         if let Status::Failed(failure) = &task.status {
             signals::push(
                 &mut signals,
-                "上次".to_owned(),
+                None,
                 Level::Error,
-                failure.message.clone(),
+                signals::Message::Raw(failure.message.clone()),
+            );
+        }
+        if let Some(original) = &task.renamed_from {
+            let _ = original;
+            signals::push(
+                &mut signals,
+                None,
+                Level::Info,
+                signals::Message::DuplicateRenamed(file_name.clone()),
             );
         }
         Row {
@@ -160,6 +174,7 @@ impl Row {
             torrent_progress: None,
             cloud_progress: None,
             web_progress: None,
+            checksum_progress: None,
             disk: Disk::Unread,
             reading: 0,
             present: None,
@@ -167,6 +182,8 @@ impl Row {
             signals,
             file_name,
             resuming: false,
+            replacing_source: false,
+            unconfirmed_source: None,
             discarding: false,
             forgetting: false,
             breaks: Breaks::default(),
@@ -197,15 +214,15 @@ impl Row {
         self.task = task;
     }
 
-    pub fn signal(&mut self, level: Level, text: String) {
+    pub fn signal(&mut self, level: Level, message: signals::Message) {
         let at = crate::clock::now("%H:%M:%S");
-        signals::push(&mut self.signals, at, level, text);
+        signals::push(&mut self.signals, Some(at), level, message);
     }
 
-    /// 定下的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，或登录好了
-    /// 正要继续。任务的状态仍是失败。
+    /// 失败或暂停的任务正到网页里登录（[`solen_app::Handle::open_page`]）：排着网页的名额、登录用的网页开着，
+    /// 或登录好了正要继续。任务的状态仍是失败或暂停。
     pub fn logging_in(&self) -> bool {
-        self.task.spec.pending().is_none() && self.preparation.is_some()
+        matches!(self.task.status, Status::Paused | Status::Failed(_)) && self.preparation.is_some()
     }
 
     /// 等用户处理：停下等用户、失败、放弃没做完。
@@ -217,9 +234,9 @@ impl Row {
             )
     }
 
-    /// 能不能操作：正在继续、放弃或从列表移除时不能。
+    /// 能不能操作：正在继续、换源核对、放弃或从列表移除时不能。
     pub fn idle(&self) -> bool {
-        !self.resuming && !self.discarding && !self.forgetting
+        !self.resuming && !self.replacing_source && !self.discarding && !self.forgetting
     }
 
     /// 已录（直播）或已下（点播）的第 0 条轨时长：运行中按进度，停下的按任务目录里读到的；都没有时为 0。
@@ -260,6 +277,8 @@ impl Row {
         self.torrent_progress = None;
         self.cloud_progress = None;
         self.web_progress = None;
+        self.replacing_source = false;
+        self.unconfirmed_source = None;
         self.rate = Rate::new(now, baseline);
     }
 
@@ -273,7 +292,7 @@ impl Row {
     pub fn writing(&self) -> Option<(Output, FileCount)> {
         let writing = self.progress.as_ref()?.writing?;
         writing
-            .mp4
+            .merged
             .map(|count| (Output::Mp4, count))
             .or(writing.hls.map(|count| (Output::Hls, count)))
     }
@@ -541,26 +560,37 @@ pub fn folder(spec: &TaskSpec) -> PathBuf {
     }
 }
 
-/// 存成了什么：HLS 为输出的种类，文件任务为「文件」，BT 任务为「BT」，云离线任务为「PikPak 云离线」，网页视频为
-/// 「网页视频」。
-pub fn saved_as(spec: &TaskSpec) -> &'static str {
-    match &spec.kind {
-        Kind::Hls(hls) => match hls.output {
-            OutputSpec::Mp4(_) => "MP4",
-            OutputSpec::Hls(_) => "本地 HLS",
-            OutputSpec::Both { .. } => "MP4 与本地 HLS",
-        },
-        Kind::Pending(_) => "待确定",
-        Kind::File(_) => "文件",
-        Kind::Torrent(_) => "BT",
-        Kind::Cloud(_) => "PikPak 云离线",
-        Kind::Web(_) => "网页视频",
-    }
+pub(crate) fn hls_summary(output: &OutputSpec, result: &Finished) -> String {
+    let label = match output {
+        OutputSpec::Mp4(path)
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) =>
+        {
+            "M4A"
+        }
+        OutputSpec::Mp4(_) => "MP4",
+        OutputSpec::Hls(_) => tr!("本地 HLS", "本地 HLS", "Local HLS"),
+        OutputSpec::Both { .. } => tr!("MP4 与本地 HLS", "MP4 與本地 HLS", "MP4 and local HLS"),
+    };
+    summary(label, result)
 }
 
 /// 完成时的说明：存成了什么、视频的宽高与大小（`MP4 · 1920×1080 · 1.4 GB`）。
 pub fn finished_text(spec: &TaskSpec, result: &Finished) -> String {
-    let mut parts = vec![saved_as(spec).to_owned()];
+    let label = match &spec.kind {
+        Kind::Hls(hls) => return hls_summary(&hls.output, result),
+        Kind::Pending(_) => tr!("待确定", "待確定", "Pending"),
+        Kind::File(_) => tr!("文件", "檔案", "File"),
+        Kind::Torrent(_) => "BT",
+        Kind::Cloud(_) => tr!("PikPak 云离线", "PikPak 雲離線", "PikPak cloud download"),
+        Kind::Web(_) => tr!("网页视频", "網頁影片", "Web video"),
+    };
+    summary(label, result)
+}
+
+fn summary(label: &str, result: &Finished) -> String {
+    let mut parts = vec![label.to_owned()];
     if let Some((width, height)) = result.resolution {
         parts.push(format!("{width}×{height}"));
     }
@@ -584,11 +614,14 @@ pub mod sample {
             spec: TaskSpec {
                 title: "talk".into(),
                 url: "https://a.example/talk.m3u8".parse().unwrap(),
+                source_page: None,
+                source_browser: None,
                 headers: Vec::new(),
                 kind: Kind::Hls(HlsSpec {
                     preference: StoredPreference::try_from(&Preference::default()).unwrap(),
                     output: OutputSpec::Mp4("/m/talk.mp4".into()),
                     live,
+                    audio_only: false,
                 }),
             },
             status,
@@ -600,6 +633,16 @@ pub mod sample {
             seeding: false,
             finished_at: None,
             active: std::time::Duration::ZERO,
+            queue_pos: 0,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: solen_app::Checksums::default(),
+            expected_checksum: None,
+            batch_id: None,
+            plugin_account: None,
+            account_wait: None,
+            web_saved_bytes: 0,
         };
         Row::new(task, Instant::now(), 0)
     }
@@ -609,6 +652,11 @@ pub mod sample {
             live,
             segments,
             bytes: 4_000_000,
+            tracks: vec![hs_m3u8_core::TrackSaved {
+                kind: hs_m3u8_core::TrackKind::Video,
+                segments,
+                bytes: 4_000_000,
+            }],
             duration: Duration::from_secs(40),
         })
     }

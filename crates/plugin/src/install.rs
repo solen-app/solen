@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,11 +26,14 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::archive::{self, UnpackError};
+use crate::compat::{HostCompat, IncompatReason};
 use crate::lock::{LOCK_FILE, Lock, TARGET, Wheel};
-use crate::manifest::{LoadedPlugin, ManifestError, RuntimeKind};
+use crate::manifest::{LoadError, LoadedPlugin, ManifestError, RuntimeKind};
+use crate::multiplex::{SlotGateRegistry, SlotKey};
 use crate::protocol::{HelloAck, PluginError};
-use crate::runner::{Runner, RunnerConfig, clean_command};
+use crate::runner::{Runner, RunnerConfig, clean_spawn_spec};
 use crate::runtime::Bundle;
+use crate::ui::account_dir_key;
 
 /// pip 离线安装最多多久：不联网，只解包。
 const PIP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -129,6 +131,9 @@ pub enum InstallError {
     /// 插件包不对：解不开、越界的路径与链接、清单或锁定文件不合规定、编号或版本与要装的不符
     #[error("插件包不对：{0}")]
     Package(String),
+    /// 插件要求高于当前 Solen 宿主能力（最低版本、协议版本、界面协议或运行时不兼容）
+    #[error("插件与当前 Solen 不兼容：{0}")]
+    Incompatible(IncompatReason),
     /// 在这台机器上装不了：应用不发布这个平台、没有这个平台的依赖库、清单要的运行时应用没带
     #[error("此平台无法安装：{0}")]
     Unsupported(String),
@@ -152,6 +157,7 @@ impl InstallError {
             InstallError::Download { retryable, .. } => *retryable,
             InstallError::Mismatch { .. } => true,
             InstallError::Package(_)
+            | InstallError::Incompatible(_)
             | InstallError::Unsupported(_)
             | InstallError::Disk(_)
             | InstallError::Pip(_)
@@ -232,20 +238,38 @@ pub struct Home {
     root: PathBuf,
     /// 应用不发布的平台为 None：插件装不了
     bundle: Option<Bundle>,
+    /// 当前宿主的兼容能力（安装、回退、加载均在启动插件前据此校验）
+    compat: HostCompat,
     /// 解运行时一次只做一个
     unpacking: tokio::sync::Mutex<()>,
     /// 同一个目标文件（共用的 wheel 或包）的并发下载互斥，避免争用续传目录
     downloads: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// 跨 `Runner` 代际全局共享的槽位生命周期互斥锁表
+    slot_gates: Arc<SlotGateRegistry>,
 }
 
 impl Home {
     pub fn new(root: PathBuf, bundle: Option<Bundle>) -> Home {
+        Self::with_compat(root, bundle, HostCompat::current())
+    }
+
+    pub fn with_compat(root: PathBuf, bundle: Option<Bundle>, compat: HostCompat) -> Home {
         Home {
             root,
             bundle,
+            compat,
             unpacking: tokio::sync::Mutex::new(()),
             downloads: Mutex::new(HashMap::new()),
+            slot_gates: Arc::new(SlotGateRegistry::new()),
         }
+    }
+
+    pub fn slot_gates(&self) -> &Arc<SlotGateRegistry> {
+        &self.slot_gates
+    }
+
+    pub fn compat(&self) -> &HostCompat {
+        &self.compat
     }
 
     pub fn root(&self) -> &Path {
@@ -274,6 +298,16 @@ impl Home {
     /// 插件 `id` 的缓存目录。
     pub fn cache_dir(&self, id: &str) -> PathBuf {
         self.installed(id).join("cache")
+    }
+
+    /// 插件 `id` 的宿主私有下载核验根目录（绝不加入任何子进程沙盒白名单）。
+    pub fn verified_dir(&self, id: &str) -> PathBuf {
+        self.installed(id).join("verified")
+    }
+
+    /// 插件 `id` 下指定任务的宿主私有核验目录 `installed/<id>/verified/task-<task_id>`。
+    pub fn verified_task_dir(&self, id: &str, task_id: i64) -> PathBuf {
+        self.verified_dir(id).join(format!("task-{task_id}"))
     }
 
     /// 插件 `id` 装好的版本 `slot` 的目录。
@@ -324,9 +358,14 @@ impl Home {
         unpacked.map(|()| paths)
     }
 
-    /// 读出装好的版本 `slot` 的插件定义。
+    /// 读出装好的版本 `slot` 的插件定义（仅校验清单合法性）。
     pub fn load(&self, id: &str, slot: &str) -> Result<LoadedPlugin, ManifestError> {
         LoadedPlugin::load(&self.slot_dir(id, slot).join("package"))
+    }
+
+    /// 读出装好的版本 `slot` 的插件定义，并在启动前校验与当前宿主的兼容性。
+    pub fn load_for_host(&self, id: &str, slot: &str) -> Result<LoadedPlugin, LoadError> {
+        LoadedPlugin::load_for_host(&self.slot_dir(id, slot).join("package"), &self.compat)
     }
 
     /// 装好的版本 `slot` 的进程管理器的配置：数据与缓存目录是插件 `id` 的，`settings` 为存着的设置项的值。应用不
@@ -349,6 +388,9 @@ impl Home {
             sdk_dir: self.sdk_dir(),
             settings,
             timeout,
+            slot_gates: self.slot_gates.clone(),
+            initial_proxy: String::new(),
+            initial_speed_limit: None,
         })
     }
 
@@ -445,12 +487,17 @@ impl Home {
             return Err(InstallError::Cancelled);
         }
         let package_dir = dir.join("package");
+        let compat = self.compat.clone();
         let read = blocking({
             let package_dir = package_dir.clone();
             move || {
                 rename_blocking(&root, &package_dir)?;
-                let plugin = LoadedPlugin::load(&package_dir)
-                    .map_err(|error| InstallError::Package(error.0))?;
+                let plugin = LoadedPlugin::load_for_host(&package_dir, &compat).map_err(
+                    |error| match error {
+                        LoadError::Incompatible(reason) => InstallError::Incompatible(reason),
+                        LoadError::Manifest(err) => InstallError::Package(err.0),
+                    },
+                )?;
                 let lock = if plugin.manifest.requires.is_empty() {
                     None
                 } else {
@@ -544,7 +591,7 @@ impl Home {
             let python = runtimes
                 .get(&RuntimeKind::Python)
                 .expect("清单的 runtimes 必有 python，上面核对过应用带着");
-            let mut pip = clean_command(python);
+            let mut pip = clean_spawn_spec(python);
             pip.args(pip_args(&site)).args(&files);
             run(pip, PIP_TIMEOUT, cancel)
                 .await
@@ -563,6 +610,9 @@ impl Home {
             sdk_dir: self.sdk_dir(),
             settings: BTreeMap::new(),
             timeout: CHECK_TIMEOUT,
+            slot_gates: Arc::new(SlotGateRegistry::new()),
+            initial_proxy: String::new(),
+            initial_speed_limit: None,
         };
         hello(config, cancel).await?;
         // 放成版本目录：只留包与依赖库
@@ -589,29 +639,204 @@ impl Home {
             }
             let parent = target.parent().expect("版本目录在插件的目录下");
             std::fs::create_dir_all(parent).map_err(|error| InstallError::disk(parent, &error))?;
+            if let Some(installed_root) = parent.parent() {
+                solen_sandbox::restrict_path_to_current_user(installed_root)
+                    .map_err(|error| InstallError::disk(installed_root, &error))?;
+            }
+            solen_sandbox::restrict_path_to_current_user(parent)
+                .map_err(|error| InstallError::disk(parent, &error))?;
             rename_blocking(&from, &target)
         })
         .await?;
         Ok(slot)
     }
 
-    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前核对它还起得来），数据目录用插件自己的。
+    /// 起装好的版本 `slot` 跑一次 `hello`（换回上一版之前先校验平台支持与当前宿主兼容，通过后再解运行时并自检）；
+    /// 使用独立隔离临时目录执行自检，避免触碰在线常驻进程持有的真实 `data/` 目录与排他文件锁。
     pub async fn check(
         &self,
         id: &str,
         slot: &str,
         cancel: &CancellationToken,
     ) -> Result<HelloAck, InstallError> {
+        if !self.available() {
+            return Err(InstallError::Unsupported(
+                "应用没有为这个平台带插件的运行时".to_owned(),
+            ));
+        }
+        let plugin = self.load_for_host(id, slot).map_err(|error| match error {
+            LoadError::Incompatible(reason) => InstallError::Incompatible(reason),
+            LoadError::Manifest(err) => InstallError::Broken(err.0),
+        })?;
         self.ensure_runtimes().await?;
-        let plugin = self
-            .load(id, slot)
-            .map_err(|error| InstallError::Broken(error.0))?;
-        let config = self
+        let mut config = self
             .runner_config(plugin, slot, BTreeMap::new(), CHECK_TIMEOUT)
             .ok_or_else(|| {
                 InstallError::Unsupported("应用没有为这个平台带插件的运行时".to_owned())
             })?;
-        hello(config, cancel).await
+        let temp_check = self.fresh_staging()?;
+        config.data_dir = temp_check.join("check-data");
+        config.cache_dir = temp_check.join("check-cache");
+        config.slot_gates = Arc::new(SlotGateRegistry::new());
+        let outcome = hello(config, cancel).await;
+        blocking_cleanup(move || {
+            let _ = std::fs::remove_dir_all(&temp_check);
+        })
+        .await;
+        outcome
+    }
+
+    /// 将已关停的临时登录槽 `ephemeral/<flow>` 原子移交至正式账号目录 `accounts/<account_key>`。
+    ///
+    /// 调用前临时登录子进程（以及同账号重登时的旧账号子进程）须已关停退出；本方法同时在跨代际槽锁保护下执行：
+    /// - 新账号：清空 `cache/ephemeral/<flow>/tmp/` 后，将 `data` 与 `cache` 分别重命名到位；
+    /// - 已有同账号重登：采用 `.bak` 崩溃安全三步目录替换更新 `data/accounts/<account_key>`，清理 `cache/ephemeral/<flow>`
+    ///   并保留 `cache/accounts/<account_key>/staging/` 下的断点文件、删除其余旧缓存。
+    pub async fn commit_ephemeral_account(
+        &self,
+        plugin_id: &str,
+        flow: &str,
+        account_id: &str,
+    ) -> Result<(), InstallError> {
+        let account_key = account_dir_key(account_id);
+        let _ephem_guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Login(flow.to_owned()))
+            .await;
+        let _acct_guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Account(account_key.clone()))
+            .await;
+
+        let data_root = self.data_dir(plugin_id);
+        let cache_root = self.cache_dir(plugin_id);
+        let flow_owned = flow.to_owned();
+        blocking(move || {
+            let ephem_data = data_root.join("ephemeral").join(&flow_owned);
+            let ephem_cache = cache_root.join("ephemeral").join(&flow_owned);
+            let accounts_data_parent = data_root.join("accounts");
+            let accounts_cache_parent = cache_root.join("accounts");
+            let roots = [data_root.as_path(), cache_root.as_path()];
+
+            for (root, path) in [
+                (&data_root, &ephem_data),
+                (&cache_root, &ephem_cache),
+                (&data_root, &accounts_data_parent),
+                (&cache_root, &accounts_cache_parent),
+            ] {
+                solen_sandbox::verify_no_reparse_under(root, path)
+                    .map_err(|err| InstallError::disk(path, &err))?;
+            }
+            for ephem in [&ephem_data, &ephem_cache] {
+                if std::fs::symlink_metadata(ephem).is_ok() {
+                    solen_sandbox::verify_dir_tree_no_reparse(ephem)
+                        .map_err(|err| InstallError::disk(ephem, &err))?;
+                }
+            }
+
+            solen_sandbox::ensure_verified_dir(&roots, &accounts_data_parent)
+                .map_err(|err| InstallError::disk(&accounts_data_parent, &err))?;
+            solen_sandbox::ensure_verified_dir(&roots, &accounts_cache_parent)
+                .map_err(|err| InstallError::disk(&accounts_cache_parent, &err))?;
+
+            let acct_data = accounts_data_parent.join(&account_key);
+            let acct_cache = accounts_cache_parent.join(&account_key);
+            solen_sandbox::verify_no_reparse_under(&data_root, &acct_data)
+                .map_err(|err| InstallError::disk(&acct_data, &err))?;
+            solen_sandbox::verify_no_reparse_under(&cache_root, &acct_cache)
+                .map_err(|err| InstallError::disk(&acct_cache, &err))?;
+            if std::fs::symlink_metadata(&acct_cache).is_ok() {
+                solen_sandbox::verify_dir_tree_no_reparse(&acct_cache)
+                    .map_err(|err| InstallError::disk(&acct_cache, &err))?;
+            }
+            let _ = std::fs::remove_dir_all(ephem_cache.join("tmp"));
+
+            if !acct_data.exists() {
+                if ephem_data.is_dir() {
+                    rename_blocking(&ephem_data, &acct_data)?;
+                } else {
+                    std::fs::create_dir_all(&acct_data)
+                        .map_err(|err| InstallError::disk(&acct_data, &err))?;
+                }
+            } else {
+                let bak_data = accounts_data_parent.join(format!("{account_key}.bak"));
+                if bak_data.exists() {
+                    std::fs::remove_dir_all(&bak_data)
+                        .map_err(|err| InstallError::disk(&bak_data, &err))?;
+                }
+                rename_blocking(&acct_data, &bak_data)?;
+                let promoted = if ephem_data.is_dir() {
+                    rename_blocking(&ephem_data, &acct_data)
+                } else {
+                    std::fs::create_dir_all(&acct_data)
+                        .map_err(|err| InstallError::disk(&acct_data, &err))
+                };
+                if let Err(err) = promoted {
+                    let _rollback = rename_dir(&bak_data, &acct_data);
+                    return Err(err);
+                }
+                let _ = std::fs::remove_dir_all(&bak_data);
+            }
+
+            if !acct_cache.exists() {
+                if ephem_cache.is_dir() {
+                    rename_blocking(&ephem_cache, &acct_cache)?;
+                } else {
+                    std::fs::create_dir_all(&acct_cache)
+                        .map_err(|err| InstallError::disk(&acct_cache, &err))?;
+                }
+            } else {
+                let _ = std::fs::remove_dir_all(&ephem_cache);
+                if let Ok(entries) = std::fs::read_dir(&acct_cache) {
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy() != "staging" {
+                            let path = entry.path();
+                            if path.is_dir() {
+                                let _ = std::fs::remove_dir_all(&path);
+                            } else {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// 清理已取消、失败或超时的临时登录槽目录 `ephemeral/<flow>`（获取临时槽锁确认进程已退出后执行）。
+    pub async fn discard_ephemeral_login(&self, plugin_id: &str, flow: &str) {
+        let _guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Login(flow.to_owned()))
+            .await;
+        let ephem_data = self.data_dir(plugin_id).join("ephemeral").join(flow);
+        let ephem_cache = self.cache_dir(plugin_id).join("ephemeral").join(flow);
+        blocking_cleanup(move || {
+            let _ = std::fs::remove_dir_all(&ephem_data);
+            let _ = std::fs::remove_dir_all(&ephem_cache);
+        })
+        .await;
+    }
+
+    /// 删除指定账号的本地会话与缓存目录（获取账号槽锁确认进程已退出后执行）。
+    pub async fn remove_account_dirs(&self, plugin_id: &str, account_id: &str) {
+        let account_key = account_dir_key(account_id);
+        let _guard = self
+            .slot_gates
+            .evict_and_lock(plugin_id, SlotKey::Account(account_key.clone()))
+            .await;
+        let acct_data = self.data_dir(plugin_id).join("accounts").join(&account_key);
+        let acct_cache = self
+            .cache_dir(plugin_id)
+            .join("accounts")
+            .join(&account_key);
+        blocking_cleanup(move || {
+            let _ = std::fs::remove_dir_all(&acct_data);
+            let _ = std::fs::remove_dir_all(&acct_cache);
+        })
+        .await;
     }
 
     /// 删掉插件 `id` 的全部（各版本与数据目录）；删不掉的留给下次启动的 [`Home::sweep`]。
@@ -623,10 +848,24 @@ impl Home {
         .await;
     }
 
-    /// 删掉不再用的：`staging/`、`packages/`；`keep` 里没有的插件的目录，与各插件 `keep` 里没有的版本目录（数据与
-    /// 缓存目录留着）；`digests` 里没有的依赖库；不是这一版应用带的运行时。删不掉的留着，下次再删。在没有插件进程
-    /// 在跑时调用。
+    /// 删掉不再用的：`staging/`、`packages/`；`keep` 里没有的插件的目录，与各插件 `keep` 里没有的版本目录（数据、缓存与
+    /// 核验目录留着）；`digests` 里没有的依赖库；不是这一版应用带的运行时。在没有插件进程在跑时调用。
     pub async fn sweep(&self, keep: BTreeMap<String, BTreeSet<String>>, digests: BTreeSet<String>) {
+        self.sweep_runtime_state(keep, digests, None, None).await;
+    }
+
+    /// 应用启动时（无任何插件子进程运行）的完整清扫：包含 [`Home::sweep`] 的全部范围，并额外清理：
+    /// 1. `data/ephemeral/`、`cache/ephemeral/` 与各层 `cache/**/tmp/`；
+    /// 2. 同账号重登三步替换中断遗留的 `data/accounts/<account_key>.bak`（主目录缺失时原子回滚恢复，并存时删除 `.bak`）；
+    /// 3. 已不在 SQLite `plugin_account`（`valid_accounts`）中的孤儿 `accounts/<account_key>` 目录；
+    /// 4. 已不在未完成任务集合（`active_task_ids`）中的孤儿 `verified/task-<id>` 与 `staging/task-<id>` 目录。
+    pub async fn sweep_runtime_state(
+        &self,
+        keep: BTreeMap<String, BTreeSet<String>>,
+        digests: BTreeSet<String>,
+        valid_accounts: Option<BTreeMap<String, BTreeSet<String>>>,
+        active_task_ids: Option<BTreeSet<i64>>,
+    ) {
         let root = self.root.clone();
         let runtimes: BTreeSet<String> = self
             .bundle
@@ -658,6 +897,18 @@ impl Home {
                     })
                     .unwrap_or_default()
             };
+            let sweep_task_dirs = |parent: &Path, active: &BTreeSet<i64>| {
+                for name in names(parent) {
+                    let keep_task = name
+                        .strip_prefix("task-")
+                        .and_then(|num| num.parse::<i64>().ok())
+                        .is_some_and(|tid| active.contains(&tid));
+                    if !keep_task {
+                        let _left = std::fs::remove_dir_all(parent.join(&name));
+                    }
+                }
+            };
+
             let sdk = root.join("sdk");
             for name in names(&sdk) {
                 if name != current_sdk_dir {
@@ -673,8 +924,72 @@ impl Home {
                     }
                     Some(slots) => {
                         for name in names(&dir) {
-                            if name != "data" && name != "cache" && !slots.contains(&name) {
+                            if name != "data"
+                                && name != "cache"
+                                && name != "verified"
+                                && !slots.contains(&name)
+                            {
                                 let _left = std::fs::remove_dir_all(dir.join(&name));
+                            }
+                        }
+
+                        let data_dir = dir.join("data");
+                        let cache_dir = dir.join("cache");
+                        let verified_dir = dir.join("verified");
+
+                        let _ = std::fs::remove_dir_all(data_dir.join("ephemeral"));
+                        let _ = std::fs::remove_dir_all(cache_dir.join("ephemeral"));
+                        for tmp_parent in [
+                            cache_dir.clone(),
+                            cache_dir.join("anonymous"),
+                            cache_dir.join("shared"),
+                        ] {
+                            let _ = std::fs::remove_dir_all(tmp_parent.join("tmp"));
+                        }
+
+                        let data_accounts = data_dir.join("accounts");
+                        for acct_entry in names(&data_accounts) {
+                            if let Some(stem) = acct_entry.strip_suffix(".bak") {
+                                let bak_path = data_accounts.join(&acct_entry);
+                                let primary_path = data_accounts.join(stem);
+                                if !primary_path.exists() {
+                                    let _ = rename_dir(&bak_path, &primary_path);
+                                } else {
+                                    let _ = std::fs::remove_dir_all(&bak_path);
+                                }
+                            }
+                        }
+
+                        let cache_accounts = cache_dir.join("accounts");
+                        for acct_key in names(&cache_accounts) {
+                            let _ =
+                                std::fs::remove_dir_all(cache_accounts.join(&acct_key).join("tmp"));
+                        }
+
+                        if let Some(ref acc_map) = valid_accounts {
+                            let allowed_keys: BTreeSet<String> = acc_map
+                                .get(&id)
+                                .into_iter()
+                                .flatten()
+                                .map(|aid| account_dir_key(aid))
+                                .collect();
+                            for base in [&data_accounts, &cache_accounts] {
+                                for acct_key in names(base) {
+                                    if !allowed_keys.contains(&acct_key) {
+                                        let _ = std::fs::remove_dir_all(base.join(&acct_key));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(ref active_tids) = active_task_ids {
+                            sweep_task_dirs(&verified_dir, active_tids);
+                            sweep_task_dirs(&cache_dir.join("staging"), active_tids);
+                            for acct_key in names(&cache_accounts) {
+                                sweep_task_dirs(
+                                    &cache_accounts.join(&acct_key).join("staging"),
+                                    active_tids,
+                                );
                             }
                         }
                     }
@@ -855,24 +1170,19 @@ enum Ran {
     Failed(String),
 }
 
-/// 运行 `command` 到结束；超过 `timeout` 或 `cancel` 时杀掉进程。
+/// 运行 `command` 到结束（在 Windows 上同样绑定带 `KILL_ON_JOB_CLOSE` 的 Job Object）；超过 `timeout` 或 `cancel` 时终止进程树。
 async fn run(
-    mut command: tokio::process::Command,
+    mut command: solen_sandbox::SpawnSpec,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<(), Ran> {
     command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdin(solen_sandbox::StdioMode::Null)
+        .stdout(solen_sandbox::StdioMode::Null)
+        .stderr(solen_sandbox::StdioMode::Piped)
         .kill_on_drop(true);
-    let program = command
-        .as_std()
-        .get_program()
-        .to_string_lossy()
-        .into_owned();
-    let mut child = command
-        .spawn()
+    let program = command.program().to_string_lossy().into_owned();
+    let mut child = solen_sandbox::spawn(&command, None)
         .map_err(|error| Ran::Failed(format!("{program} 起不来：{error}")))?;
     let mut stderr = child.stderr.take().expect("上面设了 piped");
     let finished = async {
@@ -884,7 +1194,7 @@ async fn run(
     let (read, status) = tokio::select! {
         done = tokio::time::timeout(timeout, finished) => match done {
             Ok(done) => done,
-            // 超时：丢下 finished 即丢下子进程，kill_on_drop 杀掉它
+            // 超时：丢下 finished 即丢下子进程，kill_on_drop 经进程组 / Job Object 杀掉整个进程树
             Err(_) => return Err(Ran::Failed(format!("{program} 超过 {} 秒没结束", timeout.as_secs()))),
         },
         () = cancel.cancelled() => return Err(Ran::Cancelled),

@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
-use hs_m3u8_core::{FileProgress, Probe, Progress, Proxy, Stage as JobStage};
+use hs_m3u8_core::{
+    FileProgress, Probe, Progress, Proxy, SegmentCounts, Stage as JobStage, TrackKind,
+};
 use serde_json::{Value, json};
 use solen_app::plugin::{
-    HostOverlap, Index, InstallProgress, InstallStage, Isolation, Listing, OptionItem, Release,
-    SettingKind,
+    HostCompat, HostOverlap, Index, InstallProgress, InstallStage, Isolation, Listing, OptionItem,
+    Release, SettingKind,
 };
 use solen_app::web::{AudioCodec, Choice, Preference, VideoCodec};
 use solen_app::{
@@ -20,8 +22,8 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项，与此刻能做的。
-pub fn snapshot(snapshot: &Snapshot) -> Value {
+/// `tasks.list` 与 `tasks.get` 给的任务：[`task`] 的内容加上准备的进展或可选项、换源状态与此刻能做的。
+pub fn snapshot(snapshot: &Snapshot, lang: solen_app::Language) -> Value {
     let mut value = task(&snapshot.task);
     value["stage"] = snapshot.stage.as_ref().map_or(Value::Null, stage);
     value["actions"] = snapshot
@@ -30,7 +32,48 @@ pub fn snapshot(snapshot: &Snapshot) -> Value {
         .iter()
         .filter_map(|action| action_code(*action))
         .collect();
+    value["unconfirmedSource"] = snapshot
+        .unconfirmed_source
+        .as_ref()
+        .map_or(Value::Null, |u| unconfirmed_source(u, lang));
+    value["replaceablePlugin"] =
+        snapshot
+            .replaceable_plugin
+            .as_ref()
+            .map_or(Value::Null, |(id, name, name_i18n)| {
+                json!({
+                    "id": id,
+                    "name": name,
+                    "name_i18n": name_i18n,
+                })
+            });
     value
+}
+
+pub fn unconfirmed_source(
+    unconfirmed: &solen_app::UnconfirmedSource,
+    lang: solen_app::Language,
+) -> Value {
+    json!({
+        "reasons": unconfirmed
+            .reasons
+            .iter()
+            .map(|r| json!({ "code": r.code(), "text": r.text(lang) }))
+            .collect::<Vec<_>>(),
+        "downloadedBytes": unconfirmed.downloaded_bytes,
+        "suggestedSaveAs": unconfirmed.suggested_save_as,
+    })
+}
+
+pub fn replace_outcome(outcome: &solen_app::ReplaceOutcome, lang: solen_app::Language) -> Value {
+    match outcome {
+        solen_app::ReplaceOutcome::Resumed(_) => json!({ "outcome": "resumed" }),
+        solen_app::ReplaceOutcome::OpeningPage => json!({ "outcome": "opening-page" }),
+        solen_app::ReplaceOutcome::Unconfirmed(u) => json!({
+            "outcome": "unconfirmed",
+            "unconfirmedSource": unconfirmed_source(u, lang),
+        }),
+    }
 }
 
 /// 经协议能做的操作；只在界面里有意义的为 None。
@@ -49,12 +92,15 @@ fn action_code(action: Action) -> Option<&'static str> {
         Action::Seed => Some("seed"),
         Action::StopSeeding => Some("stop-seeding"),
         Action::OpenPage => Some("open-page"),
+        Action::StartNow => Some("start-now"),
+        Action::MoveToFront => Some("move-to-front"),
         Action::PasteCurl
         | Action::OpenFolder
         | Action::LogIn
         | Action::LocalTorrent
         | Action::Play
-        | Action::Reveal => None,
+        | Action::Reveal
+        | Action::OpenSourcePage => None,
     }
 }
 
@@ -73,6 +119,9 @@ pub fn task(task: &Task) -> Value {
         "title": task.spec.title,
         "url": task.spec.url.as_str(),
         "headers": task.spec.headers,
+        "sourcePage": task.spec.openable_source_page().map(|url| url.as_str()),
+        "sourceBrowser": task.spec.source_browser.map(solen_app::BrowserKind::code),
+        "expired": solen_app::is_expired_download(task),
         "status": status(&task.status),
         "outputs": task.spec.outputs(),
         "createdAt": task.created_at,
@@ -80,7 +129,20 @@ pub fn task(task: &Task) -> Value {
         "active": millis(task.active),
         "segments": task.total,
         "writeOnly": task.write_only,
+        "audioOnly": task.spec.hls().is_some_and(|hls| hls.audio_only),
         "seeding": task.seeding,
+        "queuePos": task.queue_pos,
+        "speedLimit": task.speed_limit,
+        "overwrite": task.overwrite,
+        "renamedFrom": task.renamed_from,
+        "pluginAccount": task.plugin_account,
+        "webSavedBytes": task.web_saved_bytes,
+        "checksums": {
+            "sha256": task.checksums.sha256,
+            "md5": task.checksums.md5,
+        },
+        "expectedChecksum": task.expected_checksum,
+        "batchId": task.batch_id.map(|b| b.0),
         "result": task.result.as_ref().map(|result| json!({
             "duration": result.duration.map(millis),
             "bytes": result.bytes,
@@ -94,10 +156,18 @@ fn status(status: &Status) -> Value {
         Status::Preparing => json!({ "kind": "preparing" }),
         Status::Waiting(ask) => json!({ "kind": "waiting", "for": ask.code() }),
         Status::Running => json!({ "kind": "running" }),
+        Status::Queued => json!({ "kind": "queued" }),
         Status::Paused => json!({ "kind": "paused" }),
         Status::Failed(failure) => json!({
             "kind": "failed",
             "reason": failure.kind.code(),
+            "parameters": match failure.kind {
+                solen_app::FailureKind::Status(status) => json!({"status":status}),
+                solen_app::FailureKind::WebCookies(Some(reason)) => json!({"cause":reason}),
+                solen_app::FailureKind::WebCookiesDenied => json!({"cause":"denied"}),
+                _ => json!({}),
+            },
+            "retryHelps": failure.kind.retry_helps(),
             "text": failure.message,
         }),
         Status::Done => json!({ "kind": "done" }),
@@ -119,12 +189,14 @@ fn step(step: &Step) -> Value {
         Step::Installing {
             plugin,
             name,
+            name_i18n,
             progress,
         } => {
             json!({
                 "kind": "installing",
                 "plugin": plugin,
                 "name": name,
+                "name_i18n": name_i18n,
                 "progress": install(*progress),
             })
         }
@@ -168,7 +240,10 @@ fn install(progress: InstallProgress) -> Value {
 /// 停下等用户时的可选项；`kind` 与 `tasks.choose` 的 `answer` 怎么对应见 README.md。
 fn offer(offer: &Offer) -> Value {
     match offer {
-        Offer::Quality(probe) => json!({ "kind": "quality", "hls": self::probe(probe) }),
+        Offer::Quality(probe) => json!({
+            "kind": "quality",
+            "hls": self::probe(probe),
+        }),
         Offer::WebQuality(resolved) => json!({
             "kind": "web-quality",
             "title": resolved.media.title,
@@ -178,6 +253,7 @@ fn offer(offer: &Offer) -> Value {
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                 .map(millis),
             "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
+            "preferred": resolved.preferred,
         }),
         Offer::Files { info, pikpak } => json!({
             "kind": "files",
@@ -209,6 +285,7 @@ fn offer(offer: &Offer) -> Value {
                 "kind": "components",
                 "id": offer.id,
                 "name": offer.name,
+                "name_i18n": offer.name_i18n,
                 "version": offer.version,
                 "repository": offer.repository,
                 "permissions": offer.permissions,
@@ -222,6 +299,40 @@ fn offer(offer: &Offer) -> Value {
         Offer::Streams(options) => json!({ "kind": "streams", "streams": streams(options) }),
         Offer::Page(ask) => json!({ "kind": "page", "for": solen_app::Ask::Page(*ask).code() }),
         Offer::Browsing(options) => json!({ "kind": "browsing", "streams": streams(options) }),
+        Offer::Duplicate(offer) => json!({
+            "kind": "duplicate",
+            "folder": offer.folder,
+            "name": offer.name,
+            "suggested": offer.suggested,
+            "canOverwrite": offer.can_overwrite,
+        }),
+        Offer::AccountRequired(offer) => {
+            let reason = match offer.reason {
+                solen_app::plugin::AccountReason::Missing => "missing",
+                solen_app::plugin::AccountReason::Expired => "expired",
+                solen_app::plugin::AccountReason::Forbidden => "forbidden",
+            };
+            let target = match &offer.target {
+                solen_app::AccountWaitTarget::AnyAccount => json!({ "kind": "any-account" }),
+                solen_app::AccountWaitTarget::Specific(account_id) => {
+                    json!({ "kind": "specific", "accountId": account_id })
+                }
+                solen_app::AccountWaitTarget::OtherAccount(rejected) => {
+                    json!({ "kind": "other-account", "rejected": rejected })
+                }
+            };
+            json!({
+                "kind": "account-required",
+                "plugin": offer.plugin,
+                "name": offer.name,
+                "name_i18n": offer.name_i18n,
+                "version": offer.version,
+                "reason": reason,
+                "target": target,
+                "message": offer.message,
+                "notice": offer.notice,
+            })
+        }
     }
 }
 
@@ -273,6 +384,8 @@ fn probe(probe: &Probe) -> Value {
                             "resolution": variant.resolution.map(|size| (size.width, size.height)),
                             "codecs": variant.codecs,
                             "audioGroup": variant.audio_group,
+                            "frameRate": variant.frame_rate,
+                            "videoRange": variant.video_range,
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -286,14 +399,22 @@ fn probe(probe: &Probe) -> Value {
                             "name": audio.name,
                             "language": audio.language,
                             "default": audio.default,
+                            "bandwidth": audio.bandwidth,
+                            "alternate": audio.alternate,
+                            "separate": audio.separate,
                         })
                     })
                     .collect::<Vec<_>>(),
             )
         });
+    let selected_variant = probe
+        .master
+        .as_ref()
+        .map(|master| master.selected.variant.index);
     json!({
         "live": probe.live,
         "duration": probe.tracks.first().map(|track| millis(track.duration)),
+        "selectedVariant": selected_variant,
         "variants": variants,
         "audio": audio,
     })
@@ -321,6 +442,7 @@ fn choice(choice: &Choice) -> Value {
         AudioCodec::Unknown => "unknown",
     });
     json!({
+        "width": choice.width,
         "height": choice.height,
         "fps": choice.fps,
         "video": video,
@@ -350,6 +472,8 @@ pub fn settings(settings: &Settings) -> Value {
             Proxy::Direct => "direct",
             Proxy::Url(url) => url.as_str(),
         },
+        "language": settings.language.map_or("system", solen_app::Language::tag),
+        "effectiveLanguage": settings.language.unwrap_or_else(solen_app::Language::system).tag(),
         "theme": match settings.theme {
             Theme::Eclipse => "eclipse",
             Theme::BloodMoon => "blood-moon",
@@ -364,13 +488,132 @@ pub fn settings(settings: &Settings) -> Value {
         },
         "uploadLimit": settings.upload_limit,
         "torrentProxy": settings.torrent_proxy.as_ref().map(|url| url.as_str()),
+        "torrentPort": settings.torrent_port,
+        "dhtBootstrapNodes": settings.dht_bootstrap_nodes,
         "checkUpdates": settings.check_updates,
         "webPreference": match settings.web_preference {
             Preference::Compatible => "compatible",
             Preference::Quality => "quality",
         },
+        "maxHeight": settings.max_height,
         "confirmBeforeStart": settings.confirm_before_start,
         "webPages": settings.web_pages,
+        "maxConcurrent": settings.max_concurrent,
+        "downloadLimit": settings.download_limit,
+        "categorize": settings.categorize,
+        "categories": settings
+            .categories
+            .iter()
+            .map(|(cat, rule)| {
+                (
+                    cat.code().to_owned(),
+                    json!({
+                        "extensions": rule.extensions,
+                        "folder": rule.folder,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<String, Value>>(),
+        "onDuplicate": settings.on_duplicate.code(),
+        "checksum": settings.checksum.code(),
+        "clipboardMonitor": settings.clipboard_monitor,
+        "browser": json!({
+            "autoTakeover": settings.browser.auto_takeover,
+            "minSizeBytes": settings.browser.min_size_bytes,
+            "extensions": settings.browser.extensions,
+            "excludedSites": settings.browser.excluded_sites,
+        }),
+    })
+}
+
+pub fn browser_statuses(statuses: &[solen_app::BrowserStatus]) -> Value {
+    json!({
+        "minExtensionVersion": solen_app::MIN_EXTENSION_VERSION,
+        "browsers": statuses.iter().map(|s| {
+            let registration = match &s.registration {
+                solen_app::BrowserRegistration::Registered => json!({ "state": "registered" }),
+                solen_app::BrowserRegistration::NotRegistered(issue) => {
+                    let (code, detail) = match issue {
+                        solen_app::RegistrationIssue::MissingManifest => ("missing-manifest", None),
+                        solen_app::RegistrationIssue::PathMismatch => ("path-mismatch", None),
+                        solen_app::RegistrationIssue::InvalidManifest => ("invalid-manifest", None),
+                        solen_app::RegistrationIssue::Io(msg) => ("io", Some(msg.as_str())),
+                    };
+                    json!({ "state": "not-registered", "reason": code, "detail": detail })
+                }
+            };
+            json!({
+                "browser": s.browser.code(),
+                "name": s.browser.display_name(),
+                "installed": s.installed,
+                "connected": s.is_connected(),
+                "versionOutdated": s.version_outdated,
+                "registration": registration,
+                "connection": s.connection.as_ref().map(|c| json!({
+                    "version": c.version,
+                    "lastSeen": c.last_seen,
+                })),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn check_level(level: solen_app::CheckLevel) -> &'static str {
+    match level {
+        solen_app::CheckLevel::Ok => "ok",
+        solen_app::CheckLevel::Warn => "warn",
+        solen_app::CheckLevel::Bad => "bad",
+    }
+}
+
+pub fn checks(checks: &[solen_app::Check], lang: solen_app::Language) -> Value {
+    use solen_app::CheckItem as I;
+    json!({
+        "checks": checks
+            .iter()
+            .map(|check| {
+                let item = match check.item {
+                    I::Listen => "listen",
+                    I::PortMapping => "port-mapping",
+                    I::Incoming => "incoming",
+                    I::Dht => "dht",
+                    I::Trackers => "trackers",
+                    I::PublicTrackers => "public-trackers",
+                    I::Swarm => "swarm",
+                    I::Upload => "upload",
+                };
+                json!({
+                    "item": item,
+                    "level": check_level(check.level),
+                    "text": check.text.get(lang),
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+pub fn network_report(report: &solen_app::NetworkReport, lang: solen_app::Language) -> Value {
+    use solen_app::NetItem as I;
+    json!({
+        "checks": report
+            .checks
+            .iter()
+            .map(|check| {
+                let item = match check.item {
+                    I::Dht => "dht",
+                    I::UdpTrackers => "udp-trackers",
+                    I::Ipv6 => "ipv6",
+                    I::Proxy => "proxy",
+                    I::Incoming => "incoming",
+                };
+                json!({
+                    "item": item,
+                    "level": check_level(check.level),
+                    "text": check.text.get(lang),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "verdict": report.verdict.get(lang),
     })
 }
 
@@ -388,7 +631,7 @@ pub enum Notice {
     Nothing,
 }
 
-pub fn event(event: &Event) -> Notice {
+pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
     let plain = |task: Option<TaskId>, method, params| Notice::Plain {
         task,
         method,
@@ -422,6 +665,17 @@ pub fn event(event: &Event) -> Notice {
         Event::TorrentProgress { id, progress: now } => progress(id, torrent_progress(now)),
         Event::CloudProgress { id, progress: now } => progress(id, cloud_progress(now)),
         Event::WebProgress { id, progress: now } => progress(id, web_progress(now)),
+        Event::ChecksumProgress { id, done, total } => progress(
+            id,
+            json!({ "kind": "checksum", "done": done, "total": total }),
+        ),
+        Event::ChecksumFailed { id, reason } => {
+            note(Some(*id), format!("完成后校验失败：{reason}"))
+        }
+        Event::SpeedLimitUnavailable { reason } => note(
+            None,
+            format!("读取下载限速设置失败，保留当前限速：{reason}"),
+        ),
         // 做种开始与停下随 task.changed 报出
         Event::SeedingStarted { .. } => Notice::Nothing,
         // 结果随 tasks.act 的答复与 task.removed、task.changed 报出
@@ -463,6 +717,7 @@ pub fn event(event: &Event) -> Notice {
                 "unsaved": unsaved,
             }),
         ),
+        Event::MediaWarning { id, text } => note(Some(*id), text.clone()),
         Event::TotalUnsaved { id, error } => {
             note(Some(*id), format!("任务的分片数未能保存：{error}"))
         }
@@ -482,7 +737,281 @@ pub fn event(event: &Event) -> Notice {
         Event::SettingsChanged => plain(None, "settings.changed", json!({})),
         Event::Plugin { id } => plain(None, "plugin.changed", json!({ "id": id })),
         Event::PluginReposChanged => plain(None, "plugin.reposChanged", json!({})),
+        Event::BrowserChanged => plain(None, "browser.changed", json!({})),
+        Event::BrowserHandoffFailed { browser, reason } => note(
+            None,
+            format!("{} 交来的下载没能建任务：{reason}", browser.display_name()),
+        ),
+        Event::BatchAdded { batch } => {
+            plain(None, "batch.added", json!({ "batch": self::batch(batch) }))
+        }
+        Event::BatchChanged { batch } => plain(
+            None,
+            "batch.changed",
+            json!({ "batch": self::batch(batch) }),
+        ),
+        Event::BatchRemoved { id } => plain(None, "batch.removed", json!({ "id": id.0 })),
+        Event::SourceReplaced { id } => {
+            plain(Some(*id), "task.sourceReplaced", json!({ "id": id.0 }))
+        }
+        Event::SourceUnconfirmed { id, unconfirmed } => plain(
+            Some(*id),
+            "task.sourceUnconfirmed",
+            json!({
+                "id": id.0,
+                "unconfirmedSource": unconfirmed.as_ref().map(|u| unconfirmed_source(u, lang)),
+            }),
+        ),
     }
+}
+
+pub fn batch(batch: &solen_app::Batch) -> Value {
+    let phase = match batch.phase {
+        solen_app::BatchPhase::Previewing => "previewing",
+        solen_app::BatchPhase::Active => "active",
+    };
+    let web_pref = match batch.preferences.web_preference {
+        Preference::Compatible => "compatible",
+        Preference::Quality => "quality",
+    };
+    json!({
+        "id": batch.id.0,
+        "title": batch.title,
+        "source": batch_source(&batch.source),
+        "phase": phase,
+        "originalCount": batch.original_count,
+        "mergedDuplicateCount": batch.merged_duplicate_count(),
+        "showsVideoPreferences": batch.shows_video_preferences(),
+        "previewFirstFileName": solen_app::preview_first_file_name(batch),
+        "createdAt": batch.created_at,
+        "startedAt": batch.started_at,
+        "preferences": {
+            "maxHeight": batch.preferences.max_height,
+            "webPreference": web_pref,
+            "audioOnly": batch.preferences.audio_only,
+            "folder": batch.preferences.folder,
+            "autoCategorize": batch.preferences.auto_categorize,
+            "namingTemplate": batch.preferences.naming_template,
+        },
+        "items": batch.items.iter().map(batch_item).collect::<Vec<_>>(),
+    })
+}
+
+fn batch_source(source: &solen_app::BatchSource) -> Value {
+    match source {
+        solen_app::BatchSource::Paste => json!({ "kind": "paste" }),
+        solen_app::BatchSource::TextFile { name } => json!({
+            "kind": "text-file",
+            "name": name,
+        }),
+        solen_app::BatchSource::Torrents => json!({ "kind": "torrents" }),
+        solen_app::BatchSource::Plugin {
+            plugin_id,
+            source_name,
+            account_id,
+        } => json!({
+            "kind": "plugin",
+            "pluginId": plugin_id,
+            "sourceName": source_name,
+            "accountId": account_id,
+        }),
+        solen_app::BatchSource::Extension {
+            browser,
+            page_title,
+            page_url,
+        } => json!({
+            "kind": "extension",
+            "browser": browser.map(solen_app::BrowserKind::code),
+            "pageTitle": page_title,
+            "pageUrl": page_url,
+        }),
+    }
+}
+
+fn batch_media_kind(kind: solen_app::BatchMediaKind) -> &'static str {
+    match kind {
+        solen_app::BatchMediaKind::Unknown => "unknown",
+        solen_app::BatchMediaKind::File => "file",
+        solen_app::BatchMediaKind::Hls => "hls",
+        solen_app::BatchMediaKind::Dash => "dash",
+        solen_app::BatchMediaKind::WebVideo => "web-video",
+        solen_app::BatchMediaKind::WebPage => "web-page",
+        solen_app::BatchMediaKind::Torrent => "torrent",
+        solen_app::BatchMediaKind::Cloud => "cloud",
+    }
+}
+
+fn batch_merged_basis(basis: solen_app::MergedBasis) -> &'static str {
+    match basis {
+        solen_app::MergedBasis::InfoHash => "info-hash",
+        solen_app::MergedBasis::MediaId => "media-id",
+        solen_app::MergedBasis::StrongEtag => "strong-etag",
+        solen_app::MergedBasis::Request => "request",
+    }
+}
+
+fn batch_probe_state(state: &solen_app::BatchProbeState) -> Value {
+    match state {
+        solen_app::BatchProbeState::Probing => json!({ "state": "probing" }),
+        solen_app::BatchProbeState::Ready => json!({ "state": "ready" }),
+        solen_app::BatchProbeState::NeedsAttention { attention } => {
+            let att = match attention {
+                solen_app::BatchAttention::LoginRequired {
+                    plugin_id,
+                    plugin_name,
+                } => json!({
+                    "kind": "login-required",
+                    "pluginId": plugin_id,
+                    "pluginName": plugin_name,
+                }),
+                solen_app::BatchAttention::PluginMissing {
+                    plugin_id,
+                    plugin_name,
+                } => json!({
+                    "kind": "plugin-missing",
+                    "pluginId": plugin_id,
+                    "pluginName": plugin_name,
+                }),
+                solen_app::BatchAttention::AuthOrChallenge { status, detail } => json!({
+                    "kind": "auth-or-challenge",
+                    "status": status,
+                    "detail": detail,
+                }),
+                solen_app::BatchAttention::Transient { detail } => json!({
+                    "kind": "transient",
+                    "detail": detail,
+                }),
+            };
+            json!({
+                "state": "needs-attention",
+                "attention": att,
+            })
+        }
+        solen_app::BatchProbeState::Unusable { reason } => {
+            let r = match reason {
+                solen_app::BatchUnusable::Drm => json!({ "kind": "drm" }),
+                solen_app::BatchUnusable::InvalidLink { detail } => json!({
+                    "kind": "invalid-link",
+                    "detail": detail,
+                }),
+                solen_app::BatchUnusable::DeadLink { status, detail } => json!({
+                    "kind": "dead-link",
+                    "status": status,
+                    "detail": detail,
+                }),
+                solen_app::BatchUnusable::Unsupported { detail } => json!({
+                    "kind": "unsupported",
+                    "detail": detail,
+                }),
+            };
+            json!({
+                "state": "unusable",
+                "reason": r,
+            })
+        }
+    }
+}
+
+fn batch_content_id(cid: &solen_app::RawContentId) -> Value {
+    match cid {
+        solen_app::RawContentId::Torrent { info_hash } => json!({
+            "kind": "torrent",
+            "infoHash": info_hash,
+        }),
+        solen_app::RawContentId::Media {
+            extractor,
+            video_id,
+        } => json!({
+            "kind": "media",
+            "extractor": extractor,
+            "videoId": video_id,
+        }),
+        solen_app::RawContentId::StrongEtag { origin, etag } => json!({
+            "kind": "strong-etag",
+            "origin": origin,
+            "etag": etag,
+        }),
+    }
+}
+
+fn batch_meta(meta: &solen_app::BatchProbeMeta) -> Value {
+    json!({
+        "title": meta.title,
+        "extension": meta.extension,
+        "size": meta.size,
+        "exactSize": meta.exact_size,
+        "duration": meta.duration_secs.map(|s| s.saturating_mul(1000)),
+        "resolution": meta.resolution,
+        "live": meta.live,
+        "contentId": meta.content_id.as_ref().map(batch_content_id),
+        "selectedVideoKey": meta.selected_video_key,
+        "hasVideo": meta.has_video,
+    })
+}
+
+fn batch_duplicate(dup: &solen_app::BatchDuplicate) -> Value {
+    match dup {
+        solen_app::BatchDuplicate::None => json!({ "kind": "none" }),
+        solen_app::BatchDuplicate::ExistingTask {
+            task_id,
+            torrent_locked,
+        } => json!({
+            "kind": "existing-task",
+            "taskId": task_id.0,
+            "torrentLocked": torrent_locked,
+        }),
+        solen_app::BatchDuplicate::Suspected { basis } => {
+            let b = match basis {
+                solen_app::SuspectedBasis::SameNameAndSizeInBatch { ordinal } => json!({
+                    "kind": "same-name-and-size-in-batch",
+                    "ordinal": ordinal,
+                }),
+                solen_app::SuspectedBasis::SameNameAndSizeInList { task_id } => json!({
+                    "kind": "same-name-and-size-in-list",
+                    "taskId": task_id.0,
+                }),
+            };
+            json!({
+                "kind": "suspected",
+                "basis": b,
+            })
+        }
+    }
+}
+
+fn batch_overrides(ov: &solen_app::BatchItemOverride) -> Value {
+    let max_height = match ov.max_height {
+        None => json!("inherit"),
+        Some(None) => Value::Null,
+        Some(Some(h)) => json!(h.get()),
+    };
+    json!({
+        "maxHeight": max_height,
+        "audioOnly": ov.audio_only,
+        "customName": ov.custom_name,
+    })
+}
+
+fn batch_item(item: &solen_app::BatchItem) -> Value {
+    json!({
+        "id": item.id.0,
+        "ordinal": item.ordinal,
+        "title": item.display_title(),
+        "rawText": item.raw_text,
+        "mergedLines": item.merged_lines,
+        "mergedBasis": item.merged_basis.map(batch_merged_basis),
+        "url": item.url.as_ref().map(|u| u.as_str()),
+        "headers": item.headers,
+        "checked": item.checked,
+        "canCheck": item.can_check(),
+        "mediaKind": batch_media_kind(item.media_kind),
+        "probeState": batch_probe_state(&item.probe_state),
+        "meta": batch_meta(&item.meta),
+        "duplicate": batch_duplicate(&item.duplicate),
+        "overrides": batch_overrides(&item.overrides),
+        "hasOverrides": !item.overrides.is_empty(),
+        "taskId": item.task_id.map(|t| t.0),
+    })
 }
 
 fn job_stage(stage: JobStage) -> &'static str {
@@ -495,15 +1024,40 @@ fn job_stage(stage: JobStage) -> &'static str {
     }
 }
 
+fn segments(count: SegmentCounts) -> Value {
+    json!({
+        "done": count.done,
+        "total": count.total,
+        "failed": count.failed,
+        "expired": count.expired,
+        "gap": count.gap,
+    })
+}
+
 fn hls_progress(progress: &Progress) -> Value {
+    let tracks: Vec<_> = progress
+        .tracks
+        .iter()
+        .map(|track| {
+            json!({
+                "kind": match track.kind {
+                    TrackKind::Video => "video",
+                    TrackKind::Audio => "audio",
+                    TrackKind::Subtitles => "subtitles",
+                },
+                "segments": segments(track.segments),
+                "bytes": track.bytes,
+                "unrecordedTail": track.unrecorded_tail,
+            })
+        })
+        .collect();
     json!({
         "kind": "hls",
         "stage": job_stage(progress.stage),
-        "segments": {
-            "done": progress.segments.done,
-            "total": progress.segments.total,
-            "failed": progress.segments.failed,
-        },
+        "segments": segments(progress.segments),
+        "tracks": tracks,
+        "refreshErrors": progress.refresh_errors.iter().map(|error| error.as_ref().map(ToString::to_string)).collect::<Vec<_>>(),
+        "mergeUnsupported": progress.merge_unsupported.as_ref().map(ToString::to_string),
         "duration": millis(progress.duration),
         "bytes": progress.bytes,
         "received": progress.received,
@@ -624,7 +1178,24 @@ fn web_progress(progress: &WebProgress) -> Value {
 }
 
 fn isolation(iso: Isolation) -> Value {
+    use solen_app::plugin::{SandboxUnsupportedReason as Reason, UnisolatedReason};
+    let detail = match iso {
+        Isolation::Isolated(backend) => json!({"backend": backend.to_string()}),
+        Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission) => {
+            json!({"reason":"browser-cookies"})
+        }
+        Isolation::Unisolated(UnisolatedReason::Platform(reason)) => match reason {
+            Reason::OtherPlatform => json!({"reason":"unsupported-platform"}),
+            Reason::MissingSymbol(symbol) => json!({"reason":"missing-symbol","symbol":symbol}),
+            Reason::MissingHelper(path) => json!({"reason":"missing-helper","path":path}),
+            Reason::KernelUnsupported => json!({"reason":"kernel-unsupported"}),
+            Reason::KernelDisabled => json!({"reason":"kernel-disabled"}),
+            Reason::WindowsTokenUnavailable => json!({"reason":"token-unavailable"}),
+            Reason::FilesystemLacksAcls => json!({"reason":"filesystem-lacks-acls"}),
+        },
+    };
     json!({
+        "detail": detail,
         "isolated": iso.is_isolated(),
         "text": iso.to_string(),
     })
@@ -698,6 +1269,7 @@ fn setting_value(item: &SettingValue) -> Value {
     };
     value["key"] = json!(item.def.key);
     value["title"] = json!(item.def.title);
+    value["title_i18n"] = json!(item.def.title_i18n);
     value["value"] = item.value.clone();
     value
 }
@@ -711,10 +1283,45 @@ fn available_update(available: &Available) -> Value {
 }
 
 pub fn plugin_info(info: &PluginInfo) -> Value {
+    let ui_entries: Vec<Value> = info
+        .ui_entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "key": entry.key,
+                "op": match entry.op {
+                    solen_app::plugin::UiEntryOp::Browse => "browse",
+                },
+                "label": entry.label,
+                "label_i18n": entry.label_i18n,
+                "requires_account": entry.requires_account,
+            })
+        })
+        .collect();
+    let accounts: Vec<Value> = info
+        .accounts
+        .iter()
+        .map(|acc| {
+            json!({
+                "accountId": acc.account_id,
+                "name": acc.name,
+                "handle": acc.handle,
+                "detail": acc.detail,
+                "detail_i18n": acc.detail_i18n,
+                "isDefault": acc.is_default,
+                "state": acc.state.code(),
+                "loggedInAt": acc.logged_in_at,
+            })
+        })
+        .collect();
     json!({
         "id": info.id,
         "name": info.name,
         "version": info.version,
+        "protocol": info.protocol,
+        "name_i18n": info.name_i18n,
+        "description": info.description,
+        "description_i18n": info.description_i18n,
         "source": info.source.as_ref().map(plugin_source),
         "commit": info.commit,
         "enabled": info.enabled,
@@ -724,6 +1331,8 @@ pub fn plugin_info(info: &PluginInfo) -> Value {
         "isolation": info.isolation.map(isolation),
         "ops": info.ops,
         "permissions": info.permissions,
+        "uiEntries": ui_entries,
+        "accounts": accounts,
         "settings": info.settings.iter().map(setting_value).collect::<Vec<_>>(),
         "update": info.update.as_ref().map(available_update),
     })
@@ -749,8 +1358,10 @@ pub fn inspection(info: &Inspection) -> Value {
         "id": info.id,
         "name": info.name,
         "version": info.version,
+        "name_i18n": info.name_i18n,
         "author": info.author,
         "description": info.description,
+        "description_i18n": info.description_i18n,
         "source": plugin_source(&info.source),
         "commit": info.commit,
         "ops": info.ops,
@@ -763,12 +1374,13 @@ pub fn inspection(info: &Inspection) -> Value {
     })
 }
 
-fn release(rel: &Release) -> Value {
+fn release(rel: &Release, host: &HostCompat) -> Value {
     let wheels: serde_json::Map<String, Value> = rel
         .wheels
         .iter()
         .map(|(target, w)| (target.clone(), json!({ "count": w.count, "size": w.size })))
         .collect();
+    let compat = rel.check_compat(host);
     json!({
         "version": rel.version,
         "packageVersion": rel.package_version,
@@ -779,15 +1391,32 @@ fn release(rel: &Release) -> Value {
         "sha256": rel.sha256,
         "wheels": wheels,
         "updatedAt": rel.updated_at,
+        "protocol": rel.protocol,
+        "minSolenVersion": rel.min_solen_version,
+        "uiVersion": rel.ui_version,
+        "ops": rel.raw_ops,
+        "runtimes": rel.raw_runtimes,
+        "permissions": rel.raw_permissions,
+        "follow": rel.follow,
+        "hasSettings": rel.has_settings,
+        "readmeUrl": rel.readme_url,
+        "compatible": compat.is_ok(),
+        "incompatibleReason": compat.err(),
     })
 }
 
-fn listing(item: &Listing) -> Value {
-    let channels: serde_json::Map<String, Value> = item
-        .channels
-        .iter()
-        .map(|(ch, rel)| (ch.clone(), release(rel)))
-        .collect();
+fn listing(item: &Listing, host: &HostCompat) -> Value {
+    // 保持控制协议 v1 向后兼容：`channels.<渠道>` 仍为当前宿主选中的兼容版单个对象（无兼容版时省略）；
+    // 新增 `channelReleases.<渠道>` 返回该渠道按新到旧排列的全部候选版本及兼容标记。
+    let mut channels = serde_json::Map::new();
+    let mut channel_releases = serde_json::Map::new();
+    for (ch, list) in &item.channels {
+        if let Ok(selected) = item.select_release(ch, host) {
+            channels.insert(ch.clone(), release(selected, host));
+        }
+        let items: Vec<Value> = list.iter().map(|rel| release(rel, host)).collect();
+        channel_releases.insert(ch.clone(), Value::Array(items));
+    }
     let history: Vec<Value> = item
         .history
         .iter()
@@ -797,14 +1426,17 @@ fn listing(item: &Listing) -> Value {
                 "channel": h.channel,
                 "publishedAt": h.published_at,
                 "summary": h.summary,
+                "summary_i18n": h.summary_i18n,
             })
         })
         .collect();
     json!({
         "id": item.id,
         "name": item.name,
+        "name_i18n": item.name_i18n,
         "author": item.author,
         "description": item.description,
+        "description_i18n": item.description_i18n,
         "ops": item.ops,
         "runtimes": item.runtimes,
         "permissions": item.permissions,
@@ -813,16 +1445,17 @@ fn listing(item: &Listing) -> Value {
         "defaultChannel": item.default_channel,
         "readmeUrl": item.readme_url,
         "channels": channels,
+        "channelReleases": channel_releases,
         "history": history,
     })
 }
 
-pub fn plugin_index(index: &Index) -> Value {
+pub fn plugin_index(index: &Index, host: &HostCompat) -> Value {
     json!({
         "version": index.version,
         "repository": index.repository,
         "generatedAt": index.generated_at,
-        "plugins": index.plugins.iter().map(listing).collect::<Vec<_>>(),
+        "plugins": index.plugins.iter().map(|item| listing(item, host)).collect::<Vec<_>>(),
     })
 }
 
@@ -834,9 +1467,9 @@ pub fn plugin_repo(repo: &PluginRepo) -> Value {
     })
 }
 
-pub fn repo_index(entry: &RepoIndex) -> Value {
+pub fn repo_index(entry: &RepoIndex, host: &HostCompat) -> Value {
     let (index, error) = match &entry.result {
-        Ok(idx) => (Some(plugin_index(idx)), None),
+        Ok(idx) => (Some(plugin_index(idx, host)), None),
         Err(reason) => (None, Some(reason.as_str())),
     };
     json!({
@@ -850,4 +1483,98 @@ pub fn repo_index(entry: &RepoIndex) -> Value {
 
 pub fn option_items(items: &[OptionItem]) -> Value {
     json!({ "options": items })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_plugin_source_and_entry_metadata_wire_shape() {
+        let b = solen_app::Batch {
+            id: solen_app::BatchId(7),
+            title: "雪线频道".to_owned(),
+            source: solen_app::BatchSource::Plugin {
+                plugin_id: "browse-hub".to_owned(),
+                source_name: "浏览频道中心".to_owned(),
+                account_id: Some("u-alpha".to_owned()),
+            },
+            phase: solen_app::BatchPhase::Previewing,
+            preferences: solen_app::BatchPreferences {
+                max_height: None,
+                web_preference: Preference::Quality,
+                audio_only: false,
+                folder: std::path::PathBuf::from(if cfg!(windows) { r"C:\dl" } else { "/dl" }),
+                auto_categorize: true,
+                naming_template: String::new(),
+            },
+            original_count: 1,
+            created_at: 100,
+            started_at: None,
+            items: vec![solen_app::BatchItem {
+                id: solen_app::BatchItemId(11),
+                batch_id: solen_app::BatchId(7),
+                ordinal: 0,
+                raw_text: "https://hub.test/v/1".to_owned(),
+                merged_lines: vec!["https://hub.test/v/1".to_owned()],
+                merged_basis: None,
+                url: Some(hs_m3u8_core::Url::parse("https://hub.test/v/1").unwrap()),
+                headers: Vec::new(),
+                checked: true,
+                user_toggled: false,
+                media_kind: solen_app::BatchMediaKind::WebVideo,
+                probe_state: solen_app::BatchProbeState::Ready,
+                meta: solen_app::BatchProbeMeta {
+                    title: Some("雪线之上".to_owned()),
+                    extension: Some("mp4".to_owned()),
+                    size: Some(536_870_912),
+                    exact_size: true,
+                    duration_secs: Some(841),
+                    resolution: Some((1920, 1080)),
+                    live: false,
+                    content_id: None,
+                    selected_video_key: None,
+                    has_video: true,
+                },
+                duplicate: solen_app::BatchDuplicate::None,
+                overrides: solen_app::BatchItemOverride::default(),
+                task_id: None,
+            }],
+        };
+        let encoded = batch(&b);
+        assert_eq!(encoded["source"]["kind"], "plugin");
+        assert_eq!(encoded["source"]["pluginId"], "browse-hub");
+        assert_eq!(encoded["source"]["sourceName"], "浏览频道中心");
+        assert_eq!(encoded["source"]["accountId"], "u-alpha");
+        assert_eq!(encoded["items"][0]["meta"]["size"], 536_870_912u64);
+        assert_eq!(encoded["items"][0]["meta"]["exactSize"], true);
+        assert_eq!(encoded["items"][0]["meta"]["duration"], 841_000u64);
+    }
+
+    #[test]
+    fn windows_and_cross_platform_isolation_wire_shapes_match_protocol_doc() {
+        use solen_app::plugin::{
+            SandboxBackend, SandboxUnsupportedReason as Reason, UnisolatedReason,
+        };
+
+        let win_iso = isolation(Isolation::Isolated(SandboxBackend::WindowsRestrictedToken));
+        assert_eq!(win_iso["isolated"], true);
+        assert_eq!(
+            win_iso["detail"]["backend"],
+            "Windows Restricted Token + Job Object"
+        );
+        assert_eq!(win_iso["text"], "隔离 · 只能联网");
+
+        let no_tok = isolation(Isolation::Unisolated(UnisolatedReason::Platform(
+            Reason::WindowsTokenUnavailable,
+        )));
+        assert_eq!(no_tok["isolated"], false);
+        assert_eq!(no_tok["detail"]["reason"], "token-unavailable");
+
+        let no_acl = isolation(Isolation::Unisolated(UnisolatedReason::Platform(
+            Reason::FilesystemLacksAcls,
+        )));
+        assert_eq!(no_acl["isolated"], false);
+        assert_eq!(no_acl["detail"]["reason"], "filesystem-lacks-acls");
+    }
 }

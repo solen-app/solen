@@ -36,11 +36,14 @@ allow = [
     "ISC",
     "MIT",
     "Unicode-3.0",
-    "WTFPL", # ffmpeg-next、ffmpeg-sys-next
     "Zlib", # foldhash（hashbrown 的默认哈希，经 rusqlite 引入）
 ]
-# 只对下列包放行白名单之外的宽松许可证
+# 白名单外的许可证按包审核
 exceptions = [
+    # 静态链接的 FFmpeg，随包提供许可证、源码出处与重新链接方法
+    { allow = ["LGPL-2.1-or-later"], crate = "hs-m3u8-ffmpeg-sys" },
+    # 仅在构建时经 ureq 下载 FFmpeg
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     # Linux 上 GTK 绑定的构建脚本（system-deps 经 cfg-expr）用，不进产物；LLVM 例外只是多给权利
     { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
     # GPUI 的 Linux 后端（zed-xim 经 ahash 的 const-random）在编译期生成随机数的过程宏用，不进产物；CC0 即放弃版权
@@ -71,5 +74,3 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# hs-m3u8 的核心库与它修改过的 ffmpeg-sys-next
-allow-git = ["https://github.com/x-haose/hs-m3u8"]

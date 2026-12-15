@@ -3,6 +3,7 @@
 //! 打开新版本；退出被取消时停在「已装好」，可再点重启。窗口关着时照常进行。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{Context, Entity, Subscription, Task};
@@ -70,7 +71,7 @@ pub enum UpdateState {
     /// 这一步没成：`release` 为查到的新版本（查的时候没成为 None），可再试
     Failed {
         release: Option<Release>,
-        reason: String,
+        reason: Arc<solen_app::Error>,
     },
     /// 换到一半，新旧两份都不在原处：说明里写明各在哪，要手动处理，不再自动更新
     Stranded(String),
@@ -210,7 +211,7 @@ impl Updates {
         let handle = match self.tasks.read(cx).service().check_update(&self.feed) {
             Ok(handle) => handle,
             Err(error) => {
-                self.fail(None, error.to_string(), cx);
+                self.fail(None, error, cx);
                 return;
             }
         };
@@ -224,11 +225,11 @@ impl Updates {
                     Ok(Ok(None)) => UpdateState::Latest,
                     Ok(Err(error)) => UpdateState::Failed {
                         release: None,
-                        reason: error.to_string(),
+                        reason: Arc::new(error),
                     },
                     Err(error) => UpdateState::Failed {
                         release: None,
-                        reason: format!("检查更新时出错：{error}"),
+                        reason: Arc::new(solen_app::Error::Update(error.to_string())),
                     },
                 };
                 cx.notify();
@@ -237,8 +238,11 @@ impl Updates {
         cx.notify();
     }
 
-    fn fail(&mut self, release: Option<Release>, reason: String, cx: &mut Context<Self>) {
-        self.state = UpdateState::Failed { release, reason };
+    fn fail(&mut self, release: Option<Release>, reason: solen_app::Error, cx: &mut Context<Self>) {
+        self.state = UpdateState::Failed {
+            release,
+            reason: Arc::new(reason),
+        };
         self._work = None;
         cx.notify();
     }
@@ -265,7 +269,7 @@ impl Updates {
         {
             Ok(download) => download,
             Err(error) => {
-                self.fail(Some(release), error.to_string(), cx);
+                self.fail(Some(release), error, cx);
                 return;
             }
         };
@@ -298,14 +302,16 @@ impl Updates {
             let downloaded = match downloaded {
                 Ok(Ok(downloaded)) => downloaded,
                 Ok(Err(error)) => {
-                    let _closed = this.update(cx, |this, cx| {
-                        this.fail(Some(release), error.to_string(), cx)
-                    });
+                    let _closed = this.update(cx, |this, cx| this.fail(Some(release), error, cx));
                     return;
                 }
                 Err(error) => {
                     let _closed = this.update(cx, |this, cx| {
-                        this.fail(Some(release), format!("下载更新时出错：{error}"), cx)
+                        this.fail(
+                            Some(release),
+                            solen_app::Error::Update(error.to_string()),
+                            cx,
+                        )
                     });
                     return;
                 }
@@ -330,14 +336,25 @@ impl Updates {
                 Ok(Err(solen_app::Error::UpdateStranded(reason))) => {
                     // 应用已不在原处：不只写在设置页，另推一条提示，免得没看到就退出了
                     this.tasks.update(cx, |tasks, cx| {
-                        tasks.tell(format!("更新未完成：{reason}"), cx);
+                        tasks.tell(
+                            tr_format!(
+                                "更新未完成：{reason}",
+                                "更新未完成：{reason}",
+                                "Update incomplete. {reason}"
+                            ),
+                            cx,
+                        );
                     });
                     this.state = UpdateState::Stranded(reason);
                     this._work = None;
                     cx.notify();
                 }
-                Ok(Err(error)) => this.fail(Some(release), error.to_string(), cx),
-                Err(error) => this.fail(Some(release), format!("安装更新时出错：{error}"), cx),
+                Ok(Err(error)) => this.fail(Some(release), error, cx),
+                Err(error) => this.fail(
+                    Some(release),
+                    solen_app::Error::Update(error.to_string()),
+                    cx,
+                ),
             });
         }));
         cx.notify();

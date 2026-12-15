@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    ClipboardItem, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div, px,
+    Context, Div, IntoElement as _, ParentElement as _, PathPromptOptions, Styled as _, div, px,
 };
 
 use super::{SettingsView, row};
@@ -14,20 +14,39 @@ use crate::widgets::{self, Button, Kind, Stat, Toward};
 /// 随安装包附上的第三方声明目录（打包时由 cargo-packager 当作资源放进，见 apps/desktop/Cargo.toml）：macOS 在
 /// `.app/Contents/Resources/LICENSES`，Windows 在程序旁的 `LICENSES`，Linux 在 `/usr/lib/<程序名>/LICENSES`（deb）。找不到（从源码直接运行）时为原因。
 fn installed_notices() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("无法确定程序的位置：{error}"))?;
-    let beside = exe.parent().ok_or("程序没有所在的目录")?;
+    let exe = std::env::current_exe().map_err(|error| {
+        tr_format!(
+            "无法确定程序的位置：{error}",
+            "無法確定程式的位置：{error}",
+            "Could not locate the executable. {error}"
+        )
+    })?;
+    let beside = exe.parent().ok_or(tr!(
+        "程序没有所在的目录",
+        "程式沒有所在的目錄",
+        "The executable has no parent folder"
+    ))?;
     let folder = if cfg!(target_os = "macos") {
         beside.join("../Resources/LICENSES")
     } else if cfg!(target_os = "windows") {
         beside.join("LICENSES")
     } else {
-        let name = exe.file_name().ok_or("程序没有文件名")?;
+        let name = exe.file_name().ok_or(tr!(
+            "程序没有文件名",
+            "程式沒有檔案名",
+            "The executable has no file name"
+        ))?;
         beside.join("../lib").join(name).join("LICENSES")
     };
     if folder.join("NOTICE.txt").is_file() {
         Ok(folder)
     } else {
-        Err("这不是安装包里的程序，第三方声明在源码的 apps/desktop/LICENSES 下".to_owned())
+        Err(tr!(
+            "这不是安装包里的程序，第三方声明在源码的 apps/desktop/LICENSES 下",
+            "這不是安裝包裡的程式，第三方聲明在原始碼的 apps/desktop/LICENSES 下",
+            "For development builds, see apps/desktop/LICENSES in the source tree."
+        )
+        .to_owned())
     }
 }
 
@@ -40,7 +59,7 @@ impl SettingsView {
             .service()
             .set_check_updates(auto)
             .err()
-            .map(|error| error.to_string());
+            .map(|error| crate::i18n::error(&error));
         cx.notify();
     }
 
@@ -61,24 +80,32 @@ impl SettingsView {
             .gap(px(8.))
             .child(widgets::chip(
                 "update-auto",
-                "启动时与每天检查",
+                tr!(
+                    "启动时与每天检查",
+                    "啟動時與每天檢查",
+                    "At startup and daily"
+                ),
                 auto,
                 Toward::Right,
                 cx.listener(|this, _, _, cx| this.pick_auto_update(true, cx)),
             ))
             .child(widgets::chip(
                 "update-manual",
-                "不自动检查",
+                tr!("不自动检查", "不自動檢查", "Manual only"),
                 !auto,
                 Toward::Right,
                 cx.listener(|this, _, _, cx| this.pick_auto_update(false, cx)),
             ));
         let check = |cx: &mut Context<Self>| {
-            Button::new("update-check", "检查更新", Kind::Secondary)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.updates.update(cx, |updates, cx| updates.check(cx));
-                }))
-                .into_any_element()
+            Button::new(
+                "update-check",
+                tr!("检查更新", "檢查更新", "Check for updates"),
+                Kind::Secondary,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.updates.update(cx, |updates, cx| updates.check(cx));
+            }))
+            .into_any_element()
         };
         let install = |label: &'static str, cx: &mut Context<Self>| {
             Button::new("update-install", label, Kind::Primary)
@@ -97,57 +124,88 @@ impl SettingsView {
         let mut buttons: Vec<gpui_kit::AnyElement> = Vec::new();
         match &state {
             UpdateState::Idle => buttons.push(check(cx)),
-            UpdateState::Checking => lines.push(widgets::caption("正在检查…").into_any_element()),
+            UpdateState::Checking => lines.push(
+                widgets::caption(tr!("正在检查…", "正在檢查…", "Checking…")).into_any_element(),
+            ),
             UpdateState::Latest => {
-                lines.push(widgets::caption("已是最新").into_any_element());
+                lines.push(
+                    widgets::caption(tr!("已是最新", "已是最新", "Up to date")).into_any_element(),
+                );
                 buttons.push(check(cx));
             }
             UpdateState::Available(release) => {
                 lines.push(
-                    widgets::stats(vec![Stat::new("新版本", release.version.to_string())], 1)
-                        .into_any_element(),
+                    widgets::stats(
+                        vec![Stat::new(
+                            tr!("新版本", "新版本", "New version"),
+                            release.version.to_string(),
+                        )],
+                        1,
+                    )
+                    .into_any_element(),
                 );
                 if let Some(managed) = &managed_by {
-                    lines.push(widgets::caption(managed.hint()).into_any_element());
+                    lines.push(widgets::caption(upgrade_hint(managed)).into_any_element());
                     if let Some(command) = managed.upgrade_command() {
                         buttons.push(
-                            Button::new("update-copy-command", "复制升级命令", Kind::Primary)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        command.to_owned(),
-                                    ));
-                                    this.tasks.update(cx, |tasks, cx| {
-                                        tasks.tell(format!("已复制升级命令：{command}"), cx);
-                                    });
-                                }))
-                                .into_any_element(),
+                            Button::new(
+                                "update-copy-command",
+                                tr!("复制升级命令", "複製升級指令", "Copy upgrade command"),
+                                Kind::Primary,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                crate::clipboard::write_text(command.to_owned(), cx);
+                                this.tasks.update(cx, |tasks, cx| {
+                                    tasks.tell(
+                                        tr_format!(
+                                            "已复制升级命令：{command}",
+                                            "已複製升級指令：{command}",
+                                            "Copied {command}"
+                                        ),
+                                        cx,
+                                    );
+                                });
+                            }))
+                            .into_any_element(),
                         );
                     }
                 } else {
                     match &release.package {
                         Some(package) => {
                             lines.push(
-                                widgets::caption(format!(
-                                    "下载 {}；安装时重启应用，运行中的任务会暂停，重启后需手动继续",
+                                widgets::caption(tr_format!("下载 {}；安装时重启应用，运行中的任务会暂停，重启后需手动继续", "下載 {}；安裝時重新啟動應用程式，執行中的任務會暫停，重新啟動後需手動繼續", "Download {} and restart Solen. Active tasks will pause. Resume them manually after restarting.",
                                     crate::format::bytes(package.size)
                                 ))
                                 .into_any_element(),
                             );
-                            buttons.push(install("更新并重启", cx));
+                            buttons.push(install(
+                                tr!("更新并重启", "更新並重新啟動", "Update and restart"),
+                                cx,
+                            ));
                         }
                         None => lines.push(
-                            widgets::caption("此平台不支持自动更新，请到下载页下载新版本")
-                                .into_any_element(),
+                            widgets::caption(tr!(
+                                "此平台不支持自动更新，请到下载页下载新版本",
+                                "此平台不支援自動更新，請到下載頁下載新版本",
+                                "Download the new version manually on this platform."
+                            ))
+                            .into_any_element(),
                         ),
                     }
                 }
-                buttons.push(page(&release.page, "更新内容", cx));
+                buttons.push(page(
+                    &release.page,
+                    tr!("更新内容", "更新內容", "Release notes"),
+                    cx,
+                ));
             }
             UpdateState::Downloading { release, received } => {
                 let total = release.package.as_ref().map_or(0, |package| package.size);
                 lines.push(
-                    widgets::caption(format!(
+                    widgets::caption(tr_format!(
                         "下载 {}：{} / {}",
+                        "下載 {}：{} / {}",
+                        "Downloading {} · {} / {}",
                         release.version,
                         crate::format::bytes(*received),
                         crate::format::bytes(total)
@@ -156,25 +214,48 @@ impl SettingsView {
                 );
             }
             UpdateState::Installing(version) => {
-                lines.push(widgets::caption(format!("正在安装 {version}")).into_any_element());
+                lines.push(
+                    widgets::caption(tr_format!(
+                        "正在安装 {version}",
+                        "正在安裝 {version}",
+                        "Installing {version}"
+                    ))
+                    .into_any_element(),
+                );
             }
             UpdateState::Installed(version) => {
                 lines.push(
                     widgets::caption(match (restarting, solen_app::INSTALLED_BEFORE_RESTART) {
-                        (true, _) => format!("{version}：退出后打开新版本"),
-                        (false, true) => format!("{version} 已安装，重启后生效"),
-                        (false, false) => format!("{version} 已下载并校验，重启时安装"),
+                        (true, _) => tr_format!(
+                            "{version}：退出后打开新版本",
+                            "{version}：結束後開啟新版本",
+                            "Open {version} after quitting"
+                        ),
+                        (false, true) => tr_format!(
+                            "{version} 已安装，重启后生效",
+                            "{version} 已安裝，重新啟動後生效",
+                            "{version} installed. Restart to apply."
+                        ),
+                        (false, false) => tr_format!(
+                            "{version} 已下载并校验，重启时安装",
+                            "{version} 已下載並驗證，重新啟動時安裝",
+                            "{version} verified. It will install on restart."
+                        ),
                     })
                     .into_any_element(),
                 );
                 if !restarting {
                     buttons.push(
-                        Button::new("update-restart", "立即重启", Kind::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.updates
-                                    .update(cx, |updates, cx| updates.restart_now(cx));
-                            }))
-                            .into_any_element(),
+                        Button::new(
+                            "update-restart",
+                            tr!("立即重启", "立即重新啟動", "Restart now"),
+                            Kind::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updates
+                                .update(cx, |updates, cx| updates.restart_now(cx));
+                        }))
+                        .into_any_element(),
                     );
                 }
             }
@@ -182,27 +263,38 @@ impl SettingsView {
                 lines.push(widgets::error_text(reason.clone()).into_any_element());
             }
             UpdateState::Failed { release, reason } => {
-                lines.push(widgets::error_text(reason.clone()).into_any_element());
+                lines.push(widgets::error_text(crate::i18n::error(reason)).into_any_element());
                 match release {
                     Some(release) => {
                         if managed_by.is_none() && release.package.is_some() {
-                            buttons.push(install("重试", cx));
+                            buttons.push(install(tr!("重试", "重試", "Retry"), cx));
                         }
-                        buttons.push(page(&release.page, "前往下载页", cx));
+                        buttons.push(page(
+                            &release.page,
+                            tr!("前往下载页", "前往下載頁", "Download page"),
+                            cx,
+                        ));
                     }
                     None => buttons.push(check(cx)),
                 }
             }
         }
         let subtitle = match &managed_by {
-            Some(managed) => format!(
+            Some(managed) => tr_format!(
                 "由 {} 管理安装与升级 · 从 GitHub 检查，使用「下载」中的代理设置",
-                managed.label()
+                "由 {} 管理安裝與升級 · 從 GitHub 檢查，使用「下載」中的代理伺服器設定",
+                "Managed by {} · Checks GitHub using your download proxy.",
+                source_name(managed)
             ),
-            None => "从 GitHub 检查，使用「下载」中的代理设置".to_owned(),
+            None => tr!(
+                "从 GitHub 检查，使用「下载」中的代理设置",
+                "從 GitHub 檢查，使用「下載」中的代理伺服器設定",
+                "Checks GitHub using your download proxy."
+            )
+            .to_owned(),
         };
         row(
-            "更新",
+            tr!("更新", "更新", "Update"),
             Some(subtitle.as_str()),
             div()
                 .flex()
@@ -236,7 +328,12 @@ impl SettingsView {
             self.data_dir_error = None;
             cx.open_with_system(&dir);
         } else {
-            self.data_dir_error = Some(format!("数据目录不存在：{}", dir.display()));
+            self.data_dir_error = Some(tr_format!(
+                "数据目录不存在：{}",
+                "資料目錄不存在：{}",
+                "Data folder missing · {}",
+                dir.display()
+            ));
         }
         cx.notify();
     }
@@ -245,8 +342,12 @@ impl SettingsView {
     pub(super) fn render_data_dir(&self, cx: &mut Context<Self>) -> Div {
         let path = crate::format::path(self.tasks.read(cx).data_dir(), self.home.as_deref());
         row(
-            "数据目录",
-            Some("任务库、插件、崩溃日志与内置网页数据存放于此"),
+            tr!("数据目录", "資料目錄", "Data folder"),
+            Some(tr!(
+                "任务库、插件、崩溃日志与内置网页数据存放于此",
+                "任務庫、外掛、崩潰日誌與內建網頁資料存放於此",
+                "Stores tasks, plugins, crash logs and browser data"
+            )),
             div()
                 .flex()
                 .flex_col()
@@ -258,18 +359,168 @@ impl SettingsView {
                         .gap(px(8.))
                         .child(widgets::field(path).flex_1())
                         .child(
-                            Button::new("settings-data-dir", "打开", Kind::Secondary)
-                                .on_click(cx.listener(|this, _, _, cx| this.open_data_dir(cx))),
+                            Button::new(
+                                "settings-data-dir",
+                                tr!("打开", "開啟", "Open"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.open_data_dir(cx))),
                         ),
                 )
                 .children(self.data_dir_error.clone().map(widgets::error_text)),
         )
     }
 
+    /// 选择目标目录并在后台导出脱敏后的诊断包（`.zip`）。
+    fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.diagnostics_busy {
+            return;
+        }
+        self.diagnostics_busy = true;
+        self.diagnostics_error = None;
+        cx.notify();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr!("导出到此目录", "匯出至此目錄", "Export here").into()),
+        });
+        let handle = solen_app::Handle::clone(self.tasks.read(cx).service());
+        let context = solen_app::DiagnosticsContext {
+            portable: Some(self.tasks.read(cx).portable()),
+            managed_by: self.updates.read(cx).managed_by().cloned(),
+            renderer: Some(crate::backdrop::renderer_summary()),
+            home_dir: self.home.clone(),
+            extra_logs: Vec::new(),
+        };
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let folder = match picked {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => paths.swap_remove(0),
+                Ok(Ok(_)) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(error)) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        this.diagnostics_error = Some(tr_format!(
+                            "无法打开目录选择：{error}",
+                            "無法開啟目錄選擇：{error}",
+                            "Could not open the folder picker. {error}"
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _closed = this.update(cx, |this, cx| {
+                        this.diagnostics_busy = false;
+                        this.diagnostics_error = Some(
+                            tr!(
+                                "目录选择没有返回结果",
+                                "目錄選擇沒有回傳結果",
+                                "The folder picker did not respond"
+                            )
+                            .to_owned(),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let dest = folder.join(solen_app::default_diagnostics_filename());
+            let result = cx
+                .background_executor()
+                .spawn(async move { handle.export_diagnostics(&dest, context) })
+                .await;
+            let _closed = this.update(cx, |this, cx| {
+                this.diagnostics_busy = false;
+                match result {
+                    Ok(report) => {
+                        let shown = crate::format::path(&report.path, this.home.as_deref());
+                        this.diagnostics_exported = Some(report);
+                        this.diagnostics_error = None;
+                        this.tasks.update(cx, |tasks, cx| {
+                            tasks.tell(
+                                tr_format!(
+                                    "已导出诊断包：{shown}",
+                                    "已匯出診斷包：{shown}",
+                                    "Diagnostics exported to {shown}"
+                                ),
+                                cx,
+                            );
+                        });
+                    }
+                    Err(error) => {
+                        this.diagnostics_error = Some(crate::i18n::error(&error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 「诊断包」一行：导出脱敏后的环境、配置、日志与失败摘要。
+    pub(super) fn render_diagnostics(&self, cx: &mut Context<Self>) -> Div {
+        let export_label = if self.diagnostics_busy {
+            tr!("正在导出…", "正在匯出…", "Exporting…")
+        } else {
+            tr!("导出诊断包", "匯出診斷包", "Export diagnostics")
+        };
+        let mut buttons = div().flex().flex_wrap().gap(px(8.)).child(
+            Button::new("settings-export-diagnostics", export_label, Kind::Secondary)
+                .disabled(self.diagnostics_busy)
+                .on_click(cx.listener(|this, _, _, cx| this.export_diagnostics(cx))),
+        );
+        if let Some(report) = &self.diagnostics_exported {
+            let reveal_path = report.path.clone();
+            let reveal_label = if cfg!(target_os = "macos") {
+                tr!("在访达中显示", "在 Finder 中顯示", "Reveal in Finder")
+            } else if cfg!(target_os = "windows") {
+                tr!("在资源管理器中显示", "在檔案總管中顯示", "Show in Explorer")
+            } else {
+                tr!("在文件管理器中显示", "在檔案管理器中顯示", "Show in folder")
+            };
+            buttons = buttons.child(
+                Button::new("settings-reveal-diagnostics", reveal_label, Kind::Secondary)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&reveal_path))),
+            );
+        }
+        let exported_note = self.diagnostics_exported.as_ref().map(|report| {
+            let shown = crate::format::path(&report.path, self.home.as_deref());
+            widgets::caption(tr_format!(
+                "已导出：{shown}（{}）",
+                "已匯出：{shown}（{}）",
+                "Exported to {shown} ({})",
+                crate::format::bytes(report.bytes)
+            ))
+        });
+        row(
+            tr!("诊断包", "診斷包", "Diagnostics"),
+            Some(tr!(
+                "导出环境摘要、脱敏配置、日志与失败记录用于排查问题；不包含插件账号会话数据与敏感凭据",
+                "匯出環境摘要、去識別化設定、日誌與失敗紀錄用於排查問題；不包含外掛帳號工作階段資料與敏感憑證",
+                "Export environment summary, redacted settings, logs and failure summaries for troubleshooting. Excludes plugin session data and credentials."
+            )),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(buttons)
+                .children(exported_note)
+                .children(self.diagnostics_error.clone().map(widgets::error_text)),
+        )
+    }
+
     /// 「关于」一行：版本与第三方声明。
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> Div {
         row(
-            "关于",
+            tr!("关于", "關於", "About"),
             None,
             div()
                 .flex()
@@ -287,11 +538,57 @@ impl SettingsView {
                                 .child(concat!("Solen ", env!("CARGO_PKG_VERSION"))),
                         )
                         .child(
-                            Button::new("settings-notices", "第三方声明", Kind::Secondary)
-                                .on_click(cx.listener(|this, _, _, cx| this.open_notices(cx))),
+                            Button::new(
+                                "settings-notices",
+                                tr!("第三方声明", "第三方聲明", "Third-party notices"),
+                                Kind::Secondary,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.open_notices(cx))),
                         ),
                 )
                 .children(self.notices_error.clone().map(widgets::error_text)),
         )
+    }
+}
+
+fn source_name(managed: &solen_app::ManagedBy) -> &str {
+    use solen_app::ManagedBy;
+    match managed {
+        ManagedBy::Portable => tr!("便携版", "可攜版", "Portable"),
+        ManagedBy::Deb => tr!(".deb 软件包", ".deb 套件", ".deb package"),
+        ManagedBy::Rpm => tr!(".rpm 软件包", ".rpm 套件", ".rpm package"),
+        ManagedBy::Unknown => tr!(
+            "外部包管理器",
+            "外部套件管理員",
+            "an external package manager"
+        ),
+        ManagedBy::Scoop | ManagedBy::Homebrew | ManagedBy::Other(_) => managed.label(),
+    }
+}
+
+fn upgrade_hint(managed: &solen_app::ManagedBy) -> String {
+    use solen_app::ManagedBy;
+    if let Some(cmd) = managed.upgrade_command() {
+        return tr_format!("运行 {cmd} 升级", "執行 {cmd} 升級", "Run {cmd} to update.");
+    }
+    match managed {
+        ManagedBy::Portable => tr!(
+            "下载新版压缩包并替换程序文件，保留 data 目录",
+            "下載新版壓縮檔並替換程式檔案，保留 data 目錄",
+            "Replace the program files with the new archive’s contents. Keep the data folder."
+        )
+        .to_owned(),
+        ManagedBy::Deb | ManagedBy::Rpm => tr!(
+            "下载新版软件包或通过系统包管理器升级",
+            "下載新版套件或透過系統套件管理員升級",
+            "Download the new package or use your system package manager."
+        )
+        .to_owned(),
+        _ => tr_format!(
+            "请通过 {} 更新",
+            "請透過 {} 更新",
+            "Update through {}.",
+            source_name(managed)
+        ),
     }
 }

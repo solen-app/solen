@@ -39,7 +39,7 @@ fn day_in(seconds: i64, now: Timestamp, zone: &TimeZone) -> Option<String> {
     let pattern = if date == today {
         "%H:%M"
     } else if today.yesterday().ok() == Some(date) {
-        "昨天 %H:%M"
+        tr!("昨天 %H:%M", "昨天 %H:%M", "Yesterday %H:%M")
     } else if date.year() == today.year() {
         "%m-%d"
     } else {

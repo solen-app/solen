@@ -1,12 +1,13 @@
-//! 插件协议第 1 版（`protocol: 1`）的领域类型、线上 JSON 转换与错误分类。
+//! 插件协议第 1 / 2 版的领域类型、线上 JSON 转换与错误分类。
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
-use crate::manifest::Op;
+use crate::manifest::{Op, SessionMode};
+use crate::ui::AccountReason;
 
 /// `key` 操作接收的密钥接口原始响应字节上限（64 KiB）。
 pub const KEY_RAW_LIMIT: usize = 64 * 1024;
@@ -79,9 +80,20 @@ pub struct ResolveRequest {
     pub cookies: Vec<Cookie>,
     /// 已定下任务重新解析时传入期望的媒体编号：插件据此刷新已知条目的直链。
     pub expected_id: Option<String>,
+    /// 协议 2 指定本次解析使用的已登录账号编号（无账号或匿名时为 `None`）。
+    pub account_id: Option<String>,
 }
 
 impl ResolveRequest {
+    pub fn new(url: Url) -> Self {
+        Self {
+            url,
+            cookies: Vec::new(),
+            expected_id: None,
+            account_id: None,
+        }
+    }
+
     /// 构造交给同一插件 `download` 操作的请求：若 `media` 给出了解析后属于该站点的 Cookie，优先复用它们以避免重复读取浏览器钥匙串。
     pub fn for_download(&self, media: &Media) -> DownloadRequest {
         let cookies = if media.cookies.is_empty() {
@@ -92,15 +104,40 @@ impl ResolveRequest {
         DownloadRequest {
             url: self.url.clone(),
             cookies,
+            media_id: media.id.clone(),
+            account_id: self.account_id.clone(),
+            speed_limit: None,
+            task_id: None,
         }
     }
 }
 
-/// 一次 `download` 请求的网页来源与 Cookie。
+/// 一次 `download` 请求的网页来源、媒体编号、账号与限速上下文。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRequest {
     pub url: Url,
     pub cookies: Vec<Cookie>,
+    /// `resolve` 返回的 `media.id`，供协议 2 插件精确拉取对应资源。
+    pub media_id: String,
+    /// 协议 2 指定本次下载使用的已登录账号编号。
+    pub account_id: Option<String>,
+    /// 宿主为该单路请求分配的字节每秒上限（`None` 表示不单独限速）。
+    pub speed_limit: Option<u64>,
+    /// 关联宿主任务编号（供 `multiplex` 模式追踪暂存目录 I/O 收尾与动态限速路由）。
+    pub task_id: Option<i64>,
+}
+
+impl DownloadRequest {
+    pub fn new(url: Url) -> Self {
+        Self {
+            url,
+            cookies: Vec::new(),
+            media_id: String::new(),
+            account_id: None,
+            speed_limit: None,
+            task_id: None,
+        }
+    }
 }
 
 /// 一次 `key` 回调请求的参数。
@@ -319,13 +356,32 @@ impl Format {
     }
 }
 
-/// 播放列表的一个条目。
+/// 播放列表或浏览结果中的一个条目。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
+    #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub duration: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pub size: Option<u64>,
+}
+
+fn deserialize_opt_u64_lenient<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(num)) => {
+            num.as_u64().or_else(|| num.as_f64().and_then(whole))
+        }
+        _ => None,
+    })
 }
 
 /// 插件进程 `claim` 操作的答复。
@@ -345,10 +401,14 @@ pub enum ClaimAnswer {
 pub struct OptionItem {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub label_i18n: crate::Translations,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub reason_i18n: crate::Translations,
 }
 
 fn default_true() -> bool {
@@ -383,7 +443,13 @@ pub struct SearchOutput {
 pub struct HelloAck {
     pub id: String,
     pub version: String,
+    #[serde(default)]
+    pub protocol: Option<u32>,
     pub ops: Vec<Op>,
+    #[serde(default)]
+    pub ui_version: Option<u32>,
+    #[serde(default)]
+    pub session: Option<SessionMode>,
     /// 跟随上游包发版的插件可附带当前安装的底层包规范化版本号。
     #[serde(default)]
     pub package_version: Option<String>,
@@ -423,6 +489,13 @@ pub enum PluginError {
     Unsupported(String),
     #[error("{0}")]
     Login(String),
+    /// 协议 2 原生账号鉴权缺失、失效或无权限（触发任务停在 `account_required` 引导登录）。
+    #[error("{message}")]
+    AccountRequired {
+        reason: AccountReason,
+        account_id: Option<String>,
+        message: String,
+    },
     #[error("{message}")]
     Cookies {
         reason: CookieReason,
@@ -460,6 +533,9 @@ pub enum PluginError {
     /// 插件进程意外退出或返回了不符合协议的消息。
     #[error("插件进程异常：{0}")]
     Crashed(String),
+    /// 同共享 `multiplex` 进程内其他请求超时或取消无响应触发整进程强杀，波及当前健康在途请求。
+    #[error("共享插件进程因其他请求异常重置：{0}")]
+    CollateralReset(String),
     /// 插件文件缺失、无法启动或 `hello` 自检失败。
     #[error("插件无法运行：{0}")]
     Broken(String),
@@ -479,7 +555,9 @@ pub(crate) struct WireError {
     pub kind: String,
     pub message: String,
     #[serde(default)]
-    pub reason: Option<CookieReason>,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 impl WireError {
@@ -488,10 +566,47 @@ impl WireError {
         match self.kind.as_str() {
             "unsupported" => PluginError::Unsupported(message),
             "login" => PluginError::Login(message),
-            "cookies" => PluginError::Cookies {
-                reason: self.reason.unwrap_or(CookieReason::Other),
-                message,
-            },
+            "account_required" => {
+                let reason = match self.reason.as_deref() {
+                    Some("missing") | None => AccountReason::Missing,
+                    Some("expired") => AccountReason::Expired,
+                    Some("forbidden") => AccountReason::Forbidden,
+                    Some(other) => {
+                        return PluginError::Crashed(format!(
+                            "account_required 的 reason {other:?} 不合法"
+                        ));
+                    }
+                };
+                let account_id = self
+                    .account_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = &account_id
+                    && let Err(problem) = crate::ui::validate_account_id(id)
+                {
+                    return PluginError::Crashed(format!(
+                        "account_required 的 account_id 不合法：{problem}"
+                    ));
+                }
+                PluginError::AccountRequired {
+                    reason,
+                    account_id,
+                    message,
+                }
+            }
+            "cookies" => {
+                let reason = match self.reason.as_deref() {
+                    Some("missing") => CookieReason::Missing,
+                    Some("denied") => CookieReason::Denied,
+                    Some("encrypted") => CookieReason::Encrypted,
+                    Some("locked") => CookieReason::Locked,
+                    Some("keychain") => CookieReason::Keychain,
+                    Some("keyring") => CookieReason::Keyring,
+                    Some("stalled") => CookieReason::Stalled,
+                    _ => CookieReason::Other,
+                };
+                PluginError::Cookies { reason, message }
+            }
             "geo" => PluginError::Geo(message),
             "blocked" => PluginError::Blocked(message),
             "rate_limited" => PluginError::RateLimited(message),

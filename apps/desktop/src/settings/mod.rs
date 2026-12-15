@@ -3,16 +3,22 @@
 
 mod about;
 mod appearance;
+mod browser;
 mod cloud;
 mod control;
+mod files;
 mod flow;
 mod general;
 mod proxy_editor;
+mod queue;
 mod torrent;
+
+pub use self::queue::{COMMON_LIMITS_MB, SpeedUnit};
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -44,10 +50,14 @@ const SIDE: f32 = 20.;
 /// 设置的一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
-    /// 保存到、代理、粘贴之后怎么走
+    /// 保存到、代理、分目录、重名、校验、粘贴之后怎么走
     Download,
+    /// 同时下载数、全局限速、内置网页数
+    Queue,
     /// 做种、上传限速、BT 代理、网络检测
     Torrent,
+    /// 浏览器扩展连接状态、Native Messaging 注册与接管规则
+    Browser,
     /// 云离线的网盘账号
     Cloud,
     Appearance,
@@ -58,9 +68,11 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 8] = [
         Section::Download,
+        Section::Queue,
         Section::Torrent,
+        Section::Browser,
         Section::Cloud,
         Section::Appearance,
         Section::Control,
@@ -69,19 +81,23 @@ impl Section {
 
     fn label(self) -> &'static str {
         match self {
-            Section::Download => "下载",
+            Section::Download => tr!("下载", "下載", "Download"),
+            Section::Queue => tr!("队列与速度", "佇列與速度", "Queue & speed"),
             Section::Torrent => "BT",
-            Section::Cloud => "网盘",
-            Section::Appearance => "外观",
-            Section::Control => "外部控制",
-            Section::About => "更新与关于",
+            Section::Browser => tr!("浏览器扩展", "瀏覽器擴充功能", "Browser extension"),
+            Section::Cloud => tr!("网盘", "雲端硬碟", "Cloud"),
+            Section::Appearance => tr!("外观", "外觀", "Appearance"),
+            Section::Control => tr!("外部控制", "外部控制", "External control"),
+            Section::About => tr!("更新与关于", "更新與關於", "Updates and about"),
         }
     }
 
     fn id(self) -> &'static str {
         match self {
             Section::Download => "settings-download",
+            Section::Queue => "settings-queue",
             Section::Torrent => "settings-torrent",
+            Section::Browser => "settings-browser",
             Section::Cloud => "settings-cloud",
             Section::Appearance => "settings-appearance",
             Section::Control => "settings-control",
@@ -120,6 +136,8 @@ pub struct SettingsView {
     proxy_error: Option<String>,
     /// 外观最近一次没存进去的原因
     theme_error: Option<String>,
+    language: Option<solen_app::Language>,
+    language_error: Option<String>,
     /// 存着的做种设置与上传限速
     seeding: Seeding,
     upload_limit: Option<NonZeroU32>,
@@ -129,6 +147,12 @@ pub struct SettingsView {
     notices_error: Option<String>,
     /// 数据目录打不开的原因
     data_dir_error: Option<String>,
+    /// 诊断包是否正在后台导出
+    diagnostics_busy: bool,
+    /// 最近一次导出的诊断包摘要
+    diagnostics_exported: Option<solen_app::DiagnosticsReport>,
+    /// 最近一次导出诊断包失败的原因
+    diagnostics_error: Option<String>,
     updates: Entity<Updates>,
     /// 「自动检查更新」最近一次没存进去的原因
     updates_error: Option<String>,
@@ -143,12 +167,25 @@ pub struct SettingsView {
     torrent_address: Entity<ProxyEditor>,
     /// BT 代理最近一次没存进去的原因
     torrent_proxy_error: Option<String>,
+    /// 存着的 BT 监听端口（1024–65535，None 为尚未固定）与输入框
+    torrent_port: Option<u16>,
+    torrent_port_input: Entity<InputState>,
+    torrent_port_error: Option<String>,
+    _torrent_port_typed: Subscription,
+    /// 自定义 DHT 引导节点（为空时用内置默认节点）与输入框
+    dht_bootstrap_nodes: Vec<String>,
+    dht_nodes_input: Entity<InputState>,
+    dht_nodes_error: Option<String>,
+    _dht_nodes_typed: Subscription,
     /// 网络检测：在做时有（释放即取消），做完的结果或没做成的原因
     network_check: Option<Task<()>>,
     network_report: Option<Result<solen_app::NetworkReport, String>>,
     _torrent_typed: Subscription,
     /// 正显示的一组
     section: Section,
+    files: files::FileSettings,
+    queue: queue::QueueSettings,
+    browser: browser::BrowserExtensionSettings,
     flow: flow::Flow,
     control: control::ControlSettings,
     /// 设置被别处（控制协议）改了时换上新的
@@ -179,6 +216,9 @@ impl SettingsView {
             },
         );
         let control = control::ControlSettings::new(&settings, window, cx);
+        let files = files::FileSettings::new(&settings);
+        let queue = queue::QueueSettings::new(&settings, window, cx);
+        let browser = browser::BrowserExtensionSettings::new(&settings, window, cx);
         let proxy = settings.proxy;
         let saved = match &proxy {
             Proxy::Url(url) => Some(url),
@@ -236,6 +276,53 @@ impl SettingsView {
                 cx.notify();
             });
         });
+        let torrent_port = settings.torrent_port;
+        let torrent_port_input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || "1024–65535");
+            match torrent_port {
+                Some(port) => state.default_value(port.to_string()),
+                None => state,
+            }
+        });
+        let torrent_port_typed = cx.subscribe_in(
+            &torrent_port_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_torrent_port(window, cx),
+                InputEvent::Change => {
+                    this.torrent_port_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        let dht_bootstrap_nodes = settings.dht_bootstrap_nodes.clone();
+        let dht_nodes_input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || {
+                tr!(
+                    "留空使用默认引导节点（逗号分隔 主机:端口）",
+                    "留空使用預設引導節點（逗號分隔 主機:連接埠）",
+                    "Leave blank for built-in nodes (host:port, comma-separated)"
+                )
+            });
+            if dht_bootstrap_nodes.is_empty() {
+                state
+            } else {
+                state.default_value(dht_bootstrap_nodes.join(", "))
+            }
+        });
+        let dht_nodes_typed = cx.subscribe_in(
+            &dht_nodes_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_dht_bootstrap(window, cx),
+                InputEvent::Change => {
+                    this.dht_nodes_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let mode = mode_of(&proxy);
         SettingsView {
             tasks,
@@ -247,11 +334,16 @@ impl SettingsView {
             folder_error: None,
             proxy_error: None,
             theme_error: None,
+            language: settings.language,
+            language_error: None,
             seeding: settings.seeding,
             upload_limit: settings.upload_limit,
             seeding_error: None,
             notices_error: None,
             data_dir_error: None,
+            diagnostics_busy: false,
+            diagnostics_exported: None,
+            diagnostics_error: None,
             updates,
             updates_error: None,
             _system: system,
@@ -262,13 +354,25 @@ impl SettingsView {
             torrent_proxy: settings.torrent_proxy,
             torrent_address,
             torrent_proxy_error: None,
+            torrent_port,
+            torrent_port_input,
+            torrent_port_error: None,
+            _torrent_port_typed: torrent_port_typed,
+            dht_bootstrap_nodes,
+            dht_nodes_input,
+            dht_nodes_error: None,
+            _dht_nodes_typed: dht_nodes_typed,
             network_check: None,
             network_report: None,
             _torrent_typed: torrent_typed,
             section: Section::Download,
+            files,
+            queue,
+            browser,
             flow: flow::Flow {
                 confirm: settings.confirm_before_start,
                 preference: settings.web_preference,
+                max_height: settings.max_height,
                 error: None,
             },
             control,
@@ -297,10 +401,29 @@ impl SettingsView {
             self.network_report = None;
             self.network_check = None;
         }
+        if self.torrent_port != settings.torrent_port {
+            self.torrent_port = settings.torrent_port;
+            let text = self.torrent_port.map(|p| p.to_string()).unwrap_or_default();
+            self.torrent_port_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.torrent_port_error = None;
+        }
+        if self.dht_bootstrap_nodes != settings.dht_bootstrap_nodes {
+            self.dht_bootstrap_nodes = settings.dht_bootstrap_nodes.clone();
+            let text = self.dht_bootstrap_nodes.join(", ");
+            self.dht_nodes_input
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+            self.dht_nodes_error = None;
+        }
+        self.language = settings.language;
         self.seeding = settings.seeding;
         self.upload_limit = settings.upload_limit;
+        self.files.follow(settings);
+        self.queue.follow(settings, window, cx);
+        self.browser.follow(settings, window, cx);
         self.flow.confirm = settings.confirm_before_start;
         self.flow.preference = settings.web_preference;
+        self.flow.max_height = settings.max_height;
         self.control.enabled = settings.control_enabled;
         cx.notify();
     }
@@ -308,6 +431,10 @@ impl SettingsView {
     /// 换到 `section` 这一组。
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
+        if section == Section::Browser {
+            self.tasks
+                .update(cx, |tasks, cx| tasks.refresh_browser_statuses(cx));
+        }
         cx.notify();
     }
 }
@@ -319,25 +446,38 @@ impl Render for SettingsView {
             Section::Download => vec![
                 self.render_folder(cx),
                 self.render_proxy(cx),
+                self.render_categorize(cx),
+                self.render_on_duplicate(cx),
+                self.render_checksum(cx),
+                self.render_clipboard_monitor(cx),
                 self.render_confirm(cx),
-                self.render_pages(cx),
                 self.render_preference(cx),
+                self.render_max_height(cx),
+            ],
+            Section::Queue => vec![
+                self.render_max_concurrent(cx),
+                self.render_download_limit(cx),
+                self.render_pages(cx),
             ],
             Section::Torrent => {
                 let [seeding, upload] = self.render_seeding(cx);
                 vec![
                     seeding,
                     upload,
+                    self.render_torrent_port(cx),
+                    self.render_dht_bootstrap(cx),
                     self.render_torrent_proxy(cx),
                     self.render_network_check(cx),
                 ]
             }
+            Section::Browser => self.render_browser(cx),
             Section::Cloud => vec![self.render_pikpak(cx)],
-            Section::Appearance => vec![self.render_theme(cx)],
+            Section::Appearance => vec![self.render_language(cx), self.render_theme(cx)],
             Section::Control => self.render_control(cx),
             Section::About => vec![
                 self.render_updates(cx),
                 self.render_data_dir(cx),
+                self.render_diagnostics(cx),
                 self.render_about(cx),
             ],
         };
@@ -366,7 +506,11 @@ impl Render for SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(title("设置").px(px(14.)).pb(px(18.)))
+                .child(
+                    title(tr!("设置", "設定", "Settings"))
+                        .px(px(14.))
+                        .pb(px(18.)),
+                )
                 .children(items)
         };
         let head = div()
@@ -383,7 +527,7 @@ impl Render for SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        Button::new("close-settings", "关闭", Kind::Text)
+                        Button::new("close-settings", tr!("关闭", "關閉", "Close"), Kind::Text)
                             .size(Size::Small)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Dismissed))),
                     )
@@ -405,10 +549,13 @@ impl Render for SettingsView {
                     .min_h_0()
                     .pr(px(SIDE))
                     .pb(px(24.))
-                    .children(rows.into_iter().map(|row| {
-                        row.max_w(px(MAX_WIDTH))
-                            .border_t_1()
-                            .border_color(theme::rule())
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        let styled = row.max_w(px(MAX_WIDTH));
+                        if self.section == Section::Browser && index == 0 {
+                            styled
+                        } else {
+                            styled.border_t_1().border_color(theme::rule())
+                        }
                     }))
                     .overflow_y_scrollbar()
                     .id(("settings-rows", self.section as usize)),

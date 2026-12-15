@@ -48,6 +48,12 @@ pub enum Action {
     Play,
     /// 在文件管理器里显示输出
     Reveal,
+    /// 排队中的任务绕过同时下载上限立即开始
+    StartNow,
+    /// 把排队中的任务移到队列最前
+    MoveToFront,
+    /// 用系统浏览器打开来源网页
+    OpenSourcePage,
 }
 
 /// 任务此刻的操作。
@@ -101,9 +107,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
     let headers = has_headers(task);
     match &task.status {
         Status::Preparing => only(&[Action::Pause, Action::Discard]),
-        Status::Waiting(_) => {
+        Status::Waiting(ask) => {
             let mut actions = Vec::new();
-            if !situation.offered {
+            if !situation.offered || *ask == crate::Ask::AccountRequired {
                 actions.push(Action::Resume);
             }
             if headers {
@@ -120,6 +126,12 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
             only(&[Action::Stop, Action::Pause, Action::Discard])
         }
         Status::Running => only(&[Action::Pause, Action::Discard]),
+        Status::Queued => only(&[
+            Action::StartNow,
+            Action::MoveToFront,
+            Action::Pause,
+            Action::Discard,
+        ]),
         Status::Paused | Status::Failed(_) if unresumable(task) => only(&[Action::Forget]),
         Status::Paused | Status::Failed(_) if situation.logging_in => {
             only(&[Action::Pause, Action::Discard])
@@ -137,6 +149,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
             actions.push(Action::Reveal);
             if task.spec.torrent().is_some() && !task.seeding {
                 actions.push(Action::Seed);
+            }
+            if task.spec.openable_source_page().is_some() {
+                actions.push(Action::OpenSourcePage);
             }
             actions.push(Action::Forget);
             only(&actions)
@@ -161,11 +176,16 @@ fn unresumable(task: &Task) -> bool {
     }
 }
 
-/// 输出里有能播放的视频：HLS 任务写出的 MP4、网页视频。
+/// 输出里有能播放的音视频：HLS 任务写出的 MP4、带音视频轨的网页媒体（显式无音视频轨的通用归档/文档资产除外）。
 fn playable(task: &Task) -> bool {
     match &task.spec.kind {
         Kind::Hls(hls) => matches!(hls.output, OutputSpec::Mp4(_) | OutputSpec::Both { .. }),
-        Kind::Web(_) => true,
+        Kind::Web(web) => {
+            web.video
+                .as_ref()
+                .is_some_and(|key| key.video.maybe() || key.audio.maybe())
+                || web.audio.as_ref().is_some_and(|key| key.audio.maybe())
+        }
         Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
     }
 }
@@ -185,24 +205,35 @@ enum Instead {
 fn stopped(task: &Task, failure: Option<FailureKind>, situation: Situation, headers: bool) -> Plan {
     let live = situation.recording;
     let instead = match &task.spec.kind {
-        Kind::Hls(_) => Instead::Hls,
+        Kind::Hls(hls) if !hls.audio_only => Instead::Hls,
         Kind::Web(web) if web.container == Container::Mp4 => Instead::Matroska,
-        Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) | Kind::Web(_) => {
-            Instead::Nothing
-        }
+        Kind::Pending(_)
+        | Kind::Hls(_)
+        | Kind::File(_)
+        | Kind::Torrent(_)
+        | Kind::Cloud(_)
+        | Kind::Web(_) => Instead::Nothing,
     };
     let mut plan = stopped_plan(failure, live, task.write_only, headers, instead);
-    let login = failure == Some(FailureKind::WebLogin)
-        && situation.pages
-        && matches!(task.spec.kind, Kind::Web(_));
+    let login = situation.pages
+        && ((failure == Some(FailureKind::WebLogin) && matches!(task.spec.kind, Kind::Web(_)))
+            || (failure == Some(FailureKind::WebCookiesDenied)
+                && matches!(task.spec.kind, Kind::Web(_) | Kind::Pending(_))));
     if login {
-        plan.actions.insert(0, Action::OpenPage);
+        if failure == Some(FailureKind::WebLogin) {
+            plan.actions.insert(0, Action::OpenPage);
+        } else if !plan.actions.contains(&Action::OpenPage) {
+            plan.actions.push(Action::OpenPage);
+        }
     }
     let install_plugin = failure == Some(FailureKind::Plugin)
         && situation.plugin_installable
         && matches!(task.spec.kind, Kind::Web(_));
     if install_plugin {
         plan.actions.insert(0, Action::InstallPlugin);
+    }
+    if failure.is_some() && task.spec.openable_source_page().is_some() {
+        plan.actions.push(Action::OpenSourcePage);
     }
     plan.actions.push(Action::Discard);
     plan
@@ -414,6 +445,8 @@ mod tests {
                 title: "talk".into(),
                 url: url.parse().unwrap(),
                 headers: Vec::new(),
+                source_page: None,
+                source_browser: None,
                 kind,
             },
             status,
@@ -425,6 +458,16 @@ mod tests {
             seeding: false,
             finished_at: None,
             active: Duration::ZERO,
+            queue_pos: 1024,
+            speed_limit: None,
+            overwrite: false,
+            renamed_from: None,
+            checksums: crate::Checksums::default(),
+            expected_checksum: None,
+            batch_id: None,
+            plugin_account: None,
+            account_wait: None,
+            web_saved_bytes: 0,
         }
     }
 
@@ -433,6 +476,7 @@ mod tests {
             preference: StoredPreference::try_from(&Preference::default()).unwrap(),
             output: OutputSpec::Mp4("/m/talk.mp4".into()),
             live: true,
+            audio_only: false,
         });
         task(kind, "https://a.example/talk.m3u8", status)
     }
@@ -440,6 +484,8 @@ mod tests {
     fn pending(url: &str, status: Status) -> Task {
         let kind = Kind::Pending(PendingSpec {
             folder: "/m".into(),
+            auto_categorize: true,
+            torrent_info_hash: None,
         });
         task(kind, url, status)
     }
@@ -541,6 +587,10 @@ mod tests {
             of(&failed(FailureKind::Network), false, false),
             [Resume, EditHeaders, Discard]
         );
+        assert_eq!(
+            of(&failed(FailureKind::WebCookiesDenied), false, false),
+            [Resume, EditHeaders, OpenPage, Discard]
+        );
 
         let web_failed = task(
             Kind::Web(crate::WebSpec {
@@ -575,7 +625,7 @@ mod tests {
         };
         assert_eq!(
             plan(&web_failed, installable).actions,
-            [InstallPlugin, Resume, EditHeaders, Discard]
+            [InstallPlugin, Resume, EditHeaders, OpenSourcePage, Discard]
         );
     }
 }

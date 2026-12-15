@@ -1,6 +1,7 @@
 //! 舞台：选中任务的样子。每个状态一个模块，给出同一个骨架要填的东西（[`Scene`]）：盘内读数、日冕代表的状态、步骤条、
 //! 内容区与操作。各模块只读任务的一行，不碰窗口；骨架怎么排、操作接到哪里在 `crate::shell` 的 stage。
 
+mod account_required;
 mod acts;
 mod choose;
 mod choose_files;
@@ -10,11 +11,13 @@ mod components;
 mod confirm;
 mod disc;
 mod done;
+mod duplicate;
 mod files;
 mod live;
 mod page;
 mod picks;
 mod preparing;
+mod queued;
 mod record;
 mod running_cloud;
 mod running_file;
@@ -33,12 +36,12 @@ use solen_app::{Kind, Offer, Seeding, Stage, Status};
 use solen_scene::Mode;
 
 pub use self::acts::{Act, Rank};
-use self::acts::{DISCARD, planned};
+use self::acts::{DISCARD, disk_access_acts, expired_acts, planned};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::files::FileLine;
 pub use self::page::{Heading, heading};
-pub use self::picks::{Pick, Picks};
+pub use self::picks::{Pick, Picks, has_excludable_junk, has_video_files};
 pub use self::record::record;
 use crate::tasks::Row;
 use crate::widgets::{Stat, Step};
@@ -66,6 +69,12 @@ pub struct Scene {
     pub gaps: Option<Vec<f32>>,
     /// 等用户选时可点的：各档、文件或流，与下面几组选项
     pub choosing: Option<Choosing>,
+    /// 重名询问时的冲突详情（由舞台骨架渲染改名输入框）
+    pub duplicate: Option<solen_app::DuplicateOffer>,
+    /// 完成页是否显示单文件哈希与核对区域
+    pub show_checksum: bool,
+    /// 是否处于下载地址过期恢复态（稿 R2：渲染换源输入框与未确认差异警告框）
+    pub expired_recovery: bool,
     /// 操作一行，从左到右；主操作在最右
     pub acts: Vec<Act>,
 }
@@ -110,8 +119,8 @@ impl Note {
 pub struct Trouble {
     pub reason: &'static str,
     pub advice: String,
-    /// 没能从浏览器读出 Cookie：缺权限时另给打开系统设置的按钮
-    pub cookies: bool,
+    /// 重新检查后仍被拒绝时的警告说明（显示在说明下方，警告色）
+    pub warning: Option<String>,
     /// 关联插件的跳转入口：`(插件编号, 是否直接定位到插件设置)`
     pub plugin: Option<(String, bool)>,
 }
@@ -131,6 +140,9 @@ impl Scene {
             diagnose: false,
             gaps: None,
             choosing: None,
+            duplicate: None,
+            show_checksum: false,
+            expired_recovery: false,
             acts: Vec::new(),
         }
     }
@@ -152,6 +164,22 @@ pub struct Around<'a> {
     pub plugin_cookie_settings: bool,
     /// 设置里的做种条件；读不出设置时为 None
     pub seeding: Option<Seeding>,
+    /// 同时下载上限（1–10）
+    pub max_concurrent: u8,
+    /// 排队任务在队列里的位次（从 1 起）
+    pub queue_rank: Option<u32>,
+    /// 完成后是否启用了校验
+    pub checksum_enabled: bool,
+    /// 当前任务可重新解析的已装启用插件显示名（稿 R2 换源入口）
+    pub replaceable_plugin: Option<String>,
+    /// 当前设置（用于按类型分目录计算默认保存位置）
+    pub settings: Option<&'a solen_app::Settings>,
+    /// 其他等待同一插件与相同账号目标的任务数（`Ask::AccountRequired` 舞台提示 `K`）
+    pub other_waiting_for_account: usize,
+    /// 当前任务在 macOS「完全磁盘访问权限」引导中的状态快照（稿 `D3`）
+    pub disk_access: crate::disk_access::TaskGuideState,
+    /// 当前 `WebCookiesDenied` 任务关联的插件编号（供失败页「打开插件设置」）
+    pub cookies_denied_plugin: Option<String>,
 }
 
 /// 任务 `row` 此刻的舞台。`picks` 为它在等用户时舞台上的选择，没选过（或已作废，见
@@ -159,12 +187,13 @@ pub struct Around<'a> {
 pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
     let mut scene = match &row.task.status {
         Status::Preparing => preparing::scene(row, around),
+        Status::Queued => queued::scene(row, around),
         Status::Waiting(_) => match offer(row) {
             Some(offer) => {
                 let picks = picks
                     .filter(|picks| picks.since == row.since)
                     .cloned()
-                    .unwrap_or_else(|| default_picks(row, offer));
+                    .unwrap_or_else(|| default_picks(row, offer, around.settings));
                 choose::scene(row, offer, &picks, around)
             }
             None => choose::stale(row),
@@ -180,7 +209,7 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
                 unreachable!("还没定下的任务只在准备、等用户、暂停与失败里，定下了才运行")
             }
         },
-        Status::Failed(_) if row.logging_in() => match &row.preparation {
+        Status::Paused | Status::Failed(_) if row.logging_in() => match &row.preparation {
             Some(Stage::Asking(offer @ (Offer::Page(_) | Offer::Browsing(_)))) => {
                 page::folded(row, offer)
             }
@@ -194,14 +223,31 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
         Status::Done => done::scene(row, around),
     };
     if !matches!(row.task.status, Status::Preparing | Status::Waiting(_)) && offer(row).is_none() {
-        scene.acts = planned(row, around.plugin_installable);
+        let macos_cookies_denied = cfg!(target_os = "macos")
+            && !row.logging_in()
+            && matches!(
+                &row.task.status,
+                Status::Failed(failure) if failure.kind == solen_app::FailureKind::WebCookiesDenied
+            );
+        scene.acts = if scene.expired_recovery {
+            expired_acts(row, around.replaceable_plugin.as_deref())
+        } else if macos_cookies_denied {
+            disk_access_acts(&around.disk_access, around.cookies_denied_plugin.clone())
+        } else {
+            planned(row, around.plugin_installable)
+        };
     }
     if row.discarding {
-        scene.readout.state = "放弃中".into();
+        scene.readout.state = tr!("放弃中", "放棄中", "Discarding").into();
         scene.readout.line = if row.task.spec.pending().is_some() {
-            "正在删除任务".to_owned()
+            tr!("正在删除任务", "正在刪除任務", "Deleting task").to_owned()
         } else {
-            "正在停止并删除已下载的内容".to_owned()
+            tr!(
+                "正在停止并删除已下载的内容",
+                "正在停止並刪除已下載的內容",
+                "Stopping and deleting downloaded data"
+            )
+            .to_owned()
         };
         scene.trouble = None;
         scene.gaps = None;
@@ -220,27 +266,58 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
 pub fn offer(row: &Row) -> Option<&Offer> {
     match (&row.task.status, &row.preparation) {
         (Status::Waiting(_), Some(Stage::Asking(offer))) => Some(offer),
-        (Status::Failed(_), Some(Stage::Asking(offer))) if row.logging_in() => Some(offer),
+        (Status::Paused | Status::Failed(_), Some(Stage::Asking(offer))) if row.logging_in() => {
+            Some(offer)
+        }
         _ => None,
     }
 }
 
-/// 等用户的任务 `row` 对可选项 `offer` 的默认选择：存到建任务时给的保存目录。
-pub fn default_picks(row: &Row, offer: &Offer) -> Picks {
-    let folder = row
-        .task
-        .spec
-        .pending()
-        .expect("等用户的任务都还没定下")
-        .folder
-        .clone();
+/// 等用户的任务 `row` 对可选项 `offer` 的默认选择：开启按类型分目录且未显式指定目录时预填归入后的目录。
+/// 已定稿任务（如 `Kind::Web` 因账号失效进入 `Ask::AccountRequired`）直接沿用任务自身的保存目录。
+pub fn default_picks(row: &Row, offer: &Offer, settings: Option<&solen_app::Settings>) -> Picks {
+    let Some(pending) = row.task.spec.pending() else {
+        return Picks::new(offer, row.since, crate::tasks::folder(&row.task.spec));
+    };
+    let mut folder = pending.folder.clone();
+    if pending.auto_categorize
+        && let Some(settings) = settings
+        && settings.categorize
+    {
+        let category = match offer {
+            Offer::Quality(_) | Offer::Confirm(solen_app::Recognized::Hls(_)) => {
+                Some(solen_app::Category::Video)
+            }
+            Offer::WebQuality(resolved) => Some(
+                if resolved.choices.first().is_some_and(|c| c.video.is_none()) {
+                    solen_app::Category::Audio
+                } else {
+                    solen_app::Category::Video
+                },
+            ),
+            Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
+                Some(solen_app::Category::Torrent)
+            }
+            Offer::Confirm(solen_app::Recognized::File(_)) => Some(
+                settings
+                    .categories
+                    .classify_file(row.task.spec.title.as_str()),
+            ),
+            _ => None,
+        };
+        if let Some(category) = category {
+            folder = settings.resolve_folder(&folder, pending.auto_categorize, category);
+        }
+    }
     Picks::new(offer, row.since, folder)
 }
 
 /// 日冕点亮到哪（0 到 1）。
 fn progress_of(mode: Mode) -> f32 {
     match mode {
-        Mode::Downloading { progress, .. } | Mode::Paused { progress } => progress,
+        Mode::Downloading { progress, .. }
+        | Mode::Paused { progress }
+        | Mode::Queued { progress } => progress,
         Mode::Recording { hour, .. } => hour,
         Mode::Failed { progress } => progress.unwrap_or(1.),
         Mode::Preparing => 0.,
@@ -258,6 +335,11 @@ fn tone() -> Hsla {
     crate::theme::accent()
 }
 
+/// 供舞台紧凑登录面板（`L4`）生成底部的步骤条。
+pub fn steps_for_account_required(row: &Row) -> Vec<(SharedString, Step)> {
+    steps::waiting(row, solen_app::Ask::AccountRequired, &steps::stages(row))
+}
+
 /// 各状态的测试共用的。
 #[cfg(test)]
 mod testing {
@@ -272,6 +354,14 @@ mod testing {
             plugin_installable: false,
             plugin_cookie_settings: false,
             seeding: Some(Seeding::default()),
+            max_concurrent: solen_app::Settings::default().max_concurrent,
+            queue_rank: None,
+            checksum_enabled: true,
+            replaceable_plugin: None,
+            settings: None,
+            other_waiting_for_account: 0,
+            disk_access: crate::disk_access::TaskGuideState::default(),
+            cookies_denied_plugin: None,
         }
     }
 

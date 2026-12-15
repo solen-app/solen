@@ -1,0 +1,1040 @@
+//! 浏览器 Native Messaging 宿主模式与主实例桥接处理。
+//!
+//! 两种运行角色共用同一个 `solen` 二进制，无需第二个可执行文件：
+//! 1. **轻量 stdio 桥接模式**（由 Chrome / Edge / Firefox 直接按清单 `"path"` 拉起）：
+//!    在 `main()` 最开头通过 `argv` 识别，不初始化 GPUI / wgpu / 托盘，仅以 4 字节本机字节序长度前缀
+//!    JSON 帧读写 `stdin`/`stdout`，严禁向 `stdout` 打印任何日志，将请求通过本机鉴权 IPC 通道转发给
+//!    运行中的 Solen 主实例（主实例未运行时明确回复 `appRunning: false`，保证浏览器不取消自身下载）。
+//! 2. **主实例桥接服务**（在桌面应用启动时安装）：
+//!    监听 `<data_dir>/browser-bridge.json` 对应的本机安全通道，自动注册三端 Native Messaging 清单，
+//!    处理扩展发来的握手、规则同步与单条下载交接。
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{App, AppContext as _, Entity, Global, Subscription, Task};
+use serde_json::{Value, json};
+use solen_app::{
+    BatchDraft, BatchEntryInput, BatchMediaKind, BatchParsedInput, BatchSource, BatchUnusable,
+    BrowserKind, BrowserSettings, BrowserSubmission, DataDir, FIREFOX_EXTENSION_ID, Handle,
+    MIN_EXTENSION_VERSION,
+};
+use solen_instance::{BridgeError, BridgeListener, BridgeRequest, MAX_BRIDGE_MESSAGE};
+
+use crate::tasks::Tasks;
+
+/// 浏览器拉起 Native Messaging 宿主时识别出的调用来源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeCaller {
+    /// Chrome / Edge 传入 `chrome-extension://<32位id>/`
+    Chromium { origin: String },
+    /// Firefox 传入 `<manifest.json> browser-extension@solenapp.org`
+    Firefox { manifest_path: String },
+    /// 测试或排查用显式标志（绝不写入 Native Messaging 清单 `"path"`）
+    Explicit,
+}
+
+/// 在 `main()` 最开头识别当前进程是否由浏览器 Native Messaging 拉起。
+///
+/// 匹配规则遵循 Chrome / Edge / Firefox 官方规范：
+/// - Chromium：任一参数形如 `chrome-extension://<32位a-p>/`（兼容 Windows 附带的 `--parent-window=...`）；
+/// - Firefox：包含以 `.json` 结尾的清单路径参数与 `browser-extension@solenapp.org` 扩展 ID 参数；
+/// - 显式调试：`--native-messaging`（不进注册清单）。
+pub fn detect_invocation(args: &[OsString]) -> Option<NativeCaller> {
+    let strings: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if strings.iter().any(|s| s == "--native-messaging") {
+        return Some(NativeCaller::Explicit);
+    }
+    if let Some(origin) = strings.iter().find(|s| is_chromium_origin(s)) {
+        return Some(NativeCaller::Chromium {
+            origin: origin.clone(),
+        });
+    }
+    let has_firefox_id = strings.iter().any(|s| s == FIREFOX_EXTENSION_ID);
+    if has_firefox_id
+        && let Some(manifest_path) = strings
+            .iter()
+            .find(|s| s.to_ascii_lowercase().ends_with(".json"))
+    {
+        return Some(NativeCaller::Firefox {
+            manifest_path: manifest_path.clone(),
+        });
+    }
+    None
+}
+
+fn is_chromium_origin(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    let id = rest.strip_suffix('/').unwrap_or(rest);
+    solen_app::browser::is_valid_chromium_extension_id(id)
+}
+
+/// 以轻量无界面 Native Messaging stdio 桥接模式运行直至 `stdin` 结束。
+/// 严禁向 `stdout` 输出任何非协议帧字节。
+pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
+    let Some(data_dir) = resolve_bridge_data_dir() else {
+        return 1;
+    };
+    let bridge_file = data_dir.browser_bridge();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+    loop {
+        let message = match read_native_frame(&mut reader) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => return 0,
+            Err(_) => return 1,
+        };
+        let response = forward_stdio_message(&bridge_file, &caller, message);
+        if write_native_frame(&mut writer, &response).is_err() {
+            return 1;
+        }
+    }
+}
+
+/// 读取一条 Native Messaging 帧（4 字节本机字节序长度 + UTF-8 JSON）；EOF 时返回 `Ok(None)`。
+pub fn read_native_frame<R: io::Read>(reader: &mut R) -> io::Result<Option<Value>> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let len = u32::from_ne_bytes(header) as usize;
+    if len == 0 || len > MAX_BRIDGE_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Native Messaging 帧长度非法：{len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let value: Value = serde_json::from_slice(&buf)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some(value))
+}
+
+/// 写出一条 Native Messaging 帧（4 字节本机字节序长度 + UTF-8 JSON）。
+pub fn write_native_frame<W: io::Write>(writer: &mut W, value: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if bytes.len() > MAX_BRIDGE_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Native Messaging 响应超过 1 MiB 上限",
+        ));
+    }
+    let len = u32::try_from(bytes.len()).expect("响应长度不超过 1 MiB");
+    writer.write_all(&len.to_ne_bytes())?;
+    writer.write_all(&bytes)?;
+    writer.flush()
+}
+
+fn resolve_bridge_data_dir() -> Option<DataDir> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let local = dirs::data_local_dir();
+    let roaming = dirs::data_dir();
+    DataDir::resolve(exe_dir.as_deref(), local.as_deref(), roaming.as_deref())
+}
+
+fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload: Value) -> Value {
+    let req_id = payload.get("id").cloned();
+    let req_type = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    // 附上宿主识别的调用方类型供主实例补齐缺省浏览器字段
+    if let Some(obj) = payload.as_object_mut() {
+        let caller_hint = match caller {
+            NativeCaller::Firefox { .. } => "firefox",
+            NativeCaller::Chromium { .. } => "chromium",
+            NativeCaller::Explicit => "explicit",
+        };
+        obj.insert("_caller".to_owned(), Value::String(caller_hint.to_owned()));
+    }
+    let mut reply = match solen_instance::call_bridge(bridge_file, payload) {
+        Ok(value) => value,
+        Err(BridgeError::NotRunning(_)) => offline_reply(&req_type),
+        Err(BridgeError::Failed(reason)) => json!({
+            "ok": false,
+            "accepted": false,
+            "code": "bridge-error",
+            "message": reason,
+        }),
+    };
+    if let Some(id) = req_id
+        && let Some(obj) = reply.as_object_mut()
+    {
+        obj.entry("id").or_insert(id);
+    }
+    reply
+}
+
+fn offline_reply(req_type: &str) -> Value {
+    match req_type {
+        "hello" | "ping" => json!({
+            "ok": true,
+            "connected": false,
+            "appRunning": false,
+            "hostVersion": env!("CARGO_PKG_VERSION"),
+            "minExtensionVersion": MIN_EXTENSION_VERSION,
+        }),
+        "get_rules" => json!({
+            "ok": true,
+            "appRunning": false,
+            "rules": null,
+        }),
+        "download" | "download_batch" => json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": false,
+            "code": "app-not-running",
+            "message": "Solen is not running",
+        }),
+        _ => json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": false,
+            "code": "app-not-running",
+            "message": "Solen is not running",
+        }),
+    }
+}
+
+/// 主实例中常驻的浏览器桥接服务（持有监听句柄直至应用退出）。
+pub struct BrowserBridge {
+    _listener: Option<BridgeListener>,
+    _serve: Task<()>,
+    _register: Task<()>,
+    _closing: Subscription,
+}
+
+struct InstalledBridge {
+    _bridge: Entity<BrowserBridge>,
+}
+
+impl Global for InstalledBridge {}
+
+impl BrowserBridge {
+    /// 启动主实例本机浏览器桥接监听，并在后台自动注册本机已安装浏览器的 Native Messaging 清单。
+    pub fn install(tasks: Entity<Tasks>, bridge_file: PathBuf, data_dir: PathBuf, cx: &mut App) {
+        let service = Handle::clone(tasks.read(cx).service());
+        let installed = cx.new(|cx| {
+            let (listener, serve_task) = match solen_instance::listen_bridge(&bridge_file) {
+                Ok((mut requests, listener)) => {
+                    let tasks_for_loop = tasks.clone();
+                    let service_for_loop = Handle::clone(&service);
+                    let serve = cx.spawn(async move |_, cx| {
+                        while let Some(request) = requests.recv().await {
+                            let tasks_handle = tasks_for_loop.clone();
+                            let svc = Handle::clone(&service_for_loop);
+                            cx.spawn(async move |cx| {
+                                let folder = tasks_handle.read_with(cx, |t, _| t.folder().clone());
+                                let action =
+                                    handle_bridge_request(&svc, &folder, request, cx).await;
+                                if let Some(ui_action) = action {
+                                    tasks_handle.update(cx, |tasks, cx| {
+                                        tasks.request_browser_ui(ui_action, cx);
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    });
+                    (Some(listener), serve)
+                }
+                Err(reason) => {
+                    let message = tr_format!(
+                        "浏览器扩展桥接未能开启：{reason}",
+                        "瀏覽器擴充功能橋接未能開啟：{reason}",
+                        "Could not start browser extension bridge. {reason}"
+                    );
+                    tasks.update(cx, |tasks, cx| tasks.tell(message, cx));
+                    (None, Task::ready(()))
+                }
+            };
+            // 在后台线程执行三端 Native Messaging 自动注册，避免阻塞窗口首帧显示
+            let reg_service = Handle::clone(&service);
+            let reg_data = data_dir.clone();
+            let reg_job = cx.background_executor().spawn(async move {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = reg_service.register_browser_hosts(&exe, &reg_data);
+                }
+            });
+            let register = cx.spawn(async move |_, _| {
+                reg_job.await;
+            });
+            let closing = cx.on_app_quit(|this: &mut BrowserBridge, _| {
+                this._listener = None;
+                async {}
+            });
+            BrowserBridge {
+                _listener: listener,
+                _serve: serve_task,
+                _register: register,
+                _closing: closing,
+            }
+        });
+        cx.set_global(InstalledBridge { _bridge: installed });
+    }
+}
+
+/// 扩展请求主窗口执行的轻量 UI 动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserUiAction {
+    Activate,
+    OpenBrowserSettings,
+    SelectBatch(solen_app::BatchId),
+}
+
+async fn handle_bridge_request(
+    service: &Handle,
+    default_folder: &Path,
+    request: BridgeRequest,
+    cx: &gpui_kit::AsyncApp,
+) -> Option<BrowserUiAction> {
+    let payload = request.payload.clone();
+    let req_id = payload.get("id").cloned();
+    let req_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    let browser = parse_request_browser(&payload);
+    let ext_version = payload
+        .get("extensionVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let now = current_unix_secs();
+    if let (Some(kind), Some(version)) = (browser, ext_version.as_ref()) {
+        service.record_browser_connection(kind, version.clone(), now);
+    }
+
+    let (mut response, ui_action) = match req_type {
+        "hello" | "ping" => match service.settings() {
+            Ok(settings) => (
+                json!({
+                    "ok": true,
+                    "connected": true,
+                    "appRunning": true,
+                    "hostVersion": env!("CARGO_PKG_VERSION"),
+                    "minExtensionVersion": MIN_EXTENSION_VERSION,
+                    "rules": rules_json(&settings.browser),
+                }),
+                None,
+            ),
+            Err(error) => (
+                json!({
+                    "ok": false,
+                    "appRunning": true,
+                    "code": "settings-error",
+                    "message": error.to_string(),
+                }),
+                None,
+            ),
+        },
+        "get_rules" => match service.settings() {
+            Ok(settings) => (
+                json!({
+                    "ok": true,
+                    "appRunning": true,
+                    "rules": rules_json(&settings.browser),
+                }),
+                None,
+            ),
+            Err(error) => (
+                json!({
+                    "ok": false,
+                    "appRunning": true,
+                    "code": "settings-error",
+                    "message": error.to_string(),
+                }),
+                None,
+            ),
+        },
+        "download" => {
+            let reply =
+                handle_download_request(service, default_folder, browser, &payload, now, cx).await;
+            (reply, None)
+        }
+        "download_batch" => {
+            handle_download_batch_request(service, default_folder, browser, &payload, now, cx).await
+        }
+        "open_app" => {
+            let section = payload.get("section").and_then(Value::as_str);
+            let action = if section == Some("browser") {
+                BrowserUiAction::OpenBrowserSettings
+            } else {
+                BrowserUiAction::Activate
+            };
+            (
+                json!({
+                    "ok": true,
+                    "appRunning": true,
+                }),
+                Some(action),
+            )
+        }
+        other => (
+            json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "unknown-type",
+                "message": format!("Unsupported message type: {other}"),
+            }),
+            None,
+        ),
+    };
+    if let Some(id) = req_id
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("id".to_owned(), id);
+    }
+    request.respond(response);
+    ui_action
+}
+
+async fn handle_download_request(
+    service: &Handle,
+    default_folder: &Path,
+    browser: Option<BrowserKind>,
+    payload: &Value,
+    now: i64,
+    cx: &gpui_kit::AsyncApp,
+) -> Value {
+    let browser = browser.unwrap_or(BrowserKind::Chrome);
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("manual");
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    // 安全与防丢单红线：自动接管仅允许幂等 GET
+    if mode == "auto" && method != "GET" {
+        return json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "non-get",
+            "message": "Automatic takeover only accepts idempotent GET downloads",
+        });
+    }
+    let Some(raw_url) = payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let reason = tr!("缺少下载地址", "缺少下載地址", "Missing download URL").to_owned();
+        service.notify_browser_handoff_failed(browser, reason.clone());
+        return json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "invalid-url",
+            "message": reason,
+        });
+    };
+    let parsed_url = match hs_m3u8_core::Url::parse(raw_url) {
+        Ok(url) => url,
+        Err(error) => {
+            let reason = tr_format!(
+                "下载地址无效：{error}",
+                "下載地址無效：{error}",
+                "Invalid download URL: {error}"
+            );
+            service.notify_browser_handoff_failed(browser, reason.clone());
+            return json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "invalid-url",
+                "message": reason,
+            });
+        }
+    };
+    if mode == "auto" && !matches!(parsed_url.scheme(), "http" | "https") {
+        return json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "unsupported-scheme",
+            "message": "Automatic takeover only supports HTTP(S) URLs",
+        });
+    }
+    let page_url = payload
+        .get("pageUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| hs_m3u8_core::Url::parse(s).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"));
+
+    let settings = match service.settings() {
+        Ok(s) => s,
+        Err(error) => {
+            let reason = error.to_string();
+            service.notify_browser_handoff_failed(browser, reason.clone());
+            return json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "create-failed",
+                "message": reason,
+            });
+        }
+    };
+    if mode == "auto" {
+        if !settings.browser.auto_takeover {
+            return json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "takeover-disabled",
+                "message": "Automatic browser takeover is disabled",
+            });
+        }
+        let excluded = page_url
+            .as_ref()
+            .and_then(|u| u.host_str())
+            .is_some_and(|h| settings.browser.is_site_excluded(h))
+            || parsed_url
+                .host_str()
+                .is_some_and(|h| settings.browser.is_site_excluded(h));
+        if excluded {
+            return json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "site-excluded",
+                "message": "Site is excluded from automatic takeover",
+            });
+        }
+    }
+
+    let headers = if matches!(parsed_url.scheme(), "http" | "https") {
+        parse_headers_array(payload.get("headers"))
+    } else {
+        Vec::new()
+    };
+    let filename = payload
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let incognito = payload
+        .get("incognito")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let folder = settings
+        .folder
+        .unwrap_or_else(|| default_folder.to_path_buf());
+    let submission = BrowserSubmission {
+        browser,
+        url: parsed_url,
+        headers,
+        folder,
+        source_page: page_url,
+        filename,
+        incognito,
+        auto_categorize: true,
+    };
+    let handle = service.add_from_browser(submission, now);
+    let added = cx.background_executor().spawn(handle).await;
+    match added {
+        Ok(Ok(task)) => json!({
+            "ok": true,
+            "accepted": true,
+            "appRunning": true,
+            "taskId": task.id.0,
+        }),
+        Ok(Err(error)) => {
+            let reason = crate::i18n::error(&error);
+            service.notify_browser_handoff_failed(browser, reason.clone());
+            json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "create-failed",
+                "message": reason,
+            })
+        }
+        Err(_) => {
+            let reason = tr!(
+                "建任务流程意外中断",
+                "建立任務流程意外中斷",
+                "Task creation was interrupted unexpectedly"
+            )
+            .to_owned();
+            service.notify_browser_handoff_failed(browser, reason.clone());
+            json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": "create-failed",
+                "message": reason,
+            })
+        }
+    }
+}
+
+async fn handle_download_batch_request(
+    service: &Handle,
+    default_folder: &Path,
+    browser: Option<BrowserKind>,
+    payload: &Value,
+    now: i64,
+    cx: &gpui_kit::AsyncApp,
+) -> (Value, Option<BrowserUiAction>) {
+    let browser = browser.unwrap_or(BrowserKind::Chrome);
+    let reject = |code: &str, reason: String, notify: bool| -> (Value, Option<BrowserUiAction>) {
+        if notify {
+            service.notify_browser_handoff_failed(browser, reason.clone());
+        }
+        (
+            json!({
+                "ok": false,
+                "accepted": false,
+                "appRunning": true,
+                "code": code,
+                "message": reason,
+            }),
+            None,
+        )
+    };
+
+    let Some(raw_items) = payload.get("items").and_then(Value::as_array) else {
+        let reason = tr!(
+            "批量提交缺少下载条目列表",
+            "批次提交缺少下載項目清單",
+            "Batch request is missing items"
+        )
+        .to_owned();
+        return reject("empty-batch", reason, true);
+    };
+    if raw_items.is_empty() {
+        let reason = tr!(
+            "没有找到可下载的链接或媒体",
+            "沒有找到可下載的連結或媒體",
+            "No downloadable links or media found"
+        )
+        .to_owned();
+        return reject("empty-batch", reason, true);
+    }
+    if raw_items.len() > solen_app::intake::MAX_LINES {
+        let count = raw_items.len();
+        let limit = solen_app::intake::MAX_LINES;
+        let reason = tr_format!(
+            "一次最多提交 {limit} 条，当前有 {count} 条",
+            "一次最多提交 {limit} 筆，目前有 {count} 筆",
+            "Up to {limit} items can be submitted at once (got {count})"
+        );
+        return reject("too-many-items", reason, true);
+    }
+
+    let settings = match service.settings() {
+        Ok(s) => s,
+        Err(error) => return reject("create-failed", error.to_string(), true),
+    };
+    let folder = settings
+        .folder
+        .unwrap_or_else(|| default_folder.to_path_buf());
+    let page_url = payload
+        .get("pageUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| hs_m3u8_core::Url::parse(s).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"));
+    let page_title = payload
+        .get("pageTitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let incognito = payload
+        .get("incognito")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    struct SingleCandidate {
+        url: hs_m3u8_core::Url,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+    }
+
+    let mut entries: Vec<BatchEntryInput> = Vec::with_capacity(raw_items.len());
+    let mut valid_count = 0usize;
+    let mut first_valid: Option<SingleCandidate> = None;
+
+    let header_table: Vec<Vec<(String, String)>> = payload
+        .get("headerTable")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|entry| parse_headers_array(Some(entry)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for item in raw_items {
+        let raw_url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if item.get("drm").and_then(Value::as_bool).unwrap_or(false) {
+            entries.push(BatchEntryInput {
+                raw_text: raw_url.to_owned(),
+                parsed: Err(BatchUnusable::Drm),
+            });
+            continue;
+        }
+        if item.get("downloadable").and_then(Value::as_bool) == Some(false) {
+            entries.push(BatchEntryInput {
+                raw_text: raw_url.to_owned(),
+                parsed: Err(BatchUnusable::Unsupported {
+                    detail: tr!(
+                        "暂不支持直接下载",
+                        "暫不支援直接下載",
+                        "Direct download is not supported"
+                    )
+                    .to_owned(),
+                }),
+            });
+            continue;
+        }
+        if raw_url.is_empty() {
+            entries.push(BatchEntryInput {
+                raw_text: String::new(),
+                parsed: Err(BatchUnusable::InvalidLink {
+                    detail: tr!("缺少下载地址", "缺少下載地址", "Missing download URL").to_owned(),
+                }),
+            });
+            continue;
+        }
+        let parsed_url = match hs_m3u8_core::Url::parse(raw_url) {
+            Ok(url) if matches!(url.scheme(), "http" | "https" | "magnet") => url,
+            Ok(url) => {
+                let scheme = url.scheme();
+                entries.push(BatchEntryInput {
+                    raw_text: raw_url.to_owned(),
+                    parsed: Err(BatchUnusable::Unsupported {
+                        detail: tr_format!(
+                            "不支持的协议：{scheme}",
+                            "不支援的通訊協定：{scheme}",
+                            "Unsupported scheme: {scheme}"
+                        ),
+                    }),
+                });
+                continue;
+            }
+            Err(error) => {
+                entries.push(BatchEntryInput {
+                    raw_text: raw_url.to_owned(),
+                    parsed: Err(BatchUnusable::InvalidLink {
+                        detail: error.to_string(),
+                    }),
+                });
+                continue;
+            }
+        };
+        let headers = if matches!(parsed_url.scheme(), "http" | "https") {
+            let mut merged = item
+                .get("headerGroup")
+                .and_then(Value::as_u64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| header_table.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            let per_item = parse_headers_array(item.get("headers"));
+            for (name, value) in per_item {
+                if let Some((_, existing)) = merged
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                {
+                    *existing = value;
+                } else {
+                    merged.push((name, value));
+                }
+            }
+            merged
+        } else {
+            Vec::new()
+        };
+        let prefilled_title = item
+            .get("filename")
+            .or_else(|| item.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let prefilled_size = item
+            .get("sizeBytes")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0);
+        let prefilled_duration = item
+            .get("durationSec")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(std::time::Duration::from_secs);
+        let prefilled_resolution = match (
+            item.get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            item.get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+        ) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+            _ => None,
+        };
+        let prefilled_kind = parse_batch_media_kind(
+            item.get("mediaKind")
+                .or_else(|| item.get("format"))
+                .and_then(Value::as_str),
+        );
+
+        valid_count += 1;
+        if first_valid.is_none() {
+            first_valid = Some(SingleCandidate {
+                url: parsed_url.clone(),
+                headers: headers.clone(),
+                filename: prefilled_title.clone(),
+            });
+        }
+        entries.push(BatchEntryInput {
+            raw_text: raw_url.to_owned(),
+            parsed: Ok(BatchParsedInput {
+                url: parsed_url,
+                headers,
+                prefilled_title,
+                prefilled_size,
+                prefilled_exact_size: false,
+                prefilled_duration,
+                prefilled_resolution,
+                prefilled_media: None,
+                prefilled_kind,
+            }),
+        });
+    }
+
+    if valid_count == 0 {
+        let reason = tr!(
+            "没有找到可下载的有效链接",
+            "沒有找到可下載的有效連結",
+            "No valid downloadable links found"
+        )
+        .to_owned();
+        return reject("no-valid-links", reason, true);
+    }
+
+    // 仅 1 条且无额外条目时走单任务交接；2 条及以上一律进第 7 批批量预览
+    if entries.len() == 1
+        && let Some(SingleCandidate {
+            url,
+            headers,
+            filename,
+        }) = first_valid
+    {
+        let submission = BrowserSubmission {
+            browser,
+            url,
+            headers,
+            folder,
+            source_page: page_url,
+            filename,
+            incognito,
+            auto_categorize: true,
+        };
+        let handle = service.add_from_browser(submission, now);
+        let added = cx.background_executor().spawn(handle).await;
+        return match added {
+            Ok(Ok(task)) => (
+                json!({
+                    "ok": true,
+                    "accepted": true,
+                    "appRunning": true,
+                    "kind": "single",
+                    "taskId": task.id.0,
+                }),
+                Some(BrowserUiAction::Activate),
+            ),
+            Ok(Err(error)) => reject("create-failed", crate::i18n::error(&error), true),
+            Err(_) => reject(
+                "create-failed",
+                tr!(
+                    "建任务流程意外中断",
+                    "建立任務流程意外中斷",
+                    "Task creation was interrupted unexpectedly"
+                )
+                .to_owned(),
+                true,
+            ),
+        };
+    }
+
+    let draft = BatchDraft {
+        title: page_title.clone(),
+        source: BatchSource::Extension {
+            browser: Some(browser),
+            page_title,
+            page_url: page_url.as_ref().map(ToString::to_string),
+        },
+        entries,
+        folder,
+        auto_categorize: true,
+        incognito,
+        created_at: now,
+    };
+    let svc = Handle::clone(service);
+    let created = cx
+        .background_executor()
+        .spawn(async move { svc.create_batch(draft) })
+        .await;
+    match created {
+        Ok(batch) => (
+            json!({
+                "ok": true,
+                "accepted": true,
+                "appRunning": true,
+                "kind": "batch",
+                "batchId": batch.id.0,
+                "itemCount": batch.items.len(),
+            }),
+            Some(BrowserUiAction::SelectBatch(batch.id)),
+        ),
+        Err(error) => reject("create-failed", crate::i18n::error(&error), true),
+    }
+}
+
+fn parse_batch_media_kind(raw: Option<&str>) -> Option<BatchMediaKind> {
+    let lower = raw?.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "hls" | "m3u8" => Some(BatchMediaKind::Hls),
+        "dash" | "mpd" => Some(BatchMediaKind::Dash),
+        "file" | "mp4" | "m4a" | "webm" | "mkv" | "mov" | "mp3" | "opus" => {
+            Some(BatchMediaKind::File)
+        }
+        "web-video" | "web_video" => Some(BatchMediaKind::WebVideo),
+        "web-page" | "web_page" => Some(BatchMediaKind::WebPage),
+        "torrent" | "magnet" => Some(BatchMediaKind::Torrent),
+        _ => None,
+    }
+}
+
+fn parse_request_browser(payload: &Value) -> Option<BrowserKind> {
+    if let Some(code) = payload.get("browser").and_then(Value::as_str)
+        && let Some(kind) = BrowserKind::parse(code)
+    {
+        return Some(kind);
+    }
+    match payload.get("_caller").and_then(Value::as_str) {
+        Some("firefox") => Some(BrowserKind::Firefox),
+        Some("chromium") => Some(BrowserKind::Chrome),
+        _ => None,
+    }
+}
+
+fn parse_headers_array(value: Option<&Value>) -> Vec<(String, String)> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(pair) = item.as_array()
+            && pair.len() == 2
+            && let (Some(k), Some(v)) = (pair[0].as_str(), pair[1].as_str())
+        {
+            let name = k.trim();
+            if !name.is_empty() {
+                out.push((name.to_owned(), v.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn rules_json(settings: &BrowserSettings) -> Value {
+    json!({
+        "autoTakeover": settings.auto_takeover,
+        "minSizeBytes": settings.min_size_bytes,
+        "extensions": settings.extensions,
+        "excludedSites": settings.excluded_sites,
+    })
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_chromium_firefox_and_explicit_invocations() {
+        let chrome_args = vec![
+            OsString::from(format!(
+                "chrome-extension://{}/",
+                solen_app::CHROMIUM_EXTENSION_ID
+            )),
+            OsString::from("--parent-window=12345"),
+        ];
+        assert!(matches!(
+            detect_invocation(&chrome_args),
+            Some(NativeCaller::Chromium { .. })
+        ));
+
+        let firefox_args = vec![
+            OsString::from(
+                "/Users/test/Library/Application Support/Mozilla/NativeMessagingHosts/org.solenapp.solen.json",
+            ),
+            OsString::from(FIREFOX_EXTENSION_ID),
+        ];
+        assert!(matches!(
+            detect_invocation(&firefox_args),
+            Some(NativeCaller::Firefox { .. })
+        ));
+
+        let explicit = vec![OsString::from("--native-messaging")];
+        assert_eq!(detect_invocation(&explicit), Some(NativeCaller::Explicit));
+
+        let normal = vec![
+            OsString::from("--control-port"),
+            OsString::from("0"),
+            OsString::from("https://example.test/file.zip"),
+        ];
+        assert_eq!(detect_invocation(&normal), None);
+    }
+
+    #[test]
+    fn native_framing_roundtrip_uses_native_endian_length_prefix() {
+        let payload = json!({ "id": 7, "type": "hello", "browser": "chrome" });
+        let mut buf = Vec::new();
+        write_native_frame(&mut buf, &payload).unwrap();
+        let expected_len = u32::try_from(buf.len() - 4).unwrap();
+        assert_eq!(&buf[..4], &expected_len.to_ne_bytes());
+
+        let mut cursor = io::Cursor::new(buf);
+        let decoded = read_native_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(read_native_frame(&mut cursor).unwrap(), None);
+    }
+}

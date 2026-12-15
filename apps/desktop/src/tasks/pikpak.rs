@@ -37,7 +37,11 @@ impl Tasks {
         self.pikpak.user = match self.service.pikpak_user() {
             Ok(Some(user)) => Some(Ok(user)),
             Ok(None) => None,
-            Err(error) => Some(Err(format!("无法读取 PikPak 账号：{error}"))),
+            Err(error) => Some(Err(tr_format!(
+                "无法读取 PikPak 账号：{error}",
+                "無法讀取 PikPak 帳號：{error}",
+                "Could not read PikPak account. {error}"
+            ))),
         };
     }
 
@@ -52,8 +56,18 @@ impl Tasks {
         self.pikpak._login = Some(cx.spawn(async move |this, cx| {
             let login = match started.await {
                 Ok(Ok(login)) => login,
-                Ok(Err(error)) => return finish(&this, cx, Err(error.to_string())),
-                Err(join) => return finish(&this, cx, Err(format!("获取登录码时出错：{join}"))),
+                Ok(Err(error)) => return finish(&this, cx, Err(crate::i18n::error(&error))),
+                Err(join) => {
+                    return finish(
+                        &this,
+                        cx,
+                        Err(tr_format!(
+                            "获取登录码时出错：{join}",
+                            "獲取登入碼時出錯：{join}",
+                            "Could not get sign-in code. {join}"
+                        )),
+                    );
+                }
             };
             let pending = Pending {
                 user_code: login.user_code.clone(),
@@ -69,8 +83,12 @@ impl Tasks {
             }
             let result = match login.done.await {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(join) => Err(format!("等待登录确认时出错：{join}")),
+                Ok(Err(error)) => Err(crate::i18n::error(&error)),
+                Err(join) => Err(tr_format!(
+                    "等待登录确认时出错：{join}",
+                    "等待登入確認時出錯：{join}",
+                    "Sign-in confirmation failed. {join}"
+                )),
             };
             finish(&this, cx, result);
         }));
@@ -97,7 +115,7 @@ impl Tasks {
             .service
             .logout_pikpak()
             .err()
-            .map(|error| error.to_string());
+            .map(|error| crate::i18n::error(&error));
         self.reload_pikpak();
         cx.notify();
     }

@@ -28,7 +28,7 @@ impl Shell {
             .get(&id)
             .filter(|picks| picks.since == row.since)
             .cloned()
-            .unwrap_or_else(|| stage::default_picks(row, offer));
+            .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
         change(&mut picks, offer);
         self.picks.insert(id, picks);
         cx.notify();
@@ -45,7 +45,7 @@ impl Shell {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择".into()),
+            prompt: Some(tr!("选择", "選擇", "Choose").into()),
         });
         cx.spawn(async move |this, cx| {
             let result = picked.await;
@@ -55,8 +55,23 @@ impl Shell {
                     this.pick(id, Pick::Folder(paths.swap_remove(0)), cx);
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => this.tell(format!("无法打开目录选择：{error}"), cx),
-                Err(_) => this.tell("目录选择没有返回结果".to_owned(), cx),
+                Ok(Err(error)) => this.tell(
+                    tr_format!(
+                        "无法打开目录选择：{error}",
+                        "無法開啟目錄選擇：{error}",
+                        "Could not open the folder picker. {error}"
+                    ),
+                    cx,
+                ),
+                Err(_) => this.tell(
+                    tr!(
+                        "目录选择没有返回结果",
+                        "目錄選擇沒有回傳結果",
+                        "The folder picker did not respond"
+                    )
+                    .to_owned(),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -77,7 +92,7 @@ impl Shell {
                 .get(&id)
                 .filter(|picks| picks.since == row.since)
                 .cloned()
-                .unwrap_or_else(|| stage::default_picks(row, offer));
+                .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
             if picks.cloud {
                 None
             } else {
@@ -119,8 +134,38 @@ impl Shell {
             tasks.choose(id, Answer::Headers(headers), cx)
         }) {
             self.editing_headers = None;
+            self.sync_clipboard_baseline_if_enabled(cx);
         }
         cx.notify();
+    }
+
+    /// 提交重名询问中的自定义文件名。
+    pub(super) fn submit_duplicate_rename(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let name = self
+            .duplicate_input
+            .as_ref()
+            .filter(|(tid, _, _)| *tid == id)
+            .map(|(_, _, input)| input.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            self.tell(
+                tr!(
+                    "请输入新文件名",
+                    "請輸入新檔案名稱",
+                    "Enter a new file name"
+                )
+                .to_owned(),
+                cx,
+            );
+            return;
+        }
+        self.tasks.update(cx, |tasks, cx| {
+            let _chosen = tasks.choose(
+                id,
+                Answer::Duplicate(solen_app::DuplicateChoice::Rename(name)),
+                cx,
+            );
+        });
     }
 
     /// 去掉已不适用的选择：任务没了、不在等用户、或可选项换了（[`Picks::since`]）。

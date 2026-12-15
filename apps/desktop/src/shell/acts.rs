@@ -14,13 +14,15 @@ use crate::widgets::{Button, CONTAINER_RADIUS, Kind, Size};
 use crate::{format, theme};
 
 /// 在文件管理器里显示输出，各平台的叫法。
-const REVEAL: &str = if cfg!(target_os = "macos") {
-    "在访达中显示"
-} else if cfg!(target_os = "windows") {
-    "在资源管理器中显示"
-} else {
-    "在文件夹中显示"
-};
+fn reveal() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr!("在访达中显示", "在 Finder 中顯示", "Show in Finder")
+    } else if cfg!(target_os = "windows") {
+        tr!("在资源管理器中显示", "在檔案總管中顯示", "Show in Explorer")
+    } else {
+        tr!("在文件夹中显示", "在資料夾中顯示", "Show in folder")
+    }
+}
 
 impl Shell {
     /// 操作一行里的一个按钮。
@@ -31,7 +33,14 @@ impl Shell {
                 return self.action(row, *action, *rank, cx).into_any_element();
             }
             Act::More(actions) => return self.more(row, actions.clone(), cx),
-            Act::Offload => Button::new("offload", "交给 PikPak 云离线", Kind::Secondary),
+            Act::DiskAccessMore { plugin, relaunch } => {
+                return self.disk_access_more(row, plugin.clone(), *relaunch, cx);
+            }
+            Act::Offload => Button::new(
+                "offload",
+                tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
+                Kind::Secondary,
+            ),
             Act::Start {
                 label,
                 detail,
@@ -40,15 +49,149 @@ impl Shell {
                 .size(Size::Large)
                 .when_some(detail.clone(), |button, detail| button.detail(detail))
                 .disabled(!ready),
-            Act::SkipInstall => Button::new("skip-install", "不安装", Kind::Secondary),
+            Act::SkipInstall => Button::new(
+                "skip-install",
+                tr!("不安装", "不安裝", "Skip install"),
+                Kind::Secondary,
+            ),
             Act::ViewPlugin { settings, .. } => Button::new(
                 "view-plugin",
-                if *settings { "插件设置" } else { "查看" },
+                if *settings {
+                    tr!("打开插件设置", "開啟外掛設定", "Open plugin settings")
+                } else if matches!(
+                    crate::stage::offer(row),
+                    Some(solen_app::Offer::AccountRequired(_))
+                ) {
+                    tr!("打开插件详情", "開啟外掛詳情", "Plugin details")
+                } else {
+                    tr!("查看", "查看", "View")
+                },
                 Kind::Text,
             ),
-            Act::OpenPage => Button::new("open-page", "打开网页", Kind::Text),
-            Act::ShowPage => Button::new("show-page", "打开网页", Kind::Primary).size(Size::Large),
-            Act::SkipLogin => Button::new("skip-login", "不登录", Kind::Text),
+            Act::PluginLogin { .. } => Button::new(
+                "plugin-stage-login",
+                tr!("登录", "登入", "Sign in"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
+            Act::OpenPage => Button::new(
+                "open-page",
+                tr!("打开网页", "開啟網頁", "Open page"),
+                Kind::Text,
+            ),
+            Act::ShowPage => Button::new(
+                "show-page",
+                tr!("打开网页", "開啟網頁", "Open page"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
+            Act::SkipLogin => Button::new(
+                "skip-login",
+                tr!("不登录", "不登入", "Skip sign-in"),
+                Kind::Text,
+            ),
+            Act::DuplicateOverwrite { allowed } => Button::new(
+                "dup-overwrite",
+                tr!("覆盖", "覆蓋", "Overwrite"),
+                Kind::Warn,
+            )
+            .disabled(!allowed),
+            Act::DuplicateRename => {
+                Button::new("dup-rename", tr!("改名", "改名", "Rename"), Kind::Secondary)
+            }
+            Act::DuplicateAutoNumber(suggested) => Button::new(
+                "dup-auto",
+                tr_format!(
+                    "另存为 {suggested}",
+                    "另存為 {suggested}",
+                    "Save as {suggested}"
+                ),
+                Kind::Primary,
+            )
+            .size(Size::Large),
+            Act::ReplaceFromSourcePage { primary } => Button::new(
+                "replace-from-page",
+                tr!(
+                    "从来源页重新取址",
+                    "從來源頁重新取址",
+                    "Refresh from source page"
+                ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::ReplaceViaPlugin { name, primary } => Button::new(
+                "replace-via-plugin",
+                tr_format!(
+                    "交给 {name} 重新解析",
+                    "交給 {name} 重新解析",
+                    "Re-resolve with {name}"
+                ),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::ReplaceSubmitInput => {
+                let ready = !self.replace_submission(id, cx).trim().is_empty();
+                Button::new(
+                    "replace-submit",
+                    tr!("核对并继续", "核對並繼續", "Verify & resume"),
+                    Kind::Primary,
+                )
+                .size(Size::Large)
+                .disabled(!ready)
+            }
+            Act::ReplaceTryAnother => Button::new(
+                "replace-try-another",
+                tr!("换一个地址", "換一個位址", "Try another link"),
+                Kind::Secondary,
+            ),
+            Act::ReplaceRedownload => Button::new(
+                "replace-redownload",
+                tr!("重新下载 · 另存", "重新下載 · 另存", "Redownload · Save as"),
+                Kind::Warn,
+            )
+            .size(Size::Large),
+            Act::OpenDiskAccessSettings { primary } => Button::new(
+                "open-disk-access-settings",
+                tr!("打开系统设置", "開啟系統設定", "Open System Settings"),
+                if *primary {
+                    Kind::Primary
+                } else {
+                    Kind::Secondary
+                },
+            )
+            .when(*primary, |button| button.size(Size::Large)),
+            Act::RecheckDiskAccess => Button::new(
+                "recheck-disk-access",
+                tr!("重新检查并继续", "重新檢查並繼續", "Check again & continue"),
+                Kind::Primary,
+            )
+            .size(Size::Large),
+            Act::RelaunchForDiskAccess => Button::new(
+                "relaunch-disk-access",
+                tr!("重新打开 Solen", "重新開啟 Solen", "Reopen Solen"),
+                Kind::Secondary,
+            ),
+            Act::SwitchToBuiltinLogin { rank } => Button::new(
+                "switch-builtin-login",
+                tr!(
+                    "改用内置网页登录",
+                    "改用內建網頁登入",
+                    "Sign in with built-in browser"
+                ),
+                match rank {
+                    Rank::Primary => Kind::Primary,
+                    Rank::Secondary => Kind::Secondary,
+                    Rank::Minor => Kind::Text,
+                },
+            ),
         };
         button
             .on_click(cx.listener(move |this, _, window, cx| this.run(id, act.clone(), window, cx)))
@@ -82,6 +225,7 @@ impl Shell {
                 id: plugin_id,
                 settings,
             } => self.open_plugins_at(plugin_id, settings, window, cx),
+            Act::PluginLogin { plugin } => self.open_stage_plugin_login(plugin, window, cx),
             Act::OpenPage => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::OpenPage, cx);
@@ -91,6 +235,62 @@ impl Shell {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::SkipLogin, cx);
             }),
+            Act::DuplicateAutoNumber(_) => self.tasks.update(cx, |tasks, cx| {
+                let _chosen = tasks.choose(
+                    id,
+                    Answer::Duplicate(solen_app::DuplicateChoice::AutoNumber),
+                    cx,
+                );
+            }),
+            Act::DuplicateOverwrite { allowed } if allowed => self.tasks.update(cx, |tasks, cx| {
+                let _chosen = tasks.choose(
+                    id,
+                    Answer::Duplicate(solen_app::DuplicateChoice::Overwrite),
+                    cx,
+                );
+            }),
+            Act::DuplicateOverwrite { .. } => {}
+            Act::DuplicateRename => self.submit_duplicate_rename(id, cx),
+            Act::ReplaceFromSourcePage { .. } => self.replace_source_with(
+                id,
+                solen_app::ReplaceInput::FromSourcePage,
+                false,
+                window,
+                cx,
+            ),
+            Act::ReplaceViaPlugin { .. } => self.replace_source_with(
+                id,
+                solen_app::ReplaceInput::ReResolvePlugin,
+                false,
+                window,
+                cx,
+            ),
+            Act::ReplaceSubmitInput => self.submit_replace_input(id, window, cx),
+            Act::ReplaceTryAnother => self.try_another_replace_link(id, window, cx),
+            Act::ReplaceRedownload => self.redownload_unconfirmed(id, window, cx),
+            Act::OpenDiskAccessSettings { .. } => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::open_for_task(id, cx);
+            }
+            Act::RecheckDiskAccess => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::recheck_task(id, cx);
+            }
+            Act::RelaunchForDiskAccess => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::relaunch_for_task(id, cx);
+            }
+            Act::SwitchToBuiltinLogin { .. } => {
+                self.more = None;
+                crate::disk_access::DiskAccessGuide::switch_task_to_login(id, cx);
+            }
+            Act::DiskAccessMore { .. } => {
+                self.more = if self.more == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
         }
         cx.notify();
     }
@@ -102,9 +302,13 @@ impl Shell {
         let toggle = Act::More(actions.clone());
         div()
             .relative()
-            .child(Button::new("more", "更多", Kind::Text).on_click(
-                cx.listener(move |this, _, window, cx| this.run(id, toggle.clone(), window, cx)),
-            ))
+            .child(
+                Button::new("more", tr!("更多", "更多", "More"), Kind::Text).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.run(id, toggle.clone(), window, cx)
+                    }),
+                ),
+            )
             .when(open, |more| {
                 more.child(
                     div()
@@ -131,13 +335,113 @@ impl Shell {
             .into_any_element()
     }
 
+    /// macOS「完全磁盘访问权限」失败页（稿 D3）的「更多 ▾」弹出菜单：
+    /// 收纳「改用内置网页登录」、「打开插件设置」（如有）及需重开时的「重新打开 Solen」。
+    fn disk_access_more(
+        &self,
+        row: &Row,
+        plugin: Option<String>,
+        relaunch: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id = row.task.id;
+        let open = self.more == Some(id);
+        let toggle = Act::DiskAccessMore {
+            plugin: plugin.clone(),
+            relaunch,
+        };
+        let mut items: Vec<AnyElement> = vec![
+            Button::new(
+                "more-builtin-login",
+                tr!(
+                    "改用内置网页登录",
+                    "改用內建網頁登入",
+                    "Sign in with built-in browser"
+                ),
+                Kind::Text,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.run(
+                    id,
+                    Act::SwitchToBuiltinLogin { rank: Rank::Minor },
+                    window,
+                    cx,
+                );
+            }))
+            .into_any_element(),
+        ];
+        if let Some(plugin_id) = plugin {
+            items.push(
+                Button::new(
+                    "more-plugin-settings",
+                    tr!("打开插件设置", "開啟外掛設定", "Plugin settings"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.more = None;
+                    this.open_plugins_at(plugin_id.clone(), true, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+        if relaunch {
+            items.push(
+                Button::new(
+                    "more-relaunch-solen",
+                    tr!("重新打开 Solen", "重新開啟 Solen", "Reopen Solen"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run(id, Act::RelaunchForDiskAccess, window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+        div()
+            .relative()
+            .child(
+                Button::new("more", tr!("更多 ▾", "更多 ▾", "More ▾"), Kind::Text).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.run(id, toggle.clone(), window, cx)
+                    }),
+                ),
+            )
+            .when(open, |more| {
+                more.child(
+                    div()
+                        .id("more-actions")
+                        .occlude()
+                        .absolute()
+                        .right_0()
+                        .bottom(px(44.))
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .rounded(px(CONTAINER_RADIUS))
+                        .bg(theme::bg())
+                        .border_1()
+                        .border_color(theme::outline())
+                        .children(items),
+                )
+            })
+            .into_any_element()
+    }
+
     /// 服务排定的一个操作（[`solen_app::plan`]）。
     fn action(&self, row: &Row, action: Action, rank: Rank, cx: &Context<Self>) -> Button {
         let id = row.task.id;
         let failed = matches!(row.task.status, Status::Failed(_));
         let recorded = || {
             // 不知道已录多久（任务目录读不出、还没报进度）时不写
-            Amount::of(row).map(|amount| format!("已录 {}", format::clock(amount.duration)))
+            Amount::of(row).map(|amount| {
+                tr_format!(
+                    "已录 {}",
+                    "已錄 {}",
+                    "Recorded {}",
+                    format::clock(amount.duration)
+                )
+            })
         };
         let mut detail = None;
         let mut kind = match rank {
@@ -148,45 +452,117 @@ impl Shell {
         };
         let confirming = needs_confirm(row) && self.confirm_discard == Some(id);
         let (key, label): (&'static str, SharedString) = match action {
-            Action::PasteCurl => ("paste-curl", "粘贴 curl 并重试".into()),
-            Action::EditHeaders if row.task.spec.headers.is_empty() => {
-                ("headers", "添加请求头".into())
-            }
-            Action::EditHeaders => ("headers", "修改请求头".into()),
+            Action::PasteCurl => (
+                "paste-curl",
+                tr!(
+                    "粘贴 curl 并重试",
+                    "貼上 curl 並重試",
+                    "Paste cURL and retry"
+                )
+                .into(),
+            ),
+            Action::EditHeaders if row.task.spec.headers.is_empty() => (
+                "headers",
+                tr!("添加请求头", "新增請求標頭", "Add headers").into(),
+            ),
+            Action::EditHeaders => (
+                "headers",
+                tr!("修改请求头", "修改請求標頭", "Edit headers").into(),
+            ),
             Action::WriteRecorded => {
                 detail = recorded();
-                ("write-recorded", "写出已录的内容".into())
+                (
+                    "write-recorded",
+                    tr!("写出已录的内容", "輸出已錄的內容", "Save recording").into(),
+                )
             }
-            Action::SwitchToHls => ("switch-hls", "改存本地 HLS".into()),
-            Action::SwitchToMatroska => ("switch-mkv", "改用 MKV".into()),
+            Action::SwitchToHls => (
+                "switch-hls",
+                tr!("改存本地 HLS", "改存本地 HLS", "Use local HLS").into(),
+            ),
+            Action::SwitchToMatroska => {
+                let audio_only = row.task.spec.web().is_some_and(|web| web.video.is_none());
+                if audio_only {
+                    ("switch-mkv", tr!("改用 MKA", "改用 MKA", "Use MKA").into())
+                } else {
+                    ("switch-mkv", tr!("改用 MKV", "改用 MKV", "Use MKV").into())
+                }
+            }
             Action::InstallPlugin => ("install-plugin", self.install_plugin_label(row, cx)),
             Action::Resume if matches!(row.task.status, Status::Waiting(_)) => {
-                ("resume", "重新检测".into())
+                ("resume", tr!("重新检测", "重新檢測", "Check again").into())
             }
             Action::Resume => ("resume", resume_label(failed, row.task.write_only).into()),
-            Action::OpenFolder => ("open-folder", "打开保存目录".into()),
-            Action::LogIn => ("log-in", "重新登录 PikPak".into()),
-            Action::OpenPage => ("open-login", "在网页中登录".into()),
-            Action::LocalTorrent => ("local-torrent", "改用本机 BT".into()),
-            Action::Pause if row.logging_in() => ("pause", "取消登录".into()),
-            Action::Pause => ("pause", "暂停".into()),
+            Action::OpenFolder => (
+                "open-folder",
+                tr!("打开保存目录", "開啟儲存目錄", "Open folder").into(),
+            ),
+            Action::LogIn => (
+                "log-in",
+                tr!(
+                    "重新登录 PikPak",
+                    "重新登入 PikPak",
+                    "Sign in to PikPak again"
+                )
+                .into(),
+            ),
+            Action::OpenPage => (
+                "open-login",
+                tr!("在网页中登录", "在網頁中登入", "Sign in on page").into(),
+            ),
+            Action::LocalTorrent => (
+                "local-torrent",
+                tr!("改用本机 BT", "改用本機 BT", "Use local BT").into(),
+            ),
+            Action::Pause if row.logging_in() => (
+                "pause",
+                tr!("取消登录", "取消登入", "Cancel sign-in").into(),
+            ),
+            Action::Pause => ("pause", tr!("暂停", "暫停", "Pause").into()),
+            Action::StartNow => ("start-now", tr!("立即开始", "立即開始", "Start now").into()),
+            Action::MoveToFront => (
+                "move-to-front",
+                tr!("移到最前", "移到最前", "Move to front").into(),
+            ),
+            Action::OpenSourcePage => (
+                "open-source-page",
+                tr!("打开来源页", "開啟來源頁", "Open source page").into(),
+            ),
             Action::Stop => {
                 detail = recorded();
-                ("stop", "停止并写出".into())
+                (
+                    "stop",
+                    tr!("停止并写出", "停止並輸出", "Stop and save").into(),
+                )
             }
             Action::Discard if confirming => {
                 kind = Kind::Warn;
-                ("discard", "再次点击以删除已下载的内容".into())
+                (
+                    "discard",
+                    tr!(
+                        "再次点击以删除已下载的内容",
+                        "再次按一下以刪除已下載的內容",
+                        "Click again to delete downloaded data"
+                    )
+                    .into(),
+                )
             }
-            Action::Discard if row.task.status == Status::DiscardUnfinished => {
-                ("discard", "再次放弃".into())
-            }
-            Action::Discard => ("discard", "放弃任务".into()),
-            Action::Forget => ("forget", "从列表移除".into()),
-            Action::Seed => ("seed", "做种".into()),
-            Action::StopSeeding => ("stop-seeding", "停止做种".into()),
-            Action::Play => ("play", "播放".into()),
-            Action::Reveal => ("reveal", REVEAL.into()),
+            Action::Discard if row.task.status == Status::DiscardUnfinished => (
+                "discard",
+                tr!("再次放弃", "再次放棄", "Retry discard").into(),
+            ),
+            Action::Discard => ("discard", tr!("放弃任务", "放棄任務", "Discard").into()),
+            Action::Forget => (
+                "forget",
+                tr!("从列表移除", "從清單移除", "Remove from list").into(),
+            ),
+            Action::Seed => ("seed", tr!("做种", "做種", "Seed").into()),
+            Action::StopSeeding => (
+                "stop-seeding",
+                tr!("停止做种", "停止做種", "Stop seeding").into(),
+            ),
+            Action::Play => ("play", tr!("播放", "播放", "Play").into()),
+            Action::Reveal => ("reveal", reveal().into()),
         };
         let button = Button::new(key, label, kind)
             .when(rank == Rank::Primary, |button| button.size(Size::Large))
@@ -217,6 +593,15 @@ impl Shell {
             Action::OpenPage => self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx)),
             Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
             Action::Pause => self.tasks.read(cx).pause(id),
+            Action::StartNow => self.tasks.update(cx, |tasks, cx| tasks.start_now(id, cx)),
+            Action::MoveToFront => self
+                .tasks
+                .update(cx, |tasks, cx| tasks.move_to_front(id, cx)),
+            Action::OpenSourcePage => {
+                if let Some(url) = spec.openable_source_page() {
+                    cx.open_url(url.as_str());
+                }
+            }
             Action::Stop => self.tasks.read(cx).stop(id),
             Action::Discard => {
                 let confirmed = !needs_confirm(row) || self.confirm_discard == Some(id);
@@ -246,7 +631,12 @@ impl Shell {
 
     fn install_plugin_label(&self, row: &Row, cx: &Context<Self>) -> SharedString {
         let Some(web) = row.task.spec.web() else {
-            return "安装插件并重试".into();
+            return tr!(
+                "安装插件并重试",
+                "安裝外掛並重試",
+                "Install plugin and retry"
+            )
+            .into();
         };
         let found = self
             .tasks
@@ -256,11 +646,27 @@ impl Shell {
             .into_iter()
             .find(|info| info.id == web.plugin);
         match found {
-            Some(info) if matches!(info.state, PluginState::Broken(_)) => {
-                format!("重新安装 {} 并重试", info.name).into()
-            }
-            Some(info) => format!("安装 {} 并重试", info.name).into(),
-            None => format!("安装 {} 并重试", web.plugin).into(),
+            Some(info) if matches!(info.state, PluginState::Broken(_)) => tr_format!(
+                "重新安装 {} 并重试",
+                "重新安裝 {} 並重試",
+                "Reinstall {} and retry",
+                crate::i18n::plugin(&info.name, &info.name_i18n)
+            )
+            .into(),
+            Some(info) => tr_format!(
+                "安装 {} 并重试",
+                "安裝 {} 並重試",
+                "Install {} and retry",
+                crate::i18n::plugin(&info.name, &info.name_i18n)
+            )
+            .into(),
+            None => tr_format!(
+                "安装 {} 并重试",
+                "安裝 {} 並重試",
+                "Install {} and retry",
+                web.plugin
+            )
+            .into(),
         }
     }
 }

@@ -207,10 +207,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 同步 Homebrew Tap（solen-app/homebrew-tap）
+      - &prepare-packages
+        name: 核对最新公开版本并生成清单
+        id: packages
         run: |
           if [ -z "$SYNC_TOKEN" ]; then
-            echo "::notice::未配置 PACKAGE_SYNC_TOKEN，跳过同步 solen-app/homebrew-tap"
+            echo "::notice::$GITHUB_JOB 未配置同步令牌，跳过同步"
+            exit 0
+          fi
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          if [ -z "$latest" ]; then
+            echo "::error::未能获取最新公开版本的标签"
+            exit 1
+          fi
+          if [ "$latest" != "$TAG" ]; then
+            echo "最新公开版本为 ${latest}，跳过 $TAG 的同步"
             exit 0
           fi
           gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
@@ -218,6 +229,11 @@ jobs:
             --version "$VERSION" \
             --sums "$RUNNER_TEMP/SHA256SUMS" \
             --out "$RUNNER_TEMP/packages"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: 同步 Homebrew Tap（solen-app/homebrew-tap）
+        if: steps.packages.outputs.ready == 'true'
+        run: |
           repo_dir="$RUNNER_TEMP/homebrew-tap"
           git clone "https://x-access-token:${SYNC_TOKEN}@github.com/solen-app/homebrew-tap.git" "$repo_dir"
           mkdir -p "$repo_dir/Casks"
@@ -247,21 +263,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - *prepare-packages
+
       - name: 同步 Scoop Bucket（solen-app/scoop-bucket）
+        if: steps.packages.outputs.ready == 'true'
         run: |
-          if [ -z "$SYNC_TOKEN" ]; then
-            echo "::notice::未配置 PACKAGE_SYNC_TOKEN，跳过同步 solen-app/scoop-bucket"
-            exit 0
-          fi
-          if ! GH_TOKEN="$SYNC_TOKEN" gh api repos/solen-app/scoop-bucket >/dev/null 2>&1; then
-            echo "::notice::仓库 solen-app/scoop-bucket 尚未创建，跳过 Scoop 同步"
-            exit 0
-          fi
-          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
-          python3 scripts/sync_packages.py render \
-            --version "$VERSION" \
-            --sums "$RUNNER_TEMP/SHA256SUMS" \
-            --out "$RUNNER_TEMP/packages"
           repo_dir="$RUNNER_TEMP/scoop-bucket"
           git clone "https://x-access-token:${SYNC_TOKEN}@github.com/solen-app/scoop-bucket.git" "$repo_dir"
           mkdir -p "$repo_dir/bucket"
@@ -287,48 +293,47 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.plan.outputs.version }}
       TAG: v${{ needs.plan.outputs.version }}
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      SYNC_TOKEN: ${{ secrets.WINGET_TOKEN }}
       WINGET_FORK: ${{ vars.WINGET_FORK }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - *prepare-packages
+
       - name: 提交 WinGet 清单 PR（microsoft/winget-pkgs）
+        if: steps.packages.outputs.ready == 'true'
         run: |
-          if [ -z "$WINGET_TOKEN" ] || [ -z "$WINGET_FORK" ]; then
-            echo "::notice::未配置 WINGET_TOKEN 或 vars.WINGET_FORK，跳过自动提交 WinGet PR"
+          if [ -z "$WINGET_FORK" ]; then
+            echo "::notice::未配置 vars.WINGET_FORK，跳过自动提交 WinGet PR"
             exit 0
           fi
-          gh release download "$TAG" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
-          python3 scripts/sync_packages.py render \
-            --version "$VERSION" \
-            --sums "$RUNNER_TEMP/SHA256SUMS" \
-            --out "$RUNNER_TEMP/packages"
-          branch="solen-${VERSION}"
+          branch="solen-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           title="New version: Solen.Solen version ${VERSION}"
-          existing=$(GH_TOKEN="$WINGET_TOKEN" gh pr list --repo microsoft/winget-pkgs --state open --search "in:title \"${title}\"" --json number --jq 'length')
+          existing=$(GH_TOKEN="$SYNC_TOKEN" gh pr list --repo microsoft/winget-pkgs --state open --search "in:title \"${title}\"" --json number --jq 'length')
           if [ "$existing" != "0" ]; then
             echo "microsoft/winget-pkgs 已有打开的 ${VERSION} PR，跳过重复提交"
             exit 0
           fi
-          GH_TOKEN="$WINGET_TOKEN" gh api -X POST "repos/${WINGET_FORK}/merge-upstream" -f branch=master >/dev/null || true
           repo_dir="$RUNNER_TEMP/winget-pkgs"
-          git clone --depth=1 --branch master "https://x-access-token:${WINGET_TOKEN}@github.com/${WINGET_FORK}.git" "$repo_dir"
+          git clone --depth=1 --branch master --filter=blob:none --sparse https://github.com/microsoft/winget-pkgs.git "$repo_dir"
           cd "$repo_dir"
-          git checkout -b "$branch"
+          git sparse-checkout set manifests/s/Solen/Solen
           dest="manifests/s/Solen/Solen/${VERSION}"
-          mkdir -p "$dest"
-          cp "$RUNNER_TEMP/packages/winget/${dest}/"* "$dest/"
-          git add "$dest"
-          if git diff --cached --quiet; then
-            echo "microsoft/winget-pkgs 主干已包含最新 ${VERSION} 清单，跳过提交"
+          if [ -d "$dest" ]; then
+            diff -ru "$RUNNER_TEMP/packages/winget/$dest" "$dest"
+            echo "microsoft/winget-pkgs 主干已包含 $VERSION 清单，跳过提交"
             exit 0
           fi
+          git checkout -b "$branch"
+          mkdir -p "$dest"
+          cp "$RUNNER_TEMP/packages/winget/$dest/"* "$dest/"
+          git add "$dest"
           git config user.name "solen-release-bot"
           git config user.email "bot@solenapp.org"
           git commit -m "$title"
-          git push -f origin "$branch"
+          git push "https://x-access-token:${SYNC_TOKEN}@github.com/${WINGET_FORK}.git" "$branch"
           fork_owner="${WINGET_FORK%%/*}"
-          GH_TOKEN="$WINGET_TOKEN" gh pr create \
+          GH_TOKEN="$SYNC_TOKEN" gh pr create \
             --repo microsoft/winget-pkgs \
             --base master \
             --head "${fork_owner}:${branch}" \

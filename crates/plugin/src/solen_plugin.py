@@ -1,9 +1,10 @@
-"""Solen 插件协议第 1 版的 Python 辅助模块、隔离启动引导与跨平台依赖锁定工具。
+"""Solen 插件协议第 1 / 2 版的 Python 辅助模块、隔离启动引导与跨平台依赖锁定工具。
 
 随桌面应用分发，供插件导入或命令行调用：
 - 把插件与第三方库写向 `sys.stdout` 的杂散输出重定向到 `sys.stderr`，确保标准输出仅含逐行纯 ASCII 的协议 JSON。
-- 处理开头的 `hello` 握手与自检，按 `op` 分发后续请求，将未捕获异常格式化为 `other` 错误回传。
-- 后台线程读取标准输入：请求执行期间若宿主退出（管道关闭），立即终止当前进程，不留下孤儿下载进程。
+- 处理开头的 `hello` 握手与自检，支持协议 1 无状态顺序模式与协议 2 全双工 `multiplex` 模式
+  （控制面即时响应 `cancel`/`control`/`shutdown`、工作线程池与异步协程分发、双层令牌桶 `ctx.throttle`）。
+- 监测标准输入 EOF：宿主意外退出时，无状态在途请求立即退出，`multiplex` 启动 2 秒看门狗并刷盘后退出。
 - `--boot <plugin_dir> <entry_rel> [<site_dir>]`：在 `python -I -X utf8` 下配置受控的 `sys.path` 并启动插件。
 - `lock <plugin_dir> [...]`：按清单 `requires` 与 `channels` 为各发布平台解析并生成 wheel 锁定文件。
 - `verify-lock <plugin_dir> [...]`：核对锁定文件的来源、PyPI SHA-256、全平台依赖闭合性及本机离线安装。
@@ -12,9 +13,15 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import collections
+import concurrent.futures
+import contextlib
 import email.parser
+import functools
 import hashlib
 import importlib
+import inspect
 import io
 import itertools
 import json
@@ -26,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -36,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Awaitable, Callable, Iterable, Iterator
 
     from pip._vendor.packaging.requirements import Requirement
     from pip._vendor.packaging.tags import Tag
@@ -46,10 +54,20 @@ if TYPE_CHECKING:
     from pip._vendor.resolvelib.resolvers import RequirementInformation
 
     JsonObject = dict[str, object]
-    Handler = Callable[["Context", Mapping[str, object]], Mapping[str, object]]
+    SyncHandler = Callable[["Context", Mapping[str, object]], Mapping[str, object]]
+    AsyncHandler = Callable[["Context", Mapping[str, object]], Awaitable[Mapping[str, object]]]
+    Handler = SyncHandler | AsyncHandler
     HelloHook = Callable[["Context"], str | None]
+    ControlHook = Callable[["ControlUpdate"], None]
+    ShutdownHook = Callable[[], None]
 
 TRACEBACK_TAIL = 2000
+PROTOCOL_V1 = 1
+PROTOCOL_V2 = 2
+MULTIPLEX_WORKERS = 16
+EOF_WATCHDOG_SECONDS = 2.0
+THROTTLE_MAX_SLEEP_SECONDS = 0.05
+MIN_BUCKET_BURST_BYTES = 4096
 
 
 def clean_str(value: str) -> str:
@@ -69,22 +87,61 @@ def as_list(value: object) -> Sequence[object]:
     return ()
 
 
+def _opt_int(value: object) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
 class PluginError(Exception):
     """插件主动报出的协议归类错误。"""
 
-    def __init__(self, kind: str, message: str, *, reason: str | None = None) -> None:
-        """构造种类为 `kind`、说明为 `message` 的协议错误；`cookies` 错误可附带 `reason`。"""
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        reason: str | None = None,
+        account_id: str | None = None,
+    ) -> None:
+        """构造种类为 `kind`、说明为 `message` 的协议错误；可附带 `reason` 或 `account_id`。"""
         super().__init__(message)
         self.kind = kind
         self.detail = clean_str(message)
         self.reason = reason
+        self.account_id = account_id
 
     def to_wire(self) -> JsonObject:
         """转为协议的 `error` 字段对象。"""
         payload: JsonObject = {"kind": self.kind, "message": self.detail}
         if self.reason is not None:
             payload["reason"] = self.reason
+        if self.account_id is not None:
+            payload["account_id"] = self.account_id
         return payload
+
+
+class AccountRequiredError(PluginError):
+    """协议第 2 版原生账号鉴权缺失、失效或无权访问错误。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "missing",
+        account_id: str | None = None,
+    ) -> None:
+        """以 `reason`（`missing` / `expired` / `forbidden`）与可选 `account_id` 构造 `account_required` 错误。"""
+        super().__init__("account_required", message, reason=reason, account_id=account_id)
+
+
+class CancelledError(PluginError):
+    """在途请求收到宿主协作取消（`op: "cancel"` 或 `shutdown`）时抛出的错误。"""
+
+    def __init__(self, message: str = "已取消") -> None:
+        """构造 `kind = "cancelled"` 的取消错误。"""
+        super().__init__("cancelled", message)
 
 
 def fail(
@@ -92,13 +149,299 @@ def fail(
     message: str,
     *,
     reason: str | None = None,
+    account_id: str | None = None,
     cause: BaseException | None = None,
 ) -> NoReturn:
     """抛出种类为 `kind` 的 [`PluginError`]。"""
-    err = PluginError(kind, message, reason=reason)
+    err = PluginError(kind, message, reason=reason, account_id=account_id)
     if cause is not None:
         raise err from cause
     raise err
+
+
+@dataclass(frozen=True)
+class ControlUpdate:
+    """运行期宿主通过 `op: "control"` 推送的动态代理与限速快照。"""
+
+    proxy: str
+    speed_limit: int | None
+    downloads: Mapping[int, int | None]
+
+
+class _CancelToken:
+    """单条在途请求的协作取消令牌与同步取消回调表。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._callbacks: list[Callable[[], None]] = []
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def register(self, callback: Callable[[], None]) -> None:
+        call_now = False
+        with self._lock:
+            if self._event.is_set():
+                call_now = True
+            else:
+                self._callbacks.append(callback)
+        if call_now:
+            callback()
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._event.set()
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            with contextlib.suppress(Exception):
+                callback()
+
+
+class _TokenBucket:
+    """单层平滑令牌桶（支持运行期动态修改速率）。"""
+
+    def __init__(self, rate: int | None, now: float) -> None:
+        self.rate: int | None = rate
+        self.tokens: float = float(rate) if rate is not None else 0.0
+        self.updated_at: float = now
+
+    def set_rate(self, rate: int | None, now: float) -> None:
+        self.refill(now)
+        self.rate = rate
+        if rate is not None:
+            burst = float(max(rate, MIN_BUCKET_BURST_BYTES))
+            self.tokens = min(self.tokens, burst)
+
+    def refill(self, now: float) -> None:
+        if self.rate is None:
+            self.updated_at = now
+            return
+        elapsed = max(0.0, now - self.updated_at)
+        self.updated_at = now
+        burst = float(max(self.rate, MIN_BUCKET_BURST_BYTES))
+        self.tokens = min(burst, self.tokens + elapsed * float(self.rate))
+
+    def max_chunk(self, requested: int) -> int:
+        if self.rate is None:
+            return requested
+        return min(requested, max(self.rate, MIN_BUCKET_BURST_BYTES))
+
+    def deficit_seconds(self, amount: int) -> float:
+        if self.rate is None:
+            return 0.0
+        if self.tokens >= float(amount):
+            return 0.0
+        missing = float(amount) - self.tokens
+        return missing / float(self.rate)
+
+    def consume(self, amount: int) -> None:
+        if self.rate is not None:
+            self.tokens -= float(amount)
+
+
+class _RateController:
+    """进程级 + 单请求级双层动态令牌桶与代理状态控制器。"""
+
+    def __init__(self, initial_proxy: str = "", initial_speed_limit: int | None = None) -> None:
+        self._cond = threading.Condition()
+        now = time.monotonic()
+        self._proxy = initial_proxy
+        self._process_bucket = _TokenBucket(initial_speed_limit, now)
+        self._request_buckets: dict[int, _TokenBucket] = {}
+        self._shutting_down = False
+
+    @property
+    def proxy(self) -> str:
+        with self._cond:
+            return self._proxy
+
+    @property
+    def process_speed_limit(self) -> int | None:
+        with self._cond:
+            return self._process_bucket.rate
+
+    def request_speed_limit(self, req_id: int) -> int | None:
+        with self._cond:
+            req_bucket = self._request_buckets.get(req_id)
+            req_rate = req_bucket.rate if req_bucket is not None else None
+            proc_rate = self._process_bucket.rate
+            if req_rate is not None and proc_rate is not None:
+                return min(req_rate, proc_rate)
+            return req_rate if req_rate is not None else proc_rate
+
+    def bind_request(self, req_id: int, limit: int | None) -> None:
+        with self._cond:
+            self._request_buckets[req_id] = _TokenBucket(limit, time.monotonic())
+
+    def unbind_request(self, req_id: int) -> None:
+        with self._cond:
+            self._request_buckets.pop(req_id, None)
+
+    def notify_wake(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def mark_shutdown(self) -> None:
+        with self._cond:
+            self._shutting_down = True
+            self._cond.notify_all()
+
+    def apply_control(self, req: Mapping[str, object]) -> ControlUpdate:
+        with self._cond:
+            now = time.monotonic()
+            if "proxy" in req and isinstance(req.get("proxy"), str):
+                self._proxy = str(req["proxy"])
+            if "speed_limit" in req:
+                self._process_bucket.set_rate(_opt_int(req.get("speed_limit")), now)
+            raw_downloads = as_mapping(req.get("downloads"))
+            applied_downloads: dict[int, int | None] = {}
+            if raw_downloads is not None:
+                for raw_id, raw_lim in raw_downloads.items():
+                    try:
+                        did = int(raw_id)
+                    except ValueError:
+                        continue
+                    lim = _opt_int(raw_lim)
+                    applied_downloads[did] = lim
+                    bucket = self._request_buckets.get(did)
+                    if bucket is not None:
+                        bucket.set_rate(lim, now)
+                    else:
+                        self._request_buckets[did] = _TokenBucket(lim, now)
+            snapshot = ControlUpdate(
+                proxy=self._proxy,
+                speed_limit=self._process_bucket.rate,
+                downloads=applied_downloads,
+            )
+            self._cond.notify_all()
+            return snapshot
+
+    def throttle(self, req_id: int, num_bytes: int, token: _CancelToken | None) -> None:
+        if num_bytes <= 0:
+            if token is not None and token.is_cancelled:
+                raise CancelledError
+            return
+        remaining = num_bytes
+        with self._cond:
+            while remaining > 0:
+                if self._shutting_down or (token is not None and token.is_cancelled):
+                    raise CancelledError
+                now = time.monotonic()
+                self._process_bucket.refill(now)
+                req_bucket = self._request_buckets.get(req_id)
+                if req_bucket is not None:
+                    req_bucket.refill(now)
+                chunk = self._process_bucket.max_chunk(remaining)
+                if req_bucket is not None:
+                    chunk = min(chunk, req_bucket.max_chunk(remaining))
+                wait_sec = self._process_bucket.deficit_seconds(chunk)
+                if req_bucket is not None:
+                    wait_sec = max(wait_sec, req_bucket.deficit_seconds(chunk))
+                if wait_sec <= 0.0:
+                    self._process_bucket.consume(chunk)
+                    if req_bucket is not None:
+                        req_bucket.consume(chunk)
+                    remaining -= chunk
+                else:
+                    self._cond.wait(timeout=min(wait_sec, THROTTLE_MAX_SLEEP_SECONDS))
+
+
+class _ReplyChannel:
+    """带全局写锁与按 `req_id` 终态封口的协议输出管道。"""
+
+    def __init__(self, replies: TextIO) -> None:
+        self._replies = replies
+        self._lock = threading.Lock()
+        self._closed_ids: set[int] = set()
+        self._closed_all = False
+
+    def write_intermediate(self, req_id: int, payload: Mapping[str, object]) -> None:
+        line = json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n"
+        with self._lock:
+            if self._closed_all or req_id in self._closed_ids:
+                return
+            self._replies.write(line)
+            self._replies.flush()
+
+    def write_terminal(self, req_id: int, payload: Mapping[str, object]) -> bool:
+        line = json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n"
+        with self._lock:
+            if self._closed_all or req_id in self._closed_ids:
+                return False
+            self._closed_ids.add(req_id)
+            self._replies.write(line)
+            self._replies.flush()
+            return True
+
+    def write_untracked(self, payload: Mapping[str, object]) -> None:
+        line = json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n"
+        with self._lock:
+            if self._closed_all:
+                return
+            self._replies.write(line)
+            self._replies.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed_all = True
+
+
+class _AsyncLoopRunner:
+    """按需启动的后台 `asyncio` 事件循环线程，供 `async def` 插件处理函数桥接调用。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+
+    def run_coroutine(self, coro: Awaitable[Mapping[str, object]], ctx: Context) -> Mapping[str, object]:
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(_await_mapping(coro), loop)
+
+        def _cancel_future() -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(future.cancel)
+
+        ctx.on_cancel(_cancel_future)
+        return future.result()
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None:
+                return self._loop
+            ready = threading.Event()
+            created: list[asyncio.AbstractEventLoop] = []
+
+            def run_loop() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                created.append(loop)
+                ready.set()
+                loop.run_forever()
+                loop.close()
+
+            thread = threading.Thread(target=run_loop, daemon=True)
+            thread.start()
+            ready.wait()
+            self._loop = created[0]
+            self._thread = thread
+            return self._loop
+
+    def close(self) -> None:
+        with self._lock:
+            loop = self._loop
+            self._loop = None
+        if loop is not None:
+            loop.call_soon_threadsafe(loop.stop)
+
+
+async def _await_mapping(coro: Awaitable[Mapping[str, object]]) -> Mapping[str, object]:
+    return await coro
 
 
 @dataclass(frozen=True)
@@ -111,6 +454,47 @@ class Context:
     cache_dir: str
     settings: Mapping[str, object]
     _writer: Callable[[Mapping[str, object]], None]
+    account_id: str | None = None
+    session_role: str = "worker"
+    _initial_proxy: str = ""
+    _cancel_token: _CancelToken | None = None
+    _rate_controller: _RateController | None = None
+
+    @property
+    def proxy(self) -> str:
+        """当前生效的代理地址（`""` 为直连；`multiplex` 模式下随宿主 `control` 动态刷新）。"""
+        if self._rate_controller is not None:
+            return self._rate_controller.proxy
+        return self._initial_proxy
+
+    @property
+    def speed_limit(self) -> int | None:
+        """当前请求生效的字节每秒速率上限（`None` 表示不限速）。"""
+        if self._rate_controller is not None:
+            return self._rate_controller.request_speed_limit(self.req_id)
+        return None
+
+    @property
+    def is_cancelled(self) -> bool:
+        """当前请求是否已被宿主协作取消。"""
+        return self._cancel_token.is_cancelled if self._cancel_token is not None else False
+
+    def check_cancelled(self) -> None:
+        """若当前请求已取消则立即抛出 [`CancelledError`]。"""
+        if self.is_cancelled:
+            raise CancelledError
+
+    def on_cancel(self, callback: Callable[[], None]) -> None:
+        """注册请求被取消时的同步通知回调；若已处于取消态则立即调用。"""
+        if self._cancel_token is not None:
+            self._cancel_token.register(callback)
+
+    def throttle(self, num_bytes: int) -> None:
+        """按宿主分配的进程级与单请求级双层令牌桶对传输字节数 `num_bytes` 执行平滑限速等待。"""
+        if self._rate_controller is not None:
+            self._rate_controller.throttle(self.req_id, num_bytes, self._cancel_token)
+        else:
+            self.check_cancelled()
 
     def stage(self, name: str) -> None:
         """向宿主发送阶段通知 `{"id": n, "stage": name}`。"""
@@ -126,15 +510,32 @@ class _SessionState:
     """已握手进程的运行时环境。"""
 
     greeted: bool = False
+    protocol: int = PROTOCOL_V1
+    session_mode: str = "stateless"
+    session_role: str = "worker"
+    hello_account_id: str | None = None
     runtimes: dict[str, str] | None = None
     data_dir: str = ""
     cache_dir: str = ""
     settings: dict[str, object] | None = None
+    rate_controller: _RateController = field(default_factory=_RateController)
 
-    def context(self, req_id: int, writer: Callable[[Mapping[str, object]], None]) -> Context:
+    def context(
+        self,
+        req_id: int,
+        writer: Callable[[Mapping[str, object]], None],
+        *,
+        req: Mapping[str, object] | None = None,
+        cancel_token: _CancelToken | None = None,
+    ) -> Context:
         """构造单次请求的 `Context`。"""
         cwd = str(Path.cwd())
         data = self.data_dir or cwd
+        raw_acc = req.get("account_id") if req is not None and "account_id" in req else self.hello_account_id
+        account_id = str(raw_acc) if isinstance(raw_acc, str) and raw_acc else None
+        raw_proxy = req.get("proxy") if req is not None else None
+        req_proxy = str(raw_proxy) if isinstance(raw_proxy, str) else self.rate_controller.proxy
+        rate_ctrl = self.rate_controller if self.session_mode == "multiplex" else None
         return Context(
             req_id=req_id,
             runtimes=self.runtimes or {},
@@ -142,6 +543,11 @@ class _SessionState:
             cache_dir=self.cache_dir or data,
             settings=self.settings or {},
             _writer=writer,
+            account_id=account_id,
+            session_role=self.session_role,
+            _initial_proxy=req_proxy,
+            _cancel_token=cancel_token,
+            _rate_controller=rate_ctrl,
         )
 
 
@@ -153,23 +559,28 @@ def _extract_id(req: Mapping[str, object]) -> int:
 
 
 class _AbortGuard:
-    """在锁内同步跟踪标准输入 EOF 与请求执行态，防止宿主异常退出时留下孤儿下载进程。"""
+    """无状态模式下在锁内同步跟踪标准输入 EOF 与请求执行态，防止宿主异常退出时留下孤儿下载进程。"""
 
     def __init__(self, *, exit_on_abort: bool) -> None:
         self._lock = threading.Lock()
         self._busy = False
         self._eof = False
+        self._shutting_down = False
         self._exit_on_abort = exit_on_abort
 
     def mark_eof(self) -> None:
         with self._lock:
             self._eof = True
-            if self._exit_on_abort and self._busy:
+            if self._exit_on_abort and self._busy and not self._shutting_down:
                 os._exit(1)
+
+    def enter_shutdown(self) -> None:
+        with self._lock:
+            self._shutting_down = True
 
     def begin_request(self) -> bool:
         with self._lock:
-            if self._exit_on_abort and self._eof:
+            if self._exit_on_abort and self._eof and not self._shutting_down:
                 return False
             self._busy = True
             return True
@@ -179,9 +590,20 @@ class _AbortGuard:
             self._busy = False
 
 
+def _line_is_shutdown_frame(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped.startswith("{") or "shutdown" not in stripped:
+        return False
+    try:
+        raw: object = json.loads(stripped)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(raw, dict) and str(cast("dict[str, object]", raw).get("op") or "") == "shutdown"
+
+
 def _start_stdin_reader(
     requests: TextIO,
-    guard: _AbortGuard,
+    guard: _AbortGuard | None,
 ) -> queue.Queue[str | None]:
     inbox: queue.Queue[str | None] = queue.Queue()
 
@@ -189,16 +611,19 @@ def _start_stdin_reader(
         while True:
             line = requests.readline()
             if line == "":
-                guard.mark_eof()
+                if guard is not None:
+                    guard.mark_eof()
                 inbox.put(None)
                 return
+            if guard is not None and _line_is_shutdown_frame(line):
+                guard.enter_shutdown()
             inbox.put(line)
 
     threading.Thread(target=read_stdin, daemon=True).start()
     return inbox
 
 
-def _parse_hello_env(req: Mapping[str, object]) -> _SessionState:
+def _parse_hello_env(req: Mapping[str, object], default_mode: str) -> _SessionState:
     raw_runtimes = req.get("runtimes")
     runtimes = (
         {str(k): str(v) for k, v in cast("dict[object, object]", raw_runtimes).items() if isinstance(v, str)}
@@ -213,129 +638,451 @@ def _parse_hello_env(req: Mapping[str, object]) -> _SessionState:
         if isinstance(raw_settings, dict)
         else {}
     )
+    raw_proto = req.get("protocol")
+    protocol = int(raw_proto) if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else PROTOCOL_V1
+    session_map = as_mapping(req.get("session"))
+    mode = str(session_map.get("mode") or default_mode) if session_map is not None else default_mode
+    role = str(session_map.get("role") or "worker") if session_map is not None else "worker"
+    raw_acc = session_map.get("account_id") if session_map is not None else None
+    hello_acc = str(raw_acc) if isinstance(raw_acc, str) and raw_acc else None
+    init_proxy = str(req.get("proxy") or "") if isinstance(req.get("proxy"), str) else ""
+    init_limit = _opt_int(req.get("speed_limit"))
     return _SessionState(
         greeted=True,
+        protocol=protocol,
+        session_mode=mode,
+        session_role=role,
+        hello_account_id=hello_acc,
         runtimes=runtimes,
         data_dir=data_dir,
         cache_dir=cache_dir,
         settings=settings,
+        rate_controller=_RateController(init_proxy, init_limit),
     )
 
 
-class Plugin:
-    """协议第 1 版插件服务：注册 `hello` 自检与各 `op` 处理函数并运行 `serve` 循环。"""
+class _DaemonWorkerPool:
+    """有界守护工作线程池：收到 `op: "shutdown"` 刷盘后无需 `join` 阻塞在底层 I/O 的已取消线程即可退出 0。"""
 
-    def __init__(self, plugin_id: str, version: str) -> None:
-        """以清单中的插件编号 `plugin_id` 与版本 `version` 初始化。"""
+    def __init__(self, max_workers: int) -> None:
+        self._max_workers = max(1, max_workers)
+        self._tasks: collections.deque[Callable[[], None]] = collections.deque()
+        self._cond = threading.Condition(threading.Lock())
+        self._spawned = 0
+        self._busy = 0
+        self._closed = False
+
+    def submit(self, task: Callable[[], None]) -> None:
+        should_spawn = False
+        with self._cond:
+            if self._closed:
+                return
+            self._tasks.append(task)
+            available = self._spawned - self._busy
+            if len(self._tasks) > available and self._spawned < self._max_workers:
+                self._spawned += 1
+                should_spawn = True
+            else:
+                self._cond.notify()
+        if should_spawn:
+            try:
+                threading.Thread(target=self._worker_loop, daemon=True).start()
+            except BaseException:
+                with self._cond:
+                    self._spawned = max(0, self._spawned - 1)
+                    self._cond.notify()
+                raise
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._tasks and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                item = self._tasks.popleft()
+                self._busy += 1
+            try:
+                with contextlib.suppress(Exception):
+                    item()
+            finally:
+                with self._cond:
+                    self._busy = max(0, self._busy - 1)
+
+    def shutdown(self) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._tasks.clear()
+            self._cond.notify_all()
+
+
+@dataclass
+class _MultiplexRuntime:
+    """`multiplex` 常驻循环的控制面共享状态。"""
+
+    state: _SessionState
+    channel: _ReplyChannel
+    tokens_lock: threading.Lock
+    active_tokens: dict[int, _CancelToken]
+    cancel_all_active: Callable[[], None]
+    submit_worker: Callable[[int, str, dict[str, object], _CancelToken], object]
+
+
+class Plugin:
+    """协议第 1 / 2 版插件服务：注册握手、控制/退出钩子及业务 `op` 处理函数并运行 `serve` 循环。"""
+
+    def __init__(
+        self,
+        plugin_id: str,
+        version: str,
+        *,
+        protocol: int = PROTOCOL_V1,
+        ui_version: int | None = None,
+        session_mode: str = "stateless",
+    ) -> None:
+        """以清单中的插件编号、版本及协议配置初始化。"""
         self.plugin_id = plugin_id
         self.version = version
+        self.protocol = protocol
+        self.ui_version = ui_version
+        self.session_mode = session_mode
         self._hello_hook: HelloHook | None = None
+        self._control_hook: ControlHook | None = None
+        self._shutdown_hook: ShutdownHook | None = None
         self._handlers: dict[str, Handler] = {}
 
     @classmethod
     def from_manifest(cls, manifest_path: Path | str) -> Plugin:
-        """从插件目录的 `plugin.json` 读取 `id` 与 `version` 初始化，适配 `follow` 打包时自动拼接的上架版本号。"""
-        data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-        return cls(str(data["id"]), str(data["version"]))
+        """从插件目录的 `plugin.json` 解析 `id`、`version`、`protocol`、`ui.version` 与 `session.mode` 初始化。"""
+        data = as_mapping(json.loads(Path(manifest_path).read_text(encoding="utf-8"))) or {}
+        raw_proto = data.get("protocol", PROTOCOL_V1)
+        protocol = int(raw_proto) if isinstance(raw_proto, int) and not isinstance(raw_proto, bool) else PROTOCOL_V1
+        ui_map = as_mapping(data.get("ui"))
+        raw_ui_ver = ui_map.get("version") if ui_map is not None else None
+        ui_version = int(raw_ui_ver) if isinstance(raw_ui_ver, int) and not isinstance(raw_ui_ver, bool) else None
+        session_map = as_mapping(data.get("session"))
+        session_mode = str(session_map.get("mode") or "stateless") if session_map is not None else "stateless"
+        return cls(
+            str(data["id"]),
+            str(data["version"]),
+            protocol=protocol,
+            ui_version=ui_version,
+            session_mode=session_mode,
+        )
 
     def on_hello(self, hook: HelloHook) -> HelloHook:
         """注册 `hello` 自检函数；返回的字符串会作为 `package_version` 附在握手响应中。"""
         self._hello_hook = hook
         return hook
 
-    def register(self, op: str, handler: Handler) -> Handler:
-        """为操作 `op` 注册处理函数。"""
+    def on_control(self, hook: ControlHook) -> ControlHook:
+        """注册 `op: "control"` 动态代理与限速更新钩子。"""
+        self._control_hook = hook
+        return hook
+
+    def on_shutdown(self, hook: ShutdownHook) -> ShutdownHook:
+        """注册 `op: "shutdown"` 或异常断连时的数据库刷盘清理钩子。"""
+        self._shutdown_hook = hook
+        return hook
+
+    def register[H: Handler](self, op: str, handler: H) -> H:
+        """为操作 `op` 注册同步或 `async def` 处理函数。"""
         self._handlers[op] = handler
         return handler
 
-    def on(self, op: str) -> Callable[[Handler], Handler]:
+    def on(self, op: str) -> Callable[[Handler], Any]:
         """装饰器：为操作 `op` 注册处理函数。"""
 
-        def decorator(handler: Handler) -> Handler:
+        def decorator[H: Handler](handler: H) -> H:
             return self.register(op, handler)
 
         return decorator
 
+    def op(self, op_name: str) -> Callable[[Handler], Any]:
+        """装饰器别名：与 [`Plugin.on`] 等价。"""
+        return self.on(op_name)
+
     def serve_streams(self, requests: TextIO, replies: TextIO, *, exit_on_abort: bool = True) -> None:
-        """从 `requests` 逐行读取请求并将响应写往 `replies`，直到输入结束。"""
-        guard = _AbortGuard(exit_on_abort=exit_on_abort)
+        """从 `requests` 逐行读取请求并将响应写往 `replies`，直到优雅退出或输入结束。"""
+        is_multiplex = self.protocol >= PROTOCOL_V2 and self.session_mode == "multiplex"
+        guard = None if is_multiplex else _AbortGuard(exit_on_abort=exit_on_abort)
         inbox = _start_stdin_reader(requests, guard)
-        state = _SessionState()
+        channel = _ReplyChannel(replies)
+        async_runner = _AsyncLoopRunner()
 
-        def write(payload: Mapping[str, object]) -> None:
-            replies.write(json.dumps(payload, ensure_ascii=True, allow_nan=False) + "\n")
-            replies.flush()
+        try:
+            state = self._await_hello(inbox, guard, channel)
+            if state is None:
+                return
+            if state.protocol >= PROTOCOL_V2 and state.session_mode == "multiplex":
+                self._serve_multiplex(inbox, state, channel, async_runner, exit_on_abort=exit_on_abort)
+            else:
+                self._serve_stateless(inbox, guard, state, channel, async_runner)
+        finally:
+            async_runner.close()
 
+    def _await_hello(
+        self,
+        inbox: queue.Queue[str | None],
+        guard: _AbortGuard | None,
+        channel: _ReplyChannel,
+    ) -> _SessionState | None:
+        while True:
+            line = inbox.get()
+            if line is None:
+                return None
+            if not line.strip():
+                continue
+            if guard is not None and not guard.begin_request():
+                return None
+            try:
+                raw: object = json.loads(line)
+                if not isinstance(raw, dict):
+                    channel.write_untracked({"id": 0, "error": {"kind": "other", "message": "请求须为 JSON 对象"}})
+                    return None
+                req = cast("dict[str, object]", raw)
+                req_id = _extract_id(req)
+                return self._handle_hello(req_id, req, channel)
+            finally:
+                if guard is not None:
+                    guard.end_request()
+
+    def _serve_stateless(
+        self,
+        inbox: queue.Queue[str | None],
+        guard: _AbortGuard | None,
+        state: _SessionState,
+        channel: _ReplyChannel,
+        async_runner: _AsyncLoopRunner,
+    ) -> None:
         while True:
             line = inbox.get()
             if line is None:
                 return
             if not line.strip():
                 continue
-            if not guard.begin_request():
+            try:
+                peek_raw: object = json.loads(line)
+            except json.JSONDecodeError:
+                peek_raw = None
+            is_v2_shutdown = (
+                state.protocol >= PROTOCOL_V2
+                and isinstance(peek_raw, dict)
+                and str(cast("dict[str, object]", peek_raw).get("op") or "") == "shutdown"
+            )
+            if is_v2_shutdown:
+                if guard is not None:
+                    guard.enter_shutdown()
+                req = cast("dict[str, object]", peek_raw)
+                req_id = _extract_id(req)
+                self._invoke_shutdown_hook()
+                channel.write_terminal(req_id, {"id": req_id, "ok": {}})
+                channel.close()
+                return
+            if guard is not None and not guard.begin_request():
                 return
             try:
-                if not self._process_line(line, state, write):
-                    return
+                raw: object = json.loads(line)
+                if not isinstance(raw, dict):
+                    channel.write_untracked({"id": 0, "error": {"kind": "other", "message": "请求须为 JSON 对象"}})
+                    continue
+                req = cast("dict[str, object]", raw)
+                req_id = _extract_id(req)
+                op_name = str(req.get("op") or "")
+                ctx = state.context(req_id, functools.partial(channel.write_intermediate, req_id), req=req)
+                self._execute_handler(ctx, op_name, req, channel, async_runner)
             finally:
-                guard.end_request()
+                if guard is not None:
+                    guard.end_request()
 
-    def _process_line(
+    def _serve_multiplex(
         self,
-        line: str,
+        inbox: queue.Queue[str | None],
         state: _SessionState,
-        write: Callable[[Mapping[str, object]], None],
-    ) -> bool:
+        channel: _ReplyChannel,
+        async_runner: _AsyncLoopRunner,
+        *,
+        exit_on_abort: bool,
+    ) -> None:
+        tokens_lock = threading.Lock()
+        active_tokens: dict[int, _CancelToken] = {}
+        pool = _DaemonWorkerPool(max_workers=MULTIPLEX_WORKERS)
+
+        def cancel_all_active() -> None:
+            with tokens_lock:
+                tokens = list(active_tokens.values())
+            for tok in tokens:
+                tok.cancel()
+            state.rate_controller.mark_shutdown()
+
+        def run_worker(req_id: int, op_name: str, req: dict[str, object], token: _CancelToken) -> None:
+            if op_name == "download":
+                state.rate_controller.bind_request(req_id, _opt_int(req.get("speed_limit")))
+            try:
+                ctx = state.context(
+                    req_id,
+                    functools.partial(channel.write_intermediate, req_id),
+                    req=req,
+                    cancel_token=token,
+                )
+                self._execute_handler(ctx, op_name, req, channel, async_runner)
+            finally:
+                if op_name == "download":
+                    state.rate_controller.unbind_request(req_id)
+                with tokens_lock:
+                    active_tokens.pop(req_id, None)
+
+        runtime = _MultiplexRuntime(
+            state=state,
+            channel=channel,
+            tokens_lock=tokens_lock,
+            active_tokens=active_tokens,
+            cancel_all_active=cancel_all_active,
+            submit_worker=lambda rid, op_n, r, tok: pool.submit(functools.partial(run_worker, rid, op_n, r, tok)),
+        )
+
+        try:
+            while True:
+                line = inbox.get()
+                if line is None:
+                    self._handle_multiplex_eof(cancel_all_active, channel, exit_on_abort=exit_on_abort)
+                    return
+                if not line.strip():
+                    continue
+                if not self._dispatch_multiplex_line(line, runtime):
+                    return
+        finally:
+            pool.shutdown()
+
+    def _handle_multiplex_eof(
+        self,
+        cancel_all_active: Callable[[], None],
+        channel: _ReplyChannel,
+        *,
+        exit_on_abort: bool,
+    ) -> None:
+        watchdog: threading.Timer | None = None
+        if exit_on_abort:
+            watchdog = threading.Timer(EOF_WATCHDOG_SECONDS, os._exit, args=(1,))
+            watchdog.daemon = True
+            watchdog.start()
+        cancel_all_active()
+        self._invoke_shutdown_hook()
+        channel.close()
+        if watchdog is not None:
+            watchdog.cancel()
+        if exit_on_abort:
+            os._exit(1)
+
+    def _dispatch_multiplex_line(self, line: str, runtime: _MultiplexRuntime) -> bool:
         raw: object = json.loads(line)
         if not isinstance(raw, dict):
-            write({"id": 0, "error": {"kind": "other", "message": "请求须为 JSON 对象"}})
+            runtime.channel.write_untracked({"id": 0, "error": {"kind": "other", "message": "请求须为 JSON 对象"}})
             return True
         req = cast("dict[str, object]", raw)
         req_id = _extract_id(req)
-        if not state.greeted:
-            next_state = self._handle_hello(req_id, req, write)
-            if next_state is None:
-                return False
-            state.greeted = True
-            state.runtimes = next_state.runtimes
-            state.data_dir = next_state.data_dir
-            state.cache_dir = next_state.cache_dir
-            state.settings = next_state.settings
+        op_name = str(req.get("op") or "")
+
+        if op_name == "cancel":
+            target_id = _extract_id({"id": req.get("target_id", 0)})
+            with runtime.tokens_lock:
+                target_tok = runtime.active_tokens.get(target_id)
+            if target_tok is not None:
+                target_tok.cancel()
+                runtime.state.rate_controller.notify_wake()
+            runtime.channel.write_terminal(req_id, {"id": req_id, "ok": {"cancelled": True}})
             return True
-        self._dispatch(state.context(req_id, write), str(req.get("op") or ""), req, write)
+
+        if op_name == "control":
+            self._handle_control_frame(req_id, req, runtime.state, runtime.channel)
+            return True
+
+        if op_name == "shutdown":
+            runtime.cancel_all_active()
+            self._invoke_shutdown_hook()
+            runtime.channel.write_terminal(req_id, {"id": req_id, "ok": {}})
+            runtime.channel.close()
+            return False
+
+        token = _CancelToken()
+        with runtime.tokens_lock:
+            runtime.active_tokens[req_id] = token
+        runtime.submit_worker(req_id, op_name, req, token)
         return True
+
+    def _handle_control_frame(
+        self,
+        req_id: int,
+        req: Mapping[str, object],
+        state: _SessionState,
+        channel: _ReplyChannel,
+    ) -> None:
+        update = state.rate_controller.apply_control(req)
+        if self._control_hook is not None:
+            try:
+                self._control_hook(update)
+            except Exception as err:
+                channel.write_terminal(
+                    req_id,
+                    {"id": req_id, "error": {"kind": "other", "message": clean_str(str(err))}},
+                )
+                return
+        channel.write_terminal(req_id, {"id": req_id, "ok": {}})
+
+    def _invoke_shutdown_hook(self) -> None:
+        if self._shutdown_hook is not None:
+            with contextlib.suppress(Exception):
+                self._shutdown_hook()
 
     def _handle_hello(
         self,
         req_id: int,
         req: Mapping[str, object],
-        write: Callable[[Mapping[str, object]], None],
+        channel: _ReplyChannel,
     ) -> _SessionState | None:
         if req.get("op") != "hello":
-            write({"id": req_id, "error": {"kind": "other", "message": "首条消息须为 hello"}})
+            channel.write_terminal(req_id, {"id": req_id, "error": {"kind": "other", "message": "首条消息须为 hello"}})
             return None
-        if req.get("protocol") != 1:
-            write(
+        if req.get("protocol") != self.protocol:
+            channel.write_terminal(
+                req_id,
                 {
                     "id": req_id,
                     "error": {"kind": "other", "message": f"不支持的协议版本：{req.get('protocol')!r}"},
-                }
+                },
             )
             return None
-        parsed = _parse_hello_env(req)
-        ctx = parsed.context(req_id, write)
+        if self.protocol >= PROTOCOL_V2 and self.ui_version is not None:
+            host_ui_versions = [
+                int(v) for v in as_list(req.get("ui_versions")) if isinstance(v, int) and not isinstance(v, bool)
+            ]
+            if self.ui_version not in host_ui_versions:
+                channel.write_terminal(
+                    req_id,
+                    {
+                        "id": req_id,
+                        "error": {"kind": "other", "message": f"宿主不支持界面版本 {self.ui_version}"},
+                    },
+                )
+                return None
+
+        parsed = _parse_hello_env(req, self.session_mode)
+        ctx = parsed.context(req_id, lambda msg: channel.write_intermediate(req_id, msg))
         try:
             pkg_version = self._hello_hook(ctx) if self._hello_hook is not None else None
         except PluginError as failure:
-            write({"id": req_id, "error": failure.to_wire()})
+            channel.write_terminal(req_id, {"id": req_id, "error": failure.to_wire()})
             return None
         except Exception as error:
             stack = traceback.format_exc()[-TRACEBACK_TAIL:]
-            write(
+            channel.write_terminal(
+                req_id,
                 {
                     "id": req_id,
                     "error": {"kind": "other", "message": clean_str(f"{type(error).__name__}：{error}\n{stack}")},
-                }
+                },
             )
             return None
 
@@ -344,37 +1091,59 @@ class Plugin:
             "version": self.version,
             "ops": list(self._handlers.keys()),
         }
+        if self.protocol >= PROTOCOL_V2:
+            ack["protocol"] = self.protocol
+            ack["ui_version"] = self.ui_version
+            ack["session"] = parsed.session_mode
         if pkg_version is not None:
             ack["package_version"] = pkg_version
-        write({"id": req_id, "ok": ack})
+        channel.write_terminal(req_id, {"id": req_id, "ok": ack})
         return parsed
 
-    def _dispatch(
+    def _execute_handler(
         self,
         ctx: Context,
         op: str,
         req: Mapping[str, object],
-        write: Callable[[Mapping[str, object]], None],
+        channel: _ReplyChannel,
+        async_runner: _AsyncLoopRunner,
     ) -> None:
         handler = self._handlers.get(op)
         if handler is None:
-            write({"id": ctx.req_id, "error": {"kind": "unsupported", "message": f"未实现操作：{op}"}})
-            return
-        try:
-            result = handler(ctx, req)
-        except PluginError as failure:
-            write({"id": ctx.req_id, "error": failure.to_wire()})
-            return
-        except Exception as error:
-            stack = traceback.format_exc()[-TRACEBACK_TAIL:]
-            write(
-                {
-                    "id": ctx.req_id,
-                    "error": {"kind": "other", "message": clean_str(f"{type(error).__name__}：{error}\n{stack}")},
-                }
+            channel.write_terminal(
+                ctx.req_id,
+                {"id": ctx.req_id, "error": {"kind": "unsupported", "message": f"未实现操作：{op}"}},
             )
             return
-        write({"id": ctx.req_id, "ok": dict(result)})
+        try:
+            ctx.check_cancelled()
+            if inspect.iscoroutinefunction(handler):
+                result = async_runner.run_coroutine(handler(ctx, req), ctx)
+            else:
+                sync_handler = cast("SyncHandler", handler)
+                result = sync_handler(ctx, req)
+        except PluginError as failure:
+            channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": failure.to_wire()})
+            return
+        except (concurrent.futures.CancelledError, asyncio.CancelledError):
+            channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": CancelledError().to_wire()})
+            return
+        except Exception as error:
+            if ctx.is_cancelled:
+                channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": CancelledError().to_wire()})
+                return
+            # 8.5.6：login 异常绝不在错误消息或回溯中输出敏感请求参数值
+            if op == "login":
+                safe_msg = f"login 处理异常：{type(error).__name__}"
+            else:
+                stack = traceback.format_exc()[-TRACEBACK_TAIL:]
+                safe_msg = clean_str(f"{type(error).__name__}：{error}\n{stack}")
+            channel.write_terminal(
+                ctx.req_id,
+                {"id": ctx.req_id, "error": {"kind": "other", "message": safe_msg}},
+            )
+            return
+        channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "ok": dict(result)})
 
     def run(self, argv: list[str] | None = None) -> None:
         """命令行入口：只接收 `serve` 子命令，重定向 `sys.stdout` 到 `sys.stderr` 后进入循环。"""

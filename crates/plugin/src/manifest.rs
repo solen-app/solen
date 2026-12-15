@@ -7,8 +7,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
-/// 当前支持的插件协议版本。
+use crate::compat::{HostCompat, IncompatReason, MIN_CAPABILITY_SOLEN_VERSION, SolenVersion};
+
+/// 插件协议第 1 版（向后兼容旧版插件）。
 pub const PROTOCOL_VERSION: u32 = 1;
+/// 插件协议第 2 版（支持多路复用会话、原生界面与账号生命周期）。
+pub const PROTOCOL_V2: u32 = 2;
+/// 原生插件界面协议第 1 版。
+pub const UI_PROTOCOL_V1: u32 = 1;
+
+/// `ui.entries` 允许声明的最大浏览入口个数。
+const MAX_UI_ENTRIES: usize = 16;
+/// `ui.entries[].label` 允许的最大字节长度。
+const MAX_UI_ENTRY_LABEL_LEN: usize = 64;
 
 /// 插件编号的最大字节长度。
 const MAX_ID_LEN: usize = 64;
@@ -17,6 +28,63 @@ const MAX_ID_LEN: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct ManifestError(pub String);
+
+/// 从目录或 JSON 加载插件时的错误：区分与当前宿主不兼容和清单本身不合法。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadError {
+    /// 清单声明了当前宿主不满足的版本、协议、界面版本或运行时要求。
+    #[error("{0}")]
+    Incompatible(IncompatReason),
+    /// 清单语法、字段值、能力下限、入口文件或认领规则不合法。
+    #[error("{0}")]
+    Manifest(#[from] ManifestError),
+}
+
+/// 插件提供的显示文本。键与设置值、媒体标题、权限和诊断信息均不参与翻译。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+pub struct Translations(std::sync::Arc<BTreeMap<String, String>>);
+
+impl TryFrom<BTreeMap<String, String>> for Translations {
+    type Error = ManifestError;
+
+    fn try_from(entries: BTreeMap<String, String>) -> Result<Self, ManifestError> {
+        for (tag, text) in &entries {
+            if !matches!(tag.as_str(), "en" | "zh-Hans" | "zh-Hant") {
+                return Err(ManifestError(format!("不支持的语言标识 {tag}")));
+            }
+            if text.trim().is_empty() || text.chars().any(char::is_control) {
+                return Err(ManifestError(format!("{tag} 译文为空或含控制字符")));
+            }
+        }
+        Ok(Self(entries.into()))
+    }
+}
+
+impl Translations {
+    /// 索引解析专用：保留当前支持的语言键并校验其非空且不含控制字符，忽略未来版本新增的未知语言键。
+    pub(crate) fn from_map_lossy(entries: BTreeMap<String, String>) -> Result<Self, ManifestError> {
+        let mut filtered = BTreeMap::new();
+        for (tag, text) in entries {
+            if !matches!(tag.as_str(), "en" | "zh-Hans" | "zh-Hant") {
+                continue;
+            }
+            if text.trim().is_empty() || text.chars().any(char::is_control) {
+                return Err(ManifestError(format!("{tag} 译文为空或含控制字符")));
+            }
+            filtered.insert(tag, text);
+        }
+        Ok(Self(filtered.into()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, tag: &str) -> Option<&str> {
+        self.0.get(tag).map(String::as_str)
+    }
+}
 
 impl ManifestError {
     fn new(message: impl Into<String>) -> Self {
@@ -35,6 +103,10 @@ pub enum Op {
     Key,
     Segment,
     Search,
+    Login,
+    Browse,
+    Logout,
+    Cleanup,
 }
 
 impl Op {
@@ -48,8 +120,40 @@ impl Op {
             Op::Key => "key",
             Op::Segment => "segment",
             Op::Search => "search",
+            Op::Login => "login",
+            Op::Browse => "browse",
+            Op::Logout => "logout",
+            Op::Cleanup => "cleanup",
         }
     }
+
+    /// 从字符串解析宿主认识的业务操作名称。
+    pub fn parse_known(raw: &str) -> Option<Self> {
+        match raw {
+            "resolve" => Some(Op::Resolve),
+            "download" => Some(Op::Download),
+            "claim" => Some(Op::Claim),
+            "options" => Some(Op::Options),
+            "key" => Some(Op::Key),
+            "segment" => Some(Op::Segment),
+            "search" => Some(Op::Search),
+            "login" => Some(Op::Login),
+            "browse" => Some(Op::Browse),
+            "logout" => Some(Op::Logout),
+            "cleanup" => Some(Op::Cleanup),
+            _ => None,
+        }
+    }
+
+    /// 是否为仅在 `protocol >= 2` 中可用的操作。
+    pub fn requires_protocol_v2(self) -> bool {
+        matches!(self, Op::Login | Op::Browse | Op::Logout | Op::Cleanup)
+    }
+}
+
+/// 判断字符串是否为禁止写入业务 `ops` 的底层传输控制原语。
+pub(crate) fn is_transport_primitive(raw: &str) -> bool {
+    matches!(raw, "hello" | "cancel" | "control" | "shutdown")
 }
 
 impl fmt::Display for Op {
@@ -104,6 +208,15 @@ impl Permission {
             Permission::AnyHost => "any-host",
         }
     }
+
+    /// 从字符串解析宿主认识的权限名称。
+    pub fn parse_known(raw: &str) -> Option<Self> {
+        match raw {
+            "browser-cookies" => Some(Permission::BrowserCookies),
+            "any-host" => Some(Permission::AnyHost),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Permission {
@@ -155,6 +268,84 @@ impl fmt::Display for Isolation {
     }
 }
 
+/// 协议 2 会话模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    /// 池化单飞请求/响应进程（省略 `session` 时的默认模式）。
+    #[default]
+    Stateless,
+    /// 常驻单进程全双工按 `id` 多路复用。
+    Multiplex,
+}
+
+impl SessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionMode::Stateless => "stateless",
+            SessionMode::Multiplex => "multiplex",
+        }
+    }
+}
+
+/// `mode: "multiplex"` 下的隔离与驻留粒度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScope {
+    /// 按账号隔离（每个已登录账号独立目录与进程，登录在临时槽运行）。
+    Account,
+    /// 按插件单实例共享进程（多账号数据存在同一目录内，由请求顶层 `account_id` 区分）。
+    Plugin,
+}
+
+impl SessionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionScope::Account => "account",
+            SessionScope::Plugin => "plugin",
+        }
+    }
+}
+
+/// 清单中的 `session` 声明（仅 `protocol >= 2` 可用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSpec {
+    pub mode: SessionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SessionScope>,
+}
+
+/// `ui.entries[].op` 允许的操作种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiEntryOp {
+    Browse,
+}
+
+/// 插件详情页暴露的浏览入口定义。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiEntry {
+    pub key: String,
+    pub op: UiEntryOp,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub label_i18n: Translations,
+    /// 为 true 时该入口需要已登录的有效账号；宿主未登录时直接置灰并跳过匿名拉起。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_account: bool,
+}
+
+/// 清单中的 `ui` 声明（仅 `protocol >= 2` 可用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiSpec {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<UiEntry>,
+}
+
 /// 更新渠道的依赖解析规则。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,15 +361,126 @@ pub struct ChannelSpec {
 pub struct EnumOption {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub label_i18n: crate::Translations,
 }
 
 /// 插件声明的一项设置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SettingDef {
     pub key: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub title_i18n: crate::Translations,
     #[serde(flatten)]
     pub kind: SettingKind,
+}
+
+impl<'de> Deserialize<'de> for SettingDef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSettingDef {
+            key: String,
+            title: String,
+            #[serde(default)]
+            title_i18n: crate::Translations,
+            #[serde(rename = "type")]
+            kind_type: String,
+            default: Option<serde_json::Value>,
+            options: Option<Vec<EnumOption>>,
+        }
+
+        let raw = RawSettingDef::deserialize(deserializer)?;
+        let kind = match raw.kind_type.as_str() {
+            "string" => {
+                if raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "string 类型设置项不允许携带 options 字段",
+                    ));
+                }
+                let default = match raw.default {
+                    None => String::new(),
+                    Some(serde_json::Value::String(s)) => s,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "string 类型设置项的 default 须为字符串",
+                        ));
+                    }
+                };
+                SettingKind::String { default }
+            }
+            "secret" => {
+                if raw.default.is_some() || raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "secret 类型设置项不允许携带 default 或 options 字段",
+                    ));
+                }
+                SettingKind::Secret
+            }
+            "bool" => {
+                if raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "bool 类型设置项不允许携带 options 字段",
+                    ));
+                }
+                let default = match raw.default {
+                    None => false,
+                    Some(serde_json::Value::Bool(b)) => b,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "bool 类型设置项的 default 须为布尔值",
+                        ));
+                    }
+                };
+                SettingKind::Bool { default }
+            }
+            "enum" => {
+                let options = raw
+                    .options
+                    .ok_or_else(|| serde::de::Error::missing_field("options"))?;
+                let default = match raw.default {
+                    Some(serde_json::Value::String(s)) => s,
+                    None => return Err(serde::de::Error::missing_field("default")),
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "enum 类型设置项的 default 须为字符串",
+                        ));
+                    }
+                };
+                SettingKind::Enum { options, default }
+            }
+            "choice" => {
+                if raw.options.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "choice 类型设置项不允许携带静态 options 字段",
+                    ));
+                }
+                let default = match raw.default {
+                    None => String::new(),
+                    Some(serde_json::Value::String(s)) => s,
+                    Some(_) => {
+                        return Err(serde::de::Error::custom(
+                            "choice 类型设置项的 default 须为字符串",
+                        ));
+                    }
+                };
+                SettingKind::Choice { default }
+            }
+            other => {
+                return Err(serde::de::Error::unknown_variant(
+                    other,
+                    &["string", "secret", "bool", "enum", "choice"],
+                ));
+            }
+        };
+        Ok(SettingDef {
+            key: raw.key,
+            title: raw.title,
+            title_i18n: raw.title_i18n,
+            kind,
+        })
+    }
 }
 
 /// 设置项的值类型与默认值。
@@ -385,10 +687,16 @@ impl Default for ClaimsSource {
 pub struct Manifest {
     pub protocol: u32,
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_solen_version: Option<SolenVersion>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub name_i18n: crate::Translations,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::Translations::is_empty")]
+    pub description_i18n: crate::Translations,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     pub entry: String,
@@ -409,6 +717,10 @@ pub struct Manifest {
     pub build: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionSpec>,
 }
 
 /// 目录中已读出并完成静态校验（含外部 `claims` 文件与正则编译）的插件定义。
@@ -422,6 +734,10 @@ pub struct LoadedPlugin {
 impl Manifest {
     /// 解析 JSON 文本并校验清单自身字段（外部 `claims` 文件在 [`LoadedPlugin::load`] 中读取校验）。
     pub fn parse_json(json: &str) -> Result<Self, ManifestError> {
+        inspect_raw_manifest(json, None).map_err(|error| match error {
+            LoadError::Manifest(err) => err,
+            LoadError::Incompatible(reason) => ManifestError::new(reason.to_string()),
+        })?;
         let manifest: Manifest = serde_json::from_str(json)
             .map_err(|error| ManifestError::new(format!("plugin.json 解析失败：{error}")))?;
         manifest.validate_self()?;
@@ -431,13 +747,99 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// 结合当前宿主兼容要求解析清单：在严格字段反序列化前先核对 `min_solen_version`、`protocol`、`ui.version` 与 `runtimes`。
+    pub fn parse_json_for_host(json: &str, host: &HostCompat) -> Result<Self, LoadError> {
+        inspect_raw_manifest(json, Some(host))?;
+        let manifest: Manifest = serde_json::from_str(json)
+            .map_err(|error| ManifestError::new(format!("plugin.json 解析失败：{error}")))?;
+        manifest.validate_self()?;
+        if let ClaimsSource::Inline(rules) = &manifest.claims {
+            manifest.validate_rules(rules)?;
+        }
+        Ok(manifest)
+    }
+
+    /// 清单生效的会话模式与隔离粒度（省略 `session` 时默认为 `stateless`）。
+    pub fn effective_session(&self) -> (SessionMode, Option<SessionScope>) {
+        match self.session {
+            Some(spec) => (spec.mode, spec.scope),
+            None => (SessionMode::Stateless, None),
+        }
+    }
+
+    /// 清单声明的界面协议版本（未声明 `ui` 时为 `None`）。
+    pub fn ui_version(&self) -> Option<u32> {
+        self.ui.as_ref().map(|ui| ui.version)
+    }
+
+    /// 此清单实际用到的能力要求的最低 Solen 版本；纯 0.6.x 兼容的协议 1 清单返回 `None`。
+    pub fn required_min_solen_version(&self) -> Option<SolenVersion> {
+        let uses_i18n = !self.name_i18n.is_empty()
+            || !self.description_i18n.is_empty()
+            || self.settings.iter().any(|setting| {
+                !setting.title_i18n.is_empty()
+                    || match &setting.kind {
+                        SettingKind::Enum { options, .. } => {
+                            options.iter().any(|opt| !opt.label_i18n.is_empty())
+                        }
+                        _ => false,
+                    }
+            })
+            || self
+                .ui
+                .as_ref()
+                .is_some_and(|ui| ui.entries.iter().any(|e| !e.label_i18n.is_empty()));
+        if self.protocol >= 2
+            || self.ui.is_some()
+            || self.session.is_some()
+            || uses_i18n
+            || self.min_solen_version.is_some()
+        {
+            Some(MIN_CAPABILITY_SOLEN_VERSION)
+        } else {
+            None
+        }
+    }
+
+    /// 清单是否可被 0.6.x 旧宿主解析安装（仅协议 1 且不含 `min_solen_version`、`ui`、`session`、译文字段等 0.7.0 新增字段）。
+    pub fn is_legacy_compatible(&self) -> bool {
+        self.required_min_solen_version().is_none()
+    }
+
     /// 校验除外部认领文件内容外的清单字段与约束。
     pub fn validate_self(&self) -> Result<(), ManifestError> {
-        if self.protocol != PROTOCOL_VERSION {
+        if !matches!(self.protocol, PROTOCOL_VERSION | PROTOCOL_V2) {
             return Err(ManifestError::new(format!(
-                "不支持的插件协议版本 {}（当前支持 {}）",
-                self.protocol, PROTOCOL_VERSION
+                "不支持的插件协议版本 {}（当前支持 {}、{}）",
+                self.protocol, PROTOCOL_VERSION, PROTOCOL_V2
             )));
+        }
+        if self.protocol < PROTOCOL_V2 && (self.ui.is_some() || self.session.is_some()) {
+            return Err(ManifestError::new(
+                "protocol < 2 的插件清单禁止声明 ui 或 session",
+            ));
+        }
+        if let Some(min_ver) = self.min_solen_version
+            && min_ver < MIN_CAPABILITY_SOLEN_VERSION
+        {
+            return Err(ManifestError::new(format!(
+                "min_solen_version 不能低于 {MIN_CAPABILITY_SOLEN_VERSION}（0.6.x 无法解析该字段，兼容旧版请省略）"
+            )));
+        }
+        if let Some(required) = self.required_min_solen_version() {
+            match self.min_solen_version {
+                Some(declared) if declared >= required => {}
+                Some(declared) => {
+                    return Err(ManifestError::new(format!(
+                        "清单使用了需要 Solen {required} 及以上版本的能力，min_solen_version（{declared}）不能低于 {required}"
+                    )));
+                }
+                None => {
+                    return Err(ManifestError::new(format!(
+                        "清单使用了需要 Solen {required} 及以上版本的能力，必须声明 min_solen_version（不低于 {required}）"
+                    )));
+                }
+            }
         }
         validate_identifier(&self.id, "插件编号 id")?;
         if self.name.trim().is_empty() {
@@ -468,11 +870,137 @@ impl Manifest {
             return Err(ManifestError::new("ops 至少要声明一项操作"));
         }
         ensure_unique(&self.ops, "ops")?;
+        if self.protocol < PROTOCOL_V2 {
+            for op in &self.ops {
+                if op.requires_protocol_v2() {
+                    return Err(ManifestError::new(format!(
+                        "操作 {op} 仅在 protocol >= 2 时可用"
+                    )));
+                }
+            }
+        }
         if !self.runtimes.contains(&RuntimeKind::Python) {
             return Err(ManifestError::new("runtimes 必须包含 python"));
         }
         ensure_unique(&self.runtimes, "runtimes")?;
         ensure_unique(&self.permissions, "permissions")?;
+
+        // 校验 session 与 ops 的组合约束
+        if let Some(session) = &self.session {
+            match session.mode {
+                SessionMode::Stateless => {
+                    if session.scope.is_some() {
+                        return Err(ManifestError::new(
+                            "session.mode 为 stateless 时禁止声明 scope",
+                        ));
+                    }
+                }
+                SessionMode::Multiplex => {
+                    let Some(scope) = session.scope else {
+                        return Err(ManifestError::new(
+                            "session.mode 为 multiplex 时必须显式声明 scope（account 或 plugin）",
+                        ));
+                    };
+                    if scope == SessionScope::Account && !self.ops.contains(&Op::Login) {
+                        return Err(ManifestError::new(
+                            "session.scope 为 account 时 ops 必须包含 login",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 校验 ui 与 ops 的双向一致性
+        if let Some(ui) = &self.ui {
+            if ui.version != UI_PROTOCOL_V1 {
+                return Err(ManifestError::new(format!(
+                    "不支持的界面协议版本 {}（当前支持 {}）",
+                    ui.version, UI_PROTOCOL_V1
+                )));
+            }
+            if ui.entries.len() > MAX_UI_ENTRIES {
+                return Err(ManifestError::new(format!(
+                    "ui.entries 最多允许 {MAX_UI_ENTRIES} 项，当前为 {} 项",
+                    ui.entries.len()
+                )));
+            }
+            let mut entry_keys = BTreeSet::new();
+            for entry in &ui.entries {
+                validate_identifier(&entry.key, "ui.entries[].key")?;
+                if !entry_keys.insert(entry.key.as_str()) {
+                    return Err(ManifestError::new(format!(
+                        "ui.entries 中 key 重复：{}",
+                        entry.key
+                    )));
+                }
+                let trimmed = entry.label.trim();
+                if trimmed.is_empty()
+                    || entry.label.len() > MAX_UI_ENTRY_LABEL_LEN
+                    || entry.label.chars().any(char::is_control)
+                {
+                    return Err(ManifestError::new(format!(
+                        "ui.entries[{}] 的 label 不能为空、不能含控制字符且不超过 {MAX_UI_ENTRY_LABEL_LEN} 字节",
+                        entry.key
+                    )));
+                }
+            }
+        }
+
+        let has_login = self.ops.contains(&Op::Login);
+        let has_browse = self.ops.contains(&Op::Browse);
+        let has_logout = self.ops.contains(&Op::Logout);
+        let has_cleanup = self.ops.contains(&Op::Cleanup);
+        let is_account_scope = matches!(
+            self.session,
+            Some(SessionSpec {
+                mode: SessionMode::Multiplex,
+                scope: Some(SessionScope::Account),
+            })
+        );
+
+        if (has_login || has_browse) && self.ui_version() != Some(UI_PROTOCOL_V1) {
+            return Err(ManifestError::new(
+                "声明 login 或 browse 操作时必须同时声明 ui.version = 1",
+            ));
+        }
+        let browse_entry_count = self.ui.as_ref().map_or(0, |ui| {
+            ui.entries
+                .iter()
+                .filter(|e| e.op == UiEntryOp::Browse)
+                .count()
+        });
+        if has_browse && browse_entry_count == 0 {
+            return Err(ManifestError::new(
+                "ops 声明 browse 时，ui.entries 必须至少包含一个 op 为 browse 的入口",
+            ));
+        }
+        if browse_entry_count > 0 && !has_browse {
+            return Err(ManifestError::new(
+                "ui.entries 包含 browse 入口时，ops 必须声明 browse",
+            ));
+        }
+        let any_entry_requires_account = self
+            .ui
+            .as_ref()
+            .is_some_and(|ui| ui.entries.iter().any(|e| e.requires_account));
+        if any_entry_requires_account && !has_login {
+            return Err(ManifestError::new(
+                "ui.entries 声明 requires_account 时，ops 必须包含 login",
+            ));
+        }
+        if has_logout && !has_login {
+            return Err(ManifestError::new("ops 声明 logout 时必须同时声明 login"));
+        }
+        if has_login && !is_account_scope && !has_logout {
+            return Err(ManifestError::new(
+                "非 scope: \"account\" 的插件声明 login 时，ops 必须同时包含 logout 以清理自管凭据",
+            ));
+        }
+        if has_cleanup && !self.ops.contains(&Op::Download) {
+            return Err(ManifestError::new(
+                "ops 声明 cleanup 时必须同时声明 download",
+            ));
+        }
 
         for req in &self.requires {
             if req.trim().is_empty() {
@@ -588,16 +1116,30 @@ impl Manifest {
     pub fn isolation(&self) -> Isolation {
         Isolation::of(&self.permissions)
     }
+
+    /// 该插件在指定数据目录 `data_path` 上启动子进程时的实际隔离方式，见 [`Isolation::of_in`]。
+    pub fn isolation_in(&self, data_path: Option<&Path>) -> Isolation {
+        Isolation::of_in(&self.permissions, data_path)
+    }
 }
 
 impl Isolation {
     /// 声明了权限 `permissions` 的插件在当前机器上启动子进程时的隔离方式：未声明 `browser-cookies` 且当前系统支持
     /// 沙盒时一律隔离。
     pub fn of(permissions: &[Permission]) -> Isolation {
+        Self::of_in(permissions, None)
+    }
+
+    /// 声明了权限 `permissions` 的插件在给定数据目录 `data_path` 上的实际隔离方式（Windows 下额外核对目标磁盘是否支持持久文件权限）。
+    pub fn of_in(permissions: &[Permission], data_path: Option<&Path>) -> Isolation {
         if permissions.contains(&Permission::BrowserCookies) {
             return Isolation::Unisolated(UnisolatedReason::BrowserCookiesPermission);
         }
-        match solen_sandbox::support() {
+        let sup = match data_path {
+            Some(path) => solen_sandbox::support_for_path(path),
+            None => solen_sandbox::support(),
+        };
+        match sup {
             solen_sandbox::Support::Supported(backend) => Isolation::Isolated(backend),
             solen_sandbox::Support::Unsupported(reason) => {
                 Isolation::Unisolated(UnisolatedReason::Platform(reason))
@@ -609,6 +1151,18 @@ impl Isolation {
 impl LoadedPlugin {
     /// 从本地目录加载插件：读取 `plugin.json`、核对入口脚本存在、加载并校验认领规则。
     pub fn load(dir: &Path) -> Result<Self, ManifestError> {
+        Self::load_inner(dir, None).map_err(|error| match error {
+            LoadError::Manifest(err) => err,
+            LoadError::Incompatible(reason) => ManifestError::new(reason.to_string()),
+        })
+    }
+
+    /// 从本地目录加载插件并在安装依赖、启动进程之前核对与 `host` 的兼容性。
+    pub fn load_for_host(dir: &Path, host: &HostCompat) -> Result<Self, LoadError> {
+        Self::load_inner(dir, Some(host))
+    }
+
+    fn load_inner(dir: &Path, host: Option<&HostCompat>) -> Result<Self, LoadError> {
         let dir = std::path::absolute(dir).map_err(|error| {
             ManifestError::new(format!("规整插件目录 {} 失败：{error}", dir.display()))
         })?;
@@ -616,16 +1170,16 @@ impl LoadedPlugin {
         let text = std::fs::read_to_string(&manifest_path).map_err(|error| {
             ManifestError::new(format!("读取 {} 失败：{error}", manifest_path.display()))
         })?;
+        inspect_raw_manifest(&text, host)?;
         let manifest: Manifest = serde_json::from_str(&text).map_err(|error| {
             ManifestError::new(format!("{} 解析失败：{error}", manifest_path.display()))
         })?;
         manifest.validate_self()?;
         let entry_path = resolve_rel_path(&dir, &manifest.entry);
         if !entry_path.is_file() {
-            return Err(ManifestError::new(format!(
-                "入口脚本不存在：{}",
-                entry_path.display()
-            )));
+            return Err(
+                ManifestError::new(format!("入口脚本不存在：{}", entry_path.display())).into(),
+            );
         }
         let rules = match &manifest.claims {
             ClaimsSource::Inline(rules) => rules.clone(),
@@ -654,6 +1208,206 @@ impl LoadedPlugin {
     pub fn entry_path(&self) -> PathBuf {
         resolve_rel_path(&self.dir, &self.manifest.entry)
     }
+}
+
+/// 原始 `plugin.json` 兼容预检结果：返回该清单是否可由 0.6.x 旧宿主解析安装。
+///
+/// 在严格 `Manifest` 反序列化之前运行，以便对高版本 Solen、协议 2、不兼容界面协议或未来新字段给出明确的兼容性错误。
+pub(crate) fn inspect_raw_manifest(
+    json: &str,
+    host: Option<&HostCompat>,
+) -> Result<bool, LoadError> {
+    let raw: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| ManifestError::new(format!("plugin.json 解析失败：{error}")))?;
+    let Some(obj) = raw.as_object() else {
+        return Err(ManifestError::new("plugin.json 顶层须为 JSON 对象").into());
+    };
+    let Some(protocol_val) = obj.get("protocol") else {
+        return Err(ManifestError::new("plugin.json 缺少必填字段 protocol").into());
+    };
+    let Some(protocol) = protocol_val
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+    else {
+        return Err(ManifestError::new("plugin.json 的 protocol 须为正整数").into());
+    };
+    if protocol == 0 {
+        return Err(ManifestError::new("plugin.json 的 protocol 须为正整数").into());
+    }
+
+    let has_min_key = obj.contains_key("min_solen_version");
+    let min_solen_version = match obj.get("min_solen_version") {
+        None => None,
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(
+                    ManifestError::new("min_solen_version 须为 主.次.修订 格式的字符串").into(),
+                );
+            };
+            let parsed = SolenVersion::parse(text)?;
+            if parsed < MIN_CAPABILITY_SOLEN_VERSION {
+                return Err(ManifestError::new(format!(
+                    "min_solen_version 不能低于 {MIN_CAPABILITY_SOLEN_VERSION}（0.6.x 无法解析该字段，兼容旧版请省略）"
+                ))
+                .into());
+            }
+            Some(parsed)
+        }
+    };
+
+    let has_ui_key = obj.contains_key("ui");
+    let has_session_key = obj.contains_key("session");
+    if protocol < PROTOCOL_V2 && (has_ui_key || has_session_key) {
+        return Err(
+            ManifestError::new("protocol < 2 的插件清单禁止携带 ui 或 session 字段").into(),
+        );
+    }
+
+    let ui_version = match obj.get("ui") {
+        None => None,
+        Some(value) => {
+            let Some(ui_obj) = value.as_object() else {
+                return Err(ManifestError::new("plugin.json 的 ui 须为 JSON 对象").into());
+            };
+            let Some(version) = ui_obj
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v >= 1)
+            else {
+                return Err(ManifestError::new("plugin.json 的 ui.version 须为正整数").into());
+            };
+            Some(version)
+        }
+    };
+
+    let raw_ops = extract_string_array_field(obj, "ops", true)?;
+    for op_name in &raw_ops {
+        if is_transport_primitive(op_name) {
+            return Err(
+                ManifestError::new(format!("传输层协议原语 {op_name:?} 禁止写入业务 ops")).into(),
+            );
+        }
+    }
+    let raw_permissions = extract_string_array_field(obj, "permissions", false)?;
+
+    let uses_i18n = raw_manifest_uses_i18n(obj);
+    if protocol >= 2 && min_solen_version.is_none() {
+        return Err(ManifestError::new(format!(
+            "插件协议第 {protocol} 版必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
+        ))
+        .into());
+    }
+    if (has_ui_key || has_session_key) && min_solen_version.is_none() {
+        return Err(ManifestError::new(format!(
+            "清单声明了 ui 或 session，必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
+        ))
+        .into());
+    }
+    if uses_i18n && min_solen_version.is_none() {
+        return Err(ManifestError::new(format!(
+            "清单使用了多语言译文字段，必须声明 min_solen_version（不低于 {MIN_CAPABILITY_SOLEN_VERSION}）"
+        ))
+        .into());
+    }
+
+    if let Some(host) = host {
+        let raw_runtimes = match obj.get("runtimes") {
+            None => vec!["python".to_owned()],
+            Some(_) => extract_string_array_field(obj, "runtimes", false)?,
+        };
+        host.check_all(min_solen_version, protocol, ui_version, &raw_runtimes)
+            .map_err(LoadError::Incompatible)?;
+    }
+
+    // 阶段一枚举白名单预检：未知操作或权限名称统一归类为不兼容（UnsupportedCapability），
+    // 不漏入阶段二 serde 反序列化报损坏。
+    for op_name in &raw_ops {
+        if Op::parse_known(op_name).is_none() {
+            return Err(LoadError::Incompatible(
+                IncompatReason::UnsupportedCapability {
+                    detail: format!("操作 {op_name}"),
+                },
+            ));
+        }
+    }
+    for perm_name in &raw_permissions {
+        if Permission::parse_known(perm_name).is_none() {
+            return Err(LoadError::Incompatible(
+                IncompatReason::UnsupportedCapability {
+                    detail: format!("权限 {perm_name}"),
+                },
+            ));
+        }
+    }
+
+    Ok(protocol == 1 && !has_min_key && !has_ui_key && !has_session_key && !uses_i18n)
+}
+
+fn extract_string_array_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    required: bool,
+) -> Result<Vec<String>, LoadError> {
+    let Some(value) = obj.get(field) else {
+        if required {
+            return Err(ManifestError::new(format!("plugin.json 缺少必填字段 {field}")).into());
+        }
+        return Ok(Vec::new());
+    };
+    let Some(arr) = value.as_array() else {
+        return Err(ManifestError::new(format!("plugin.json 的 {field} 须为字符串数组")).into());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(text) = item.as_str() else {
+            return Err(
+                ManifestError::new(format!("plugin.json 的 {field} 元素须为字符串")).into(),
+            );
+        };
+        out.push(text.to_owned());
+    }
+    Ok(out)
+}
+
+fn raw_manifest_uses_i18n(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj.contains_key("name_i18n") || obj.contains_key("description_i18n") {
+        return true;
+    }
+    if let Some(entries) = obj
+        .get("ui")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|ui| ui.get("entries"))
+        .and_then(serde_json::Value::as_array)
+        && entries
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .any(|entry| entry.contains_key("label_i18n"))
+    {
+        return true;
+    }
+    let Some(settings) = obj.get("settings").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    for setting in settings {
+        let Some(setting_obj) = setting.as_object() else {
+            continue;
+        };
+        if setting_obj.contains_key("title_i18n") {
+            return true;
+        }
+        if let Some(options) = setting_obj
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            && options
+                .iter()
+                .filter_map(serde_json::Value::as_object)
+                .any(|opt| opt.contains_key("label_i18n"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// 校验认领规则集合 `rules` 与声明的权限 `permissions`、操作 `ops` 一致，并编译检查每条正则（清单与仓库索引共用）。
@@ -823,6 +1577,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn option_translations_preserve_values_and_validate_language_and_text() {
+        use serde_json::{from_value, json, to_value};
+        let original = json!({"value":"a", "label":"线路"});
+        let mut input = original.clone();
+        let option: EnumOption = from_value(input.clone()).unwrap();
+        assert_eq!(to_value(option).unwrap(), original);
+        input["label_i18n"] = json!({"en":"Route","zh-Hant":"線路"});
+        let option: EnumOption = from_value(input.clone()).unwrap();
+        assert_eq!(option.label_i18n.get("en"), Some("Route"));
+        assert_eq!(option.label_i18n.get("zh-Hans"), None);
+        assert_eq!(to_value(option).unwrap(), input);
+        for invalid in [
+            json!({"zh":"线路"}),
+            json!({"en":"  "}),
+            json!({"en":"a\nb"}),
+        ] {
+            input["label_i18n"] = invalid;
+            assert!(from_value::<EnumOption>(input.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn minimal_manifest_parses_and_validates() {
         let manifest = Manifest::parse_json(
             r#"{
@@ -897,5 +1673,209 @@ mod tests {
         assert_eq!(sub.intersection(&deeper), Some(deeper.clone()));
         assert_eq!(sub.intersection(&sub_exact), Some(sub_exact.clone()));
         assert_eq!(deeper.intersection(&sub_exact), Some(sub_exact));
+    }
+
+    #[test]
+    fn min_solen_version_capability_rules_and_host_compat_precheck() {
+        let legacy = Manifest::parse_json(
+            r#"{
+                "protocol": 1, "id": "legacy", "name": "旧插件", "version": "1.0.0",
+                "entry": "main.py", "ops": ["resolve"]
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.is_legacy_compatible());
+        assert_eq!(legacy.min_solen_version, None);
+
+        // 三语协议 1 插件必须声明 min_solen_version >= 0.7.0
+        let i18n_without_min = r#"{
+            "protocol": 1, "id": "i18n", "name": "三语", "name_i18n": { "en": "i18n" },
+            "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(Manifest::parse_json(i18n_without_min).is_err());
+
+        // 空译文对象在 0.6.x 中也会因 deny_unknown_fields 失败，必须要求 min_solen_version
+        let empty_i18n_without_min = r#"{
+            "protocol": 1, "id": "i18n", "name": "三语", "name_i18n": {},
+            "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(Manifest::parse_json(empty_i18n_without_min).is_err());
+
+        // min_solen_version 低于 0.7.0 须拒绝（0.6.x 无法解析该字段）
+        let below_070 = r#"{
+            "protocol": 1, "id": "low", "min_solen_version": "0.6.1", "name": "低版本",
+            "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(Manifest::parse_json(below_070).is_err());
+
+        // 带三语和 min_solen_version: 0.7.0 的协议 1 清单合法且不归入旧版兼容
+        let i18n_070 = Manifest::parse_json(
+            r#"{
+                "protocol": 1, "id": "i18n", "min_solen_version": "0.7.0",
+                "name": "三语", "name_i18n": { "en": "i18n" },
+                "version": "1.0.0", "entry": "main.py", "ops": ["resolve"]
+            }"#,
+        )
+        .unwrap();
+        assert!(!i18n_070.is_legacy_compatible());
+        assert_eq!(i18n_070.min_solen_version, Some(SolenVersion::new(0, 7, 0)));
+
+        // 宿主兼容预检在 deny_unknown_fields 之前报告版本、协议与界面协议不兼容
+        let host_070 = HostCompat {
+            solen_version: SolenVersion::new(0, 7, 0),
+            protocols: vec![1],
+            ui_versions: vec![],
+            runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+        };
+        let future_071 = r#"{
+            "protocol": 1, "id": "future", "min_solen_version": "0.7.1",
+            "name": "未来", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+            "future_unknown_field": true
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(future_071, &host_070),
+            Err(LoadError::Incompatible(IncompatReason::SolenVersion {
+                required: SolenVersion::new(0, 7, 1),
+                current: SolenVersion::new(0, 7, 0),
+            }))
+        );
+
+        let host_p2_no_ui = HostCompat {
+            solen_version: SolenVersion::new(0, 7, 0),
+            protocols: vec![1, 2],
+            ui_versions: vec![1],
+            runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
+        };
+        let ui_incompat = r#"{
+            "protocol": 2, "id": "ui", "min_solen_version": "0.7.0",
+            "name": "界面", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+            "ui": { "version": 2, "entries": [] }
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(ui_incompat, &host_p2_no_ui),
+            Err(LoadError::Incompatible(IncompatReason::UiVersion {
+                required: 2,
+                supported: vec![1],
+            }))
+        );
+
+        // protocol < 2 携带 ui 或 session 一律在阶段一按清单格式错误拒绝
+        for invalid_v1 in [
+            r#"{
+                "protocol": 1, "id": "p1ui", "min_solen_version": "0.7.0",
+                "name": "非法", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+                "ui": { "version": 1, "entries": [] }
+            }"#,
+            r#"{
+                "protocol": 1, "id": "p1sess", "min_solen_version": "0.7.0",
+                "name": "非法", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+                "session": { "mode": "stateless" }
+            }"#,
+        ] {
+            assert!(
+                matches!(
+                    Manifest::parse_json_for_host(invalid_v1, &host_p2_no_ui),
+                    Err(LoadError::Manifest(_))
+                ),
+                "{invalid_v1}"
+            );
+        }
+
+        // 未知 ops 与未知 permissions 在阶段一返回 UnsupportedCapability，而非漏入阶段二
+        let unknown_op = r#"{
+            "protocol": 2, "id": "unkop", "min_solen_version": "0.7.0",
+            "name": "未知操作", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "future_magic_op"]
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(unknown_op, &host_p2_no_ui),
+            Err(LoadError::Incompatible(
+                IncompatReason::UnsupportedCapability {
+                    detail: "操作 future_magic_op".to_owned(),
+                }
+            ))
+        );
+        let unknown_perm = r#"{
+            "protocol": 2, "id": "unkperm", "min_solen_version": "0.7.0",
+            "name": "未知权限", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve"], "permissions": ["future-perm"]
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(unknown_perm, &host_p2_no_ui),
+            Err(LoadError::Incompatible(
+                IncompatReason::UnsupportedCapability {
+                    detail: "权限 future-perm".to_owned(),
+                }
+            ))
+        );
+
+        // 非 scope: "account" 插件声明 login 时 ops 必含 logout
+        let stateless_login_no_logout = r#"{
+            "protocol": 2, "id": "gh", "min_solen_version": "0.7.0",
+            "name": "GH", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "login"], "ui": { "version": 1 }
+        }"#;
+        assert!(Manifest::parse_json(stateless_login_no_logout).is_err());
+
+        let plugin_scope_login_with_logout = r#"{
+            "protocol": 2, "id": "gh", "min_solen_version": "0.7.0",
+            "name": "GH", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "login", "logout", "browse"],
+            "ui": { "version": 1, "entries": [
+                { "key": "releases", "op": "browse", "label": "浏览发行版" },
+                { "key": "starred", "op": "browse", "label": "已星标仓库", "requires_account": true }
+            ] },
+            "session": { "mode": "multiplex", "scope": "plugin" }
+        }"#;
+        let parsed_v2 = Manifest::parse_json(plugin_scope_login_with_logout).unwrap();
+        assert!(!parsed_v2.is_legacy_compatible());
+        let entries = &parsed_v2.ui.as_ref().unwrap().entries;
+        assert!(!entries[0].requires_account);
+        assert!(entries[1].requires_account);
+        assert_eq!(
+            parsed_v2.effective_session(),
+            (SessionMode::Multiplex, Some(SessionScope::Plugin))
+        );
+
+        let requires_account_without_login = r#"{
+            "protocol": 2, "id": "gh", "min_solen_version": "0.7.0",
+            "name": "GH", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "browse"],
+            "ui": { "version": 1, "entries": [
+                { "key": "starred", "op": "browse", "label": "已星标仓库", "requires_account": true }
+            ] }
+        }"#;
+        assert!(Manifest::parse_json(requires_account_without_login).is_err());
+
+        let proto2_no_min = r#"{
+            "protocol": 2, "id": "p2", "name": "协议2", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(matches!(
+            Manifest::parse_json_for_host(proto2_no_min, &host_070),
+            Err(LoadError::Manifest(_))
+        ));
+
+        let proto_zero = r#"{
+            "protocol": 0, "id": "p0", "name": "协议0", "version": "1.0.0",
+            "entry": "main.py", "ops": ["resolve"]
+        }"#;
+        assert!(matches!(
+            Manifest::parse_json_for_host(proto_zero, &host_070),
+            Err(LoadError::Manifest(_))
+        ));
+
+        let proto2_with_min = r#"{
+            "protocol": 2, "id": "p2", "min_solen_version": "0.7.0",
+            "name": "协议2", "version": "1.0.0", "entry": "main.py", "ops": ["resolve"],
+            "ui": { "version": 1 }
+        }"#;
+        assert_eq!(
+            Manifest::parse_json_for_host(proto2_with_min, &host_070),
+            Err(LoadError::Incompatible(IncompatReason::Protocol {
+                required: 2,
+                supported: vec![1],
+            }))
+        );
     }
 }

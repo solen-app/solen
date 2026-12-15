@@ -39,16 +39,48 @@ struct Ledger {
     seated: BTreeSet<u64>,
     /// 排着的位子：次序小的先放行
     queued: BTreeSet<u64>,
+    /// 占着名额且正停下等用户在网页里操作的位子，按进入等用户的先后排列
+    waiting: Vec<u64>,
+    /// 已请求让出名额、正待关闭网页并归还位子的次序
+    yielding: BTreeSet<u64>,
 }
 
 impl Ledger {
-    /// 有空的名额、宿主开得了时，让排在前面的占上。
+    /// 有空的名额、宿主开得了时，让排在前面的占上；名额仍满且有排着的任务时，请求最早进入等用户的空闲网页让位。
     fn admit(&mut self) {
         while self.ready && self.seated.len() < self.limit {
             let Some(first) = self.queued.pop_first() else {
-                return;
+                break;
             };
             self.seated.insert(first);
+        }
+        self.request_yields();
+    }
+
+    /// 名额已满且有排队任务、宿主可用时，按进入等用户的先后标记空闲网页让出所需名额。只发让位信号，等旧网页关闭、
+    /// 位子释放后再由 [`Ledger::admit`] 放行排着的任务，保证同时打开的网页绝不超过 `limit`。
+    fn request_yields(&mut self) {
+        if !self.ready
+            || self.limit == 0
+            || self.queued.is_empty()
+            || self.seated.len() < self.limit
+        {
+            return;
+        }
+        let effective_seated = self.seated.len().saturating_sub(self.yielding.len());
+        let target_admit = self.queued.len().min(self.limit);
+        let max_keep = self.limit - target_admit;
+        let mut needed = effective_seated.saturating_sub(max_keep);
+        if needed == 0 {
+            return;
+        }
+        for &order in &self.waiting {
+            if needed == 0 {
+                break;
+            }
+            if self.seated.contains(&order) && self.yielding.insert(order) {
+                needed -= 1;
+            }
         }
     }
 }
@@ -82,6 +114,8 @@ impl Pages {
                     next: 0,
                     seated: BTreeSet::new(),
                     queued: BTreeSet::new(),
+                    waiting: Vec::new(),
+                    yielding: BTreeSet::new(),
                 }),
                 changed,
             }),
@@ -162,9 +196,28 @@ impl Pages {
                 ledger.ready = false;
             }
             if ledger.seated.remove(&order) {
+                ledger.waiting.retain(|&at| at != order);
+                ledger.yielding.remove(&order);
                 ledger.queued.insert(order);
             }
         });
+    }
+
+    /// 标记次序为 `order` 的已就座网页是否正停下等用户操作；进入等用户时若有排着的任务，按先后触发让位。
+    pub fn set_waiting(&self, order: u64, waiting: bool) {
+        self.book.update(|ledger| {
+            ledger.waiting.retain(|&at| at != order);
+            if waiting && ledger.seated.contains(&order) {
+                ledger.waiting.push(order);
+            } else {
+                ledger.yielding.remove(&order);
+            }
+        });
+    }
+
+    /// 次序为 `order` 的等用户网页是否应让出名额给排在后面的任务。
+    pub fn should_yield(&self, order: u64) -> bool {
+        lock(&self.book.ledger).yielding.contains(&order)
     }
 
     /// 同 [`Pages::away`]，只记宿主开不了，不动位子（位子随它的登记撤掉而让出）。
@@ -202,6 +255,8 @@ impl Drop for Seat {
         self.book.update(|ledger| {
             ledger.seated.remove(&order);
             ledger.queued.remove(&order);
+            ledger.waiting.retain(|&at| at != order);
+            ledger.yielding.remove(&order);
         });
     }
 }
@@ -325,5 +380,29 @@ mod tests {
                 away: true
             })
         );
+    }
+
+    #[test]
+    fn waiting_seats_yield_in_order_only_for_needed_queued_tasks() {
+        let pages = hosted(2);
+        let first = pages.enter();
+        let second = pages.enter();
+        let o1 = first.order();
+        let o2 = second.order();
+        pages.set_waiting(o1, true);
+        pages.set_waiting(o2, true);
+        assert!(!pages.should_yield(o1));
+        assert!(!pages.should_yield(o2));
+
+        // 新来 1 个排队任务：只请求最早进入等用户的 first 让位，second 保持不动；first 释放前 third 仍排队
+        let third = pages.enter();
+        let o3 = third.order();
+        assert_eq!(pages.place(o3), queued(0));
+        assert!(pages.should_yield(o1));
+        assert!(!pages.should_yield(o2));
+
+        drop(first);
+        assert_eq!(pages.place(o3), Some(Place::Seated));
+        assert!(!pages.should_yield(o2));
     }
 }
