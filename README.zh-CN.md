@@ -216,15 +216,19 @@ flowchart TD
     torrent["crates/torrent<br/>libtorrent 绑定"]
     cloud["crates/cloud<br/>网盘（PikPak）接口"]
     plugin["crates/plugin<br/>插件清单、认领、协议第 1/2 版与进程管理"]
-    sandbox["crates/sandbox<br/>三端插件子进程沙盒隔离与文件核验"]
+    sandbox["crates/sandbox<br/>三端进程沙盒、路径权限收紧与文件核验"]
     desktop --> control
     desktop --> app
+    desktop --> core
     desktop --> webview
     desktop --> relay
     desktop --> instance
     desktop --> macos
     desktop --> scene
     control --> app
+    control --> core
+    control --> sandbox
+    instance --> sandbox
     app --> core
     app --> torrent
     app --> cloud

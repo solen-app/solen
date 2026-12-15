@@ -83,8 +83,8 @@ Download the package for your platform from [Releases](https://github.com/solen-
 First launch & upgrading from older versions:
 
 - **macOS**: Drag `Solen.app` into Applications and open it directly. When upgrading from `0.5.x`, first launch migrates `~/Library/Application Support/hs-dlx` to `solen`. If an installed plugin reads local browser cookies (`browser-cookies`), Solen provides a native floating drag-and-drop guide alongside **System Settings → Privacy & Security → Full Disk Access** to complete authorization and resume.
-- **Windows**: Installers are not yet Authenticode-signed; if SmartScreen prompts, select **More info → Run anyway**. Upgrading from `0.5.x` / `0.6.x` automatically migrates existing data into the `data/` folder alongside the executable.
-- **Linux**: `sudo apt install ./solen_<version>_amd64.deb`. Tray icons use StatusNotifierItem (plain GNOME requires an AppIndicator extension).
+- **Windows**: Installers are not yet Authenticode-signed; if SmartScreen prompts, select **More info → Run anyway**. On first launch after upgrading from older versions, Solen automatically migrates legacy Roaming data from `%APPDATA%\solen` or `%APPDATA%\hs-dlx` into the `data/` folder alongside the executable.
+- **Linux**: `sudo apt install ./solen_<version>_amd64.deb` (when upgrading from `0.5.x`, first launch migrates `~/.local/share/hs-dlx` to `solen`). Tray icons use StatusNotifierItem (plain GNOME requires an AppIndicator extension).
 
 Every release includes `SHA256SUMS` and `.minisig` signatures (`apps/desktop/update.pub`). Verify checksums with:
 
@@ -170,7 +170,7 @@ Solen provides a general-purpose plugin architecture with zero site-specific or 
 
 ## External Control
 
-Enable in **Settings → External Control** (or launch with `--control-port 0`) to expose a WebSocket JSON-RPC 2.0 control server bound strictly to `127.0.0.1`. It rejects cross-origin browser requests carrying an `Origin` header, requires a random bearer token, and writes connection info to `control.json` in the data root. External scripts and automation tools can submit links, manage queues and batches, configure settings, inspect diagnostics, and manage plugins. See [crates/control/README.md](crates/control/README.md).
+Enable in **Settings → External Control** (or launch with `--control-port 0`) to expose a WebSocket JSON-RPC 2.0 control server bound strictly to `127.0.0.1`. It rejects cross-origin browser requests carrying an `Origin` header, requires a random bearer token, and writes connection info to `control.json` in the data root. External scripts and automation tools can submit links, manage queues and batches, configure settings, export redacted diagnostics, and manage plugins. See [crates/control/README.md](crates/control/README.md).
 
 ## Roadmap
 
@@ -218,15 +218,19 @@ flowchart TD
     torrent["crates/torrent<br/>libtorrent FFI"]
     cloud["crates/cloud<br/>Cloud offline (PikPak)"]
     plugin["crates/plugin<br/>Plugin manifest, claims, protocol v1/v2 &amp; runner"]
-    sandbox["crates/sandbox<br/>Cross-platform process sandbox &amp; file verification"]
+    sandbox["crates/sandbox<br/>Cross-platform process sandbox, path hardening &amp; file verification"]
     desktop --> control
     desktop --> app
+    desktop --> core
     desktop --> webview
     desktop --> relay
     desktop --> instance
     desktop --> macos
     desktop --> scene
     control --> app
+    control --> core
+    control --> sandbox
+    instance --> sandbox
     app --> core
     app --> torrent
     app --> cloud
