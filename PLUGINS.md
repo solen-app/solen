@@ -369,6 +369,8 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ### 4.7 `search`（关键词搜索）
 
+> 说明：`search` 操作已在插件协议与清单层（`ops` 中的 `"search"` 及对应消息结构）提供定义；桌面端搜索界面与调用入口排在 `0.9.x`。
+
 - 请求：`{"id": 6, "op": "search", "query": "关键词", "page": 1, "proxy": ""}`
 - 响应：
   ```json
