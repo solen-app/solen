@@ -1392,13 +1392,23 @@ fn v1_work_dir(path: &str, strip_extension: bool) -> Option<String> {
 /// 存储被别的连接占着时等多久再报错：有单实例锁，占着它的只会是外部工具（如 sqlite3 命令行），而写存储常在界面线程上。
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// 持有排他文件锁的句柄；析构时显式解锁，避免并发子进程在短暂继承文件描述的窗口内滞留锁导致紧邻重开报占用。
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// 打开的任务存储。
 pub struct Store {
     conn: Connection,
     /// 文件存储的路径；内存里的存储为 None
     path: Option<PathBuf>,
-    /// 文件存储旁的锁文件，持有期间别的进程打不开同一份存储；内存里的存储为 None
-    _lock: Option<File>,
+    /// 文件存储旁的锁文件，持有期间别的进程打不开同一份存储；内存里的存储为 None。
+    /// 须声明在 `conn` 之后，确保先关闭 SQLite 连接再显式释放文件锁。
+    _lock: Option<LockFile>,
 }
 
 impl Store {
@@ -1422,6 +1432,7 @@ impl Store {
                 return Err(io(crate::IoAction::Lock, &lock_path)(cause));
             }
         }
+        let lock = LockFile(lock);
         // 仅在取得跨进程单实例排他锁之后再收紧数据根目录与锁文件 DACL，避免副实例转交链接前无锁并发改写运行中目录树。
         if let Some(dir) = parent_dir {
             restrict_to_owner(dir)?;
@@ -5983,6 +5994,29 @@ mod tests {
         assert!(matches!(Store::open(&path), Err(Error::InUse(_))));
         drop(first);
         Store::open(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 即使存在共享同一内核文件描述的复制句柄（模拟 Unix 并发 fork 子进程在 exec 前的短暂窗口），释放存储仍显式解锁，
+    /// 紧邻重新打开不会误报占用。
+    #[cfg(unix)]
+    #[test]
+    fn dropping_store_explicitly_unlocks_shared_file_description() {
+        let dir = scratch("explicit-unlock");
+        let path = dir.join("tasks.sqlite");
+        let first = Store::open(&path).unwrap();
+        let inherited = first
+            ._lock
+            .as_ref()
+            .expect("文件存储必带锁文件")
+            .0
+            .try_clone()
+            .unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::InUse(_))));
+        drop(first);
+        let reopened = Store::open(&path).unwrap();
+        drop(reopened);
+        drop(inherited);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
