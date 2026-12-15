@@ -47,7 +47,7 @@ gpui-kit = "=0.9.1"
 # Linux 上嵌网页用的 GTK 3 绑定，与 wry 0.57.2 用的同一版
 gtk = "0.18"
 # 下载与转封装。HLS、DASH 与 FFmpeg 绑定的配套版本由核心锁定。
-hs-m3u8-core = "0.3.1"
+hs-m3u8-core = "0.3.2"
 sys-locale = "0.3.2"
 icu_locale_core = { version = "2.4.0", features = ["alloc"] }
 # 比较路径时统一 Unicode 写法（NFC）
