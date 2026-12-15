@@ -1483,7 +1483,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -3506,9 +3506,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-core"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "971f78560b4e5d4a5a6e344752fed1a7cdacc0d2a9ef0e943256e5c53a4af0c3"
+checksum = "ee1f067cca85e44e3748e406c7b2977a0a98a9a422c9fac63eb8123a1bf85bc3"
 dependencies = [
  "aes 0.9.3",
  "cbc 0.2.1",
@@ -3535,9 +3535,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-dash"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86ba7ca006cc773917d266987f2e8ac87aa34e70cabdaac4a9c11b223136c345"
+checksum = "1708ed64262a6e182d3462bcbf66b101457314814b1df815436f74113a79940f"
 dependencies = [
  "hs-m3u8-hls",
  "roxmltree 0.21.2",
@@ -3560,9 +3560,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-hls"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78122cf13b8c5370db1eb30678a0b6bab20e7cc6d597103ed281159f3dcacd6f"
+checksum = "439fd4f802e488fe24c80513d36991a3937f8d1ac178f3a1dfaa03718f193671"
 dependencies = [
  "thiserror 2.0.21",
  "url",
@@ -3570,9 +3570,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-remux"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e0d3746aa26c42ca88af8d259e3fbd6429e3fa6230b6a4941517fe9971d797f"
+checksum = "edcef8a6f41e685f9aedb3535763e35e8141ec6347ea089448f5376c05ed0ce2"
 dependencies = [
  "hs-m3u8-ffmpeg-sys",
  "hs-m3u8-subtitle",
@@ -3583,9 +3583,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-subtitle"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "902912d6777bf319e223003c8ac44f8ffc7110c850c4d436dd4996618a3108f5"
+checksum = "73760dcc1668f4eb0f754d6a4cd7b959cca514a57982b3c026e19ee8928baf3a"
 dependencies = [
  "roxmltree 0.21.2",
  "thiserror 2.0.21",
@@ -3593,9 +3593,9 @@ dependencies = [
 
 [[package]]
 name = "hs-m3u8-sysproxy"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8de79d0d583f1ede6bfcb47fb1fb218867c7b7bba702b52a636ca1213e23c17c"
+checksum = "8264c1d50d08920d9bb61c7b3d09e65a4960994ea3463c358d2a2469a6ac1f23"
 dependencies = [
  "system-configuration 0.7.0",
  "windows-registry 0.6.1",
@@ -3741,7 +3741,7 @@ dependencies = [
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry 0.6.1",
+ "windows-registry 0.4.0",
 ]
 
 [[package]]
@@ -7129,7 +7129,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -8094,7 +8094,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9451,7 +9451,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
