@@ -38,55 +38,39 @@ impl Shell {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let activity = tasks.activity(now);
-        let limit = tasks.settings().download_limit;
-        let speed_button = {
-            let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
-            let main = if single {
-                tr!("队列 ▾", "佇列 ▾", "Queue ▾").to_owned()
-            } else if activity.running > 0 {
-                tr_format!(
-                    "队列 · {} 个进行中 · ↓ {}/s",
-                    "佇列 · {} 個進行中 · ↓ {}/s",
-                    "Queue · {} active · ↓ {}/s",
-                    activity.running,
-                    format::bytes(activity.speed as u64)
-                )
-            } else {
-                tr_format!(
-                    "队列 · 同时下载 {} 项",
-                    "佇列 · 同時下載 {} 項",
-                    "Queue · {} concurrent",
-                    tasks.settings().max_concurrent
-                )
-            };
-            let cap = limit.filter(|_| !single).map(|bps| {
-                tr_format!(
-                    "· 限 {}",
-                    "· 限 {}",
-                    "· Limit {}",
-                    format::speed_limit(bps.get())
-                )
+        let status = format::activity(activity.running, activity.speed).filter(|_| !single);
+        let limit = tasks
+            .settings()
+            .download_limit
+            .filter(|_| !single)
+            .map(|bps| {
+                let rate = format::speed_limit(bps.get());
+                tr_format!("限速 {rate}", "限速 {rate}", "Limit {rate}")
             });
-            div()
-                .id("global-speed-btn")
-                .occlude()
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .when(open, |el| el.bg(theme::hover()).text_color(theme::ink()))
-                .when(!open, |el| {
-                    el.hover(|s| s.bg(theme::wash()).text_color(theme::ink()))
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_global_speed_popover(window, cx);
-                }))
-                .child(main)
-                .children(cap.map(|text| div().text_color(theme::ink_3()).child(text)))
-        };
+        let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
+        let download_settings = div()
+            .id("global-speed-btn")
+            .occlude()
+            .flex_none()
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::outline())
+            .bg(theme::wash())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(open, |el| el.bg(theme::hover()).text_color(theme::accent()))
+            .when(!open, |el| {
+                el.hover(|s| s.bg(theme::hover()).text_color(theme::ink()))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_global_speed_popover(window, cx);
+            }))
+            .child(tr!("下载设置", "下載設定", "Download settings"))
+            .child(if open { "▴" } else { "▾" });
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
@@ -159,12 +143,16 @@ impl Shell {
                             .gap(px(14.))
                             .text_size(px(13.))
                             .text_color(theme::ink_2())
-                            .child(speed_button)
+                            .children(status)
+                            .children(limit)
                             .children(space.map(|(text, warn)| {
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .when(warn, |s| s.text_color(theme::warn()))
                                     .child(text)
-                            })),
+                            }))
+                            .child(download_settings),
                     )
                     .child(
                         div()

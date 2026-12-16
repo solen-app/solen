@@ -39,7 +39,7 @@ https://solenapp.org/watch/second-contact/
 2. Open the task under **Needs attention**. Select the **HLS** stream named `master.m3u8` and click **Use stream**.
 3. Choose **720p** and **MP4**, check the destination and click **Start download**. Open the file to watch all eight seconds offline.
 
-> Want to choose a folder first? Select **Settings → Download → Start download → Ask first**. A single file may start immediately in 0.7.1. In the desktop preview, you can also change this preference in **Queue** and edit the file name and folder for just this task.
+> Want to choose a folder first? Select **Settings → Download → Start download → Ask first**. A single file may start immediately in 0.7.1. In the desktop preview, you can also change this preference under **Download settings** in the title bar and edit the file name and folder for just this task.
 
 <a id="下载安装"></a>
 

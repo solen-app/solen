@@ -249,20 +249,25 @@ impl Shell {
     ) -> Option<AnyElement> {
         let popover = self.popover?;
         let card: AnyElement = match popover {
-            Popover::GlobalSpeed => self
-                .render_speed_card(
-                    tr!("全局限速", "全域限速", "Global speed limit"),
-                    true,
-                    self.tasks.read(cx).settings().download_limit,
-                    now,
-                    cx,
-                )
+            // 滚动组件会把原元素包在相对定位的容器内，窗口坐标只设置在滚动区外。
+            Popover::GlobalSpeed => div()
                 .absolute()
                 .top(px(TITLE_HEIGHT + 4.))
                 .right(px(20.))
                 .w(px(376.))
-                .max_h(px(layout.height - TITLE_HEIGHT - 18.))
-                .overflow_y_scrollbar()
+                .child(
+                    self.render_speed_card(
+                        tr!("全局限速", "全域限速", "Global speed limit"),
+                        true,
+                        self.tasks.read(cx).settings().download_limit,
+                        now,
+                        cx,
+                    )
+                    .w_full()
+                    .h_auto()
+                    .max_h(px(layout.height - TITLE_HEIGHT - 18.))
+                    .overflow_y_scrollbar(),
+                )
                 .into_any_element(),
             Popover::TaskSpeed(id) => {
                 let current = self
@@ -662,12 +667,16 @@ impl Shell {
                 div()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr!("同时下载数", "同時下載數", "Concurrent downloads")),
+                    .child(tr!(
+                        "最多同时下载",
+                        "最多同時下載",
+                        "Maximum concurrent downloads"
+                    )),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
+                    .grid()
+                    .grid_cols(5)
                     .gap(px(6.))
                     .children(Settings::MAX_CONCURRENT.map(|count| {
                         widgets::chip(
@@ -686,6 +695,8 @@ impl Shell {
                                 }
                             }),
                         )
+                        .px_0()
+                        .justify_center()
                     })),
             )
             .child(widgets::caption(tr!(
