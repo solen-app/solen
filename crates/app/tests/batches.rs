@@ -817,7 +817,7 @@ async fn retry_server_handler(
             )
                 .into_response()
         }
-        "/flaky.bin" => {
+        "/flaky.bin" | "/other-flaky.bin" => {
             if !st.flaky_healthy.load(Ordering::SeqCst) {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -836,7 +836,7 @@ async fn retry_server_handler(
             )
                 .into_response()
         }
-        "/protected.bin" => {
+        "/protected.bin" | "/other-protected.bin" | "/hidden.bin" => {
             let authed = headers
                 .get("x-token")
                 .and_then(|v| v.to_str().ok())
@@ -867,6 +867,196 @@ async fn retry_server_handler(
             .into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+#[test]
+fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
+    let dir = scratch("manual");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let url = rt.block_on(async {
+        let app = axum::Router::new().route(
+            "/data.bin",
+            axum::routing::get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    vec![1u8; 1024],
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/data.bin")
+    });
+    let (service, _events) = open_service(&dir);
+    let text = format!("invalid line\n{url}\n\ncurl '{url}' -b private-data");
+    let input = dir.join("links.txt");
+    std::fs::write(&input, &text).unwrap();
+    let SubmitOutcome::Batch(imported) = rt
+        .block_on(service.preview_paths(vec![input], None, downloads.clone(), 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("文件导入应保留无效项并预览");
+    };
+    assert_eq!(imported.original_count, 3);
+    service.discard_preview(imported.id).unwrap();
+    let SubmitOutcome::Batch(preview) = rt
+        .block_on(service.preview_text(&text, "links".into(), &downloads, 2))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("含无效输入的多行粘贴应先预览");
+    };
+    assert!(service.tasks().unwrap().is_empty());
+    let persisted = service.batch(preview.id).unwrap();
+    assert_eq!(persisted.items.len(), 3);
+    assert!(!format!("{persisted:?}").contains("private-data"));
+    assert_eq!(
+        persisted
+            .items
+            .iter()
+            .filter(|i| i.can_check() && i.checked)
+            .count(),
+        1
+    );
+    rt.block_on(service.start_batch(preview.id, 3))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        service.discard_preview(preview.id),
+        Err(solen_app::Error::Batch(
+            solen_app::BatchError::AlreadyStarted(_)
+        ))
+    ));
+    assert_eq!(service.tasks().unwrap().len(), 1);
+    rt.block_on(service.discard_batch(preview.id))
+        .unwrap()
+        .unwrap();
+    let SubmitOutcome::Single(lines) = rt
+        .block_on(service.submit_text(&text, None, BatchSource::Paste, &downloads, true, 4))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("控制协议按有效项数量分流");
+    };
+    assert_eq!(lines.iter().filter(|r| r.is_ok()).count(), 1);
+    let command = format!("curl '{url}?second' \\\n  -H 'Accept: */*'");
+    let SubmitOutcome::Single(parsed) = rt
+        .block_on(service.preview_text(&command, "links".into(), &downloads, 5))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("多行 cURL 应当作为一项处理");
+    };
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].is_ok());
+    service.close().unwrap();
+    drop(service);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn filtered_failures_only_act_on_the_selected_tasks_still_in_their_group() {
+    let dir = scratch("filtered");
+    let rt = Runtime::new().unwrap();
+    let state = RetryServerState {
+        ok_downloads: Arc::new(AtomicUsize::new(0)),
+        flaky_healthy: Arc::new(AtomicBool::new(false)),
+        auth_fixed: Arc::new(Mutex::new(false)),
+    };
+    let base = rt.block_on(async {
+        let app = axum::Router::new()
+            .fallback(retry_server_handler)
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    let (service, _events) = open_service(&dir);
+    let text = format!(
+        "{base}/flaky.bin\n{base}/other-flaky.bin\n{base}/protected.bin\n{base}/other-protected.bin\n{base}/hidden.bin"
+    );
+    let SubmitOutcome::Batch(preview) = rt
+        .block_on(service.preview_text(&text, "test".to_owned(), &dir.join("downloads"), 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("应进入预览");
+    };
+    let id = preview.id;
+    let active = rt.block_on(service.start_batch(id, 2)).unwrap().unwrap();
+    let task = |i: usize| active.items[i].task_id.unwrap();
+    let wait_for_failures = |expected: usize| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let tasks = service.tasks().unwrap();
+                    let failed = tasks
+                        .iter()
+                        .filter(|t| matches!(t.status, Status::Failed(_)))
+                        .count();
+                    let done = tasks.iter().filter(|t| t.status == Status::Done).count();
+                    if failed == expected && done == 5 - expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap()
+        })
+    };
+    wait_for_failures(5);
+    state.flaky_healthy.store(true, Ordering::SeqCst);
+    assert_eq!(service.retry_selected_failures(id, None, &[]).unwrap(), 0);
+    assert_eq!(
+        service
+            .retry_selected_failures(id, None, &[task(0), task(0)])
+            .unwrap(),
+        1
+    );
+    let forbidden = FailureKind::Status(403);
+    let curl = format!("curl '{base}/protected.bin' -H 'X-Token: open-sesame'");
+    assert_eq!(
+        service
+            .apply_curl_to_selected_failures(id, forbidden, &[task(2)], &curl)
+            .unwrap(),
+        1
+    );
+    wait_for_failures(3);
+    let completed = service.task(task(2)).unwrap();
+    let output = PathBuf::from(completed.spec.outputs()[0]);
+    assert!(output.is_file());
+    assert!(service.task(task(3)).unwrap().spec.headers.is_empty());
+    let discard = |ids| {
+        rt.block_on(service.discard_selected_failures(id, forbidden, ids))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(discard(vec![task(1), task(2)]), 0);
+    assert_eq!(discard(vec![task(3)]), 1);
+    assert!(service.task(task(1)).is_ok());
+    assert_eq!(service.task(task(2)).unwrap().status, Status::Done);
+    assert!(output.is_file());
+    assert!(matches!(
+        service.task(task(3)),
+        Err(solen_app::Error::NotFound(_))
+    ));
+    assert!(
+        matches!(service.task(task(4)).unwrap().status,Status::Failed(f) if f.kind == forbidden)
+    );
+    assert_eq!(
+        rt.block_on(service.discard_batch_failed_group(id, forbidden))
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    service.close().unwrap();
+    drop(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

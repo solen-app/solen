@@ -338,6 +338,15 @@ impl Handle {
             .spawn(async move { shared.discard_batch_failed_group(id, kind, Some(ids)).await })
     }
 
+    /// 移除预览。若任务已由其他入口启动，保留整个批次并返回错误。
+    pub fn discard_preview(&self, id: BatchId) -> Result<(), Error> {
+        if self.shared.delete_preview(id)? {
+            Ok(())
+        } else {
+            Err(crate::BatchError::AlreadyStarted(id).into())
+        }
+    }
+
     /// 放弃整个批次：预览态直接取消探测并删除批次；已开始态停止并放弃未完成子任务、从列表移除已完成子任务（保留已完成文件）并删除批次。
     pub fn discard_batch(&self, id: BatchId) -> JoinHandle<Result<Vec<Leftover>, Error>> {
         let shared = self.shared.clone();
@@ -554,13 +563,15 @@ impl Shared {
                     raw_text: one.url.to_string(),
                     parsed: Ok(BatchParsedInput::plain(one.url, one.headers)),
                 },
+                // 解析错误也可能回显 cURL 参数。命令和错误都不写入持久化预览。
+                Err(rejected) if curl::is_command(&rejected.text) => BatchEntryInput {
+                    raw_text: "curl …".to_owned(),
+                    parsed: Err(BatchUnusable::InvalidLink {
+                        detail: "无法解析 cURL 命令".to_owned(),
+                    }),
+                },
                 Err(rejected) => BatchEntryInput {
-                    // 即使 cURL 无法解析，也不能把其中的凭据作为无效行存入批次。
-                    raw_text: if curl::is_command(&rejected.text) {
-                        "curl …".to_owned()
-                    } else {
-                        rejected.text
-                    },
+                    raw_text: rejected.text,
                     parsed: Err(BatchUnusable::InvalidLink {
                         detail: rejected.reason.to_string(),
                     }),
@@ -2703,9 +2714,12 @@ impl Shared {
     ) -> Result<Vec<Task>, Error> {
         let selected = ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
         let mut members = self.batch_member_tasks(store, id)?;
-        members.retain(|task|{
+        members.retain(|task| {
+            let Status::Failed(failure) = &task.status else {
+                return false;
+            };
             selected.as_ref().is_none_or(|ids| ids.contains(&task.id))
-            && matches!(&task.status, Status::Failed(f) if kind.is_none_or(|kind| f.kind == kind))
+                && kind.is_none_or(|kind| failure.kind == kind)
         });
         Ok(members)
     }
@@ -2903,25 +2917,25 @@ impl Shared {
         Ok(removed)
     }
 
+    fn delete_preview(&self, id: BatchId) -> Result<bool, Error> {
+        let mut store = lock(&self.store);
+        let tx = store.transaction()?;
+        let applied = self.apply_unsaved(&tx)?;
+        let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+        if batch.phase != BatchPhase::Previewing {
+            return Ok(false);
+        }
+        let item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
+        batch_store::delete_batch(&tx, id)?;
+        self.commit(tx, applied)?;
+        self.cancel_batch_prober(id);
+        self.clear_batch_ephemeral(id, &item_ids);
+        self.events.send(Event::BatchRemoved { id });
+        Ok(true)
+    }
+
     async fn discard_batch(self: &Arc<Self>, id: BatchId) -> Result<Vec<Leftover>, Error> {
-        let preview_deleted = {
-            let mut store = lock(&self.store);
-            let tx = store.transaction()?;
-            let applied = self.apply_unsaved(&tx)?;
-            let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-            if batch.phase == BatchPhase::Previewing {
-                let item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
-                batch_store::delete_batch(&tx, id)?;
-                self.commit(tx, applied)?;
-                self.cancel_batch_prober(id);
-                self.clear_batch_ephemeral(id, &item_ids);
-                self.events.send(Event::BatchRemoved { id });
-                true
-            } else {
-                false
-            }
-        };
-        if preview_deleted {
+        if self.delete_preview(id)? {
             return Ok(Vec::new());
         }
 

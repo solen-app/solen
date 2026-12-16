@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName};
@@ -122,6 +123,7 @@ impl MinSizeFilter {
 }
 
 enum BatchDiscard {
+    Preview,
     All,
     Failed {
         kind: FailureKind,
@@ -311,6 +313,10 @@ impl Shell {
                 };
             }
             if batch.phase == BatchPhase::Active {
+                if matches!(st.confirm_discard, Some(BatchDiscard::Preview)) {
+                    st.confirm_discard = None;
+                    self.stage_focus.focus(window, cx);
+                }
                 if !st.active_search_open && !st.search_input.read(cx).value().is_empty() {
                     st.search_input
                         .update(cx, |input, cx| input.set_value(String::new(), window, cx));
@@ -414,6 +420,7 @@ impl Shell {
             return true;
         }
         if st.confirm_discard.take().is_some() {
+            self.stage_focus.focus(window, cx);
             cx.notify();
             return true;
         }
@@ -1169,6 +1176,16 @@ impl Shell {
         let table = self.render_preview_table(batch, st, single, cx);
 
         let prefs_section = self.render_preview_preferences(batch, st, single, cx);
+        let prefs_section = if single && st.narrow_prefs_open {
+            div()
+                .id("batch-narrow-preferences")
+                .max_h(px((layout.height - top_y - 340.).max(140.)))
+                .overflow_y_scrollbar()
+                .child(prefs_section)
+                .into_any_element()
+        } else {
+            prefs_section
+        };
 
         // 底部左侧信号与右侧放弃 / 开始下载按钮
         let merged_total = batch.merged_duplicate_count();
@@ -1300,14 +1317,17 @@ impl Shell {
                                     .child(
                                         Button::new(
                                             "batch-discard-preview",
-                                            tr!("放弃", "放棄", "Discard"),
+                                            tr!("移除预览…", "移除預覽…", "Remove preview…"),
                                             ButtonKind::Text,
                                         )
                                         .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.tasks.update(cx, |tasks, cx| {
-                                                    tasks.discard_batch(batch_id, cx);
-                                                });
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.request_batch_discard(
+                                                    batch_id,
+                                                    BatchDiscard::Preview,
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         ),
                                     )
@@ -1317,6 +1337,11 @@ impl Shell {
             )
             .children(dropdown_overlay)
             .children(override_overlay)
+            .children(
+                st.confirm_discard
+                    .as_ref()
+                    .map(|scope| self.render_batch_discard(batch, scope, &[], layout, cx)),
+            )
     }
 
     fn render_preview_filter_bar(
@@ -2338,7 +2363,8 @@ impl Shell {
                     .occlude()
                     .absolute()
                     .right(px(layout.margin() + 8.))
-                    .top(px(TITLE_HEIGHT + 130.))
+                    .top(px(TITLE_HEIGHT + 64.))
+                    .max_h(px(layout.height - TITLE_HEIGHT - 90.))
                     .w(px(380_f32.min(layout.right - layout.left)))
                     .p(px(16.))
                     .rounded(px(CONTAINER_RADIUS))
@@ -2349,6 +2375,7 @@ impl Shell {
                     .flex_col()
                     .gap(px(12.))
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    .overflow_y_scrollbar()
                     .child(
                         div()
                             .flex()
@@ -2609,9 +2636,8 @@ impl Shell {
         let visible = active_items(st, members.iter().copied(), cx);
         let retryable = retryable_ids(&visible);
         let retryable_failed_cnt = retryable.len();
-        let mut eta_known = true;
+        let mut remaining = Some(Duration::ZERO);
         let mut total_rate = 0.0f64;
-        let mut total_bytes = 0u64;
         let mut done_bytes = 0u64;
         let mut shares = Vec::new();
         let mut sum_history = [0.0f64; crate::rate::BARS];
@@ -2636,22 +2662,17 @@ impl Shell {
                 Status::Waiting(_) | Status::DiscardUnfinished => waiting_cnt += 1,
                 Status::Failed(_) => failed_cnt += 1,
             }
-            if row.task.status == Status::Done
-                && let Some(res) = &row.task.result
-            {
+            if row.task.status != Status::Done {
+                remaining = remaining
+                    .zip(super::multi::row_eta(row, now))
+                    .map(|(a, b)| a.max(b));
+            }
+            if let Some(res) = &row.task.result {
                 done_bytes += res.bytes;
-                total_bytes += res.bytes;
             } else if let Some(a) = FileAmount::of(row) {
                 done_bytes += a.bytes;
-                eta_known &= row.task.status == Status::Running && a.total.is_some();
-                total_bytes += a.total.unwrap_or(a.bytes);
-            } else {
-                eta_known = false;
-                if let Some(a) = Amount::of(row) {
-                    done_bytes += a.bytes;
-                } else if let Some(res) = &row.task.result {
-                    done_bytes += res.bytes;
-                }
+            } else if let Some(a) = Amount::of(row) {
+                done_bytes += a.bytes;
             }
         }
 
@@ -2740,11 +2761,7 @@ impl Shell {
             )
         } else {
             let pct = (avg_progress * 100.0).round() as u32;
-            let eta = (eta_known && total_rate > 0.0 && total_bytes > done_bytes).then(|| {
-                format::duration(Duration::from_secs_f64(
-                    (total_bytes - done_bytes) as f64 / total_rate,
-                ))
-            });
+            let eta = remaining.filter(|eta| !eta.is_zero()).map(format::duration);
             let has_limitable = running_cnt > 0 || queued_cnt > 0 || paused_cnt > 0;
             let speed_stat = if total_rate > 0.0 {
                 let (sv, su) = split_bytes_pair(total_rate as u64);
@@ -2936,14 +2953,11 @@ impl Shell {
         // 底部整批操作按钮
         let discard_btn = Button::new(
             "batch-discard-active",
-            tr!("放弃整批", "放棄整批", "Discard batch"),
+            tr!("放弃整批…", "放棄整批…", "Discard batch…"),
             ButtonKind::Text,
         )
-        .on_click(cx.listener(|this, _, _, cx| {
-            if let Some(s) = &mut this.batch_stage {
-                s.confirm_discard = Some(BatchDiscard::All);
-                cx.notify();
-            }
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.request_batch_discard(batch_id, BatchDiscard::All, window, cx);
         }));
 
         let save_folder = batch.preferences.folder.clone();
@@ -3095,6 +3109,22 @@ impl Shell {
             )
     }
 
+    fn request_batch_discard(
+        &mut self,
+        batch_id: BatchId,
+        scope: BatchDiscard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(st) = &mut self.batch_stage
+            && st.batch_id == batch_id
+        {
+            st.confirm_discard = Some(scope);
+            self.question_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn render_batch_discard(
         &self,
         batch: &Batch,
@@ -3108,16 +3138,35 @@ impl Shell {
             .iter()
             .copied()
             .filter(|row| match scope {
+                BatchDiscard::Preview => false,
                 BatchDiscard::All => true,
                 BatchDiscard::Failed { kind, ids } => {
                     ids.contains(&row.task.id)
+                        && row.idle()
                         && !row.logging_in()
                         && matches!(&row.task.status, Status::Failed(f) if f.kind == *kind)
                 }
             })
             .collect();
-        let count = targets.len();
+        let preview = matches!(scope, BatchDiscard::Preview);
+        let count = if preview {
+            batch.items.len()
+        } else {
+            targets.len()
+        };
         let (title, detail) = match scope {
+            BatchDiscard::Preview => (
+                tr_format!(
+                    "移除这 {count} 项预览？",
+                    "移除這 {count} 項預覽？",
+                    "Remove {count} preview items?"
+                ),
+                tr!(
+                    "将清除本批次的勾选和命名设置，已保存的文件不受影响。",
+                    "將清除本批次的勾選和命名設定，已儲存的檔案不受影響。",
+                    "Selection and naming settings for this batch will be lost. Saved files will be kept."
+                ),
+            ),
             BatchDiscard::All => (
                 tr_format!(
                     "放弃整批 {count} 项？",
@@ -3144,28 +3193,33 @@ impl Shell {
             ),
         };
         let ids: Vec<TaskId> = targets.iter().map(|r| r.task.id).collect();
-        let labels: Vec<String> = targets
-            .iter()
-            .map(|r| {
-                if r.task.status == Status::Done {
-                    tr_format!(
-                        "{} · 保留文件",
-                        "{} · 保留檔案",
-                        "{} · Keep file",
-                        r.task.spec.title
-                    )
-                } else {
-                    r.task.spec.title.clone()
-                }
-            })
-            .collect();
-        let cancel = cx.listener(|this, _, _, cx| {
+        let labels: Vec<String> = if preview {
+            batch.items.iter().map(BatchItem::display_title).collect()
+        } else {
+            targets
+                .iter()
+                .map(|r| {
+                    if r.task.status == Status::Done {
+                        tr_format!(
+                            "{} · 保留文件",
+                            "{} · 保留檔案",
+                            "{} · Keep file",
+                            r.task.spec.title
+                        )
+                    } else {
+                        r.task.spec.title.clone()
+                    }
+                })
+                .collect()
+        };
+        let cancel = cx.listener(|this, _, window, cx| {
             if let Some(st) = &mut this.batch_stage {
                 st.confirm_discard = None;
+                this.stage_focus.focus(window, cx);
                 cx.notify();
             }
         });
-        let confirm = cx.listener(move |this, _, _, cx| {
+        let confirm = cx.listener(move |this, _, window, cx| {
             let Some(scope) = this
                 .batch_stage
                 .as_mut()
@@ -3174,12 +3228,20 @@ impl Shell {
             else {
                 return;
             };
-            this.tasks.update(cx, |tasks, cx| match scope {
-                BatchDiscard::All => tasks.discard_batch(batch_id, cx),
-                BatchDiscard::Failed { kind, .. } => {
-                    tasks.discard_batch_failed_group(batch_id, kind, ids.clone(), cx)
+            this.stage_focus.focus(window, cx);
+            match scope {
+                BatchDiscard::Preview => {
+                    if let Err(error) = this.tasks.read(cx).service().discard_preview(batch_id) {
+                        this.tell(crate::i18n::error(&error), cx);
+                    }
                 }
-            });
+                BatchDiscard::All => this
+                    .tasks
+                    .update(cx, |tasks, cx| tasks.discard_batch(batch_id, cx)),
+                BatchDiscard::Failed { kind, .. } => this.tasks.update(cx, |tasks, cx| {
+                    tasks.discard_batch_failed_group(batch_id, kind, ids.clone(), cx)
+                }),
+            }
             cx.notify();
         });
         div()
@@ -3189,7 +3251,7 @@ impl Shell {
             .top_0()
             .left_0()
             .size_full()
-            .bg(theme::alpha(theme::bg(), 0.52))
+            .bg(theme::alpha(gpui_kit::black(), 0.62))
             .child(
                 div()
                     .id("batch-discard-panel")
@@ -3256,14 +3318,19 @@ impl Shell {
                                     .child(
                                         Button::new(
                                             "batch-discard-confirm",
-                                            tr!("确认放弃", "確認放棄", "Discard"),
+                                            if preview {
+                                                tr!("移除预览", "移除預覽", "Remove preview")
+                                            } else {
+                                                tr!("确认放弃", "確認放棄", "Discard")
+                                            },
                                             ButtonKind::Warn,
                                         )
                                         .disabled(count == 0)
                                         .on_click(confirm),
                                     ),
                             ),
-                    ),
+                    )
+                    .focus_trap("batch-discard-trap", &self.question_focus),
             )
             .into_any_element()
     }
@@ -3505,7 +3572,7 @@ impl Shell {
                                     )
                                     .size(Size::Small)
                                     .on_click(
-                                        move |_, _, cx| {
+                                        move |_, window, cx| {
                                             let _ = shell_act.update(cx, |this, cx| match action {
                                                 FailedGroupAction::PasteCurl => {
                                                     let clip = cx
@@ -3551,16 +3618,15 @@ impl Shell {
                                                     });
                                                 }
                                                 FailedGroupAction::Discard => {
-                                                    if let Some(s) = &mut this.batch_stage
-                                                        && s.batch_id == batch_id
-                                                    {
-                                                        s.confirm_discard =
-                                                            Some(BatchDiscard::Failed {
-                                                                kind,
-                                                                ids: ids.iter().copied().collect(),
-                                                            });
-                                                        cx.notify();
-                                                    }
+                                                    this.request_batch_discard(
+                                                        batch_id,
+                                                        BatchDiscard::Failed {
+                                                            kind,
+                                                            ids: ids.iter().copied().collect(),
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
                                             });
                                         },
@@ -3859,7 +3925,11 @@ fn active_items<'a>(
 fn retryable_ids(rows: &[&Row]) -> Vec<TaskId> {
     rows.iter()
         .filter(|r| {
-            matches!(&r.task.status, Status::Failed(f) if f.kind.retry_helps()) && !r.logging_in()
+            r.idle()
+                && matches!(&r.task.status, Status::Failed(f) if f.kind.retry_helps())
+                && super::multi::row_plan(r)
+                    .actions
+                    .contains(&solen_app::Action::Resume)
         })
         .map(|r| r.task.id)
         .collect()
