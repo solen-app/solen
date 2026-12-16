@@ -686,7 +686,7 @@ async fn multiplex_syncs_control_before_first_request_and_retires_rejected_sessi
         pkg.join("main.py"),
         r#"import time
 from pathlib import Path
-from solen_plugin import Plugin
+from solen_plugin import Plugin, fail
 
 plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
 
@@ -699,7 +699,7 @@ def hello(ctx):
 @plugin.on_control
 def control(update):
     if update.proxy.startswith("socks4:"):
-        raise ValueError("proxy rejected")
+        fail("proxy", "proxy rejected")
 
 @plugin.on("resolve")
 def resolve(ctx, req):
@@ -759,13 +759,18 @@ plugin.run()
         .resolve(&request, Some(&rejected), &cancel)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("proxy rejected"), "{error}");
+    let rejected_error = PluginError::Connection {
+        fault: solen_plugin::ConnectionFault::Proxy,
+        direct: false,
+        detail: "proxy rejected".to_owned(),
+    };
+    assert_eq!(error, rejected_error);
     runner.update_control(Some(None), None, None).await;
     for name in ["entered", "release", "stopped"] {
         std::fs::remove_file(data.join(name)).unwrap();
     }
     let error = during_hello(&rejected).await.unwrap_err();
-    assert!(error.to_string().contains("proxy rejected"), "{error}");
+    assert_eq!(error, rejected_error);
     assert!(data.join("stopped").exists());
     assert_eq!(requests(), expected);
     runner.update_control(Some(None), None, None).await;

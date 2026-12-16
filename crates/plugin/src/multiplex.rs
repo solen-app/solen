@@ -573,6 +573,8 @@ pub struct MultiplexProc {
     flow_tokens: Mutex<Vec<CancellationToken>>,
     draining: AtomicBool,
     closed: AtomicBool,
+    // 仅调速的控制帧省略 proxy，连接故障仍按上次确认的进程代理归类。
+    control_direct: AtomicBool,
     control_error: Mutex<Option<PluginError>>,
     force_kill_cause: Mutex<Option<(Option<u64>, String)>>,
     force_kill_notify: Notify,
@@ -806,6 +808,7 @@ impl MultiplexProc {
             flow_tokens: Mutex::new(Vec::new()),
             draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            control_direct: AtomicBool::new(spec.initial_proxy.is_empty()),
             control_error: Mutex::new(None),
             force_kill_cause: Mutex::new(None),
             force_kill_notify: Notify::new(),
@@ -1013,8 +1016,20 @@ impl MultiplexProc {
 
         match tokio::time::timeout(CONTROL_TIMEOUT, done_rx).await {
             Ok(Ok(Ok(reply))) => match (reply.ok, reply.error) {
-                (Some(_), None) => Ok(()),
-                (None, Some(err)) => Err(err.into_plugin_error(true)),
+                (Some(_), None) => {
+                    if let Some(proxy) = proxy {
+                        self.control_direct
+                            .store(proxy.is_empty(), Ordering::Release);
+                    }
+                    Ok(())
+                }
+                (None, Some(err)) => {
+                    let direct = proxy.map_or_else(
+                        || self.control_direct.load(Ordering::Acquire),
+                        str::is_empty,
+                    );
+                    Err(err.into_plugin_error(direct))
+                }
                 _ => {
                     self.force_kill_due_to(Some(ctrl_id), "control 响应格式违例")
                         .await;

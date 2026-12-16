@@ -1023,6 +1023,9 @@ class Plugin:
         if self._control_hook is not None:
             try:
                 self._control_hook(update)
+            except PluginError as failure:
+                channel.write_terminal(req_id, {"id": req_id, "error": failure.to_wire()})
+                return
             except Exception as err:
                 channel.write_terminal(
                     req_id,
