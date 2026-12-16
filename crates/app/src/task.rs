@@ -610,7 +610,7 @@ pub struct Task {
 pub struct Finished {
     /// MP4 里视频流的时长，没有 MP4 或没有视频流时为第 0 条轨分片的声明时长之和；都没有时与文件任务为 None
     pub duration: Option<std::time::Duration>,
-    /// HLS 为写出的分片与 init 段的字节数（解密后），文件任务为文件的字节数，BT 为选了的文件的字节数
+    /// 主输出文件的字节数。只保存本地 HLS 时为解密后分片与 init 段的总字节数，BT 为选中文件的总字节数
     pub bytes: u64,
     /// MP4 里视频流的宽与高；没有时与文件任务为 None
     pub resolution: Option<(u32, u32)>,

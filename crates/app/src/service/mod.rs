@@ -4644,8 +4644,10 @@ impl Shared {
             let (status, result, leftovers) = match result {
                 Ok(output) => {
                     shared.events.report_output(id, &output);
-                    let result = finished_result(&output, last.duration);
-                    (Status::Done, Some(result), output.leftovers)
+                    match finished_result(&output, last.duration).await {
+                        Ok(result) => (Status::Done, Some(result), output.leftovers),
+                        Err(failure) => (Status::Failed(failure), None, output.leftovers),
+                    }
                 }
                 Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
                 Err(error) => (Status::Failed(Failure::of(&error)), None, Vec::new()),
@@ -5199,7 +5201,29 @@ fn written(output: &Output) -> Vec<PathBuf> {
 }
 
 /// 完成时要记下的结果：合并文件里视频流的时长与宽高，纯音频时取音频流时长，都没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
-fn finished_result(output: &Output, declared: Duration) -> Finished {
+async fn finished_result(output: &Output, declared: Duration) -> Result<Finished, Failure> {
+    // 转封装会移除传输流的包头并写入容器索引，分片总量不能代表合并文件的长度。
+    let bytes = match &output.merged {
+        Some(file) => {
+            let meta = tokio::fs::symlink_metadata(&file.path)
+                .await
+                .map_err(|cause| {
+                    Failure::of(&hs_m3u8_core::Error::Io {
+                        action: "读取成品大小",
+                        path: file.path.clone(),
+                        cause,
+                    })
+                })?;
+            if !meta.is_file() {
+                return Err(Failure {
+                    kind: crate::FailureKind::Disk,
+                    message: format!("{} 不是普通文件", file.path.display()),
+                });
+            }
+            meta.len()
+        }
+        None => output.bytes,
+    };
     let video = output.merged.as_ref().and_then(|file| {
         file.report
             .streams
@@ -5218,16 +5242,16 @@ fn finished_result(output: &Output, declared: Duration) -> Finished {
                 Shape::Video { .. } | Shape::Subtitle { .. } => None,
             })
     });
-    Finished {
+    Ok(Finished {
         duration: video
             .map(|(duration, _)| duration)
             .or(audio_duration)
             .or((declared > Duration::ZERO).then_some(declared)),
-        bytes: output.bytes,
+        bytes,
         resolution: video
             .map(|(_, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
-    }
+    })
 }
 
 /// 切换输出和继续下载是两个独立操作。切换后 MP4 封装失败的任务可直接继续，其他失败原因仍然有效。

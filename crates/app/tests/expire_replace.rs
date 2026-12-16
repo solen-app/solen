@@ -1058,6 +1058,76 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
     service.close().unwrap();
 }
 
+/// 预检和首个分段都正常，后续区间却换成另一版视频。另一个地址在预检后返回等长的登录页。
+#[test]
+fn web_lane_requires_consistent_validators_and_media_after_identification() {
+    let dir = CleanupDir(scratch_dir("web-identity"));
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service_with_example_plugin(&rt, &dir);
+    let base = rt.block_on(async {
+        let page_requests = Arc::new(AtomicUsize::new(0));
+        let app =
+            axum::Router::new().fallback(move |method: Method, headers: HeaderMap, uri: Uri| {
+                let page_requests = page_requests.clone();
+                async move {
+                    if uri.path() == "/login.mp4" {
+                        const PAGE: &[u8] = b"<html>Session expired</html>";
+                        if page_requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                            return serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &[1; PAGE.len()],
+                                "video/mp4",
+                                true,
+                            );
+                        }
+                        return serve_bytes_with_range(&method, &headers, PAGE, "text/html", true);
+                    }
+                    let start = headers
+                        .get(header::RANGE)
+                        .is_none_or(|h| h.to_str().unwrap().starts_with("bytes=0-"));
+                    let body = [if start { 1 } else { 2 }; 8192];
+                    let mut response = if start {
+                        serve_expiring_at_offset(
+                            &method,
+                            &headers,
+                            &body,
+                            "video/mp4",
+                            4096,
+                            StatusCode::GONE,
+                        )
+                    } else {
+                        serve_bytes_with_range(&method, &headers, &body, "video/mp4", true)
+                    };
+                    let tag = if start { r#""a""# } else { r#""b""# };
+                    response
+                        .headers_mut()
+                        .insert(header::ETAG, tag.parse().unwrap());
+                    response
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    for (name, kind) in [
+        ("mix", FailureKind::SourceChanged),
+        ("login", FailureKind::WebDenied),
+    ] {
+        let url = format!("https://example.test/v/{name}?src={base}/{name}.mp4&title={name}");
+        let mut tasks = rt.block_on(service.paste(&url, &dir, 1)).unwrap();
+        let id = tasks.remove(0).unwrap().id;
+        let status = rt.block_on(wait_ended(&mut events, id));
+        assert!(
+            matches!(&status,Status::Failed(f) if f.kind == kind),
+            "{status:?}"
+        );
+        assert!(!dir.join(format!("{name}.mp4")).exists());
+    }
+    service.close().unwrap();
+}
+
 /// 插件网页视频（`Kind::Web`）换源测试：
 /// 下载部分字节后旧分轨地址变 `410`，粘贴另一视频编号报 `VideoIdentityChanged`，
 /// 粘贴同视频但分轨首段异内容报 `PrefixMismatch`，粘贴同视频新签名地址通过已下载的 80 KiB 比对并断点续传完成。

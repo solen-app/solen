@@ -339,6 +339,10 @@ async fn check_video(client: &mut Client, id: i64, height: u64, seconds: f64, au
     ended(client, id, "done").await;
     let got = client.call("tasks.get", json!({"id":id})).await.unwrap();
     let path = got["task"]["outputs"][0].as_str().unwrap();
+    assert_eq!(
+        got["task"]["result"]["bytes"],
+        std::fs::metadata(path).unwrap().len()
+    );
     let probe = Command::new("ffprobe")
         .args([
             "-v",
