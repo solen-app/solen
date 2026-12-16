@@ -599,7 +599,12 @@ fn summary(label: &str, result: &Finished) -> String {
     if let Some((width, height)) = result.resolution {
         parts.push(format!("{width}×{height}"));
     }
-    parts.push(format::bytes(result.bytes));
+    let bytes = format::bytes(result.bytes);
+    parts.push(if result.segment_bytes {
+        tr_format!("分片合计 {bytes}", "片段合計 {bytes}", "Segments · {bytes}")
+    } else {
+        bytes
+    });
     parts.join(" · ")
 }
 

@@ -54,10 +54,10 @@ pub(super) enum PendingBulk {
         action: Action,
         ids: Vec<TaskId>,
     },
-    /// 仅列出会丢失进度的文件。执行时仍由服务一次暂停整个批次，避免队列补位。
+    /// 仅列出可能丢失内容的任务。执行时仍由服务一次暂停整个批次，避免队列补位。
     PauseBatch {
         batch_id: BatchId,
-        files: Vec<TaskId>,
+        ids: Vec<TaskId>,
     },
 }
 
@@ -608,12 +608,16 @@ impl Shell {
         cx.notify();
     }
 
-    fn non_resumable_files(&self, batch_id: BatchId, cx: &Context<Self>) -> Vec<TaskId> {
+    fn batch_pause_risks(&self, batch_id: BatchId, cx: &Context<Self>) -> Vec<TaskId> {
         self.tasks
             .read(cx)
             .rows()
             .iter()
-            .filter(|row| row.task.batch_id == Some(batch_id) && loses_progress(row))
+            .filter(|row| {
+                row.task.batch_id == Some(batch_id)
+                    && (loses_progress(row)
+                        || (row.task.status == Status::Running && row.recording()))
+            })
             .map(|row| row.task.id)
             .collect()
     }
@@ -624,12 +628,12 @@ impl Shell {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
-        let files = self.non_resumable_files(batch_id, cx);
-        if files.is_empty() {
+        let ids = self.batch_pause_risks(batch_id, cx);
+        if ids.is_empty() {
             self.tasks
                 .update(cx, |tasks, cx| tasks.pause_batch(batch_id, cx));
         } else {
-            self.confirm_bulk = Some(PendingBulk::PauseBatch { batch_id, files });
+            self.confirm_bulk = Some(PendingBulk::PauseBatch { batch_id, ids });
             self.question_focus.focus(window, cx);
             cx.notify();
         }
@@ -637,9 +641,9 @@ impl Shell {
 
     fn still_valid(&self, request: &PendingBulk, cx: &Context<Self>) -> bool {
         match request {
-            PendingBulk::PauseBatch { batch_id, files } => {
+            PendingBulk::PauseBatch { batch_id, ids } => {
                 self.list.read(cx).selected_batch() == Some(*batch_id)
-                    && self.non_resumable_files(*batch_id, cx) == *files
+                    && self.batch_pause_risks(*batch_id, cx) == *ids
             }
             PendingBulk::Tasks {
                 action: Action::Pause,
@@ -768,18 +772,40 @@ impl Shell {
         let tasks = self.tasks.read(cx);
         let (action, ids) = match r {
             PendingBulk::Tasks { action, ids } => (*action, ids),
-            PendingBulk::PauseBatch { files, .. } => (Action::Pause, files),
+            PendingBulk::PauseBatch { ids, .. } => (Action::Pause, ids),
         };
         let discard = action == Action::Discard;
         let unchanged = self.still_valid(r, cx);
         let n = ids.len();
         let pausing = action == Action::Pause;
-        let title = if matches!(r, PendingBulk::PauseBatch { .. }) {
-            tr!(
-                "暂停整批？以下文件不支持续传，将从头下载",
-                "暫停整批？以下檔案不支援續傳，將從頭下載",
-                "Pause the entire batch? These files will restart from the beginning."
-            )
+        let batch = matches!(r, PendingBulk::PauseBatch { .. });
+        let title = if batch {
+            let live = ids
+                .iter()
+                .filter_map(|id| tasks.row(*id))
+                .any(Row::recording);
+            let files = ids
+                .iter()
+                .filter_map(|id| tasks.row(*id))
+                .any(loses_progress);
+            match (live, files) {
+                (true, true) => tr!(
+                    "暂停整批？直播可能缺片，以下文件需要从头下载",
+                    "暫停整批？直播可能缺片，以下檔案需要從頭下載",
+                    "Pause the entire batch? Recordings may have gaps and these files will restart."
+                ),
+                (true, false) => tr!(
+                    "暂停整批？暂停期间的直播内容可能无法补录",
+                    "暫停整批？暫停期間的直播內容可能無法補錄",
+                    "Pause the entire batch? Live footage missed during the pause may be lost."
+                ),
+                (false, true) => tr!(
+                    "暂停整批？以下文件不支持续传，将从头下载",
+                    "暫停整批？以下檔案不支援續傳，將從頭下載",
+                    "Pause the entire batch? These files will restart from the beginning."
+                ),
+                (false, false) => tr!("暂停整批？", "暫停整批？", "Pause the entire batch?"),
+            }
             .to_owned()
         } else if pausing && n == 1 {
             tr!(
@@ -810,7 +836,7 @@ impl Shell {
         let rows = ids
             .iter()
             .filter_map(|id| tasks.row(*id))
-            .filter(|row| !pausing || loses_progress(row))
+            .filter(|row| !pausing || batch || loses_progress(row))
             .map(|row| multi_table_row(row, tasks.queue_rank(row.task.id), Instant::now()));
         let action = if pausing {
             tr!("仍然暂停", "仍然暫停", "Pause anyway")

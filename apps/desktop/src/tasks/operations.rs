@@ -696,7 +696,7 @@ impl Tasks {
             .task
             .result
             .as_ref()
-            .filter(|_| video || spec.file().is_some())
+            .filter(|res| !res.segment_bytes && (video || spec.file().is_some()))
             .map(|res| res.bytes);
         row.reading += 1;
         let reading = row.reading;
@@ -1413,8 +1413,14 @@ fn check_paths(
             )
             .map_err(unavailable)?;
             sum.sha256.as_deref() == Some(expected)
+        } else if let Some(size) = size {
+            path.file_name() == main.file_name() && size == meta.len()
         } else {
-            path.file_name() == main.file_name() && size == Some(meta.len())
+            return Err(tr!(
+                "记录中没有成片大小或 SHA-256，无法核对新位置。请把文件放回原目录。",
+                "紀錄中沒有成片大小或 SHA-256，無法核對新位置。請把檔案放回原目錄。",
+                "No saved file size or SHA-256 to verify this file. Return it to its original folder."
+            ).to_owned());
         };
         if !matches {
             return Err(tr!(
@@ -1446,7 +1452,11 @@ fn check_paths(
     let mut mismatch = false;
     for (index, path) in outputs.iter().enumerate() {
         match path.metadata() {
-            Ok(meta) if index == 0 && size.is_some_and(|n| !meta.is_file() || n != meta.len()) => {
+            Ok(meta)
+                if index == 0
+                    && ((video || size.is_some()) && !meta.is_file()
+                        || size.is_some_and(|n| n != meta.len())) =>
+            {
                 mismatch = true;
             }
             Ok(meta) if index > 0 && !meta.is_dir() => continue,
@@ -1511,6 +1521,12 @@ mod output_tests {
         std::fs::rename(&src, &dst).unwrap();
         assert!(check(None).is_err());
         assert_eq!(check(Some(dst.clone())).unwrap().shown.as_ref(), Some(&dst));
+        assert!(
+            check_paths(paths, true, Some(dst.clone()), Some(&expected), None)
+                .unwrap()
+                .playable
+        );
+        assert!(check_paths(paths, true, Some(dst.clone()), None, None).is_err());
         std::fs::write(&dst, b"mismatch").unwrap();
         assert!(check(Some(dst)).is_err());
         std::fs::write(&src, b"short").unwrap();
@@ -1518,6 +1534,7 @@ mod output_tests {
         std::fs::remove_file(&src).unwrap();
         std::fs::create_dir(&src).unwrap();
         assert!(check(None).is_err());
+        assert!(check_paths(paths, true, None, None, None).is_err());
         let secondary = root.join("hls");
         std::fs::create_dir(&secondary).unwrap();
         let fallback = check_paths(&[src, secondary.clone()], true, None, None, Some(8)).unwrap();

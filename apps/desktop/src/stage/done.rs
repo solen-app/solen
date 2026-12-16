@@ -20,7 +20,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 Stat::new(tr!("时长", "時長", "Duration"), format::clock(duration))
             }),
         );
-        cells.push(stats::bytes(tr!("大小", "大小", "Size"), result.bytes));
+        let size_label = if result.segment_bytes {
+            tr!("分片合计", "片段合計", "Segments")
+        } else {
+            tr!("大小", "大小", "Size")
+        };
+        cells.push(stats::bytes(size_label, result.bytes));
         cells.extend(result.resolution.map(|(width, height)| {
             Stat::new(
                 tr!("画面", "畫面", "Resolution"),
@@ -371,6 +376,7 @@ mod tests {
         done.task.result = Some(Finished {
             duration: Some(Duration::from_secs(48 * 60 + 12)),
             bytes: 1_420_000_000,
+            segment_bytes: false,
             resolution: Some((1920, 1080)),
         });
         let seen = scene(&done, &around());
