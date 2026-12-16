@@ -45,6 +45,7 @@ workspace = true
 # 放进去（各平台的位置见 about.rs 的 installed_notices）
 [package.metadata.packager]
 product-name = "Solen"
+authors = ["Solen maintainers <haose.xh@gmail.com>"]
 identifier = "io.github.solen-app.solen"
 description = "桌面下载器：HLS、BT 种子与磁力、直链、网盘云离线与网页视频"
 before-packaging-command = "cargo build --release --locked -p solen"
