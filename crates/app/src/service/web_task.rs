@@ -1050,7 +1050,6 @@ impl Shared {
                     output.work_dir = Some(part_dir);
                     let mut request = FileRequest::new(source, output);
                     request.chunk_size = format.chunk_size.and_then(NonZeroU64::new);
-                    request.speed_limit = *ctx.speed_limit.borrow();
                     self.fetch_file(request, ctx, reporter).await?
                 };
                 let bytes = size_of(&work_file).await?;
@@ -1076,6 +1075,8 @@ impl Shared {
             request,
             &part_dir,
             true,
+            || self.speed.enter_relay(),
+            ctx.speed_limit,
             ctx.cancel,
         )
         .await

@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{SeekFrom, Write as _};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -20,7 +21,9 @@ use reqwest::header::{
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use solen_relay::SpeedLimit;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::sync::watch;
 
 /// 限制单次比对占用的内存。连续的大区间拆成多个请求，所有区间均须匹配。
 const VERIFY_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
@@ -585,6 +588,7 @@ async fn read_stream_prefix(
     url: &Url,
     max_bytes: usize,
     idle_timeout: Duration,
+    limits: Option<(&SpeedLimit, &SpeedLimit)>,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::with_capacity(max_bytes.min(HTML_SNIFF_STREAM_BYTES));
@@ -597,6 +601,12 @@ async fn read_stream_prefix(
             Ok(Ok(Some(chunk))) => {
                 let remain = max_bytes - out.len();
                 let take = chunk.len().min(remain);
+                if let Some((global, task)) = limits {
+                    cancel
+                        .run_until_cancelled(global.throttle(task, take))
+                        .await
+                        .ok_or(CoreError::Cancelled)?;
+                }
                 out.extend_from_slice(&chunk[..take]);
                 if out.len() >= max_bytes {
                     break;
@@ -676,6 +686,7 @@ pub(crate) async fn sniff_ambiguous_html(
         &source.url,
         HTML_SNIFF_STREAM_BYTES,
         source.http.timeouts.read_idle,
+        None,
         cancel,
     )
     .await?;
@@ -688,6 +699,8 @@ pub(crate) async fn verify_saved_ranges(
     local: &LocalFileState,
     source: &Source,
     info: &FileInfo,
+    chunk_size: Option<NonZeroU64>,
+    limits: (&SpeedLimit, &SpeedLimit),
     cancel: &CancellationToken,
 ) -> Result<RangeCheck, CoreError> {
     let Some(last) = local.ranges.last() else {
@@ -719,11 +732,14 @@ pub(crate) async fn verify_saved_ranges(
     let mut data = tokio::fs::File::from_std(handle);
     let mut saved = Vec::new();
     let etag = strong_etag(info.etag.as_deref());
+    let window = chunk_size.map_or(VERIFY_WINDOW_BYTES, |size| {
+        size.get().min(VERIFY_WINDOW_BYTES)
+    });
     for range in &local.ranges {
         let mut start = range.start;
         data.seek(SeekFrom::Start(start)).await.map_err(disk)?;
         while start < range.end {
-            let len = (range.end - start).min(VERIFY_WINDOW_BYTES);
+            let len = (range.end - start).min(window);
             let end = start + len - 1;
             let resp = send_controlled_get(source, Some((start, end)), cancel).await?;
             let status = resp.status().as_u16();
@@ -746,6 +762,7 @@ pub(crate) async fn verify_saved_ranges(
                     &source.url,
                     HTML_SNIFF_STREAM_BYTES,
                     source.http.timeouts.read_idle,
+                    Some(limits),
                     cancel,
                 )
                 .await?;
@@ -782,6 +799,7 @@ pub(crate) async fn verify_saved_ranges(
                 &source.url,
                 len as usize + 1,
                 source.http.timeouts.read_idle,
+                Some(limits),
                 cancel,
             )
             .await?;
@@ -1010,11 +1028,13 @@ pub(crate) fn add_navigating_headers(url: &Url, headers: &mut Vec<(String, Strin
 /// - 若上游已变成 HTML 页面、播放列表或不再支持断点续传（`downloaded_bytes > 0 && !accepts_ranges`），立即返回 `CoreError::NotExpected`；
 /// - 若已有续传记录（`local.has_record`）且远端仍是支持 `Range` 的非 HTML 二进制文件，仅长度或验证器变化时交由核心 `start_file`
 ///   报 `WorkDirProblem::FileChanged`（归类为 `SourceChanged` 而非「地址过期」）。
-pub(crate) async fn preflight_and_start_file(
+pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
     engine: &Engine,
     mut request: FileRequest,
     work_dir: &Path,
     expect_non_html: bool,
+    enter_relay: impl FnOnce() -> G,
+    speed: &watch::Receiver<Option<NonZeroU64>>,
     cancel: &CancellationToken,
 ) -> Result<Job<FileOutput, FileProgress>, CoreError> {
     if cancel.is_cancelled() {
@@ -1066,17 +1086,39 @@ pub(crate) async fn preflight_and_start_file(
                         || local.url_digest.as_deref()
                             != Some(&sha256_hex(request.source.url.as_str())))
                 {
+                    let changed = || CoreError::WorkDir {
+                        path: work_dir.to_owned(),
+                        problem: WorkDirProblem::FileChanged,
+                    };
                     if local
                         .recorded_length
                         .is_some_and(|len| Some(len) != info.length)
-                        || verify_saved_ranges(work_dir, &local, &request.source, &info, cancel)
-                            .await?
-                            != RangeCheck::Verified
                     {
-                        return Err(CoreError::WorkDir {
-                            path: work_dir.to_owned(),
-                            problem: WorkDirProblem::FileChanged,
-                        });
+                        return Err(changed());
+                    }
+                    let matching = {
+                        let relay = enter_relay();
+                        let mut speed = speed.clone();
+                        let task = SpeedLimit::new(*speed.borrow_and_update());
+                        let checking = verify_saved_ranges(
+                            work_dir,
+                            &local,
+                            &request.source,
+                            &info,
+                            request.chunk_size,
+                            (relay.as_ref(), &task),
+                            cancel,
+                        );
+                        tokio::pin!(checking);
+                        loop {
+                            tokio::select! {
+                                result = &mut checking => break result?,
+                                Ok(()) = speed.changed() => task.set(*speed.borrow_and_update()),
+                            }
+                        }
+                    };
+                    if matching != RangeCheck::Verified {
+                        return Err(changed());
                     }
                     if cancel.is_cancelled() {
                         return Err(CoreError::Cancelled);
@@ -1106,6 +1148,7 @@ pub(crate) async fn preflight_and_start_file(
     if cancel.is_cancelled() {
         return Err(CoreError::Cancelled);
     }
+    request.speed_limit = *speed.borrow();
     engine.start_file(request)
 }
 

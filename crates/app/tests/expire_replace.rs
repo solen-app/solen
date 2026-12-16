@@ -1052,8 +1052,10 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
         .unwrap();
     assert!(matches!(out_fresh, ReplaceOutcome::Resumed(_)));
     assert_eq!(rt.block_on(wait_ended(&mut events, id)), Status::Done);
-    let mp4_path = service.task(id).unwrap().spec.outputs()[0].to_path_buf();
-    assert!(std::fs::metadata(&mp4_path).unwrap().len() > 0);
+    let task = service.task(id).unwrap();
+    let bytes = std::fs::metadata(task.spec.outputs()[0]).unwrap().len();
+    assert!(bytes > 0);
+    assert_eq!(task.result.unwrap().bytes, bytes);
 
     service.close().unwrap();
 }

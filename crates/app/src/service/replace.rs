@@ -1,5 +1,6 @@
 //! 过期下载任务的三种换源方式、复用本地已下进度前的多重身份核对，以及无法确认时的另存重下与内置网页重新取址。
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1144,8 +1145,19 @@ impl Shared {
 
             if reasons.is_empty()
                 && let Some(reason) = MismatchItem::from_ranges(
-                    file::verify_saved_ranges(&work_dir, &local, &source, info, &flow.cancel)
-                        .await?,
+                    file::verify_saved_ranges(
+                        &work_dir,
+                        &local,
+                        &source,
+                        info,
+                        file_spec.chunk_size,
+                        (
+                            self.speed.enter_relay().as_ref(),
+                            &solen_relay::SpeedLimit::new(task.speed_limit),
+                        ),
+                        &flow.cancel,
+                    )
+                    .await?,
                 )
             {
                 reasons.push(reason);
@@ -1628,6 +1640,11 @@ impl Shared {
                                         &local,
                                         &src,
                                         &info,
+                                        fmt.chunk_size.and_then(NonZeroU64::new),
+                                        (
+                                            self.speed.enter_relay().as_ref(),
+                                            &solen_relay::SpeedLimit::new(task.speed_limit),
+                                        ),
                                         &flow.cancel,
                                     )
                                     .await?,

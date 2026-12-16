@@ -3911,7 +3911,7 @@ impl Shared {
         proxy: Proxy,
         headers: &[(String, String)],
     ) -> Result<FileRun, Error> {
-        let mut request = file_request(task, file, proxy, headers)?;
+        let request = file_request(task, file, proxy, headers)?;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?;
         let expect_non_html =
             !crate::file::is_html_expected(&file.path, file.expected.content_type.as_deref());
@@ -3924,13 +3924,14 @@ impl Shared {
         let work = Box::pin({
             let cancel = cancel.clone();
             async move {
-                request.speed_limit = *speed_rx.borrow_and_update();
                 let source_for_recheck = request.source.clone();
                 let job = crate::file::preflight_and_start_file(
                     &engine,
                     request,
                     &work_dir,
                     expect_non_html,
+                    || speed.enter_relay(),
+                    &speed_rx,
                     &cancel,
                 )
                 .await?;
