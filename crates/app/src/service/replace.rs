@@ -24,7 +24,7 @@ use super::prepare::{
 use super::resolve::proxy_url_for;
 use super::web_task::{self, lanes};
 use super::{Control, Ending, Event, Handle, Run, Shared, lock};
-use crate::file::{self, RemoteRangeSlice};
+use crate::file::{self, RangeCheck};
 use crate::intake::Intake;
 use crate::page::{MIN_AUTO_ADOPT_FILE_BYTES, PageEvent, document_headers, headers_for};
 use crate::web::{Container, Route, route};
@@ -60,7 +60,7 @@ pub enum MismatchItem {
     EtagChanged { expected: String, actual: String },
     /// Last-Modified 不一致
     LastModifiedChanged { expected: String, actual: String },
-    /// 首段字节（或流媒体已下分片）与本地已下数据逐字节比对不一致
+    /// 已下载的文件区间或流媒体分片与新来源不一致
     PrefixMismatch,
     /// 流媒体点播/直播形态不一致
     LiveMismatch {
@@ -76,6 +76,20 @@ pub enum MismatchItem {
 }
 
 impl MismatchItem {
+    fn from_ranges(check: RangeCheck) -> Option<Self> {
+        match check {
+            RangeCheck::Verified => None,
+            RangeCheck::Changed => Some(Self::PrefixMismatch),
+            RangeCheck::NoRanges => Some(Self::NoRanges),
+            RangeCheck::Html => Some(Self::HtmlPage {
+                for_playlist: false,
+            }),
+            RangeCheck::SizeChanged { expected, actual } => {
+                Some(Self::SizeChanged { expected, actual })
+            }
+        }
+    }
+
     /// 稳定的机器可读差异代码（供控制协议与测试断言）。
     pub fn code(&self) -> &'static str {
         match self {
@@ -151,9 +165,9 @@ impl MismatchItem {
                 Language::English => format!("Last-Modified differs: {expected} → {actual}"),
             },
             MismatchItem::PrefixMismatch => match lang {
-                Language::Hans => "首段内容不一致".to_owned(),
-                Language::Hant => "首段內容不一致".to_owned(),
-                Language::English => "Initial byte range does not match local data".to_owned(),
+                Language::Hans => "已下载部分与新来源不一致".to_owned(),
+                Language::Hant => "已下載部分與新來源不一致".to_owned(),
+                Language::English => "The downloaded data does not match the new source".to_owned(),
             },
             MismatchItem::LiveMismatch {
                 expected_live,
@@ -1128,54 +1142,13 @@ impl Shared {
                 }
             }
 
-            // 本地已有已下载字节时，向新地址发起单次受控 Range 纯内存请求（前 min(首段已下长度, 64 KiB)）逐字节比对
             if reasons.is_empty()
-                && downloaded > 0
-                && let Some((start, local_slice)) = &local.first_slice
-                && let Some(total_len) = info.length
+                && let Some(reason) = MismatchItem::from_ranges(
+                    file::verify_saved_ranges(&work_dir, &local, &source, info, &flow.cancel)
+                        .await?,
+                )
             {
-                let required_end = start.saturating_add(local_slice.len() as u64);
-                if downloaded > total_len || required_end > total_len {
-                    reasons.push(MismatchItem::SizeChanged {
-                        expected: downloaded.max(required_end),
-                        actual: Some(total_len),
-                    });
-                } else {
-                    match file::fetch_remote_range_slice(
-                        &source,
-                        total_len,
-                        (*start, local_slice.len()),
-                        &flow.cancel,
-                    )
-                    .await?
-                    {
-                        RemoteRangeSlice::Bytes(remote_slice) => {
-                            if remote_slice != *local_slice {
-                                reasons.push(MismatchItem::PrefixMismatch);
-                            }
-                        }
-                        RemoteRangeSlice::RangeIgnored {
-                            head_is_html: true, ..
-                        } if expect_non_html => {
-                            reasons.push(MismatchItem::HtmlPage {
-                                for_playlist: false,
-                            });
-                        }
-                        RemoteRangeSlice::RangeIgnored { .. } => {
-                            reasons.push(MismatchItem::NoRanges);
-                        }
-                        RemoteRangeSlice::RangeMismatch { actual_total } => {
-                            if actual_total.is_some_and(|t| t != total_len) {
-                                reasons.push(MismatchItem::SizeChanged {
-                                    expected: total_len,
-                                    actual: actual_total,
-                                });
-                            } else {
-                                reasons.push(MismatchItem::NoRanges);
-                            }
-                        }
-                    }
-                }
+                reasons.push(reason);
             }
         }
 
@@ -1649,49 +1622,18 @@ impl Shared {
                                     });
                                     break;
                                 }
-                                if let Some((start, local_slice)) = &local.first_slice
-                                    && let Some(total_len) = info.length
-                                {
-                                    let required_end =
-                                        start.saturating_add(local_slice.len() as u64);
-                                    if local.downloaded_bytes > total_len
-                                        || required_end > total_len
-                                    {
-                                        reasons.push(MismatchItem::SizeChanged {
-                                            expected: local.downloaded_bytes.max(required_end),
-                                            actual: Some(total_len),
-                                        });
-                                        break;
-                                    }
-                                    match file::fetch_remote_range_slice(
+                                if let Some(reason) = MismatchItem::from_ranges(
+                                    file::verify_saved_ranges(
+                                        &part_dir,
+                                        &local,
                                         &src,
-                                        total_len,
-                                        (*start, local_slice.len()),
+                                        &info,
                                         &flow.cancel,
                                     )
-                                    .await?
-                                    {
-                                        RemoteRangeSlice::Bytes(remote_slice) => {
-                                            if remote_slice != *local_slice {
-                                                reasons.push(MismatchItem::PrefixMismatch);
-                                                break;
-                                            }
-                                        }
-                                        RemoteRangeSlice::RangeIgnored {
-                                            head_is_html: true,
-                                            ..
-                                        } => {
-                                            reasons.push(MismatchItem::HtmlPage {
-                                                for_playlist: false,
-                                            });
-                                            break;
-                                        }
-                                        RemoteRangeSlice::RangeIgnored { .. }
-                                        | RemoteRangeSlice::RangeMismatch { .. } => {
-                                            reasons.push(MismatchItem::NoRanges);
-                                            break;
-                                        }
-                                    }
+                                    .await?,
+                                ) {
+                                    reasons.push(reason);
+                                    break;
                                 }
                                 lane_rewrites.push((
                                     part_dir,
@@ -2521,7 +2463,7 @@ mod tests {
 
         assert_eq!(
             MismatchItem::PrefixMismatch.text(Language::Hans),
-            "首段内容不一致"
+            "已下载部分与新来源不一致"
         );
         assert_eq!(
             MismatchItem::TrackMissing.text(Language::Hant),

@@ -1,18 +1,18 @@
-//! 本地文件安全打开、文件下载防 HTML 伪装预检、纯内存受控 Range 首段比对与流媒体已下分片只读复核。
+//! 本地文件安全打开、文件下载防 HTML 伪装预检、已下载区间的逐字节比对与流媒体已下分片只读复核。
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{SeekFrom, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use hs_m3u8_core::{
     CancellationToken, Engine, Error as CoreError, FileInfo, FileOutput, FileProgress, FileRequest,
     HttpErrorKind, Job, JobRequest, MergedFile, OutputOptions, Proxy, Resource, Source, Target,
-    Url,
+    Url, WorkDirProblem,
 };
 use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
@@ -20,9 +20,10 @@ use reqwest::header::{
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-/// 换源核对本地已有进度时的首段字节比对窗口上限（64 KiB）。
-pub const VERIFY_WINDOW_BYTES: u64 = 64 * 1024;
+/// 限制单次比对占用的内存。连续的大区间拆成多个请求，所有区间均须匹配。
+const VERIFY_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 嗅探无明确 MIME 的响应是否为 HTML 错误页/登录页的流式首部读取上限（4 KiB）。
 const HTML_SNIFF_STREAM_BYTES: usize = 4 * 1024;
@@ -42,8 +43,6 @@ const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 const DEFAULT_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 不跟随符号链接，打开 FIFO 时不等待写入者。读取前须用句柄的元数据确认是普通文件。
 pub(crate) fn open_no_follow(path: &Path) -> std::io::Result<File> {
@@ -152,18 +151,19 @@ pub(crate) fn sha256_hex(input: &str) -> String {
 }
 
 /// 本地文件任务目录（`<work_dir>`）中的已落盘状态快照。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct LocalFileState {
     pub has_record: bool,
     pub recorded_length: Option<u64>,
     pub recorded_etag: Option<String>,
     pub recorded_last_modified: Option<String>,
     pub downloaded_bytes: u64,
-    /// 第一个已落盘范围的起点与前 `min(段长, 64 KiB)` 字节，供换源时与新地址发起首段 Range 逐字节比对。
-    pub first_slice: Option<(u64, Vec<u8>)>,
+    ranges: Vec<Range<u64>>,
+    url_digest: Option<String>,
+    has_identity: bool,
 }
 
-/// 读取文件任务目录中的 `job.json`、`ranges.json` 与首个已落盘段字节。目录或记录尚未创建时返回默认空状态；
+/// 目录或记录尚未创建时返回默认空状态。
 /// 记录存在但格式损坏或读取失败时如实返回错误。
 pub(crate) fn read_local_file_state(work_dir: &Path) -> Result<LocalFileState, String> {
     let job_path = work_dir.join("job.json");
@@ -198,7 +198,7 @@ pub(crate) fn read_local_file_state(work_dir: &Path) -> Result<LocalFileState, S
 
     let ranges_path = work_dir.join("ranges.json");
     let mut downloaded_bytes = 0u64;
-    let mut first_range: Option<(u64, u64)> = None;
+    let mut ranges: Vec<Range<u64>> = Vec::new();
     if ranges_path
         .try_exists()
         .map_err(|e| format!("检查 {} 失败：{e}", ranges_path.display()))?
@@ -225,37 +225,15 @@ pub(crate) fn read_local_file_state(work_dir: &Path) -> Result<LocalFileState, S
             if end <= start {
                 return Err(format!("{} 含空或倒置范围", ranges_path.display()));
             }
-            downloaded_bytes = downloaded_bytes.saturating_add(end - start);
-            if first_range.is_none() {
-                first_range = Some((start, end));
+            if ranges.last().is_some_and(|prev| prev.end > start)
+                || recorded_length.is_some_and(|len| end > len)
+            {
+                return Err(format!("{} 区间次序或边界错误", ranges_path.display()));
             }
+            downloaded_bytes += end - start;
+            ranges.push(start..end);
         }
     }
-
-    let first_slice = match first_range {
-        Some((start, end)) => {
-            let data_path = work_dir.join("data");
-            let mut file = open_no_follow(&data_path)
-                .map_err(|e| format!("打开 {} 失败：{e}", data_path.display()))?;
-            let meta = file
-                .metadata()
-                .map_err(|e| format!("读取 {} 元数据失败：{e}", data_path.display()))?;
-            if !meta.file_type().is_file() {
-                return Err(format!("{} 不是普通文件", data_path.display()));
-            }
-            let take = (end - start).min(VERIFY_WINDOW_BYTES) as usize;
-            if meta.len() < start.saturating_add(take as u64) {
-                return Err(format!("{} 长度短于已记录的范围", data_path.display()));
-            }
-            file.seek(SeekFrom::Start(start))
-                .map_err(|e| format!("定位 {} 失败：{e}", data_path.display()))?;
-            let mut buf = vec![0u8; take];
-            file.read_exact(&mut buf)
-                .map_err(|e| format!("读取 {} 已下载首段失败：{e}", data_path.display()))?;
-            Some((start, buf))
-        }
-        None => None,
-    };
 
     Ok(LocalFileState {
         has_record: true,
@@ -263,7 +241,12 @@ pub(crate) fn read_local_file_state(work_dir: &Path) -> Result<LocalFileState, S
         recorded_etag,
         recorded_last_modified,
         downloaded_bytes,
-        first_slice,
+        ranges,
+        url_digest: job_val
+            .get("url_digest")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        has_identity: job_val.get("identity_digest").is_some_and(Value::is_string),
     })
 }
 
@@ -292,6 +275,8 @@ pub(crate) fn rewrite_file_workdir_source(
     if obj.get("kind").and_then(Value::as_str) != Some("file") {
         return Err(format!("{} 不是文件任务记录", job_path.display()));
     }
+    // 换源后依据新来源的验证器续传，不沿用先前的内容担保。
+    obj.insert("identity_digest".to_owned(), Value::Null);
     obj.insert(
         "url_digest".to_owned(),
         Value::String(sha256_hex(new_url.as_str())),
@@ -323,32 +308,23 @@ pub(crate) fn restore_file_workdir_job(work_dir: &Path, prev_bytes: &[u8]) -> Re
 
 fn write_job_json_atomic(work_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     let job_path = work_dir.join("job.json");
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let part_path = work_dir.join(format!("job.json.part.{pid}.{seq}"));
-    {
-        let mut part = File::create(&part_path)
-            .map_err(|e| format!("创建 {} 失败：{e}", part_path.display()))?;
-        part.write_all(bytes)
-            .map_err(|e| format!("写入 {} 失败：{e}", part_path.display()))?;
-        part.sync_all()
-            .map_err(|e| format!("同步 {} 失败：{e}", part_path.display()))?;
-    }
-    fs::rename(&part_path, &job_path).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        format!("原子替换 {} 失败：{e}", job_path.display())
-    })
+    let mut part = tempfile::NamedTempFile::new_in(work_dir)
+        .map_err(|e| format!("在 {} 创建临时记录失败：{e}", work_dir.display()))?;
+    part.write_all(bytes)
+        .and_then(|()| part.as_file().sync_all())
+        .map_err(|e| format!("写入 {} 失败：{e}", part.path().display()))?;
+    part.persist(&job_path)
+        .map_err(|e| format!("原子替换 {} 失败：{e}", job_path.display()))?;
+    Ok(())
 }
 
-/// 单次受控 Range 首段读取的结果。
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RemoteRangeSlice {
-    /// 成功读回精确范围 `[start, start + len)` 的字节
-    Bytes(Vec<u8>),
-    /// 服务器忽略了 `Range`（如回退 `200 OK` 错误页/登录页）
-    RangeIgnored { status: u16, head_is_html: bool },
-    /// 服务器返回的 `Content-Range` 与请求区间或预期总长度不一致
-    RangeMismatch { actual_total: Option<u64> },
+pub(crate) enum RangeCheck {
+    Verified,
+    Changed,
+    Html,
+    NoRanges,
+    SizeChanged { expected: u64, actual: Option<u64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -706,85 +682,123 @@ pub(crate) async fn sniff_ambiguous_html(
     Ok(looks_like_html_bytes(&prefix))
 }
 
-/// 向远端文件发起单次受控 `Range: bytes=start-(start+len-1)` 纯内存请求并强校验 `206 Partial Content` 与 `Content-Range`
-/// （零磁盘文件分配、严拒 `200 OK` 整包回退）。
-pub(crate) async fn fetch_remote_range_slice(
+/// 按已写入区间核对数据，不读取稀疏文件中未下载的空洞。同名 ETag 仅在同一资源内可比较。
+pub(crate) async fn verify_saved_ranges(
+    work_dir: &Path,
+    local: &LocalFileState,
     source: &Source,
-    total_len: u64,
-    (start, len): (u64, usize),
+    info: &FileInfo,
     cancel: &CancellationToken,
-) -> Result<RemoteRangeSlice, CoreError> {
-    let Some(end) = start
-        .checked_add(len as u64)
-        .filter(|&end| len > 0 && end <= total_len)
-    else {
-        return Err(CoreError::InvalidInput(format!(
-            "首段校验范围无效：start={start}, len={len}, total={total_len}"
-        )));
+) -> Result<RangeCheck, CoreError> {
+    let Some(last) = local.ranges.last() else {
+        return Ok(RangeCheck::Verified);
     };
-    let end_inclusive = end - 1;
-    let resp = send_controlled_get(source, Some((start, end_inclusive)), cancel).await?;
-    let status = resp.status().as_u16();
-    if status != 206 {
-        if status == 200 {
-            let head = read_stream_prefix(
+    let Some(total) = info.length.filter(|&len| len >= last.end) else {
+        return Ok(RangeCheck::SizeChanged {
+            expected: local.recorded_length.unwrap_or(last.end),
+            actual: info.length,
+        });
+    };
+    let path = work_dir.join("data");
+    let input = path.clone();
+    let disk = |cause| CoreError::Io {
+        action: "读取已下载的文件区间",
+        path: path.clone(),
+        cause,
+    };
+    let handle = tokio::task::spawn_blocking(move || {
+        let file = open_no_follow(&input)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("下载数据不是普通文件"));
+        }
+        Ok(file)
+    })
+    .await
+    .expect("打开已下载文件的任务不会 panic")
+    .map_err(disk)?;
+    let mut data = tokio::fs::File::from_std(handle);
+    let mut saved = Vec::new();
+    let etag = strong_etag(info.etag.as_deref());
+    for range in &local.ranges {
+        let mut start = range.start;
+        data.seek(SeekFrom::Start(start)).await.map_err(disk)?;
+        while start < range.end {
+            let len = (range.end - start).min(VERIFY_WINDOW_BYTES);
+            let end = start + len - 1;
+            let resp = send_controlled_get(source, Some((start, end)), cancel).await?;
+            let status = resp.status().as_u16();
+            if !matches!(status, 200 | 206) {
+                return Err(CoreError::Http {
+                    url: Box::new(source.url.clone()),
+                    kind: HttpErrorKind::Status(status),
+                    retry_after: None,
+                });
+            }
+            let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+            if !info.content_type.as_deref().is_some_and(is_html_mime)
+                && header(reqwest::header::CONTENT_TYPE).is_some_and(is_html_mime)
+            {
+                return Ok(RangeCheck::Html);
+            }
+            if status == 200 {
+                let head = read_stream_prefix(
+                    resp,
+                    &source.url,
+                    HTML_SNIFF_STREAM_BYTES,
+                    source.http.timeouts.read_idle,
+                    cancel,
+                )
+                .await?;
+                return Ok(if looks_like_html_bytes(&head) {
+                    RangeCheck::Html
+                } else {
+                    RangeCheck::NoRanges
+                });
+            }
+            let Some((first, last, actual)) = header(CONTENT_RANGE).and_then(parse_content_range)
+            else {
+                return Ok(RangeCheck::NoRanges);
+            };
+            if actual != Some(total) {
+                return Ok(RangeCheck::SizeChanged {
+                    expected: total,
+                    actual,
+                });
+            }
+            if first != start || last != end {
+                return Ok(RangeCheck::NoRanges);
+            }
+            if etag.is_some_and(|expected| {
+                header(reqwest::header::ETAG).is_some_and(|new| new != expected)
+            }) || (etag.is_none()
+                && info.last_modified.as_deref().is_some_and(|expected| {
+                    header(reqwest::header::LAST_MODIFIED).is_some_and(|new| new != expected)
+                }))
+            {
+                return Ok(RangeCheck::Changed);
+            }
+            let remote = read_stream_prefix(
                 resp,
                 &source.url,
-                HTML_SNIFF_STREAM_BYTES,
+                len as usize + 1,
                 source.http.timeouts.read_idle,
                 cancel,
             )
-            .await
-            .unwrap_or_default();
-            return Ok(RemoteRangeSlice::RangeIgnored {
-                status,
-                head_is_html: looks_like_html_bytes(&head),
-            });
+            .await?;
+            if remote.len() != len as usize {
+                return Err(CoreError::Incomplete {
+                    url: Box::new(source.url.clone()),
+                });
+            }
+            saved.resize(remote.len(), 0);
+            data.read_exact(&mut saved).await.map_err(disk)?;
+            if saved != remote {
+                return Ok(RangeCheck::Changed);
+            }
+            start += len;
         }
-        return Err(CoreError::Http {
-            url: Box::new(source.url.clone()),
-            kind: HttpErrorKind::Status(status),
-            retry_after: None,
-        });
     }
-
-    let parsed_cr = resp
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range);
-    let Some((cr_start, cr_end, cr_total)) = parsed_cr else {
-        return Ok(RemoteRangeSlice::RangeMismatch { actual_total: None });
-    };
-    if cr_start != start || cr_end != end_inclusive || cr_total != Some(total_len) {
-        return Ok(RemoteRangeSlice::RangeMismatch {
-            actual_total: cr_total,
-        });
-    }
-
-    // 多读至多 1 字节以发现服务器超出声明范围的异常响应体
-    let buf = read_stream_prefix(
-        resp,
-        &source.url,
-        len.saturating_add(1),
-        source.http.timeouts.read_idle,
-        cancel,
-    )
-    .await?;
-    if buf.len() != len {
-        return Err(CoreError::Incomplete {
-            url: Box::new(source.url.clone()),
-        });
-    }
-    Ok(RemoteRangeSlice::Bytes(buf))
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+    Ok(RangeCheck::Verified)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -809,11 +823,13 @@ pub(crate) async fn verify_hls_workdir_segments(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch_root = scratch_parent.join(format!(".solen-hls-verify-{pid}-{seq}"));
-    let _cleanup = TempDirGuard(scratch_root.clone());
-    let scratch_for_worker = scratch_root.clone();
+    let scratch = tempfile::tempdir_in(&scratch_parent).map_err(|cause| CoreError::Io {
+        action: "创建流媒体分片校验目录",
+        path: scratch_parent,
+        cause,
+    })?;
+    let scratch_root = scratch.path();
+    let scratch_for_worker = scratch_root.to_owned();
 
     let has_segments = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         let job_path = work_dir_owned.join("job.json");
@@ -1042,6 +1058,48 @@ pub(crate) async fn preflight_and_start_file(
             {
                 return Err(not_expected());
             }
+            // 网页解析器的格式编号只标识选档。签名地址变化或任务记录带有旧的逻辑标识时，
+            // 必须先核对实际字节，才能将进度交给新地址的 HTTP 验证器。
+            if request.expected.is_none() {
+                if local.has_record
+                    && (local.has_identity
+                        || local.url_digest.as_deref()
+                            != Some(&sha256_hex(request.source.url.as_str())))
+                {
+                    if local
+                        .recorded_length
+                        .is_some_and(|len| Some(len) != info.length)
+                        || verify_saved_ranges(work_dir, &local, &request.source, &info, cancel)
+                            .await?
+                            != RangeCheck::Verified
+                    {
+                        return Err(CoreError::WorkDir {
+                            path: work_dir.to_owned(),
+                            problem: WorkDirProblem::FileChanged,
+                        });
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+                    let dir = work_dir.to_owned();
+                    let url = request.source.url.clone();
+                    let etag = info.etag.clone();
+                    let modified = info.last_modified.clone();
+                    tokio::task::spawn_blocking(move || {
+                        rewrite_file_workdir_source(
+                            &dir,
+                            &url,
+                            etag.as_deref(),
+                            modified.as_deref(),
+                        )
+                    })
+                    .await
+                    .expect("更新分轨下载记录不会 panic")
+                    .map_err(CoreError::InvalidInput)?
+                    .ok_or_else(|| CoreError::InvalidInput("分轨下载记录已丢失".to_owned()))?;
+                }
+                request.expected = Some((&info).into());
+            }
         }
     }
 
@@ -1140,12 +1198,8 @@ mod tests {
 
     #[test]
     fn read_and_rewrite_local_workdir_preserves_ranges_and_updates_digest() {
-        let dir = std::env::temp_dir().join(format!(
-            "solen-file-test-{}-{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_owned();
         let old_url = Url::parse("https://cdn1.example.test/pack.zip?sig=old").unwrap();
         let new_url = Url::parse("https://cdn2.example.test/pack.zip?sig=new").unwrap();
 
@@ -1182,9 +1236,7 @@ mod tests {
         assert!(state.has_record);
         assert_eq!(state.recorded_length, Some(100_000));
         assert_eq!(state.downloaded_bytes, 8192);
-        let (start, slice) = state.first_slice.unwrap();
-        assert_eq!(start, 0);
-        assert_eq!(slice, &payload[..4096]);
+        assert_eq!(state.ranges, [0..4096, 8192..12288]);
 
         let prev = rewrite_file_workdir_source(
             &dir,
@@ -1215,7 +1267,5 @@ mod tests {
             restored["url_digest"].as_str(),
             Some(sha256_hex(old_url.as_str()).as_str())
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

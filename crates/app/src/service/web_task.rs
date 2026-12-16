@@ -18,7 +18,7 @@ use hs_m3u8_core::{
 };
 use solen_plugin::{
     AccountReason, Cookie, Format, FormatKey, Media, Op, PluginError, Protocol, ResolveOutput,
-    ResolveRequest, Runner, Track,
+    ResolveRequest, Runner,
 };
 
 use super::{Event, PROGRESS_INTERVAL, Shared, Work, lock, throttled};
@@ -517,14 +517,7 @@ impl Shared {
             }
         }
 
-        place(
-            &work_dir,
-            &source,
-            &target_output,
-            current_task.overwrite,
-            current_task.id,
-        )
-        .await?;
+        place(&work_dir, &source, &target_output, current_task.overwrite).await?;
         Ok(Finished {
             duration,
             bytes: size_of(&target_output).await?,
@@ -1058,8 +1051,6 @@ impl Shared {
                     let mut request = FileRequest::new(source, output);
                     request.chunk_size = format.chunk_size.and_then(NonZeroU64::new);
                     request.speed_limit = *ctx.speed_limit.borrow();
-                    // 地址每次解析都不同；网站给的大小不一定准，不拿它核对下到的长度
-                    request.identity = Some(identity(ctx.spec, lane.key));
                     self.fetch_file(request, ctx, reporter).await?
                 };
                 let bytes = size_of(&work_file).await?;
@@ -1672,29 +1663,6 @@ fn relinkable(kind: FailureKind) -> bool {
     )
 }
 
-/// 文件引擎续传时核对的内容身份：解析器、视频编号与格式的各项（[`FormatKey`]）。存进核心的任务目录，写法改了等于
-/// 换了内容，已下的不再接着用。
-fn identity(spec: &WebSpec, key: &FormatKey) -> String {
-    let track = |track: &Track| match track {
-        Track::Absent => "none".to_owned(),
-        Track::Unknown => "?".to_owned(),
-        Track::Codec(codec) => codec.clone(),
-    };
-    let or = |value: Option<String>| value.unwrap_or_else(|| "?".to_owned());
-    format!(
-        "web:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-        spec.extractor,
-        spec.video_id,
-        key.id,
-        or(key.ext.clone()),
-        track(&key.video),
-        track(&key.audio),
-        or(key.height.map(|height| height.to_string())),
-        or(key.language.clone()),
-        or(key.size.map(|size| size.to_string())),
-    )
-}
-
 fn output_taken(output: &Path) -> Stop {
     Stop::failed(
         FailureKind::OutputTaken,
@@ -1767,54 +1735,35 @@ async fn placed(work_dir: &Path, sources: &[PathBuf], output: &Path) -> Result<b
     Ok(ours)
 }
 
-/// 在 `output` 所在目录流式写出独占临时文件 `.solen-place-<id>.tmp`、核对长度并 `sync_all()` 刷盘。
-async fn stage_temp_copy(source: &Path, tmp_path: &Path) -> Result<(), Stop> {
-    let _ = tokio::fs::remove_file(tmp_path).await;
-    let src = source.to_path_buf();
-    let dst = tmp_path.to_path_buf();
-    let copied = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::{Read as _, Write as _};
-        let mut reader = crate::file::open_no_follow(&src)?;
-        let expected = reader.metadata()?.len();
-        let mut writer = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dst)?;
-        let mut written = 0u64;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-            written = written.saturating_add(n as u64);
-        }
-        if written != expected {
-            return Err(std::io::Error::other(format!(
-                "复制字节数不符（实际 {written}，预期 {expected}）"
-            )));
-        }
-        writer.sync_all()?;
-        Ok(())
-    })
-    .await
-    .expect("跨卷落盘复制任务不会 panic");
-    if let Err(err) = copied {
-        let _ = tokio::fs::remove_file(tmp_path).await;
-        return Err(Stop::disk(tmp_path, &err));
+/// 跨卷或目标文件系统不支持硬链接时，在目标目录排他创建副本。只有复制完成且同步到磁盘后才能对外可见。
+fn copy_to_output(source: &Path, output: &Path, overwrite: bool) -> std::io::Result<()> {
+    let mut reader = crate::file::open_no_follow(source)?;
+    let meta = reader.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("待保存的成品不是普通文件"));
+    }
+    let parent = output
+        .parent()
+        .ok_or_else(|| std::io::Error::other("缺少输出目录"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let written = std::io::copy(&mut reader, &mut tmp)?;
+    if written != meta.len() {
+        return Err(std::io::Error::other(format!(
+            "复制字节数不符（实际 {written}，预期 {}）",
+            meta.len()
+        )));
+    }
+    tmp.as_file().sync_all()?;
+    if overwrite {
+        tmp.persist(output)?;
+    } else {
+        tmp.persist_noclobber(output)?;
     }
     Ok(())
 }
 
-/// 把 `source` 崩溃安全地换上成 `output`（支持同卷零拷贝与跨文件系统 `.tmp` 流式刷盘落盘，严禁预删 `output`，且仅在最终落成后才删除 `source`）。
-async fn place(
-    work_dir: &Path,
-    source: &Path,
-    output: &Path,
-    overwrite: bool,
-    task_id: TaskId,
-) -> Result<(), Stop> {
+/// 同卷覆盖用原子改名，另存用排他硬链接。标记必须在成品可见前写好，供中断后核对。
+async fn place(work_dir: &Path, source: &Path, output: &Path, overwrite: bool) -> Result<(), Stop> {
     tokio::fs::create_dir_all(work_dir)
         .await
         .map_err(|error| Stop::disk(work_dir, &error))?;
@@ -1841,78 +1790,40 @@ async fn place(
     .expect("写入标记的阻塞任务不会 panic")
     .map_err(|error| Stop::disk(&marker, &error))?;
 
-    let tmp_path = output
-        .parent()
-        .unwrap_or(work_dir)
-        .join(format!(".solen-place-{}.tmp", task_id.0));
-    let _ = tokio::fs::remove_file(&tmp_path).await;
-
-    if overwrite {
-        // 先尝试同卷临时硬链接；若跨卷或文件系统不支持硬链接，则在目标目录流式写出 .tmp 并 sync_all()
-        if tokio::fs::hard_link(source, &tmp_path).await.is_err()
-            && let Err(err) = stage_temp_copy(source, &tmp_path).await
-        {
-            let _ = remove(&marker).await;
-            return Err(err);
-        }
-        // 原子替换旧文件（绝不预先 remove_file(output)），成功后才删除 source
-        if let Err(err) = tokio::fs::rename(&tmp_path, output).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            let _ = remove(&marker).await;
-            return Err(Stop::disk(output, &err));
-        }
-        remove(source).await?;
-        return Ok(());
-    }
-
-    match tokio::fs::hard_link(source, output).await {
-        Ok(()) => remove(source).await,
+    let result = if overwrite {
+        tokio::fs::rename(source, output).await
+    } else {
+        tokio::fs::hard_link(source, output).await
+    };
+    match result {
+        Ok(()) if overwrite => return Ok(()),
+        Ok(()) => return remove(source).await,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             remove(&marker).await?;
-            Err(output_taken(output))
+            return Err(output_taken(output));
         }
-        Err(_) => {
-            if exists(output).await? {
-                remove(&marker).await?;
-                return Err(output_taken(output));
-            }
-            // 同卷不支持硬链接（如 exFAT）时直接 rename；跨文件系统（EXDEV）时在目标目录写出 .tmp + sync_all() 后落盘
-            match tokio::fs::rename(source, output).await {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    if let Err(err) = stage_temp_copy(source, &tmp_path).await {
-                        let _ = remove(&marker).await;
-                        return Err(err);
-                    }
-                    // .tmp 已与 output 同卷：优先用同卷 hard_link 防并发覆盖，不支持硬链接时核对不存在后 rename
-                    match tokio::fs::hard_link(&tmp_path, output).await {
-                        Ok(()) => {
-                            let _ = tokio::fs::remove_file(&tmp_path).await;
-                            remove(source).await
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let _ = tokio::fs::remove_file(&tmp_path).await;
-                            remove(&marker).await?;
-                            Err(output_taken(output))
-                        }
-                        Err(_) => {
-                            if exists(output).await? {
-                                let _ = tokio::fs::remove_file(&tmp_path).await;
-                                remove(&marker).await?;
-                                return Err(output_taken(output));
-                            }
-                            if let Err(err) = tokio::fs::rename(&tmp_path, output).await {
-                                let _ = tokio::fs::remove_file(&tmp_path).await;
-                                let _ = remove(&marker).await;
-                                return Err(Stop::disk(output, &err));
-                            }
-                            remove(source).await
-                        }
-                    }
-                }
-            }
+        Err(error) if overwrite && error.kind() != std::io::ErrorKind::CrossesDevices => {
+            remove(&marker).await?;
+            return Err(Stop::disk(output, &error));
         }
+        Err(_) => {}
     }
+
+    let (from, to) = (source.to_owned(), output.to_owned());
+    let copied = tokio::task::spawn_blocking(move || copy_to_output(&from, &to, overwrite))
+        .await
+        .expect("复制网页视频成品的阻塞任务不会 panic");
+    if let Err(error) = copied {
+        remove(&marker).await?;
+        return Err(
+            if !overwrite && error.kind() == std::io::ErrorKind::AlreadyExists {
+                output_taken(output)
+            } else {
+                Stop::disk(output, &error)
+            },
+        );
+    }
+    remove(source).await
 }
 
 async fn remove(path: &Path) -> Result<(), Stop> {
@@ -2031,8 +1942,10 @@ mod tests {
             dir.join("out.ts"),
         );
         std::fs::write(&source, b"ours").unwrap();
+        let unrelated = dir.join(".solen-place-1.tmp");
+        std::fs::write(&unrelated, b"keep").unwrap();
         std::fs::write(&output, b"theirs").unwrap();
-        let taken = place(&work, &source, &output, false, TaskId(1)).await;
+        let taken = place(&work, &source, &output, false).await;
         assert!(matches!(
             taken,
             Err(Stop::Failed(Failure {
@@ -2044,25 +1957,35 @@ mod tests {
         assert!(source.exists());
         assert!(!work.join(PLACING).exists());
         std::fs::remove_file(&output).unwrap();
-        assert!(
-            place(&work, &source, &output, false, TaskId(1))
-                .await
-                .is_ok()
-        );
+        assert!(place(&work, &source, &output, false).await.is_ok());
         assert_eq!(std::fs::read(&output).unwrap(), b"ours");
         assert!(!source.exists());
         assert!(work.join(PLACING).exists());
 
-        // 覆盖替换：不预删旧输出，通过 .tmp 原子替换后删除 source
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
         std::fs::remove_file(work.join(PLACING)).unwrap();
         std::fs::write(&source, b"replaced").unwrap();
-        assert!(
-            place(&work, &source, &output, true, TaskId(1))
-                .await
-                .is_ok()
-        );
+        assert!(place(&work, &source, &output, true).await.is_ok());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
         assert_eq!(std::fs::read(&output).unwrap(), b"replaced");
         assert!(!source.exists());
+    }
+
+    #[test]
+    fn copy_never_clobbers_an_unrelated_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("complete.mp4");
+        let output = dir.path().join("video.mp4");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&output, b"existing").unwrap();
+        assert_eq!(
+            copy_to_output(&source, &output, false).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+        copy_to_output(&source, &output, true).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
@@ -2082,11 +2005,7 @@ mod tests {
                 .is_err()
         );
         std::fs::write(&source, b"ours").unwrap();
-        assert!(
-            place(&work, &source, &output, false, TaskId(1))
-                .await
-                .is_err()
-        );
+        assert!(place(&work, &source, &output, false).await.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         assert!(!output.exists());
     }
