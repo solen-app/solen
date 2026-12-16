@@ -468,6 +468,11 @@ enum Control {
     /// 还没定下的任务的一轮准备：取消即暂停。定下的任务开着登录用的网页的一轮（见 `login`）也是它：取消即关掉
     /// 网页，任务照旧
     Prepare(CancellationToken),
+    /// 换源与重新取址不占下载名额。读取已下载区间时共享本次换源的任务限速。
+    Replace {
+        cancel: CancellationToken,
+        limit: Arc<solen_relay::SpeedLimit>,
+    },
 }
 
 impl Control {
@@ -478,6 +483,7 @@ impl Control {
             | Control::Torrent { cancel, .. }
             | Control::Cloud { cancel, .. }
             | Control::Web { cancel, .. }
+            | Control::Replace { cancel, .. }
             | Control::Prepare(cancel) => {
                 cancel.cancel();
             }
@@ -492,6 +498,7 @@ impl Control {
             | Control::Torrent { .. }
             | Control::Cloud { .. }
             | Control::Web { .. }
+            | Control::Replace { .. }
             | Control::Prepare(_) => {}
         }
     }
@@ -506,6 +513,7 @@ impl Control {
             | Control::Web { speed_limit, .. } => {
                 speed_limit.send_replace(limit);
             }
+            Control::Replace { limit: rate, .. } => rate.set(limit),
             Control::Prepare(_) => {}
         }
     }
@@ -968,7 +976,9 @@ impl Service {
             self.shared.closed.store(true, Ordering::Relaxed);
             for running in lock(&self.shared.running).values_mut() {
                 running.closing = match &running.control {
-                    Control::Prepare(cancel) => !cancel.is_cancelled(),
+                    Control::Prepare(cancel) | Control::Replace { cancel, .. } => {
+                        !cancel.is_cancelled()
+                    }
                     _ => true,
                 };
                 running.control.cancel();
@@ -2399,9 +2409,7 @@ impl Shared {
             self.events.send(Event::BatchRemoved { id: batch_id });
         }
         for batch in effects.changed_batches {
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch),
-            });
+            self.announce_batch(batch);
         }
     }
 
@@ -2507,9 +2515,7 @@ impl Shared {
         if let Ok(tx) = store.transaction()
             && let Ok(Some(batch)) = crate::batch_store::get_batch(&tx, bid)
         {
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch),
-            });
+            self.announce_batch(batch);
         }
     }
 
@@ -2675,7 +2681,7 @@ impl Shared {
                 lock(&self.running)
                     .get(&task.id)
                     .map(|running| &running.control),
-                Some(Control::Prepare(_))
+                Some(Control::Prepare(_) | Control::Replace { .. })
             );
         let plugin_installable = task
             .spec
@@ -3911,7 +3917,7 @@ impl Shared {
         proxy: Proxy,
         headers: &[(String, String)],
     ) -> Result<FileRun, Error> {
-        let mut request = file_request(task, file, proxy, headers)?;
+        let request = file_request(task, file, proxy, headers)?;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(task.id))?;
         let expect_non_html =
             !crate::file::is_html_expected(&file.path, file.expected.content_type.as_deref());
@@ -3924,13 +3930,14 @@ impl Shared {
         let work = Box::pin({
             let cancel = cancel.clone();
             async move {
-                request.speed_limit = *speed_rx.borrow_and_update();
                 let source_for_recheck = request.source.clone();
                 let job = crate::file::preflight_and_start_file(
                     &engine,
                     request,
                     &work_dir,
                     expect_non_html,
+                    || speed.enter_relay(),
+                    &speed_rx,
                     &cancel,
                 )
                 .await?;
@@ -4644,8 +4651,10 @@ impl Shared {
             let (status, result, leftovers) = match result {
                 Ok(output) => {
                     shared.events.report_output(id, &output);
-                    let result = finished_result(&output, last.duration);
-                    (Status::Done, Some(result), output.leftovers)
+                    match finished_result(&output, last.duration).await {
+                        Ok(result) => (Status::Done, Some(result), output.leftovers),
+                        Err(failure) => (Status::Failed(failure), None, output.leftovers),
+                    }
                 }
                 Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
                 Err(error) => (Status::Failed(Failure::of(&error)), None, Vec::new()),
@@ -4997,18 +5006,27 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                             .unwrap_or(caps[0]);
                         strong.engine.set_speed_limit(Some(engine_cap));
                         strong.bt.set_download_limit(Some(caps[1]));
-                        strong.speed.plugin_global().set(Some(caps[2]));
 
                         let (by_plugin_slots, relay_count) =
                             strong.speed.active_plugin_slot_breakdown();
                         let multiplex_task_total: usize =
                             by_plugin_slots.values().flat_map(|m| m.values()).sum();
                         let total_plugin_tasks = relay_count + multiplex_task_total;
-                        let default_slot_cap = if total_plugin_tasks > 0 {
-                            (caps[2].get() / total_plugin_tasks as u64).max(1024)
-                        } else {
-                            caps[2].get()
+                        // 宿主和常驻插件进程各自执行限速，按在途任务数分摊同一个通道的额度。
+                        let share = |count: usize| {
+                            if total_plugin_tasks == 0 {
+                                caps[2]
+                            } else {
+                                let bytes = caps[2].get().saturating_mul(count as u64)
+                                    / total_plugin_tasks as u64;
+                                NonZeroU64::new(bytes.max(1024)).expect("限速下限为 1 KiB/s")
+                            }
                         };
+                        strong
+                            .speed
+                            .plugin_global()
+                            .set(Some(share(relay_count.max(1))));
+                        let default_slot_cap = share(1).get();
                         let active_runners = strong.plugins.active_runners();
                         last_multiplex_caps.retain(|(pid, ptr), _| {
                             active_runners
@@ -5024,11 +5042,8 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                                 && total_plugin_tasks > 0
                             {
                                 for (slot_key, &slot_count) in slots {
-                                    let slot_cap =
-                                        (caps[2].get().saturating_mul(slot_count as u64)
-                                            / total_plugin_tasks as u64)
-                                            .max(1024);
-                                    slot_limits.insert(slot_key.clone(), Some(slot_cap));
+                                    slot_limits
+                                        .insert(slot_key.clone(), Some(share(slot_count).get()));
                                 }
                             }
                             let key = (pid, Arc::as_ptr(&runner) as usize);
@@ -5199,7 +5214,29 @@ fn written(output: &Output) -> Vec<PathBuf> {
 }
 
 /// 完成时要记下的结果：合并文件里视频流的时长与宽高，纯音频时取音频流时长，都没有时时长取 `declared`（第 0 条轨分片的声明时长之和，为 0 时不记）。
-fn finished_result(output: &Output, declared: Duration) -> Finished {
+async fn finished_result(output: &Output, declared: Duration) -> Result<Finished, Failure> {
+    // 转封装会移除传输流的包头并写入容器索引，分片总量不能代表合并文件的长度。
+    let bytes = match &output.merged {
+        Some(file) => {
+            let meta = tokio::fs::symlink_metadata(&file.path)
+                .await
+                .map_err(|cause| {
+                    Failure::of(&hs_m3u8_core::Error::Io {
+                        action: "读取成品大小",
+                        path: file.path.clone(),
+                        cause,
+                    })
+                })?;
+            if !meta.is_file() {
+                return Err(Failure {
+                    kind: crate::FailureKind::Disk,
+                    message: format!("{} 不是普通文件", file.path.display()),
+                });
+            }
+            meta.len()
+        }
+        None => output.bytes,
+    };
     let video = output.merged.as_ref().and_then(|file| {
         file.report
             .streams
@@ -5218,16 +5255,16 @@ fn finished_result(output: &Output, declared: Duration) -> Finished {
                 Shape::Video { .. } | Shape::Subtitle { .. } => None,
             })
     });
-    Finished {
+    Ok(Finished {
         duration: video
             .map(|(duration, _)| duration)
             .or(audio_duration)
             .or((declared > Duration::ZERO).then_some(declared)),
-        bytes: output.bytes,
+        bytes,
         resolution: video
             .map(|(_, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
-    }
+    })
 }
 
 /// 切换输出和继续下载是两个独立操作。切换后 MP4 封装失败的任务可直接继续，其他失败原因仍然有效。

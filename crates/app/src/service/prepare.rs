@@ -2507,6 +2507,11 @@ impl Shared {
         if let Some(preset) = lock(&self.redownload_presets).remove(&flow.id) {
             draft.auto_number = true;
             draft.overwrite = false;
+            if let DraftKind::File { chunk_size, .. } = &mut draft.kind
+                && let Some(size) = preset.chunk_size
+            {
+                *chunk_size = Some(size);
+            }
             if draft.custom_name.is_none() {
                 draft.custom_name = Some(preset.custom_name);
             }

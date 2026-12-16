@@ -33,13 +33,13 @@ struct MultiplexTaskEntry {
 
 /// 跨引擎速度统计与插件限速中转状态。
 pub(super) struct SpeedManager {
-    /// 全部插件 `download` 共用的全局限速器。
+    /// 区间核对与插件下载共用的宿主限速器。
     plugin_global: Arc<SpeedLimit>,
     /// 协议 2 `multiplex` 常驻进程通过进度帧上报的累计下载字节数。
     multiplex_bytes: AtomicU64,
     /// 当前活跃中的协议 2 `multiplex` 下载任务。
     multiplex_tasks: Mutex<HashMap<TaskId, MultiplexTaskEntry>>,
-    /// 活跃中的插件 `download` 个数（含协议 1 中转与协议 2 `multiplex`）。
+    /// 共用该通道的区间核对、插件中转和 multiplex 下载总数。
     plugin_active: AtomicUsize,
     /// 活跃中的走自有引擎（`Route::Own`）的网页视频下载个数。
     core_web_active: AtomicUsize,
@@ -237,6 +237,15 @@ impl SpeedManager {
         self.plugin_active.load(Ordering::Relaxed) > 0
     }
 
+    /// 宿主读取的区间校验流量与本地代理使用同一通道，按活跃传输数分配带宽。
+    pub(super) fn enter_relay(self: &Arc<Self>) -> RelayGuard {
+        self.plugin_active.fetch_add(1, Ordering::Relaxed);
+        self.notify();
+        RelayGuard {
+            manager: self.clone(),
+        }
+    }
+
     /// 为一次插件 `download` 启动受宿主限速控制的本机代理中转；释放返回值时自动停中转并递减计数。
     pub(super) fn start_plugin_relay(
         self: &Arc<Self>,
@@ -271,12 +280,10 @@ impl SpeedManager {
             Relay::start_throttled(route, report, vec![self.plugin_global.clone(), task_limit])?;
         let url = Url::parse(&format!("http://127.0.0.1:{}", relay.port()))
             .expect("127.0.0.1 代理地址总是合法 URL");
-        self.plugin_active.fetch_add(1, Ordering::Relaxed);
-        self.notify();
         Ok(PluginRelay {
             _relay: relay,
             url,
-            manager: self.clone(),
+            _guard: self.enter_relay(),
         })
     }
 }
@@ -285,7 +292,7 @@ impl SpeedManager {
 pub(super) struct PluginRelay {
     _relay: Relay,
     url: Url,
-    manager: Arc<SpeedManager>,
+    _guard: RelayGuard,
 }
 
 impl PluginRelay {
@@ -294,7 +301,17 @@ impl PluginRelay {
     }
 }
 
-impl Drop for PluginRelay {
+pub(super) struct RelayGuard {
+    manager: Arc<SpeedManager>,
+}
+
+impl AsRef<SpeedLimit> for RelayGuard {
+    fn as_ref(&self) -> &SpeedLimit {
+        &self.manager.plugin_global
+    }
+}
+
+impl Drop for RelayGuard {
     fn drop(&mut self) {
         self.manager.plugin_active.fetch_sub(1, Ordering::Relaxed);
         self.manager.notify();

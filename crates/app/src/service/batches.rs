@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use hs_m3u8_core::{CancellationToken, Leftover, Resource, Source, Url};
 use solen_plugin::Live;
@@ -19,7 +20,6 @@ use crate::batch::{
     BatchItemId, BatchItemOverride, BatchMediaKind, BatchParsedInput, BatchPhase, BatchPreferences,
     BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, RawContentId,
     fallback_url_title, magnet_info_hash, reconcile_preview_batch_with_ephemeral,
-    strong_origin_etag,
 };
 use crate::store::{self, NewPending};
 use crate::web::pick_preferred;
@@ -35,6 +35,8 @@ pub(super) const BATCH_PROBE_CONCURRENCY: usize = 6;
 pub(super) struct BatchProberHandle {
     pub(super) cancel: CancellationToken,
     pub(super) done: tokio::sync::watch::Receiver<bool>,
+    /// 存储写入失败不能持久化。仅在该轮探测的预览快照中标明错误，重启后按库中尚未完成的条目重新探测。
+    failures: HashMap<Option<BatchItemId>, String>,
 }
 
 /// 多条提交（粘贴、导入文本或拖入文件）的分流结果：1 条及以下走原有单任务流程，2 条及以上有效项进入批量预览。
@@ -51,14 +53,21 @@ impl Handle {
     pub fn batches(&self) -> Result<Vec<Batch>, Error> {
         let mut store = lock(&self.shared.store);
         let tx = store.transaction()?;
-        batch_store::list_batches(&tx)
+        let mut batches = batch_store::list_batches(&tx)?;
+        for batch in &mut batches {
+            self.shared.show_probe_failures(batch);
+        }
+        Ok(batches)
     }
 
     /// 持锁读取全部批次快照及排在此刻之前的未读事件数，保证响应与事件流先后一致。
     pub fn batches_snapshot(&self, events: &Events) -> Result<(Vec<Batch>, usize), Error> {
         let mut store = lock(&self.shared.store);
         let tx = store.transaction()?;
-        let list = batch_store::list_batches(&tx)?;
+        let mut list = batch_store::list_batches(&tx)?;
+        for batch in &mut list {
+            self.shared.show_probe_failures(batch);
+        }
         Ok((list, events.len()))
     }
 
@@ -66,7 +75,9 @@ impl Handle {
     pub fn batch(&self, id: BatchId) -> Result<Batch, Error> {
         let mut store = lock(&self.shared.store);
         let tx = store.transaction()?;
-        batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))
+        let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+        self.shared.show_probe_failures(&mut batch);
+        Ok(batch)
     }
 
     /// 创建预览态批次并立即启动后台限并发探测（同时支持粘贴、导入文本/种子以及带预填元信息的通用构造）。
@@ -676,11 +687,8 @@ impl Shared {
                     touched = true;
                 }
             }
-            if touched {
-                self.cancel_batch_prober(batch.id);
-                if batch_store::save_reconciled_preview(&tx, &batch, &[]).is_ok() {
-                    changed_batches.push(batch);
-                }
+            if touched && batch_store::save_reconciled_preview(&tx, &batch, &[]).is_ok() {
+                changed_batches.push(batch);
             }
         }
         if changed_batches.is_empty() {
@@ -691,10 +699,9 @@ impl Shared {
         }
         let mut ids = Vec::with_capacity(changed_batches.len());
         for batch in changed_batches {
+            self.cancel_batch_prober(batch.id);
             ids.push(batch.id);
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch),
-            });
+            self.announce_batch(batch);
         }
         ids
     }
@@ -959,58 +966,6 @@ impl Shared {
     }
 
     fn spawn_batch_prober(self: &Arc<Self>, batch_id: BatchId) {
-        struct ProbeTarget {
-            item_id: BatchItemId,
-            url: Url,
-            headers: Vec<(String, String)>,
-            prefs: BatchPreferences,
-            overrides: BatchItemOverride,
-            plugin_binding: Option<(String, Option<String>)>,
-        }
-        let targets: Vec<ProbeTarget> = {
-            let mut store = lock(&self.store);
-            let Ok(tx) = store.transaction() else {
-                self.cancel_batch_prober(batch_id);
-                return;
-            };
-            let Ok(Some(batch)) = batch_store::get_batch(&tx, batch_id) else {
-                self.cancel_batch_prober(batch_id);
-                return;
-            };
-            if batch.phase != BatchPhase::Previewing {
-                self.cancel_batch_prober(batch_id);
-                return;
-            }
-            let prefs = batch.preferences.clone();
-            let plugin_binding = match &batch.source {
-                BatchSource::Plugin {
-                    plugin_id,
-                    account_id,
-                    ..
-                } => Some((plugin_id.clone(), account_id.clone())),
-                _ => None,
-            };
-            batch
-                .items
-                .into_iter()
-                .filter(|item| matches!(item.probe_state, BatchProbeState::Probing))
-                .filter_map(|item| {
-                    let headers = self.effective_batch_item_headers(item.id, &item.headers);
-                    item.url.map(|url| ProbeTarget {
-                        item_id: item.id,
-                        url,
-                        headers,
-                        prefs: prefs.clone(),
-                        overrides: item.overrides,
-                        plugin_binding: plugin_binding.clone(),
-                    })
-                })
-                .collect()
-        };
-        if targets.is_empty() {
-            self.cancel_batch_prober(batch_id);
-            return;
-        }
         let cancel = CancellationToken::new();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         if let Some(prev) = lock(&self.batch_probers).insert(
@@ -1018,6 +973,7 @@ impl Shared {
             BatchProberHandle {
                 cancel: cancel.clone(),
                 done: done_rx,
+                failures: HashMap::new(),
             },
         ) {
             prev.cancel.cancel();
@@ -1031,51 +987,178 @@ impl Shared {
                 }
             }
             let _done_guard = DoneGuard(done_tx);
+            let Some(Some(batch)) = shared
+                .probe_storage(batch_id, None, &cancel, || {
+                    let mut store = lock(&shared.store);
+                    let tx = store.transaction()?;
+                    batch_store::get_batch(&tx, batch_id)
+                })
+                .await
+            else {
+                return;
+            };
+            if batch.phase != BatchPhase::Previewing {
+                return;
+            }
+            let plugin_binding = match batch.source {
+                BatchSource::Plugin {
+                    plugin_id,
+                    account_id,
+                    ..
+                } => Some((plugin_id, account_id)),
+                _ => None,
+            };
             let mut set = tokio::task::JoinSet::new();
-            for target in targets {
-                let ProbeTarget {
-                    item_id,
-                    url,
-                    headers,
-                    prefs,
-                    overrides,
-                    plugin_binding,
-                } = target;
+            for item in batch.items {
+                if !matches!(item.probe_state, BatchProbeState::Probing) {
+                    continue;
+                }
+                let Some(url) = item.url else {
+                    continue;
+                };
+                let headers = shared.effective_batch_item_headers(item.id, &item.headers);
+                let prefs = batch.preferences.clone();
+                let plugin_binding = plugin_binding.clone();
                 let shared_c = shared.clone();
                 let cancel_c = cancel.clone();
                 let permits = shared.batch_probe_permits.clone();
                 set.spawn(async move {
-                    let Some(Ok(_permit)) =
-                        cancel_c.run_until_cancelled(permits.acquire_owned()).await
-                    else {
-                        return;
-                    };
+                    let _permit = cancel_c
+                        .run_until_cancelled(permits.acquire_owned())
+                        .await?
+                        .expect("预览探测信号量在服务运行期间保持开放");
                     if cancel_c.is_cancelled() {
-                        return;
+                        return None;
                     }
-                    let outcome = shared_c
+                    let result = shared_c
                         .probe_batch_item(
                             &url,
                             &headers,
                             &prefs,
-                            &overrides,
+                            &item.overrides,
                             plugin_binding
                                 .as_ref()
                                 .map(|(p, a)| (p.as_str(), a.as_deref())),
                             &cancel_c,
                         )
-                        .await;
-                    if cancel_c.is_cancelled() {
-                        return;
-                    }
-                    if let Some((kind, state, meta)) = outcome {
-                        shared_c.apply_batch_item_probe(
-                            batch_id, item_id, kind, state, meta, &cancel_c,
-                        );
-                    }
+                        .await?;
+                    Some((item.id, result))
                 });
             }
-            while set.join_next().await.is_some() {}
+            // 同一批次顺序写库。锁冲突只重做事务，不占用探测名额，也不重新请求网络。
+            while let Some(joined) = set.join_next().await {
+                let Some((item_id, (kind, state, meta))) =
+                    joined.expect("批次探测任务不应中途退出")
+                else {
+                    continue;
+                };
+                shared
+                    .probe_storage(batch_id, Some(item_id), &cancel, || {
+                        shared
+                            .apply_batch_item_probe(batch_id, item_id, kind, &state, &meta, &cancel)
+                    })
+                    .await;
+            }
+        });
+    }
+
+    /// 外部连接占用 SQLite 时，释放存储锁并等待，再用最新批次快照重试。
+    async fn probe_storage<T>(
+        &self,
+        id: BatchId,
+        item: Option<BatchItemId>,
+        cancel: &CancellationToken,
+        mut operation: impl FnMut() -> Result<T, Error>,
+    ) -> Option<T> {
+        while !cancel.is_cancelled() && !self.closed.load(Ordering::Relaxed) {
+            let error = match operation() {
+                Ok(result) => return Some(result),
+                Err(error) => error,
+            };
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let retrying = matches!(
+                &error, Error::Store(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+            );
+            if !retrying {
+                self.report_probe_failure(id, item, cancel, &error);
+                return None;
+            }
+            cancel
+                .run_until_cancelled(tokio::time::sleep(Duration::from_secs(1)))
+                .await?;
+        }
+        None
+    }
+
+    fn report_probe_failure(
+        &self,
+        id: BatchId,
+        item: Option<BatchItemId>,
+        cancel: &CancellationToken,
+        error: &Error,
+    ) {
+        let mut store = lock(&self.store);
+        let snapshot = store
+            .transaction()
+            .and_then(|tx| batch_store::get_batch(&tx, id));
+        let mut failures = lock(&self.batch_probers);
+        if cancel.is_cancelled() || self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(handle) = failures.get_mut(&id) else {
+            return;
+        };
+        let detail = match &snapshot {
+            Ok(_) => error.to_string(),
+            Err(read) => format!("{error}。读取批次失败（{read}）"),
+        };
+        self.events
+            .record_log("batch.probe", &format!("batch={} {detail}", id.0));
+        handle.failures.insert(item, detail);
+        drop(failures);
+        if let Ok(Some(batch)) = snapshot {
+            self.announce_batch(batch);
+        }
+    }
+
+    fn show_probe_failures(&self, batch: &mut Batch) {
+        let handles = lock(&self.batch_probers);
+        let Some(handle) = handles.get(&batch.id) else {
+            return;
+        };
+        if batch.phase != BatchPhase::Previewing || handle.failures.is_empty() {
+            return;
+        }
+        for item in &mut batch.items {
+            if matches!(item.probe_state, BatchProbeState::Probing)
+                && let Some(detail) = handle
+                    .failures
+                    .get(&Some(item.id))
+                    .or_else(|| handle.failures.get(&None))
+            {
+                item.probe_state = BatchProbeState::NeedsAttention {
+                    attention: BatchAttention::Transient {
+                        detail: detail.clone(),
+                    },
+                };
+            }
+        }
+    }
+
+    fn publish_batch_snapshot(&self, batch: &mut Batch) {
+        self.show_probe_failures(batch);
+        self.events.send(Event::BatchChanged {
+            batch: Box::new(batch.clone()),
+        });
+    }
+
+    pub(super) fn announce_batch(&self, mut batch: Batch) {
+        self.show_probe_failures(&mut batch);
+        self.events.send(Event::BatchChanged {
+            batch: Box::new(batch),
         });
     }
 
@@ -1229,8 +1312,10 @@ impl Shared {
                     let accounts = if is_logging_out {
                         Vec::new()
                     } else {
-                        self.write(|tx| store::plugin_accounts(tx, &plugin_id))
-                            .unwrap_or_default()
+                        match self.write(|tx| store::plugin_accounts(tx, &plugin_id)) {
+                            Ok(accounts) => accounts,
+                            Err(error) => return Some(probe_storage_error(error)),
+                        }
                     };
                     let still_active = accounts.iter().any(|a| {
                         a.account_id == bound && a.state == crate::PluginAccountState::Active
@@ -1249,10 +1334,12 @@ impl Shared {
                     }
                     Some(bound.to_owned())
                 } else {
-                    let default_acc = self
+                    let default_acc = match self
                         .write(|tx| store::default_active_plugin_account(tx, &plugin_id))
-                        .ok()
-                        .flatten();
+                    {
+                        Ok(account) => account,
+                        Err(error) => return Some(probe_storage_error(error)),
+                    };
                     match default_acc {
                         Some(acc)
                             if lock(&self.logging_out_accounts)
@@ -1565,7 +1652,10 @@ impl Shared {
                 BatchMediaKind::WebVideo
             }
         };
-        let settings = self.settings().ok()?;
+        let settings = match self.settings() {
+            Ok(settings) => settings,
+            Err(error) => return Some(probe_storage_error(error)),
+        };
         let mut probe_settings = settings.clone();
         probe_settings.max_height = effective_cap;
         probe_settings.web_preference = web_preference;
@@ -1636,7 +1726,6 @@ impl Shared {
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(str::to_ascii_lowercase);
-                let content_id = strong_origin_etag(&info.url, info.etag.as_deref());
                 (
                     BatchMediaKind::File,
                     BatchProbeState::Ready,
@@ -1645,12 +1734,7 @@ impl Shared {
                         extension: ext,
                         size: info.length,
                         exact_size: info.length.is_some(),
-                        duration_secs: None,
-                        resolution: None,
-                        live: false,
-                        content_id,
-                        selected_video_key: None,
-                        has_video: false,
+                        ..BatchProbeMeta::default()
                     },
                 )
             }
@@ -1737,39 +1821,36 @@ impl Shared {
         batch_id: BatchId,
         item_id: BatchItemId,
         kind: BatchMediaKind,
-        state: BatchProbeState,
-        meta: BatchProbeMeta,
+        state: &BatchProbeState,
+        meta: &BatchProbeMeta,
         cancel: &CancellationToken,
-    ) {
+    ) -> Result<(), Error> {
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) || cancel.is_cancelled() {
-            return;
+            return Ok(());
         }
-        let Ok(tasks) = self.tasks_in(&mut store) else {
-            return;
-        };
+        let tasks = self.tasks_in(&mut store)?;
         let discarding = lock(&self.discarding).clone();
-        let Ok(tx) = store.transaction() else {
-            return;
-        };
-        let Ok(applied) = self.apply_unsaved(&tx) else {
-            return;
-        };
-        let Ok(Some(mut batch)) = batch_store::get_batch(&tx, batch_id) else {
-            return;
+        let tx = store.transaction()?;
+        let applied = self.apply_unsaved(&tx)?;
+        let Some(mut batch) = batch_store::get_batch(&tx, batch_id)? else {
+            return Ok(());
         };
         if batch.phase != BatchPhase::Previewing {
-            return;
+            return Ok(());
         }
         let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
-            return;
+            return Ok(());
         };
+        if !matches!(item.probe_state, BatchProbeState::Probing) {
+            return Ok(());
+        }
         if kind != BatchMediaKind::Unknown
             || !matches!(state, BatchProbeState::NeedsAttention { .. })
         {
             item.media_kind = kind;
         }
-        item.probe_state = state;
+        item.probe_state.clone_from(state);
         // 保留上游可能已预填的标题/大小/时长/分辨率（若本次探测未返回新值；绝不用旧精确体积覆盖新选轨返回的估算体积）
         let prev_title = item.meta.title.take();
         let prev_size = item.meta.size;
@@ -1779,7 +1860,7 @@ impl Shared {
         let prev_has_video = item.meta.has_video;
         let effective_audio = item.overrides.effective_audio_only(&batch.preferences);
         let effective_cap = item.overrides.effective_max_height(&batch.preferences);
-        item.meta = meta;
+        item.meta.clone_from(meta);
         if matches!(item.probe_state, BatchProbeState::NeedsAttention { .. }) {
             item.meta.has_video |= prev_has_video;
         }
@@ -1813,15 +1894,11 @@ impl Shared {
             &task_ephemeral,
             &item_scopes,
         );
-        if batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids).is_err() {
-            return;
-        }
-        if self.commit(tx, applied).is_ok() {
-            self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch),
-            });
-        }
+        batch_store::save_reconciled_preview(&tx, &batch, &outcome.removed_ids)?;
+        self.commit(tx, applied)?;
+        self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
+        self.announce_batch(batch);
+        Ok(())
     }
 
     fn rename_batch(&self, id: BatchId, title: &str) -> Result<Batch, Error> {
@@ -1829,11 +1906,9 @@ impl Shared {
         let tx = store.transaction()?;
         let applied = self.apply_unsaved(&tx)?;
         batch_store::rename_batch(&tx, id, title)?;
-        let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+        let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
         self.commit(tx, applied)?;
-        self.events.send(Event::BatchChanged {
-            batch: Box::new(batch.clone()),
-        });
+        self.publish_batch_snapshot(&mut batch);
         Ok(batch)
     }
 
@@ -1868,7 +1943,6 @@ impl Shared {
             let video_prefs_changed = batch.phase == BatchPhase::Previewing
                 && (cap_changed || pref_changed || audio_changed);
             if video_prefs_changed {
-                self.cancel_batch_prober(id);
                 for item in &mut batch.items {
                     let is_video_item =
                         item.meta.has_video || item.media_kind.uses_video_preferences();
@@ -1903,10 +1977,11 @@ impl Shared {
                     .iter()
                     .any(|i| matches!(i.probe_state, BatchProbeState::Probing) && i.url.is_some());
             self.commit(tx, applied)?;
+            if video_prefs_changed {
+                self.cancel_batch_prober(id);
+            }
             self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch.clone()),
-            });
+            self.publish_batch_snapshot(&mut batch);
             (batch, reprobe)
         };
         if needs_reprobe {
@@ -1937,9 +2012,7 @@ impl Shared {
         }
         batch_store::save_reconciled_preview(&tx, &batch, &[])?;
         self.commit(tx, applied)?;
-        self.events.send(Event::BatchChanged {
-            batch: Box::new(batch.clone()),
-        });
+        self.publish_batch_snapshot(&mut batch);
         Ok(batch)
     }
 
@@ -1995,9 +2068,6 @@ impl Shared {
                     cancel_and_restart = true;
                 }
             }
-            if cancel_and_restart {
-                self.cancel_batch_prober(id);
-            }
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
             let item_scopes = self.batch_item_account_scopes(&batch);
@@ -2016,10 +2086,11 @@ impl Shared {
                     .iter()
                     .any(|i| matches!(i.probe_state, BatchProbeState::Probing) && i.url.is_some());
             self.commit(tx, applied)?;
+            if cancel_and_restart {
+                self.cancel_batch_prober(id);
+            }
             self.apply_batch_ephemeral_merges(&outcome.merged_into, &outcome.removed_ids);
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch.clone()),
-            });
+            self.publish_batch_snapshot(&mut batch);
             (batch, reprobe)
         };
         if needs_reprobe {
@@ -2212,6 +2283,19 @@ impl Shared {
             if !item.checked || !item.can_check() || item.url.is_none() {
                 continue;
             }
+            // 合并行只有原始文本，没有各自的请求头，无法安全还原每条请求。
+            if item.merged_basis == Some(crate::MergedBasis::StrongEtag)
+                || (matches!(item.meta.content_id, Some(RawContentId::StrongEtag { .. }))
+                    && item
+                        .merged_lines
+                        .iter()
+                        .any(|line| line.split('#').next() != item.raw_text.split('#').next()))
+            {
+                return Err(Error::InvalidInput(
+                    "此批次包含按 ETag 合并的链接。请重新导入原始链接，或取消勾选已合并的条目。"
+                        .to_owned(),
+                ));
+            }
             let url = item.url.as_ref().expect("已检查 is_some");
             let maybe_hash = if url.scheme() == "magnet" {
                 Some(
@@ -2262,9 +2346,7 @@ impl Shared {
                     &start_reconcile_outcome.merged_into,
                     &start_reconcile_outcome.removed_ids,
                 );
-                self.events.send(Event::BatchChanged {
-                    batch: Box::new(batch),
-                });
+                self.announce_batch(batch);
                 return Err(Error::TorrentTaken(taken_tid));
             }
             return Err(crate::BatchError::NothingChecked.into());
@@ -2384,9 +2466,7 @@ impl Shared {
         for task in created_tasks {
             self.launch_prepared_task_in_lock(task);
         }
-        self.events.send(Event::BatchChanged {
-            batch: Box::new(updated_batch.clone()),
-        });
+        self.announce_batch(updated_batch.clone());
         Ok(updated_batch)
     }
 
@@ -2729,9 +2809,9 @@ impl Shared {
             let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
             if batch.phase == BatchPhase::Previewing {
                 let item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
-                self.cancel_batch_prober(id);
                 batch_store::delete_batch(&tx, id)?;
                 self.commit(tx, applied)?;
+                self.cancel_batch_prober(id);
                 self.clear_batch_ephemeral(id, &item_ids);
                 self.events.send(Event::BatchRemoved { id });
                 true
@@ -2814,6 +2894,18 @@ impl Shared {
         }
         Ok(leftovers)
     }
+}
+
+fn probe_storage_error(error: Error) -> (BatchMediaKind, BatchProbeState, BatchProbeMeta) {
+    (
+        BatchMediaKind::Unknown,
+        BatchProbeState::NeedsAttention {
+            attention: BatchAttention::Transient {
+                detail: error.to_string(),
+            },
+        },
+        BatchProbeMeta::default(),
+    )
 }
 
 /// 当视频选轨相关的批次偏好或单条覆盖变更时，清空已过期的选轨元数据与旧轨道大小并重新置为 `Probing`。

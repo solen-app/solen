@@ -666,6 +666,233 @@ if __name__ == "__main__":
     rt.block_on(runner.stop_workers());
 }
 
+#[tokio::test]
+async fn multiplex_syncs_control_before_first_request_and_retires_rejected_sessions() {
+    let dir = test_dir("mux-control");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2, "min_solen_version": "0.7.0", "id": "mux-control",
+            "name": "控制消息测试", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "download"], "runtimes": ["python"], "claims": [{"hosts": ["control.test"]}],
+            "session": {"mode": "multiplex", "scope": "plugin"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import time
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on_hello
+def hello(ctx):
+    Path("entered").touch()
+    while not Path("release").exists():
+        time.sleep(0.01)
+
+@plugin.on_control
+def control(update):
+    if update.proxy.startswith("socks4:"):
+        fail("proxy", "proxy rejected")
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    with Path("requests").open("a", encoding="utf8") as f:
+        print(ctx.proxy, req["proxy"], sep="|", file=f)
+    if req["url"].endswith("/pending"):
+        pending = Path("pending")
+        pending.touch()
+        while pending.exists():
+            time.sleep(0.01)
+    return {"redirect": {"url": req["url"], "headers": {}}}
+
+@plugin.on("download")
+def download(ctx, req):
+    (Path(req["dir"]) / req["name"]).write_text(ctx.proxy + "|" + req["proxy"], encoding="utf8")
+    return {}
+
+@plugin.on_shutdown
+def shutdown():
+    Path("stopped").touch()
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(5),
+    );
+    let data = dir.join("data");
+    let request = ResolveRequest::new(Url::parse("https://control.test/file").unwrap());
+    let cancel = CancellationToken::new();
+    let proxy = Url::parse("socks5://127.0.0.1:1080").unwrap();
+    let rejected = Url::parse("socks4://127.0.0.1:1080").unwrap();
+    let during_hello = async |target: &Url| {
+        let change = async {
+            while !data.join("entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            runner.update_control(Some(Some(target)), None, None).await;
+            std::fs::write(data.join("release"), []).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(runner.resolve(&request, None, &cancel), change).0
+        })
+        .await
+        .unwrap()
+    };
+    during_hello(&proxy).await.unwrap();
+    // 未改代理时，每次请求仍保留系统代理按站点决定的直连结果。
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    let expected = format!("{proxy}|{proxy}\n{proxy}|\n");
+    let requests = || {
+        std::fs::read_to_string(data.join("requests"))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(requests(), expected);
+
+    runner
+        .update_control(Some(Some(&rejected)), None, None)
+        .await;
+    assert!(data.join("stopped").exists());
+    let error = runner
+        .resolve(&request, Some(&rejected), &cancel)
+        .await
+        .unwrap_err();
+    let rejected_error = PluginError::Connection {
+        fault: solen_plugin::ConnectionFault::Proxy,
+        direct: false,
+        detail: "proxy rejected".to_owned(),
+    };
+    assert_eq!(error, rejected_error);
+    runner.update_control(Some(None), None, None).await;
+    for name in ["entered", "release", "stopped"] {
+        std::fs::remove_file(data.join(name)).unwrap();
+    }
+    let error = during_hello(&rejected).await.unwrap_err();
+    assert_eq!(error, rejected_error);
+    assert!(data.join("stopped").exists());
+    assert_eq!(requests(), expected);
+    runner.update_control(Some(None), None, None).await;
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    assert_eq!(requests(), format!("{expected}|\n"));
+    // 错误配置已经改正时，首次重试应直接拉起新进程。
+    runner
+        .update_control(Some(Some(&rejected)), None, None)
+        .await;
+    runner.update_control(Some(None), None, None).await;
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    assert_eq!(requests(), format!("{expected}|\n|\n"));
+
+    // 模拟保存设置后广播延迟、乱序，以及下载携带任务启动时的旧代理。
+    let mut broadcasts = Vec::new();
+    for port in 8081..=8085 {
+        let latest = Url::parse(&format!("socks5://127.0.0.1:{port}")).unwrap();
+        runner.set_proxy_resolver(move |url| {
+            Ok((url.and_then(Url::host_str) != Some("local.test")).then(|| latest.clone()))
+        });
+        broadcasts.push(runner.refresh_proxy());
+    }
+    let (_, selected) = runner
+        .resolve_with_proxy(&request, None, &cancel)
+        .await
+        .unwrap();
+    for broadcast in broadcasts.into_iter().rev() {
+        broadcast.await;
+    }
+    runner.update_control(None, Some(Some(7777)), None).await;
+    let latest = "socks5://127.0.0.1:8085";
+    assert_eq!(selected.as_ref().map(Url::as_str), Some(latest));
+    let output = runner.slot_staging_task_dir(None, 17).join("media.bin");
+    let format = solen_plugin::FormatKey {
+        id: "one".to_owned(),
+        ext: None,
+        video: solen_plugin::Track::Unknown,
+        audio: solen_plugin::Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let download = DownloadRequest::new(request.url.clone());
+    runner
+        .download(&download, &format, &output, None, &|_, _| {}, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        format!("{latest}|{latest}")
+    );
+    let bypass = ResolveRequest::new(Url::parse("https://local.test/file").unwrap());
+    let (_, selected) = runner
+        .resolve_with_proxy(&bypass, Some(&proxy), &cancel)
+        .await
+        .unwrap();
+    assert!(selected.is_none());
+    assert!(requests().ends_with(&format!("{latest}|{latest}\n{latest}|\n")));
+
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    runner.set_proxy_resolver(move |_| {
+        if failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            Ok(None)
+        } else {
+            Err(PluginError::Proxy("系统代理不可用".to_owned()))
+        }
+    });
+    let before = requests();
+    assert!(matches!(
+        runner.resolve(&request, None, &cancel).await,
+        Err(PluginError::Proxy(_))
+    ));
+    assert_eq!(requests(), before);
+    runner
+        .resolve(&request, Some(&proxy), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(requests(), format!("{before}|\n"));
+
+    // 在插件收到请求后切换代理，第一次结果失效。仅调速不影响第二次解析签发的地址。
+    let pending = data.join("pending");
+    let slow = ResolveRequest::new(Url::parse("https://control.test/pending").unwrap());
+    let wait_pending = async || {
+        while !pending.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let change = async |target: Option<Url>| {
+        wait_pending().await;
+        runner.set_proxy_resolver(move |_| Ok(target.clone()));
+        runner.refresh_proxy().await;
+        std::fs::remove_file(&pending).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(runner.resolve_with_proxy(&slow, None, &cancel), async {
+            change(Some(proxy.clone())).await;
+            wait_pending().await;
+            runner.update_control(None, Some(Some(1234)), None).await;
+            std::fs::remove_file(&pending).unwrap();
+        });
+        assert_eq!(result.unwrap().1.as_ref(), Some(&proxy));
+        let (result, ()) = tokio::join!(runner.resolve_with_proxy(&slow, None, &cancel), async {
+            change(None).await;
+            change(Some(proxy.clone())).await;
+        });
+        assert!(matches!(result, Err(PluginError::Network(_))));
+    })
+    .await
+    .unwrap();
+    runner.stop_workers().await;
+}
+
 #[test]
 fn multiplex_plugin_scope_timeout_escalation_protocol_violations_and_collateral_reset() {
     let dir = test_dir("plug-mux-faults");

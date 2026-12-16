@@ -354,6 +354,12 @@ mod windows_isolation {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetHandleInformation(object: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut core::ffi::c_void,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
     }
 
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
@@ -853,6 +859,25 @@ else:
         assert_ne!(ok, 0, "设置测试句柄可继承位失败");
         let raw_val = raw_handle as usize;
 
+        // FILE_ID_INFO 由 64 位卷序列号和 128 位文件 ID 组成。子进程可能将同一编号分配给其他文件。
+        const FILE_ID_INFO_CLASS: u32 = 18;
+        let mut host_id = [0u64; 3];
+        // SAFETY: host_file 在查询期间保持打开，host_id 是与 FILE_ID_INFO 大小和对齐一致的独占缓冲区。
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                raw_handle,
+                FILE_ID_INFO_CLASS,
+                host_id.as_mut_ptr().cast(),
+                std::mem::size_of_val(&host_id) as u32,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "查询宿主文件 ID 失败：{}",
+            std::io::Error::last_os_error()
+        );
+
         let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_port = tcp_listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -871,18 +896,39 @@ else:
             policy.allow_read_write_dir(&rw);
 
             let probe_code = format!(
-                r#"import ctypes, os, socket
+                r#"import ctypes, msvcrt, os, socket, sys
 assert os.environ.get("ONLY_THIS") == "1"
 assert "CARGO_PKG_NAME" not in os.environ
 assert "SystemRoot" in os.environ or "SYSTEMROOT" in os.environ
 
-kernel32 = ctypes.windll.kernel32
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.GetFileType.argtypes = [ctypes.c_void_p]
 kernel32.GetFileType.restype = ctypes.c_uint32
-kernel32.SetLastError(0)
-ft = kernel32.GetFileType(ctypes.c_void_p({raw_val}))
-err = kernel32.GetLastError()
-assert ft == 0 and err == 6, f"宿主句柄 {raw_val:#x} 意外泄露进子进程: ft={{ft}}, err={{err}}"
+kernel32.GetFileInformationByHandleEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+kernel32.GetFileInformationByHandleEx.restype = ctypes.c_int
+
+def file_id(handle):
+    info = (ctypes.c_uint64 * 3)()
+    if not kernel32.GetFileInformationByHandleEx(handle, {FILE_ID_INFO_CLASS}, info, ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return list(info)
+
+host_id = {host_id:?}
+ctypes.set_last_error(0)
+ft = kernel32.GetFileType({raw_val})
+if ft == 0:
+    err = ctypes.get_last_error()
+    if err != 6:  # ERROR_INVALID_HANDLE
+        raise ctypes.WinError(err)
+elif ft == 1:  # FILE_TYPE_DISK
+    assert file_id({raw_val}) != host_id, "子进程继承了宿主测试文件句柄 {raw_val:#x}"
+else:
+    assert ft in (2, 3), f"未知句柄类型 {{ft}}"
+
+# 普通进程可按路径重新打开同一文件，验证父子进程取得的文件标识一致。
+if len(sys.argv) == 2:
+    with open(sys.argv[1], "rb") as reference:
+        assert file_id(msvcrt.get_osfhandle(reference.fileno())) == host_id
 
 with socket.create_connection(("127.0.0.1", {tcp_port}), timeout=5) as s:
     assert s.recv(2) == b"ok"
@@ -899,6 +945,9 @@ print("HANDLE_ENV_OK")
                 .args(["-I", "-c", &probe_code])
                 .stdout(StdioMode::Piped)
                 .stderr(StdioMode::Piped);
+            if !isolated {
+                spec.arg(&host_secret);
+            }
 
             let mut spawned = spawn(&spec, isolated.then_some(&policy)).unwrap();
             let mut out = String::new();

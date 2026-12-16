@@ -679,12 +679,12 @@ impl Plugins {
     /// 插件 `id` 用于系统代理探测的基准网址：取首个非拒绝、非 `any_host` 认领规则中的基准主机，否则回退 `https://example.com/`。
     pub(super) fn probe_url_for_proxy(&self, id: &str) -> Url {
         let registry = lock(&self.registry);
-        if let Some(plugin) = registry.entries.get(id).and_then(|e| e.plugin.as_ref())
-            && let Some(url) = probe_url_of_rules(&plugin.rules)
-        {
-            return url;
-        }
-        Url::parse("https://example.com/").expect("固定合法地址")
+        let rules = registry
+            .entries
+            .get(id)
+            .and_then(|entry| entry.plugin.as_ref())
+            .map_or(&[][..], |plugin| plugin.rules.as_slice());
+        probe_url_of_rules(rules)
     }
 
     /// 评估声明了权限 `permissions` 的插件在当前插件数据根目录上的实际隔离方式。
@@ -886,7 +886,7 @@ impl Plugins {
     }
 }
 
-fn probe_url_of_rules(rules: &[ClaimRule]) -> Option<Url> {
+fn probe_url_of_rules(rules: &[ClaimRule]) -> Url {
     for rule in rules {
         if rule.refuse.is_some() || rule.any_host {
             continue;
@@ -896,16 +896,23 @@ fn probe_url_of_rules(rules: &[ClaimRule]) -> Option<Url> {
                 HostPattern::Exact(h) | HostPattern::Subdomains(h) => h.as_str(),
             };
             if let Ok(url) = Url::parse(&format!("https://{domain}/")) {
-                return Some(url);
+                return url;
             }
         }
     }
-    None
+    Url::parse("https://example.com/").expect("固定合法地址")
+}
+
+pub(super) fn set_proxy_resolver(runner: &Runner, proxy: &Proxy) {
+    let proxy = proxy.clone();
+    let probe = probe_url_of_rules(&runner.plugin().rules);
+    runner.set_proxy_resolver(move |url| {
+        super::resolve::proxy_url_for(&proxy, url.unwrap_or(&probe))
+    });
 }
 
 fn initial_proxy_string(proxy: &Proxy, rules: &[ClaimRule]) -> String {
-    let probe = probe_url_of_rules(rules)
-        .unwrap_or_else(|| Url::parse("https://example.com/").expect("固定合法地址"));
+    let probe = probe_url_of_rules(rules);
     super::resolve::proxy_url_for(proxy, &probe)
         .ok()
         .flatten()
@@ -921,12 +928,18 @@ fn runner_for(
     proxy: &Proxy,
     initial_speed_limit: Option<u64>,
 ) -> Option<Arc<Runner>> {
-    let proxy_str = initial_proxy_string(proxy, &plugin.rules);
     home.runner_config(plugin, slot, settings.clone(), EXTRACT_TIMEOUT)
         .map(|mut config| {
-            config.initial_proxy = proxy_str;
+            if config.plugin.manifest.effective_session().0 == solen_plugin::SessionMode::Stateless
+            {
+                config.initial_proxy = initial_proxy_string(proxy, &config.plugin.rules);
+            }
             config.initial_speed_limit = initial_speed_limit;
-            Arc::new(Runner::new(config))
+            let runner = Runner::new(config);
+            if runner.is_multiplex() {
+                set_proxy_resolver(&runner, proxy);
+            }
+            Arc::new(runner)
         })
 }
 

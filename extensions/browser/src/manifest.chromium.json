@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "description": "__MSG_extDescription__",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "default_locale": "en",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqCABoHVl5cBNVPTtVcTcYSHUhbXwb2D7mus9Nu9LX/Ehzvn7THGH+J6l8FBH/VCB2/CRVah/QHNLvlMobsYWjZ2FQxPYVKS9kFRmpkhYWnfKJzYD+LUzTCtY1WctewiScQHSuAvWuI1DUmHouoe70L3OJBXxo9i3rpGQ9uuhKUhLhHr31E3E2JjJX7feajxNZW3DBfnwcwqPbjXaLyLZ5qm07tV3OLU89ct0j3PZ0BfmHXM2AkZJqEppDqHAk0x5pynuBOZHvGinzhsKKuwyptl9wnVsrkTHV47UNfDr0PbBUh8DvoPa5lBIaJK3CVdsSOAavYFcIa4QdhpWegu8pQIDAQAB",
   "icons": {

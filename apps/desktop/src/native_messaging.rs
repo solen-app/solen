@@ -6,7 +6,7 @@
 //!    JSON 帧读写 `stdin`/`stdout`，严禁向 `stdout` 打印任何日志，将请求通过本机鉴权 IPC 通道转发给
 //!    运行中的 Solen 主实例（主实例未运行时明确回复 `appRunning: false`，保证浏览器不取消自身下载）。
 //! 2. **主实例桥接服务**（在桌面应用启动时安装）：
-//!    监听 `<data_dir>/browser-bridge.json` 对应的本机安全通道，自动注册三端 Native Messaging 清单，
+//!    监听 `<data_dir>/browser-bridge.json` 对应的本机安全通道，按安装来源注册 Native Messaging 清单，
 //!    处理扩展发来的握手、规则同步与单条下载交接。
 
 use std::ffi::OsString;
@@ -17,7 +17,7 @@ use gpui_kit::{App, AppContext as _, Entity, Global, Subscription, Task};
 use serde_json::{Value, json};
 use solen_app::{
     BatchDraft, BatchEntryInput, BatchMediaKind, BatchParsedInput, BatchSource, BatchUnusable,
-    BrowserKind, BrowserSettings, BrowserSubmission, DataDir, FIREFOX_EXTENSION_ID, Handle,
+    BrowserKind, BrowserSettings, BrowserSubmission, FIREFOX_EXTENSION_ID, Handle,
     MIN_EXTENSION_VERSION,
 };
 use solen_instance::{BridgeError, BridgeListener, BridgeRequest, MAX_BRIDGE_MESSAGE};
@@ -78,7 +78,7 @@ fn is_chromium_origin(arg: &str) -> bool {
 /// 以轻量无界面 Native Messaging stdio 桥接模式运行直至 `stdin` 结束。
 /// 严禁向 `stdout` 输出任何非协议帧字节。
 pub fn run_stdio_bridge(caller: NativeCaller) -> i32 {
-    let Some(data_dir) = resolve_bridge_data_dir() else {
+    let Ok(data_dir) = crate::resolve_data_dir() else {
         return 1;
     };
     let bridge_file = data_dir.browser_bridge();
@@ -135,15 +135,6 @@ pub fn write_native_frame<W: io::Write>(writer: &mut W, value: &Value) -> io::Re
     writer.write_all(&len.to_ne_bytes())?;
     writer.write_all(&bytes)?;
     writer.flush()
-}
-
-fn resolve_bridge_data_dir() -> Option<DataDir> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let local = dirs::data_local_dir();
-    let roaming = dirs::data_dir();
-    DataDir::resolve(exe_dir.as_deref(), local.as_deref(), roaming.as_deref())
 }
 
 fn forward_stdio_message(bridge_file: &Path, caller: &NativeCaller, mut payload: Value) -> Value {
@@ -226,7 +217,7 @@ struct InstalledBridge {
 impl Global for InstalledBridge {}
 
 impl BrowserBridge {
-    /// 启动主实例本机浏览器桥接监听，并在后台自动注册本机已安装浏览器的 Native Messaging 清单。
+    /// 便携版只检查注册状态，用户可以在设置中手动选择浏览器注册。
     pub fn install(tasks: Entity<Tasks>, bridge_file: PathBuf, data_dir: PathBuf, cx: &mut App) {
         let service = Handle::clone(tasks.read(cx).service());
         let installed = cx.new(|cx| {
@@ -263,16 +254,29 @@ impl BrowserBridge {
                     (None, Task::ready(()))
                 }
             };
-            // 在后台线程执行三端 Native Messaging 自动注册，避免阻塞窗口首帧显示
-            let reg_service = Handle::clone(&service);
-            let reg_data = data_dir.clone();
             let reg_job = cx.background_executor().spawn(async move {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = reg_service.register_browser_hosts(&exe, &reg_data);
+                let exe = std::env::current_exe()?;
+                if cfg!(windows)
+                    && matches!(
+                        solen_app::detect_managed_by_in(exe.parent()),
+                        Some(solen_app::ManagedBy::Portable | solen_app::ManagedBy::Unknown)
+                    )
+                {
+                    service.refresh_browser_statuses(&exe, &data_dir);
+                } else {
+                    service.register_browser_hosts(&exe, &data_dir);
                 }
+                Ok::<_, io::Error>(())
             });
-            let register = cx.spawn(async move |_, _| {
-                reg_job.await;
+            let register = cx.spawn(async move |_, cx| {
+                if let Err(error) = reg_job.await {
+                    let message = tr_format!(
+                        "无法检查浏览器扩展连接：{error}",
+                        "無法檢查瀏覽器擴充功能連線：{error}",
+                        "Cannot check browser connections. {error}"
+                    );
+                    tasks.update(cx, |tasks, cx| tasks.tell(message, cx));
+                }
             });
             let closing = cx.on_app_quit(|this: &mut BrowserBridge, _| {
                 this._listener = None;
@@ -419,10 +423,31 @@ async fn handle_download_request(
     let method = payload
         .get("method")
         .and_then(Value::as_str)
-        .unwrap_or("GET")
+        .unwrap_or_default()
         .trim()
         .to_ascii_uppercase();
-    // 安全与防丢单红线：自动接管仅允许幂等 GET
+    // 旧扩展按 URL 推断请求方法，同址 GET 可能掩盖 POST。手动提交不受版本限制。
+    if mode == "auto"
+        && solen_app::browser::is_extension_version_outdated(
+            payload
+                .get("extensionVersion")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            MIN_EXTENSION_VERSION,
+        )
+    {
+        return json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "extension-outdated",
+            "message": tr!(
+                "请更新 Solen 浏览器扩展后再使用自动接管",
+                "請更新 Solen 瀏覽器擴充功能後再使用自動接管",
+                "Update the Solen extension to resume automatic downloads."
+            ),
+        });
+    }
     if mode == "auto" && method != "GET" {
         return json!({
             "ok": false,

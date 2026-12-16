@@ -2202,9 +2202,7 @@ impl<'a> Columns<'a> {
                 columns.file_etag_origin = file.expected.etag_origin.as_deref();
                 columns.file_last_modified = file.expected.last_modified.as_deref();
                 columns.file_content_type = file.expected.content_type.as_deref();
-                columns.chunk_size = file.chunk_size.map(|size| {
-                    i64::try_from(size.get()).expect("每个请求的字节数远小于 i64 的上限")
-                });
+                columns.chunk_size = stored_chunk_size(file.chunk_size)?;
             }
             Kind::Torrent(torrent) => {
                 columns.info_hash = Some(torrent.info_hash.as_str());
@@ -2783,13 +2781,20 @@ pub fn set_headers(
     Ok(())
 }
 
-/// 换掉文件任务的下载地址、请求头与期望文件元数据；没有这个文件任务时报 [`Error::NotFound`]。
+fn stored_chunk_size(value: Option<NonZeroU64>) -> Result<Option<i64>, Error> {
+    value
+        .map(|n| i64::try_from(n.get()).map_err(|_| Error::InvalidInput("分段大小超出范围".into())))
+        .transpose()
+}
+
+/// 换掉文件任务的下载地址、请求头、分段上限与期望文件元数据；没有这个文件任务时报 [`Error::NotFound`]。
 pub fn replace_file_source(
     tx: &Transaction<'_>,
     id: TaskId,
     url: &Url,
     headers: &[(String, String)],
     expected: &Expected,
+    chunk_size: Option<NonZeroU64>,
 ) -> Result<(), Error> {
     let length = expected
         .length
@@ -2804,7 +2809,8 @@ pub fn replace_file_source(
              file_etag = ?6,
              file_last_modified = ?7,
              file_content_type = ?8,
-             file_etag_origin = ?9
+             file_etag_origin = ?9,
+             chunk_size = ?10
          WHERE id = ?1 AND kind = 'file'",
         params![
             id.0,
@@ -2816,6 +2822,7 @@ pub fn replace_file_source(
             expected.last_modified,
             expected.content_type,
             expected.etag_origin,
+            stored_chunk_size(chunk_size)?,
         ],
     )? == 0
     {
@@ -7180,9 +7187,11 @@ mod tests {
             last_modified: Some("Wed, 01 Apr 2026 00:00:00 GMT".to_owned()),
             content_type: Some("application/zip".to_owned()),
         };
-        replace_file_source(&tx, fid, &new_url, &new_headers, &new_expected).unwrap();
+        let chunk = NonZeroU64::new(512);
+        replace_file_source(&tx, fid, &new_url, &new_headers, &new_expected, chunk).unwrap();
         let loaded_file = get(&tx, fid).unwrap().unwrap();
         assert_eq!(loaded_file.spec.url, new_url);
+        assert_eq!(loaded_file.spec.file().unwrap().chunk_size, chunk);
         assert_eq!(loaded_file.spec.headers, new_headers);
         assert_eq!(loaded_file.spec.file().unwrap().expected, new_expected);
 

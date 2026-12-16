@@ -1,5 +1,6 @@
 //! 过期下载任务的三种换源方式、复用本地已下进度前的多重身份核对，以及无法确认时的另存重下与内置网页重新取址。
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,7 +25,7 @@ use super::prepare::{
 use super::resolve::proxy_url_for;
 use super::web_task::{self, lanes};
 use super::{Control, Ending, Event, Handle, Run, Shared, lock};
-use crate::file::{self, RemoteRangeSlice};
+use crate::file::{self, RangeCheck};
 use crate::intake::Intake;
 use crate::page::{MIN_AUTO_ADOPT_FILE_BYTES, PageEvent, document_headers, headers_for};
 use crate::web::{Container, Route, route};
@@ -60,7 +61,7 @@ pub enum MismatchItem {
     EtagChanged { expected: String, actual: String },
     /// Last-Modified 不一致
     LastModifiedChanged { expected: String, actual: String },
-    /// 首段字节（或流媒体已下分片）与本地已下数据逐字节比对不一致
+    /// 已下载的文件区间或流媒体分片与新来源不一致
     PrefixMismatch,
     /// 流媒体点播/直播形态不一致
     LiveMismatch {
@@ -76,6 +77,20 @@ pub enum MismatchItem {
 }
 
 impl MismatchItem {
+    fn from_ranges(check: RangeCheck) -> Option<Self> {
+        match check {
+            RangeCheck::Verified => None,
+            RangeCheck::Changed => Some(Self::PrefixMismatch),
+            RangeCheck::NoRanges => Some(Self::NoRanges),
+            RangeCheck::Html => Some(Self::HtmlPage {
+                for_playlist: false,
+            }),
+            RangeCheck::SizeChanged { expected, actual } => {
+                Some(Self::SizeChanged { expected, actual })
+            }
+        }
+    }
+
     /// 稳定的机器可读差异代码（供控制协议与测试断言）。
     pub fn code(&self) -> &'static str {
         match self {
@@ -151,9 +166,9 @@ impl MismatchItem {
                 Language::English => format!("Last-Modified differs: {expected} → {actual}"),
             },
             MismatchItem::PrefixMismatch => match lang {
-                Language::Hans => "首段内容不一致".to_owned(),
-                Language::Hant => "首段內容不一致".to_owned(),
-                Language::English => "Initial byte range does not match local data".to_owned(),
+                Language::Hans => "已下载部分与新来源不一致".to_owned(),
+                Language::Hant => "已下載部分與新來源不一致".to_owned(),
+                Language::English => "The downloaded data does not match the new source".to_owned(),
             },
             MismatchItem::LiveMismatch {
                 expected_live,
@@ -215,6 +230,7 @@ pub enum ReplaceOutcome {
 #[derive(Debug, Clone)]
 pub(super) struct UnconfirmedRecord {
     pub info: UnconfirmedSource,
+    pub chunk_size: Option<NonZeroU64>,
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub is_ephemeral: bool,
@@ -224,8 +240,22 @@ pub(super) struct UnconfirmedRecord {
 #[derive(Debug, Clone)]
 pub(super) struct RedownloadPreset {
     pub custom_name: String,
+    pub chunk_size: Option<NonZeroU64>,
     pub hls_mode: Option<(OutputKind, bool)>,
     pub web_mode: Option<(bool, Container)>,
+}
+
+/// 任一路恢复失败仍继续恢复其余分轨，同时保留导致回滚的原始错误。
+fn rollback_jobs(error: Error, jobs: impl IntoIterator<Item = (PathBuf, Vec<u8>)>) -> Error {
+    let errors: Vec<_> = jobs
+        .into_iter()
+        .filter_map(|(dir, bytes)| file::restore_file_workdir_job(&dir, &bytes).err())
+        .collect();
+    if errors.is_empty() {
+        error
+    } else {
+        Error::Corrupt(format!("{error}。恢复换源记录失败：{}", errors.join("、")))
+    }
 }
 
 /// 待核对的候选来源。
@@ -237,6 +267,7 @@ struct Candidate {
 }
 
 struct DirectVerify {
+    chunk_size: Option<NonZeroU64>,
     url: Url,
     headers: Vec<(String, String)>,
     is_ephemeral: bool,
@@ -419,21 +450,25 @@ impl Shared {
 
         let preset = match &task.spec.kind {
             Kind::File(_) => RedownloadPreset {
+                chunk_size: record.chunk_size,
                 custom_name: file_name_str.unwrap_or_else(|| task.spec.title.clone()),
                 hls_mode: None,
                 web_mode: None,
             },
             Kind::Hls(hls) => RedownloadPreset {
+                chunk_size: None,
                 custom_name: task.spec.title.clone(),
                 hls_mode: Some((output_kind_of(&hls.output), hls.audio_only)),
                 web_mode: None,
             },
             Kind::Web(web) => RedownloadPreset {
+                chunk_size: None,
                 custom_name: task.spec.title.clone(),
                 hls_mode: None,
                 web_mode: Some((web.video.is_none(), web.container)),
             },
             _ => RedownloadPreset {
+                chunk_size: None,
                 custom_name: task.spec.title.clone(),
                 hls_mode: None,
                 web_mode: None,
@@ -462,6 +497,43 @@ impl Shared {
         .await
     }
 
+    /// 调用方持有任务库锁。新地址提交成功后，才允许后续请求使用与它配套的私密请求头。
+    fn write_replacement(
+        &self,
+        store: &mut store::Store,
+        id: TaskId,
+        headers: crate::browser::HeaderList,
+        apply: impl FnOnce(&rusqlite::Transaction<'_>, &[(String, String)]) -> Result<(), Error>,
+    ) -> Result<Task, Error> {
+        let (persistent, ephemeral) = if self.is_ephemeral(id) {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
+            (safe, Some(secret))
+        } else {
+            (headers, None)
+        };
+        let updated = self.write_in(store, |tx| {
+            self.stopped(tx, id)?;
+            apply(tx, &persistent)?;
+            store::get(tx, id)?.ok_or(Error::NotFound(id))
+        })?;
+        if let Some(secret) = ephemeral {
+            lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        Ok(updated)
+    }
+
+    fn replacement_limit(&self, flow: &Flow) -> Result<Arc<solen_relay::SpeedLimit>, Error> {
+        let running = lock(&self.running);
+        let current = running
+            .get(&flow.id)
+            .filter(|r| r.serial == flow.guard.serial)
+            .ok_or(Error::Core(CoreError::Cancelled))?;
+        let Control::Replace { limit, .. } = &current.control else {
+            unreachable!("换源流程只能持有本次换源的运行登记");
+        };
+        Ok(limit.clone())
+    }
+
     pub(super) async fn replace_source(
         self: &Arc<Self>,
         id: TaskId,
@@ -485,7 +557,14 @@ impl Shared {
             let ephemeral = self.is_ephemeral(id);
             self.commit(tx, applied)?;
             let cancel = CancellationToken::new();
-            let guard = self.register_with(id, Control::Prepare(cancel.clone()), None);
+            let guard = self.register_with(
+                id,
+                Control::Replace {
+                    cancel: cancel.clone(),
+                    limit: solen_relay::SpeedLimit::new(task.speed_limit),
+                },
+                None,
+            );
             (
                 Flow { id, cancel, guard },
                 task,
@@ -522,6 +601,7 @@ impl Shared {
                     &task,
                     &plugin_id,
                     DirectVerify {
+                        chunk_size: None,
                         url: target_url,
                         headers: effective_headers,
                         is_ephemeral,
@@ -543,6 +623,7 @@ impl Shared {
                             &task,
                             &plugin_id,
                             DirectVerify {
+                                chunk_size: None,
                                 url: source_page,
                                 headers: effective_headers,
                                 is_ephemeral,
@@ -742,6 +823,7 @@ impl Shared {
             url: page_url,
             headers: effective_headers,
             is_ephemeral,
+            ..
         } = direct;
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
         let expected_id = task.spec.web().map(|w| w.video_id.clone());
@@ -798,6 +880,7 @@ impl Shared {
                     flow,
                     task,
                     DirectVerify {
+                        chunk_size: None,
                         url: target,
                         headers: merged,
                         is_ephemeral,
@@ -836,6 +919,7 @@ impl Shared {
                     flow,
                     task,
                     DirectVerify {
+                        chunk_size: fmt.chunk_size.and_then(NonZeroU64::new),
                         url: target,
                         headers,
                         is_ephemeral,
@@ -957,6 +1041,7 @@ impl Shared {
                     flow,
                     task,
                     DirectVerify {
+                        chunk_size: None,
                         url: target,
                         headers: redirected_headers,
                         is_ephemeral,
@@ -970,6 +1055,7 @@ impl Shared {
             flow,
             task,
             DirectVerify {
+                chunk_size: None,
                 url: candidate.url,
                 headers: merged_headers,
                 is_ephemeral,
@@ -1014,7 +1100,9 @@ impl Shared {
             url: candidate_url,
             headers: candidate_headers,
             is_ephemeral,
+            chunk_size,
         } = direct;
+        let chunk_size = chunk_size.or(file_spec.chunk_size);
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
         let work_dir_read = work_dir.clone();
@@ -1128,54 +1216,24 @@ impl Shared {
                 }
             }
 
-            // 本地已有已下载字节时，向新地址发起单次受控 Range 纯内存请求（前 min(首段已下长度, 64 KiB)）逐字节比对
             if reasons.is_empty()
-                && downloaded > 0
-                && let Some((start, local_slice)) = &local.first_slice
-                && let Some(total_len) = info.length
-            {
-                let required_end = start.saturating_add(local_slice.len() as u64);
-                if downloaded > total_len || required_end > total_len {
-                    reasons.push(MismatchItem::SizeChanged {
-                        expected: downloaded.max(required_end),
-                        actual: Some(total_len),
-                    });
-                } else {
-                    match file::fetch_remote_range_slice(
+                && let Some(reason) = MismatchItem::from_ranges(
+                    file::verify_saved_ranges(
+                        &work_dir,
+                        &local,
                         &source,
-                        total_len,
-                        (*start, local_slice.len()),
+                        info,
+                        chunk_size,
+                        (
+                            self.speed.enter_relay().as_ref(),
+                            self.replacement_limit(&flow)?.as_ref(),
+                        ),
                         &flow.cancel,
                     )
-                    .await?
-                    {
-                        RemoteRangeSlice::Bytes(remote_slice) => {
-                            if remote_slice != *local_slice {
-                                reasons.push(MismatchItem::PrefixMismatch);
-                            }
-                        }
-                        RemoteRangeSlice::RangeIgnored {
-                            head_is_html: true, ..
-                        } if expect_non_html => {
-                            reasons.push(MismatchItem::HtmlPage {
-                                for_playlist: false,
-                            });
-                        }
-                        RemoteRangeSlice::RangeIgnored { .. } => {
-                            reasons.push(MismatchItem::NoRanges);
-                        }
-                        RemoteRangeSlice::RangeMismatch { actual_total } => {
-                            if actual_total.is_some_and(|t| t != total_len) {
-                                reasons.push(MismatchItem::SizeChanged {
-                                    expected: total_len,
-                                    actual: actual_total,
-                                });
-                            } else {
-                                reasons.push(MismatchItem::NoRanges);
-                            }
-                        }
-                    }
-                }
+                    .await?,
+                )
+            {
+                reasons.push(reason);
             }
         }
 
@@ -1190,6 +1248,7 @@ impl Shared {
                 id,
                 UnconfirmedRecord {
                     info: unconfirmed.clone(),
+                    chunk_size,
                     url: candidate_url,
                     headers: resolved_headers,
                     is_ephemeral,
@@ -1230,32 +1289,31 @@ impl Shared {
         let new_expected = Expected::from(&info);
         let mut store = lock(&self.store);
         if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
-            if let Some(prev) = prev_job_bytes {
-                let _ = file::restore_file_workdir_job(&work_dir, &prev);
-            }
-            return Err(Error::Core(CoreError::Cancelled));
+            return Err(rollback_jobs(
+                Error::Core(CoreError::Cancelled),
+                prev_job_bytes.map(|prev| (work_dir, prev)),
+            ));
         }
         drop(flow);
-        let updated = match self.write_in(&mut store, |tx| {
-            self.stopped(tx, id)?;
-            let stored_headers = if is_ephemeral {
-                let (safe, secret) = crate::browser::split_sensitive_headers(&resolved_headers);
-                lock(&self.ephemeral_headers).insert(id, secret);
-                safe
-            } else {
-                resolved_headers.clone()
-            };
-            store::replace_file_source(tx, id, &candidate_url, &stored_headers, &new_expected)?;
-            store::get(tx, id)?.ok_or(Error::NotFound(id))
-        }) {
-            Ok(updated) => updated,
-            Err(err) => {
-                if let Some(prev) = prev_job_bytes {
-                    let _ = file::restore_file_workdir_job(&work_dir, &prev);
+        let updated =
+            match self.write_replacement(&mut store, id, resolved_headers, |tx, stored_headers| {
+                store::replace_file_source(
+                    tx,
+                    id,
+                    &candidate_url,
+                    stored_headers,
+                    &new_expected,
+                    chunk_size,
+                )
+            }) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    return Err(rollback_jobs(
+                        err,
+                        prev_job_bytes.map(|prev| (work_dir, prev)),
+                    ));
                 }
-                return Err(err);
-            }
-        };
+            };
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1285,6 +1343,7 @@ impl Shared {
             url: candidate_url,
             headers: candidate_headers,
             is_ephemeral,
+            ..
         } = direct;
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
@@ -1413,18 +1472,10 @@ impl Shared {
             return Err(Error::Core(CoreError::Cancelled));
         }
         drop(flow);
-        let updated = self.write_in(&mut store, |tx| {
-            self.stopped(tx, id)?;
-            let stored_headers = if is_ephemeral {
-                let (safe, secret) = crate::browser::split_sensitive_headers(&candidate_headers);
-                lock(&self.ephemeral_headers).insert(id, secret);
-                safe
-            } else {
-                candidate_headers.clone()
-            };
-            store::replace_media_source(tx, id, &candidate_url, &stored_headers)?;
-            store::get(tx, id)?.ok_or(Error::NotFound(id))
-        })?;
+        let updated =
+            self.write_replacement(&mut store, id, candidate_headers, |tx, stored_headers| {
+                store::replace_media_source(tx, id, &candidate_url, stored_headers)
+            })?;
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1649,49 +1700,23 @@ impl Shared {
                                     });
                                     break;
                                 }
-                                if let Some((start, local_slice)) = &local.first_slice
-                                    && let Some(total_len) = info.length
-                                {
-                                    let required_end =
-                                        start.saturating_add(local_slice.len() as u64);
-                                    if local.downloaded_bytes > total_len
-                                        || required_end > total_len
-                                    {
-                                        reasons.push(MismatchItem::SizeChanged {
-                                            expected: local.downloaded_bytes.max(required_end),
-                                            actual: Some(total_len),
-                                        });
-                                        break;
-                                    }
-                                    match file::fetch_remote_range_slice(
+                                if let Some(reason) = MismatchItem::from_ranges(
+                                    file::verify_saved_ranges(
+                                        &part_dir,
+                                        &local,
                                         &src,
-                                        total_len,
-                                        (*start, local_slice.len()),
+                                        &info,
+                                        fmt.chunk_size.and_then(NonZeroU64::new),
+                                        (
+                                            self.speed.enter_relay().as_ref(),
+                                            self.replacement_limit(&flow)?.as_ref(),
+                                        ),
                                         &flow.cancel,
                                     )
-                                    .await?
-                                    {
-                                        RemoteRangeSlice::Bytes(remote_slice) => {
-                                            if remote_slice != *local_slice {
-                                                reasons.push(MismatchItem::PrefixMismatch);
-                                                break;
-                                            }
-                                        }
-                                        RemoteRangeSlice::RangeIgnored {
-                                            head_is_html: true,
-                                            ..
-                                        } => {
-                                            reasons.push(MismatchItem::HtmlPage {
-                                                for_playlist: false,
-                                            });
-                                            break;
-                                        }
-                                        RemoteRangeSlice::RangeIgnored { .. }
-                                        | RemoteRangeSlice::RangeMismatch { .. } => {
-                                            reasons.push(MismatchItem::NoRanges);
-                                            break;
-                                        }
-                                    }
+                                    .await?,
+                                ) {
+                                    reasons.push(reason);
+                                    break;
                                 }
                                 lane_rewrites.push((
                                     part_dir,
@@ -1782,7 +1807,7 @@ impl Shared {
         }
 
         let lane_backups = if !lane_rewrites.is_empty() {
-            tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+            tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>, Error> {
                 let mut backups = Vec::new();
                 for (part_dir, fmt_url, etag, lm) in lane_rewrites {
                     match file::rewrite_file_workdir_source(
@@ -1792,52 +1817,40 @@ impl Shared {
                         lm.as_deref(),
                     ) {
                         Ok(Some(prev)) => backups.push((part_dir, prev)),
-                        Ok(None) => {}
-                        Err(err) => {
-                            for (dir, prev) in backups {
-                                let _ = file::restore_file_workdir_job(&dir, &prev);
-                            }
-                            return Err(err);
+                        Ok(None) => {
+                            return Err(rollback_jobs(
+                                Error::Corrupt("分轨下载记录已丢失".to_owned()),
+                                backups,
+                            ));
                         }
+                        Err(err) => return Err(rollback_jobs(Error::InvalidInput(err), backups)),
                     }
                 }
                 Ok(backups)
             })
             .await
-            .expect("更新网页视频分轨记录不会 panic")
-            .map_err(Error::InvalidInput)?
+            .expect("更新网页视频分轨记录不会 panic")?
         } else {
             Vec::new()
         };
 
         let mut store = lock(&self.store);
         if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
-            for (dir, prev) in lane_backups {
-                let _ = file::restore_file_workdir_job(&dir, &prev);
-            }
-            return Err(Error::Core(CoreError::Cancelled));
+            return Err(rollback_jobs(
+                Error::Core(CoreError::Cancelled),
+                lane_backups,
+            ));
         }
         drop(flow);
-        let updated = match self.write_in(&mut store, |tx| {
-            self.stopped(tx, id)?;
-            let stored_headers = if is_ephemeral {
-                let (safe, secret) = crate::browser::split_sensitive_headers(&cookie_headers);
-                lock(&self.ephemeral_headers).insert(id, secret);
-                safe
-            } else {
-                cookie_headers.clone()
-            };
-            store::replace_media_source(tx, id, &canonical_page, &stored_headers)?;
-            store::get(tx, id)?.ok_or(Error::NotFound(id))
-        }) {
-            Ok(updated) => updated,
-            Err(err) => {
-                for (dir, prev) in lane_backups {
-                    let _ = file::restore_file_workdir_job(&dir, &prev);
+        let updated =
+            match self.write_replacement(&mut store, id, cookie_headers, |tx, stored_headers| {
+                store::replace_media_source(tx, id, &canonical_page, stored_headers)
+            }) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    return Err(rollback_jobs(err, lane_backups));
                 }
-                return Err(err);
-            }
-        };
+            };
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1874,6 +1887,7 @@ impl Shared {
             task.id,
             UnconfirmedRecord {
                 info: unconfirmed.clone(),
+                chunk_size: None,
                 url,
                 headers,
                 is_ephemeral,
@@ -2521,7 +2535,7 @@ mod tests {
 
         assert_eq!(
             MismatchItem::PrefixMismatch.text(Language::Hans),
-            "首段内容不一致"
+            "已下载部分与新来源不一致"
         );
         assert_eq!(
             MismatchItem::TrackMissing.text(Language::Hant),

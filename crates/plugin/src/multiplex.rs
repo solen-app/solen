@@ -573,6 +573,9 @@ pub struct MultiplexProc {
     flow_tokens: Mutex<Vec<CancellationToken>>,
     draining: AtomicBool,
     closed: AtomicBool,
+    // 仅调速的控制帧省略 proxy，连接故障仍按上次确认的进程代理归类。
+    control_direct: AtomicBool,
+    control_error: Mutex<Option<PluginError>>,
     force_kill_cause: Mutex<Option<(Option<u64>, String)>>,
     force_kill_notify: Notify,
     shutdown_now_flag: AtomicBool,
@@ -805,6 +808,8 @@ impl MultiplexProc {
             flow_tokens: Mutex::new(Vec::new()),
             draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            control_direct: AtomicBool::new(spec.initial_proxy.is_empty()),
+            control_error: Mutex::new(None),
             force_kill_cause: Mutex::new(None),
             force_kill_notify: Notify::new(),
             shutdown_now_flag: AtomicBool::new(false),
@@ -933,6 +938,23 @@ impl MultiplexProc {
         }
     }
 
+    // 控制帧可能只应用了一部分。终止进程，并将失败原因交给在途请求和当前槽的下一次调用。
+    pub(crate) async fn reject_control(&self, error: PluginError) {
+        *self.control_error.lock().expect("control_error 锁不会中毒") = Some(error);
+        self.shutdown_now().await;
+    }
+
+    pub(crate) fn clear_control_error(&self) {
+        *self.control_error.lock().expect("control_error 锁不会中毒") = None;
+    }
+
+    pub(crate) fn control_error(&self) -> Option<PluginError> {
+        self.control_error
+            .lock()
+            .expect("control_error 锁不会中毒")
+            .clone()
+    }
+
     /// 向运行中的 `multiplex` 进程推送 `op: "control"` 动态代理与限速快照（5 秒控制确认限时）。
     pub async fn push_control(
         &self,
@@ -994,8 +1016,20 @@ impl MultiplexProc {
 
         match tokio::time::timeout(CONTROL_TIMEOUT, done_rx).await {
             Ok(Ok(Ok(reply))) => match (reply.ok, reply.error) {
-                (Some(_), None) => Ok(()),
-                (None, Some(err)) => Err(err.into_plugin_error(true)),
+                (Some(_), None) => {
+                    if let Some(proxy) = proxy {
+                        self.control_direct
+                            .store(proxy.is_empty(), Ordering::Release);
+                    }
+                    Ok(())
+                }
+                (None, Some(err)) => {
+                    let direct = proxy.map_or_else(
+                        || self.control_direct.load(Ordering::Acquire),
+                        str::is_empty,
+                    );
+                    Err(err.into_plugin_error(direct))
+                }
                 _ => {
                     self.force_kill_due_to(Some(ctrl_id), "control 响应格式违例")
                         .await;
@@ -1017,15 +1051,29 @@ impl MultiplexProc {
     /// 在此常驻进程上发送一条协议请求，按 `options` 与 `cancel` 执行全双工等待与两阶段取消/超时处置。
     pub(crate) async fn call(
         &self,
-        payload: serde_json::Value,
-        options: CallOptions,
+        (mut payload, state): (
+            serde_json::Value,
+            tokio::sync::RwLockReadGuard<'_, crate::runner::RunnerControlState>,
+        ),
+        mut options: CallOptions,
         mut on_intermediate: impl FnMut(IntermediateEvent),
         cancel: &CancellationToken,
     ) -> Result<TerminalReply, PluginError> {
         let timeout_policy = options.timeout_policy;
         let suppress_stderr = options.suppress_stderr;
+        // 只在入队期间阻止配置切换，等待响应时仍允许并发控制与业务请求。
+        if let Some(error) = self.control_error() {
+            return Err(error);
+        }
+        if let Some(task_id) = options.task_id
+            && let Some(&limit) = state.task_limits.get(&task_id)
+        {
+            options.download_speed_limit = limit;
+            payload["speed_limit"] = serde_json::Value::from(limit);
+        }
         let (req_id, mut inter_rx, mut done_rx) =
             self.enqueue_request_with_stream(payload, options).await?;
+        drop(state);
 
         let mut waiting_cookies = false;
         let mut deadline = initial_deadline(timeout_policy);
@@ -1627,7 +1675,9 @@ fn fail_all_remaining(
 
     for (req_id, entry) in drained {
         let decorated = proc.decorate_reason(reason, entry.suppress_stderr);
-        let err = if collateral_for_peers && Some(req_id) != cause_id {
+        let err = if let Some(error) = proc.control_error() {
+            error
+        } else if collateral_for_peers && Some(req_id) != cause_id {
             PluginError::CollateralReset(decorated)
         } else {
             PluginError::Crashed(decorated)

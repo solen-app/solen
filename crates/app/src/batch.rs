@@ -84,11 +84,24 @@ pub struct BatchPreferences {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchItemOverride {
     /// `None` 跟随批次；`Some(None)` 单独设为不限；`Some(Some(h))` 单独设为指定短边上限
+    // 存储中 null 表示继承，正整数表示上限。省略字段表示显式不限，两种空值均可由旧版读取。
+    #[serde(
+        default = "unlimited_height",
+        skip_serializing_if = "is_unlimited_height"
+    )]
     pub max_height: Option<Option<NonZeroU32>>,
     /// `None` 跟随批次；`Some(true/false)` 单独开关只要音频
     pub audio_only: Option<bool>,
     /// `None` 跟随批次命名模板；`Some(name)` 单独指定输出文件主名（不含目录）
     pub custom_name: Option<String>,
+}
+
+fn unlimited_height() -> Option<Option<NonZeroU32>> {
+    Some(None)
+}
+
+fn is_unlimited_height(height: &Option<Option<NonZeroU32>>) -> bool {
+    *height == unlimited_height()
 }
 
 impl BatchItemOverride {
@@ -211,7 +224,7 @@ pub enum MergedBasis {
     InfoHash,
     /// 同一插件媒体内容标识 `(extractor, video_id)` 与所选轨道
     MediaId,
-    /// 同源（同一 `scheme + host + port`）且同一强 `ETag` 与所选轨道
+    /// 按同源强 `ETag` 合并的历史记录，仅供识别已合并的行
     StrongEtag,
     /// 同一规范化请求（地址、请求头）与所选轨道
     Request,
@@ -265,7 +278,7 @@ pub enum RawContentId {
     Torrent { info_hash: String },
     /// 插件解析出的稳定站点与媒体编号
     Media { extractor: String, video_id: String },
-    /// 同源强 `ETag`：`origin` 严格限定为 `scheme://host[:port]`，`etag` 已排除 `W/` 弱校验器
+    /// 历史探测记录中的同源强 `ETag`，只在该资源内有效，不能用于跨地址去重
     StrongEtag { origin: String, etag: String },
 }
 
@@ -835,7 +848,7 @@ pub fn strong_origin_etag_for_origin(origin: &str, etag: Option<&str>) -> Option
     })
 }
 
-/// 提取可用于同源确定去重的强 `ETag`：
+/// 提取带颁发源的强 `ETag`，不同资源可使用相同的验证器。
 /// - 严格限定 HTTP/HTTPS 的 `(scheme, host, port)` 同源组合；
 /// - 严格排除 `W/` 或 `w/` 弱校验器及空串。
 pub fn strong_origin_etag(url: &Url, etag: Option<&str>) -> Option<RawContentId> {
@@ -876,22 +889,29 @@ pub fn request_identity(
 }
 
 /// 组合原始稳定内容标识与当前生效轨道，得出确定去重键。
-/// BT `info_hash` 对整个种子唯一，轨道恒为 `Whole`；媒体与同源强 `ETag` 均绑定所选轨道。
+/// BT `info_hash` 对整个种子唯一，轨道恒为 `Whole`。插件媒体绑定所选轨道。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContentIdentity {
     pub raw: RawContentId,
     pub track: EffectiveTrack,
 }
 
-pub fn content_identity(raw: &RawContentId, track: &EffectiveTrack) -> ContentIdentity {
-    let effective = match raw {
-        RawContentId::Torrent { .. } => EffectiveTrack::Whole,
-        RawContentId::Media { .. } | RawContentId::StrongEtag { .. } => track.clone(),
+pub fn content_identity(
+    raw: &RawContentId,
+    track: &EffectiveTrack,
+) -> Option<(ContentIdentity, MergedBasis)> {
+    let (track, basis) = match raw {
+        RawContentId::Torrent { .. } => (EffectiveTrack::Whole, MergedBasis::InfoHash),
+        RawContentId::Media { .. } => (track.clone(), MergedBasis::MediaId),
+        RawContentId::StrongEtag { .. } => return None,
     };
-    ContentIdentity {
-        raw: raw.clone(),
-        track: effective,
-    }
+    Some((
+        ContentIdentity {
+            raw: raw.clone(),
+            track,
+        },
+        basis,
+    ))
 }
 
 /// 提取磁力链接中显式携带的 `dn` 清理后标题；未携带有效 `dn` 时返回 `None`。
@@ -1094,28 +1114,13 @@ impl ExistingTaskIndex {
                     .push((task.id, false, task_acc.clone()));
             }
 
-            // 4. 直链文件同源强 ETag 与同名同大小（优先按颁发响应头的实际落地源 etag_origin 对齐跨源 302 跳转）
+            // 4. 直链文件同名同大小（优先按颁发响应头的实际落地源 etag_origin 对齐跨源 302 跳转）
             if let Kind::File(file) = &task.spec.kind {
                 let effective_origin = file
                     .expected
                     .etag_origin
                     .clone()
                     .unwrap_or_else(|| origin_key.clone());
-                let raw_etag = match file.expected.etag_origin.as_deref() {
-                    Some(etag_orig) => {
-                        strong_origin_etag_for_origin(etag_orig, file.expected.etag.as_deref())
-                    }
-                    None => strong_origin_etag(&task.spec.url, file.expected.etag.as_deref()),
-                };
-                if let Some(raw_etag) = raw_etag {
-                    idx.by_content
-                        .entry(ContentIdentity {
-                            raw: raw_etag,
-                            track: EffectiveTrack::Whole,
-                        })
-                        .or_default()
-                        .push((task.id, false, None));
-                }
                 let exact_bytes = task
                     .result
                     .as_ref()
@@ -1259,7 +1264,7 @@ pub fn reconcile_preview_batch_with_ephemeral(
             .meta
             .content_id
             .as_ref()
-            .map(|raw| content_identity(raw, &track));
+            .and_then(|raw| content_identity(raw, &track));
         let r_id = item.url.as_ref().map(|url| {
             let effective = match ephemeral_item_headers.get(&item.id) {
                 Some(secret) => crate::browser::merge_ephemeral_headers(&item.headers, secret),
@@ -1271,15 +1276,10 @@ pub fn reconcile_preview_batch_with_ephemeral(
         // 仅在待合并项没有自定义单独文件名时与前序同身份项合并
         let can_merge = item.overrides.custom_name.is_none();
         let matched_rep = if can_merge {
-            if let Some(cid) = &c_id
+            if let Some((cid, basis)) = &c_id
                 && let Some(&rep_idx) = seen_content.get(cid)
             {
-                let basis = match cid.raw {
-                    RawContentId::Torrent { .. } => MergedBasis::InfoHash,
-                    RawContentId::Media { .. } => MergedBasis::MediaId,
-                    RawContentId::StrongEtag { .. } => MergedBasis::StrongEtag,
-                };
-                Some((rep_idx, basis))
+                Some((rep_idx, *basis))
             } else if let Some(rid) = &r_id
                 && let Some(&rep_idx) = seen_request.get(rid)
             {
@@ -1351,7 +1351,7 @@ pub fn reconcile_preview_batch_with_ephemeral(
         }
 
         let idx = kept.len();
-        if let Some(cid) = c_id {
+        if let Some((cid, _)) = c_id {
             seen_content.insert(cid, idx);
         }
         if let Some(rid) = r_id {
@@ -1386,7 +1386,7 @@ pub fn reconcile_preview_batch_with_ephemeral(
             .meta
             .content_id
             .as_ref()
-            .map(|raw| content_identity(raw, &track));
+            .and_then(|raw| content_identity(raw, &track));
         let r_id = item.url.as_ref().map(|url| {
             let secret = ephemeral_item_headers
                 .get(&item.id)
@@ -1402,7 +1402,7 @@ pub fn reconcile_preview_batch_with_ephemeral(
         let account_scope = item_account_scopes.get(&item.id).map(|opt| opt.as_deref());
         let effective_cap = item.overrides.effective_max_height(&batch.preferences);
         let mut found_existing: Option<(TaskId, bool)> = None;
-        if let Some(cid) = &c_id {
+        if let Some((cid, _)) = &c_id {
             if let Some(candidates) = existing.by_content.get(cid)
                 && let Some(hit) = match_content_scoped(candidates, &cid.raw, account_scope)
             {
@@ -1576,7 +1576,8 @@ mod tests {
         let id_b = strong_origin_etag(&b, Some(r#""9f2c81aa""#)).unwrap();
         let id_p = strong_origin_etag(&p, Some(r#""9f2c81aa""#)).unwrap();
 
-        assert_eq!(id_a1, id_a2, "同源不同签名参数的强 ETag 一致");
+        assert_eq!(id_a1, id_a2);
+        assert_eq!(content_identity(&id_a1, &EffectiveTrack::Whole), None);
         assert_ne!(id_a1, id_b, "跨主机相同 ETag 绝不判为同一内容身份");
         assert_ne!(id_a1, id_p, "不同端口不属于同源");
     }
