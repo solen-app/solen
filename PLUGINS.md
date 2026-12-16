@@ -396,6 +396,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 - **握手扩展（`protocol: 2`）**：`hello` 额外携带 `"ui_versions": [1]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`；`HelloAck` 返回 `"protocol": 2`、协商后的 `"ui_version": 1 | null` 与 `"session": "stateless" | "multiplex"`。
 - **原生界面模型（`ui.version = 1`）**：交互步骤返回的 `view` 对象包含严格递增的 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（`1..=16` 个，支持 `note`、`form`、`list` 及仅限 `login` 最多 1 个由宿主本地离线编码渲染的 `qr` 二维码块）与 `actions`（`0..=4` 个，每项显式声明 `send: [<输入键>...]`）。表单字段支持 `text`、`bool`、`enum`、`otp`、`password`；其中 `otp` 与 `password` **严禁携带任何初始值属性**，宿主界面提交后立即原地清零。
+- **回车提交**。桌面端将 `actions[0]` 作为主操作。仅当它的 `send` 包含当前 `text`、`otp` 或 `password` 输入框的键时，按回车才提交该主操作。次要操作需点击按钮。搜索与导入同屏时，将搜索列为主操作，让用户输入关键词后按回车查询。
 - **`login` 与 `logout`**：
   - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
   - `logout`：`{"id": M, "op": "logout", "account_id": "<id>", "proxy": "<url>"}`（5 秒尽最大努力吊销服务端会话，随后宿主关停进程并整目录清除本地会话与缓存）。

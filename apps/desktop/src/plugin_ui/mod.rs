@@ -42,6 +42,16 @@ pub struct FlowViewInputs {
     qr_cache: Option<(String, Result<QrMatrix, &'static str>)>,
 }
 
+/// 回车只能提交当前输入框参与的主操作。次要操作需要用户明确点击。
+fn enter_action<'a>(actions: &'a [UiAction], key: &str) -> Option<&'a str> {
+    let primary = actions.first()?;
+    primary
+        .send
+        .iter()
+        .any(|input| input == key)
+        .then_some(primary.id.as_str())
+}
+
 impl FlowViewInputs {
     /// 按当前快照同步本地控件状态；若 `(flow_id, rev)` 已变化则擦除旧敏感输入并按新 `UiView` 重建。
     pub fn sync<V: 'static>(
@@ -77,7 +87,6 @@ impl FlowViewInputs {
         let mut input_subs = Vec::new();
         let mut values = BTreeMap::new();
         let mut qr_cache = None;
-        let default_action_id = view.actions.first().map(|a| a.id.clone());
 
         for block in &view.blocks {
             match block {
@@ -132,38 +141,12 @@ impl FlowViewInputs {
                                     .detach();
                                     st
                                 });
-                                if let Some(act_id) = default_action_id.clone() {
-                                    let on_enter_cb = on_enter.clone();
-                                    let sub = cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        move |this: &mut V, _, ev: &InputEvent, window, cx| {
-                                            if matches!(ev, InputEvent::PressEnter { .. }) {
-                                                on_enter_cb(this, act_id.clone(), window, cx);
-                                            }
-                                        },
-                                    );
-                                    input_subs.push(sub);
-                                }
                                 text_inputs.insert(key.clone(), (input, false));
                             }
                             UiField::Otp { key, length, .. } => {
                                 let ph = "•".repeat(usize::from((*length).clamp(4, 10)));
                                 let input =
                                     cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-                                if let Some(act_id) = default_action_id.clone() {
-                                    let on_enter_cb = on_enter.clone();
-                                    let sub = cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        move |this: &mut V, _, ev: &InputEvent, window, cx| {
-                                            if matches!(ev, InputEvent::PressEnter { .. }) {
-                                                on_enter_cb(this, act_id.clone(), window, cx);
-                                            }
-                                        },
-                                    );
-                                    input_subs.push(sub);
-                                }
                                 text_inputs.insert(key.clone(), (input, true));
                             }
                             UiField::Password {
@@ -200,19 +183,6 @@ impl FlowViewInputs {
                                     .detach();
                                     st
                                 });
-                                if let Some(act_id) = default_action_id.clone() {
-                                    let on_enter_cb = on_enter.clone();
-                                    let sub = cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        move |this: &mut V, _, ev: &InputEvent, window, cx| {
-                                            if matches!(ev, InputEvent::PressEnter { .. }) {
-                                                on_enter_cb(this, act_id.clone(), window, cx);
-                                            }
-                                        },
-                                    );
-                                    input_subs.push(sub);
-                                }
                                 text_inputs.insert(key.clone(), (input, true));
                             }
                         }
@@ -220,6 +190,23 @@ impl FlowViewInputs {
                 }
                 UiBlock::Note { .. } => {}
             }
+        }
+
+        for (key, (input, _)) in &text_inputs {
+            let Some(action) = enter_action(&view.actions, key) else {
+                continue;
+            };
+            let action = action.to_owned();
+            let on_enter = on_enter.clone();
+            input_subs.push(cx.subscribe_in(
+                input,
+                window,
+                move |this: &mut V, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        on_enter(this, action.clone(), window, cx);
+                    }
+                },
+            ));
         }
 
         *slot = Some(Self {
@@ -1170,3 +1157,31 @@ pub fn needs_qr_countdown_tick(snap: &PluginFlowSnapshot, now: Instant) -> bool 
 
 /// 二维码倒计时刷新的固定周期（1 秒）。
 pub const QR_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_only_submits_the_primary_action_for_its_own_fields() {
+        let mut actions = [
+            UiAction {
+                id: "import".into(),
+                label: "导入".into(),
+                label_i18n: Translations::default(),
+                send: vec!["selection".into()],
+            },
+            UiAction {
+                id: "search".into(),
+                label: "搜索".into(),
+                label_i18n: Translations::default(),
+                send: vec!["category".into(), "keyword".into()],
+            },
+        ];
+        assert_eq!(enter_action(&actions, "keyword"), None);
+        actions.swap(0, 1);
+        assert_eq!(enter_action(&actions, "keyword"), Some("search"));
+        actions[0].send.clear();
+        assert_eq!(enter_action(&actions, "keyword"), None);
+    }
+}
