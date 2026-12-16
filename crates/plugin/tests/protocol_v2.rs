@@ -666,6 +666,121 @@ if __name__ == "__main__":
     rt.block_on(runner.stop_workers());
 }
 
+#[tokio::test]
+async fn multiplex_syncs_control_before_first_request_and_retires_rejected_sessions() {
+    let dir = test_dir("mux-control");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2, "min_solen_version": "0.7.0", "id": "mux-control",
+            "name": "控制消息测试", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve"], "runtimes": ["python"], "claims": [{"hosts": ["control.test"]}],
+            "session": {"mode": "multiplex", "scope": "plugin"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import time
+from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on_hello
+def hello(ctx):
+    Path("entered").touch()
+    while not Path("release").exists():
+        time.sleep(0.01)
+
+@plugin.on_control
+def control(update):
+    if update.proxy.startswith("socks4:"):
+        raise ValueError("proxy rejected")
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    with Path("requests").open("a", encoding="utf8") as f:
+        print(ctx.proxy, req["proxy"], sep="|", file=f)
+    return {"redirect": {"url": req["url"], "headers": {}}}
+
+@plugin.on_shutdown
+def shutdown():
+    Path("stopped").touch()
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(5),
+    );
+    let data = dir.join("data");
+    let request = ResolveRequest::new(Url::parse("https://control.test/file").unwrap());
+    let cancel = CancellationToken::new();
+    let proxy = Url::parse("socks5://127.0.0.1:1080").unwrap();
+    let rejected = Url::parse("socks4://127.0.0.1:1080").unwrap();
+    let during_hello = async |target: &Url| {
+        let change = async {
+            while !data.join("entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            runner.update_control(Some(Some(target)), None, None).await;
+            std::fs::write(data.join("release"), []).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(runner.resolve(&request, None, &cancel), change).0
+        })
+        .await
+        .unwrap()
+    };
+    during_hello(&proxy).await.unwrap();
+    // 未改代理时，每次请求仍保留系统代理按站点决定的直连结果。
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    let expected = format!("{proxy}|{proxy}\n{proxy}|\n");
+    let requests = || {
+        std::fs::read_to_string(data.join("requests"))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(requests(), expected);
+
+    runner
+        .update_control(Some(Some(&rejected)), None, None)
+        .await;
+    assert!(data.join("stopped").exists());
+    let error = runner
+        .resolve(&request, Some(&rejected), &cancel)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("proxy rejected"), "{error}");
+    runner.update_control(Some(None), None, None).await;
+    for name in ["entered", "release", "stopped"] {
+        std::fs::remove_file(data.join(name)).unwrap();
+    }
+    let error = during_hello(&rejected).await.unwrap_err();
+    assert!(error.to_string().contains("proxy rejected"), "{error}");
+    assert!(data.join("stopped").exists());
+    assert_eq!(requests(), expected);
+    runner.update_control(Some(None), None, None).await;
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    assert_eq!(requests(), format!("{expected}|\n"));
+    // 错误配置已经改正时，首次重试应直接拉起新进程。
+    runner
+        .update_control(Some(Some(&rejected)), None, None)
+        .await;
+    runner.update_control(Some(None), None, None).await;
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    assert_eq!(requests(), format!("{expected}|\n|\n"));
+    runner.stop_workers().await;
+}
+
 #[test]
 fn multiplex_plugin_scope_timeout_escalation_protocol_violations_and_collateral_reset() {
     let dir = test_dir("plug-mux-faults");
