@@ -5,20 +5,29 @@
 <h1 align="center">Solen</h1>
 
 <p align="center">
-  <strong>下载视频、提取原音轨、录制直播</strong><br>
+  <strong>免费开源的桌面下载器</strong><br>
+  保存网页视频和原音轨，录制直播，管理文件与 BT 下载。<br>
   macOS · Windows · Linux
 </p>
 
 <p align="center">
   <a href="https://solenapp.org/zh/download"><strong>下载</strong></a> ·
-  <a href="https://solenapp.org/zh/guide">指南</a> ·
+  <a href="https://solenapp.org/zh/guide">使用指南</a> ·
+  <a href="https://solenapp.org/zh/plugins">插件</a> ·
   <a href="https://github.com/solen-app/solen/releases/latest">发布记录</a> ·
   <a href="README.md" lang="en">English</a>
 </p>
 
 [![Solen 在 macOS 上识别到《食既》的 720p 和 360p 两档画质，已选中 720p 和 MP4。](.github/screenshots/second-contact-zh.webp)](https://solenapp.org/zh/watch/second-contact/)
 
-## 第一次下载
+<p align="center">
+  <a href="https://solenapp.org/zh/guide#tour">看图上手</a> ·
+  <a href="https://solenapp.org/zh/guide#live">录制直播</a> ·
+  <a href="https://solenapp.org/zh/guide#batch">批量下载</a> ·
+  <a href="crates/control/README.md">脚本控制</a>
+</p>
+
+## 第一次下载，保存一场日食
 
 [《食既》](https://solenapp.org/zh/watch/second-contact/)是一段八秒的无声日食短片。[装好 Solen](https://solenapp.org/zh/download) 就能试，无需注册或安装插件。
 
@@ -26,14 +35,16 @@
 https://solenapp.org/zh/watch/second-contact/
 ```
 
-1. 复制上面的放映页地址，粘贴到 Solen。
-2. 选中 **HLS**，点击**使用这条**。
-3. 选择 **720p** 和 **MP4**，点击**开始下载**。完成后打开文件，就能离线观看日食。
+1. 把放映页地址粘贴到 Solen。如果地址仍在输入框里，按一次回车。
+2. 在「等你处理」里打开任务。选择 **HLS** 一行的 `master.m3u8`，点「使用这条」。
+3. 选择 **720p** 和 **MP4**，核对保存位置，点「开始下载」。打开成片，确认能离线播放完整的 8 秒。
+
+> 想先选目录？在「设置 → 下载 → 开始下载」中选择「先确认」。0.7.1 的单文件下载可能直接开始。桌面预览版可在「队列」里切换启动方式，在详情中修改文件名和本次保存目录。
 
 ## 下载安装
 
 - **[macOS · DMG](https://solenapp.org/dl/macos)**　适用于搭载 Apple 芯片、运行 macOS 11 及以上版本的 Mac。打开后将 Solen 拖入「应用程序」。应用已签名并通过 Apple 公证。
-- **[Windows · 安装版](https://solenapp.org/dl/windows)**　适用于 Windows 10 / 11 x64。默认安装到当前用户目录，请为 Solen 选择单独的文件夹。
+- **[Windows · 安装版](https://solenapp.org/dl/windows)**　适用于 Windows 10 / 11 x64。默认安装到当前用户目录，首次安装请为 Solen 选择专用的空文件夹。
 - **[Windows · 便携版 ZIP](https://solenapp.org/dl/windows-portable)**　首次使用请解压到专用空文件夹。升级时保留原有的 `data` 目录，安装版与便携版分开放置。
 - **[Linux · DEB](https://solenapp.org/dl/linux)**　在 Ubuntu 24.04 上构建，适用于 amd64。使用[下载页的 APT 命令](https://solenapp.org/zh/download)一并安装 GTK 3 和 WebKitGTK 4.1 等依赖。
 
@@ -72,7 +83,7 @@ minisign -Vm PACKAGE -p update.pub
 
 </details>
 
-## 功能
+## 按任务选择下载方式
 
 **保存视频或原音轨**
 
@@ -105,7 +116,7 @@ minisign -Vm PACKAGE -p update.pub
 - **[浏览器扩展](extensions/browser/README.md)**　从 Chrome、Edge 或 Firefox 发送选中的媒体或整组链接。扩展需要单独构建。自动接管需要同时将扩展更新到 0.7.1 或更高版本。通过提交表单导出的报表，请保留在浏览器下载。
 - **[插件](https://solenapp.org/zh/plugins)**　在插件页粘贴网址，查找支持该站点的插件。安装前请核对来源、权限和隔离状态。请求 `browser-cookies` 权限的插件会在文件系统沙盒外运行。
 
-Solen 是免费开源的桌面下载器。任务记录保存在本机。桌面应用不发送使用统计，也不自动上传崩溃日志。下载会连接来源网站，插件和 BT 节点也会联网。详见[隐私与联网说明](https://solenapp.org/zh/privacy)。
+**隐私与联网**　任务记录保存在本机。桌面应用不发送使用统计，也不自动上传崩溃日志。下载会连接来源网站，插件和 BT 节点也会联网。详见[隐私与联网说明](https://solenapp.org/zh/privacy)。
 
 请只下载有权保存的内容。Solen 不支持受 DRM 保护的媒体。
 
@@ -132,8 +143,12 @@ cargo run --locked -p solen
 
 </details>
 
-## 反馈问题
+## 反馈与支持
 
 [提交问题](https://github.com/solen-app/solen/issues/new)时，请附上操作系统、Solen 版本、复现步骤和可公开访问的示例。分享诊断包前请检查内容，移除 Cookie、私有链接和授权请求头。
+
+遇到 Telegram 等官方插件的问题，请到[插件仓库反馈](https://github.com/solen-app/plugins/issues/new)，附上插件版本和出错步骤。请勿提供验证码或登录会话。
+
+如果 Solen 帮你留住了想保存的内容，欢迎在 [GitHub 上点亮 Star](https://github.com/solen-app/solen)，或把[《食既》](https://solenapp.org/zh/watch/second-contact/)分享给朋友。
 
 [官网](https://solenapp.org/zh/) · [更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE) · [第三方声明](apps/desktop/LICENSES)

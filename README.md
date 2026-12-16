@@ -5,20 +5,29 @@
 <h1 align="center">Solen</h1>
 
 <p align="center">
-  <strong>Save videos, audio and live streams.</strong><br>
+  <strong>A free, open-source desktop download manager</strong><br>
+  Save videos and original audio, record live streams and queue files and torrents.<br>
   macOS · Windows · Linux
 </p>
 
 <p align="center">
   <a href="https://solenapp.org/download"><strong>Download</strong></a> ·
   <a href="https://solenapp.org/guide">Guide</a> ·
+  <a href="https://solenapp.org/plugins">Plugins</a> ·
   <a href="https://github.com/solen-app/solen/releases/latest">Releases</a> ·
   <a href="README.zh-CN.md" lang="zh-Hans">简体中文</a>
 </p>
 
 [![Solen on macOS showing the two qualities available for Second Contact. 720p and MP4 are selected.](.github/screenshots/second-contact-en.webp)](https://solenapp.org/watch/second-contact/)
 
-## Try your first download
+<p align="center">
+  <a href="https://solenapp.org/guide#tour">Walkthrough</a> ·
+  <a href="https://solenapp.org/guide#live">Live recording</a> ·
+  <a href="https://solenapp.org/guide#batch">Batch downloads</a> ·
+  <a href="crates/control/README.md">Automation</a>
+</p>
+
+## Save an eclipse in three steps
 
 [Second Contact](https://solenapp.org/watch/second-contact/) is a silent, eight-second film of a solar eclipse. All you need is [Solen](https://solenapp.org/download). No account or plugin required.
 
@@ -26,16 +35,18 @@
 https://solenapp.org/watch/second-contact/
 ```
 
-1. Copy the link above and paste it into Solen.
-2. Select **HLS** and click **Use stream**.
-3. Choose **720p** and **MP4**, then click **Start download**. Open the file to watch the eclipse offline.
+1. Paste the page link into Solen. If the link stays in the input field, press Enter once.
+2. Open the task under **Needs attention**. Select the **HLS** stream named `master.m3u8` and click **Use stream**.
+3. Choose **720p** and **MP4**, check the destination and click **Start download**. Open the file to watch all eight seconds offline.
+
+> Want to choose a folder first? Select **Settings → Download → Start download → Ask first**. A single file may start immediately in 0.7.1. In the desktop preview, you can also change this preference in **Queue** and edit the file name and folder for just this task.
 
 <a id="下载安装"></a>
 
 ## Installation
 
 - **[macOS · DMG](https://solenapp.org/dl/macos)** — Apple Silicon, macOS 11 or later. Drag Solen to Applications. Signed with Developer ID and notarized by Apple.
-- **[Windows · Installer](https://solenapp.org/dl/windows)** — Windows 10 or 11, x64. Installs for your user account. Choose a folder just for Solen.
+- **[Windows · Installer](https://solenapp.org/dl/windows)** — Windows 10 or 11, x64. Installs for your user account. For a fresh install, choose an empty folder dedicated to Solen.
 - **[Windows · Portable ZIP](https://solenapp.org/dl/windows-portable)** — Extract into a new, empty folder. Keep the `data` folder when updating and use separate folders for the portable and installed versions.
 - **[Linux · DEB](https://solenapp.org/dl/linux)** — Built on Ubuntu 24.04 for amd64. Use [the APT command for this release](https://solenapp.org/download) to install GTK 3 and WebKitGTK 4.1 dependencies.
 
@@ -107,7 +118,7 @@ Open a magnet or a `.torrent`, select the files you want and skip the extras. Yo
 - **[Browser extension](extensions/browser/README.md)** — Send selected media or a list of links from Chrome, Edge or Firefox. The extension is built separately from the desktop app. Keep form submissions in your browser. To use automatic handoff, update the extension to 0.7.1 or later alongside the desktop app.
 - **[Plugins](https://solenapp.org/plugins)** — Paste a page URL in the Plugins view to find a matching resolver. Review the publisher, permissions and isolation status before installing. Plugins that request `browser-cookies` run without the file system sandbox.
 
-Solen is a free, open-source download manager. Your task history stays on your computer. It sends no usage analytics or automatic crash reports. Sites you download from, plugins and torrent peers have their own network connections. [Privacy and network details](https://solenapp.org/privacy)
+**Privacy and network access** — Your task history stays on your computer. It sends no usage analytics or automatic crash reports. Sites you download from, plugins and torrent peers have their own network connections. [Privacy and network details](https://solenapp.org/privacy)
 
 Download only material you have permission to save. Solen does not support DRM-protected media.
 
@@ -137,5 +148,9 @@ Run `make check` before submitting a change. For offline builds, packaging and t
 ## Help and feedback
 
 If a download fails, include your OS, Solen version, steps to reproduce and a public example in [an issue](https://github.com/solen-app/solen/issues/new). Review any exported diagnostics before sharing. Omit cookies, private links and authorization headers.
+
+For Telegram and other official plugins, [report the issue in the plugin repository](https://github.com/solen-app/plugins/issues/new). Include the plugin version and the step that failed. Leave out login codes and session data.
+
+If Solen helped you save something worth keeping, [star Solen on GitHub](https://github.com/solen-app/solen) or share [Second Contact](https://solenapp.org/watch/second-contact/) with a friend.
 
 [Website](https://solenapp.org/) · [Changelog](CHANGELOG.md) · [License (MIT)](LICENSE) · [Third-party notices](apps/desktop/LICENSES)
