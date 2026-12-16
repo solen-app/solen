@@ -20,7 +20,7 @@ use solen_app::{
     Service, Setting, Status, Store, SubmitOutcome, TaskId, TorrentNetwork, Verdict,
 };
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 fn scratch(name: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -321,7 +321,7 @@ fn hundred_item_mixed_batch_completes_ninety_seven_while_three_wait_or_fail() {
 }
 
 #[test]
-fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides() {
+fn deduplication_keeps_distinct_resources_with_reused_etags_and_respects_track_overrides() {
     let dir = scratch("dedup");
     let downloads = dir.join("downloads");
     let rt = Runtime::new().unwrap();
@@ -354,7 +354,7 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
                                 (header::CONTENT_LENGTH, "16"),
                                 (header::ETAG, "\"strong-same-1\""),
                             ],
-                            b"0123456789abcdef".to_vec(),
+                            b"fedcba9876543210".to_vec(),
                         )
                             .into_response()
                     }),
@@ -450,7 +450,19 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
         }
     });
 
-    // 提交包含同源强 ETag 镜像、同源弱 ETag、跨源同名同大小+相同 ETag、已有 HLS 视频与无效行的批次
+    // 同一文件的两个查询参数代表不同资源，服务器对所有资源返回相同 ETag。
+    let existing_url = format!("{origin_a}/mirror1/archive.bin?version=1");
+    let existing = rt
+        .block_on(service.paste(&existing_url, &downloads, 1_700_000_010))
+        .unwrap();
+    let existing_file_id = existing[0].as_ref().unwrap().id;
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while service.task(existing_file_id).unwrap().status != Status::Done {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
     let batch_input = [
         format!("{origin_a}/mirror1/archive.bin"),
         format!("{origin_a}/mirror2/archive-copy.bin"),
@@ -458,6 +470,8 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
         format!("{origin_a}/weak2/other.txt"),
         format!("{origin_b}/cdn/archive.bin"),
         hls_url.clone(),
+        existing_url.clone(),
+        format!("{existing_url}#fragment"),
         "not-a-valid-url".to_owned(),
     ]
     .join("\n");
@@ -493,18 +507,34 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
         }
     });
 
-    // 原 7 行中，只有同源强 ETag 的 mirror1 与 mirror2 合并为 1 条，故剩余 6 条
-    assert_eq!(probed.original_count, 7);
-    assert_eq!(probed.items.len(), 6);
+    // 同源强 ETag 和长度都一样，地址不同也应保留。只有片段不同的同一请求仍合并。
+    assert_eq!(probed.original_count, 9);
+    assert_eq!(probed.items.len(), 8);
     assert_eq!(probed.merged_duplicate_count(), 1);
-
-    let mirror_item = probed
+    for item in &probed.items[..2] {
+        assert!(item.checked);
+        assert_eq!(item.duplicate, BatchDuplicate::None);
+        assert_eq!(item.merged_lines.len(), 1);
+        assert_eq!(item.meta.size, Some(16));
+    }
+    let same_request = probed
         .items
         .iter()
-        .find(|i| i.raw_text.ends_with("/mirror1/archive.bin"))
-        .expect("主条目保留");
-    assert_eq!(mirror_item.merged_lines.len(), 2);
-
+        .find(|i| i.raw_text == existing_url)
+        .unwrap();
+    assert_eq!(same_request.merged_lines.len(), 2);
+    assert_eq!(
+        same_request.merged_basis,
+        Some(solen_app::MergedBasis::Request)
+    );
+    assert_eq!(
+        same_request.duplicate,
+        BatchDuplicate::ExistingTask {
+            task_id: existing_file_id,
+            torrent_locked: false
+        }
+    );
+    assert!(!same_request.checked);
     // 弱 ETag 的两条绝不能合并
     assert!(
         probed
@@ -614,6 +644,121 @@ fn deduplication_respects_same_origin_strong_etag_suspected_and_track_overrides(
 
     service.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_retries_busy_commit_without_repeating_the_http_probe() {
+    let dir = scratch("probe-commit");
+    let rt = Runtime::new().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let url = rt.block_on(async {
+        let gate = release.clone();
+        let start = entered.clone();
+        let hits = requests.clone();
+        let app = axum::Router::new().route(
+            "/held.bin",
+            axum::routing::get(move || {
+                let gate = gate.clone();
+                let start = start.clone();
+                let hits = hits.clone();
+                async move {
+                    if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        start.notify_one();
+                        gate.notified().await;
+                    }
+                    (
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        vec![42_u8; 8192],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/held.bin")
+    });
+    let (service, mut events) = open_service(&dir);
+    let draft = || solen_app::BatchDraft {
+        title: None,
+        source: BatchSource::Paste,
+        entries: vec![solen_app::BatchEntryInput {
+            raw_text: url.clone(),
+            parsed: Ok(solen_app::BatchParsedInput::plain(
+                Url::parse(&url).unwrap(),
+                vec![],
+            )),
+        }],
+        folder: dir.join("downloads"),
+        auto_categorize: false,
+        incognito: false,
+        created_at: 1,
+    };
+    let preview = service.create_batch(draft()).unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap()
+    });
+    let mut other = rusqlite::Connection::open(dir.join("tasks.sqlite")).unwrap();
+    let reading = other.transaction().unwrap();
+    let count: i64 = reading
+        .query_row("SELECT count(*) FROM batch_item", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    release.notify_one();
+    // 读锁覆盖存储的一秒等待窗口，探测不得在首次提交失败后丢失。
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(reading);
+    let wait_change = |events: &mut mpsc::UnboundedReceiver<Event>, id| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Event::BatchChanged { batch } = events.recv().await.unwrap()
+                        && batch.id == id
+                    {
+                        return *batch;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        })
+    };
+    let ready = wait_change(&mut events, preview.id);
+    assert_eq!(ready, service.batch(preview.id).unwrap());
+    assert_eq!(ready.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    // 非锁冲突不得无限重试或假报就绪。事件和后续读取都应说明失败原因。
+    other
+        .execute_batch(
+            "CREATE TRIGGER reject_probe BEFORE UPDATE OF probe_state ON batch_item
+        BEGIN SELECT RAISE(ABORT, 'probe update rejected'); END;",
+        )
+        .unwrap();
+    let failed = service.create_batch(draft()).unwrap();
+    let blocked = wait_change(&mut events, failed.id);
+    assert_eq!(blocked, service.batch(failed.id).unwrap());
+    assert!(matches!(&blocked.items[0].probe_state,
+        BatchProbeState::NeedsAttention {
+            attention: solen_app::BatchAttention::Transient { detail }
+        } if detail.contains("probe update rejected")));
+    let renamed = service.rename_batch(failed.id, "renamed").unwrap();
+    assert_eq!(renamed.items, blocked.items);
+    assert_eq!(renamed, wait_change(&mut events, failed.id));
+    other.execute_batch("DROP TRIGGER reject_probe").unwrap();
+    drop(other);
+    service.close().unwrap();
+    drop(service);
+    let (service, mut events) = open_service(&dir);
+    let recovered = wait_change(&mut events, failed.id);
+    assert_eq!(recovered.items[0].probe_state, BatchProbeState::Ready);
+    service.close().unwrap();
+    drop(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[derive(Clone)]
@@ -1049,13 +1194,16 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
         );
         assert!(!b_720.items[0].checked);
 
-        // 单条覆盖回 1080p：重新探测回 1920x1080 并恢复默认勾选
+        // 单条不限应在 SQLite 读回后触发 1080p 重探测，并解除已有 720p 任务匹配。
         service
             .update_batch_item_override(batch_id, ep1_item_id, |ov| {
-                ov.max_height = Some(NonZeroU32::new(1080));
+                ov.max_height = Some(None);
             })
             .unwrap();
         let b_override = wait_probed(&service, batch_id);
+        assert_eq!(b_override.items[0].overrides.max_height, Some(None));
+        assert_eq!(b_override.items[1].overrides.max_height, None);
+        assert_eq!(b_override.items[1].meta.resolution, Some((1280, 720)));
         assert_eq!(b_override.items[0].meta.resolution, Some((1920, 1080)));
         assert_eq!(b_override.items[0].duplicate, BatchDuplicate::None);
         assert!(b_override.items[0].checked);
