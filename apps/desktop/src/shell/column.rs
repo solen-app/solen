@@ -246,7 +246,6 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
                 Kind::Secondary,
             )
             .size(Size::Small)
-            .detail("↵")
             .on_click(cx.listener(|this, _, window, cx| this.use_clipboard(window, cx))),
         )
         .into_any_element()

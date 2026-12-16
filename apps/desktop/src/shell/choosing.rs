@@ -111,7 +111,10 @@ impl Shell {
                 if self
                     .tasks
                     .update(cx, |tasks, cx| tasks.choose_output(id, answer, name, cx))
-                    && let Some(picks) = self.picks.get(&id).filter(|p| p.manual_folder)
+                    && let Some(picks) = self
+                        .picks
+                        .get(&id)
+                        .filter(|p| p.folder_source == stage::FolderSource::Manual)
                 {
                     self.recent_folders.retain(|path| path != &picks.folder);
                     self.recent_folders.insert(0, picks.folder.clone());

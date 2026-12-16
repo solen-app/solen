@@ -230,7 +230,7 @@ impl Shell {
                 .update(cx, |tasks, cx| tasks.check_output(id, None, cx)),
             Act::LocateOutput => self.locate_output(id, cx),
             Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
-            Act::Start { .. } => self.start_chosen(id, cx),
+            Act::Start { .. } => self.request_start(id, window, cx),
             Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::SkipInstall, cx);
@@ -606,7 +606,7 @@ impl Shell {
             Action::LogIn => self.log_in_pikpak(window, cx),
             Action::OpenPage => self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx)),
             Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
-            Action::Pause => self.tasks.read(cx).pause(id),
+            Action::Pause => self.pause_group(vec![id], window, cx),
             Action::StartNow => self.tasks.update(cx, |tasks, cx| tasks.start_now(id, cx)),
             Action::MoveToFront => self
                 .tasks

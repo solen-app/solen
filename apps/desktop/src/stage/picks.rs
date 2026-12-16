@@ -7,6 +7,14 @@ use hs_m3u8_core::Probe;
 use hs_m3u8_core::hls::Preference;
 use solen_app::{Answer, Offer, OutputKind, Recognized, StreamOption};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderSource {
+    Default,
+    /// 仅自动生成的分类子目录允许在父目录可用时新建。
+    CategorySubdir,
+    Manual,
+}
+
 /// 一个等用户的任务此刻的选择。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picks {
@@ -26,7 +34,7 @@ pub struct Picks {
     pub cloud: bool,
     /// 保存目录（绝对路径）
     pub folder: PathBuf,
-    pub manual_folder: bool,
+    pub folder_source: FolderSource,
 }
 
 /// 用户在舞台上点的一下。
@@ -92,7 +100,7 @@ impl Picks {
             wanted,
             cloud: false,
             folder,
-            manual_folder: false,
+            folder_source: FolderSource::Default,
         }
     }
 
@@ -152,9 +160,9 @@ impl Picks {
             Pick::Cloud(cloud) => self.cloud = cloud,
             Pick::Folder(folder) => {
                 self.folder = folder;
-                self.manual_folder = true;
+                self.folder_source = FolderSource::Manual;
             }
-            Pick::DefaultFolder => self.manual_folder = false,
+            Pick::DefaultFolder => self.folder_source = FolderSource::Default,
             Pick::Tier(_) => {}
         }
     }

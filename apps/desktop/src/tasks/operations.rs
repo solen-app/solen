@@ -691,7 +691,13 @@ impl Tasks {
             Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
         };
         let expected = row.task.checksums.sha256.clone();
-        let size = row.task.result.as_ref().map(|res| res.bytes);
+        // BT、云离线与本地 HLS 的字节数是文件总和，不能与根目录的大小比较。
+        let size = row
+            .task
+            .result
+            .as_ref()
+            .filter(|_| video || spec.file().is_some())
+            .map(|res| res.bytes);
         row.reading += 1;
         let reading = row.reading;
         row.present = None;
@@ -1437,8 +1443,13 @@ fn check_paths(
             issue: Some(issue.to_owned()),
         });
     }
+    let mut mismatch = false;
     for (index, path) in outputs.iter().enumerate() {
         match path.metadata() {
+            Ok(meta) if index == 0 && size.is_some_and(|n| !meta.is_file() || n != meta.len()) => {
+                mismatch = true;
+            }
+            Ok(meta) if index > 0 && !meta.is_dir() => continue,
             Ok(meta) => {
                 return Ok(Present {
                     playable: video && index == 0 && meta.is_file(),
@@ -1456,6 +1467,14 @@ fn check_paths(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(unavailable(e)),
         }
+    }
+    if mismatch {
+        return Err(tr!(
+            "原位置的文件类型或大小与下载记录不符",
+            "原位置的檔案類型或大小與下載紀錄不符",
+            "File type or size at the original location does not match this download."
+        )
+        .to_owned());
     }
     if let Some(parent) = main.parent()
         && !parent.try_exists().map_err(unavailable)?
@@ -1494,6 +1513,16 @@ mod output_tests {
         assert_eq!(check(Some(dst.clone())).unwrap().shown.as_ref(), Some(&dst));
         std::fs::write(&dst, b"mismatch").unwrap();
         assert!(check(Some(dst)).is_err());
+        std::fs::write(&src, b"short").unwrap();
+        assert!(check(None).is_err());
+        std::fs::remove_file(&src).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        assert!(check(None).is_err());
+        let secondary = root.join("hls");
+        std::fs::create_dir(&secondary).unwrap();
+        let fallback = check_paths(&[src, secondary.clone()], true, None, None, Some(8)).unwrap();
+        assert_eq!(fallback.shown, Some(secondary));
+        assert!(!fallback.playable);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

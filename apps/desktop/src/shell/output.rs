@@ -85,7 +85,7 @@ impl Shell {
                     let name = (draft.initial.as_ref() != Some(&value)).then_some(value);
                     if draft.name != name {
                         draft.name = name;
-                        this.check_output(id, window, cx);
+                        this.check_output(id, false, window, cx);
                     }
                 },
             );
@@ -104,10 +104,32 @@ impl Shell {
                 },
             );
         }
-        self.check_output(id, window, cx);
+        self.check_output(id, false, window, cx);
     }
 
-    fn check_output(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn request_start(
+        &mut self,
+        id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.outputs.get(&id).filter(|d| !d.picks.cloud) {
+            if draft.ready() {
+                self.check_output(id, true, window, cx);
+            }
+        } else {
+            self.start_chosen(id, cx);
+        }
+    }
+
+    /// 预览和点击开始可能相隔很久，提交时需复查磁盘与保存路径。
+    fn check_output(
+        &mut self,
+        id: TaskId,
+        start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tasks = self.tasks.read(cx);
         let Some(row) = tasks.row(id) else { return };
         let Some(offer) = stage::offer(row) else {
@@ -147,13 +169,13 @@ impl Shell {
             _ => None,
         };
         let folder = draft.picks.folder.clone();
-        let manual = draft.picks.manual_folder;
+        let category_subdir = draft.picks.folder_source == stage::FolderSource::CategorySubdir;
         let handle = Handle::clone(tasks.service());
         let name = draft.name.clone();
         let since = draft.picks.since;
         let original = draft.initial.is_none();
         draft.check = Some(cx.spawn_in(window, async move |this, cx| {
-            if !original {
+            if !original && !start {
                 cx.background_executor()
                     .timer(Duration::from_millis(130))
                     .await;
@@ -161,7 +183,9 @@ impl Shell {
             let check = cx.background_executor().spawn(async move {
                 let result = handle.preview_output(id, &answer, name.as_deref());
                 let target = match folder.try_exists() {
-                    Ok(false) if !manual => folder.parent().unwrap_or(&folder),
+                    Ok(false) if category_subdir => {
+                        folder.parent().expect("自动分类子目录必有父目录")
+                    }
                     _ => &folder,
                 };
                 let space = crate::tasks::free_space(target).and_then(|available| {
@@ -239,6 +263,9 @@ impl Shell {
                 }
                 draft.free = Some(space);
                 draft.result = Some(result);
+                if start && draft.ready() && this.selected(cx) == Some(id) {
+                    this.start_chosen(id, cx);
+                }
                 cx.notify();
             });
         }));
@@ -349,7 +376,7 @@ impl Shell {
                         .size(Size::Small)
                         .on_click(cx.listener(move |this, _, _, cx| this.pick_folder(id, cx))),
                     )
-                    .when(d.picks.manual_folder, |line| {
+                    .when(d.picks.folder_source == stage::FolderSource::Manual, |line| {
                         line.child(
                             Button::new("folder-reset", tr!("默认", "預設", "Default"), Kind::Text)
                                 .size(Size::Small)
@@ -374,9 +401,22 @@ impl Shell {
                         ),
                 )
             })
-            .when_some(over,|col,limit|col.child(widgets::note(tr_format!("所选画质超过偏好上限 {limit}p，开始后将按所选画质下载","所選畫質超過偏好上限 {limit}p，開始後將依所選畫質下載","Selected quality exceeds your {limit}p preference. Starting uses the selected quality."),true)))
+            .when_some(over, |col, limit| {
+                let warning = tr_format!(
+                    "所选画质超过偏好上限 {limit}p，开始后将按所选画质下载",
+                    "所選畫質超過偏好上限 {limit}p，開始後將依所選畫質下載",
+                    "Selected quality exceeds your {limit}p preference. Starting uses the selected quality."
+                );
+                col.child(widgets::note(warning, true))
+            })
             .child(div().pl(px(92.)).child(info))
-            .when(matches!(d.result,Some(Err(_))) || matches!(d.free,Some(Err(_))),|col|col.child(Button::new("retry-preview",tr!("重新检查","重新檢查","Check again"),Kind::Text).size(Size::Small).on_click(cx.listener(move|this,_,window,cx|this.check_output(id,window,cx)))))
+            .when(matches!(d.result, Some(Err(_))) || matches!(d.free, Some(Err(_))), |col| {
+                col.child(
+                    Button::new("retry-preview", tr!("重新检查", "重新檢查", "Check again"), Kind::Text)
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, window, cx| this.check_output(id, false, window, cx)))
+                )
+            })
             .when_some(d.free.as_ref(), |col, free| {
                 let note = match free {
                     Ok(n) => {

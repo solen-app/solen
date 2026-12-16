@@ -9,7 +9,7 @@ use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Stateful, Styled as _,
     div, point, px,
 };
-use solen_app::{Action, Kind, Situation, Status, TaskId, plan};
+use solen_app::{Action, BatchId, Kind, Situation, Status, TaskId, plan};
 use solen_scene::Mode;
 
 use super::skeleton::Layout;
@@ -49,9 +49,16 @@ pub(super) fn loses_progress(row: &Row) -> bool {
     row.task.status == Status::Running && row.task.spec.file().is_some() && !row.resumable()
 }
 
-pub(super) struct PendingBulk {
-    action: Action,
-    ids: Vec<TaskId>,
+pub(super) enum PendingBulk {
+    Tasks {
+        action: Action,
+        ids: Vec<TaskId>,
+    },
+    /// 仅列出会丢失进度的文件。执行时仍由服务一次暂停整个批次，避免队列补位。
+    PauseBatch {
+        batch_id: BatchId,
+        files: Vec<TaskId>,
+    },
 }
 
 pub(super) fn row_plan(row: &Row) -> solen_app::Plan {
@@ -588,7 +595,7 @@ impl Shell {
             .filter_map(|id| tasks.row(*id))
             .any(loses_progress)
         {
-            self.confirm_bulk = Some(PendingBulk {
+            self.confirm_bulk = Some(PendingBulk::Tasks {
                 action: Action::Pause,
                 ids,
             });
@@ -601,19 +608,54 @@ impl Shell {
         cx.notify();
     }
 
-    fn still_valid(&self, r: &PendingBulk, cx: &Context<Self>) -> bool {
-        if r.action == Action::Pause {
-            let tasks = self.tasks.read(cx);
-            r.ids.iter().all(|id| {
-                tasks.row(*id).is_some_and(|row| {
-                    row.idle()
-                        && row_plan(row).actions.contains(&Action::Pause)
-                        && !row.task.spec.is_live()
-                        && !row.recording()
-                })
-            })
+    fn non_resumable_files(&self, batch_id: BatchId, cx: &Context<Self>) -> Vec<TaskId> {
+        self.tasks
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|row| row.task.batch_id == Some(batch_id) && loses_progress(row))
+            .map(|row| row.task.id)
+            .collect()
+    }
+
+    pub(super) fn request_batch_pause(
+        &mut self,
+        batch_id: BatchId,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files = self.non_resumable_files(batch_id, cx);
+        if files.is_empty() {
+            self.tasks
+                .update(cx, |tasks, cx| tasks.pause_batch(batch_id, cx));
         } else {
-            self.targets(r.action, cx) == r.ids
+            self.confirm_bulk = Some(PendingBulk::PauseBatch { batch_id, files });
+            self.question_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn still_valid(&self, request: &PendingBulk, cx: &Context<Self>) -> bool {
+        match request {
+            PendingBulk::PauseBatch { batch_id, files } => {
+                self.list.read(cx).selected_batch() == Some(*batch_id)
+                    && self.non_resumable_files(*batch_id, cx) == *files
+            }
+            PendingBulk::Tasks {
+                action: Action::Pause,
+                ids,
+            } => {
+                let tasks = self.tasks.read(cx);
+                ids.iter().all(|id| {
+                    tasks.row(*id).is_some_and(|row| {
+                        row.idle()
+                            && row_plan(row).actions.contains(&Action::Pause)
+                            && !row.task.spec.is_live()
+                            && !row.recording()
+                    })
+                })
+            }
+            PendingBulk::Tasks { action, ids } => self.targets(*action, cx) == *ids,
         }
     }
 
@@ -705,7 +747,7 @@ impl Shell {
                     .size(Size::Small)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.targets(action, cx) == ids {
-                            this.confirm_bulk = Some(PendingBulk {
+                            this.confirm_bulk = Some(PendingBulk::Tasks {
                                 action,
                                 ids: ids.clone(),
                             });
@@ -724,11 +766,29 @@ impl Shell {
             return None;
         }
         let tasks = self.tasks.read(cx);
-        let discard = r.action == Action::Discard;
+        let (action, ids) = match r {
+            PendingBulk::Tasks { action, ids } => (*action, ids),
+            PendingBulk::PauseBatch { files, .. } => (Action::Pause, files),
+        };
+        let discard = action == Action::Discard;
         let unchanged = self.still_valid(r, cx);
-        let n = r.ids.len();
-        let pausing = r.action == Action::Pause;
-        let title = if pausing {
+        let n = ids.len();
+        let pausing = action == Action::Pause;
+        let title = if matches!(r, PendingBulk::PauseBatch { .. }) {
+            tr!(
+                "暂停整批？以下文件不支持续传，将从头下载",
+                "暫停整批？以下檔案不支援續傳，將從頭下載",
+                "Pause the entire batch? These files will restart from the beginning."
+            )
+            .to_owned()
+        } else if pausing && n == 1 {
+            tr!(
+                "暂停下载？此文件不支持续传，将从头下载",
+                "暫停下載？此檔案不支援續傳，將從頭下載",
+                "Pause download? This file will restart from the beginning."
+            )
+            .to_owned()
+        } else if pausing {
             tr_format!(
                 "暂停 {n} 个任务？以下文件不支持续传，将从头下载",
                 "暫停 {n} 個任務？以下檔案不支援續傳，將從頭下載",
@@ -747,8 +807,7 @@ impl Shell {
                 "Remove {n} records and keep the files?"
             )
         };
-        let rows = r
-            .ids
+        let rows = ids
             .iter()
             .filter_map(|id| tasks.row(*id))
             .filter(|row| !pausing || loses_progress(row))
@@ -860,20 +919,26 @@ impl Shell {
         let Some(r) = self.confirm_bulk.take() else {
             return false;
         };
-        self.tasks.update(cx, |tasks, cx| {
-            for id in r.ids {
-                match r.action {
-                    Action::Forget => tasks.forget(id, cx),
-                    Action::Pause => tasks.pause(id),
-                    Action::Discard => tasks.discard(id),
-                    _ => {
-                        unreachable!("批量确认只支持暂停、移除记录或放弃任务")
+        match r {
+            PendingBulk::PauseBatch { batch_id, .. } => {
+                self.tasks
+                    .update(cx, |tasks, cx| tasks.pause_batch(batch_id, cx));
+            }
+            PendingBulk::Tasks { action, ids } => {
+                self.tasks.update(cx, |tasks, cx| {
+                    for id in ids {
+                        match action {
+                            Action::Forget => tasks.forget(id, cx),
+                            Action::Pause => tasks.pause(id),
+                            Action::Discard => tasks.discard(id),
+                            _ => unreachable!("批量确认只支持暂停、移除记录或放弃任务"),
+                        }
                     }
+                });
+                if action != Action::Pause {
+                    self.list.update(cx, |list, cx| list.clear_multi(cx));
                 }
             }
-        });
-        if r.action != Action::Pause {
-            self.list.update(cx, |list, cx| list.clear_multi(cx));
         }
         cx.notify();
         true

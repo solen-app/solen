@@ -25,8 +25,6 @@ pub enum PasteEvent {
     Submit(String),
     /// 选定或拖入的一个或多个本机文件（`.torrent` 或 `.txt` 链接列表）
     SubmitPaths(Vec<std::path::PathBuf>),
-    /// 框里空着时按了回车（有剪贴板提示时用它）
-    UseClipboard,
     /// 用户通过编辑或剪切将原本非空的输入框清空（供已开启的剪贴板监听同步基线，防止 `Cmd+X` 剪切误触发建单）
     Cleared,
 }
@@ -101,9 +99,7 @@ impl PasteBar {
             return;
         }
         let text = self.submission(cx);
-        if text.trim().is_empty() {
-            cx.emit(PasteEvent::UseClipboard);
-        } else {
+        if !text.trim().is_empty() {
             self.submitting = true;
             cx.emit(PasteEvent::Submit(text));
         }

@@ -225,7 +225,6 @@ impl Shell {
             |this: &mut Self, _, event: &PasteEvent, window, cx| match event {
                 PasteEvent::Submit(text) => this.submit(text.clone(), window, cx),
                 PasteEvent::SubmitPaths(paths) => this.submit_paths(paths.clone(), window, cx),
-                PasteEvent::UseClipboard => this.use_clipboard(window, cx),
                 PasteEvent::Cleared => this.sync_clipboard_baseline_if_enabled(cx),
             },
         );
@@ -662,10 +661,23 @@ impl Shell {
         self.select_batch(id, By::Paste, cx);
     }
 
-    /// 粘贴栏空着时按了回车：有剪贴板提示就用它。
+    /// 用户点的是提示中显示的链接，剪贴板变化后不能代为提交。
     fn use_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(clip) = self.clipboard.take() {
-            self.submit(clip.text, window, cx);
+            let current = cx.read_from_clipboard().and_then(|item| item.text());
+            if current.as_ref() == Some(&clip.text) {
+                self.submit(clip.text, window, cx);
+            } else {
+                self.tell(
+                    tr!(
+                        "剪贴板内容已更改，请重新粘贴",
+                        "剪貼簿內容已變更，請重新貼上",
+                        "Clipboard changed. Paste the link again."
+                    )
+                    .to_owned(),
+                    cx,
+                );
+            }
         }
     }
 
@@ -995,6 +1007,20 @@ impl Shell {
             By::List => self.viewing = false,
             By::Key => {}
         }
+        if let Some(SelectedItem::Task(id)) = item
+            && let Some(row) = self.tasks.read(cx).row(id)
+            && row.task.status == Status::Done
+            && let Some(present) = &row.present
+        {
+            // 双输出任务可能临时显示本地 HLS 目录，只有手工选过的文件才按新位置复核。
+            let located = present
+                .shown
+                .as_ref()
+                .filter(|path| !row.task.spec.outputs().contains(&path.as_path()))
+                .cloned();
+            self.tasks
+                .update(cx, |tasks, cx| tasks.check_output(id, located, cx));
+        }
         if matches!(by, By::Click | By::Paste) {
             self.close_overlay(window, cx);
             if matches!(by, By::Paste)
@@ -1022,17 +1048,6 @@ impl Shell {
                         && row.preparation.is_none()
                         && row.idle()
                 });
-            if let Some(id) = id
-                && self.tasks.read(cx).row(id).is_some_and(|r| {
-                    r.task.status == Status::Done
-                        && r.present.as_ref().is_some_and(|p| {
-                            p.shown.as_deref() == crate::tasks::main_output(&r.task.spec)
-                        })
-                })
-            {
-                self.tasks
-                    .update(cx, |tasks, cx| tasks.check_output(id, None, cx));
-            }
             if let (true, Some(id)) = (stale, id) {
                 self.tasks.update(cx, |tasks, cx| {
                     // 开始不了时原因已提示
@@ -1095,6 +1110,14 @@ impl Shell {
             return;
         }
         let current = cx.read_from_clipboard().and_then(|item| item.text());
+        if self
+            .clipboard
+            .as_ref()
+            .is_some_and(|clip| current.as_ref() != Some(&clip.text))
+        {
+            self.clipboard = None;
+            cx.notify();
+        }
         let own = crate::clipboard::own_digest();
         let suppression = self.clipboard_suppression(window, cx);
         let service = self.tasks.read(cx).service().clone();

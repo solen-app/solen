@@ -194,7 +194,7 @@ impl Shell {
         Some(Pick::Tier(usable[next].at))
     }
 
-    /// 回车：问要不要退出时选默认的一项；单栏的列表里打开选中的任务/批次；否则做选中任务或批次的主操作。
+    /// 回车：问要不要退出时选默认的一项；单栏的列表里打开选中的任务/批次；批次预览中进入表格或编辑当前行，单任务只执行可撤销的主操作。
     pub(super) fn primary(&mut self, _: &Primary, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             return self.answer_default(window, cx);
@@ -210,7 +210,7 @@ impl Shell {
             self.viewing = self.list.read(cx).selected_item().is_some();
             return cx.notify();
         }
-        if self.batch_primary_action(cx) {
+        if self.batch_primary_action(window, cx) {
             return;
         }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {
@@ -239,7 +239,7 @@ impl Shell {
         if self.list.read(cx).is_multi() {
             return;
         }
-        if self.batch_space_action(cx) {
+        if self.batch_space_action(window, cx) {
             return;
         }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {

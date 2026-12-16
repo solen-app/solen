@@ -42,7 +42,7 @@ pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::done::recording_review;
 pub use self::files::FileLine;
 pub use self::page::{Heading, heading};
-pub use self::picks::{Pick, Picks, has_excludable_junk, has_video_files};
+pub use self::picks::{FolderSource, Pick, Picks, has_excludable_junk, has_video_files};
 pub use self::record::record;
 use crate::tasks::Row;
 use crate::widgets::{Stat, Step};
@@ -288,12 +288,13 @@ pub fn refresh_folder(
     settings: Option<&solen_app::Settings>,
     picks: &mut Picks,
 ) {
-    if picks.manual_folder {
+    if picks.folder_source == FolderSource::Manual {
         return;
     }
     let Some(pending) = row.task.spec.pending() else {
         return;
     };
+    picks.folder_source = FolderSource::Default;
     picks.folder = pending.folder.clone();
     let Some(settings) = settings.filter(|s| s.categorize && pending.auto_categorize) else {
         return;
@@ -318,6 +319,9 @@ pub fn refresh_folder(
         _ => return,
     };
     picks.folder = settings.resolve_folder(&pending.folder, true, category);
+    if settings.categories.get(category).folder.is_none() && picks.folder != pending.folder {
+        picks.folder_source = FolderSource::CategorySubdir;
+    }
 }
 
 /// 日冕点亮到哪（0 到 1）。
