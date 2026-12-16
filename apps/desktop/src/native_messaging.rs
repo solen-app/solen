@@ -419,10 +419,31 @@ async fn handle_download_request(
     let method = payload
         .get("method")
         .and_then(Value::as_str)
-        .unwrap_or("GET")
+        .unwrap_or_default()
         .trim()
         .to_ascii_uppercase();
-    // 安全与防丢单红线：自动接管仅允许幂等 GET
+    // 旧扩展按 URL 推断请求方法，同址 GET 可能掩盖 POST。手动提交不受版本限制。
+    if mode == "auto"
+        && solen_app::browser::is_extension_version_outdated(
+            payload
+                .get("extensionVersion")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            MIN_EXTENSION_VERSION,
+        )
+    {
+        return json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "extension-outdated",
+            "message": tr!(
+                "请更新 Solen 浏览器扩展后再使用自动接管",
+                "請更新 Solen 瀏覽器擴充功能後再使用自動接管",
+                "Update the Solen extension to resume automatic downloads."
+            ),
+        });
+    }
     if mode == "auto" && method != "GET" {
         return json!({
             "ok": false,

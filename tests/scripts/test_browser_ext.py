@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 def test_verify_extension_matches_rust_and_locales() -> None:
     info = browser_ext.verify_extension()
-    assert info["version"] == "0.7.0"
+    assert info["version"] == "0.7.1"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
     assert info["native_host"] == "org.solenapp.solen"
@@ -67,7 +67,7 @@ import {{
   isSiteExcluded,
   extractExtension,
   isPrivateCookieStore,
-  resolveEffectiveDownloadMethod,
+  DownloadRequests,
 }} from "{rules_url}";
 import {{
   classifyMediaResource,
@@ -152,23 +152,39 @@ assert.equal(
   "unknown-method",
 );
 
-// POST -> 303 -> GET 重定向链只要初始 URL 或任一环节是非 GET，必须整体判为非 GET 放行
-assert.equal(
-  resolveEffectiveDownloadMethod({{
-    itemMethod: "",
-    initialUrlMethod: "POST",
-    finalUrlMethod: "GET",
-  }}),
-  "POST",
-);
-assert.equal(
-  resolveEffectiveDownloadMethod({{
-    itemMethod: "",
-    initialUrlMethod: "",
-    finalUrlMethod: "",
-  }}),
-  "",
-);
+// 两个标签请求同一地址，POST 的响应比 GET 晚到。DownloadItem 未携带请求方法。
+const reqs = new DownloadRequests();
+const report = "https://example.test/report.zip";
+const post = {{ requestId: "1", method: "POST", url: report, tabId: 4, type: "main_frame" }};
+const get = {{ requestId: "2", method: "GET", url: report, tabId: 5, type: "main_frame" }};
+const item = {{ id: 11, url: report, finalUrl: report }};
+reqs.observe(post);
+reqs.observe(get);
+reqs.observe({{ ...get, statusCode: 200 }});
+assert.equal(reqs.match(item), null);
+reqs.observe({{ ...post, statusCode: 200 }});
+assert.equal(reqs.match(item), null);
+
+// 另一标签页的 fetch 不能成为浏览器下载的 GET 凭据。
+const fetched = new DownloadRequests();
+const xhr = {{ ...get, type: "xmlhttprequest" }};
+fetched.observe(xhr);
+fetched.observe({{ ...xhr, statusCode: 200 }});
+assert.equal(fetched.match(item), null);
+
+// 同一请求 ID 的 POST → 303 → GET 不允许重放。只有 GET 的链路保留原始标签。
+for (const first of [post, get]) {{
+  const redirects = new DownloadRequests();
+  const next = {{ ...first, method: "GET", url: "https://cdn.example.test/result.zip" }};
+  redirects.observe(first);
+  redirects.observe({{ ...first, statusCode: 303 }});
+  redirects.observe(next);
+  redirects.observe({{ ...next, statusCode: 200 }});
+  const matched = redirects.match({{ ...item, finalUrl: next.url }});
+  assert.equal(redirects.match({{ ...item, id: 12, finalUrl: next.url }}), null);
+  if (first === post) assert.equal(matched, null);
+  else assert.equal(matched.tabId, get.tabId);
+}}
 
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
 assert.equal(isPrivateCookieStore("firefox-private"), true);
