@@ -424,6 +424,7 @@ impl Shell {
             if let Some(st) = &mut self.batch_stage {
                 st.override_editor = None;
             }
+            self.stage_focus.focus(window, cx);
             cx.notify();
             return true;
         }
@@ -467,10 +468,7 @@ impl Shell {
         false
     }
 
-    /// 预览舞台下的上下键与空格、回车：
-    /// - 上下键（焦点在舞台上时）切换预览高亮行；
-    /// - 空格切换当前高亮行的勾选（已开始态则暂停/继续整批）；
-    /// - 回车在预览态直接开始下载已勾选项。
+    /// 上下键按当前筛选和排序结果移动预览表高亮行。
     pub(super) fn batch_step_focus(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
         let Some(batch_id) = self.list.read(cx).selected_batch() else {
             return false;
@@ -504,7 +502,11 @@ impl Shell {
         true
     }
 
-    pub(super) fn batch_space_action(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn batch_space_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(batch_id) = self.list.read(cx).selected_batch() else {
             return false;
         };
@@ -543,10 +545,7 @@ impl Shell {
                     tasks.set_batch_checked(batch_id, &[item_id], next_checked, cx);
                 });
             }
-            Some(Ok(true)) => {
-                self.tasks
-                    .update(cx, |tasks, cx| tasks.pause_batch(batch_id, cx));
-            }
+            Some(Ok(true)) => self.request_batch_pause(batch_id, window, cx),
             Some(Ok(false)) => {
                 self.tasks
                     .update(cx, |tasks, cx| tasks.resume_batch(batch_id, cx));
@@ -578,26 +577,35 @@ impl Shell {
         true
     }
 
-    pub(super) fn batch_primary_action(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 从列表进入预览表，或编辑当前行。开始下载和失败重试均需单独确认操作。
+    pub(super) fn batch_primary_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(batch_id) = self.list.read(cx).selected_batch() else {
             return false;
         };
-        let tasks = self.tasks.read(cx);
-        let Some(batch) = tasks.batch(batch_id) else {
-            return false;
+        let Some(st) = self.batch_stage.as_ref().filter(|s| s.batch_id == batch_id) else {
+            return true;
         };
-        if batch.phase == BatchPhase::Previewing {
-            if batch.items.iter().any(|i| i.checked && i.can_check()) {
-                self.tasks
-                    .update(cx, |tasks, cx| tasks.start_batch(batch_id, cx));
-            }
-        } else if let Some(st) = self.batch_stage.as_ref().filter(|s| s.batch_id == batch_id) {
-            let visible = active_items(st, tasks.rows().iter(), cx);
-            let ids = retryable_ids(&visible);
-            if !ids.is_empty() {
-                self.tasks.update(cx, |tasks, cx| {
-                    tasks.retry_batch_failed(batch_id, None, &ids, cx)
-                });
+        let Some(batch) = self.tasks.read(cx).batch(batch_id) else {
+            return true;
+        };
+        if batch.phase != BatchPhase::Previewing || self.has_open_batch_popup() {
+            return true;
+        }
+        if !self.stage_focus.is_focused(window) {
+            self.stage_focus.focus(window, cx);
+            return true;
+        }
+        let visible = filtered_preview_indices(batch, st, cx);
+        if let Some(&index) = visible.get(st.focused_index) {
+            let item = &batch.items[index];
+            if item.can_correct_link(&batch.source) {
+                self.open_link_correction(batch_id, item.id, window, cx);
+            } else if item.probe_state.checkable() {
+                self.open_item_override_editor(batch_id, item.id, window, cx);
             }
         }
         true
@@ -987,6 +995,7 @@ impl Shell {
             if !current_custom.is_empty() {
                 state.set_value(current_custom, window, cx);
             }
+            state.focus(window, cx);
             state
         });
         let sub = cx.subscribe_in(
@@ -1639,9 +1648,9 @@ impl Shell {
                         .text_color(theme::ink_3())
                         .whitespace_nowrap()
                         .child(tr!(
-                            "按列排序 · 空格勾选 · ↵ 开始",
-                            "依欄排序 · 空白鍵勾選 · ↵ 開始",
-                            "Sort columns · Space check · ↵ Start"
+                            "↑↓ 选行 · 空格勾选 · ↵ 编辑",
+                            "↑↓ 選列 · 空白鍵勾選 · ↵ 編輯",
+                            "↑↓ Move · Space toggle · ↵ Edit"
                         )),
                 )
             })
@@ -3233,10 +3242,8 @@ impl Shell {
                                                 ButtonKind::Secondary,
                                             )
                                             .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.tasks.update(cx, |tasks, cx| {
-                                                        tasks.pause_batch(batch_id, cx);
-                                                    });
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.request_batch_pause(batch_id, window, cx);
                                                 }),
                                             ),
                                         )
