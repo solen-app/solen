@@ -13,6 +13,8 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rusqlite::OpenFlags;
+
 /// 应用数据根目录的解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDir {
@@ -254,21 +256,46 @@ fn prepare_windows_data(dir: &Path) -> io::Result<()> {
     if !store.try_exists()? {
         return Err(unrecognized());
     }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = rusqlite::Connection::open_with_flags(store, flags).map_err(io::Error::other)?;
-    let known: bool = conn
-        .query_row(
-            "SELECT count(*) = 4 FROM sqlite_master WHERE type = 'table'
-             AND name IN ('task', 'settings', 'site_plugin', 'plugin_repo')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(io::Error::other)?;
+    let known = match is_solen_store(&store, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(known) => known,
+        Err(error)
+            if error.sqlite_extended_error_code()
+                == Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK) =>
+        {
+            // 崩溃遗留的回滚日志会阻止只读查询。在副本恢复并识别，避免改写归属不明的原库。
+            let scratch = tempfile::tempdir()?;
+            for name in ["tasks.sqlite", "tasks.sqlite-journal"] {
+                let source = dir.join(name);
+                if !fs::symlink_metadata(&source)?.is_file() {
+                    return Err(unrecognized());
+                }
+                fs::copy(source, scratch.path().join(name))?;
+            }
+            is_solen_store(
+                &fs::canonicalize(scratch.path())?.join("tasks.sqlite"),
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .map_err(io::Error::other)?
+        }
+        Err(error) => return Err(io::Error::other(error)),
+    };
     if !known {
         return Err(unrecognized());
     }
     Ok(())
+}
+
+fn is_solen_store(path: &Path, flags: rusqlite::OpenFlags) -> rusqlite::Result<bool> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        flags | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.query_row(
+        "SELECT count(*) = 4 FROM sqlite_master WHERE type = 'table'
+         AND name IN ('task', 'settings', 'site_plugin', 'plugin_repo')",
+        [],
+        |row| row.get(0),
+    )
 }
 
 /// 目标目录下的跨进程迁移协调锁文件名（串行化并发启动的多个 0.6.0 实例的首次迁移检查；永不主动删除以免破坏已打开 inode 的锁互斥）。
@@ -542,7 +569,12 @@ fn move_entry(from: &Path, to: &Path, mode: MoveMode) -> Result<bool, String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-    copy_and_verify(from, to)?;
+    // 在目标盘复制、核对，再原子提交。进程中断时不能让半个 tasks.sqlite 成为下次启动的主库。
+    let scratch = tempfile::tempdir_in(to.parent().expect("迁移目标条目必须位于数据目录内"))
+        .map_err(|error| format!("创建迁移临时目录失败：{error}"))?;
+    let staged = scratch.path().join("entry");
+    copy_and_verify(from, &staged)?;
+    fs::rename(&staged, to).map_err(|error| format!("提交迁移条目失败：{error}"))?;
     Ok(true)
 }
 
@@ -745,6 +777,58 @@ mod tests {
         assert_eq!(fs::read(backup).unwrap(), b"other archive");
         assert_eq!(fs::read(failure).unwrap(), b"other failure");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_checks_crash_recovery_on_a_copy_before_opening_legacy_store() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let source = root.path().join("source.sqlite");
+        drop(crate::Store::open(&source).unwrap());
+        let writer = rusqlite::Connection::open(&source).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 PRAGMA cache_size = 5;
+                 CREATE TABLE snapshot(value);
+                 INSERT INTO snapshot VALUES(1);
+                 BEGIN;
+                 UPDATE snapshot SET value = 2;
+                 WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 300)
+                 INSERT INTO snapshot SELECT zeroblob(4096) FROM seq;",
+            )
+            .unwrap();
+        // 复制仍在写事务中的磁盘状态，保留尚未回滚的页和日志。
+        let db = data.join("tasks.sqlite");
+        let journal = data.join("tasks.sqlite-journal");
+        fs::copy(source, &db).unwrap();
+        fs::copy(root.path().join("source.sqlite-journal"), &journal).unwrap();
+        drop(writer);
+        let error = is_solen_store(
+            &fs::canonicalize(&db).unwrap(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.sqlite_extended_error_code(),
+            Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
+        );
+        let before = (fs::read(&db).unwrap(), fs::read(&journal).unwrap());
+        let resolved = resolve_windows(Some(root.path()), None, None).unwrap();
+        assert_eq!(resolved.store(), db);
+        assert_eq!(
+            (fs::read(&db).unwrap(), fs::read(&journal).unwrap()),
+            before
+        );
+        drop(crate::Store::open(&db).unwrap());
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let recovered: (i64, i64) = conn
+            .query_row("SELECT count(*), value FROM snapshot", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(recovered, (1, 1));
     }
 
     #[test]
