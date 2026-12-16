@@ -1482,6 +1482,7 @@ impl Shared {
                     status: task.status,
                     result: None,
                     total: None,
+                    recording: None,
                     leftovers: Vec::new(),
                     unsaved: None,
                 });

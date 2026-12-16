@@ -449,9 +449,15 @@ impl Tasks {
                 status,
                 result,
                 total,
+                recording,
                 leftovers,
                 unsaved,
             } => {
+                if let Some(recording) = recording
+                    && let Some(row) = self.row_mut(id)
+                {
+                    row.task.recording = recording;
+                }
                 let title = self.title(id);
                 let mut problems: Vec<String> = leftovers
                     .iter()

@@ -74,6 +74,9 @@ async fn serve(State(files): State<Files>, uri: Uri) -> Response {
             "<html><body>没有视频</body></html>",
         )
             .into_response(),
+        "live-gap.m3u8" if !*files.gate.open.lock().unwrap() => {
+            LIVE_START.as_bytes().into_response()
+        }
         "long-name" => (
             [(
                 header::CONTENT_DISPOSITION,
@@ -102,8 +105,7 @@ const MASTER: &str = "#EXTM3U\n\
     #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8?low\n\
     #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"b\"\nindex.m3u8\n";
 
-const LIVE_GAP: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n\
-    #EXTINF:1,\nseg0.ts\n#EXT-X-GAP\n#EXTINF:1,\nmissing.ts\n";
+const LIVE_START: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n";
 
 const BILINGUAL: &str = "#EXTM3U\n\
     #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"index.m3u8?en\"\n\
@@ -119,7 +121,10 @@ impl Server {
             ("gated.m3u8".to_owned(), PLAYLIST.as_bytes().to_vec()),
             ("master.m3u8".to_owned(), MASTER.as_bytes().to_vec()),
             ("bilingual.m3u8".to_owned(), BILINGUAL.as_bytes().to_vec()),
-            ("live-gap.m3u8".to_owned(), LIVE_GAP.as_bytes().to_vec()),
+            (
+                "live-gap.m3u8".to_owned(),
+                format!("{LIVE_START}#EXT-X-GAP\n#EXTINF:1,\nmissing.ts\n").into_bytes(),
+            ),
             (
                 "seg0.ts".to_owned(),
                 std::fs::read(fixtures.join("seg0.ts")).unwrap(),
@@ -548,13 +553,31 @@ fn an_ending_that_cannot_be_saved_is_saved_later() {
     assert!(task.result.is_some());
 }
 
-/// 录制中断后历史和结束状态一起补写，重开应用只合并已录内容时仍保留同一条记录。
+async fn wait_for_gap(events: &mut mpsc::UnboundedReceiver<Event>, id: TaskId) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Progress { id: at, progress } if at == id && progress.segments.gap == 1 => {
+                    return;
+                }
+                Event::Ended { id: at, status, .. } if at == id => {
+                    panic!("未检测到缺片就已停止：{status:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("等待来源标记的缺片超时");
+}
+
+/// 录制中断后历史和结束状态一起补写，重开应用续录再只合并已录内容时仍保留同一条记录。
 #[test]
 fn recording_marks_survive_a_failed_commit_restart_and_write_only() {
     let dir = test_dir("recording-history");
     let store = dir.join("tasks.sqlite");
     let rt = runtime();
-    let server = rt.block_on(Server::start(true));
+    let server = rt.block_on(Server::start(false));
     let (id, saved) = {
         let (service, mut events) = service(&store);
         let url = server.base.join("live-gap.m3u8").unwrap();
@@ -566,17 +589,34 @@ fn recording_marks_survive_a_failed_commit_restart_and_write_only() {
             )
             .await
             .expect("等待直播首个分片超时");
+            // 等到首片落盘后再让来源报告 GAP，保证两轮都在同一个已录位置检测到它。
+            server.gate.open();
+            wait_for_gap(&mut events, id).await;
         });
         let mut other = rusqlite::Connection::open(&store).unwrap();
         let holding = other
             .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
             .unwrap();
         service.pause(id);
-        let (status, unsaved) = rt.block_on(stopped(&mut events, id, |_| {}));
-        assert_eq!(status, Status::Paused);
-        assert!(unsaved.is_some());
+        let log = rt.block_on(async {
+            loop {
+                if let Event::Ended {
+                    id: at,
+                    status,
+                    recording,
+                    unsaved,
+                    ..
+                } = events.recv().await.unwrap()
+                    && at == id
+                {
+                    assert_eq!(status, Status::Paused);
+                    assert!(unsaved.is_some());
+                    break recording.expect("数据库被锁时结束事件也应包含录制记录");
+                }
+            }
+        });
         drop(holding);
-        let log = service.task(id).unwrap().recording;
+        assert_eq!(service.task(id).unwrap().recording, log);
         let [mark] = log.marks() else {
             panic!("来源声明恰好一个分片缺失：{log:?}");
         };
@@ -587,6 +627,11 @@ fn recording_marks_survive_a_failed_commit_restart_and_write_only() {
     };
     {
         let (service, mut events) = service(&store);
+        assert_eq!(service.task(id).unwrap().recording, saved);
+        service.resume(id).unwrap();
+        rt.block_on(wait_for_gap(&mut events, id));
+        service.pause(id);
+        assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Paused);
         assert_eq!(service.task(id).unwrap().recording, saved);
         service.write_recorded(id).unwrap();
         assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);

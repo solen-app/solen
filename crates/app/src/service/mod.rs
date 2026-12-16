@@ -178,6 +178,8 @@ pub enum Event {
         status: Status,
         result: Option<Finished>,
         total: Option<usize>,
+        /// 本次录制结束后的全部记录。存储忙而无法发出 Changed 时也随结束状态交付。
+        recording: Option<crate::RecordingLog>,
         leftovers: Vec<Leftover>,
         unsaved: Option<String>,
     },
@@ -4524,6 +4526,7 @@ impl Shared {
             status: ending.status,
             result: ending.result,
             total: ending.total,
+            recording: ending.recording,
             leftovers,
             unsaved,
         });

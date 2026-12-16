@@ -1,5 +1,6 @@
 //! 按核心进度记录直播异常位置。位置为观察到变化时的已录时长，不是输出文件的精确时间戳。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use hs_m3u8_core::{Progress, Stage, TrackKind};
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub struct RecordingMark {
     pub at: Duration,
     pub reconnected: bool,
-    /// 核心报告的音视频分片合计，含取不到、过期和来源标为 GAP 的分片。
+    /// 同一录制位置检测到的音视频缺片数。续录可能补齐或再次遇到同一缺片，取历次最大值。
     pub missing: usize,
 }
 
@@ -38,7 +39,9 @@ impl RecordingLog {
 pub struct RecordingRun {
     log: RecordingLog,
     missing: usize,
-    /// 刷新失败的音视频轨及当时已列出的分片数。
+    /// 各位置在本轮运行中新增的缺片数。
+    detected: HashMap<Duration, usize>,
+    /// 刷新失败的音视频轨及当时已列出的分片最多能完成多少片。
     interrupted: Vec<(usize, usize)>,
 }
 
@@ -58,7 +61,7 @@ impl RecordingRun {
         self.log.session.map(|_| self.log)
     }
 
-    /// 返回新会话编号。停止刷新或结束录制也会清除刷新错误，只有同一轨再次列出新分片才确认已恢复。
+    /// 返回新会话编号。停止刷新、结束录制、切换会话都会清除刷新错误；重连以同轨收到新分片为准。
     pub fn observe(&mut self, now: &Progress) -> Option<u32> {
         let session = now.session?;
         let restarted = self
@@ -73,7 +76,7 @@ impl RecordingRun {
             .saturating_add(now.segments.gap);
         let missing = missed.saturating_sub(self.missing);
         self.missing = missed;
-        let mut reconnected = restarted;
+        let mut reconnected = false;
         if restarted {
             self.interrupted.clear();
         }
@@ -84,11 +87,15 @@ impl RecordingRun {
                 }
                 let pos = self.interrupted.iter().position(|(index, _)| *index == i);
                 if error.is_some() {
-                    if pos.is_none() {
-                        self.interrupted.push((i, track.segments.total));
+                    // 刷新失败时已排队的分片仍可能完成，先扣除已判失败的分片。
+                    let pending_limit = track.segments.total.saturating_sub(track.segments.failed);
+                    if let Some(pos) = pos {
+                        self.interrupted[pos].1 = pending_limit;
+                    } else {
+                        self.interrupted.push((i, pending_limit));
                     }
                 } else if let Some(pos) = pos
-                    && track.segments.total > self.interrupted[pos].1
+                    && track.segments.done > self.interrupted[pos].1
                 {
                     self.interrupted.swap_remove(pos);
                     reconnected = true;
@@ -111,7 +118,11 @@ impl RecordingRun {
                     index
                 });
             marks[index].reconnected |= reconnected;
-            marks[index].missing = marks[index].missing.saturating_add(missing);
+            if missing > 0 {
+                let count = self.detected.entry(at).or_default();
+                *count = count.saturating_add(missing);
+                marks[index].missing = marks[index].missing.max(*count);
+            }
         }
         restarted.then_some(session)
     }
@@ -136,20 +147,22 @@ mod tests {
     }
 
     #[test]
-    fn resume_resets_counts_and_keeps_both_reasons_at_the_same_position() {
+    fn resuming_does_not_double_count_at_the_same_time_or_imply_recovery() {
         let mut first = RecordingRun::default();
         first.observe(&snapshot(10, 0, 0));
         first.observe(&snapshot(20, 0, 2));
         first.observe(&snapshot(21, 0, 2));
         let mut second = RecordingRun::resume(first.finish().unwrap());
         assert_eq!(second.observe(&snapshot(20, 1, 0)), Some(1));
-        second.observe(&snapshot(25, 1, 1));
+        second.observe(&snapshot(20, 1, 1));
+        second.observe(&snapshot(20, 1, 2));
+        second.observe(&snapshot(25, 1, 3));
         assert_eq!(
             second.marks(),
             [
                 RecordingMark {
                     at: Duration::from_secs(20),
-                    reconnected: true,
+                    reconnected: false,
                     missing: 2
                 },
                 RecordingMark {
@@ -180,14 +193,27 @@ mod tests {
         run.observe(&now);
         assert!(run.marks().is_empty());
         now.duration = Duration::from_secs(15);
-        now.tracks[0].segments.total = 5;
+        // 刷新列出了新分片，但新分片全是 404，完成数只包含切换前已排队的分片。
+        now.tracks[0].segments = SegmentCounts {
+            total: 5,
+            done: 4,
+            failed: 1,
+            ..SegmentCounts::default()
+        };
+        now.segments = now.tracks[0].segments;
+        run.observe(&now);
+        assert_eq!(run.marks()[0].missing, 1);
+        assert!(!run.marks()[0].reconnected);
+        now.tracks[0].segments.total += 1;
+        now.tracks[0].segments.done += 1;
+        now.segments = now.tracks[0].segments;
         run.observe(&now);
         assert_eq!(
             run.marks(),
             [RecordingMark {
                 at: now.duration,
                 reconnected: true,
-                missing: 0
+                missing: 1
             }]
         );
     }
