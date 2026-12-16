@@ -191,7 +191,6 @@ pub struct PluginsView {
     _search_sub: Subscription,
     _index_task: Task<()>,
     _readme_task: Task<()>,
-    _account_task: Task<()>,
     _flow_submit_task: Task<()>,
     _release_sub: Subscription,
     _choice_tasks: HashMap<(String, String), Task<()>>,
@@ -318,7 +317,6 @@ impl PluginsView {
             _search_sub: search_sub,
             _index_task: Task::ready(()),
             _readme_task: Task::ready(()),
-            _account_task: Task::ready(()),
             _flow_submit_task: Task::ready(()),
             _release_sub: release_sub,
             _choice_tasks: HashMap::new(),
@@ -1314,6 +1312,21 @@ impl PluginsView {
         self.detail_error = None;
         self.detail_notice = None;
         self.confirm_logout = None;
+        if self
+            .installed
+            .iter()
+            .find(|info| info.id == plugin_id)
+            .and_then(|info| solen_app::PluginAccountInfo::for_browse(&info.accounts))
+            .is_some_and(|account| {
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .plugin_account_signing_out(&plugin_id, &account.account_id)
+            })
+        {
+            cx.notify();
+            return;
+        }
         let rx = match self
             .tasks
             .read(cx)
@@ -1697,30 +1710,28 @@ impl PluginsView {
     ) {
         self.confirm_logout = None;
         self.detail_error = None;
-        let handle = self
-            .tasks
-            .read(cx)
-            .service()
-            .logout_plugin_account(&plugin_id, &account_id);
-        self._account_task = cx.spawn(async move |this, cx| {
-            let res = handle.await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        this.detail_error = Some(crate::i18n::error(&err));
-                    }
-                    Err(join) => {
-                        this.detail_error = Some(tr_format!(
-                            "退出登录时出错：{join}",
-                            "登出時出錯：{join}",
-                            "Sign-out failed. {join}"
-                        ));
-                    }
-                }
-                cx.notify();
-            });
-        });
+        let service = self.tasks.read(cx).service();
+        if service.plugin_account_signing_out(&plugin_id, &account_id) {
+            cx.notify();
+            return;
+        }
+        let handle = service.logout_plugin_account(&plugin_id, &account_id);
+        // 退出可能晚于详情页关闭，失败提示由主窗口接收。
+        let tasks = self.tasks.clone();
+        cx.spawn(async move |_, cx| {
+            let reason = match handle.await {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) => crate::i18n::error(&err),
+                Err(join) => join.to_string(),
+            };
+            let message = tr_format!(
+                "{plugin_id} 退出登录失败。{reason}",
+                "{plugin_id} 登出失敗。{reason}",
+                "Could not sign out of {plugin_id}. {reason}"
+            );
+            tasks.update(cx, |tasks, cx| tasks.tell(message, cx));
+        })
+        .detach();
         cx.notify();
     }
 }

@@ -3103,6 +3103,8 @@ if __name__ == "__main__":
         .await
         .expect("插件未进入退出登录流程");
     });
+    assert!(service.plugin_account_signing_out("browse-hub", "u-alpha"));
+    assert!(!service.plugin_account_signing_out("browse-hub", "u-beta"));
     let blocked = service
         .open_plugin_browse("browse-hub", "channels")
         .unwrap_err();
@@ -3114,6 +3116,7 @@ if __name__ == "__main__":
     assert!(duplicate.to_string().contains("正在退出"), "{duplicate}");
     std::fs::write(alpha_data_dir.join("finish-logout"), []).unwrap();
     rt.block_on(logout).unwrap().unwrap();
+    assert!(!service.plugin_account_signing_out("browse-hub", "u-alpha"));
     assert!(
         !alpha_data_dir.exists(),
         "退登后 u-alpha 本地账号目录须立即清除"

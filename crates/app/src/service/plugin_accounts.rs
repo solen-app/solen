@@ -1047,6 +1047,12 @@ impl Shared {
         Ok(count)
     }
 
+    fn account_signing_out(&self, plugin_id: &str, account_id: &str) -> bool {
+        lock(&self.logging_out_accounts)
+            .iter()
+            .any(|(plugin, account)| plugin == plugin_id && account == account_id)
+    }
+
     fn account_signing_out_error(&self) -> Error {
         let message = match (*self.language.borrow()).unwrap_or_else(crate::Language::system) {
             crate::Language::Hans => "此账号正在退出登录，请稍候。",
@@ -1087,12 +1093,14 @@ impl Shared {
         impl Drop for LogoutGuard {
             fn drop(&mut self) {
                 lock(&self.shared.logging_out_accounts).remove(&self.key);
+                self.shared.plugin_flows.bump();
             }
         }
         let logout_guard = LogoutGuard {
             shared: self.clone(),
             key: logout_key,
         };
+        self.plugin_flows.bump();
 
         // 第 1 步：使绑定该账号的活跃 browse flow 立即失效、取消并等待所有在途预览探测退出（防止删目录与删表窗口复活孤儿账号目录），
         // 并将正在使用该账号运行的任务停在 account_required(Specific)
@@ -1441,7 +1449,7 @@ impl Shared {
             return Err(Error::InvalidInput(msg.to_owned()));
         }
         if let Some(id) = &account_id
-            && lock(&self.logging_out_accounts).contains(&(plugin_id.to_owned(), id.clone()))
+            && self.account_signing_out(plugin_id, id)
         {
             return Err(self.account_signing_out_error());
         }
@@ -1876,7 +1884,7 @@ impl Shared {
 }
 
 impl Handle {
-    /// 订阅任意插件原生交互会话（`login` / `browse`）的变更计数。
+    /// 订阅插件登录、退出与浏览会话的变更计数。
     pub fn subscribe_plugin_flows(&self) -> watch::Receiver<u64> {
         self.shared.plugin_flows.subscribe()
     }
@@ -1917,6 +1925,11 @@ impl Handle {
     /// 幂等取消插件 `login` 会话。
     pub fn cancel_plugin_login(&self, plugin_id: &str, flow_id: Option<&str>) -> JoinHandle<()> {
         self.shared.cancel_plugin_login(plugin_id, flow_id)
+    }
+
+    /// 退出期间账号仍可能在已登录列表里，但不再接受浏览请求。
+    pub fn plugin_account_signing_out(&self, plugin_id: &str, account_id: &str) -> bool {
+        self.shared.account_signing_out(plugin_id, account_id)
     }
 
     /// 读取插件 `plugin_id` 已登录的账号列表（只读非敏感元数据）。

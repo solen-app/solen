@@ -1923,6 +1923,12 @@ impl PluginsView {
 
         if has_browse {
             let browse_account = PluginAccountInfo::for_browse(&info.accounts);
+            let signing_out = browse_account.is_some_and(|acc| {
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .plugin_account_signing_out(id, &acc.account_id)
+            });
             let mut heading = tr!("浏览", "瀏覽", "Browse").to_owned();
             if let Some(account) = browse_account.filter(|_| info.accounts.len() > 1) {
                 heading.push_str(" · ");
@@ -1937,7 +1943,8 @@ impl PluginsView {
                     let ekey = entry.key.clone();
                     let label = crate::i18n::plugin(&entry.label, &entry.label_i18n).to_owned();
                     let fallback = label.clone();
-                    let blocked = entry.requires_account && browse_account.is_none();
+                    let blocked =
+                        signing_out || (entry.requires_account && browse_account.is_none());
                     Button::new(
                         SharedString::from(format!("plugin-browse-{id}-{}", entry.key)),
                         label,
@@ -2031,12 +2038,19 @@ impl PluginsView {
         let handle_or_id = acc.handle.as_deref().unwrap_or(&acc.account_id).to_owned();
         let day = crate::clock::local(acc.logged_in_at, "%m-%d").unwrap_or_else(|| "—".to_owned());
         let is_expired = acc.state == PluginAccountState::Expired;
+        let signing_out = self
+            .tasks
+            .read(cx)
+            .service()
+            .plugin_account_signing_out(plugin_id, &acc.account_id);
 
         let mut meta_parts: Vec<String> = Vec::new();
         if total_accounts >= 2 && acc.is_default {
             meta_parts.push(tr!("默认", "預設", "Default").to_owned());
         }
-        meta_parts.push(if is_expired {
+        meta_parts.push(if signing_out {
+            tr!("正在退出…", "正在登出…", "Signing out…").to_owned()
+        } else if is_expired {
             tr_format!("已过期 · {day}", "已過期 · {day}", "Expired · {day}")
         } else {
             tr_format!("已登录 · {day}", "已登入 · {day}", "Signed in · {day}")
@@ -2051,7 +2065,7 @@ impl PluginsView {
         let confirming_count = self
             .confirm_logout
             .as_ref()
-            .filter(|(pid, aid, _)| pid == plugin_id && aid == &acc.account_id)
+            .filter(|(pid, aid, _)| !signing_out && pid == plugin_id && aid == &acc.account_id)
             .map(|(_, _, n)| *n);
 
         let pid_def = plugin_id.to_owned();
@@ -2142,7 +2156,7 @@ impl PluginsView {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .when(total_accounts >= 2 && !acc.is_default, |ops| {
+                            .when(!signing_out && total_accounts >= 2 && !acc.is_default, |ops| {
                                 ops.child(
                                     Button::new(
                                         SharedString::from(format!("acct-default-{plugin_id}-{idx}")),
@@ -2162,7 +2176,7 @@ impl PluginsView {
                                     })),
                                 )
                             })
-                            .when(is_expired, |ops| {
+                            .when(!signing_out && is_expired, |ops| {
                                 let pid_re = plugin_id.to_owned();
                                 ops.child(
                                     Button::new(
@@ -2183,6 +2197,7 @@ impl PluginsView {
                                     Kind::Text,
                                 )
                                 .size(Size::Small)
+                                .disabled(signing_out)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.request_logout_account(
                                         pid_out.clone(),
