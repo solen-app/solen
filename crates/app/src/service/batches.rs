@@ -24,8 +24,8 @@ use crate::batch::{
 use crate::store::{self, NewPending};
 use crate::web::pick_preferred;
 use crate::{
-    Action, Error, Failure, FailureKind, Intake, Rejected, Status, Task, TaskId, TorrentInfo,
-    batch_store, curl, intake, maybe_a_page, naming, torrent,
+    Action, Error, Failure, FailureKind, Rejected, Status, Task, TaskId, TorrentInfo, batch_store,
+    curl, intake, maybe_a_page, naming, torrent,
 };
 
 /// 预览阶段后台探测的并发上限。
@@ -39,13 +39,23 @@ pub(super) struct BatchProberHandle {
     failures: HashMap<Option<BatchItemId>, String>,
 }
 
-/// 多条提交（粘贴、导入文本或拖入文件）的分流结果：1 条及以下走原有单任务流程，2 条及以上有效项进入批量预览。
+/// 粘贴、导入文本或拖入文件的分流结果。
 #[derive(Debug)]
 pub enum SubmitOutcome {
-    /// 有效链接不超过 1 条：按单任务流程逐行返回建出的任务或拒收原因
+    /// 按单任务流程逐行返回建出的任务或拒收原因
     Single(Vec<Result<Task, Rejected>>),
-    /// 有效链接达到 2 条及以上：已创建预览态批次并启动后台限并发探测
+    /// 已创建预览批次并启动后台探测
     Batch(Box<Batch>),
+}
+
+enum BatchInput {
+    Text(String, BatchSource),
+    Paths(Vec<PathBuf>),
+}
+
+enum CountBy {
+    Entries,
+    ValidEntries,
 }
 
 impl Handle {
@@ -96,25 +106,14 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
-        let text = text.to_owned();
-        let folder = folder.to_path_buf();
-        let shared = self.shared.clone();
-        self.shared.runtime.spawn(async move {
-            if !folder.is_absolute() {
-                return Err(Error::RelativeFolder(folder));
-            }
-            let split = intake::split(&text, &folder)?;
-            shared
-                .dispatch_parsed_intake(
-                    split,
-                    batch_title,
-                    source,
-                    folder,
-                    auto_categorize,
-                    created_at,
-                )
-                .await
-        })
+        self.submit_input(
+            BatchInput::Text(text.to_owned(), source),
+            batch_title,
+            folder.to_owned(),
+            auto_categorize,
+            created_at,
+            CountBy::ValidEntries,
+        )
     }
 
     /// 智能提交选定或拖入的文件路径（支持 `.torrent` 与 `.txt`）：合计 2 条及以上有效项时进入批量预览，否则走单任务流程。
@@ -126,29 +125,65 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(
+            BatchInput::Paths(paths),
+            batch_title,
+            folder,
+            auto_categorize,
+            created_at,
+            CountBy::ValidEntries,
+        )
+    }
+
+    /// 向默认目录提交文本。有多项输入时先预览，即使只有一项可用也保留其余项的错误。
+    pub fn preview_text(
+        &self,
+        text: &str,
+        title: String,
+        folder: &Path,
+        created_at: i64,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(
+            BatchInput::Text(text.to_owned(), BatchSource::Paste),
+            Some(title),
+            folder.to_owned(),
+            true,
+            created_at,
+            CountBy::Entries,
+        )
+    }
+
+    /// 向默认目录导入文件。文本文件的每个非空行、种子及不支持的文件各算一项。
+    pub fn preview_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        title: Option<String>,
+        folder: PathBuf,
+        created_at: i64,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(
+            BatchInput::Paths(paths),
+            title,
+            folder,
+            true,
+            created_at,
+            CountBy::Entries,
+        )
+    }
+
+    fn submit_input(
+        &self,
+        input: BatchInput,
+        title: Option<String>,
+        folder: PathBuf,
+        auto_categorize: bool,
+        created_at: i64,
+        count_by: CountBy,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
         let shared = self.shared.clone();
         self.shared.runtime.spawn(async move {
-            if !folder.is_absolute() {
-                return Err(Error::RelativeFolder(folder));
-            }
-            let source = infer_paths_source(&paths);
-            let derived_title = batch_title.or_else(|| infer_paths_title(&paths));
-            let split = tokio::task::spawn_blocking({
-                let paths = paths.clone();
-                let folder = folder.clone();
-                move || intake::split_paths(&paths, &folder)
-            })
-            .await
-            .expect("拆分导入文件路径不会 panic")?;
             shared
-                .dispatch_parsed_intake(
-                    split,
-                    derived_title,
-                    source,
-                    folder,
-                    auto_categorize,
-                    created_at,
-                )
+                .dispatch_intake(input, title, folder, auto_categorize, created_at, count_by)
                 .await
         })
     }
@@ -237,17 +272,45 @@ impl Handle {
         id: BatchId,
         only_kind: Option<FailureKind>,
     ) -> Result<usize, Error> {
-        self.shared.retry_batch_failed(id, only_kind)
+        self.shared.retry_batch_failed(id, only_kind, None)
+    }
+
+    /// 仅重试指定编号中仍符合批次与失败类型的任务。空集合不执行任何操作。
+    pub fn retry_selected_failures(
+        &self,
+        id: BatchId,
+        only_kind: Option<FailureKind>,
+        ids: &[TaskId],
+    ) -> Result<usize, Error> {
+        self.shared.retry_batch_failed(id, only_kind, Some(ids))
     }
 
     /// 对批次中因插件未安装或已损坏（`FailureKind::Plugin`）而失败的网页视频子任务，安装/重装对应插件并自动继续重试。
     pub fn reinstall_batch_failed_plugins(&self, id: BatchId) -> Result<usize, Error> {
-        self.shared.reinstall_batch_failed_plugins(id)
+        self.shared.reinstall_batch_failed_plugins(id, None)
+    }
+
+    /// 仅为指定编号中仍因插件失败的任务重装插件。
+    pub fn reinstall_selected_plugins(&self, id: BatchId, ids: &[TaskId]) -> Result<usize, Error> {
+        self.shared.reinstall_batch_failed_plugins(id, Some(ids))
     }
 
     /// 用一条 cURL 命令中的同源请求头批量更新批次内缺请求头类失败项（如 401/403）并立即重试。
     pub fn apply_curl_to_batch_failed(&self, id: BatchId, curl_text: &str) -> Result<usize, Error> {
-        self.shared.apply_curl_to_batch_failed(id, curl_text)
+        self.shared
+            .apply_curl_to_batch_failed(id, curl_text, None, None)
+    }
+
+    /// 只向指定失败组内已选中且同源的任务应用请求头。
+    pub fn apply_curl_to_selected_failures(
+        &self,
+        id: BatchId,
+        kind: FailureKind,
+        ids: &[TaskId],
+        curl_text: &str,
+    ) -> Result<usize, Error> {
+        self.shared
+            .apply_curl_to_batch_failed(id, curl_text, Some(kind), Some(ids))
     }
 
     /// 批量放弃批次中某一失败种类（如「不支持 · 再试也一样」）的全部失败子任务。
@@ -259,7 +322,20 @@ impl Handle {
         let shared = self.shared.clone();
         self.shared
             .runtime
-            .spawn(async move { shared.discard_batch_failed_group(id, kind).await })
+            .spawn(async move { shared.discard_batch_failed_group(id, kind, None).await })
+    }
+
+    /// 只放弃指定编号中仍属于该失败组的任务。
+    pub fn discard_selected_failures(
+        &self,
+        id: BatchId,
+        kind: FailureKind,
+        ids: Vec<TaskId>,
+    ) -> JoinHandle<Result<usize, Error>> {
+        let shared = self.shared.clone();
+        self.shared
+            .runtime
+            .spawn(async move { shared.discard_batch_failed_group(id, kind, Some(ids)).await })
     }
 
     /// 放弃整个批次：预览态直接取消探测并删除批次；已开始态停止并放弃未完成子任务、从列表移除已完成子任务（保留已完成文件）并删除批次。
@@ -420,17 +496,37 @@ impl Shared {
         scopes
     }
 
-    async fn dispatch_parsed_intake(
+    async fn dispatch_intake(
         self: &Arc<Self>,
-        parsed: Vec<Result<Intake, Rejected>>,
+        input: BatchInput,
         batch_title: Option<String>,
-        source: BatchSource,
         folder: PathBuf,
         auto_categorize: bool,
         created_at: i64,
+        count_by: CountBy,
     ) -> Result<SubmitOutcome, Error> {
-        let valid_count = parsed.iter().filter(|r| r.is_ok()).count();
-        if valid_count <= 1 {
+        if !folder.is_absolute() {
+            return Err(Error::RelativeFolder(folder));
+        }
+        let (parsed, source, batch_title) = match input {
+            BatchInput::Text(text, source) => (intake::split(&text, &folder)?, source, batch_title),
+            BatchInput::Paths(paths) => {
+                let source = infer_paths_source(&paths);
+                let title = batch_title.or_else(|| infer_paths_title(&paths));
+                let parsed = tokio::task::spawn_blocking({
+                    let folder = folder.clone();
+                    move || intake::split_paths(&paths, &folder)
+                })
+                .await
+                .expect("拆分导入文件路径不会 panic")?;
+                (parsed, source, title)
+            }
+        };
+        let count = match count_by {
+            CountBy::Entries => parsed.len(),
+            CountBy::ValidEntries => parsed.iter().filter(|entry| entry.is_ok()).count(),
+        };
+        if count <= 1 {
             let mut out = Vec::with_capacity(parsed.len());
             for item in parsed {
                 match item {
@@ -459,7 +555,12 @@ impl Shared {
                     parsed: Ok(BatchParsedInput::plain(one.url, one.headers)),
                 },
                 Err(rejected) => BatchEntryInput {
-                    raw_text: rejected.text,
+                    // 即使 cURL 无法解析，也不能把其中的凭据作为无效行存入批次。
+                    raw_text: if curl::is_command(&rejected.text) {
+                        "curl …".to_owned()
+                    } else {
+                        rejected.text
+                    },
                     parsed: Err(BatchUnusable::InvalidLink {
                         detail: rejected.reason.to_string(),
                     }),
@@ -2593,66 +2694,70 @@ impl Shared {
         Ok(count)
     }
 
+    fn failed_members(
+        &self,
+        store: &mut store::Store,
+        id: BatchId,
+        kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
+    ) -> Result<Vec<Task>, Error> {
+        let selected = ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+        let mut members = self.batch_member_tasks(store, id)?;
+        members.retain(|task|{
+            selected.as_ref().is_none_or(|ids| ids.contains(&task.id))
+            && matches!(&task.status, Status::Failed(f) if kind.is_none_or(|kind| f.kind == kind))
+        });
+        Ok(members)
+    }
+
     fn retry_batch_failed(
         self: &Arc<Self>,
         id: BatchId,
         only_kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
+    ) -> Result<usize, Error> {
+        self.resume_failed_members(id, only_kind, ids, Action::Resume, Run::Resume)
+    }
+
+    fn reinstall_batch_failed_plugins(
+        self: &Arc<Self>,
+        id: BatchId,
+        ids: Option<&[TaskId]>,
+    ) -> Result<usize, Error> {
+        self.resume_failed_members(
+            id,
+            Some(FailureKind::Plugin),
+            ids,
+            Action::InstallPlugin,
+            Run::InstallPlugin,
+        )
+    }
+
+    fn resume_failed_members(
+        self: &Arc<Self>,
+        id: BatchId,
+        kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
+        action: Action,
+        run: Run,
     ) -> Result<usize, Error> {
         let _entered = self.runtime.enter();
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
-        let members = self.batch_member_tasks(&mut store, id)?;
+        let members = self.failed_members(&mut store, id, kind, ids)?;
         let mut count = 0;
         for task in members {
-            let Status::Failed(ref failure) = task.status else {
-                continue;
-            };
-            if let Some(wanted) = only_kind {
-                if failure.kind != wanted {
-                    continue;
-                }
-            } else if !failure.kind.retry_helps() {
+            if kind.is_none() && !matches!(&task.status, Status::Failed(f) if f.kind.retry_helps())
+            {
                 continue;
             }
-            if !self.plan(&task).actions.contains(&Action::Resume) {
+            if !self.plan(&task).actions.contains(&action) {
                 continue;
             }
-            match self.resume_in(&mut store, task.id, Run::Resume, false) {
-                Ok(_) => count += 1,
-                Err(err @ (Error::Store(_) | Error::Closed)) => return Err(err),
-                Err(_) => {}
-            }
-        }
-        Ok(count)
-    }
-
-    fn reinstall_batch_failed_plugins(self: &Arc<Self>, id: BatchId) -> Result<usize, Error> {
-        let _entered = self.runtime.enter();
-        let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(Error::Closed);
-        }
-        let members = self.batch_member_tasks(&mut store, id)?;
-        let mut count = 0;
-        for task in members {
-            let Status::Failed(ref failure) = task.status else {
-                continue;
-            };
-            if failure.kind != FailureKind::Plugin {
-                continue;
-            }
-            if !self.plan(&task).actions.contains(&Action::InstallPlugin) {
-                continue;
-            }
-            match self.resume_in(&mut store, task.id, Run::InstallPlugin, false) {
-                Ok(_) => count += 1,
-                Err(err @ (Error::Store(_) | Error::Closed | Error::PluginUnavailable)) => {
-                    return Err(err);
-                }
-                Err(_) => {}
-            }
+            self.resume_in(&mut store, task.id, run, false)?;
+            count += 1;
         }
         Ok(count)
     }
@@ -2661,6 +2766,8 @@ impl Shared {
         self: &Arc<Self>,
         id: BatchId,
         curl_text: &str,
+        kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
     ) -> Result<usize, Error> {
         let request = curl::parse(curl_text).map_err(intake::InputError::Curl)?;
         for (name, value) in &request.headers {
@@ -2671,7 +2778,7 @@ impl Shared {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
-        let members = self.batch_member_tasks(&mut store, id)?;
+        let members = self.failed_members(&mut store, id, kind, ids)?;
         let mut targets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
         {
             let running = lock(&self.running);
@@ -2738,11 +2845,8 @@ impl Shared {
         }
         let mut resumed = 0;
         for (tid, _) in targets {
-            match self.resume_in(&mut store, tid, Run::Resume, false) {
-                Ok(_) => resumed += 1,
-                Err(err @ (Error::Store(_) | Error::Closed)) => return Err(err),
-                Err(_) => {}
-            }
+            self.resume_in(&mut store, tid, Run::Resume, false)?;
+            resumed += 1;
         }
         Ok(resumed)
     }
@@ -2751,12 +2855,12 @@ impl Shared {
         self: &Arc<Self>,
         id: BatchId,
         kind: FailureKind,
+        ids: Option<Vec<TaskId>>,
     ) -> Result<usize, Error> {
         let target_ids: Vec<TaskId> = {
             let mut store = lock(&self.store);
-            self.batch_member_tasks(&mut store, id)?
+            self.failed_members(&mut store, id, Some(kind), ids.as_deref())?
                 .into_iter()
-                .filter(|t| matches!(&t.status, Status::Failed(f) if f.kind == kind))
                 .map(|t| t.id)
                 .collect()
         };
@@ -2766,32 +2870,30 @@ impl Shared {
         let mut removed = 0;
         let mut first_err: Option<Error> = None;
         for tid in target_ids {
-            let task = match self.task(tid) {
-                Ok(t) => t,
-                Err(Error::NotFound(_)) => continue,
-                Err(err) => {
-                    first_err.get_or_insert(err);
+            // 清理前一个任务期间，后续任务可能已恢复。复查与登记放弃必须共用一次存储锁。
+            let job = {
+                let mut store = lock(&self.store);
+                let task = match self.task_in(&mut store, tid) {
+                    Ok(t) => t,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                        continue;
+                    }
+                };
+                if task.batch_id != Some(id)
+                    || !matches!(&task.status, Status::Failed(f) if f.kind == kind)
+                    || lock(&self.running).contains_key(&tid)
+                {
                     continue;
                 }
+                handle.discard_in(tid, &mut store)
             };
-            if !matches!(&task.status, Status::Failed(f) if f.kind == kind) {
-                continue;
-            }
-            if self.plan(&task).actions.contains(&Action::Forget) {
-                match handle.forget(tid).await.expect("移除任务协程不会 panic") {
-                    Ok(()) => removed += 1,
-                    Err(Error::NotFound(_)) => {}
-                    Err(err) => {
-                        first_err.get_or_insert(err);
-                    }
-                }
-            } else {
-                match handle.discard(tid).await.expect("放弃任务协程不会 panic") {
-                    Ok(_) => removed += 1,
-                    Err(Error::NotFound(_)) => {}
-                    Err(err) => {
-                        first_err.get_or_insert(err);
-                    }
+            match job.await.expect("放弃任务协程不会 panic") {
+                Ok(_) => removed += 1,
+                Err(Error::NotFound(_)) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
                 }
             }
         }

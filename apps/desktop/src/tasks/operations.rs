@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::Context;
 use hs_m3u8_core::Saved;
 use solen_app::{
-    BatchId, BatchItemId, BatchItemOverride, BatchPreferences, BatchSource, Error, FailureKind,
-    Kind, Rejected, Status, SubmitOutcome, Task, TaskId,
+    BatchId, BatchItemId, BatchItemOverride, BatchPreferences, Error, FailureKind, Kind, Rejected,
+    Status, SubmitOutcome, Task, TaskId,
 };
 use tokio::sync::oneshot;
 
@@ -24,7 +24,7 @@ pub struct Pasted {
     pub refused: Vec<Refusal>,
 }
 
-/// 智能提交（多行文字或文件列表）的结果：1 条及以下走单任务流程，2 条及以上有效项建出预览批次。
+/// 提交多条输入时，无法识别的条目也保留在预览中。
 pub enum Submitted {
     Single(Pasted),
     Batch(BatchId),
@@ -120,7 +120,7 @@ impl Tasks {
             .map_err(refusal)
     }
 
-    /// 智能提交粘贴文本：2 条及以上有效链接进入批量预览，否则走单任务新建流程。
+    /// 提交粘贴的文本，整条多行 cURL 按一项处理。
     pub fn submit_text(
         &mut self,
         text: &str,
@@ -138,14 +138,9 @@ impl Tasks {
         let stamp = crate::clock::now("%m-%d %H:%M");
         let default_title = tr_format!("粘贴 · {stamp}", "貼上 · {stamp}", "Pasted · {stamp}");
         let (reply, submitted) = oneshot::channel();
-        let handle = self.service.submit_text(
-            text,
-            Some(default_title),
-            BatchSource::Paste,
-            &self.folder,
-            true,
-            at,
-        );
+        let handle = self
+            .service
+            .preview_text(text, default_title, &self.folder, at);
         let whole = text.trim().to_owned();
         cx.background_executor()
             .spawn(async move {
@@ -181,7 +176,7 @@ impl Tasks {
         Ok(submitted)
     }
 
-    /// 智能提交选定或拖入的文件路径（支持 `.torrent` 与 `.txt`）：2 条及以上有效项进入批量预览。
+    /// 提交选定或拖入的文件路径，文本文件按非空行计数。
     pub fn submit_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -211,7 +206,7 @@ impl Tasks {
         let (reply, submitted) = oneshot::channel();
         let handle = self
             .service
-            .submit_paths(paths, default_title, self.folder.clone(), true, at);
+            .preview_paths(paths, default_title, self.folder.clone(), at);
         cx.background_executor()
             .spawn(async move {
                 let outcome = match handle.await {
@@ -422,12 +417,13 @@ impl Tasks {
         &mut self,
         id: BatchId,
         only_kind: Option<FailureKind>,
+        ids: &[TaskId],
         cx: &mut Context<Self>,
     ) {
         if self.quitting() {
             return;
         }
-        if let Err(error) = self.service.retry_batch_failed(id, only_kind) {
+        if let Err(error) = self.service.retry_selected_failures(id, only_kind, ids) {
             self.add_notice(tr_format!(
                 "重试失败项时出错：{}",
                 "重試失敗項時出錯：{}",
@@ -438,11 +434,16 @@ impl Tasks {
         cx.notify();
     }
 
-    pub fn reinstall_batch_failed_plugins(&mut self, id: BatchId, cx: &mut Context<Self>) {
+    pub fn reinstall_batch_failed_plugins(
+        &mut self,
+        id: BatchId,
+        ids: &[TaskId],
+        cx: &mut Context<Self>,
+    ) {
         if self.quitting() {
             return;
         }
-        if let Err(error) = self.service.reinstall_batch_failed_plugins(id) {
+        if let Err(error) = self.service.reinstall_selected_plugins(id, ids) {
             self.add_notice(tr_format!(
                 "安装插件并重试失败：{}",
                 "安裝外掛並重試失敗：{}",
@@ -456,13 +457,18 @@ impl Tasks {
     pub fn apply_curl_to_batch_failed(
         &mut self,
         id: BatchId,
+        kind: FailureKind,
+        ids: &[TaskId],
         curl_text: &str,
         cx: &mut Context<Self>,
     ) {
         if self.quitting() {
             return;
         }
-        if let Err(error) = self.service.apply_curl_to_batch_failed(id, curl_text) {
+        if let Err(error) = self
+            .service
+            .apply_curl_to_selected_failures(id, kind, ids, curl_text)
+        {
             self.add_notice(tr_format!(
                 "粘贴 cURL 并重试失败：{}",
                 "貼上 cURL 並重試失敗：{}",
@@ -477,20 +483,25 @@ impl Tasks {
         &mut self,
         id: BatchId,
         kind: FailureKind,
+        ids: Vec<TaskId>,
         cx: &mut Context<Self>,
     ) {
-        let handle = self.service.discard_batch_failed_group(id, kind);
+        if self.quitting() {
+            return;
+        }
+        let handle = self.service.discard_selected_failures(id, kind, ids);
         cx.spawn(async move |this, cx| {
-            let result = handle.await;
+            let error = match handle.await {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => crate::i18n::error(&error),
+                Err(join) => join.to_string(),
+            };
             let _gone = this.update(cx, |this, cx| {
-                if let Ok(Err(error)) = result {
-                    this.add_notice(tr_format!(
-                        "放弃失败项时出错：{}",
-                        "放棄失敗項時出錯：{}",
-                        "Could not discard failed items. {}",
-                        crate::i18n::error(&error)
-                    ));
-                }
+                this.add_notice(tr_format!(
+                    "放弃失败项时出错：{error}",
+                    "放棄失敗項時出錯：{error}",
+                    "Could not discard failed items. {error}"
+                ));
                 cx.notify();
             });
         })
@@ -1043,7 +1054,21 @@ impl Tasks {
         answer: solen_app::Answer,
         cx: &mut Context<Self>,
     ) -> bool {
-        let chosen = match self.service.choose(id, answer) {
+        self.choose_output(id, answer, None, cx)
+    }
+
+    pub fn choose_output(
+        &mut self,
+        id: TaskId,
+        answer: solen_app::Answer,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = match name {
+            Some(name) => self.service.choose_named(id, answer, name),
+            None => self.service.choose(id, answer),
+        };
+        let chosen = match result {
             Ok(_) => true,
             Err(error) => {
                 let title = self.title(id);
