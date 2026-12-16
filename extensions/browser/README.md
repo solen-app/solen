@@ -20,7 +20,7 @@ uv run --no-sync python scripts/browser_ext.py build --out target/browser-ext
 ## Native Messaging 通信与安全边界
 
 - Native Messaging 宿主名固定为 `org.solenapp.solen`，清单 `"path"` 直接指向 `solen` 主程序二进制（不附带任何命令行参数）。
-- Solen 启动时自动为本机已安装的 Chrome / Edge / Firefox 注册用户级 Native Messaging 清单，并在「设置 → 浏览器扩展」展示注册状态与扩展最近一次连接时刻。
+- 在「设置 → 浏览器扩展」查看注册状态与最近连接时间。Windows 便携版需要在此手动注册浏览器，注册后该浏览器将连接到便携版。其他版本在启动时为已安装的 Chrome / Edge / Firefox 自动注册。
 - 自动接管需要扩展 0.7.1 或更高版本。只有下载项能唯一对应到全程为 GET 的 HTTP(S) 请求，且 Solen 已确认建单，扩展才会取消浏览器下载。表单 POST、请求来源不明或按住 Option（Windows / Linux 为 Alt）时，下载由浏览器完成。
 - 私密/无痕窗口传递的 `Cookie` / `Authorization` 等敏感请求头仅在 Solen 内存用于当次传输与预览探测，严禁写入 `tasks.sqlite`（含 `batch` / `batch_item` / `task` 表及 WAL/SHM）、日志或事件；无痕窗口中关闭视频悬浮按钮仅留内存会话，绝不写入 `storage.local`。
 - 右键「用 Solen 下载全部链接」（优先采集当前选区，否则采集整页有效 `http(s)` / `magnet:` 链接）按同站点/目标源严格隔离匹配 `Cookie`，绝不向跨站外链混发主页面 `Cookie`；2 条及以上进入 Solen 批量预览（默认标题为来源网页标题）。

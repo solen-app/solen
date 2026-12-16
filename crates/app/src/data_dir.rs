@@ -3,8 +3,8 @@
 //! - macOS / Linux：沿用系统应用数据目录（`dirs::data_dir()/solen`）；目标尚未建库而同级旧目录 `hs-dlx`
 //!   已有 `tasks.sqlite` 时，首次启动将其整体迁入 `solen`。
 //! - Windows：遵循「数据跟着安装目录走」：
-//!   1. 程序所在目录下存在 `data` 目录时（安装程序会创建，免安装版自建即可），全部应用数据写入其中；
-//!   2. 否则回退到当前用户的本地应用数据目录（`%LOCALAPPDATA%\solen`）；
+//!   1. 程序旁的 data 须为空、由 Solen 初始化或包含可识别的 Solen 任务库，否则停止启动；
+//!   2. 程序旁没有 data 时使用当前用户的本地应用数据目录（`%LOCALAPPDATA%\solen`）；
 //!   3. 目标目录尚未建立任务库、且旧版 Roaming 目录（`%APPDATA%\solen` 或 `%APPDATA%\hs-dlx`）里有
 //!      `tasks.sqlite` 时，首次启动将其整体迁入目标目录（同盘原子改名，跨盘复制并核对后再清理；
 //!      迁不成时回滚并继续使用原目录，同时返回提示给界面报出）。
@@ -32,16 +32,16 @@ impl DataDir {
     /// - `roaming_data_dir`：系统应用数据目录（macOS 为 `~/Library/Application Support`，Linux 为 XDG 数据目录，
     ///   Windows 为 `%APPDATA%`，供迁移 0.5.x 旧数据）。
     ///
-    /// 找不到可用目录时返回 `None`。
+    /// 无法确认程序旁数据目录的归属时返回 InvalidData，不在其他位置新建任务库。
     pub fn resolve(
         exe_dir: Option<&Path>,
         local_data_dir: Option<&Path>,
         roaming_data_dir: Option<&Path>,
-    ) -> Option<DataDir> {
+    ) -> io::Result<DataDir> {
         if cfg!(target_os = "windows") {
             resolve_windows(exe_dir, local_data_dir, roaming_data_dir)
         } else {
-            resolve_unix(roaming_data_dir)
+            resolve_unix(roaming_data_dir).ok_or(io::ErrorKind::NotFound.into())
         }
     }
 
@@ -65,9 +65,13 @@ impl DataDir {
         self.root.join("control.json")
     }
 
-    /// 应用更新下载目录（`<root>/update`）。
+    /// 程序旁的旧库可能与其他程序共用 data，更新目录及其失败记录使用 Solen 专用名称。
     pub fn update(&self) -> PathBuf {
-        self.root.join("update")
+        self.root.join(if self.portable {
+            ".solen-update"
+        } else {
+            "update"
+        })
     }
 
     /// 崩溃日志目录（`<root>/crashes`）。
@@ -184,7 +188,7 @@ fn resolve_windows(
     exe_dir: Option<&Path>,
     local_data_dir: Option<&Path>,
     roaming_data_dir: Option<&Path>,
-) -> Option<DataDir> {
+) -> io::Result<DataDir> {
     resolve_windows_with(exe_dir, local_data_dir, roaming_data_dir, MoveMode::Auto)
 }
 
@@ -201,23 +205,70 @@ fn resolve_windows_with(
     local_data_dir: Option<&Path>,
     roaming_data_dir: Option<&Path>,
     mode: MoveMode,
-) -> Option<DataDir> {
-    let (target, portable) = match exe_dir
-        .map(|dir| dir.join("data"))
-        .filter(|dir| dir.is_dir())
+) -> io::Result<DataDir> {
+    let data = exe_dir.map(|dir| dir.join("data"));
+    let (target, portable) = if let Some(dir) = data
+        && dir.try_exists()?
     {
-        Some(dir) => (dir, true),
-        None => (local_data_dir?.join("solen"), false),
+        prepare_windows_data(&dir)?;
+        (dir, true)
+    } else {
+        (
+            local_data_dir.ok_or(io::ErrorKind::NotFound)?.join("solen"),
+            false,
+        )
     };
     let legacy_candidates = roaming_data_dir
         .map(|roaming| vec![roaming.join("solen"), roaming.join("hs-dlx")])
         .unwrap_or_default();
-    Some(resolve_with_legacy(
+    Ok(resolve_with_legacy(
         target,
         portable,
         &legacy_candidates,
         mode,
     ))
+}
+
+/// 归属标记只在空目录中排他创建，不随 ZIP 或安装程序分发，以免覆盖解压时认领其他程序的数据。
+fn prepare_windows_data(dir: &Path) -> io::Result<()> {
+    let marker = dir.join(".solen-data");
+    if fs::read_dir(dir)?.next().transpose()?.is_none() {
+        match File::create_new(&marker) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let unrecognized = || io::Error::new(io::ErrorKind::InvalidData, dir.display().to_string());
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => return Ok(()),
+        Ok(_) => return Err(unrecognized()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // 已发布的 Windows 安装版与便携版从第 13 版数据库开始使用 data。
+    // 旧库仍在原处打开，不为已有数据目录补写授权卸载清理的标记。
+    // SQLite 的 NOFOLLOW 检查整条路径，Scoop 的持久数据目录本身可以是目录联接。
+    let store = fs::canonicalize(dir)?.join("tasks.sqlite");
+    if !store.try_exists()? {
+        return Err(unrecognized());
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = rusqlite::Connection::open_with_flags(store, flags).map_err(io::Error::other)?;
+    let known: bool = conn
+        .query_row(
+            "SELECT count(*) = 4 FROM sqlite_master WHERE type = 'table'
+             AND name IN ('task', 'settings', 'site_plugin', 'plugin_repo')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    if !known {
+        return Err(unrecognized());
+    }
+    Ok(())
 }
 
 /// 目标目录下的跨进程迁移协调锁文件名（串行化并发启动的多个 0.6.0 实例的首次迁移检查；永不主动删除以免破坏已打开 inode 的锁互斥）。
@@ -665,6 +716,38 @@ mod tests {
     }
 
     #[test]
+    fn windows_rejects_foreign_data_and_preserves_unrelated_updates_next_to_legacy_stores() {
+        let root = temp_dir("shared");
+        let data = root.join("data");
+        let backup = data.join("update/backup.zip");
+        let failure = data.join("update.failed");
+        fs::create_dir_all(data.join("update")).unwrap();
+        fs::write(&backup, b"other archive").unwrap();
+        fs::write(&failure, b"other failure").unwrap();
+        let resolve = || resolve_windows(Some(&root), Some(&root.join("local")), None);
+        assert_eq!(resolve().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let db = data.join("tasks.sqlite");
+        let foreign = rusqlite::Connection::open(&db).unwrap();
+        foreign
+            .execute("CREATE TABLE task(id INTEGER)", [])
+            .unwrap();
+        drop(foreign);
+        let before = fs::read(&db).unwrap();
+        assert_eq!(resolve().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&db).unwrap(), before);
+        fs::remove_file(&db).unwrap();
+        drop(crate::Store::open(&db).unwrap());
+        let dir = resolve().unwrap();
+        assert_eq!(dir.store(), db);
+        assert!(!data.join(".solen-data").exists());
+        assert_eq!(crate::take_update_failure(&dir.update()), None);
+        crate::sweep_update(&dir.update()).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"other archive");
+        assert_eq!(fs::read(failure).unwrap(), b"other failure");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn windows_falls_back_to_local_appdata_without_portable_dir() {
         let root = temp_dir("local-fallback");
         let exe_dir = root.join("app");
@@ -751,7 +834,9 @@ mod tests {
         let portable = exe_dir.join("data");
         let roaming = root.join("roaming");
         let legacy = roaming.join("hs-dlx");
-        fs::create_dir_all(portable.join("plugins")).unwrap();
+        fs::create_dir_all(&portable).unwrap();
+        prepare_windows_data(&portable).unwrap();
+        fs::create_dir(portable.join("plugins")).unwrap();
         fs::create_dir_all(legacy.join("plugins")).unwrap();
         fs::write(legacy.join("tasks.sqlite"), b"keep-me").unwrap();
         fs::write(legacy.join("plugins/a.txt"), b"old").unwrap();
@@ -779,14 +864,17 @@ mod tests {
         let legacy = roaming.join("hs-dlx");
         fs::create_dir_all(&portable).unwrap();
         fs::create_dir_all(&legacy).unwrap();
-        fs::write(portable.join("tasks.sqlite"), b"new-db").unwrap();
+        let db = portable.join("tasks.sqlite");
+        drop(crate::Store::open(&db).unwrap());
+        let original = fs::read(&db).unwrap();
         fs::write(legacy.join("tasks.sqlite"), b"old-db").unwrap();
 
         let resolved =
             resolve_windows(Some(&exe_dir), Some(&root.join("local")), Some(&roaming)).unwrap();
         assert_eq!(resolved.root, portable);
         assert!(resolved.notice.is_none());
-        assert_eq!(fs::read(portable.join("tasks.sqlite")).unwrap(), b"new-db");
+        assert_eq!(fs::read(db).unwrap(), original);
+        assert!(!portable.join(".solen-data").exists());
         assert_eq!(fs::read(legacy.join("tasks.sqlite")).unwrap(), b"old-db");
 
         fs::remove_dir_all(&root).unwrap();
@@ -862,6 +950,7 @@ mod tests {
         fs::create_dir_all(&portable).unwrap();
         fs::create_dir_all(legacy.join("plugins")).unwrap();
         fs::write(legacy.join("tasks.sqlite"), b"keep").unwrap();
+        prepare_windows_data(&portable).unwrap();
         std::os::unix::fs::symlink(root.join("missing-target"), portable.join("plugins")).unwrap();
 
         let resolved =
