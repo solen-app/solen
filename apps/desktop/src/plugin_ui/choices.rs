@@ -13,14 +13,28 @@ use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward};
 use crate::{i18n, theme};
 
 impl FlowViewInputs {
+    fn cached_avatar(&self, item: &UiListItem) -> Option<&super::Avatar> {
+        item.avatar_jpeg.as_ref().map(|data| {
+            self.avatars
+                .get(data)
+                .expect("视图中的头像已在同步输入状态时解码")
+        })
+    }
+
+    pub fn avatar_error(&self, item: &UiListItem) -> Option<Div> {
+        self.cached_avatar(item)?.as_ref().err().map(|_| {
+            div()
+                .text_size(px(12.))
+                .text_color(theme::warn())
+                .truncate()
+                .child(tr!("头像损坏", "頭像損壞", "Damaged avatar"))
+        })
+    }
+
     /// 头像仅在当前会话视图内复用，视图销毁时从窗口图集清除。
     pub fn avatar(&self, item: &UiListItem, size: f32) -> Div {
         let base = div().size(px(size)).flex_none().rounded_full();
-        if let Some(data) = &item.avatar_jpeg {
-            let image = self
-                .avatars
-                .get(data)
-                .expect("视图中的头像已在同步输入状态时解码");
+        if let Some(Ok(image)) = self.cached_avatar(item) {
             return base.child(
                 img(image.clone())
                     .size_full()
@@ -173,6 +187,7 @@ impl<V: 'static> Choices<'_, V> {
                                 .truncate()
                                 .child(title),
                         )
+                        .children(self.inputs.and_then(|inputs| inputs.avatar_error(item)))
                         .when_some(detail, |col, det| {
                             col.child(
                                 div()

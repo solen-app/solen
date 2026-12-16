@@ -30,6 +30,8 @@ pub enum FlowKind {
     Browse,
 }
 
+type Avatar = Result<std::sync::Arc<gpui_kit::RenderImage>, solen_app::plugin::ui::AvatarError>;
+
 /// 单个活跃视图版本（`(flow_id, rev)`）在桌面端的本地输入状态。
 ///
 /// 当 `flow_id` 或 `rev` 切换、会话取消或视图卸载时，所有敏感输入框（`otp` / `password`）立即清空。
@@ -40,7 +42,7 @@ pub struct FlowViewInputs {
     input_subs: Vec<Subscription>,
     values: BTreeMap<String, serde_json::Value>,
     qr_cache: Option<(String, Result<QrMatrix, &'static str>)>,
-    avatars: HashMap<String, std::sync::Arc<gpui_kit::RenderImage>>,
+    avatars: HashMap<String, Avatar>,
 }
 
 /// 回车只能提交当前输入框参与的主操作。次要操作需要用户明确点击。
@@ -102,17 +104,13 @@ impl FlowViewInputs {
                             {
                                 return image;
                             }
-                            // 视图通过协议校验时，已用同一解码器完整验证了图片。
-                            let mut pixels = item
-                                .avatar_rgba()
-                                .expect("已校验的 JPEG 应能重复解码")
-                                .expect("存在头像数据");
+                            let mut pixels = item.avatar_rgba()?.expect("存在头像数据");
                             for pixel in pixels.pixels_mut() {
                                 pixel.0.swap(0, 2);
                             }
-                            std::sync::Arc::new(gpui_kit::RenderImage::new([image::Frame::new(
-                                pixels,
-                            )]))
+                            Ok(std::sync::Arc::new(gpui_kit::RenderImage::new([
+                                image::Frame::new(pixels),
+                            ])))
                         });
                     }
                 }
@@ -313,7 +311,8 @@ impl FlowViewInputs {
                 input.update(cx, |st, cx| st.set_value("", window, cx));
             }
         }
-        for (_, image) in self.avatars.drain() {
+        for (_, avatar) in self.avatars.drain() {
+            let Ok(image) = avatar else { continue };
             window
                 .drop_image(image)
                 .expect("从当前窗口的图集中移除已释放的头像");

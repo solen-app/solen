@@ -253,6 +253,7 @@ impl ActiveDetailFlow {
                                 })
                                 .child(title),
                         )
+                        .children(inputs.avatar_error(item))
                         .when_some(detail, |d, text| {
                             d.child(
                                 div()

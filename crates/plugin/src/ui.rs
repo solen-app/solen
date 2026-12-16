@@ -309,22 +309,35 @@ fn string_if_present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<S
     String::deserialize(de).map(Some)
 }
 
+/// 协议错误拒绝整个视图。尺寸受限的 JPEG 内容损坏仅影响该条目的头像。
+#[derive(Debug, thiserror::Error)]
+pub enum AvatarError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("无法解码头像：{0}")]
+    Damaged(#[source] image::error::DecodingError),
+}
+
 impl UiListItem {
     /// 只在内存中解码，像素尺寸限制在解码器分配图像缓冲区前生效。
-    pub fn avatar_rgba(&self) -> Result<Option<image::RgbaImage>, String> {
+    pub fn avatar_rgba(&self) -> Result<Option<image::RgbaImage>, AvatarError> {
+        use AvatarError::Invalid;
         let Some(data) = &self.avatar_jpeg else {
             return Ok(None);
         };
         if data.len() > MAX_AVATAR_BYTES.div_ceil(3) * 4 {
-            return Err("avatar_jpeg 编码过长".to_owned());
+            return Err(Invalid("avatar_jpeg 编码过长".to_owned()));
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
-            .map_err(|_| "avatar_jpeg 须为标准 Base64".to_owned())?;
+            .map_err(|_| Invalid("avatar_jpeg 须为标准 Base64".to_owned()))?;
         if bytes.len() > MAX_AVATAR_BYTES {
-            return Err(format!(
+            return Err(Invalid(format!(
                 "avatar_jpeg 解码后不能超过 {MAX_AVATAR_BYTES} 字节"
-            ));
+            )));
+        }
+        if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            return Err(Invalid("avatar_jpeg 缺少 JPEG 文件头".to_owned()));
         }
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_AVATAR_EDGE);
@@ -332,8 +345,11 @@ impl UiListItem {
         let mut reader =
             image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
         reader.limits(limits);
-        let image = reader.decode().map_err(|err| {
-            format!("avatar_jpeg 须为宽高各不超过 {MAX_AVATAR_EDGE} 像素的 JPEG：{err}")
+        let image = reader.decode().map_err(|err| match err {
+            image::ImageError::Decoding(source) => AvatarError::Damaged(source),
+            err => Invalid(format!(
+                "avatar_jpeg 须为宽高各不超过 {MAX_AVATAR_EDGE} 像素的 JPEG：{err}"
+            )),
         })?;
         Ok(Some(image.into_rgba8()))
     }
@@ -476,7 +492,9 @@ fn validate_items<'a>(
             if !allow_avatar {
                 return Err("avatar_jpeg 仅限界面协议第 2 版的 browse 视图使用".to_owned());
             }
-            item.avatar_rgba()?;
+            if let Err(AvatarError::Invalid(message)) = item.avatar_rgba() {
+                return Err(message);
+            }
         }
     }
     Ok(item_ids)
@@ -1384,6 +1402,24 @@ mod tests {
                 "actions":[{"id":"open", "label":"打开", "send":["items"]}]
             }})
         };
+        let mut damaged = vec![0; MAX_AVATAR_BYTES];
+        damaged[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+        damaged[MAX_AVATAR_BYTES - 2..].copy_from_slice(&[0xff, 0xd9]);
+        let broken = view(json!(STANDARD.encode(damaged)));
+        let BrowseStep::View(page) =
+            parse_browse_step_for_ui(broken.to_string().len(), broken, 0, UI_PROTOCOL_V2).unwrap()
+        else {
+            panic!("应保留列表")
+        };
+        let UiBlock::List { items, .. } = &page.blocks[0] else {
+            panic!("应保留列表条目")
+        };
+        assert!(matches!(
+            items[0].avatar_rgba(),
+            Err(AvatarError::Damaged(_))
+        ));
+        assert!(page.prepare_submission("open", &BTreeMap::new()).is_ok());
+
         let valid = view(json!(jpeg(256, 256)));
         let len = valid.to_string().len();
         assert!(parse_browse_step_for_ui(len, valid.clone(), 0, UI_PROTOCOL_V2).is_ok());
