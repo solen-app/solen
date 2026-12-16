@@ -530,11 +530,17 @@ fn quality_limit_and_audio_only_work_over_ws() {
                 .await,
             Err("invalid-input".to_owned())
         );
-        // 省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        // 非法名称不消耗确认，省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        assert_eq!(
+            client.call("tasks.choose", json!({
+                "id": id, "answer": { "kind": "hls", "name": "../audio" }
+            })).await,
+            Err("invalid-input".to_owned())
+        );
         client
             .call(
                 "tasks.choose",
-                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true } }),
+                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true, "name": "采访.M4A" } }),
             )
             .await
             .unwrap();
@@ -548,7 +554,7 @@ fn quality_limit_and_audio_only_work_over_ws() {
         let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
         assert_eq!(got["task"]["audioOnly"], true);
         let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
-        assert_eq!(output.extension().and_then(|e| e.to_str()), Some("m4a"));
+        assert_eq!(output.file_name().and_then(|e| e.to_str()), Some("采访.m4a"));
         assert!(output.is_file());
     });
 }

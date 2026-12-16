@@ -1417,6 +1417,15 @@ impl Store {
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
+        Self::open_with_confirmation(path, false)
+    }
+
+    /// 与 [`Store::open`] 相同，首次建库时默认开启开始前确认。已保存的设置保持不变。
+    pub fn open_for_desktop(path: &Path) -> Result<Store, Error> {
+        Self::open_with_confirmation(path, true)
+    }
+
+    fn open_with_confirmation(path: &Path, confirm: bool) -> Result<Store, Error> {
         let parent_dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         if let Some(dir) = parent_dir {
             std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
@@ -1449,7 +1458,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             _lock: Some(lock),
         };
-        store.migrate()?;
+        store.migrate(confirm)?;
         Ok(store)
     }
 
@@ -1467,7 +1476,7 @@ impl Store {
             path: None,
             _lock: None,
         };
-        store.migrate()?;
+        store.migrate(false)?;
         Ok(store)
     }
 
@@ -1475,7 +1484,7 @@ impl Store {
         Ok(self.conn.transaction()?)
     }
 
-    fn migrate(&mut self) -> Result<(), Error> {
+    fn migrate(&mut self, confirm: bool) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let version = usize::try_from(version)
@@ -1488,6 +1497,9 @@ impl Store {
         }
         for migration in &MIGRATIONS[version..] {
             migration(&tx)?;
+        }
+        if version == 0 && confirm {
+            set_confirm_before_start(&tx, true)?;
         }
         tx.pragma_update(None, "user_version", schema_version(MIGRATIONS.len()))?;
         tx.commit()?;
@@ -5780,6 +5792,27 @@ mod tests {
         }
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn desktop_confirmation_is_initialized_only_once() {
+        let dir = scratch("desktop-confirm");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut store = Store::open_for_desktop(&path).unwrap();
+            let tx = store.transaction().unwrap();
+            assert!(settings(&tx).unwrap().confirm_before_start);
+            set_confirm_before_start(&tx, false).unwrap();
+            tx.commit().unwrap();
+        }
+        let library = dir.join("library.sqlite");
+        drop(Store::open(&library).unwrap());
+        for existing in [path, library] {
+            let mut store = Store::open_for_desktop(&existing).unwrap();
+            let tx = store.transaction().unwrap();
+            assert!(!settings(&tx).unwrap().confirm_before_start);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

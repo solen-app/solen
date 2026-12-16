@@ -98,10 +98,10 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder? }` |
-| `web-quality` | `{ kind: "web", choice, folder? }`：`choices` 的下标 |
-| `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder? }` |
-| `confirm`（有 `file`） | `{ kind: "file", folder? }` |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder?, name? }` |
+| `web-quality` | `{ kind: "web", choice, folder?, name? }`：`choices` 的下标 |
+| `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
+| `confirm`（有 `file`） | `{ kind: "file", folder?, name? }` |
 | `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
 | `browsing` | `{ kind: "found" }` |
 | `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
@@ -112,7 +112,11 @@ solen --control-port 0    # 0 为由系统分配端口
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 
-`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。`folder` 不写时为添加任务时的保存目录。
+`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。
+
+文件、播放列表、网页和种子任务可在确认时用 `folder` 指定本次保存的绝对目录，省略时沿用添加任务时的目录与分目录设置。`name` 是文件主名或多文件种子的根目录名，最长 200 字节，不能包含路径。输出扩展名由来源和所选格式决定，也可在名称中带上相同的后缀。重名仍按设置处理。例如 `{"kind":"file","name":"讲义","folder":"/tmp/course"}` 会将 PDF 保存为 `/tmp/course/讲义.pdf`。
+
+桌面应用首次建库默认开启开始前确认，已有设置保持不变。需要自动开始的客户端可通过 `settings.set` 显式设置 `{"confirmBeforeStart":false}`。单档播放列表有多个独立音轨时也会停在 `quality`。
 
 ## 通知
 

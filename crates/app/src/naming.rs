@@ -404,6 +404,19 @@ pub fn cloud_root_for(
     root_for(folder, name, single_file, fallback, taken, true)
 }
 
+pub(crate) fn root_name(name: &str, single_file: bool, fallback: &str) -> String {
+    let cleaned = if single_file {
+        clean_file_name(name)
+    } else {
+        clean_title(name)
+    };
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
 /// [`torrent_root_for`] 与 [`cloud_root_for`]：`with_work_dir` 时 `<根名>.hsdl` 也算占用。
 fn root_for(
     folder: &Path,
@@ -413,16 +426,7 @@ fn root_for(
     taken: &HashSet<String>,
     with_work_dir: bool,
 ) -> Result<(String, PathBuf), Error> {
-    let cleaned = if single_file {
-        clean_file_name(name)
-    } else {
-        clean_title(name)
-    };
-    let cleaned = if cleaned.is_empty() {
-        fallback.to_owned()
-    } else {
-        cleaned
-    };
+    let cleaned = root_name(name, single_file, fallback);
     let (stem, extension) = if single_file {
         split_extension(&cleaned)
     } else {

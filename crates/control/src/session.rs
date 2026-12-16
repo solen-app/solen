@@ -331,9 +331,21 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             Done::Snapshot(json!({ "task": wire::snapshot(task, lang) }), before)
         }
         Call::Paste(call::Paste { text, folder }) => paste(context, &text, folder)?,
-        Call::Choose(call::Choose { id, answer }) => {
+        Call::Choose(call::Choose { id, mut answer }) => {
             let id = TaskId(id);
-            handle.choose(id, chosen(handle, id, answer)?)?;
+            let name = match &mut answer {
+                call::Answer::Hls { name, .. }
+                | call::Answer::Web { name, .. }
+                | call::Answer::Files { name, .. }
+                | call::Answer::File { name, .. } => name.take(),
+                _ => None,
+            };
+            let answer = chosen(handle, id, answer)?;
+            if let Some(name) = name {
+                handle.choose_named(id, answer, name)?;
+            } else {
+                handle.choose(id, answer)?;
+            }
             Done::Now(json!({}))
         }
         Call::Act(call::Act { id, action }) => act(handle, TaskId(id), action)?,
@@ -968,6 +980,7 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             output,
             audio_only,
             folder,
+            ..
         } => Answer::Hls {
             preference: tracks(handle, id, variant, audio)?,
             output: output.into(),
@@ -981,40 +994,28 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                 }),
             )?,
         },
-        call::Answer::Web { choice, folder } => {
+        call::Answer::Web { choice, folder, .. } => {
             let cat = match handle.stage(id)? {
                 Some(Stage::Asking(Offer::WebQuality(resolved))) => {
-                    match resolved.choices.get(choice) {
-                        Some(c) if c.is_generic_asset() => Some(
-                            handle
-                                .settings()?
-                                .categories
-                                .classify_file(&format!("asset.{}", c.ext)),
-                        ),
-                        Some(c) if c.video.is_none() => Some(solen_app::Category::Audio),
-                        _ => Some(solen_app::Category::Video),
-                    }
+                    let settings = handle.settings()?;
+                    resolved
+                        .choices
+                        .get(choice)
+                        .map(|option| settings.categories.classify_web(option))
                 }
-                _ => Some(solen_app::Category::Video),
+                _ => None,
             };
             Answer::Web {
                 choice,
                 folder: place(folder, cat)?,
             }
         }
-        call::Answer::Files { wanted, folder } => Answer::Files {
+        call::Answer::Files { wanted, folder, .. } => Answer::Files {
             wanted,
             folder: place(folder, Some(solen_app::Category::Torrent))?,
         },
-        call::Answer::File { folder } => {
-            let name = match handle.stage(id)? {
-                Some(Stage::Asking(Offer::Confirm(Recognized::File(file)))) => file.file_name,
-                _ => None,
-            };
-            let name = match name {
-                Some(name) => name,
-                None => handle.task(id)?.spec.title,
-            };
+        call::Answer::File { folder, .. } => {
+            let name = handle.task(id)?.spec.title;
             let cat = Some(handle.settings()?.categories.classify_file(&name));
             Answer::File {
                 folder: place(folder, cat)?,

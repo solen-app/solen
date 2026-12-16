@@ -29,6 +29,7 @@ mod cloud;
 pub(crate) mod hooks;
 mod in_page;
 mod login;
+mod output;
 mod pages;
 mod plugin_accounts;
 mod plugins;
@@ -44,6 +45,7 @@ mod web_tests;
 
 pub use batches::SubmitOutcome;
 pub use cloud::{CloudPhase, CloudProgress};
+pub use output::OutputPreview;
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
     Answer, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step, StreamOption,
@@ -1210,7 +1212,14 @@ impl Handle {
     /// [`Error::Running`]）。
     pub fn choose(&self, id: TaskId, answer: Answer) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.choose(id, answer)
+        self.shared.choose(id, answer, None)
+    }
+
+    /// 同 [`Handle::choose`]，同时指定本次输出名称。仅用于文件、音视频或种子选项。
+    /// `name` 为主名，可带原扩展名。名称无效时返回 [`Error::InvalidInput`]，仍可重新选择。
+    pub fn choose_named(&self, id: TaskId, answer: Answer, name: String) -> Result<Task, Error> {
+        let _entered = self.runtime().enter();
+        self.shared.choose(id, answer, Some(&name))
     }
 
     /// 把还没定下的磁力任务 `id` 交给网盘 `provider` 云离线（整包离线，不分文件），存到建任务时给的保存目录：在取
@@ -1896,8 +1905,15 @@ impl Handle {
     /// 30 秒内做不完报 [`Error::TimedOut`]（之后再放弃从做到的地方接着做）。做完之前任务记为正在放弃，继续与移除都报
     /// [`Error::Discarding`]，再放弃一次同样报这个错误。返回的句柄在任何执行器上都可等待。
     pub fn discard(&self, id: TaskId) -> JoinHandle<Result<Vec<Leftover>, Error>> {
+        self.discard_in(id, &mut lock(&self.shared.store))
+    }
+
+    fn discard_in(
+        &self,
+        id: TaskId,
+        _store: &mut store::Store,
+    ) -> JoinHandle<Result<Vec<Leftover>, Error>> {
         let stopped = {
-            let _store = lock(&self.shared.store);
             if !lock(&self.shared.discarding).insert(id) {
                 return self
                     .runtime()
@@ -3336,15 +3352,7 @@ impl Shared {
         for (name, value) in &draft.headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
-        if !draft.folder.is_absolute() {
-            return Err(Error::RelativeFolder(draft.folder));
-        }
-        // 规整成与核心算任务目录时相同的写法（去掉 `.` 与重复的分隔符），取名查的与插入时比较的才是同一个路径
-        let folder = std::path::absolute(&draft.folder).map_err(|cause| Error::Io {
-            action: crate::IoAction::Normalize,
-            path: draft.folder.clone(),
-            cause,
-        })?;
+        let folder = output::normalized_folder(&draft)?;
         let info = match &draft.kind {
             DraftKind::Torrent { resume, wanted } => {
                 // 解析整个续传数据（大种子有几 MB），在阻塞线程上做
@@ -3357,27 +3365,7 @@ impl Shared {
                 Some(info)
             }
             DraftKind::Hls { .. } | DraftKind::File { .. } => None,
-            DraftKind::Web(web) => {
-                // 扩展名拼进输出与任务目录里各路的文件名
-                let exts = [Some(web.ext.as_str())]
-                    .into_iter()
-                    .chain(
-                        [&web.video, &web.audio]
-                            .into_iter()
-                            .flatten()
-                            .map(|key| key.ext.as_deref()),
-                    )
-                    .flatten();
-                for ext in exts {
-                    if ext.is_empty()
-                        || ext.len() > 16
-                        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                    {
-                        return Err(Error::InvalidInput(format!(
-                            "扩展名只能是字母与数字：{ext:?}"
-                        )));
-                    }
-                }
+            DraftKind::Web(_) => {
                 web_task::check_headers(&draft.headers)?;
                 None
             }
@@ -3397,74 +3385,7 @@ impl Shared {
                 .map(|_| EstablishOutcome::Settled);
             }
         };
-        let base = if let Some(custom) = &draft.custom_name {
-            match &draft.kind {
-                DraftKind::Hls { audio_only, .. } => {
-                    let ext = if *audio_only { ".m4a" } else { ".mp4" };
-                    let stem = strip_ascii_suffix_ignore_case(custom, ext);
-                    let stem = strip_ascii_suffix_ignore_case(stem, ".mp4");
-                    let cleaned = naming::clean_title(stem);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    cleaned
-                }
-                DraftKind::File { .. } => {
-                    let cleaned = naming::clean_file_name(custom);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    cleaned
-                }
-                DraftKind::Web(web) => {
-                    let suffix = format!(".{}", web.ext);
-                    let stem = strip_ascii_suffix_ignore_case(custom, &suffix);
-                    let cleaned = naming::clean_title(stem);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    format!("{cleaned}.{}", web.ext)
-                }
-                DraftKind::Torrent { .. } => {
-                    let single = info.as_ref().is_some_and(TorrentInfo::single_file);
-                    let cleaned = if single {
-                        naming::clean_file_name(custom)
-                    } else {
-                        naming::clean_title(custom)
-                    };
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    cleaned
-                }
-                DraftKind::Cloud { .. } => unreachable!("云离线已在上方返回"),
-            }
-        } else {
-            match (&draft.kind, &info) {
-                (DraftKind::Hls { title, .. }, _) => {
-                    naming::task_title(&draft.url, title.as_deref())
-                }
-                (DraftKind::File { name, .. }, _) => naming::file_name(&draft.url, name.as_deref()),
-                (DraftKind::Torrent { .. }, Some(info)) => info.name.clone(),
-                (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
-                (DraftKind::Cloud { .. }, _) => unreachable!("云离线的草稿上面已交给 create_cloud"),
-                (DraftKind::Web(web), _) => {
-                    format!(
-                        "{}.{}",
-                        naming::task_title(&draft.url, Some(&web.title)),
-                        web.ext
-                    )
-                }
-            }
-        };
-        let base = if draft.custom_name.is_none()
-            && let Some(rule) = batch_rule
-            && (rule.custom_name.is_some() || !rule.naming_template.trim().is_empty())
-        {
-            format_batch_base(&base, &draft, info.as_ref(), rule)
-        } else {
-            base
-        };
+        let base = output::draft_base(&draft, info.as_ref(), batch_rule)?;
         let preference = match &draft.kind {
             DraftKind::Hls { preference, .. } => Some(StoredPreference::try_from(preference)?),
             DraftKind::File { .. }
@@ -3675,17 +3596,7 @@ impl Shared {
                     let info = info.as_ref().expect("BT 的草稿上面已读出种子信息");
                     let (single, info_hash) = (info.single_file(), info.info_hash.clone());
                     let fallback = info_hash.clone();
-                    let cleaned = if single {
-                        naming::clean_file_name(&base)
-                    } else {
-                        naming::clean_title(&base)
-                    };
-                    let cleaned = if cleaned.is_empty() {
-                        fallback.clone()
-                    } else {
-                        cleaned
-                    };
-                    let orig_names = vec![cleaned.clone()];
+                    let orig_names = vec![base.clone()];
                     let (root_name, root, renamed) = if draft.overwrite {
                         return Err(Error::InvalidInput(
                             "BT 任务不支持覆盖已有文件或目录，请另存或改名".to_owned(),
@@ -3711,12 +3622,12 @@ impl Shared {
                         if ask_duplicate && occupied {
                             return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
                                 folder,
-                                name: cleaned,
+                                name: base,
                                 suggested: root_name,
                                 can_overwrite: false,
                             }));
                         }
-                        let renamed = (root_name != cleaned).then_some(cleaned);
+                        let renamed = (root_name != base).then_some(base);
                         (root_name, root, renamed)
                     };
                     let (resume, root_named, wanted) =
@@ -5406,25 +5317,28 @@ fn format_batch_base(
     }
 }
 
-pub(super) fn format_filename_with_rule(
-    name: &str,
-    url: &Url,
-    rule: &crate::BatchTaskRule,
-) -> String {
-    let mut split: Option<(&str, &str)> = None;
+fn compound_extension(name: &str) -> Option<(&str, &str)> {
     for compound in ["tar.zst", "tar.gz", "tar.xz", "tar.bz2"] {
         let dot = format!(".{compound}");
         if name.len() > dot.len()
             && name.is_char_boundary(name.len() - dot.len())
             && name[name.len() - dot.len()..].eq_ignore_ascii_case(&dot)
         {
-            split = Some((
+            return Some((
                 &name[..name.len() - dot.len()],
                 &name[name.len() - compound.len()..],
             ));
-            break;
         }
     }
+    None
+}
+
+pub(super) fn format_filename_with_rule(
+    name: &str,
+    url: &Url,
+    rule: &crate::BatchTaskRule,
+) -> String {
+    let mut split = compound_extension(name);
     if split.is_none()
         && let Some((stem, ext)) = name.rsplit_once('.')
         && !stem.is_empty()
@@ -5451,14 +5365,13 @@ pub(super) fn format_filename_with_rule(
     }
 }
 
-/// 忽略 ASCII 大小写地去掉字符串末尾的纯 ASCII 后缀，对含中文等多字节 UTF-8 字符安全。
+/// 去掉相同后缀，ASCII 字母忽略大小写。
 fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
-    let n = suffix.len();
-    if suffix.is_ascii()
-        && s.len() >= n
-        && s.as_bytes()[s.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+    let at = s.len().saturating_sub(suffix.len());
+    if s.get(at..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
     {
-        &s[..s.len() - n]
+        &s[..at]
     } else {
         s
     }
@@ -5483,5 +5396,6 @@ mod tests {
         assert_eq!(strip_ascii_suffix_ignore_case("视频.MP4", ".mp4"), "视频");
         assert_eq!(strip_ascii_suffix_ignore_case(".mp4", ".mp4"), "");
         assert_eq!(strip_ascii_suffix_ignore_case("a.MKV", ".mkv"), "a");
+        assert_eq!(strip_ascii_suffix_ignore_case("笔记.文本", ".文本"), "笔记");
     }
 }

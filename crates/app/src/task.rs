@@ -48,7 +48,7 @@ pub(crate) struct Draft {
     pub overwrite: bool,
     /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
     pub auto_number: bool,
-    /// 用户在重名询问中指定的自定义文件名/主名
+    /// 用户在确认或重名询问中指定的文件名或主名
     pub custom_name: Option<String>,
     /// 网页视频任务定稿时固化绑定的插件账号 ID
     pub plugin_account: Option<String>,

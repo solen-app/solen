@@ -1434,7 +1434,7 @@ def on_resolve(_ctx, req):
     return {{"media": {{
         "source": "GitHubRelease",
         "id": f"asset-{{name}}-{{mode}}",
-        "title": name.replace(".zip", ""),
+        "title": name,
         "formats": [{{
             "id": mode,
             "url": f"{{BASE}}/asset.zip",
@@ -1720,21 +1720,45 @@ if __name__ == "__main__":
     assert_ne!(numbered_path, &auto_conflict);
     assert_eq!(std::fs::read(numbered_path).unwrap(), zip_bytes);
 
-    // 5. 同卷覆盖（DuplicateChoice::Overwrite）崩溃安全 .tmp 原子替换落盘
-    service.set_confirm_before_start(false).unwrap();
+    // 5. 确认时给插件的普通文件改名，重名后同卷原子替换落盘
+    service.set_confirm_before_start(true).unwrap();
     service.set_on_duplicate(DuplicatePolicy::Ask).unwrap();
     let overwrite_target = out_dir.join("overwrite-me.zip");
     std::fs::write(&overwrite_target, b"OLD_VERSION_TO_BE_ATOMICALY_REPLACED").unwrap();
     let tid_ov = rt
-        .block_on(service.paste(
-            "https://ghrel.test/private/overwrite-me.zip",
-            &out_dir,
-            2040,
-        ))
+        .block_on(service.paste("https://ghrel.test/private/package.zip", &out_dir, 2040))
         .unwrap()[0]
         .as_ref()
         .unwrap()
         .id;
+    let choice = rt.block_on(async {
+        loop {
+            if let Some(Stage::Asking(Offer::WebQuality(resolved))) = service.stage(tid_ov).unwrap()
+            {
+                let option = &resolved.choices[resolved.preferred];
+                assert_eq!(
+                    service.settings().unwrap().categories.classify_web(option),
+                    solen_app::Category::Archive
+                );
+                break resolved.preferred;
+            }
+            events.recv().await.unwrap();
+        }
+    });
+    let answer = solen_app::Answer::Web {
+        choice,
+        folder: out_dir.clone(),
+    };
+    let original = service.preview_output(tid_ov, &answer, None).unwrap();
+    assert_eq!(original.path, out_dir.join("package.zip"));
+    let named = service
+        .preview_output(tid_ov, &answer, Some("overwrite-me"))
+        .unwrap();
+    assert!(named.conflict);
+    assert_eq!(named.path, out_dir.join("overwrite-me 2.zip"));
+    service
+        .choose_named(tid_ov, answer, "overwrite-me.zip".to_owned())
+        .unwrap();
     rt.block_on(async {
         loop {
             if matches!(

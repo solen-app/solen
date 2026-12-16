@@ -94,6 +94,11 @@ const MASTER: &str = "#EXTM3U\n\
     #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8?low\n\
     #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"b\"\nindex.m3u8\n";
 
+const BILINGUAL: &str = "#EXTM3U\n\
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"index.m3u8?en\"\n\
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Chinese\",LANGUAGE=\"zh\",URI=\"index.m3u8?zh\"\n\
+    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8\n";
+
 impl Server {
     async fn start(gate_open: bool) -> Server {
         let fixtures =
@@ -102,6 +107,7 @@ impl Server {
             ("index.m3u8".to_owned(), PLAYLIST.as_bytes().to_vec()),
             ("gated.m3u8".to_owned(), PLAYLIST.as_bytes().to_vec()),
             ("master.m3u8".to_owned(), MASTER.as_bytes().to_vec()),
+            ("bilingual.m3u8".to_owned(), BILINGUAL.as_bytes().to_vec()),
             (
                 "seg0.ts".to_owned(),
                 std::fs::read(fixtures.join("seg0.ts")).unwrap(),
@@ -1108,6 +1114,46 @@ fn a_preparing_task_pauses_resumes_and_discards() {
     assert_eq!(output(&done), OutputSpec::Mp4(folder.join("gated.mp4")));
 }
 
+#[test]
+fn single_resolution_still_offers_independent_audio_tracks() {
+    let dir = test_dir("bilingual");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    service
+        .set_max_height(std::num::NonZeroU32::new(720))
+        .unwrap();
+    for confirm in [false, true] {
+        service.set_confirm_before_start(confirm).unwrap();
+        let id = paste(
+            &rt,
+            &service,
+            server.base.join("bilingual.m3u8").unwrap().as_str(),
+            &dir.join("out"),
+        )
+        .id;
+        let Offer::Quality(probe) = rt.block_on(asked(&mut events, id)) else {
+            panic!("多语言音轨应等待选择");
+        };
+        let master = probe.master.as_ref().unwrap();
+        assert_eq!(master.variants.len(), 1);
+        let track = master
+            .audio
+            .iter()
+            .find(|a| a.language.as_deref() == Some("zh"))
+            .unwrap();
+        let answer = Answer::Hls {
+            preference: solen_app::track_preference(&probe, None, Some(track.index)).unwrap(),
+            output: OutputKind::Mp4,
+            audio_only: false,
+            folder: dir.join("out"),
+        };
+        let preview = service.preview_output(id, &answer, None).unwrap();
+        assert_eq!(preview.path, dir.join("out/bilingual.mp4"));
+        rt.block_on(service.discard(id)).unwrap().unwrap();
+    }
+}
+
 /// 设置里开了「开始前先停下确认」：没有要选的任务也停下，确认时可改保存目录与输出；换请求头即从头准备、再停在同一处。
 #[test]
 fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
@@ -1147,17 +1193,49 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     ));
     rt.block_on(stopped_waiting(&mut events, file));
     let elsewhere = dir.join("elsewhere");
+    let answer = Answer::File {
+        folder: elsewhere.clone(),
+    };
+    for invalid in [
+        "",
+        "../report",
+        "  ",
+        "a:b",
+        "CON",
+        ".pdf",
+        &"长".repeat(67),
+    ] {
+        assert!(matches!(
+            service.choose_named(file, answer.clone(), invalid.to_owned()),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    let preview = service.preview_output(file, &answer, None).unwrap();
+    assert_eq!(preview.stem, "report");
+    assert_eq!(preview.suffix, ".pdf");
+    assert_eq!(preview.path, elsewhere.join("report.pdf"));
+    assert!(!preview.conflict);
+    assert!(!elsewhere.exists());
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("讲义.pdf"), b"existing").unwrap();
+    let named = service
+        .preview_output(file, &answer, Some("讲义.PDF"))
+        .unwrap();
+    assert!(named.conflict);
+    assert_eq!(named.stem, "讲义");
+    assert_eq!(named.path, elsewhere.join("讲义 2.pdf"));
+    // 预览不占用路径，提交时须重新核对工作目录和同名文件。
+    std::fs::create_dir(elsewhere.join("讲义 2.pdf.hsdl")).unwrap();
     service
-        .choose(
-            file,
-            Answer::File {
-                folder: elsewhere.clone(),
-            },
-        )
+        .choose_named(file, answer, "讲义.PDF".to_owned())
         .unwrap();
     assert_eq!(rt.block_on(ended(&mut events, file, |_| {})), Status::Done);
     assert_eq!(
-        std::fs::read(elsewhere.join("report.pdf")).unwrap(),
+        std::fs::read(elsewhere.join("讲义.pdf")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read(elsewhere.join("讲义 3.pdf")).unwrap(),
         file_body()
     );
     assert_eq!(service.task(file).unwrap().spec.headers, cookie);
@@ -1175,20 +1253,25 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
         "{offer:?}"
     );
     rt.block_on(stopped_waiting(&mut events, hls));
+    let answer = Answer::Hls {
+        preference: Preference::default(),
+        output: OutputKind::Both,
+        audio_only: false,
+        folder: elsewhere.clone(),
+    };
+    let preview = service
+        .preview_output(hls, &answer, Some("课程.mp4"))
+        .unwrap();
+    assert_eq!(preview.stem, "课程");
+    assert_eq!(preview.suffix, ".mp4");
+    assert_eq!(preview.path, elsewhere.join("课程.mp4"));
+    assert_eq!(preview.secondary, Some(elsewhere.join("课程")));
     service
-        .choose(
-            hls,
-            Answer::Hls {
-                preference: Preference::default(),
-                output: OutputKind::Both,
-                audio_only: false,
-                folder: elsewhere.clone(),
-            },
-        )
+        .choose_named(hls, answer, "课程".to_owned())
         .unwrap();
     assert_eq!(rt.block_on(ended(&mut events, hls, |_| {})), Status::Done);
-    assert!(elsewhere.join("index.mp4").is_file());
-    assert!(elsewhere.join("index").join("index.m3u8").is_file());
+    assert!(preview.path.is_file());
+    assert!(preview.secondary.unwrap().join("index.m3u8").is_file());
 }
 
 /// 地址回的是网页而这个平台没有解析组件：以「回的是网页」失败，还没定下；每个订阅方都收到同样的事件。

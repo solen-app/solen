@@ -180,17 +180,21 @@ pub enum Answer {
         #[serde(default, rename = "audioOnly")]
         audio_only: bool,
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     Web {
         choice: usize,
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     Files {
         wanted: Vec<i32>,
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     File {
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     Stream {
         index: usize,
