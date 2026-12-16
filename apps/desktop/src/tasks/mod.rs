@@ -17,7 +17,7 @@ use hs_m3u8_core::{Leftover, Stage};
 use solen_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
 use solen_instance::{Handoff, Handoffs, Received};
 
-pub use self::breaks::hour_share;
+pub use self::breaks::{hour_share, this_hour};
 pub use self::operations::{Pasted, Refusal, Submitted, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
@@ -324,7 +324,7 @@ impl Tasks {
                         row.signal(level, text);
                     }
                     if progress.stage == Stage::Recording
-                        && let Some(session) = row.breaks.observe(row.progress.as_ref(), &progress)
+                        && let Some(session) = row.breaks.observe(&progress)
                     {
                         row.signal(Level::Warn, Message::NewSession(session + 1));
                     }
@@ -956,6 +956,13 @@ impl Tasks {
 
     pub fn row(&self, id: TaskId) -> Option<&Row> {
         self.rows.iter().find(|row| row.task.id == id)
+    }
+
+    pub fn show_recording_page(&mut self, id: TaskId, page: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(row) = self.row_mut(id) {
+            row.recording_page = page;
+            cx.notify();
+        }
     }
 
     fn row_mut(&mut self, id: TaskId) -> Option<&mut Row> {

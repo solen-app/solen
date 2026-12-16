@@ -12,7 +12,6 @@ use solen_app::{
 use crate::format;
 use crate::rate::Rate;
 use crate::signals::{self, Level, Signal};
-use crate::tasks::breaks::Breaks;
 
 /// 写出的一种输出。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +41,8 @@ pub struct Present {
     pub playable: bool,
     /// 在文件管理器里显示哪个：主要输出，它不在时为本地 HLS 目录；都不在时为 None
     pub shown: Option<PathBuf>,
+    /// 原位置不可用的原因或本次定位的说明。
+    pub issue: Option<String>,
 }
 
 /// 准备时走过的一步：舞台的步骤条按它写这条任务实际走的分支。
@@ -121,8 +122,10 @@ pub struct Row {
     pub discarding: bool,
     /// 正在从列表移除（做种的先停下）：操作都不可用
     pub forgetting: bool,
-    /// 直播录制这次打开应用以来断在哪里
-    pub breaks: Breaks,
+    /// 录制中的标记，续录时以已保存的记录为起点。
+    pub breaks: solen_app::RecordingRun,
+    /// 完成页展开的录制记录页码，从零开始。None 表示收起。
+    pub recording_page: Option<usize>,
     /// 开始只写出已录的那一刻的已录时长：那次运行在核心报出进度之前按它显示
     pub recorded_before_writing: Duration,
     /// 还没定下的任务准备到哪一步、停下等用户时的可选项（服务的 `Stage` 事件）；不在准备中与等用户、或等用户而可选项
@@ -186,7 +189,8 @@ impl Row {
             unconfirmed_source: None,
             discarding: false,
             forgetting: false,
-            breaks: Breaks::default(),
+            breaks: solen_app::RecordingRun::default(),
+            recording_page: None,
             recorded_before_writing: Duration::ZERO,
             preparation: None,
             trail: Vec::new(),
@@ -272,6 +276,7 @@ impl Row {
             self.recorded_before_writing = self.recorded();
             self.forget_disk();
         }
+        self.breaks = solen_app::RecordingRun::resume(self.task.recording.clone());
         self.progress = None;
         self.file_progress = None;
         self.torrent_progress = None;
@@ -643,6 +648,7 @@ pub mod sample {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
         Row::new(task, Instant::now(), 0)
     }

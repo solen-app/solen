@@ -39,6 +39,7 @@ pub use self::acts::{Act, Rank};
 use self::acts::{DISCARD, disk_access_acts, expired_acts, planned};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
+pub use self::done::recording_review;
 pub use self::files::FileLine;
 pub use self::page::{Heading, heading};
 pub use self::picks::{Pick, Picks, has_excludable_junk, has_video_files};

@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 21] = [
+const MIGRATIONS: [Migration; 22] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -52,7 +52,18 @@ const MIGRATIONS: [Migration; 21] = [
     crate::batch_store::migrate_v19,
     rebuild_with_plugin_accounts,
     add_clipboard_monitor,
+    add_recording_log,
 ];
+
+/// 第 22 版：录制记录随任务保存。未录制或没有历史记录的任务为 NULL。
+fn add_recording_log(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN recording TEXT CHECK (
+            recording IS NULL OR (kind = 'hls' AND live = 1 AND json_valid(recording) AND json_type(recording) = 'object')
+        );",
+    )?;
+    Ok(())
+}
 
 /// 第 21 版：设置新增剪贴板监听显式开关（默认关闭 0）。
 fn add_clipboard_monitor(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1516,7 +1527,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes";
+                       plugin_account, account_wait, web_saved_bytes, recording";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2873,6 +2884,23 @@ pub fn set_total(tx: &Transaction<'_>, id: TaskId, total: usize) -> Result<(), E
     Ok(())
 }
 
+pub(crate) fn set_recording(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    recording: &crate::RecordingLog,
+) -> Result<(), Error> {
+    let data =
+        serde_json::to_string(recording).expect("录制记录只含时长、分片数、会话编号和重连标志");
+    if tx.execute(
+        "UPDATE task SET recording = ?2 WHERE id = ?1",
+        params![id.0, data],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
 /// 记下完成时写出的结果；没有这个任务时报 [`Error::NotFound`]。
 pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result<(), Error> {
     let millis = result
@@ -3641,6 +3669,7 @@ struct Row {
     plugin_account: Option<String>,
     account_wait: Option<String>,
     web_saved_bytes: i64,
+    recording: Option<String>,
 }
 
 impl Row {
@@ -3711,6 +3740,7 @@ impl Row {
             plugin_account: row.get(62)?,
             account_wait: row.get(63)?,
             web_saved_bytes: row.get(64)?,
+            recording: row.get(65)?,
         })
     }
 
@@ -3981,6 +4011,16 @@ impl Row {
         if !matches!(kind, Kind::Web(_)) && web_saved_bytes != 0 {
             return Err(corrupt("网页暂存进度"));
         }
+        let recording = if let Some(text) = self.recording {
+            let log: crate::RecordingLog =
+                serde_json::from_str(&text).map_err(|_| corrupt("录制记录"))?;
+            if !log.valid() || !matches!(&kind, Kind::Hls(hls) if hls.live) {
+                return Err(corrupt("录制记录"));
+            }
+            log
+        } else {
+            crate::RecordingLog::default()
+        };
         Ok(Task {
             id,
             spec: TaskSpec {
@@ -4013,6 +4053,7 @@ impl Row {
             plugin_account: self.plugin_account,
             account_wait,
             web_saved_bytes,
+            recording,
         })
     }
 }

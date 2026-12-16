@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
-use solen_app::{Seeding, TorrentPhase};
+use gpui_kit::{Div, Entity, ParentElement as _, Styled as _, div, px};
+use solen_app::{RecordingMark, Seeding, Status, TorrentPhase};
 use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, stats, steps, stopped};
-use crate::tasks::{Disk, Row, finished_text, main_output};
-use crate::widgets::{Stat, Step};
+use crate::tasks::{Disk, Row, Tasks, finished_text, main_output};
+use crate::widgets::{self, Button, Kind, Size, Stat, Step};
 use crate::{clock, format, theme};
 
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
@@ -99,6 +100,125 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             steps::finished(row, &after),
         )
     }
+}
+
+/// 一页只创建少量行，长时间断续的录制也能逐页核对。
+pub fn recording_review(row: &Row, tasks: &Entity<Tasks>) -> Option<Div> {
+    const PER_PAGE: usize = 6;
+    let marks = row.task.recording.marks();
+    if row.task.status != Status::Done || marks.is_empty() || row.discarding {
+        return None;
+    }
+    let id = row.task.id;
+    let button = |key: &'static str, label: &'static str, page| {
+        let tasks = tasks.clone();
+        Button::new(key, label, Kind::Text)
+            .size(Size::Small)
+            .on_click(move |_, _, cx| {
+                tasks.update(cx, |tasks, cx| tasks.show_recording_page(id, page, cx));
+            })
+    };
+    let toggle = match row.recording_page {
+        Some(_) => button("recording-toggle", tr!("收起", "收合", "Collapse"), None),
+        None => button(
+            "recording-toggle",
+            tr!("查看时间点", "查看時間點", "Show times"),
+            Some(0),
+        ),
+    };
+    let count = marks.len();
+    let missing = marks
+        .iter()
+        .fold(0usize, |sum, mark| sum.saturating_add(mark.missing));
+    let summary = if missing > 0 {
+        tr_format!(
+            "录制记录 · {count} 处 · 缺少 {missing} 个分片",
+            "錄製記錄 · {count} 處 · 缺少 {missing} 個片段",
+            "Recording · Missing segments {missing}"
+        )
+    } else {
+        tr_format!(
+            "录制记录 · 重连 {count} 次",
+            "錄製記錄 · 重新連線 {count} 次",
+            "Recording · Reconnects {count}"
+        )
+    };
+    let mut review = div().flex().flex_col().gap(px(6.)).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(widgets::note(summary, missing > 0))
+            .child(toggle),
+    );
+    if let Some(page) = row.recording_page {
+        let pages = count.div_ceil(PER_PAGE);
+        let start = page * PER_PAGE;
+        let hint = tr!(
+            "时间为检测到变化时的已录时长，可在附近复查。",
+            "時間為偵測到變化時的已錄時長，可在附近複查。",
+            "Times show the recorded duration when each change was detected. Check nearby footage."
+        );
+        review = review
+            .child(widgets::note(hint, false))
+            .children(marks[start..].iter().take(PER_PAGE).map(recording_line));
+        if pages > 1 {
+            review = review.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "recording-prev",
+                            tr!("上一页", "上一頁", "Previous"),
+                            page.checked_sub(1),
+                        )
+                        .disabled(page == 0),
+                    )
+                    .child(widgets::note(format!("{} / {pages}", page + 1), false))
+                    .child(
+                        button(
+                            "recording-next",
+                            tr!("下一页", "下一頁", "Next"),
+                            Some(page + 1),
+                        )
+                        .disabled(page + 1 == pages),
+                    ),
+            );
+        }
+    }
+    Some(review)
+}
+
+fn recording_line(mark: &RecordingMark) -> Div {
+    let mut line = div().flex().items_center().gap(px(12.)).child(
+        widgets::mono(div())
+            .min_w(px(74.))
+            .text_size(px(12.))
+            .text_color(theme::ink())
+            .child(format::clock(mark.at)),
+    );
+    if mark.reconnected {
+        line = line.child(widgets::note(
+            tr!("已重连", "已重新連線", "Reconnected"),
+            false,
+        ));
+    }
+    let count = mark.missing;
+    if count > 0 {
+        line = line.child(widgets::note(
+            tr_format!(
+                "缺少 {count} 个分片",
+                "缺少 {count} 個片段",
+                "Missing segments · {count}"
+            ),
+            true,
+        ));
+    }
+    line
 }
 
 /// 做种：开始时先校验已下载的文件，之后大字为分享率。

@@ -1666,6 +1666,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
         let existing_file = Task {
             id: TaskId(8),
@@ -1707,6 +1708,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
         let existing_bt = Task {
             id: TaskId(9),
@@ -1740,6 +1742,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
 
         // 1. 同一 (extractor, video_id) 不同短链，同一 1080p 视频格式 "137" -> 命中列表已有，默认取消勾选
@@ -1978,6 +1981,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
 
         let mut item = make_item(1, 0, hls_url.as_str());
@@ -2054,6 +2058,7 @@ mod tests {
             plugin_account: Some("acc-1".to_owned()),
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
 
         let mut first = make_item(1, 0, url.as_str());

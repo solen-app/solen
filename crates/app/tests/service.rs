@@ -94,6 +94,9 @@ const MASTER: &str = "#EXTM3U\n\
     #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8?low\n\
     #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"b\"\nindex.m3u8\n";
 
+const LIVE_GAP: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n\
+    #EXTINF:1,\nseg0.ts\n#EXT-X-GAP\n#EXTINF:1,\nmissing.ts\n";
+
 const BILINGUAL: &str = "#EXTM3U\n\
     #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"index.m3u8?en\"\n\
     #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Chinese\",LANGUAGE=\"zh\",URI=\"index.m3u8?zh\"\n\
@@ -108,6 +111,7 @@ impl Server {
             ("gated.m3u8".to_owned(), PLAYLIST.as_bytes().to_vec()),
             ("master.m3u8".to_owned(), MASTER.as_bytes().to_vec()),
             ("bilingual.m3u8".to_owned(), BILINGUAL.as_bytes().to_vec()),
+            ("live-gap.m3u8".to_owned(), LIVE_GAP.as_bytes().to_vec()),
             (
                 "seg0.ts".to_owned(),
                 std::fs::read(fixtures.join("seg0.ts")).unwrap(),
@@ -534,6 +538,55 @@ fn an_ending_that_cannot_be_saved_is_saved_later() {
     let task = service.tasks().unwrap().remove(0);
     assert_eq!((task.id, task.status), (id, Status::Done));
     assert!(task.result.is_some());
+}
+
+/// 录制中断后历史和结束状态一起补写，重开应用只合并已录内容时仍保留同一条记录。
+#[test]
+fn recording_marks_survive_a_failed_commit_restart_and_write_only() {
+    let dir = test_dir("recording-history");
+    let store = dir.join("tasks.sqlite");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (id, saved) = {
+        let (service, mut events) = service(&store);
+        let url = server.base.join("live-gap.m3u8").unwrap();
+        let id = start(&rt, &service, &url, &dir.join("out")).id;
+        rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                first_segment(&mut events, id),
+            )
+            .await
+            .expect("等待直播首个分片超时");
+        });
+        let mut other = rusqlite::Connection::open(&store).unwrap();
+        let holding = other
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+            .unwrap();
+        service.pause(id);
+        let (status, unsaved) = rt.block_on(stopped(&mut events, id, |_| {}));
+        assert_eq!(status, Status::Paused);
+        assert!(unsaved.is_some());
+        drop(holding);
+        let log = service.task(id).unwrap().recording;
+        let [mark] = log.marks() else {
+            panic!("来源声明恰好一个分片缺失：{log:?}");
+        };
+        assert_eq!(mark.missing, 1);
+        assert!(!mark.reconnected);
+        service.flush().unwrap();
+        (id, log)
+    };
+    {
+        let (service, mut events) = service(&store);
+        assert_eq!(service.task(id).unwrap().recording, saved);
+        service.write_recorded(id).unwrap();
+        assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+    }
+    let (service, _events) = service(&store);
+    let task = service.task(id).unwrap();
+    assert_eq!(task.status, Status::Done);
+    assert_eq!(task.recording, saved);
 }
 
 /// 关闭服务：运行中的任务取消、停下、按暂停写进存储；之后不再开始任务。

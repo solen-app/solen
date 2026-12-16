@@ -603,6 +603,8 @@ pub struct Task {
     pub account_wait: Option<AccountWait>,
     /// 网页视频任务低频持久化的已下载字节数（暂停、失败、`account_required` 或关闭落盘时写入，退登时归零）
     pub web_saved_bytes: u64,
+    /// 直播在暂停、失败或完成时保存的录制记录。
+    pub recording: crate::RecordingLog,
 }
 
 /// 完成时写出的结果，供之后显示。

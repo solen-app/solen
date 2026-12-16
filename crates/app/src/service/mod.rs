@@ -585,6 +585,8 @@ struct Ending {
     account_wait: Option<crate::AccountWait>,
     /// 网页视频任务低频持久化的已下载暂存字节数；None 时不改存储里的
     web_saved_bytes: Option<u64>,
+    /// 直播本次停下时的全部记录，包含续录前的部分。
+    recording: Option<crate::RecordingLog>,
 }
 
 impl Ending {
@@ -600,6 +602,7 @@ impl Ending {
             finished_at: None,
             account_wait: None,
             web_saved_bytes: None,
+            recording: None,
         }
     }
 
@@ -609,6 +612,7 @@ impl Ending {
         self.total = self.total.or(earlier.total);
         self.resume = self.resume.or_else(|| earlier.resume.clone());
         self.web_saved_bytes = self.web_saved_bytes.or(earlier.web_saved_bytes);
+        self.recording = self.recording.or_else(|| earlier.recording.clone());
         self
     }
 
@@ -620,6 +624,9 @@ impl Ending {
             task.finished_at = self.finished_at;
         }
         task.result.clone_from(&self.result);
+        if let Some(log) = &self.recording {
+            task.recording.clone_from(log);
+        }
         if self.total.is_some() {
             task.total = self.total;
         }
@@ -4524,6 +4531,7 @@ impl Shared {
     fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run, occupies_slot: bool) {
         let (id, total) = (task.id, task.total);
         let live = task.spec.hls().is_some_and(|hls| hls.live);
+        let recording = crate::RecordingRun::resume(task.recording.clone());
         let control = job.control();
         let guard = self.register(id, Control::Hls(control.clone()), occupies_slot);
         let shared = self.clone();
@@ -4534,17 +4542,19 @@ impl Shared {
                 id,
                 control.clone(),
                 total,
+                recording,
                 done.clone(),
             ));
             let result = job.wait().await;
             done.cancel();
-            let forwarded = forwarding
+            let mut forwarded = forwarding
                 .await
                 .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
             shared.speed.clear_live_rate(id);
             // 转发按节流取样，下得快时可能没见过下载阶段；按最后的进度再定一次点播的总片数。停在下载或写出阶段的，
             // 请求不开录制的必是点播，开了录制的要没见过录制阶段才是
             let last = control.progress().borrow().clone();
+            forwarded.recording.observe(&last);
             let vod = match &result {
                 Ok(output) => output.live.is_none(),
                 // 只写出已录的必是直播
@@ -4573,6 +4583,7 @@ impl Shared {
             let ending = Ending {
                 result,
                 total,
+                recording: forwarded.recording.finish(),
                 ..Ending::of(status)
             };
             shared.conclude(id, ending, leftovers, guard);
@@ -5024,6 +5035,7 @@ struct Forwarded {
     total: Option<usize>,
     /// 见过录制阶段
     recorded: bool,
+    recording: crate::RecordingRun,
 }
 
 /// 转发 HLS 任务 `id` 的进度，同时记下点播的总片数，直到 `done` 取消或进度不再更新；`total` 为开始时知道的总片数。
@@ -5032,10 +5044,12 @@ async fn forward_hls(
     id: TaskId,
     control: JobControl,
     total: Option<usize>,
+    recording: crate::RecordingRun,
     done: CancellationToken,
 ) -> Forwarded {
     let mut seen = Forwarded {
         total,
+        recording,
         recorded: false,
     };
     let mut last_received = 0u64;
@@ -5043,6 +5057,7 @@ async fn forward_hls(
     throttled(control.progress(), done, |snapshot: Progress| {
         let delta = snapshot.received.saturating_sub(last_received);
         last_received = snapshot.received;
+        seen.recording.observe(&snapshot);
         if snapshot.stage == JobStage::Recording {
             seen.recorded = true;
             in_recording = true;
@@ -5190,6 +5205,9 @@ fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {
     store::set_status_with_wait(tx, id, &ending.status, ending.account_wait.as_ref())?;
     store::add_run(tx, id, ending.ran, ending.finished_at)?;
+    if let Some(recording) = &ending.recording {
+        store::set_recording(tx, id, recording)?;
+    }
     if let Some(result) = &ending.result {
         store::set_result(tx, id, result)?;
     }
