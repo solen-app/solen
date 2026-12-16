@@ -299,13 +299,13 @@ pub struct UiListItem {
     /// 内嵌 JPEG 的标准 Base64 文本，不接受路径、URL 或显式 null。
     #[serde(
         default,
-        deserialize_with = "avatar_string",
+        deserialize_with = "string_if_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub avatar_jpeg: Option<String>,
 }
 
-fn avatar_string<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+fn string_if_present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
     String::deserialize(de).map(Some)
 }
 
@@ -367,7 +367,11 @@ pub enum UiBlock {
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
         items: Vec<UiListItem>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "string_if_present",
+            skip_serializing_if = "Option::is_none"
+        )]
         value: Option<String>,
         action: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1315,10 +1319,11 @@ mod tests {
         empty["tools"] = json!([tool]);
         assert!(check(view(json!([empty]), json!([]))).is_ok());
 
-        let valid = view(
+        let mut valid = view(
             json!([nav("one"), nav("two"), nav("three"), multi]),
             json!([import]),
         );
+        valid["view"]["blocks"][0]["value"] = json!("a");
         assert!(check(valid.clone()).is_ok());
         for data in [
             view(json!([nav("one")]), json!([])),
@@ -1332,6 +1337,8 @@ mod tests {
             ("/view/actions/0/id", json!("open_two")),
             ("/view/actions/0/send", json!(["one"])),
             ("/view/blocks/0/action", json!("open_two")),
+            ("/view/blocks/0/value", json!(null)),
+            ("/view/blocks/0/value", json!("absent")),
             ("/view/blocks/3/value", json!(["a", "a"])),
             ("/view/blocks/3/value", json!(["absent"])),
             ("/view/blocks/3/items", json!([])),
