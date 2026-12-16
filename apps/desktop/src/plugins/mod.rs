@@ -5,6 +5,7 @@ mod confirm;
 mod detail;
 mod external;
 mod list;
+mod navigation;
 mod readme;
 mod repos;
 pub(crate) mod text;
@@ -52,6 +53,7 @@ pub(super) struct ActiveDetailFlow {
     pub fallback_title: String,
     pub snapshot: PluginFlowSnapshot,
     pub inputs: Option<FlowViewInputs>,
+    navigation: navigation::Navigation,
     _watcher: Task<()>,
     _qr_ticker: Task<()>,
 }
@@ -350,6 +352,15 @@ impl PluginsView {
     pub fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.modal.take().is_some() {
             self.inspecting = None;
+            cx.notify();
+            return true;
+        }
+        if crate::shell::single_column(window)
+            && self
+                .active_flow
+                .as_mut()
+                .is_some_and(ActiveDetailFlow::back_to_list)
+        {
             cx.notify();
             return true;
         }
@@ -1407,7 +1418,8 @@ impl PluginsView {
                 }
             }
         });
-        self.active_flow = Some(ActiveDetailFlow {
+        let mut active = ActiveDetailFlow {
+            navigation: navigation::Navigation::default(),
             plugin_id: meta.plugin_id,
             kind: meta.kind,
             entry_key: meta.entry_key,
@@ -1416,7 +1428,9 @@ impl PluginsView {
             inputs,
             _watcher: watcher,
             _qr_ticker: qr_ticker,
-        });
+        };
+        active.sync_navigation(window, cx);
+        self.active_flow = Some(active);
         cx.notify();
     }
 
@@ -1492,21 +1506,20 @@ impl PluginsView {
             | PluginFlowPhase::Showing { .. }
             | PluginFlowPhase::Failed { .. } => {
                 if let Some(active) = self.active_flow.as_mut() {
+                    active
+                        .navigation
+                        .advance(&active.snapshot.phase, &next.phase);
                     active.snapshot = next;
-                    let snap_clone = active.snapshot.clone();
-                    let mut slot = active.inputs.take();
+                    active.sync_navigation(window, cx);
                     FlowViewInputs::sync(
-                        &mut slot,
-                        Some(&snap_clone),
+                        &mut active.inputs,
+                        Some(&active.snapshot),
                         window,
                         cx,
                         |this: &mut Self, act_id, window, cx| {
                             this.submit_active_flow(act_id, window, cx);
                         },
                     );
-                    if let Some(active_after) = self.active_flow.as_mut() {
-                        active_after.inputs = slot;
-                    }
                 }
                 cx.notify();
                 true
@@ -1539,7 +1552,7 @@ impl PluginsView {
         };
         let PluginFlowPhase::Showing {
             view, busy_action, ..
-        } = &active.snapshot.phase
+        } = &mut active.snapshot.phase
         else {
             return;
         };
@@ -1551,8 +1564,13 @@ impl PluginsView {
             .as_mut()
             .map(|inp| inp.collect_for_action(view, &action_id, window, cx))
             .unwrap_or_default();
+        let rev = view.rev;
         let plugin_id = active.plugin_id.clone();
         let flow_id = active.snapshot.flow_id.clone();
+        // 同一点击周期内就禁止重复提交，不等插件进程收到请求。
+        if active.kind == FlowKind::Browse {
+            *busy_action = Some(action_id.clone());
+        }
         let kind = active.kind;
         let service = self.tasks.read(cx).service().clone();
         let handle = match kind {
@@ -1564,8 +1582,30 @@ impl PluginsView {
             }
         };
         self._flow_submit_task = cx.spawn(async move |this, cx| {
-            let _ = handle.await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let result = handle.await;
+            let _closed = this.update(cx, |this, cx| {
+                if let Some(active) = this.active_flow.as_mut()
+                    && active.snapshot.flow_id == flow_id
+                    && let PluginFlowPhase::Showing {
+                        view,
+                        busy_action,
+                        inline_error,
+                        ..
+                    } = &mut active.snapshot.phase
+                    && view.rev == rev
+                {
+                    let failure = match result {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(crate::i18n::error(&err)),
+                        Err(join) => Some(join.to_string()),
+                    };
+                    if let Some(error) = failure {
+                        *busy_action = None;
+                        *inline_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
         });
         cx.notify();
     }
@@ -1749,7 +1789,14 @@ impl Render for PluginsView {
         let width = f32::from(window.viewport_size().width);
         let list_w = (width * 0.34).clamp(LIST_MIN, LIST_WIDTH);
 
-        let content = if single {
+        let browser = self
+            .active_flow
+            .as_ref()
+            .and_then(ActiveDetailFlow::browser)
+            .is_some();
+        let content = if browser {
+            self.render_detail(single, cx)
+        } else if single {
             if self.single_viewing && self.selected.is_some() {
                 self.render_detail(true, cx)
             } else {

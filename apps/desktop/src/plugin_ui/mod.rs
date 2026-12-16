@@ -1,8 +1,9 @@
-//! 协议第 2 版声明式插件交互界面的共享原生渲染器（`ui.version = 1`）。
+//! 协议第 2 版声明式插件交互界面的共享原生渲染器。
 //!
 //! 插件详情内（`L2` 登录、`L3` 浏览）与任务舞台内（`L4` `account_required` 就地登录）共用同一套视图状态管理、
 //! 本地二维码编码、倒计时刷新与敏感输入即用即擦逻辑。
 
+mod choices;
 pub mod qr;
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,9 +12,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use solen_app::plugin::{NoteTone, Translations, UiAction, UiBlock, UiField, UiView};
 use solen_app::{PluginFlowPhase, PluginFlowSnapshot, PluginSource};
@@ -21,7 +21,7 @@ use solen_app::{PluginFlowPhase, PluginFlowSnapshot, PluginSource};
 use self::qr::QrMatrix;
 use crate::plugins::text as plugin_text;
 use crate::theme;
-use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward};
+use crate::widgets::{self, Button, Kind, Size, Toward};
 
 /// 交互会话的业务种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub struct FlowViewInputs {
     input_subs: Vec<Subscription>,
     values: BTreeMap<String, serde_json::Value>,
     qr_cache: Option<(String, Result<QrMatrix, &'static str>)>,
+    avatars: HashMap<String, std::sync::Arc<gpui_kit::RenderImage>>,
 }
 
 /// 回车只能提交当前输入框参与的主操作。次要操作需要用户明确点击。
@@ -79,17 +80,48 @@ impl FlowViewInputs {
         {
             return;
         }
-        if let Some(mut prev) = slot.take() {
-            prev.wipe_all(window, cx);
-        }
-
+        let mut previous = slot.take();
         let mut text_inputs = HashMap::new();
         let mut input_subs = Vec::new();
         let mut values = BTreeMap::new();
         let mut qr_cache = None;
+        let mut avatars = HashMap::new();
 
         for block in &view.blocks {
+            if let UiBlock::List { items, .. }
+            | UiBlock::MultiList { items, .. }
+            | UiBlock::Navigation { items, .. } = block
+            {
+                for item in items {
+                    if let Some(data) = &item.avatar_jpeg {
+                        avatars.entry(data.clone()).or_insert_with(|| {
+                            if let Some(image) = previous
+                                .as_mut()
+                                .filter(|prev| prev.flow_id == snap.flow_id)
+                                .and_then(|prev| prev.avatars.remove(data))
+                            {
+                                return image;
+                            }
+                            // 视图通过协议校验时，已用同一解码器完整验证了图片。
+                            let mut pixels = item
+                                .avatar_rgba()
+                                .expect("已校验的 JPEG 应能重复解码")
+                                .expect("存在头像数据");
+                            for pixel in pixels.pixels_mut() {
+                                pixel.0.swap(0, 2);
+                            }
+                            std::sync::Arc::new(gpui_kit::RenderImage::new([image::Frame::new(
+                                pixels,
+                            )]))
+                        });
+                    }
+                }
+            }
             match block {
+                UiBlock::Navigation { .. } => {}
+                UiBlock::MultiList { key, value, .. } => {
+                    values.insert(key.clone(), serde_json::json!(value));
+                }
                 UiBlock::Qr { payload, .. } => {
                     if qr_cache.is_none() {
                         qr_cache = Some((payload.clone(), QrMatrix::encode(payload)));
@@ -192,6 +224,9 @@ impl FlowViewInputs {
             }
         }
 
+        if let Some(mut prev) = previous {
+            prev.wipe_all(window, cx);
+        }
         for (key, (input, _)) in &text_inputs {
             let Some(action) = enter_action(&view.actions, key) else {
                 continue;
@@ -216,12 +251,23 @@ impl FlowViewInputs {
             input_subs,
             values,
             qr_cache,
+            avatars,
         });
     }
 
     /// 修改非文本型的选择值（`bool` / `enum` / `list`）。
     pub fn set_value(&mut self, key: String, value: serde_json::Value) {
-        self.values.insert(key, value);
+        if let Some(serde_json::Value::Array(ids)) = self.values.get_mut(&key)
+            && value.is_string()
+        {
+            if let Some(index) = ids.iter().position(|id| id == &value) {
+                ids.remove(index);
+            } else {
+                ids.push(value);
+            }
+        } else {
+            self.values.insert(key, value);
+        }
     }
 
     /// 收集指定 `action.send` 所需的输入键值，并在同一同步帧内立即清空涉及的敏感输入框（`otp` / `password`）。
@@ -233,6 +279,16 @@ impl FlowViewInputs {
         cx: &mut App,
     ) -> BTreeMap<String, serde_json::Value> {
         let mut out = BTreeMap::new();
+        for block in &view.blocks {
+            if let UiBlock::Navigation { key, action, .. } = block
+                && action == action_id
+            {
+                if let Some(id) = self.values.remove(key) {
+                    out.insert(key.clone(), id);
+                }
+                return out;
+            }
+        }
         let Some(action) = view.actions.iter().find(|a| a.id == action_id) else {
             return out;
         };
@@ -256,6 +312,11 @@ impl FlowViewInputs {
             if *is_secret {
                 input.update(cx, |st, cx| st.set_value("", window, cx));
             }
+        }
+        for (_, image) in self.avatars.drain() {
+            window
+                .drop_image(image)
+                .expect("从当前窗口的图集中移除已释放的头像");
         }
         self.values.clear();
         self.qr_cache = None;
@@ -342,8 +403,15 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
             qr_expired,
             ..
         } => {
-            if busy_action.is_some() {
-                return Some(tr!("正在提交…", "正在提交…", "Submitting…").to_owned());
+            if let Some(action) = busy_action {
+                return Some(
+                    if view.actions.iter().any(|a| &a.id == action) {
+                        tr!("正在提交…", "正在提交…", "Submitting…")
+                    } else {
+                        tr!("正在加载…", "正在載入…", "Loading…")
+                    }
+                    .to_owned(),
+                );
             }
             let has_qr = view.blocks.iter().any(|b| matches!(b, UiBlock::Qr { .. }));
             if has_qr {
@@ -536,6 +604,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
             qr_expired,
             inline_error,
         } => {
+            let browsing = matches!(view.blocks.first(), Some(UiBlock::Navigation { .. }));
             let busy = busy_action.is_some();
             let remaining_secs = qr_expires_at
                 .map(|dl| dl.saturating_duration_since(now).as_secs())
@@ -704,134 +773,28 @@ pub fn render_flow_body_and_actions<V: 'static>(
                             );
                         }
                     }
-                    UiBlock::List {
-                        key,
-                        label,
-                        label_i18n,
-                        items,
-                        value,
-                    } => {
-                        let current = inputs
-                            .and_then(|inp| inp.values.get(key))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(value.as_str());
-                        let list_label = crate::i18n::plugin(label, label_i18n).to_owned();
-                        let rows: Vec<AnyElement> = items
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, item)| {
-                                let selected = current == item.id;
-                                let item_title =
-                                    crate::i18n::plugin(&item.title, &item.title_i18n).to_owned();
-                                let item_detail = item
-                                    .detail
-                                    .as_deref()
-                                    .map(|d| crate::i18n::plugin(d, &item.detail_i18n).to_owned());
-                                let k = key.clone();
-                                let picked_id = item.id.clone();
-                                let select_cb = on_select_rc.clone();
-
-                                let dot = div()
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .rounded_full()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .border_1()
-                                    .border_color(if selected {
-                                        theme::accent()
-                                    } else {
-                                        theme::outline()
-                                    })
-                                    .when(selected, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(theme::accent()),
-                                        )
-                                    });
-
-                                let row = div()
-                                    .id(SharedString::from(format!(
-                                        "flow-list-{}-{b_idx}-{idx}",
-                                        snap.flow_id
-                                    )))
-                                    .w_full()
-                                    .px(px(14.))
-                                    .py(px(10.))
-                                    .rounded(px(CONTROL_RADIUS))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .child(dot)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::ink())
-                                                    .truncate()
-                                                    .child(item_title),
-                                            )
-                                            .when_some(item_detail, |col, det| {
-                                                col.child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .text_color(theme::ink_2())
-                                                        .truncate()
-                                                        .child(det),
-                                                )
-                                            }),
-                                    );
-                                let styled = if selected {
-                                    widgets::lit(row, toward, theme::accent())
-                                } else {
-                                    row.border_1()
-                                        .border_color(gpui_kit::transparent_black())
-                                        .hover(|s| s.bg(theme::wash()))
-                                };
-                                if busy {
-                                    styled.opacity(0.6).into_any_element()
-                                } else {
-                                    styled
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                select_cb(
-                                                    this,
-                                                    k.clone(),
-                                                    serde_json::Value::String(picked_id.clone()),
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                        .into_any_element()
-                                }
-                            })
-                            .collect();
-
-                        block_els.push(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(widgets::caption(list_label))
-                                .child(div().flex().flex_col().gap(px(4.)).children(rows))
-                                .into_any_element(),
-                        );
+                    // 导航由浏览页在内容区之外绘制。
+                    UiBlock::Navigation { .. } => {}
+                    UiBlock::List { .. } | UiBlock::MultiList { .. } => {
+                        let choices = choices::Choices {
+                            inputs,
+                            busy,
+                            toward,
+                            select: &on_select_rc,
+                        };
+                        block_els.push(choices.render(block, cx).into_any_element());
                     }
                     UiBlock::Form { fields } => {
                         let mut field_els: Vec<AnyElement> = Vec::with_capacity(fields.len());
+                        let field_row = |label: String| {
+                            let row = div().flex().gap(px(6.));
+                            if browsing {
+                                row.items_center()
+                                    .child(widgets::caption(label).w(px(90.)).flex_none())
+                            } else {
+                                row.flex_col().child(widgets::caption(label))
+                            }
+                        };
                         for (f_idx, field) in fields.iter().enumerate() {
                             match field {
                                 UiField::Text {
@@ -858,12 +821,8 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                         widgets::input_frame().w_full()
                                     };
                                     field_els.push(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .child(widgets::caption(lbl))
-                                            .child(frame)
+                                        field_row(lbl)
+                                            .child(frame.when(browsing, |d| d.flex_1().min_w_0()))
                                             .into_any_element(),
                                     );
                                 }
@@ -1008,15 +967,12 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                         })
                                         .collect();
                                     field_els.push(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .child(widgets::caption(lbl))
+                                        field_row(lbl)
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_wrap()
+                                                    .when(browsing, |d| d.flex_1().min_w_0())
                                                     .gap(px(6.))
                                                     .children(chips),
                                             )
@@ -1029,7 +985,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(14.))
+                                .gap(px(if browsing { 8. } else { 14. }))
                                 .children(field_els)
                                 .into_any_element(),
                         );
@@ -1037,7 +993,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 }
             }
 
-            if let Some(err) = inline_error {
+            if !browsing && let Some(err) = inline_error {
                 block_els.push(widgets::error_text(err.clone()).into_any_element());
             }
             if let Some(extra) = extra_footer_note {
@@ -1051,36 +1007,41 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 );
             }
 
-            let has_list = view
-                .blocks
-                .iter()
-                .any(|block| matches!(block, UiBlock::List { .. }));
+            let has_list = view.blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    UiBlock::List { .. } | UiBlock::MultiList { .. } | UiBlock::Navigation { .. }
+                )
+            });
             let body = div()
                 .w_full()
                 .when(!has_list, |body| body.max_w(px(560.)))
                 .flex()
                 .flex_col()
-                .gap(px(16.))
+                .gap(px(if browsing { 10. } else { 16. }))
                 .children(block_els);
 
             let cancel_cb = on_cancel_rc.clone();
             let action_buttons: Vec<AnyElement> =
-                render_view_actions(&view.actions, busy_action.as_deref(), on_submit_rc, cx);
+                render_view_actions(view, inputs, busy_action.as_deref(), on_submit_rc, cx);
 
             let actions = div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(
-                    Button::new("flow-cancel", tr!("取消", "取消", "Cancel"), Kind::Text).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cancel_cb(this, window, cx);
-                        }),
-                    ),
-                )
+                .when(!browsing, |row| {
+                    row.child(
+                        Button::new("flow-cancel", tr!("取消", "取消", "Cancel"), Kind::Text)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cancel_cb(this, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -1097,22 +1058,51 @@ pub fn render_flow_body_and_actions<V: 'static>(
 }
 
 fn render_view_actions<V: 'static>(
-    actions: &[UiAction],
+    view: &UiView,
+    inputs: Option<&FlowViewInputs>,
     busy_action: Option<&str>,
     on_submit: SubmitActionFn<V>,
     cx: &Context<V>,
 ) -> Vec<AnyElement> {
-    let total = actions.len();
-    // 按界面惯例（次要在左、主操作在最右），`actions[0]` 作为主按钮排在最右，其余次要按钮排在左侧
-    let mut ordered: Vec<(usize, &UiAction)> = actions.iter().enumerate().collect();
-    if total > 1 {
-        let primary = ordered.remove(0);
-        ordered.push(primary);
+    // 仅在存在唯一的多选提交操作时强调该按钮。输入框回车仍只提交首个操作。
+    let mut ordered: Vec<_> = view
+        .actions
+        .iter()
+        .map(|action| {
+            let mut count = None;
+            let mut empty = false;
+            for block in &view.blocks {
+                if let UiBlock::MultiList { key, .. } = block
+                    && action.send.contains(key)
+                {
+                    let n = inputs
+                        .and_then(|i| i.values.get(key)?.as_array())
+                        .map_or(0, Vec::len);
+                    *count.get_or_insert(0) += n;
+                    empty |= n == 0;
+                }
+            }
+            (action, count, empty)
+        })
+        .collect();
+    let mut multi = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, count, _))| count.is_some());
+    let primary = multi
+        .next()
+        .map(|(index, _)| index)
+        .filter(|_| multi.next().is_none())
+        .unwrap_or(0);
+    if !ordered.is_empty() {
+        let action = ordered.remove(primary);
+        ordered.push(action);
     }
     ordered
         .into_iter()
-        .map(|(orig_idx, act)| {
-            let is_primary = orig_idx == 0;
+        .enumerate()
+        .map(|(idx, (act, count, empty))| {
+            let is_primary = idx + 1 == view.actions.len();
             let is_this_busy = busy_action == Some(act.id.as_str());
             let label = if is_this_busy {
                 tr_format!(
@@ -1136,7 +1126,9 @@ fn render_view_actions<V: 'static>(
                 label,
                 kind,
             )
-            .disabled(busy_action.is_some())
+            .max_w_full()
+            .when_some(count, |button, n| button.detail(format!("({n})")))
+            .disabled(busy_action.is_some() || empty)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 submit_cb(this, act_id.clone(), window, cx);
             }))

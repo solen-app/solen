@@ -1622,8 +1622,10 @@ impl PluginsView {
     ) -> Div {
         let now = std::time::Instant::now();
         let snap = &active.snapshot;
+        let compact_list =
+            single && active.has_secondary_navigation() && !active.navigation.show_content;
         let title_text = match &snap.phase {
-            PluginFlowPhase::Showing { view, .. } => {
+            PluginFlowPhase::Showing { view, .. } if !compact_list => {
                 crate::i18n::plugin(&view.title, &view.title_i18n).to_owned()
             }
             _ => active.fallback_title.clone(),
@@ -1634,12 +1636,13 @@ impl PluginsView {
         let top_bar = div()
             .flex_none()
             .px(px(pad_x))
-            .pt(px(20.))
+            .pt(px(if active.browser().is_some() { 10. } else { 20. }))
             .pb(px(10.))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.))
+            .when(!compact_list, |row| row.children(active.current_avatar()))
             .child(
                 div()
                     .flex_1()
@@ -1682,7 +1685,9 @@ impl PluginsView {
                             this.cancel_active_flow(window, cx);
                         })),
                     )
-                    .child(widgets::kbd("Esc")),
+                    .when(!single || !active.navigation.show_content, |row| {
+                        row.child(widgets::kbd("Esc"))
+                    }),
             );
 
         let source_bar =
@@ -1737,7 +1742,7 @@ impl PluginsView {
             cx,
         );
 
-        div()
+        let page = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1746,36 +1751,56 @@ impl PluginsView {
             .flex_col()
             .child(top_bar)
             .child(source_bar)
-            .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(pad_x))
-                    .py(px(22.))
-                    .child(body)
-                    .overflow_y_scrollbar()
-                    .id(SharedString::from(format!(
-                        "detail-flow-scroll-{}-{}",
-                        snap.flow_id,
-                        active.inputs.as_ref().map_or(0, |inputs| inputs.rev)
-                    ))),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .bg(theme::alpha(theme::bg(), 0.94))
-                    .flex()
-                    .flex_col()
-                    .child(div().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
-                    .child(
-                        div()
-                            .px(px(pad_x))
-                            .pt(px(12.))
-                            .pb(px(20.))
-                            .child(actions_row),
-                    ),
-            )
+            .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()));
+        if let Some(view) = active.browser() {
+            let page = if let PluginFlowPhase::Showing {
+                inline_error: Some(err),
+                ..
+            } = &snap.phase
+            {
+                page.child(
+                    div()
+                        .max_h(px(90.))
+                        .px(px(pad_x))
+                        .py(px(6.))
+                        .child(widgets::error_text(err.clone()))
+                        .overflow_y_scrollbar()
+                        .id("flow-notice-error"),
+                )
+            } else {
+                page
+            };
+            return page.child(active.render_browser(view, single, body, actions_row, cx));
+        }
+        page.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .px(px(pad_x))
+                .py(px(22.))
+                .child(body)
+                .overflow_y_scrollbar()
+                .id(SharedString::from(format!(
+                    "detail-flow-scroll-{}-{}",
+                    snap.flow_id,
+                    active.inputs.as_ref().map_or(0, |inputs| inputs.rev)
+                ))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .bg(theme::alpha(theme::bg(), 0.94))
+                .flex()
+                .flex_col()
+                .child(div().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
+                .child(
+                    div()
+                        .px(px(pad_x))
+                        .pt(px(12.))
+                        .pb(px(20.))
+                        .child(actions_row),
+                ),
+        )
     }
 
     /// 详情页「账号」与「浏览」一节（稿 `L1`）。
