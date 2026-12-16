@@ -582,12 +582,14 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             text,
             title,
             folder,
-        }) => batch_paste(context, &text, title, folder)?,
+            preview_mixed,
+        }) => batch_paste(context, &text, title, folder, preview_mixed)?,
         Call::BatchImportPaths(call::BatchImportPaths {
             paths,
             title,
             folder,
-        }) => batch_import_paths(context, paths, title, folder)?,
+            preview_mixed,
+        }) => batch_import_paths(context, paths, title, folder, preview_mixed)?,
         Call::RenameBatch(call::RenameBatch { id, title }) => {
             let batch = handle.rename_batch(BatchId(id), &title)?;
             Done::Now(json!({ "batch": wire::batch(&batch) }))
@@ -780,18 +782,25 @@ fn batch_paste(
     text: &str,
     title: Option<String>,
     folder: Option<PathBuf>,
+    preview_mixed: bool,
 ) -> Result<Done, Fault> {
     let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let job = context.handle.submit_text(
-        text,
-        title,
-        BatchSource::Paste,
-        &folder,
-        auto_categorize,
-        at,
-    );
+    let job = if preview_mixed {
+        context
+            .handle
+            .preview_text(text, title, &folder, auto_categorize, at)
+    } else {
+        context.handle.submit_text(
+            text,
+            title,
+            BatchSource::Paste,
+            &folder,
+            auto_categorize,
+            at,
+        )
+    };
     Ok(later(job, format_submit_outcome))
 }
 
@@ -800,13 +809,20 @@ fn batch_import_paths(
     paths: Vec<PathBuf>,
     title: Option<String>,
     folder: Option<PathBuf>,
+    preview_mixed: bool,
 ) -> Result<Done, Fault> {
     let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let job = context
-        .handle
-        .submit_paths(paths, title, folder, auto_categorize, at);
+    let job = if preview_mixed {
+        context
+            .handle
+            .preview_paths(paths, title, folder, auto_categorize, at)
+    } else {
+        context
+            .handle
+            .submit_paths(paths, title, folder, auto_categorize, at)
+    };
     Ok(later(job, format_submit_outcome))
 }
 

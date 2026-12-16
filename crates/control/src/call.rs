@@ -615,6 +615,8 @@ pub struct BatchPaste {
     pub text: String,
     pub title: Option<String>,
     pub folder: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_mixed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,6 +625,8 @@ pub struct BatchImportPaths {
     pub paths: Vec<PathBuf>,
     pub title: Option<String>,
     pub folder: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_mixed: bool,
 }
 
 #[derive(Debug, Deserialize)]

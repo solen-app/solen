@@ -135,37 +135,39 @@ impl Handle {
         )
     }
 
-    /// 向默认目录提交文本。有多项输入时先预览，即使只有一项可用也保留其余项的错误。
+    /// 提交文本。有多项输入时先预览，即使只有一项可用也保留其余项的错误。
     pub fn preview_text(
         &self,
         text: &str,
-        title: String,
+        title: Option<String>,
         folder: &Path,
+        auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
         self.submit_input(
             BatchInput::Text(text.to_owned(), BatchSource::Paste),
-            Some(title),
+            title,
             folder.to_owned(),
-            true,
+            auto_categorize,
             created_at,
             CountBy::Entries,
         )
     }
 
-    /// 向默认目录导入文件。文本文件的每个非空行、种子及不支持的文件各算一项。
+    /// 导入文件。文本文件的每个非空行、种子及不支持的文件各算一项。
     pub fn preview_paths(
         &self,
         paths: Vec<PathBuf>,
         title: Option<String>,
         folder: PathBuf,
+        auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
         self.submit_input(
             BatchInput::Paths(paths),
             title,
             folder,
-            true,
+            auto_categorize,
             created_at,
             CountBy::Entries,
         )

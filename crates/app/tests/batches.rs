@@ -894,7 +894,7 @@ fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
     let input = dir.join("links.txt");
     std::fs::write(&input, &text).unwrap();
     let SubmitOutcome::Batch(imported) = rt
-        .block_on(service.preview_paths(vec![input], None, downloads.clone(), 1))
+        .block_on(service.preview_paths(vec![input], None, downloads.clone(), true, 1))
         .unwrap()
         .unwrap()
     else {
@@ -903,7 +903,7 @@ fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
     assert_eq!(imported.original_count, 3);
     service.discard_preview(imported.id).unwrap();
     let SubmitOutcome::Batch(preview) = rt
-        .block_on(service.preview_text(&text, "links".into(), &downloads, 2))
+        .block_on(service.preview_text(&text, Some("links".into()), &downloads, true, 2))
         .unwrap()
         .unwrap()
     else {
@@ -944,7 +944,7 @@ fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
     assert_eq!(lines.iter().filter(|r| r.is_ok()).count(), 1);
     let command = format!("curl '{url}?second' \\\n  -H 'Accept: */*'");
     let SubmitOutcome::Single(parsed) = rt
-        .block_on(service.preview_text(&command, "links".into(), &downloads, 5))
+        .block_on(service.preview_text(&command, Some("links".into()), &downloads, true, 5))
         .unwrap()
         .unwrap()
     else {
@@ -980,7 +980,13 @@ fn filtered_failures_only_act_on_the_selected_tasks_still_in_their_group() {
         "{base}/flaky.bin\n{base}/other-flaky.bin\n{base}/protected.bin\n{base}/other-protected.bin\n{base}/hidden.bin"
     );
     let SubmitOutcome::Batch(preview) = rt
-        .block_on(service.preview_text(&text, "test".to_owned(), &dir.join("downloads"), 1))
+        .block_on(service.preview_text(
+            &text,
+            Some("test".to_owned()),
+            &dir.join("downloads"),
+            true,
+            1,
+        ))
         .unwrap()
         .unwrap()
     else {

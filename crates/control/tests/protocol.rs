@@ -1135,15 +1135,43 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let mut client = rig.client().await;
 
-        // 1 条有效链接走 single 分支
-        let single = client
-            .call(
+        let mixed = format!("http://{addr}/one.bin\n无效行");
+        let input = rig.dir.join("links.txt");
+        std::fs::write(&input, &mixed).unwrap();
+        let folder = rig.dir.join("downloads");
+        for (method, params) in [
+            (
                 "batches.paste",
-                json!({ "text": format!("http://{addr}/one.bin") }),
-            )
+                json!({"text":mixed,"previewMixed":true,"folder":folder}),
+            ),
+            (
+                "batches.importPaths",
+                json!({"paths":[input],"previewMixed":true,"folder":folder}),
+            ),
+        ] {
+            let preview = client.call(method, params).await.unwrap();
+            assert_eq!(preview["kind"], "batch");
+            let batch = &preview["batch"];
+            assert_eq!(batch["phase"], "previewing");
+            assert_eq!(batch["preferences"]["autoCategorize"], false);
+            assert_eq!(batch["items"][1]["canCheck"], false);
+            assert_eq!(
+                client.call("tasks.list", json!({})).await.unwrap()["tasks"],
+                json!([])
+            );
+            client
+                .call("batches.act", json!({"id":batch["id"],"action":"discard"}))
+                .await
+                .unwrap();
+        }
+
+        // 省略 previewMixed 的既有客户端仍逐行取得成功与拒收结果。
+        let single = client
+            .call("batches.paste", json!({ "text": mixed }))
             .await
             .unwrap();
         assert_eq!(single["kind"], "single");
+        assert_eq!(single["lines"][1]["error"]["message"], "invalid-input");
         let first_id = single["lines"][0]["id"].as_i64().unwrap();
         client
             .until(|method, params| {
