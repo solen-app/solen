@@ -1575,6 +1575,8 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
     let v1_srv = Arc::new(payload_v1.clone());
     let v2_srv = Arc::new(payload_v2.clone());
     let html_srv = big_spa_bytes.clone();
+    let old_cookies = Arc::new(AtomicUsize::new(0));
+    let sent_to_old = old_cookies.clone();
 
     let base = rt.block_on(async {
         let app =
@@ -1583,6 +1585,9 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
                 let v1 = v1_srv.clone();
                 let v2 = v2_srv.clone();
                 let big_html = html_srv.clone();
+                if uri.path() == "/app.pkg" && headers.contains_key(header::COOKIE) {
+                    sent_to_old.fetch_add(1, Ordering::Relaxed);
+                }
                 async move {
                     match uri.path() {
                         "/app.pkg" => match st {
@@ -1759,6 +1764,32 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
     // 6. 初始无敏感头的私密任务粘贴带 Cookie 的 cURL 换源续传：成功下完且 SQLite 零 Cookie 持久化
     let curl_with_secret =
         format!("curl '{base}/authed-fresh.pkg' -H 'Cookie: incog_token=topsecret'");
+    // 事务失败时旧地址、下载记录和对应的内存请求头必须一起保持不变。
+    let db = rusqlite::Connection::open(dir.join("tasks.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_source BEFORE UPDATE OF url ON task
+                      BEGIN SELECT RAISE(ABORT, 'reject source'); END;",
+    )
+    .unwrap();
+    let job = service.task(id).unwrap().work_dir.unwrap().join("job.json");
+    let old_record = std::fs::read(&job).unwrap();
+    let rejected = rt
+        .block_on(service.replace_source(id, ReplaceInput::Pasted(curl_with_secret.clone())))
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("reject source"),
+        "{rejected:?}"
+    );
+    db.execute_batch("DROP TRIGGER reject_source").unwrap();
+    drop(db);
+    assert_eq!(std::fs::read(&job).unwrap(), old_record);
+    assert_eq!(service.task(id).unwrap().spec.url.path(), "/app.pkg");
+    service.resume(id).unwrap();
+    assert!(
+        matches!(rt.block_on(wait_ended(&mut events, id)), Status::Failed(ref f) if f.kind == FailureKind::SourceChanged)
+    );
+    assert_eq!(old_cookies.load(Ordering::Relaxed), 0);
     let resumed_incog = rt
         .block_on(service.replace_source(id, ReplaceInput::Pasted(curl_with_secret)))
         .unwrap()

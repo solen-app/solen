@@ -245,6 +245,19 @@ pub(super) struct RedownloadPreset {
     pub web_mode: Option<(bool, Container)>,
 }
 
+/// 任一路恢复失败仍继续恢复其余分轨，同时保留导致回滚的原始错误。
+fn rollback_jobs(error: Error, jobs: impl IntoIterator<Item = (PathBuf, Vec<u8>)>) -> Error {
+    let errors: Vec<_> = jobs
+        .into_iter()
+        .filter_map(|(dir, bytes)| file::restore_file_workdir_job(&dir, &bytes).err())
+        .collect();
+    if errors.is_empty() {
+        error
+    } else {
+        Error::Corrupt(format!("{error}。恢复换源记录失败：{}", errors.join("、")))
+    }
+}
+
 /// 待核对的候选来源。
 struct Candidate {
     url: Url,
@@ -482,6 +495,31 @@ impl Shared {
             },
         )
         .await
+    }
+
+    /// 调用方持有任务库锁。新地址提交成功后，才允许后续请求使用与它配套的私密请求头。
+    fn write_replacement(
+        &self,
+        store: &mut store::Store,
+        id: TaskId,
+        headers: crate::browser::HeaderList,
+        apply: impl FnOnce(&rusqlite::Transaction<'_>, &[(String, String)]) -> Result<(), Error>,
+    ) -> Result<Task, Error> {
+        let (persistent, ephemeral) = if self.is_ephemeral(id) {
+            let (safe, secret) = crate::browser::split_sensitive_headers(&headers);
+            (safe, Some(secret))
+        } else {
+            (headers, None)
+        };
+        let updated = self.write_in(store, |tx| {
+            self.stopped(tx, id)?;
+            apply(tx, &persistent)?;
+            store::get(tx, id)?.ok_or(Error::NotFound(id))
+        })?;
+        if let Some(secret) = ephemeral {
+            lock(&self.ephemeral_headers).insert(id, secret);
+        }
+        Ok(updated)
     }
 
     fn replacement_limit(&self, flow: &Flow) -> Result<Arc<solen_relay::SpeedLimit>, Error> {
@@ -1251,39 +1289,31 @@ impl Shared {
         let new_expected = Expected::from(&info);
         let mut store = lock(&self.store);
         if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
-            if let Some(prev) = prev_job_bytes {
-                let _ = file::restore_file_workdir_job(&work_dir, &prev);
-            }
-            return Err(Error::Core(CoreError::Cancelled));
+            return Err(rollback_jobs(
+                Error::Core(CoreError::Cancelled),
+                prev_job_bytes.map(|prev| (work_dir, prev)),
+            ));
         }
         drop(flow);
-        let updated = match self.write_in(&mut store, |tx| {
-            self.stopped(tx, id)?;
-            let stored_headers = if is_ephemeral {
-                let (safe, secret) = crate::browser::split_sensitive_headers(&resolved_headers);
-                lock(&self.ephemeral_headers).insert(id, secret);
-                safe
-            } else {
-                resolved_headers.clone()
-            };
-            store::replace_file_source(
-                tx,
-                id,
-                &candidate_url,
-                &stored_headers,
-                &new_expected,
-                chunk_size,
-            )?;
-            store::get(tx, id)?.ok_or(Error::NotFound(id))
-        }) {
-            Ok(updated) => updated,
-            Err(err) => {
-                if let Some(prev) = prev_job_bytes {
-                    let _ = file::restore_file_workdir_job(&work_dir, &prev);
+        let updated =
+            match self.write_replacement(&mut store, id, resolved_headers, |tx, stored_headers| {
+                store::replace_file_source(
+                    tx,
+                    id,
+                    &candidate_url,
+                    stored_headers,
+                    &new_expected,
+                    chunk_size,
+                )
+            }) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    return Err(rollback_jobs(
+                        err,
+                        prev_job_bytes.map(|prev| (work_dir, prev)),
+                    ));
                 }
-                return Err(err);
-            }
-        };
+            };
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1442,18 +1472,10 @@ impl Shared {
             return Err(Error::Core(CoreError::Cancelled));
         }
         drop(flow);
-        let updated = self.write_in(&mut store, |tx| {
-            self.stopped(tx, id)?;
-            let stored_headers = if is_ephemeral {
-                let (safe, secret) = crate::browser::split_sensitive_headers(&candidate_headers);
-                lock(&self.ephemeral_headers).insert(id, secret);
-                safe
-            } else {
-                candidate_headers.clone()
-            };
-            store::replace_media_source(tx, id, &candidate_url, &stored_headers)?;
-            store::get(tx, id)?.ok_or(Error::NotFound(id))
-        })?;
+        let updated =
+            self.write_replacement(&mut store, id, candidate_headers, |tx, stored_headers| {
+                store::replace_media_source(tx, id, &candidate_url, stored_headers)
+            })?;
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
@@ -1785,7 +1807,7 @@ impl Shared {
         }
 
         let lane_backups = if !lane_rewrites.is_empty() {
-            tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
+            tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>, Error> {
                 let mut backups = Vec::new();
                 for (part_dir, fmt_url, etag, lm) in lane_rewrites {
                     match file::rewrite_file_workdir_source(
@@ -1795,52 +1817,40 @@ impl Shared {
                         lm.as_deref(),
                     ) {
                         Ok(Some(prev)) => backups.push((part_dir, prev)),
-                        Ok(None) => {}
-                        Err(err) => {
-                            for (dir, prev) in backups {
-                                let _ = file::restore_file_workdir_job(&dir, &prev);
-                            }
-                            return Err(err);
+                        Ok(None) => {
+                            return Err(rollback_jobs(
+                                Error::Corrupt("分轨下载记录已丢失".to_owned()),
+                                backups,
+                            ));
                         }
+                        Err(err) => return Err(rollback_jobs(Error::InvalidInput(err), backups)),
                     }
                 }
                 Ok(backups)
             })
             .await
-            .expect("更新网页视频分轨记录不会 panic")
-            .map_err(Error::InvalidInput)?
+            .expect("更新网页视频分轨记录不会 panic")?
         } else {
             Vec::new()
         };
 
         let mut store = lock(&self.store);
         if self.live(&flow).is_err() || lock(&self.discarding).contains(&id) {
-            for (dir, prev) in lane_backups {
-                let _ = file::restore_file_workdir_job(&dir, &prev);
-            }
-            return Err(Error::Core(CoreError::Cancelled));
+            return Err(rollback_jobs(
+                Error::Core(CoreError::Cancelled),
+                lane_backups,
+            ));
         }
         drop(flow);
-        let updated = match self.write_in(&mut store, |tx| {
-            self.stopped(tx, id)?;
-            let stored_headers = if is_ephemeral {
-                let (safe, secret) = crate::browser::split_sensitive_headers(&cookie_headers);
-                lock(&self.ephemeral_headers).insert(id, secret);
-                safe
-            } else {
-                cookie_headers.clone()
-            };
-            store::replace_media_source(tx, id, &canonical_page, &stored_headers)?;
-            store::get(tx, id)?.ok_or(Error::NotFound(id))
-        }) {
-            Ok(updated) => updated,
-            Err(err) => {
-                for (dir, prev) in lane_backups {
-                    let _ = file::restore_file_workdir_job(&dir, &prev);
+        let updated =
+            match self.write_replacement(&mut store, id, cookie_headers, |tx, stored_headers| {
+                store::replace_media_source(tx, id, &canonical_page, stored_headers)
+            }) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    return Err(rollback_jobs(err, lane_backups));
                 }
-                return Err(err);
-            }
-        };
+            };
         if lock(&self.unconfirmed_sources).remove(&id).is_some() {
             self.events.send(Event::SourceUnconfirmed {
                 id,
