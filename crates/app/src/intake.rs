@@ -267,6 +267,9 @@ fn http_link(text: &str) -> Option<Url> {
 fn torrent_link(text: &str) -> Option<Url> {
     let trimmed = text.trim();
     if let Some(url) = Url::parse(trimmed).ok().filter(torrent_source) {
+        if url.scheme() == "magnet" && crate::magnet_info_hash(&url).is_none() {
+            return None;
+        }
         return Some(url);
     }
     info_hash_magnet(trimmed)

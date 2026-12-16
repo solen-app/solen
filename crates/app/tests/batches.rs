@@ -999,6 +999,28 @@ fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
         }
     });
     service.discard_preview(imported.id).unwrap();
+    let invalid = "magnet:?xt=urn:btih:123&dn=private-data";
+    let SubmitOutcome::Batch(magnets) = rt
+        .block_on(service.preview_text(&format!("{invalid}\n{url}"), None, &downloads, true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("无效磁力链接与普通链接混排应预览")
+    };
+    let item = &magnets.items[0];
+    assert_eq!(item.raw_text, "#1");
+    assert!(item.can_correct_link(&magnets.source));
+    assert!(
+        service
+            .correct_batch_link(magnets.id, item.id, invalid)
+            .is_err()
+    );
+    let v2 =
+        "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let corrected = service.correct_batch_link(magnets.id, item.id, v2).unwrap();
+    assert_eq!(corrected.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(corrected.items[0].raw_text, v2);
+    service.discard_preview(magnets.id).unwrap();
     let mixed = format!("curl https://example.invalid/$VAR\n{url}");
     let SubmitOutcome::Batch(recovered) = rt
         .block_on(service.preview_text(&mixed, None, &downloads, true, 1))

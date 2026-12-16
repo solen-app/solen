@@ -726,63 +726,14 @@ fn split_known_ext(name: &str, kind: BatchMediaKind) -> (&str, Option<&str>) {
     (name, None)
 }
 
-/// 从磁力链接 `xt=urn:btih:...` 提取 40 位小写十六进制 `info_hash`（兼容 40 位 Hex 与 32 位 RFC 4648 Base32）。
+/// 使用下载时的磁力链接解析器，返回 40 位小写十六进制种子编号（优先 v1，否则为 v2 的前 20 字节）。
 pub fn magnet_info_hash(url: &Url) -> Option<String> {
     if url.scheme() != "magnet" {
         return None;
     }
-    for (key, value) in url.query_pairs() {
-        if key != "xt" {
-            continue;
-        }
-        let Some(raw) = value
-            .as_bytes()
-            .get(..9)
-            .filter(|prefix| prefix.eq_ignore_ascii_case(b"urn:btih:"))
-            .map(|_| &value[9..])
-        else {
-            continue;
-        };
-        let raw = raw.trim();
-        if raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(raw.to_ascii_lowercase());
-        }
-        if raw.len() == 32
-            && let Some(decoded) = decode_base32_btih(raw)
-        {
-            return Some(decoded);
-        }
-    }
-    None
-}
-
-fn decode_base32_btih(input: &str) -> Option<String> {
-    let mut bits: u32 = 0;
-    let mut count: u8 = 0;
-    let mut out = Vec::with_capacity(20);
-    for b in input.bytes() {
-        let val: u32 = match b {
-            b'A'..=b'Z' => u32::from(b - b'A'),
-            b'a'..=b'z' => u32::from(b - b'a'),
-            b'2'..=b'7' => u32::from(b - b'2' + 26),
-            _ => return None,
-        };
-        bits = (bits << 5) | val;
-        count += 5;
-        if count >= 8 {
-            count -= 8;
-            out.push(((bits >> count) & 0xff) as u8);
-        }
-    }
-    if out.len() != 20 {
-        return None;
-    }
-    let mut hex = String::with_capacity(40);
-    for byte in out {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Some(hex)
+    solen_torrent::magnet_id(url.as_str())
+        .ok()
+        .map(|id| id.to_string())
 }
 
 /// 将后序同哈希磁力链接中的 Tracker（`tr`）与缺失的显示名（`dn`）合并进代表项 URL，不重复追加已有 `tr`。
