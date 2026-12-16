@@ -54,7 +54,7 @@
 | `author` | 否 | 作者名称，存在时不可为空白 |
 | `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径），须以 `.py` 结尾 |
 | `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`） |
-| `ui` | 条件必填 | 仅允许 `protocol >= 2` 声明；当 `ops` 含 `login` 或 `browse` 时必填：`{"version": 1, "entries"?: [{"key": "...", "op": "browse", "label": "...", "label_i18n"?: {...}}]}` |
+| `ui` | 条件必填 | 仅用于 `protocol: 2`。`ops` 含 `login` 或 `browse` 时必填。`version` 取 `1` 或 `2`。声明 `browse` 时，`entries` 必须包含 1–16 个入口，例如 `{"key":"media","op":"browse","label":"媒体"}`。入口支持 `label_i18n`，需要登录时加 `"requires_account":true` 并声明 `login` |
 | `session` | 否 | 仅允许 `protocol >= 2` 声明：`{"mode": "stateless"}`（默认）或 `{"mode": "multiplex", "scope": "plugin" \| "account"}` |
 | `runtimes` | 否 | 默认为 `["python"]`；必须包含 `"python"`，需要解 JavaScript 挑战的插件可加 `"quickjs"`。插件包内不得自带可执行二进制文件 |
 | `permissions` | 否 | 数组，元素取 `"browser-cookies"` 或 `"any-host"`，不可重复 |
@@ -394,8 +394,8 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ### 4.8 协议第 2 版交互与控制操作（`login`、`logout`、`browse`、`cancel`、`control`、`cleanup`、`shutdown`）
 
-- **握手扩展（`protocol: 2`）**：`hello` 额外携带 `"ui_versions": [1]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`；`HelloAck` 返回 `"protocol": 2`、协商后的 `"ui_version": 1 | null` 与 `"session": "stateless" | "multiplex"`。
-- **原生界面模型（`ui.version = 1`）**：交互步骤返回的 `view` 对象包含严格递增的 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（`1..=16` 个，支持 `note`、`form`、`list` 及仅限 `login` 最多 1 个由宿主本地离线编码渲染的 `qr` 二维码块）与 `actions`（`0..=4` 个，每项显式声明 `send: [<输入键>...]`）。表单字段支持 `text`、`bool`、`enum`、`otp`、`password`；其中 `otp` 与 `password` **严禁携带任何初始值属性**，宿主界面提交后立即原地清零。
+- **协议 2 握手**额外携带 `"ui_versions": [1, 2]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`。`HelloAck` 返回 `"protocol": 2`、`"ui_version": 1 | 2 | null` 与 `"session": "stateless" | "multiplex"`。`ui_version` 必须与清单 `ui.version` 一致且受宿主支持。清单未声明 `ui` 时返回 `null`。
+- **原生界面**的两版 `view` 均包含 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（1–16 个块）和 `actions`（最多 4 个底部按钮，每项显式声明 `send` 输入键数组）。支持提示 `note`、表单 `form` 和单选列表 `list`。表单支持 `text`、`bool`、`enum`。仅 `login` 可用 `otp`、`password` 和最多一个由宿主离线编码的 `qr` 二维码。`otp` 与 `password` 禁止携带初值，提交后宿主立即清空输入。含二维码或可点击导航的视图可写 `"actions":[]`，其余视图至少提供一个底部按钮。
 - **回车提交**。桌面端将 `actions[0]` 作为主操作。仅当它的 `send` 包含当前 `text`、`otp` 或 `password` 输入框的键时，按回车才提交该主操作。次要操作需点击按钮。搜索与导入同屏时，将搜索列为主操作，让用户输入关键词后按回车查询。
 - **`login` 与 `logout`**：
   - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
@@ -406,6 +406,53 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
   - `{"id": M, "op": "control", "proxy"?: "...", "speed_limit"?: ..., "downloads"?: {"<req_id>": ...}}`：动态更新代理与进程级/单下载级限速配额。
   - `{"id": M, "op": "cleanup", "url": "...", "account_id": ..., "media_id": "...", "format_id": "..."}`：放弃未完成任务后 5 秒限时清理插件内部残留缓存块。
   - `{"id": M, "op": "shutdown"}`：停止接收新请求、刷盘关闭内部数据库后返回 `{}` 并以退出码 `0` 结束。
+
+### 4.9 浏览导航与多选（`ui.version = 2`）
+
+仅 `browse` 支持 `navigation`、`multi_list` 和内嵌头像。`login` 与界面第 1 版均拒绝这些扩展。仓库在 `index-v2.json` 中分别保留 `ui_version` 为 `1` 和 `2` 的兼容包，旧宿主按所支持的版本选包。
+
+下面的 `ok` 载荷展示了一个可切换分组、打开相册、选择文件的视图。
+
+```json
+{
+  "view": {
+    "rev": 1,
+    "title": "照片",
+    "blocks": [
+      {
+        "type": "navigation", "key": "group", "label": "分组", "action": "switch_group",
+        "items": [{"id":"all","title":"全部"},{"id":"starred","title":"收藏"}],
+        "value": "all"
+      },
+      {
+        "type": "navigation", "key": "album", "label": "相册", "action": "open_album",
+        "items": [{"id":"spring","title":"春游","detail":"2 张照片"}],
+        "value": "spring",
+        "tools": [{"id":"refresh","label":"刷新","send":[]}]
+      },
+      {
+        "type": "multi_list", "key": "photos", "label": "选择照片",
+        "items": [{"id":"a","title":"山谷.jpg"},{"id":"b","title":"湖面.jpg"}],
+        "value": []
+      }
+    ],
+    "actions": [{"id":"import","label":"导入","send":["photos"]}]
+  }
+}
+```
+
+宿主对下列操作发送 `event: "submit"`，请求中同时携带当前 `flow` 和 `rev`。
+
+| 操作 | `action` | `values` | 成功响应 |
+|---|---|---|---|
+| 点击「收藏」 | `switch_group` | `{"group":"starred"}` | `view` |
+| 点击「刷新」 | `refresh` | `{}` | `view` |
+| 勾选两张照片后点击「导入」 | `import` | `{"photos":["a","b"]}` | `view` 或 `entries` |
+
+- 导航块连续放在 `blocks` 开头，最多 3 个。`items` 可为空，`value` 可省略，提供时须匹配一项。点击条目直接提交，只发送当前块的键和条目 ID。每块可附最多 3 个 `tools` 按钮，`send` 必须为 `[]`。导航和工具的成功响应只允许返回完整新视图，插件按 `flow` 保存各级选择，并在新视图中标明选中项。
+- `navigation.action`、`tools[].id` 与 `actions[].id` 在同一视图中不能重复。底部按钮的 `send` 不能包含导航键。各列表和表单字段的 `key` 全局唯一，合计最多 32 个。动作 ID 和输入键均须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`。
+- `multi_list` 与 `list` 的 `items` 必须非空。多选初值 `value` 为条目 ID 数组，`[]` 表示尚未选择。勾选只改变本地选择。按钮的 `send` 包含该键时才提交，提交数组不能为空。初值与提交值都只能包含本列表中的 ID，且不得重复。
+- 各列表最多 100 项。条目 `id` 为列表内唯一的 1–128 字节字符串，`title` 与可选 `detail` 均为非空单行文本，每项最多 256 字节。可选 `avatar_jpeg` 仅接受标准 Base64 编码的 JPEG，解码后文件不超过 64 KiB，宽高各不超过 256 像素。无头像时省略该字段。宿主不读取路径或远程图片，响应按整行计算，包含编码后的头像与换行符，总计不超过 256 KiB。
 
 ---
 

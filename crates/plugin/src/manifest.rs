@@ -15,6 +15,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const PROTOCOL_V2: u32 = 2;
 /// 原生插件界面协议第 1 版。
 pub const UI_PROTOCOL_V1: u32 = 1;
+/// 原生插件界面协议第 2 版，支持资源导航、多选与内嵌头像。
+pub const UI_PROTOCOL_V2: u32 = 2;
+pub(crate) const UI_VERSIONS: [u32; 2] = [UI_PROTOCOL_V1, UI_PROTOCOL_V2];
 
 /// `ui.entries` 允许声明的最大浏览入口个数。
 const MAX_UI_ENTRIES: usize = 16;
@@ -912,10 +915,10 @@ impl Manifest {
 
         // 校验 ui 与 ops 的双向一致性
         if let Some(ui) = &self.ui {
-            if ui.version != UI_PROTOCOL_V1 {
+            if !UI_VERSIONS.contains(&ui.version) {
                 return Err(ManifestError::new(format!(
-                    "不支持的界面协议版本 {}（当前支持 {}）",
-                    ui.version, UI_PROTOCOL_V1
+                    "不支持的界面协议版本 {}（当前支持 {UI_VERSIONS:?}）",
+                    ui.version
                 )));
             }
             if ui.entries.len() > MAX_UI_ENTRIES {
@@ -958,9 +961,9 @@ impl Manifest {
             })
         );
 
-        if (has_login || has_browse) && self.ui_version() != Some(UI_PROTOCOL_V1) {
+        if (has_login || has_browse) && self.ui.is_none() {
             return Err(ManifestError::new(
-                "声明 login 或 browse 操作时必须同时声明 ui.version = 1",
+                "声明 login 或 browse 操作时必须同时声明 ui.version",
             ));
         }
         let browse_entry_count = self.ui.as_ref().map_or(0, |ui| {

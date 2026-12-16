@@ -32,7 +32,7 @@ use crate::protocol::{
     SegmentRequest, WireError, WireResolveOk, format_key_wire,
 };
 use crate::ui::{
-    BrowseStep, LoginStep, UiView, account_dir_key, parse_browse_step, parse_login_step,
+    BrowseStep, LoginStep, UiView, account_dir_key, parse_browse_step_for_ui, parse_login_step,
     validate_account_id, validate_ui_key,
 };
 
@@ -107,7 +107,8 @@ impl Worker {
         if self.protocol >= PROTOCOL_V2
             && let (Some(stdin), Some(stdout)) = (self.stdin.take(), self.stdout.take())
         {
-            let _ = shutdown_single_process(stdin, stdout, &mut child, self.next_id).await;
+            let _ =
+                shutdown_single_process(stdin, stdout, &mut child, self.next_id, Vec::new()).await;
             drop(dir_guard);
             return;
         }
@@ -127,7 +128,7 @@ impl Worker {
         let res = if self.protocol >= PROTOCOL_V2 {
             let stdin = self.stdin.take().expect("worker stdin 存在");
             let stdout = self.stdout.take().expect("worker stdout 存在");
-            shutdown_single_process(stdin, stdout, &mut child, self.next_id).await
+            shutdown_single_process(stdin, stdout, &mut child, self.next_id, Vec::new()).await
         } else {
             drop(self.stdin.take());
             drop(self.stdout.take());
@@ -1004,7 +1005,7 @@ impl Runner {
                 direct,
                 backend: FlowBackend::Multiplex(Some(lease)),
             };
-            (sess, reply.raw_line.len(), ok)
+            (sess, reply.raw_len, ok)
         } else {
             let (mut worker, _) = self
                 .spawn_and_greet_role(&[], SessionRole::Worker, true, &self.dying, cancel)
@@ -1116,7 +1117,7 @@ impl Runner {
                 direct,
                 backend: FlowBackend::Multiplex(Some(lease)),
             };
-            (sess, reply.raw_line.len(), ok)
+            (sess, reply.raw_len, ok)
         } else {
             let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
             let alive = idle.and_then(|mut w| w.alive().then_some(w));
@@ -1152,7 +1153,7 @@ impl Runner {
             (sess, raw_len, ok)
         };
 
-        match parse_browse_step(raw_len, ok_val, 0) {
+        match session.parse_browse_reply(raw_len, ok_val, false) {
             Ok(step) => {
                 session.apply_browse_step(&step).await;
                 Ok((session, step))
@@ -2500,6 +2501,25 @@ impl FlowSession {
         }
     }
 
+    fn parse_browse_reply(
+        &self,
+        raw_len: usize,
+        ok: serde_json::Value,
+        navigating: bool,
+    ) -> Result<BrowseStep, String> {
+        let ui_version = self
+            .runner
+            .plugin()
+            .manifest
+            .ui_version()
+            .expect("打开浏览会话前已核对清单中的入口与界面版本");
+        let step = parse_browse_step_for_ui(raw_len, ok, self.current_rev, ui_version)?;
+        if navigating && matches!(step, BrowseStep::Entries(_)) {
+            return Err("导航操作必须返回新视图，不能导入条目".to_owned());
+        }
+        Ok(step)
+    }
+
     /// 校验并提交 `browse` 当前视图的动作（60 秒限时）。
     pub async fn submit_browse(
         &mut self,
@@ -2517,6 +2537,8 @@ impl FlowSession {
         let values = view
             .prepare_submission(action, raw_inputs)
             .map_err(|err| PluginError::Other(err.message))?;
+        // 已通过提交校验的动作中，只有视图底部的按钮可以导入条目。
+        let navigating = !view.actions.iter().any(|button| button.id == action);
         let req = serde_json::json!({
             "op": "browse",
             "flow": self.flow,
@@ -2526,7 +2548,7 @@ impl FlowSession {
             "values": values,
         });
         let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
-        match parse_browse_step(raw_len, ok, self.current_rev) {
+        match self.parse_browse_reply(raw_len, ok, navigating) {
             Ok(step) => {
                 self.apply_browse_step(&step).await;
                 Ok(step)
@@ -2650,7 +2672,7 @@ impl FlowSession {
                 };
                 match result {
                     Ok(reply) => match (reply.ok, reply.error) {
-                        (Some(ok), None) => Ok((reply.raw_line.len(), ok)),
+                        (Some(ok), None) => Ok((reply.raw_len, ok)),
                         (None, Some(err)) => {
                             self.terminate_on_error().await;
                             Err(self.runner.sanitize_wire_error(err, self.direct))

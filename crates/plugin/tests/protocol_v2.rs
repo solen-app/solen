@@ -1019,6 +1019,167 @@ if __name__ == "__main__":
     rt.block_on(runner.stop_workers());
 }
 
+#[tokio::test]
+async fn browse_navigation_handles_split_replies_and_imports_only_explicit_selection() {
+    use base64::Engine as _;
+    use serde_json::json;
+    let dir = test_dir("navigation");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        json!({
+            "protocol": 2, "min_solen_version": "0.7.0",
+            "id": "navigation", "name": "浏览测试", "version": "1.0.0",
+            "entry": "main.py", "ops": ["browse"], "runtimes": ["python"], "claims": [],
+            "session": {"mode": "multiplex", "scope": "plugin"},
+            "ui": {"version": 2, "entries": [{"key": "media", "op": "browse", "label": "媒体"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(128, 128))
+        .unwrap();
+    std::fs::write(
+        pkg.join("avatar"),
+        base64::engine::general_purpose::STANDARD.encode(jpeg),
+    )
+    .unwrap();
+    // 视图超过管道容量。插件在转义序列中间暂停，等待宿主调速唤醒响应读取循环。
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import json, sys
+from pathlib import Path
+
+def reply(req, ok):
+    print(json.dumps({"id": req["id"], "ok": ok}), flush=True)
+
+def receive():
+    return json.loads(sys.stdin.buffer.readline())
+
+hello = receive()
+assert 2 in hello["ui_versions"]
+reply(hello, {"id": "navigation", "version": "1.0.0", "ops": ["browse"],
+              "protocol": 2, "ui_version": 2, "session": "multiplex"})
+avatar = Path(__file__).with_name("avatar").read_text(encoding="ascii")
+nav = {"type": "navigation", "key": "folder", "label": "目录", "action": "open",
+       "items": [{"id": str(i), "title": "目录", "avatar_jpeg": avatar} for i in range(90)],
+       "tools": [{"id": "refresh", "label": "刷新", "send": []}]}
+first = {"rev": 1, "title": "目录", "blocks": [nav], "actions": []}
+req = receive()
+data = json.dumps({"id": req["id"], "ok": {"view": first}}).encode("ascii") + b"\n"
+split = data.rindex(b"\\u") + 2
+sys.stdout.buffer.write(data[:split])
+sys.stdout.buffer.flush()
+(Path(hello["data_dir"]) / "partial").touch()
+control = receive()
+assert control["op"] == "control"
+sys.stdout.buffer.write(data[split:])
+sys.stdout.buffer.flush()
+reply(control, {})
+nav["items"] = nav["items"][:3]
+
+req = receive()
+assert req["action"] == "refresh" and req["values"] == {} and req["rev"] == 1
+reply(req, {"view": dict(first, rev=2)})
+req = receive()
+assert req["action"] == "open" and req["values"] == {"folder": "2"} and req["rev"] == 2
+files = {"type": "multi_list", "label": "媒体", "key": "files", "value": [],
+         "items": [{"id": i, "title": i} for i in ("a", "b", "c")]}
+reply(req, {"view": {"rev": 3, "title": "媒体", "blocks": [dict(nav, value="2"), files],
+                     "actions": [{"id": "import", "label": "导入", "send": ["files"]}]}})
+req = receive()
+assert req["action"] == "import" and req["values"] == {"files": ["c", "a"]} and req["rev"] == 3
+results = {"entries": [{"url": "https://example.test/" + i} for i in req["values"]["files"]]}
+reply(req, results)
+reply(receive(), {"view": first})
+reply(receive(), results)
+reply(receive(), {})
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(10),
+    );
+    let cancel = CancellationToken::new();
+    let change_speed = async {
+        while !dir.join("data/partial").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        runner.update_control(None, Some(Some(7777)), None).await;
+    };
+    let (mut flow, first) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            runner.open_browse("main", "media", None, None, &cancel),
+            change_speed
+        )
+        .0
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let BrowseStep::View(view) = first else {
+        panic!("应先返回目录")
+    };
+    let solen_plugin::UiBlock::Navigation { items, .. } = &view.blocks[0] else {
+        panic!("应返回导航列表")
+    };
+    assert_eq!(
+        items[89].avatar_rgba().unwrap().unwrap().dimensions(),
+        (128, 128)
+    );
+    let mut values = BTreeMap::from([
+        ("folder".to_owned(), json!("missing")),
+        ("files".to_owned(), json!(["other"])),
+    ]);
+    flow.submit_browse("refresh", &values, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        flow.submit_browse("open", &values, &cancel).await,
+        Err(PluginError::Other(_))
+    ));
+    values.insert("folder".to_owned(), json!("2"));
+    flow.submit_browse("open", &values, &cancel).await.unwrap();
+    for invalid in [
+        json!([]),
+        json!(["a", "a"]),
+        json!(["missing"]),
+        json!("a"),
+        json!([3]),
+    ] {
+        values.insert("files".to_owned(), invalid);
+        assert!(matches!(
+            flow.submit_browse("import", &values, &cancel).await,
+            Err(PluginError::Other(_))
+        ));
+    }
+    values.insert("files".to_owned(), json!(["c", "a"]));
+    let BrowseStep::Entries(entries) = flow
+        .submit_browse("import", &values, &cancel)
+        .await
+        .unwrap()
+    else {
+        panic!("应返回选中条目")
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].url.as_deref(), Some("https://example.test/c"));
+    let (mut flow, _) = runner
+        .open_browse("guard", "media", None, None, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        flow.submit_browse("open", &values, &cancel).await,
+        Err(PluginError::Crashed(msg)) if msg.contains("导航")
+    ));
+    runner.stop_workers().await;
+}
+
 #[test]
 fn stateless_protocol_v2_exclusive_flows_and_graceful_shutdown() {
     let dir = test_dir("stateless-v2");

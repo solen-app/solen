@@ -1,24 +1,25 @@
-//! 协议 2 原生插件界面模型（`ui.version = 1`）、账号元信息、确定性账号目录键与严格白名单校验。
+//! 协议 2 原生插件界面模型、账号元信息、确定性账号目录键与严格白名单校验。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::manifest::{Op, Translations};
+use crate::manifest::{Op, Translations, UI_PROTOCOL_V1, UI_PROTOCOL_V2, UI_VERSIONS};
 use crate::protocol::Entry;
 
 /// 单次 `view` JSON 响应行的最大允许字节数（256 KiB）。
 pub const MAX_VIEW_JSON_BYTES: usize = 256 * 1024;
 /// 单个 `view` 允许的最大块数。
 pub const MAX_VIEW_BLOCKS: usize = 16;
-/// 单个 `view` 跨所有 `form` 与 `list` 块允许的最大输入项总数。
+/// 单个 `view` 跨所有表单和列表允许的最大输入项总数。
 pub const MAX_VIEW_INPUTS: usize = 32;
-/// 单个 `enum` 或 `list` 允许的最大候选项数。
+/// 单个 `enum` 或列表允许的最大候选项数。
 pub const MAX_CHOICE_ITEMS: usize = 100;
-/// 单个 `view` 允许的最大行动按钮数。
+/// 单个 `view.actions` 允许的最大按钮数。
 pub const MAX_VIEW_ACTIONS: usize = 4;
 /// `qr.payload` 允许的最大 UTF-8 字节数。
 pub const MAX_QR_PAYLOAD_BYTES: usize = 2048;
@@ -29,6 +30,10 @@ pub const MAX_QR_EXPIRES_SECS: u32 = 600;
 pub const MIN_QR_POLL_MS: u64 = 1000;
 /// `account.id` / `account.name` / `account.handle` / `account.detail` 允许的最大字节长度。
 pub const MAX_ACCOUNT_FIELD_LEN: usize = 128;
+const MAX_NAVIGATION_BLOCKS: usize = 3;
+const MAX_NAVIGATION_TOOLS: usize = 3;
+const MAX_AVATAR_BYTES: usize = 64 * 1024;
+const MAX_AVATAR_EDGE: u32 = 256;
 /// `list.items[].id` 允许的最大字节长度。
 const MAX_LIST_ITEM_ID_LEN: usize = 128;
 /// 单行标题或标签的最大字节长度。
@@ -279,7 +284,7 @@ impl UiField {
     }
 }
 
-/// `list` 单选列表块中的一行条目。
+/// 导航、单选和多选列表共用的条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiListItem {
@@ -291,9 +296,50 @@ pub struct UiListItem {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Translations::is_empty")]
     pub detail_i18n: Translations,
+    /// 内嵌 JPEG 的标准 Base64 文本，不接受路径、URL 或显式 null。
+    #[serde(
+        default,
+        deserialize_with = "avatar_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub avatar_jpeg: Option<String>,
 }
 
-/// 声明式界面视图中的一个内容块（白名单共 4 类）。
+fn avatar_string<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+impl UiListItem {
+    /// 只在内存中解码，像素尺寸限制在解码器分配图像缓冲区前生效。
+    pub fn avatar_rgba(&self) -> Result<Option<image::RgbaImage>, String> {
+        let Some(data) = &self.avatar_jpeg else {
+            return Ok(None);
+        };
+        if data.len() > MAX_AVATAR_BYTES.div_ceil(3) * 4 {
+            return Err("avatar_jpeg 编码过长".to_owned());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| "avatar_jpeg 须为标准 Base64".to_owned())?;
+        if bytes.len() > MAX_AVATAR_BYTES {
+            return Err(format!(
+                "avatar_jpeg 解码后不能超过 {MAX_AVATAR_BYTES} 字节"
+            ));
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_AVATAR_EDGE);
+        limits.max_image_height = Some(MAX_AVATAR_EDGE);
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|err| {
+            format!("avatar_jpeg 须为宽高各不超过 {MAX_AVATAR_EDGE} 像素的 JPEG：{err}")
+        })?;
+        Ok(Some(image.into_rgba8()))
+    }
+}
+
+/// 声明式界面视图中的一个内容块。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiBlock {
@@ -315,6 +361,26 @@ pub enum UiBlock {
         items: Vec<UiListItem>,
         value: String,
     },
+    Navigation {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        items: Vec<UiListItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        action: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<UiAction>,
+    },
+    MultiList {
+        key: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Translations::is_empty")]
+        label_i18n: Translations,
+        items: Vec<UiListItem>,
+        value: Vec<String>,
+    },
     Qr {
         payload: String,
         expires_in: u32,
@@ -326,7 +392,7 @@ pub enum UiBlock {
     },
 }
 
-/// 视图底部的行动按钮定义。
+/// 视图底部或导航栏的动作按钮。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiAction {
@@ -363,6 +429,61 @@ enum InputSpec<'a> {
         items: &'a [UiListItem],
         default_value: &'a str,
     },
+    MultiList(&'a [UiListItem]),
+}
+
+fn register_action<'a>(ids: &mut BTreeSet<&'a str>, id: &'a str) -> Result<(), String> {
+    validate_ui_key(id, "action.id")?;
+    if !ids.insert(id) {
+        return Err(format!("view 中 action.id 重复：{id}"));
+    }
+    Ok(())
+}
+
+fn validate_items<'a>(
+    items: &'a [UiListItem],
+    key: &str,
+    min: usize,
+    allow_avatar: bool,
+) -> Result<BTreeSet<&'a str>, String> {
+    if !(min..=MAX_CHOICE_ITEMS).contains(&items.len()) {
+        return Err(format!(
+            "列表 {key} 条目数量须在 {min}..={MAX_CHOICE_ITEMS} 之间"
+        ));
+    }
+    let mut item_ids = BTreeSet::new();
+    for item in items {
+        if item.id.is_empty() || item.id.len() > MAX_LIST_ITEM_ID_LEN {
+            return Err(format!(
+                "list.items[].id 长度须在 1..={MAX_LIST_ITEM_ID_LEN} 之间"
+            ));
+        }
+        if item.id.chars().any(char::is_control) {
+            return Err("list.items[].id 不能包含控制字符".to_owned());
+        }
+        validate_single_line(&item.title, "list.items[].title", false, MAX_LABEL_LEN)?;
+        if let Some(detail) = &item.detail {
+            validate_single_line(detail, "list.items[].detail", false, MAX_LABEL_LEN)?;
+        }
+        if !item_ids.insert(item.id.as_str()) {
+            return Err(format!("列表 {key} 条目 id 重复：{}", item.id));
+        }
+        if item.avatar_jpeg.is_some() {
+            if !allow_avatar {
+                return Err("avatar_jpeg 仅限界面协议第 2 版的 browse 视图使用".to_owned());
+            }
+            item.avatar_rgba()?;
+        }
+    }
+    Ok(item_ids)
+}
+
+fn valid_selection<'a>(
+    mut values: impl Iterator<Item = Option<&'a str>>,
+    items: &BTreeSet<&str>,
+) -> bool {
+    let mut unique = BTreeSet::new();
+    values.all(|value| value.is_some_and(|item| items.contains(item) && unique.insert(item)))
 }
 
 impl UiView {
@@ -386,8 +507,17 @@ impl UiView {
         })
     }
 
-    /// 按协议 `ui.version = 1` 的全部白名单、操作类型边界、数量/字节上限与引用闭合规则校验视图。
+    /// 仅校验界面协议第 1 版的视图。
     pub fn validate(&self, op: Op, prev_rev: u32) -> Result<(), String> {
+        self.validate_for_ui(op, prev_rev, UI_PROTOCOL_V1)
+    }
+
+    /// 按已协商的界面协议版本、操作种类和上一版视图编号检查完整视图。
+    pub fn validate_for_ui(&self, op: Op, prev_rev: u32, ui_version: u32) -> Result<(), String> {
+        if !UI_VERSIONS.contains(&ui_version) {
+            return Err(format!("不支持界面协议版本 {ui_version}"));
+        }
+        let browse_v2 = op == Op::Browse && ui_version == UI_PROTOCOL_V2;
         let expected_rev = prev_rev
             .checked_add(1)
             .ok_or_else(|| "view.rev 超出上限".to_owned())?;
@@ -407,9 +537,11 @@ impl UiView {
 
         let mut qr_count = 0usize;
         let mut input_keys = BTreeSet::new();
-        let mut total_inputs = 0usize;
+        let mut action_ids = BTreeSet::new();
+        let mut nav_keys = BTreeSet::new();
+        let mut nav_enabled = false;
 
-        for block in &self.blocks {
+        for (idx, block) in self.blocks.iter().enumerate() {
             match block {
                 UiBlock::Note { text, .. } => {
                     validate_multiline_note(text, "note.text", MAX_NOTE_LEN)?;
@@ -448,8 +580,7 @@ impl UiView {
                     if fields.is_empty() {
                         return Err("form.fields 不能为空".to_owned());
                     }
-                    total_inputs += fields.len();
-                    if total_inputs > MAX_VIEW_INPUTS {
+                    if input_keys.len() + fields.len() > MAX_VIEW_INPUTS {
                         return Err(format!("单个 view 输入项总数不能超过 {MAX_VIEW_INPUTS}"));
                     }
                     for field in fields {
@@ -458,7 +589,7 @@ impl UiView {
                         }
                         let key = field.key();
                         validate_ui_key(key, "form.fields[].key")?;
-                        if !input_keys.insert(key.to_owned()) {
+                        if !input_keys.insert(key) {
                             return Err(format!("view 输入项 key 重复：{key}"));
                         }
                         match field {
@@ -556,54 +687,69 @@ impl UiView {
                     }
                 }
                 UiBlock::List {
-                    key,
-                    label,
-                    items,
-                    value,
-                    ..
+                    key, label, items, ..
+                }
+                | UiBlock::MultiList {
+                    key, label, items, ..
+                }
+                | UiBlock::Navigation {
+                    key, label, items, ..
                 } => {
-                    total_inputs += 1;
-                    if total_inputs > MAX_VIEW_INPUTS {
-                        return Err(format!("单个 view 输入项总数不能超过 {MAX_VIEW_INPUTS}"));
+                    let nav = matches!(block, UiBlock::Navigation { .. });
+                    if !browse_v2 && !matches!(block, UiBlock::List { .. }) {
+                        return Err(
+                            "导航和多选列表仅限界面协议第 2 版的 browse 视图使用".to_owned()
+                        );
                     }
                     validate_ui_key(key, "list.key")?;
-                    if !input_keys.insert(key.clone()) {
+                    if !input_keys.insert(key.as_str()) {
                         return Err(format!("view 输入项 key 重复：{key}"));
                     }
+                    if input_keys.len() > MAX_VIEW_INPUTS {
+                        return Err(format!("单个 view 输入项总数不能超过 {MAX_VIEW_INPUTS}"));
+                    }
                     validate_single_line(label, "list.label", false, MAX_LABEL_LEN)?;
-                    if items.is_empty() || items.len() > MAX_CHOICE_ITEMS {
-                        return Err(format!("list.items 数量须在 1..={MAX_CHOICE_ITEMS} 之间"));
-                    }
-                    let mut item_ids = BTreeSet::new();
-                    for item in items {
-                        if item.id.is_empty() || item.id.len() > MAX_LIST_ITEM_ID_LEN {
-                            return Err(format!(
-                                "list.items[].id 长度须在 1..={MAX_LIST_ITEM_ID_LEN} 之间"
-                            ));
+                    let ids = validate_items(items, key, usize::from(!nav), browse_v2)?;
+                    let selection = match block {
+                        UiBlock::Navigation {
+                            value,
+                            action,
+                            tools,
+                            ..
+                        } => {
+                            if idx != nav_keys.len() || idx >= MAX_NAVIGATION_BLOCKS {
+                                return Err(format!(
+                                    "导航块须位于视图开头，最多允许 {MAX_NAVIGATION_BLOCKS} 个"
+                                ));
+                            }
+                            nav_keys.insert(key.as_str());
+                            nav_enabled |= !items.is_empty() || !tools.is_empty();
+                            register_action(&mut action_ids, action)?;
+                            if tools.len() > MAX_NAVIGATION_TOOLS {
+                                return Err(format!(
+                                    "每个导航块至多允许 {MAX_NAVIGATION_TOOLS} 个工具按钮"
+                                ));
+                            }
+                            for tool in tools {
+                                register_action(&mut action_ids, &tool.id)?;
+                                validate_single_line(
+                                    &tool.label,
+                                    "navigation.tools[].label",
+                                    false,
+                                    MAX_LABEL_LEN,
+                                )?;
+                                if !tool.send.is_empty() {
+                                    return Err("导航工具按钮的 send 必须为空".to_owned());
+                                }
+                            }
+                            value.as_slice()
                         }
-                        if item.id.chars().any(char::is_control) {
-                            return Err("list.items[].id 不能包含控制字符".to_owned());
-                        }
-                        validate_single_line(
-                            &item.title,
-                            "list.items[].title",
-                            false,
-                            MAX_LABEL_LEN,
-                        )?;
-                        if let Some(detail) = &item.detail {
-                            validate_single_line(
-                                detail,
-                                "list.items[].detail",
-                                false,
-                                MAX_LABEL_LEN,
-                            )?;
-                        }
-                        if !item_ids.insert(item.id.as_str()) {
-                            return Err(format!("list ({key}) 条目 id 重复：{}", item.id));
-                        }
-                    }
-                    if !item_ids.contains(value.as_str()) {
-                        return Err(format!("list ({key}) 初值 {value:?} 不在 items 中"));
+                        UiBlock::MultiList { value, .. } => value.as_slice(),
+                        UiBlock::List { value, .. } => std::slice::from_ref(value),
+                        _ => unreachable!("只有列表块参与选中项校验"),
+                    };
+                    if !valid_selection(selection.iter().map(|id| Some(id.as_str())), &ids) {
+                        return Err(format!("列表 {key} 的初值重复或不在候选项中"));
                     }
                 }
             }
@@ -615,18 +761,17 @@ impl UiView {
                 self.actions.len()
             ));
         }
-        if qr_count == 0 && self.actions.is_empty() {
-            return Err("不含 qr 块的 view 必须至少声明 1 个 action".to_owned());
+        if qr_count == 0 && !nav_enabled && self.actions.is_empty() {
+            return Err("缺少可操作的导航、二维码或操作按钮".to_owned());
         }
-        let mut action_ids = BTreeSet::new();
         for action in &self.actions {
-            validate_ui_key(&action.id, "actions[].id")?;
-            if !action_ids.insert(action.id.as_str()) {
-                return Err(format!("actions 中 id 重复：{}", action.id));
-            }
+            register_action(&mut action_ids, &action.id)?;
             validate_single_line(&action.label, "actions[].label", false, MAX_LABEL_LEN)?;
             let mut seen_send = BTreeSet::new();
             for k in &action.send {
+                if nav_keys.contains(k.as_str()) {
+                    return Err(format!("操作 {} 的 send 不能引用导航字段 {k}", action.id));
+                }
                 if !input_keys.contains(k.as_str()) {
                     return Err(format!(
                         "action ({}) 的 send 引用了当前视图不存在的输入项 key {k:?}",
@@ -644,7 +789,7 @@ impl UiView {
         Ok(())
     }
 
-    /// 校验点击行动 `action_id` 时的用户输入，并按 `action.send` 裁剪出严格匹配目标键集合的 `values` 映射。
+    /// 导航动作只发送选中项，工具按钮不带输入，其余动作按 `send` 校验并裁剪 `values`。
     ///
     /// 特别契约：`password` 字段的必填判断仅检查 `!value.is_empty()`，绝不调用 `.trim()` 剥离首尾空格。
     pub fn prepare_submission(
@@ -652,6 +797,35 @@ impl UiView {
         action_id: &str,
         raw_inputs: &BTreeMap<String, serde_json::Value>,
     ) -> Result<BTreeMap<String, serde_json::Value>, UiSubmitError> {
+        for block in &self.blocks {
+            let UiBlock::Navigation {
+                key,
+                items,
+                action,
+                tools,
+                ..
+            } = block
+            else {
+                break;
+            };
+            if action == action_id {
+                let selected = raw_inputs
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| items.iter().any(|item| item.id == *id))
+                    .ok_or_else(|| UiSubmitError {
+                        field_key: Some(key.clone()),
+                        message: format!("导航 {key} 选择的值不在候选项中"),
+                    })?;
+                return Ok(BTreeMap::from([(
+                    key.clone(),
+                    serde_json::Value::from(selected),
+                )]));
+            }
+            if tools.iter().any(|tool| tool.id == action_id) {
+                return Ok(BTreeMap::new());
+            }
+        }
         let Some(action) = self.actions.iter().find(|a| a.id == action_id) else {
             return Err(UiSubmitError {
                 field_key: None,
@@ -678,7 +852,10 @@ impl UiView {
                         },
                     ));
                 }
-                UiBlock::Note { .. } | UiBlock::Qr { .. } => {}
+                UiBlock::MultiList { key, items, .. } => {
+                    specs.push((key.as_str(), InputSpec::MultiList(items)));
+                }
+                UiBlock::Note { .. } | UiBlock::Qr { .. } | UiBlock::Navigation { .. } => {}
             }
         }
 
@@ -816,6 +993,22 @@ impl UiView {
                     }
                     out.insert(key.to_owned(), serde_json::Value::String(chosen));
                 }
+                InputSpec::MultiList(items) => {
+                    let error = || UiSubmitError {
+                        field_key: Some(key.to_owned()),
+                        message: format!("多选列表 {key} 必须选择一个或多个不同的候选项"),
+                    };
+                    let selected = raw_inputs
+                        .get(key)
+                        .and_then(serde_json::Value::as_array)
+                        .filter(|values| !values.is_empty() && values.len() <= items.len())
+                        .ok_or_else(error)?;
+                    let ids = items.iter().map(|i| i.id.as_str()).collect();
+                    if !valid_selection(selected.iter().map(serde_json::Value::as_str), &ids) {
+                        return Err(error());
+                    }
+                    out.insert(key.to_owned(), serde_json::Value::Array(selected.clone()));
+                }
                 InputSpec::List {
                     items,
                     default_value,
@@ -918,6 +1111,16 @@ pub fn parse_browse_step(
     ok: serde_json::Value,
     prev_rev: u32,
 ) -> Result<BrowseStep, String> {
+    parse_browse_step_for_ui(raw_bytes_len, ok, prev_rev, UI_PROTOCOL_V1)
+}
+
+/// 按当前插件握手确认的界面协议校验浏览视图。
+pub fn parse_browse_step_for_ui(
+    raw_bytes_len: usize,
+    ok: serde_json::Value,
+    prev_rev: u32,
+    ui_version: u32,
+) -> Result<BrowseStep, String> {
     if raw_bytes_len > MAX_VIEW_JSON_BYTES {
         return Err(format!(
             "browse 响应超出 {MAX_VIEW_JSON_BYTES} 字节上限（实际 {raw_bytes_len} 字节）"
@@ -927,7 +1130,7 @@ pub fn parse_browse_step(
         .map_err(|err| format!("browse 的 ok 载荷结构不符合白名单：{err}"))?;
     match (parsed.view, parsed.entries) {
         (Some(view), None) => {
-            view.validate(Op::Browse, prev_rev)?;
+            view.validate_for_ui(Op::Browse, prev_rev, ui_version)?;
             Ok(BrowseStep::View(view))
         }
         (None, Some(entries)) => {
@@ -1085,6 +1288,116 @@ mod tests {
             }),
         ] {
             assert!(parse_login_step(200, bad_secret, 0, false).is_err());
+        }
+    }
+
+    #[test]
+    fn navigation_and_multi_list_enforce_action_scope_and_selection() {
+        let nav = |key: &str| {
+            json!({
+                "type":"navigation", "key":key, "label":"目录", "action": format!("open_{key}"),
+                "items":[{"id":"a", "title":"目录 A"}]
+            })
+        };
+        let multi = json!({
+            "type":"multi_list", "key":"files", "label":"文件", "value":[],
+            "items":[{"id":"a", "title":"A"}]
+        });
+        let import = json!({"id":"import", "label":"导入", "send":["files"]});
+        let view = |blocks, actions| json!({"view":{"rev":1, "title":"浏览", "blocks":blocks, "actions":actions}});
+        let check = |data: serde_json::Value| {
+            parse_browse_step_for_ui(data.to_string().len(), data, 0, UI_PROTOCOL_V2)
+        };
+        let mut empty = nav("empty");
+        empty["items"] = json!([]);
+        assert!(check(view(json!([empty]), json!([]))).is_err());
+        let tool = json!({"id":"refresh", "label":"刷新", "send":[]});
+        empty["tools"] = json!([tool]);
+        assert!(check(view(json!([empty]), json!([]))).is_ok());
+
+        let valid = view(
+            json!([nav("one"), nav("two"), nav("three"), multi]),
+            json!([import]),
+        );
+        assert!(check(valid.clone()).is_ok());
+        for data in [
+            view(json!([nav("one")]), json!([])),
+            view(json!([multi]), json!([import])),
+        ] {
+            assert!(check(data.clone()).is_ok());
+            assert!(parse_browse_step(1024, data.clone(), 0).is_err());
+            assert!(parse_login_step(1024, data, 0, false).is_err());
+        }
+        for (field, value) in [
+            ("/view/actions/0/id", json!("open_two")),
+            ("/view/actions/0/send", json!(["one"])),
+            ("/view/blocks/0/action", json!("open_two")),
+            ("/view/blocks/3/value", json!(["a", "a"])),
+            ("/view/blocks/3/value", json!(["absent"])),
+            ("/view/blocks/3/items", json!([])),
+            ("/view/blocks/3/key", json!("one")),
+            ("/view/blocks/3", nav("four")),
+            ("/view/blocks", json!([multi, nav("one")])),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(field).unwrap() = value;
+            if field == "/view/blocks/3" {
+                invalid["view"]["actions"] = json!([]);
+            }
+            assert!(check(invalid).is_err(), "{field}");
+        }
+        for bad_tool in [
+            json!({"id":"open_one","label":"刷新","send":[]}),
+            json!({"id":"refresh","label":"刷新","send":["files"]}),
+            json!({"id":"import","label":"刷新","send":[]}),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["view"]["blocks"][0]["tools"] = json!([bad_tool]);
+            assert!(check(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn avatars_require_browse_v2_and_bounded_jpeg_data() {
+        use base64::engine::general_purpose::STANDARD;
+        let jpeg = |width, height| {
+            let mut data = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut data)
+                .encode_image(&image::RgbImage::new(width, height))
+                .unwrap();
+            STANDARD.encode(data)
+        };
+        let view = |avatar| {
+            json!({"view": {
+                "rev":1, "title":"项目",
+                "blocks":[{
+                    "type":"list", "key":"items", "label":"项目", "value":"a",
+                    "items":[{"id":"a", "title":"A", "avatar_jpeg":avatar}]
+                }],
+                "actions":[{"id":"open", "label":"打开", "send":["items"]}]
+            }})
+        };
+        let valid = view(json!(jpeg(256, 256)));
+        let len = valid.to_string().len();
+        assert!(parse_browse_step_for_ui(len, valid.clone(), 0, UI_PROTOCOL_V2).is_ok());
+        assert!(parse_browse_step(len, valid.clone(), 0).is_err());
+        assert!(parse_login_step(len, valid.clone(), 0, false).is_err());
+        assert!(
+            parse_browse_step_for_ui(MAX_VIEW_JSON_BYTES + 1, valid, 0, UI_PROTOCOL_V2).is_err()
+        );
+        for avatar in [
+            json!(null),
+            json!("https://example.test/photo.jpg"),
+            json!(STANDARD.encode(b"not a jpeg")),
+            json!(STANDARD.encode(vec![0; MAX_AVATAR_BYTES + 1])),
+            json!(jpeg(257, 1)),
+            json!(jpeg(1, 257)),
+        ] {
+            let invalid = view(avatar);
+            assert!(
+                parse_browse_step_for_ui(invalid.to_string().len(), invalid, 0, UI_PROTOCOL_V2)
+                    .is_err()
+            );
         }
     }
 
