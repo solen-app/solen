@@ -230,6 +230,7 @@ pub enum ReplaceOutcome {
 #[derive(Debug, Clone)]
 pub(super) struct UnconfirmedRecord {
     pub info: UnconfirmedSource,
+    pub chunk_size: Option<NonZeroU64>,
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub is_ephemeral: bool,
@@ -239,6 +240,7 @@ pub(super) struct UnconfirmedRecord {
 #[derive(Debug, Clone)]
 pub(super) struct RedownloadPreset {
     pub custom_name: String,
+    pub chunk_size: Option<NonZeroU64>,
     pub hls_mode: Option<(OutputKind, bool)>,
     pub web_mode: Option<(bool, Container)>,
 }
@@ -252,6 +254,7 @@ struct Candidate {
 }
 
 struct DirectVerify {
+    chunk_size: Option<NonZeroU64>,
     url: Url,
     headers: Vec<(String, String)>,
     is_ephemeral: bool,
@@ -434,21 +437,25 @@ impl Shared {
 
         let preset = match &task.spec.kind {
             Kind::File(_) => RedownloadPreset {
+                chunk_size: record.chunk_size,
                 custom_name: file_name_str.unwrap_or_else(|| task.spec.title.clone()),
                 hls_mode: None,
                 web_mode: None,
             },
             Kind::Hls(hls) => RedownloadPreset {
+                chunk_size: None,
                 custom_name: task.spec.title.clone(),
                 hls_mode: Some((output_kind_of(&hls.output), hls.audio_only)),
                 web_mode: None,
             },
             Kind::Web(web) => RedownloadPreset {
+                chunk_size: None,
                 custom_name: task.spec.title.clone(),
                 hls_mode: None,
                 web_mode: Some((web.video.is_none(), web.container)),
             },
             _ => RedownloadPreset {
+                chunk_size: None,
                 custom_name: task.spec.title.clone(),
                 hls_mode: None,
                 web_mode: None,
@@ -477,6 +484,18 @@ impl Shared {
         .await
     }
 
+    fn replacement_limit(&self, flow: &Flow) -> Result<Arc<solen_relay::SpeedLimit>, Error> {
+        let running = lock(&self.running);
+        let current = running
+            .get(&flow.id)
+            .filter(|r| r.serial == flow.guard.serial)
+            .ok_or(Error::Core(CoreError::Cancelled))?;
+        let Control::Replace { limit, .. } = &current.control else {
+            unreachable!("换源流程只能持有本次换源的运行登记");
+        };
+        Ok(limit.clone())
+    }
+
     pub(super) async fn replace_source(
         self: &Arc<Self>,
         id: TaskId,
@@ -500,7 +519,14 @@ impl Shared {
             let ephemeral = self.is_ephemeral(id);
             self.commit(tx, applied)?;
             let cancel = CancellationToken::new();
-            let guard = self.register_with(id, Control::Prepare(cancel.clone()), None);
+            let guard = self.register_with(
+                id,
+                Control::Replace {
+                    cancel: cancel.clone(),
+                    limit: solen_relay::SpeedLimit::new(task.speed_limit),
+                },
+                None,
+            );
             (
                 Flow { id, cancel, guard },
                 task,
@@ -537,6 +563,7 @@ impl Shared {
                     &task,
                     &plugin_id,
                     DirectVerify {
+                        chunk_size: None,
                         url: target_url,
                         headers: effective_headers,
                         is_ephemeral,
@@ -558,6 +585,7 @@ impl Shared {
                             &task,
                             &plugin_id,
                             DirectVerify {
+                                chunk_size: None,
                                 url: source_page,
                                 headers: effective_headers,
                                 is_ephemeral,
@@ -757,6 +785,7 @@ impl Shared {
             url: page_url,
             headers: effective_headers,
             is_ephemeral,
+            ..
         } = direct;
         let cookie_headers = filter_cookie_headers(&effective_headers)?;
         let expected_id = task.spec.web().map(|w| w.video_id.clone());
@@ -813,6 +842,7 @@ impl Shared {
                     flow,
                     task,
                     DirectVerify {
+                        chunk_size: None,
                         url: target,
                         headers: merged,
                         is_ephemeral,
@@ -851,6 +881,7 @@ impl Shared {
                     flow,
                     task,
                     DirectVerify {
+                        chunk_size: fmt.chunk_size.and_then(NonZeroU64::new),
                         url: target,
                         headers,
                         is_ephemeral,
@@ -972,6 +1003,7 @@ impl Shared {
                     flow,
                     task,
                     DirectVerify {
+                        chunk_size: None,
                         url: target,
                         headers: redirected_headers,
                         is_ephemeral,
@@ -985,6 +1017,7 @@ impl Shared {
             flow,
             task,
             DirectVerify {
+                chunk_size: None,
                 url: candidate.url,
                 headers: merged_headers,
                 is_ephemeral,
@@ -1029,7 +1062,9 @@ impl Shared {
             url: candidate_url,
             headers: candidate_headers,
             is_ephemeral,
+            chunk_size,
         } = direct;
+        let chunk_size = chunk_size.or(file_spec.chunk_size);
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
         let work_dir_read = work_dir.clone();
@@ -1150,10 +1185,10 @@ impl Shared {
                         &local,
                         &source,
                         info,
-                        file_spec.chunk_size,
+                        chunk_size,
                         (
                             self.speed.enter_relay().as_ref(),
-                            &solen_relay::SpeedLimit::new(task.speed_limit),
+                            self.replacement_limit(&flow)?.as_ref(),
                         ),
                         &flow.cancel,
                     )
@@ -1175,6 +1210,7 @@ impl Shared {
                 id,
                 UnconfirmedRecord {
                     info: unconfirmed.clone(),
+                    chunk_size,
                     url: candidate_url,
                     headers: resolved_headers,
                     is_ephemeral,
@@ -1230,7 +1266,14 @@ impl Shared {
             } else {
                 resolved_headers.clone()
             };
-            store::replace_file_source(tx, id, &candidate_url, &stored_headers, &new_expected)?;
+            store::replace_file_source(
+                tx,
+                id,
+                &candidate_url,
+                &stored_headers,
+                &new_expected,
+                chunk_size,
+            )?;
             store::get(tx, id)?.ok_or(Error::NotFound(id))
         }) {
             Ok(updated) => updated,
@@ -1270,6 +1313,7 @@ impl Shared {
             url: candidate_url,
             headers: candidate_headers,
             is_ephemeral,
+            ..
         } = direct;
         let id = task.id;
         let work_dir = task.work_dir.clone().ok_or(Error::NoWorkDir(id))?;
@@ -1643,7 +1687,7 @@ impl Shared {
                                         fmt.chunk_size.and_then(NonZeroU64::new),
                                         (
                                             self.speed.enter_relay().as_ref(),
-                                            &solen_relay::SpeedLimit::new(task.speed_limit),
+                                            self.replacement_limit(&flow)?.as_ref(),
                                         ),
                                         &flow.cancel,
                                     )
@@ -1833,6 +1877,7 @@ impl Shared {
             task.id,
             UnconfirmedRecord {
                 info: unconfirmed.clone(),
+                chunk_size: None,
                 url,
                 headers,
                 is_ephemeral,

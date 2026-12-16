@@ -468,6 +468,11 @@ enum Control {
     /// 还没定下的任务的一轮准备：取消即暂停。定下的任务开着登录用的网页的一轮（见 `login`）也是它：取消即关掉
     /// 网页，任务照旧
     Prepare(CancellationToken),
+    /// 换源与重新取址不占下载名额。读取已下载区间时共享本次换源的任务限速。
+    Replace {
+        cancel: CancellationToken,
+        limit: Arc<solen_relay::SpeedLimit>,
+    },
 }
 
 impl Control {
@@ -478,6 +483,7 @@ impl Control {
             | Control::Torrent { cancel, .. }
             | Control::Cloud { cancel, .. }
             | Control::Web { cancel, .. }
+            | Control::Replace { cancel, .. }
             | Control::Prepare(cancel) => {
                 cancel.cancel();
             }
@@ -492,6 +498,7 @@ impl Control {
             | Control::Torrent { .. }
             | Control::Cloud { .. }
             | Control::Web { .. }
+            | Control::Replace { .. }
             | Control::Prepare(_) => {}
         }
     }
@@ -506,6 +513,7 @@ impl Control {
             | Control::Web { speed_limit, .. } => {
                 speed_limit.send_replace(limit);
             }
+            Control::Replace { limit: rate, .. } => rate.set(limit),
             Control::Prepare(_) => {}
         }
     }
@@ -968,7 +976,9 @@ impl Service {
             self.shared.closed.store(true, Ordering::Relaxed);
             for running in lock(&self.shared.running).values_mut() {
                 running.closing = match &running.control {
-                    Control::Prepare(cancel) => !cancel.is_cancelled(),
+                    Control::Prepare(cancel) | Control::Replace { cancel, .. } => {
+                        !cancel.is_cancelled()
+                    }
                     _ => true,
                 };
                 running.control.cancel();
@@ -2675,7 +2685,7 @@ impl Shared {
                 lock(&self.running)
                     .get(&task.id)
                     .map(|running| &running.control),
-                Some(Control::Prepare(_))
+                Some(Control::Prepare(_) | Control::Replace { .. })
             );
         let plugin_installable = task
             .spec
@@ -5000,18 +5010,27 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                             .unwrap_or(caps[0]);
                         strong.engine.set_speed_limit(Some(engine_cap));
                         strong.bt.set_download_limit(Some(caps[1]));
-                        strong.speed.plugin_global().set(Some(caps[2]));
 
                         let (by_plugin_slots, relay_count) =
                             strong.speed.active_plugin_slot_breakdown();
                         let multiplex_task_total: usize =
                             by_plugin_slots.values().flat_map(|m| m.values()).sum();
                         let total_plugin_tasks = relay_count + multiplex_task_total;
-                        let default_slot_cap = if total_plugin_tasks > 0 {
-                            (caps[2].get() / total_plugin_tasks as u64).max(1024)
-                        } else {
-                            caps[2].get()
+                        // 宿主和常驻插件进程各自执行限速，按在途任务数分摊同一个通道的额度。
+                        let share = |count: usize| {
+                            if total_plugin_tasks == 0 {
+                                caps[2]
+                            } else {
+                                let bytes = caps[2].get().saturating_mul(count as u64)
+                                    / total_plugin_tasks as u64;
+                                NonZeroU64::new(bytes.max(1024)).expect("限速下限为 1 KiB/s")
+                            }
                         };
+                        strong
+                            .speed
+                            .plugin_global()
+                            .set(Some(share(relay_count.max(1))));
+                        let default_slot_cap = share(1).get();
                         let active_runners = strong.plugins.active_runners();
                         last_multiplex_caps.retain(|(pid, ptr), _| {
                             active_runners
@@ -5027,11 +5046,8 @@ async fn run_speed_allocator(shared: Weak<Shared>) {
                                 && total_plugin_tasks > 0
                             {
                                 for (slot_key, &slot_count) in slots {
-                                    let slot_cap =
-                                        (caps[2].get().saturating_mul(slot_count as u64)
-                                            / total_plugin_tasks as u64)
-                                            .max(1024);
-                                    slot_limits.insert(slot_key.clone(), Some(slot_cap));
+                                    slot_limits
+                                        .insert(slot_key.clone(), Some(share(slot_count).get()));
                                 }
                             }
                             let key = (pid, Arc::as_ptr(&runner) as usize);

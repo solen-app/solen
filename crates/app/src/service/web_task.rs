@@ -988,7 +988,6 @@ impl Shared {
                 Ok((verified_file, verified_size, net_read))
             }
             Route::Own => {
-                let _core_web = self.speed.enter_core_web();
                 let work_file = lane.file(ctx.work_dir);
                 let url = Url::parse(&format.url).map_err(|error| {
                     Stop::failed(
@@ -1081,6 +1080,7 @@ impl Shared {
         )
         .await
         .map_err(|error| Stop::core(&error))?;
+        let _core_web = self.speed.enter_core_web();
         let control = job.control();
         let finished = CancellationToken::new();
         let speed = self.speed.clone();
@@ -1140,6 +1140,7 @@ impl Shared {
             .engine
             .start(request)
             .map_err(|error| Stop::core(&error))?;
+        let _core_web = self.speed.enter_core_web();
         let control = job.control();
         let finished = CancellationToken::new();
         let speed = self.speed.clone();
