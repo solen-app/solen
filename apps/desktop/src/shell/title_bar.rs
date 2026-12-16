@@ -39,20 +39,27 @@ impl Shell {
     ) -> impl IntoElement {
         let activity = tasks.activity(now);
         let limit = tasks.settings().download_limit;
-        let speed_button = (activity.running > 0 || limit.is_some()).then(|| {
+        let speed_button = {
             let open = matches!(self.popover, Some(super::Popover::GlobalSpeed));
-            let main = if activity.running > 0 {
+            let main = if single {
+                tr!("队列 ▾", "佇列 ▾", "Queue ▾").to_owned()
+            } else if activity.running > 0 {
                 tr_format!(
-                    "{} 个进行中 · ↓ {}/s",
-                    "{} 個進行中 · ↓ {}/s",
-                    "{} active · ↓ {}/s",
+                    "队列 · {} 个进行中 · ↓ {}/s",
+                    "佇列 · {} 個進行中 · ↓ {}/s",
+                    "Queue · {} active · ↓ {}/s",
                     activity.running,
                     format::bytes(activity.speed as u64)
                 )
             } else {
-                tr!("全局限速", "全域限速", "Speed limit").to_owned()
+                tr_format!(
+                    "队列 · 同时下载 {} 项",
+                    "佇列 · 同時下載 {} 項",
+                    "Queue · {} concurrent",
+                    tasks.settings().max_concurrent
+                )
             };
-            let cap = limit.map(|bps| {
+            let cap = limit.filter(|_| !single).map(|bps| {
                 tr_format!(
                     "· 限 {}",
                     "· 限 {}",
@@ -79,7 +86,7 @@ impl Shell {
                 }))
                 .child(main)
                 .children(cap.map(|text| div().text_color(theme::ink_3()).child(text)))
-        });
+        };
         // 可用空间：不足或读不出时标警告色，只标这一段
         let space = tasks.free_space().map(|free| match free {
             Ok(bytes) => (
@@ -152,7 +159,7 @@ impl Shell {
                             .gap(px(14.))
                             .text_size(px(13.))
                             .text_color(theme::ink_2())
-                            .children(speed_button)
+                            .child(speed_button)
                             .children(space.map(|(text, warn)| {
                                 div()
                                     .when(warn, |s| s.text_color(theme::warn()))

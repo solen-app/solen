@@ -5,13 +5,14 @@ use std::num::NonZeroU64;
 use std::time::Instant;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     px,
 };
-use solen_app::{Settings, Status, TaskId};
+use solen_app::{Action, Settings, Status, TaskId};
 
 use super::list::KindFilter;
 use super::skeleton::Layout;
@@ -259,7 +260,9 @@ impl Shell {
                 .absolute()
                 .top(px(TITLE_HEIGHT + 4.))
                 .right(px(20.))
-                .w(px(356.))
+                .w(px(376.))
+                .max_h(px(layout.height - TITLE_HEIGHT - 18.))
+                .overflow_y_scrollbar()
                 .into_any_element(),
             Popover::TaskSpeed(id) => {
                 let current = self
@@ -398,6 +401,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(12.))
+            .when(global, |card| card.child(self.queue_controls(cx)))
             .child(
                 div()
                     .text_size(px(14.))
@@ -493,7 +497,6 @@ impl Shell {
     }
 
     fn render_concurrency_card(&self, cx: &Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let current = self.tasks.read(cx).settings().max_concurrent;
         div()
             .id("concurrency-popover-card")
             .occlude()
@@ -505,6 +508,159 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(12.))
+            .child(self.concurrency_controls(cx))
+    }
+
+    fn queue_controls(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let tasks = self.tasks.read(cx);
+        let mut pause = Vec::new();
+        let mut resume = Vec::new();
+        for row in tasks.rows() {
+            if row.recording() || row.task.spec.is_live() || !row.idle() {
+                continue;
+            }
+            let actions = super::multi::row_plan(row).actions;
+            if matches!(
+                row.task.status,
+                Status::Running | Status::Preparing | Status::Queued
+            ) && actions.contains(&Action::Pause)
+            {
+                pause.push(row.task.id);
+            } else if row.task.status == Status::Paused && actions.contains(&Action::Resume) {
+                resume.push(row.task.id);
+            }
+        }
+        pause.sort_by_key(|id| {
+            tasks
+                .row(*id)
+                .is_none_or(|r| r.task.status != Status::Queued)
+        });
+        let confirm = tasks.settings().confirm_before_start;
+        let mode = |active: bool, key: &'static str, label: &'static str| {
+            widgets::chip(
+                key,
+                label,
+                confirm == active,
+                Toward::Right,
+                cx.listener(move |this, _, _, cx| {
+                    if let Err(error) = this
+                        .tasks
+                        .read(cx)
+                        .service()
+                        .set_confirm_before_start(active)
+                    {
+                        this.tell(crate::i18n::error(&error), cx);
+                    }
+                    cx.notify();
+                }),
+            )
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(widgets::caption(tr!("新建任务", "新建任務", "New tasks")))
+                    .child(mode(
+                        true,
+                        "queue-confirm",
+                        tr!("先确认", "先確認", "Review first"),
+                    ))
+                    .child(mode(
+                        false,
+                        "queue-quick",
+                        tr!("直接开始", "直接開始", "Start now"),
+                    )),
+            )
+            .child(self.concurrency_controls(cx))
+            .when(!pause.is_empty() || !resume.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .when(!pause.is_empty(), |d| {
+                            d.child(
+                                Button::new(
+                                    "queue-pause",
+                                    tr_format!(
+                                        "暂停下载 · {}",
+                                        "暫停下載 · {}",
+                                        "Pause downloads · {}",
+                                        pause.len()
+                                    ),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let tasks = this.tasks.read(cx);
+                                        for id in &pause {
+                                            if tasks.row(*id).is_some_and(|r| {
+                                                r.idle()
+                                                    && !r.recording()
+                                                    && !r.task.spec.is_live()
+                                                    && super::multi::row_plan(r)
+                                                        .actions
+                                                        .contains(&Action::Pause)
+                                            }) {
+                                                tasks.pause(*id);
+                                            }
+                                        }
+                                        this.close_popover(cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .when(!resume.is_empty(), |d| {
+                            d.child(
+                                Button::new(
+                                    "queue-resume",
+                                    tr_format!(
+                                        "继续下载 · {}",
+                                        "繼續下載 · {}",
+                                        "Resume downloads · {}",
+                                        resume.len()
+                                    ),
+                                    Kind::Secondary,
+                                )
+                                .size(Size::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.tasks.update(cx, |tasks, cx| {
+                                            for id in &resume {
+                                                if tasks.row(*id).is_some_and(|r| {
+                                                    r.idle()
+                                                        && !r.task.spec.is_live()
+                                                        && r.task.status == Status::Paused
+                                                        && super::multi::row_plan(r)
+                                                            .actions
+                                                            .contains(&Action::Resume)
+                                                }) {
+                                                    tasks.resume(*id, cx);
+                                                }
+                                            }
+                                        });
+                                        this.close_popover(cx);
+                                    },
+                                )),
+                            )
+                        }),
+                )
+            })
+            .child(div().h(px(1.)).bg(theme::rule()))
+    }
+
+    fn concurrency_controls(&self, cx: &Context<Self>) -> gpui_kit::Div {
+        let current = self.tasks.read(cx).settings().max_concurrent;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .child(
                 div()
                     .text_size(px(14.))
@@ -528,8 +684,9 @@ impl Shell {
                                     .update(cx, |tasks, cx| tasks.set_max_concurrent(count, cx))
                                 {
                                     this.tell(err, cx);
+                                } else if this.popover == Some(Popover::Concurrency) {
+                                    this.close_popover(cx);
                                 }
-                                this.close_popover(cx);
                             }),
                         )
                     })),
@@ -585,6 +742,23 @@ impl Shell {
                             .child(filter.short_label())
                             .when(selected, |el| el.child("✓"))
                     }),
+            )
+            .child(div().h(px(1.)).bg(theme::rule()))
+            .child(
+                Button::new(
+                    "row-density",
+                    if self.list.read(cx).compact() {
+                        tr!("标准行距", "標準行距", "Roomy rows")
+                    } else {
+                        tr!("紧凑行距", "緊湊行距", "Compact rows")
+                    },
+                    Kind::Text,
+                )
+                .size(Size::Small)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.list.update(cx, |list, cx| list.toggle_compact(cx));
+                    this.close_popover(cx);
+                })),
             )
     }
 

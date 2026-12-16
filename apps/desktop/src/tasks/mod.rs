@@ -37,7 +37,7 @@ const FREE_SPACE_INTERVAL: Duration = Duration::from_secs(10);
 const FREE_SPACE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 保存目录 `folder` 所在盘对本用户可用的字节数；目录不在（被删、所在的盘没接上）或读不出时为原因（顶栏照原样显示）。
-fn free_space(folder: &std::path::Path) -> Result<u64, String> {
+pub(crate) fn free_space(folder: &std::path::Path) -> Result<u64, String> {
     match folder.try_exists() {
         Ok(true) => fs4::available_space(folder).map_err(|error| {
             tr_format!(

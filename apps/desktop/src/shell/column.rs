@@ -174,6 +174,31 @@ impl Shell {
                     )
                     .children(status_hint),
             )
+            .when(list.selectable_count() >= 2, |d| {
+                d.child(
+                    Button::new(
+                        "select-visible",
+                        if multi_count > 0 {
+                            tr!("取消", "取消", "Cancel")
+                        } else {
+                            tr!("全选", "全選", "Select all")
+                        },
+                        Kind::Text,
+                    )
+                    .size(Size::Small)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.list.update(cx, |list, cx| {
+                            if list.is_multi() {
+                                list.clear_multi(cx)
+                            } else {
+                                list.select_all_visible(cx)
+                            }
+                        });
+                        cx.notify();
+                    })),
+                )
+            })
             .child(filter_btn)
     }
 }

@@ -103,10 +103,10 @@ fn resolve_data_dir() -> std::io::Result<DataDir> {
     DataDir::resolve(exe.parent(), local.as_deref(), roaming.as_deref())
 }
 
-/// 设置里没有保存位置时，新建任务默认保存到哪：影片目录，没有时下载目录，再没有时主目录。
+/// 设置里没有保存位置时，新建任务默认保存到哪：下载目录，没有时影片目录，再没有时主目录。
 fn default_folder() -> Option<PathBuf> {
-    dirs::video_dir()
-        .or_else(dirs::download_dir)
+    dirs::download_dir()
+        .or_else(dirs::video_dir)
         .or_else(dirs::home_dir)
 }
 
@@ -236,7 +236,7 @@ fn main() {
                 })
                 .and_then(|(Arguments { link, control_port }, data_dir)| {
                     let path = data_dir.store();
-                    let store = match Store::open(&path) {
+                    let store = match Store::open_for_desktop(&path) {
                         Ok(store) => store,
                         // 已经开着一个：把链接交给它（或请它到前台）就退出
                         Err(solen_app::Error::InUse(_)) if control_port.is_some() => {

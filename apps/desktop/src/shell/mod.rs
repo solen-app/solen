@@ -14,6 +14,7 @@ mod list;
 mod multi;
 mod notices;
 mod operations;
+mod output;
 mod paste;
 mod plugin_login;
 mod popovers;
@@ -135,7 +136,10 @@ pub struct Shell {
     /// 限速弹出层的编辑状态（与 `popover` 联动）
     speed_popover: Option<SpeedPopoverState>,
     /// 多选移除二次确认
-    confirm_multi_remove: bool,
+    confirm_multi_remove: Option<multi::Removal>,
+    outputs: HashMap<TaskId, output::Draft>,
+    focus_output: Option<TaskId>,
+    recent_folders: Vec<PathBuf>,
     /// 完成页核对校验值的输入框与已记录信号的比对记录
     checksum_input: Option<(TaskId, Entity<InputState>)>,
     checksum_input_sub: Option<Subscription>,
@@ -250,7 +254,7 @@ impl Shell {
                     by,
                 } => this.selected_changed(item, from_batch, by, window, cx),
                 ListEvent::SelectionChanged => {
-                    this.confirm_multi_remove = false;
+                    this.confirm_multi_remove = None;
                     cx.notify();
                 }
                 ListEvent::OpenConcurrency => {
@@ -343,7 +347,10 @@ impl Shell {
             search_input,
             popover: None,
             speed_popover: None,
-            confirm_multi_remove: false,
+            confirm_multi_remove: None,
+            outputs: HashMap::new(),
+            focus_output: None,
+            recent_folders: Vec::new(),
             checksum_input: None,
             checksum_input_sub: None,
             checksum_logged: HashMap::new(),
@@ -415,7 +422,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：2 条及以上有效项进入批量预览，
+    /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：多行链接进入批量预览，
     /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         crate::clipboard::mark_consumed(&text);
@@ -461,6 +468,19 @@ impl Shell {
         }
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = submitted.await else {
+                let _closed = this.update(cx, |this, cx| {
+                    this.paste.update(cx, |bar, cx| {
+                        bar.refuse(
+                            tr!(
+                                "提交意外中断，请重试",
+                                "送出意外中斷，請重試",
+                                "Submission interrupted. Try again."
+                            )
+                            .to_owned(),
+                            cx,
+                        )
+                    })
+                });
                 return;
             };
             let _closed = this.update_in(cx, |this, window, cx| match outcome {
@@ -503,6 +523,19 @@ impl Shell {
         };
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = submitted.await else {
+                let _closed = this.update(cx, |this, cx| {
+                    this.paste.update(cx, |bar, cx| {
+                        bar.refuse(
+                            tr!(
+                                "提交意外中断，请重试",
+                                "送出意外中斷，請重試",
+                                "Submission interrupted. Try again."
+                            )
+                            .to_owned(),
+                            cx,
+                        )
+                    })
+                });
                 return;
             };
             let _closed = this.update_in(cx, |this, window, cx| match outcome {
@@ -546,6 +579,7 @@ impl Shell {
             .or_else(|| pasted.refused.iter().find_map(|refusal| refusal.existing));
         if let Some(id) = target {
             self.select(id, By::Paste, cx);
+            self.focus_output = Some(id);
         }
     }
 
@@ -583,11 +617,17 @@ impl Shell {
         self.paste_clipboard(window, cx);
     }
 
-    /// 剪贴板里的文字建任务。
+    /// 将系统粘贴操作交给输入栏，保留编辑机会。
     pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         match text.filter(|text| !text.trim().is_empty()) {
-            Some(text) => self.submit(text, window, cx),
+            Some(text) => {
+                if self.question.is_none() && self.overlay.is_none() {
+                    self.viewing = false;
+                    self.paste.update(cx, |bar, cx| bar.fill(&text, window, cx));
+                    cx.notify();
+                }
+            }
             None => self.paste.update(cx, |paste, cx| {
                 paste.refuse(
                     tr!(
@@ -879,6 +919,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let had_aux = self.editing_headers.is_some() || self.replace_input.is_some();
+        self.focus_output = None;
         self.confirm_discard = None;
         self.more = None;
         self.editing_headers = None;
@@ -893,13 +934,17 @@ impl Shell {
             self.sync_clipboard_baseline_if_enabled(cx);
         }
         match by {
-            By::Click => self.viewing = true,
-            By::Paste if matches!(item, Some(SelectedItem::Batch(_))) => self.viewing = true,
+            By::Click | By::Paste => self.viewing = true,
             By::List => self.viewing = false,
-            By::Paste | By::Key => {}
+            By::Key => {}
         }
         if matches!(by, By::Click | By::Paste) {
             self.close_overlay(window, cx);
+            if matches!(by, By::Paste)
+                && let Some(SelectedItem::Task(tid)) = item
+            {
+                self.focus_output = Some(tid);
+            }
             if let Some(SelectedItem::Batch(bid)) = item
                 && self
                     .tasks
@@ -1056,7 +1101,11 @@ impl Shell {
             .as_ref()
             .is_some_and(|s| s.input.read(cx).focus_handle(cx).is_focused(window));
 
-        if replace_stage_visible
+        if self
+            .outputs
+            .values()
+            .any(|d| d.input.read(cx).focus_handle(cx).is_focused(window))
+            || replace_stage_visible
             || self.editing_headers.is_some()
             || self.stage_login.is_some()
             || paste_bar.has_uncommitted_text(cx)
@@ -1402,6 +1451,7 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_stage_inputs(window, cx);
+        self.sync_output(window, cx);
         self.sync_batch_stage(window, cx);
         self.sync_stage_plugin_login(window, cx);
         let now = Instant::now();
@@ -1511,6 +1561,7 @@ impl Render for Shell {
             .children(single_multi_bar)
             .children(popover)
             .child(self.render_notices(tasks, column, cx))
+            .children(self.removal_panel(width, height, cx))
             .children(self.render_question(width, height, cx))
     }
 }

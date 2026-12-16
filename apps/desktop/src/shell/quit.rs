@@ -2,6 +2,7 @@
 //! 窗口里盖上一块面板问；要不要问由 [`Tasks::departure`] 定，选了退出就交给 Tasks 等任务停下、补写状态后退出。
 
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     Styled as _, Window, div, px,
@@ -14,10 +15,9 @@ use crate::theme;
 use crate::ui::TITLE_HEIGHT;
 use crate::widgets::{self, Button, CONTAINER_RADIUS, Kind, Size};
 
-/// 面板的宽（窗口窄时两边各留 [`SIDE`]）与离窗口顶最多多远。
+/// 面板的宽（窗口窄时两边各留 [`SIDE`]）。
 const WIDTH: f32 = 540.;
 const SIDE: f32 = 20.;
-const TOP: f32 = 280.;
 /// 次一级的选择的高。
 const CHOICE_HEIGHT: f32 = 44.;
 
@@ -33,6 +33,7 @@ pub enum Leave {
 /// 问出的选择。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
+    Retry,
     /// 有任务的状态没写进存储，仍然退出
     Leave,
     Background,
@@ -75,7 +76,7 @@ impl Prompt {
             ..
         } = self
         else {
-            return vec![Choice::Leave];
+            return vec![Choice::Retry, Choice::Leave];
         };
         let mut choices = Vec::new();
         if *background && crate::main_window::back(cx).is_some() {
@@ -127,14 +128,6 @@ impl Prompt {
                         ));
                     }
                 }
-                detail.push(
-                    tr!(
-                        "暂停的任务下次打开后可以继续。",
-                        "暫停的任務下次開啟後可以繼續。",
-                        "Resume paused tasks when you reopen Solen."
-                    )
-                    .to_owned(),
-                );
                 if *recording {
                     detail.push(
                         tr!(
@@ -161,6 +154,7 @@ impl Prompt {
 impl Choice {
     fn label(self) -> &'static str {
         match self {
+            Self::Retry => tr!("重试保存并退出", "重試儲存並結束", "Retry saving and quit"),
             Self::Leave => tr!("仍然退出", "仍然結束", "Quit anyway"),
             Self::Background => tr!("在后台继续", "在背景繼續", "Keep running in background"),
             Self::Pause => tr!("全部暂停并退出", "全部暫停並結束", "Pause all and quit"),
@@ -311,6 +305,40 @@ impl Shell {
                     cx.listener(move |this, _, window, cx| this.answer(choice, window, cx)),
                 )
             });
+        let restart = self
+            .tasks
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|row| {
+                matches!(question.prompt, Prompt::Busy { .. })
+                    && row.task.status == Status::Running
+                    && row.task.spec.file().is_some()
+                    && !row.resumable()
+            })
+            .map(|row| {
+                let mut label = row.task.spec.title.clone();
+                if let Some(amount) = crate::tasks::FileAmount::of(row) {
+                    let bytes = crate::format::bytes(amount.bytes);
+                    label.push_str(&tr_format!(
+                        " · 已下载 {bytes}",
+                        " · 已下載 {bytes}",
+                        " · {bytes} downloaded"
+                    ));
+                }
+                widgets::note(label, true)
+            })
+            .collect::<Vec<_>>();
+        let warning = (!restart.is_empty()).then(|| {
+            widgets::note(
+                tr!(
+                    "以下任务不支持续传，暂停后将从头下载",
+                    "以下任務不支援續傳，暫停後將從頭下載",
+                    "These downloads will restart from the beginning if paused"
+                ),
+                true,
+            )
+        });
         let panel = div()
             .w(px(WIDTH.min(width - 2. * SIDE)))
             .p(px(30.))
@@ -327,7 +355,22 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .child(widgets::note(detail, false).line_height(px(22.)))
+            .max_h(px(height - TITLE_HEIGHT - 28.))
+            .child(
+                div()
+                    .id("quit-details")
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .children(
+                        (!detail.is_empty())
+                            .then(|| widgets::note(detail, false).line_height(px(22.))),
+                    )
+                    .children(warning)
+                    .children(restart),
+            )
             .child(
                 div()
                     .flex()
@@ -357,7 +400,7 @@ impl Shell {
                         .left_0()
                         .right_0()
                         .bottom_0()
-                        .pt(px(TOP.min(height * 0.31) - TITLE_HEIGHT))
+                        .justify_center()
                         .flex()
                         .flex_col()
                         .items_center()
@@ -394,6 +437,14 @@ fn answered(tasks: &mut Tasks, choice: Choice, cx: &mut Context<Tasks>) -> After
         Quit::Staying | Quit::Waiting | Quit::Leaving => (false, false),
     };
     let after = match choice {
+        Choice::Retry => {
+            if tasks.reopened_while_asking() {
+                After::Nothing
+            } else {
+                tasks.stay_unanswered();
+                After::AskQuit
+            }
+        }
         Choice::Leave => {
             if !tasks.reopened_while_asking() {
                 tasks.leave(cx);

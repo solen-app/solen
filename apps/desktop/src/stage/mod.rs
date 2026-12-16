@@ -276,40 +276,47 @@ pub fn offer(row: &Row) -> Option<&Offer> {
 /// 等用户的任务 `row` 对可选项 `offer` 的默认选择：开启按类型分目录且未显式指定目录时预填归入后的目录。
 /// 已定稿任务（如 `Kind::Web` 因账号失效进入 `Ask::AccountRequired`）直接沿用任务自身的保存目录。
 pub fn default_picks(row: &Row, offer: &Offer, settings: Option<&solen_app::Settings>) -> Picks {
-    let Some(pending) = row.task.spec.pending() else {
-        return Picks::new(offer, row.since, crate::tasks::folder(&row.task.spec));
-    };
-    let mut folder = pending.folder.clone();
-    if pending.auto_categorize
-        && let Some(settings) = settings
-        && settings.categorize
-    {
-        let category = match offer {
-            Offer::Quality(_) | Offer::Confirm(solen_app::Recognized::Hls(_)) => {
-                Some(solen_app::Category::Video)
-            }
-            Offer::WebQuality(resolved) => Some(
-                if resolved.choices.first().is_some_and(|c| c.video.is_none()) {
-                    solen_app::Category::Audio
-                } else {
-                    solen_app::Category::Video
-                },
-            ),
-            Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
-                Some(solen_app::Category::Torrent)
-            }
-            Offer::Confirm(solen_app::Recognized::File(_)) => Some(
-                settings
-                    .categories
-                    .classify_file(row.task.spec.title.as_str()),
-            ),
-            _ => None,
-        };
-        if let Some(category) = category {
-            folder = settings.resolve_folder(&folder, pending.auto_categorize, category);
-        }
+    let mut picks = Picks::new(offer, row.since, crate::tasks::folder(&row.task.spec));
+    refresh_folder(row, offer, settings, &mut picks);
+    picks
+}
+
+pub fn refresh_folder(
+    row: &Row,
+    offer: &Offer,
+    settings: Option<&solen_app::Settings>,
+    picks: &mut Picks,
+) {
+    if picks.manual_folder {
+        return;
     }
-    Picks::new(offer, row.since, folder)
+    let Some(pending) = row.task.spec.pending() else {
+        return;
+    };
+    picks.folder = pending.folder.clone();
+    let Some(settings) = settings.filter(|s| s.categorize && pending.auto_categorize) else {
+        return;
+    };
+    let category = match offer {
+        Offer::Quality(_) | Offer::Confirm(solen_app::Recognized::Hls(_)) => {
+            if picks.audio_only {
+                solen_app::Category::Audio
+            } else {
+                solen_app::Category::Video
+            }
+        }
+        Offer::WebQuality(resolved) => settings
+            .categories
+            .classify_web(&resolved.choices[picks.tier]),
+        Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
+            solen_app::Category::Torrent
+        }
+        Offer::Confirm(solen_app::Recognized::File(_)) => {
+            settings.categories.classify_file(&row.task.spec.title)
+        }
+        _ => return,
+    };
+    picks.folder = settings.resolve_folder(&pending.folder, true, category);
 }
 
 /// 日冕点亮到哪（0 到 1）。

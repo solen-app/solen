@@ -30,6 +30,7 @@ impl Shell {
             .cloned()
             .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
         change(&mut picks, offer);
+        stage::refresh_folder(row, offer, Some(tasks.settings()), &mut picks);
         self.picks.insert(id, picks);
         cx.notify();
     }
@@ -102,8 +103,20 @@ impl Shell {
         match answer {
             None => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
             Some(Ok(answer)) => {
-                self.tasks
-                    .update(cx, |tasks, cx| tasks.choose(id, answer, cx));
+                let draft = self.outputs.get(&id);
+                if draft.is_some_and(|d| !d.ready()) {
+                    return;
+                }
+                let name = draft.and_then(|d| d.name.clone());
+                if self
+                    .tasks
+                    .update(cx, |tasks, cx| tasks.choose_output(id, answer, name, cx))
+                    && let Some(picks) = self.picks.get(&id).filter(|p| p.manual_folder)
+                {
+                    self.recent_folders.retain(|path| path != &picks.folder);
+                    self.recent_folders.insert(0, picks.folder.clone());
+                    self.recent_folders.truncate(3);
+                }
             }
             Some(Err(reason)) => self.tell(reason.to_owned(), cx),
         }

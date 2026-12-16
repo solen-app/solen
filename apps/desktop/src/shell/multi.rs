@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -37,13 +38,19 @@ pub(super) struct MultiSummary {
     pub failed_retryable: usize,
     pub limitable: usize,
     pub total_size: u64,
+    pub unknown: usize,
     pub downloaded: u64,
     pub speed: f64,
     pub remaining: Option<Duration>,
     pub overall_mode: Mode,
 }
 
-fn row_plan(row: &Row) -> solen_app::Plan {
+pub(super) struct Removal {
+    action: Action,
+    ids: Vec<TaskId>,
+}
+
+pub(super) fn row_plan(row: &Row) -> solen_app::Plan {
     plan(
         &row.task,
         Situation {
@@ -54,6 +61,20 @@ fn row_plan(row: &Row) -> solen_app::Plan {
             plugin_installable: false,
         },
     )
+}
+
+/// 只对有实际下载速度和剩余字节数的传输估时。
+pub(super) fn row_eta(row: &Row, now: Instant) -> Option<Duration> {
+    if row.task.status != Status::Running || row.recording() || row.written_share().is_some() {
+        return None;
+    }
+    let amount = FileAmount::of(row)?;
+    let bytes = amount.total?.checked_sub(amount.bytes)?;
+    let rate = row.rate.bytes_per_second(now);
+    if bytes == 0 || rate <= 0. {
+        return None;
+    }
+    Duration::try_from_secs_f64(bytes as f64 / rate).ok()
 }
 
 impl Shell {
@@ -75,9 +96,10 @@ impl Shell {
             failed_retryable: 0,
             limitable: 0,
             total_size: 0,
+            unknown: 0,
             downloaded: 0,
             speed: 0.0,
-            remaining: None,
+            remaining: Some(Duration::ZERO),
             overall_mode: Mode::Paused { progress: 0.0 },
         };
         let mut shares = Vec::new();
@@ -132,25 +154,31 @@ impl Shell {
             {
                 s.limitable += 1;
             }
-            if let Some(amount) = FileAmount::of(row) {
-                s.downloaded += amount.bytes;
-                s.total_size += amount.total.unwrap_or(amount.bytes);
-            } else if let Some(amount) = Amount::of(row) {
-                s.downloaded += amount.bytes;
-                s.total_size += amount.bytes;
-            } else if let Some(res) = &row.task.result {
+            if let Some(res) = &row.task.result {
                 s.downloaded += res.bytes;
                 s.total_size += res.bytes;
+                continue;
             }
+            let file = FileAmount::of(row);
+            let bytes = file
+                .as_ref()
+                .map(|a| a.bytes)
+                .or_else(|| Amount::of(row).map(|a| a.bytes))
+                .unwrap_or(0);
+            s.downloaded += bytes;
+            let Some(total) = file.and_then(|a| a.total) else {
+                s.unknown += 1;
+                s.remaining = None;
+                continue;
+            };
+            s.total_size += total;
+            let eta = row_eta(row, now);
+            s.remaining = s.remaining.zip(eta).map(|(a, b)| a.max(b));
         }
-        if s.speed > 0.0 && s.total_size > s.downloaded {
-            s.remaining = Some(Duration::from_secs_f64(
-                (s.total_size - s.downloaded) as f64 / s.speed,
-            ));
-        }
+        s.remaining = s.remaining.filter(|eta| !eta.is_zero());
         let avg = if !shares.is_empty() {
             shares.iter().sum::<f32>() / shares.len() as f32
-        } else if s.total_size > 0 {
+        } else if s.total_size > 0 && s.unknown == 0 {
             (s.downloaded as f64 / s.total_size as f64).min(1.0) as f32
         } else {
             0.0
@@ -193,13 +221,18 @@ impl Shell {
         );
         let disc = stage::disc(disc_center, mini_radius, summary.overall_mode, div(), cx);
 
+        let size_label = if summary.unknown > 0 {
+            tr!("已知大小", "已知大小", "Known size")
+        } else {
+            tr!("合计大小", "合計大小", "Total size")
+        };
         let stats_row = widgets::stats(
             vec![
                 if summary.total_size > 0 {
                     let (n, u) = stage_split_bytes(summary.total_size);
-                    Stat::new(tr!("合计大小", "合計大小", "Total size"), n).unit(u)
+                    Stat::new(size_label, n).unit(u)
                 } else {
-                    Stat::new(tr!("合计大小", "合計大小", "Total size"), "—")
+                    Stat::new(size_label, "—")
                 },
                 if summary.downloaded > 0 {
                     let (n, u) = stage_split_bytes(summary.downloaded);
@@ -263,26 +296,7 @@ impl Shell {
         }
         let hint_text = (!hints.is_empty()).then(|| hints.join(" · "));
 
-        let remove_btn = if self.confirm_multi_remove {
-            Button::new(
-                "multi-remove",
-                tr_format!(
-                    "再次点击移除 {count} 项",
-                    "再次按一下移除 {count} 項",
-                    "Click again to remove {count}"
-                ),
-                ButtonKind::Warn,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.multi_remove(true, cx)))
-        } else {
-            Button::new(
-                "multi-remove",
-                tr!("移除", "移除", "Remove"),
-                ButtonKind::Text,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.multi_remove(false, cx)))
-        };
-
+        let remove_btn = self.removal_buttons(cx);
         div()
             .absolute()
             .top_0()
@@ -390,7 +404,9 @@ impl Shell {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_none()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .justify_end()
                                     .items_center()
                                     .gap(px(8.))
                                     .child(remove_btn)
@@ -530,26 +546,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.multi_resume(cx))),
                 )
             })
-            .child(
-                Button::new(
-                    "s-multi-remove",
-                    if self.confirm_multi_remove {
-                        tr!("确认移除", "確認移除", "Confirm")
-                    } else {
-                        tr!("移除", "移除", "Remove")
-                    },
-                    if self.confirm_multi_remove {
-                        ButtonKind::Warn
-                    } else {
-                        ButtonKind::Text
-                    },
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let confirmed = this.confirm_multi_remove;
-                    this.multi_remove(confirmed, cx);
-                })),
-            )
+            .child(self.removal_buttons(cx))
             .when(has_more, |bar| {
                 bar.child(
                     Button::new(
@@ -633,28 +630,204 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn multi_remove(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        if !confirmed {
-            self.confirm_multi_remove = true;
-            cx.notify();
-            return;
+    fn targets(&self, action: Action, cx: &Context<Self>) -> Vec<TaskId> {
+        let tasks = self.tasks.read(cx);
+        self.list
+            .read(cx)
+            .multi_selected()
+            .into_iter()
+            .filter(|id| {
+                tasks
+                    .row(*id)
+                    .is_some_and(|row| row.idle() && row_plan(row).actions.contains(&action))
+            })
+            .collect()
+    }
+
+    fn removal_buttons(&self, cx: &Context<Self>) -> Div {
+        let mut buttons = div().flex().items_center().gap(px(4.));
+        for (action, key) in [
+            (Action::Forget, "multi-forget"),
+            (Action::Discard, "multi-discard"),
+        ] {
+            let ids = self.targets(action, cx);
+            let n = ids.len();
+            if n == 0 {
+                continue;
+            }
+            let label = if action == Action::Forget {
+                tr_format!(
+                    "移除 {n} 条记录…",
+                    "移除 {n} 筆紀錄…",
+                    "Remove records ({n})…"
+                )
+            } else {
+                tr_format!("放弃 {n} 项…", "放棄 {n} 項…", "Discard ({n})…")
+            };
+            buttons = buttons.child(
+                Button::new(key, label, ButtonKind::Text)
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.targets(action, cx) == ids {
+                            this.confirm_multi_remove = Some(Removal {
+                                action,
+                                ids: ids.clone(),
+                            });
+                            this.question_focus.focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
         }
-        self.confirm_multi_remove = false;
-        let ids = self.list.read(cx).multi_selected();
+        buttons
+    }
+
+    pub(super) fn removal_panel(&self, width: f32, height: f32, cx: &Context<Self>) -> Option<Div> {
+        let r = self.confirm_multi_remove.as_ref()?;
+        if self.question.is_some() {
+            return None;
+        }
+        let tasks = self.tasks.read(cx);
+        let discard = r.action == Action::Discard;
+        let unchanged = self.targets(r.action, cx) == r.ids;
+        let n = r.ids.len();
+        let title = if discard {
+            tr_format!(
+                "放弃 {n} 个任务并清除已下载内容？",
+                "放棄 {n} 個任務並清除已下載內容？",
+                "Discard {n} tasks and delete partial downloads?"
+            )
+        } else {
+            tr_format!(
+                "移除 {n} 条记录并保留文件？",
+                "移除 {n} 筆紀錄並保留檔案？",
+                "Remove {n} records and keep the files?"
+            )
+        };
+        let rows = r
+            .ids
+            .iter()
+            .filter_map(|id| tasks.row(*id))
+            .map(|row| multi_table_row(row, tasks.queue_rank(row.task.id), Instant::now()));
+        let action = if discard {
+            tr!("放弃并删除", "放棄並刪除", "Discard and delete")
+        } else {
+            tr!("仅移除记录", "僅移除紀錄", "Remove records")
+        };
+        let panel = div()
+            .w(px(680_f32.min(width - 32.)))
+            .max_h(px(height - TITLE_HEIGHT - 24.))
+            .p(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .rounded(px(CONTAINER_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::outline())
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("removal-items")
+                    .min_h_0()
+                    .max_h(px(height * 0.5))
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+            .when(!unchanged, |d| {
+                d.child(widgets::note(
+                    tr!(
+                        "任务已变化，请重新选择",
+                        "任務已變更，請重新選擇",
+                        "Tasks changed. Select them again."
+                    ),
+                    true,
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(
+                        Button::new(
+                            "remove-cancel",
+                            tr!("取消", "取消", "Cancel"),
+                            ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_multi_remove = None;
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                    )
+                    .when(unchanged, |d| {
+                        d.child(
+                            Button::new("remove-yes", action, ButtonKind::Warn).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    if this.confirm_removal(cx) {
+                                        this.focus.focus(window, cx);
+                                    }
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(theme::alpha(gpui_kit::black(), 0.62))
+                .child(
+                    div()
+                        .id("remove-panel")
+                        .occlude()
+                        .absolute()
+                        .top(px(TITLE_HEIGHT))
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(panel)
+                        .focus_trap("remove-trap", &self.question_focus),
+                ),
+        )
+    }
+
+    fn confirm_removal(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.confirm_multi_remove.as_ref() else {
+            return false;
+        };
+        if self.targets(r.action, cx) != r.ids {
+            cx.notify();
+            return false;
+        }
+        let Some(r) = self.confirm_multi_remove.take() else {
+            return false;
+        };
         self.tasks.update(cx, |tasks, cx| {
-            for id in ids {
-                let Some(row) = tasks.row(id) else {
-                    continue;
-                };
-                if row_plan(row).actions.contains(&Action::Forget) {
-                    tasks.forget(id, cx);
-                } else {
-                    tasks.discard(id);
+            for id in r.ids {
+                match r.action {
+                    Action::Forget => tasks.forget(id, cx),
+                    Action::Discard => tasks.discard(id),
+                    _ => {
+                        unreachable!("a removal must either forget the record or discard the task")
+                    }
                 }
             }
         });
         self.list.update(cx, |list, cx| list.clear_multi(cx));
         cx.notify();
+        true
     }
 }
 
@@ -703,6 +876,14 @@ fn multi_subtitle(s: &MultiSummary) -> String {
     }
     if s.done > 0 {
         parts.push(tr_format!("{} 已完成", "{} 已完成", "{} done", s.done));
+    }
+    if s.unknown > 0 {
+        parts.push(tr_format!(
+            "{} 项大小未知",
+            "{} 項大小未知",
+            "{} sizes unknown",
+            s.unknown
+        ));
     }
     parts.join(" · ")
 }
@@ -780,6 +961,8 @@ fn multi_table_row(row: &Row, queue_rank: Option<u32>, now: Instant) -> Div {
         }
     } else if let Some(res) = &row.task.result {
         format::bytes(res.bytes)
+    } else if let Some(amount) = Amount::of(row) {
+        format::bytes(amount.bytes)
     } else if let Some(file) = row.task.spec.file()
         && let Some(len) = file.expected.length
     {

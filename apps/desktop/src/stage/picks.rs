@@ -26,6 +26,7 @@ pub struct Picks {
     pub cloud: bool,
     /// 保存目录（绝对路径）
     pub folder: PathBuf,
+    pub manual_folder: bool,
 }
 
 /// 用户在舞台上点的一下。
@@ -45,6 +46,7 @@ pub enum Pick {
     ExcludeSmallJunk,
     Cloud(bool),
     Folder(PathBuf),
+    DefaultFolder,
 }
 
 impl Picks {
@@ -90,6 +92,7 @@ impl Picks {
             wanted,
             cloud: false,
             folder,
+            manual_folder: false,
         }
     }
 
@@ -147,7 +150,11 @@ impl Picks {
                 }
             }
             Pick::Cloud(cloud) => self.cloud = cloud,
-            Pick::Folder(folder) => self.folder = folder,
+            Pick::Folder(folder) => {
+                self.folder = folder;
+                self.manual_folder = true;
+            }
+            Pick::DefaultFolder => self.manual_folder = false,
             Pick::Tier(_) => {}
         }
     }
