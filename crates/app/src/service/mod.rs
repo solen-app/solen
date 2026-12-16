@@ -4611,11 +4611,7 @@ impl Shared {
             let result = run.work.await;
             let (status, result, leftovers) = match result {
                 Ok(output) => {
-                    let result = Finished {
-                        duration: None,
-                        bytes: output.bytes,
-                        resolution: None,
-                    };
+                    let result = Finished::files(output.bytes);
                     (Status::Done, Some(result), output.leftovers)
                 }
                 Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
@@ -4644,14 +4640,7 @@ impl Shared {
         self.tracker.spawn(async move {
             let ended = run.work.await;
             let (status, result) = match ended.outcome {
-                Outcome::Finished(bytes) => (
-                    Status::Done,
-                    Some(Finished {
-                        duration: None,
-                        bytes,
-                        resolution: None,
-                    }),
-                ),
+                Outcome::Finished(bytes) => (Status::Done, Some(Finished::files(bytes))),
                 Outcome::Paused => (Status::Paused, None),
                 Outcome::Failed(failure) => (Status::Failed(failure), None),
             };
@@ -5192,6 +5181,7 @@ async fn finished_result(output: &Output, declared: Duration) -> Result<Finished
             .or(audio_duration)
             .or((declared > Duration::ZERO).then_some(declared)),
         bytes,
+        segment_bytes: output.merged.is_none(),
         resolution: video
             .map(|(_, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),

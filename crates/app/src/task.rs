@@ -612,10 +612,24 @@ pub struct Task {
 pub struct Finished {
     /// MP4 里视频流的时长，没有 MP4 或没有视频流时为第 0 条轨分片的声明时长之和；都没有时与文件任务为 None
     pub duration: Option<std::time::Duration>,
-    /// 主输出文件的字节数。只保存本地 HLS 时为解密后分片与 init 段的总字节数，BT 为选中文件的总字节数
+    /// 主输出文件的字节数，BT 和云离线为所下载文件的总量。分片总量见 [`Self::segment_bytes`]。
     pub bytes: u64,
+    /// 为真时 [`Self::bytes`] 统计解密后的分片与 init 段，不能用于核对合并文件的大小。
+    pub segment_bytes: bool,
     /// MP4 里视频流的宽与高；没有时与文件任务为 None
     pub resolution: Option<(u32, u32)>,
+}
+
+impl Finished {
+    /// 只记录输出文件的总字节数。
+    pub(crate) fn files(bytes: u64) -> Self {
+        Self {
+            duration: None,
+            bytes,
+            segment_bytes: false,
+            resolution: None,
+        }
+    }
 }
 
 impl From<&hs_m3u8_core::FileInfo> for Expected {

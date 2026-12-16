@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 22] = [
+const MIGRATIONS: [Migration; 23] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -53,7 +53,19 @@ const MIGRATIONS: [Migration; 22] = [
     rebuild_with_plugin_accounts,
     add_clipboard_monitor,
     add_recording_log,
+    add_segment_bytes,
 ];
+
+/// 第 23 版：已有 HLS 结果按分片总量标记，保留原始字节数，不据此推算合并文件的大小。
+fn add_segment_bytes(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN segment_bytes INTEGER NOT NULL DEFAULT 0 CHECK (
+            segment_bytes = 0 OR (segment_bytes = 1 AND kind = 'hls' AND bytes IS NOT NULL)
+         );
+         UPDATE task SET segment_bytes = 1 WHERE kind = 'hls' AND bytes IS NOT NULL;",
+    )?;
+    Ok(())
+}
 
 /// 第 22 版：录制记录随任务保存。未录制或没有历史记录的任务为 NULL。
 fn add_recording_log(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1527,7 +1539,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes, recording";
+                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2909,8 +2921,8 @@ pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result
     let bytes = i64::try_from(result.bytes).expect("字节数远小于 i64 的上限");
     let (width, height) = result.resolution.unzip();
     if tx.execute(
-        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5 WHERE id = ?1",
-        params![id.0, millis, bytes, width, height],
+        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5, segment_bytes = ?6 WHERE id = ?1",
+        params![id.0, millis, bytes, width, height, result.segment_bytes],
     )? == 0
     {
         return Err(Error::NotFound(id));
@@ -3670,6 +3682,7 @@ struct Row {
     account_wait: Option<String>,
     web_saved_bytes: i64,
     recording: Option<String>,
+    segment_bytes: bool,
 }
 
 impl Row {
@@ -3741,6 +3754,7 @@ impl Row {
             account_wait: row.get(63)?,
             web_saved_bytes: row.get(64)?,
             recording: row.get(65)?,
+            segment_bytes: row.get(66)?,
         })
     }
 
@@ -3937,6 +3951,7 @@ impl Row {
                     .transpose()
                     .map_err(|_| corrupt("时长"))?,
                 bytes: u64::try_from(bytes).map_err(|_| corrupt("字节数"))?,
+                segment_bytes: self.segment_bytes,
                 resolution: width.zip(height),
             }),
             _ => return Err(corrupt("写出的结果")),
@@ -7203,6 +7218,64 @@ mod tests {
         drop(tx);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v23_marks_only_existing_hls_results_as_segment_bytes_until_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.sqlite");
+        let (media, file, unfinished) = {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..21] {
+                migration(&tx).unwrap();
+            }
+            let media = insert(
+                &tx,
+                &spec(OutputSpec::Mp4(m("a.mp4"))),
+                Some(&m("a.hsdl")),
+                None,
+                1,
+            )
+            .unwrap();
+            let file = insert(&tx, &file_spec(m("b.zip")), Some(&m("b.hsdl")), None, 2).unwrap();
+            let unfinished = insert(
+                &tx,
+                &spec(OutputSpec::Mp4(m("c.mp4"))),
+                Some(&m("c.hsdl")),
+                None,
+                3,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE task SET status = 'done', bytes = 4096 WHERE id IN (?1, ?2)",
+                params![media.0, file.0],
+            )
+            .unwrap();
+            tx.pragma_update(None, "user_version", 21).unwrap();
+            tx.commit().unwrap();
+            (media, file, unfinished)
+        };
+        {
+            let mut store = Store::open(&path).unwrap();
+            let tx = store.transaction().unwrap();
+            let result = get(&tx, media).unwrap().unwrap().result.unwrap();
+            assert_eq!(result.bytes, 4096);
+            assert!(result.segment_bytes);
+            assert_eq!(
+                get(&tx, file).unwrap().unwrap().result,
+                Some(Finished::files(4096))
+            );
+            assert!(get(&tx, unfinished).unwrap().unwrap().result.is_none());
+            set_result(&tx, media, &Finished::files(3520)).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        let result = get(&tx, media).unwrap().unwrap().result.unwrap();
+        assert_eq!(result.bytes, 3520);
+        assert!(!result.segment_bytes);
     }
 
     #[test]

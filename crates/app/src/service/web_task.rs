@@ -401,11 +401,7 @@ impl Shared {
             None => vec![lanes[0].file(&verified_dir), lanes[0].file(&work_dir)],
         };
         if placed(&work_dir, &candidate_sources, &target_output).await? {
-            return Ok(Finished {
-                duration: None,
-                bytes: size_of(&target_output).await?,
-                resolution: None,
-            });
+            return Ok(Finished::files(size_of(&target_output).await?));
         }
 
         if let Some(parent) = target_output.parent() {
@@ -521,6 +517,7 @@ impl Shared {
         Ok(Finished {
             duration,
             bytes: size_of(&target_output).await?,
+            segment_bytes: false,
             resolution,
         })
     }

@@ -1615,6 +1615,7 @@ mod tests {
             result: Some(Finished {
                 duration: Some(Duration::from_secs(120)),
                 bytes: 220_700_000,
+                segment_bytes: false,
                 resolution: Some((1920, 1080)),
             }),
             write_only: false,

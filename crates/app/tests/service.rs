@@ -335,6 +335,11 @@ fn a_task_downloads_and_is_recorded_as_done() {
     assert_eq!(done.status, Status::Done);
     let result = done.result.expect("完成时记下写出的结果");
     assert!(result.bytes > 0 && result.duration.is_some(), "{result:?}");
+    assert!(!result.segment_bytes);
+    assert_eq!(
+        result.bytes,
+        folder.join("index.mp4").metadata().unwrap().len()
+    );
     assert_eq!(done.total, Some(2));
     assert!(done.finished_at.is_some() && !done.active.is_zero());
     assert!(matches!(
@@ -869,6 +874,7 @@ fn a_paused_task_can_switch_to_local_hls() {
     assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
     assert!(folder.join("index").join("index.m3u8").is_file());
     assert!(!folder.join("index.mp4").exists());
+    assert!(service.task(id).unwrap().result.unwrap().segment_bytes);
 }
 
 /// 只回 403 的 HTTP 代理：记下经它的请求行。
