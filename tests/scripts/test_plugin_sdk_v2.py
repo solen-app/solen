@@ -266,6 +266,55 @@ def test_multiplex_cancel_keeps_sibling_download_alive_and_throttles(tmp_path: P
             stream.close()
 
 
+def test_control_applies_to_queued_downloads() -> None:
+    plugin = Plugin("mux-queued", "1.0.0", protocol=EXPECTED_PROTOCOL_V2, session_mode="multiplex")
+    release = threading.Event()
+
+    @plugin.op("resolve")
+    def resolve(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        ctx.stage("started")
+        assert release.wait(timeout=5)
+        return {}
+
+    @plugin.op("download")
+    def download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return {"proxy": req["proxy"], "speed": ctx.speed_limit}
+
+    req_r, req_w = _open_pipe_pair()
+    rep_r, rep_w = _open_pipe_pair()
+    server = threading.Thread(
+        target=plugin.serve_streams, args=(req_r, rep_w), kwargs={"exit_on_abort": False}, daemon=True
+    )
+    server.start()
+    try:
+        _send(req_w, {"id": 0, "op": "hello", "protocol": EXPECTED_PROTOCOL_V2, "session": {"mode": "multiplex"}})
+        assert "ok" in _recv(rep_r)
+        workers = solen_plugin.MULTIPLEX_WORKERS
+        for rid in range(1, workers + 1):
+            _send(req_w, {"id": rid, "op": "resolve"})
+            assert _recv(rep_r) == {"id": rid, "stage": "started"}
+        queued = workers + 1
+        proxy = "socks5://127.0.0.1:1080"
+        _send(req_w, {"id": queued, "op": "download", "proxy": "", "speed_limit": 3000})
+        _send(req_w, {"id": queued + 1, "op": "control", "proxy": proxy, "downloads": {str(queued): 100}})
+        assert _recv(rep_r) == {"id": queued + 1, "ok": {}}
+        release.set()
+        replies = [_recv(rep_r) for _ in range(queued)]
+        assert {"id": queued, "ok": {"proxy": proxy, "speed": 100}} in replies
+
+        # 控制帧之后的请求仍可使用系统代理针对具体网址的绕过结果。
+        _send(req_w, {"id": queued + 2, "op": "download", "proxy": ""})
+        assert _recv(rep_r) == {"id": queued + 2, "ok": {"proxy": "", "speed": None}}
+        _send(req_w, {"id": queued + 3, "op": "shutdown"})
+        assert _recv(rep_r) == {"id": queued + 3, "ok": {}}
+    finally:
+        release.set()
+        req_w.close()
+        server.join(timeout=3)
+        for stream in (req_r, rep_w, rep_r):
+            stream.close()
+
+
 def test_reply_channel_seals_closed_request_ids() -> None:
     buf = io.StringIO()
     plugin = Plugin("seal", "1.0.0", protocol=EXPECTED_PROTOCOL_V2, session_mode="stateless")

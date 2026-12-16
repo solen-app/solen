@@ -311,8 +311,6 @@ class _RateController:
                     bucket = self._request_buckets.get(did)
                     if bucket is not None:
                         bucket.set_rate(lim, now)
-                    else:
-                        self._request_buckets[did] = _TokenBucket(lim, now)
             snapshot = ControlUpdate(
                 proxy=self._proxy,
                 speed_limit=self._process_bucket.rate,
@@ -917,10 +915,14 @@ class Plugin:
                 tok.cancel()
             state.rate_controller.mark_shutdown()
 
-        def run_worker(req_id: int, op_name: str, req: dict[str, object], token: _CancelToken) -> None:
-            if op_name == "download":
-                state.rate_controller.bind_request(req_id, _opt_int(req.get("speed_limit")))
+        def run_worker(
+            req_id: int, op_name: str, req: dict[str, object], token: _CancelToken, queued_proxy: str
+        ) -> None:
             try:
+                # 队列里的请求也可能先收到 control。代理没变时保留宿主按目标网址选出的直连或代理。
+                current_proxy = state.rate_controller.proxy
+                if "proxy" in req and current_proxy != queued_proxy:
+                    req["proxy"] = current_proxy
                 ctx = state.context(
                     req_id,
                     functools.partial(channel.write_intermediate, req_id),
@@ -940,7 +942,9 @@ class Plugin:
             tokens_lock=tokens_lock,
             active_tokens=active_tokens,
             cancel_all_active=cancel_all_active,
-            submit_worker=lambda rid, op_n, r, tok: pool.submit(functools.partial(run_worker, rid, op_n, r, tok)),
+            submit_worker=lambda rid, op_n, r, tok: pool.submit(
+                functools.partial(run_worker, rid, op_n, r, tok, state.rate_controller.proxy)
+            ),
         )
 
         try:
@@ -1009,6 +1013,8 @@ class Plugin:
         token = _CancelToken()
         with runtime.tokens_lock:
             runtime.active_tokens[req_id] = token
+        if op_name == "download":
+            runtime.state.rate_controller.bind_request(req_id, _opt_int(req.get("speed_limit")))
         runtime.submit_worker(req_id, op_name, req, token)
         return True
 
