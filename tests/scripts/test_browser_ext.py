@@ -186,6 +186,17 @@ for (const first of [post, get]) {{
   else assert.equal(matched.tabId, get.tabId);
 }}
 
+// 响应和跳转晚于放行窗口。反过来，跳转时才按下 Option 也不应影响已发起的下载。
+for (const bypass of [true, false]) {{
+  const slow = new DownloadRequests();
+  const next = {{ ...get, url: "https://cdn.example.test/slow.zip" }};
+  slow.observe(get, 0, bypass);
+  slow.observe({{ ...get, statusCode: 302 }}, 3000);
+  slow.observe(next, 3001, !bypass);
+  slow.observe({{ ...next, statusCode: 200 }}, 6000);
+  assert.equal(slow.match({{ ...item, finalUrl: next.url }}, 6001).altBypass, bypass);
+}}
+
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store
 assert.equal(isPrivateCookieStore("firefox-private"), true);
 assert.equal(isPrivateCookieStore("1"), true);

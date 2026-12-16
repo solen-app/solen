@@ -75,7 +75,6 @@ const requests = new DownloadRequests();
 
 /** @type {Map<number, number>} 按 tabId 记录 Option/Alt 按下放行截止时间戳 */
 const altBypassByTab = new Map();
-let globalAltBypassUntil = 0;
 
 /** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
 const tabMedia = new Map();
@@ -707,8 +706,7 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     return;
   }
 
-  const { tabId, url: downloadUrl } = request;
-  const altBypass = now < Math.max(altBypassByTab.get(tabId) || 0, globalAltBypassUntil);
+  const { tabId, url: downloadUrl, altBypass } = request;
   inFlightDownloads.add(item.id);
   try {
     if (!hostState.appRunning || now - hostState.lastCheckedAt > 5000) {
@@ -914,7 +912,10 @@ if (api.contextMenus?.onClicked) {
 
 if (api.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
-    (details) => requests.observe(details),
+    (details) => {
+      const now = Date.now();
+      requests.observe(details, now, now < (altBypassByTab.get(details.tabId) ?? 0));
+    },
     { urls: ["http://*/*", "https://*/*"] },
   );
 
@@ -985,10 +986,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // 来自内容脚本：Option / Alt 临时放行按键
   if (msg.type === "alt_bypass") {
-    const until = Date.now() + ALT_BYPASS_WINDOW_MS;
-    globalAltBypassUntil = until;
     if (sender.tab && typeof sender.tab.id === "number") {
-      altBypassByTab.set(sender.tab.id, until);
+      altBypassByTab.set(sender.tab.id, Date.now() + ALT_BYPASS_WINDOW_MS);
     }
     sendResponse({ ok: true });
     return false;

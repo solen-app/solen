@@ -116,13 +116,15 @@ export function isPrivateCookieStore(storeId) {
 export class DownloadRequests {
   byId = new Map();
 
-  observe({ requestId, method, url, tabId, type, statusCode }, now = Date.now()) {
+  observe({ requestId, method, url, tabId, type, statusCode }, now = Date.now(), altBypass = false) {
     if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
     const prior = this.byId.get(requestId);
     this.byId.set(requestId, {
       initial: prior?.initial ?? url,
       url,
-      tabId,
+      tabId: prior?.tabId ?? tabId,
+      // 仅请求发起时的按键有效，慢响应和后续重定向均沿用该决定。
+      altBypass: prior?.altBypass ?? altBypass,
       get: method === "GET" && (prior ? prior.get : statusCode === undefined),
       responded: statusCode >= 200 && statusCode < 300,
       at: now,
