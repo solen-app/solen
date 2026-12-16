@@ -171,9 +171,13 @@ impl Drop for Worker {
     }
 }
 
+type ProxyResolver = Arc<dyn Fn(Option<&Url>) -> Result<Option<Url>, PluginError> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct RunnerControlState {
     proxy: String,
+    resolver: Option<ProxyResolver>,
+    proxy_error: Option<PluginError>,
     process_speed_limit: Option<u64>,
     slot_speed_limits: BTreeMap<SlotKey, Option<u64>>,
     pub(crate) task_limits: BTreeMap<i64, Option<u64>>,
@@ -203,6 +207,8 @@ pub struct Runner {
     tracked_multiplex: Mutex<Vec<Weak<MultiplexProc>>>,
     /// 运行期最新代理与限速快照（用于新拉起槽的 `hello` 及运行中槽的 `op: "control"` 广播）。
     control_state: RwLock<RunnerControlState>,
+    // 与存储提交顺序一致。后台广播和请求准入都在取得控制锁后读取它。
+    desired_proxy: Mutex<Option<ProxyResolver>>,
     /// 活跃的 HLS 回调会话（以弱引用追踪，供 `wait_idle` / `stop_workers` 统一排干与回收）。
     hooks: Mutex<Vec<Weak<HookSessionInner>>>,
     /// 插件正在卸载或服务正在关闭时取消，立即中止活跃回调并禁止拉起新回调进程。
@@ -229,6 +235,8 @@ impl Runner {
         let effective_settings = config.plugin.manifest.effective_settings(&config.settings);
         let control_state = RunnerControlState {
             proxy: config.initial_proxy.clone(),
+            resolver: None,
+            proxy_error: None,
             process_speed_limit: config.initial_speed_limit,
             slot_speed_limits: BTreeMap::new(),
             task_limits: BTreeMap::new(),
@@ -243,6 +251,7 @@ impl Runner {
             multiplex_slots: tokio::sync::Mutex::new(HashMap::new()),
             tracked_multiplex: Mutex::new(Vec::new()),
             control_state: RwLock::new(control_state),
+            desired_proxy: Mutex::new(None),
             hooks: Mutex::new(Vec::new()),
             closing: CancellationToken::new(),
             retired: AtomicBool::new(false),
@@ -341,6 +350,74 @@ impl Runner {
         }
     }
 
+    /// 同步发布常驻进程的代理设置。解析器以 `None` 选择插件默认线路，以 `Some(url)` 按站点选路。
+    /// 发布后可异步调用 [`Self::refresh_proxy`] 更新在途请求，后续业务请求也会主动同步。
+    pub fn set_proxy_resolver(
+        &self,
+        resolve: impl Fn(Option<&Url>) -> Result<Option<Url>, PluginError> + Send + Sync + 'static,
+    ) {
+        *self.desired_proxy.lock().expect("代理设置锁不会中毒") = Some(Arc::new(resolve));
+    }
+
+    fn pending_proxy(&self, state: &RunnerControlState) -> Option<ProxyResolver> {
+        let desired = self.desired_proxy.lock().expect("代理设置锁不会中毒");
+        let desired = desired.as_ref()?;
+        if state.proxy_error.is_none()
+            && state
+                .resolver
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, desired))
+        {
+            return None;
+        }
+        Some(desired.clone())
+    }
+
+    /// 异步任务只触发同步，不携带设置值，避免较早提交的代理在较晚的任务之后生效。
+    pub async fn refresh_proxy(&self) {
+        let mut state = self.control_state.write().await;
+        let Some(resolve) = self.pending_proxy(&state) else {
+            return;
+        };
+        let proxy = resolve(None).map(|url| url.map_or_else(String::new, |url| url.to_string()));
+        if let Ok(proxy) = &proxy {
+            self.record_proxy(&mut state, proxy);
+        }
+        state.proxy_error = proxy.as_ref().err().cloned();
+        self.broadcast_control(proxy.map(Some), |_| None, None)
+            .await;
+        state.resolver = Some(resolve);
+    }
+
+    async fn current_control(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, RunnerControlState>, PluginError> {
+        let mut refreshed = false;
+        loop {
+            let state = self.control_state.read().await;
+            // 系统代理查询失败时阻止本次请求，下次请求重新查询。
+            if refreshed && let Some(error) = &state.proxy_error {
+                return Err(error.clone());
+            }
+            if self.pending_proxy(&state).is_none() {
+                return Ok(state);
+            }
+            drop(state);
+            self.refresh_proxy().await;
+            refreshed = true;
+        }
+    }
+
+    fn record_proxy(&self, state: &mut RunnerControlState, proxy: &str) {
+        if state.proxy != proxy || state.proxy_error.is_some() {
+            proxy.clone_into(&mut state.proxy);
+            // 改正代理配置后，已退出槽的上一条控制错误不再适用。
+            for proc in self.active_tracked_multiplex() {
+                proc.clear_control_error();
+            }
+        }
+    }
+
     /// 动态更新代理地址与限速分配器配额，并向所有存活的 `multiplex` 进程实时推送 `op: "control"`。
     pub async fn update_control(
         &self,
@@ -350,14 +427,8 @@ impl Runner {
     ) {
         let mut st = self.control_state.write().await;
         let proxy_wire = proxy.map(|opt| opt.map_or_else(String::new, Url::to_string));
-        if let Some(p) = &proxy_wire
-            && *p != st.proxy
-        {
-            st.proxy.clone_from(p);
-            // 改正代理配置后，已退出槽的上一条控制错误不再适用。
-            for proc in self.active_tracked_multiplex() {
-                proc.clear_control_error();
-            }
+        if let Some(p) = &proxy_wire {
+            self.record_proxy(&mut st, p);
         }
         if let Some(limit) = process_speed_limit {
             st.process_speed_limit = limit;
@@ -366,7 +437,7 @@ impl Runner {
         if let Some(tasks) = task_limits {
             st.task_limits.clone_from(tasks);
         }
-        self.broadcast_control(proxy_wire, |_| process_speed_limit, task_limits)
+        self.broadcast_control(Ok(proxy_wire), |_| process_speed_limit, task_limits)
             .await;
     }
 
@@ -379,14 +450,14 @@ impl Runner {
         let mut st = self.control_state.write().await;
         st.process_speed_limit = default_process_limit;
         st.slot_speed_limits.clone_from(slot_limits);
-        self.broadcast_control(None, |key| Some(st.limit_for(key)), None)
+        self.broadcast_control(Ok(None), |key| Some(st.limit_for(key)), None)
             .await;
     }
 
     // 写锁一直持有到所有进程确认或退出。并行更新不同槽，同一槽不会发生控制帧乱序。
     async fn broadcast_control(
         &self,
-        proxy: Option<String>,
+        proxy: Result<Option<String>, PluginError>,
         limit_for: impl Fn(&SlotKey) -> Option<Option<u64>>,
         tasks: Option<&BTreeMap<i64, Option<u64>>>,
     ) {
@@ -396,10 +467,14 @@ impl Runner {
             let limit = limit_for(proc.slot_key());
             let tasks = tasks.cloned();
             pending.spawn(async move {
-                if let Err(error) = proc
-                    .push_control(proxy.as_deref(), limit, tasks.as_ref())
-                    .await
-                {
+                let result = match proxy {
+                    Ok(proxy) => {
+                        proc.push_control(proxy.as_deref(), limit, tasks.as_ref())
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
                     proc.reject_control(error).await;
                 }
             });
@@ -409,22 +484,29 @@ impl Runner {
         }
     }
 
-    /// 从取得槽前到写出请求期间若代理发生变化，更新请求中的旧快照。
-    /// 没有切换时保留系统代理为具体网址选出的路由，包括绕过代理的直连。
+    /// 系统代理按网页地址选路。未注册解析器的独立调用方保留入参，仅在握手或排队期间变更时同步。
     async fn prepare_request(
         &self,
         mut payload: serde_json::Value,
         previous_proxy: &str,
         direct: &mut bool,
-    ) -> (serde_json::Value, RwLockReadGuard<'_, RunnerControlState>) {
-        let state = self.control_state.read().await;
-        if previous_proxy != state.proxy
-            && let Some(proxy) = payload.get_mut("proxy")
-        {
-            *proxy = serde_json::Value::String(state.proxy.clone());
-            *direct = state.proxy.is_empty();
+    ) -> Result<(serde_json::Value, RwLockReadGuard<'_, RunnerControlState>), PluginError> {
+        let state = self.current_control().await?;
+        if payload.get("proxy").is_some() {
+            let wire = if let Some(resolve) = &state.resolver {
+                let url = payload["url"]
+                    .as_str()
+                    .map(|raw| Url::parse(raw).expect("请求网址由 Url 序列化"));
+                Some(resolve(url.as_ref())?.map_or_else(String::new, |url| url.to_string()))
+            } else {
+                (previous_proxy != state.proxy).then(|| state.proxy.clone())
+            };
+            if let Some(proxy) = wire {
+                *direct = proxy.is_empty();
+                payload["proxy"] = serde_json::Value::String(proxy);
+            }
         }
-        (payload, state)
+        Ok((payload, state))
     }
 
     /// 关停指定账号的常驻多路复用子进程并等待跨代际槽锁彻底释放（供退登与同号重登目录替换前调用）。
@@ -817,7 +899,7 @@ impl Runner {
         });
 
         let (mut session, raw_len, ok_val) = if self.is_multiplex() {
-            let previous_proxy = self.control_state.read().await.proxy.clone();
+            let previous_proxy = self.current_control().await?.proxy.clone();
             let ephemeral = self.session_scope() == SessionScope::Account;
             let proc = if ephemeral {
                 let (proc, _) = self
@@ -837,10 +919,22 @@ impl Runner {
                     return Err(err);
                 }
             };
+            let prepared = match self
+                .prepare_request(req, &previous_proxy, &mut direct)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    drop(lease);
+                    if ephemeral {
+                        proc.shutdown_now().await;
+                    }
+                    return Err(error);
+                }
+            };
             let reply = match proc
                 .call(
-                    self.prepare_request(req, &previous_proxy, &mut direct)
-                        .await,
+                    prepared,
                     CallOptions::standard(CallTimeout::Fixed(FLOW_OPEN_TIMEOUT), true),
                     |_| {},
                     cancel,
@@ -1541,7 +1635,7 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<(Arc<MultiplexProc>, HelloAck), PluginError> {
         let (initial_proxy, initial_speed_limit) = {
-            let st = self.control_state.read().await;
+            let st = self.current_control().await?;
             (st.proxy.clone(), st.limit_for(&slot_key))
         };
         let spec = MultiplexSpawnSpec {
@@ -1560,7 +1654,13 @@ impl Runner {
         };
         let (proc, ack) = MultiplexProc::spawn(spec, cancel).await?;
         // hello 等待期间进程尚未加入广播。补齐差异与登记必须在同一读锁内完成。
-        let state = self.control_state.read().await;
+        let state = match self.current_control().await {
+            Ok(state) => state,
+            Err(error) => {
+                proc.shutdown_now().await;
+                return Err(error);
+            }
+        };
         let proxy = (state.proxy != initial_proxy).then_some(state.proxy.as_str());
         let limit = state.limit_for(proc.slot_key());
         let speed = (limit != initial_speed_limit).then_some(limit);
@@ -1595,7 +1695,7 @@ impl Runner {
         ),
         PluginError,
     > {
-        let previous_proxy = self.control_state.read().await.proxy.clone();
+        let previous_proxy = self.current_control().await?.proxy.clone();
         let mut attempt = 0u8;
         loop {
             let proc = self
@@ -1611,7 +1711,7 @@ impl Runner {
             match proc
                 .call(
                     self.prepare_request(req.clone(), &previous_proxy, direct)
-                        .await,
+                        .await?,
                     CallOptions::standard(CallTimeout::Fixed(FLOW_OPEN_TIMEOUT), false),
                     |_| {},
                     cancel,
@@ -1667,7 +1767,7 @@ impl Runner {
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value, PluginError> {
         let (slot_key, account_id, mut direct) = route;
-        let previous_proxy = self.control_state.read().await.proxy.clone();
+        let previous_proxy = self.current_control().await?.proxy.clone();
         let mut attempt = 0u8;
         let reply = loop {
             let proc = self
@@ -1676,7 +1776,7 @@ impl Runner {
             match proc
                 .call(
                     self.prepare_request(payload.clone(), &previous_proxy, &mut direct)
-                        .await,
+                        .await?,
                     options,
                     &mut on_intermediate,
                     cancel,
@@ -2481,8 +2581,11 @@ impl FlowSession {
                 let mut step_opts =
                     CallOptions::standard(CallTimeout::Fixed(timeout), suppress_stderr);
                 step_opts.allow_when_draining = true;
-                let state = self.runner.control_state.read().await;
-                match proc.call((req, state), step_opts, |_| {}, cancel).await {
+                let result = match self.runner.current_control().await {
+                    Ok(state) => proc.call((req, state), step_opts, |_| {}, cancel).await,
+                    Err(error) => Err(error),
+                };
+                match result {
                     Ok(reply) => match (reply.ok, reply.error) {
                         (Some(ok), None) => Ok((reply.raw_line.len(), ok)),
                         (None, Some(err)) => {

@@ -136,11 +136,23 @@ impl Shared {
         }
         let mut drain_queue = false;
         let mut update_speed = false;
+        let mut proxy_runners = Vec::new();
         {
             let mut store = lock(&self.store);
             self.write_in(&mut store, |tx| {
                 changes.iter().try_for_each(|change| change.save(tx))
             })?;
+            // 与存储提交和新 Runner 注册串行。系统代理解析、子进程通信都在锁外进行。
+            if let Some(Setting::Proxy(proxy)) =
+                changes.iter().rfind(|s| matches!(s, Setting::Proxy(_)))
+            {
+                for (_, runner) in self.plugins.active_runners() {
+                    if runner.is_multiplex() {
+                        super::plugins::set_proxy_resolver(&runner, proxy);
+                        proxy_runners.push(runner);
+                    }
+                }
+            }
             self.events.send(Event::SettingsChanged);
             for change in &changes {
                 match change {
@@ -151,23 +163,15 @@ impl Shared {
                 }
             }
         }
+        for runner in proxy_runners {
+            self.runtime
+                .spawn(async move { runner.refresh_proxy().await });
+        }
         for change in changes {
             match change {
-                Setting::Proxy(ref proxy) => {
+                Setting::Proxy(_) => {
                     self.proxy_changed.notify_one();
                     self.plugins.on_proxy_changed();
-                    for (plugin_id, runner) in self.plugins.active_runners() {
-                        if runner.is_multiplex() {
-                            let probe = self.plugins.probe_url_for_proxy(&plugin_id);
-                            if let Ok(resolved) = super::resolve::proxy_url_for(proxy, &probe) {
-                                self.runtime.spawn(async move {
-                                    runner
-                                        .update_control(Some(resolved.as_ref()), None, None)
-                                        .await;
-                                });
-                            }
-                        }
-                    }
                 }
                 Setting::Seeding(seeding) => {
                     self.seeding.send_replace(seeding);
@@ -244,8 +248,8 @@ impl Handle {
         self.configure(vec![Setting::Folder(folder.to_path_buf())])
     }
 
-    /// 记下代理：之后的探测与开始的任务照它，已在运行的任务不变。指定的代理地址用不了（协议不是 http、https、socks4、
-    /// socks4a、socks5、socks5h，或没有主机）时报 [`Error::InvalidInput`]。
+    /// 常驻多路复用插件实时更新代理，其他任务在下次启动时使用新设置。
+    /// 代理地址缺少主机或协议不是 http、https、socks4、socks4a、socks5、socks5h 时报 [`Error::InvalidInput`]。
     pub fn set_proxy(&self, proxy: &Proxy) -> Result<(), Error> {
         self.configure(vec![Setting::Proxy(proxy.clone())])
     }

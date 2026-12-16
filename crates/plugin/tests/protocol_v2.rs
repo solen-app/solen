@@ -676,7 +676,7 @@ async fn multiplex_syncs_control_before_first_request_and_retires_rejected_sessi
         serde_json::json!({
             "protocol": 2, "min_solen_version": "0.7.0", "id": "mux-control",
             "name": "控制消息测试", "version": "1.0.0", "entry": "main.py",
-            "ops": ["resolve"], "runtimes": ["python"], "claims": [{"hosts": ["control.test"]}],
+            "ops": ["resolve", "download"], "runtimes": ["python"], "claims": [{"hosts": ["control.test"]}],
             "session": {"mode": "multiplex", "scope": "plugin"}
         })
         .to_string(),
@@ -706,6 +706,11 @@ def resolve(ctx, req):
     with Path("requests").open("a", encoding="utf8") as f:
         print(ctx.proxy, req["proxy"], sep="|", file=f)
     return {"redirect": {"url": req["url"], "headers": {}}}
+
+@plugin.on("download")
+def download(ctx, req):
+    (Path(req["dir"]) / req["name"]).write_text(ctx.proxy + "|" + req["proxy"], encoding="utf8")
+    return {}
 
 @plugin.on_shutdown
 def shutdown():
@@ -783,6 +788,67 @@ plugin.run()
     runner.update_control(Some(None), None, None).await;
     runner.resolve(&request, None, &cancel).await.unwrap();
     assert_eq!(requests(), format!("{expected}|\n|\n"));
+
+    // 模拟保存设置后广播延迟、乱序，以及下载携带任务启动时的旧代理。
+    let mut broadcasts = Vec::new();
+    for port in 8081..=8085 {
+        let latest = Url::parse(&format!("socks5://127.0.0.1:{port}")).unwrap();
+        runner.set_proxy_resolver(move |url| {
+            Ok((url.and_then(Url::host_str) != Some("local.test")).then(|| latest.clone()))
+        });
+        broadcasts.push(runner.refresh_proxy());
+    }
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    for broadcast in broadcasts.into_iter().rev() {
+        broadcast.await;
+    }
+    runner.update_control(None, Some(Some(7777)), None).await;
+    let latest = "socks5://127.0.0.1:8085";
+    let output = runner.slot_staging_task_dir(None, 17).join("media.bin");
+    let format = solen_plugin::FormatKey {
+        id: "one".to_owned(),
+        ext: None,
+        video: solen_plugin::Track::Unknown,
+        audio: solen_plugin::Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let download = DownloadRequest::new(request.url.clone());
+    runner
+        .download(&download, &format, &output, None, &|_, _| {}, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        format!("{latest}|{latest}")
+    );
+    let bypass = ResolveRequest::new(Url::parse("https://local.test/file").unwrap());
+    runner
+        .resolve(&bypass, Some(&proxy), &cancel)
+        .await
+        .unwrap();
+    assert!(requests().ends_with(&format!("{latest}|{latest}\n{latest}|\n")));
+
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    runner.set_proxy_resolver(move |_| {
+        if failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            Ok(None)
+        } else {
+            Err(PluginError::Proxy("系统代理不可用".to_owned()))
+        }
+    });
+    let before = requests();
+    assert!(matches!(
+        runner.resolve(&request, None, &cancel).await,
+        Err(PluginError::Proxy(_))
+    ));
+    assert_eq!(requests(), before);
+    runner
+        .resolve(&request, Some(&proxy), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(requests(), format!("{before}|\n"));
     runner.stop_workers().await;
 }
 
