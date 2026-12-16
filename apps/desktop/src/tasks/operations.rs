@@ -140,7 +140,7 @@ impl Tasks {
         let (reply, submitted) = oneshot::channel();
         let handle = self
             .service
-            .preview_text(text, default_title, &self.folder, at);
+            .preview_text(text, Some(default_title), &self.folder, true, at);
         let whole = text.trim().to_owned();
         cx.background_executor()
             .spawn(async move {
@@ -204,9 +204,9 @@ impl Tasks {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let (reply, submitted) = oneshot::channel();
-        let handle = self
-            .service
-            .preview_paths(paths, default_title, self.folder.clone(), at);
+        let handle =
+            self.service
+                .preview_paths(paths, default_title, self.folder.clone(), true, at);
         cx.background_executor()
             .spawn(async move {
                 let outcome = match handle.await {
