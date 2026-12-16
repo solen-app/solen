@@ -99,6 +99,8 @@ pub struct Tasks {
     service: Rc<Service>,
     /// 按新建先后
     rows: Vec<Row>,
+    /// 缓存的列表与每帧绘制的详情共用同一测速窗口。无进度时每秒推进，停传后速度仍能降到零。
+    rate_at: Instant,
     /// 全部批次（含预览中与已开始）
     batches: Vec<solen_app::Batch>,
     /// 下一个进入新状态的行的 [`Row::since`]
@@ -233,6 +235,7 @@ impl Tasks {
                                         matches!(i.probe_state, solen_app::BatchProbeState::Probing)
                                     })
                             }) {
+                                this.rate_at = Instant::now();
                                 cx.notify();
                             }
                         });
@@ -246,6 +249,7 @@ impl Tasks {
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
+            rate_at: now,
             rows,
             batches,
             settings,
@@ -601,6 +605,7 @@ impl Tasks {
                 }
             }
         }
+        self.rate_at = Instant::now();
         cx.notify();
     }
 
@@ -872,8 +877,11 @@ impl Tasks {
         });
     }
 
-    /// 任务此刻合起来的样子；速度按 `now` 时的时间窗算。
-    pub fn activity(&self, now: Instant) -> Activity {
+    pub fn rate_at(&self) -> Instant {
+        self.rate_at
+    }
+
+    pub fn activity(&self) -> Activity {
         let running: Vec<&Row> = self
             .rows
             .iter()
@@ -893,7 +901,7 @@ impl Tasks {
         for row in &running {
             if row.recording() {
                 live_count += 1;
-                let rate = row.rate.bytes_per_second(now);
+                let rate = row.rate.bytes_per_second(self.rate_at);
                 if rate > 0.0 {
                     live_rate += rate;
                 } else if let Some(amount) = Amount::of(row) {
@@ -908,7 +916,7 @@ impl Tasks {
             running: running.len() + preparing,
             speed: running
                 .iter()
-                .map(|row| row.rate.bytes_per_second(now))
+                .map(|row| row.rate.bytes_per_second(self.rate_at))
                 .sum(),
             progress: (!shares.is_empty())
                 .then(|| shares.iter().sum::<f32>() / shares.len() as f32),

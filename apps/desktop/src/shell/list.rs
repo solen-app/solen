@@ -718,7 +718,7 @@ impl TaskList {
                     .iter()
                     .filter(|r| r.task.batch_id == Some(batch_id))
                     .collect();
-                let now = Instant::now();
+                let now = tasks.rate_at();
                 let look = batch_look(batch, &members, now);
                 let selected =
                     !self.is_multi() && self.selected == Some(SelectedItem::Batch(batch_id));
@@ -739,7 +739,7 @@ impl TaskList {
                 let Some(row) = tasks.row(id) else {
                     unreachable!("各行随任务的变化重排，列表里的任务都在");
                 };
-                let now = Instant::now();
+                let now = tasks.rate_at();
                 let pages = pages_open(tasks.rows());
                 let rank = (group == Group::Queued).then(|| tasks.queue_rank(id).unwrap_or(1));
                 let mut look = look(

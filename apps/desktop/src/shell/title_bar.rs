@@ -1,7 +1,5 @@
 //! 顶栏：标志与名字，右边是有新版本时的提示、进行中的任务数、总速度与保存目录所在盘的可用空间。
 
-use std::time::Instant;
-
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,11 +31,10 @@ impl Shell {
     pub(super) fn render_header(
         &self,
         tasks: &Tasks,
-        now: Instant,
         single: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let activity = tasks.activity(now);
+        let activity = tasks.activity();
         let status = format::activity(activity.running, activity.speed).filter(|_| !single);
         let limit = tasks
             .settings()

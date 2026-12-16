@@ -89,9 +89,10 @@ pub(super) fn row_eta(row: &Row, now: Instant) -> Option<Duration> {
 }
 
 impl Shell {
-    pub(super) fn multi_summary(&self, now: Instant, cx: &Context<Self>) -> MultiSummary {
+    pub(super) fn multi_summary(&self, cx: &Context<Self>) -> MultiSummary {
         let ids = self.list.read(cx).multi_selected();
         let tasks = self.tasks.read(cx);
+        let now = tasks.rate_at();
         let mut s = MultiSummary {
             ids: ids.clone(),
             downloading: 0,
@@ -221,7 +222,7 @@ impl Shell {
         now: Instant,
         cx: &Context<Self>,
     ) -> Div {
-        let summary = self.multi_summary(now, cx);
+        let summary = self.multi_summary(cx);
         let count = summary.ids.len();
         let subtitle = multi_subtitle(&summary);
 
@@ -504,7 +505,7 @@ impl Shell {
 
     /// 窄窗单栏底部多选操作栏（稿 N1，高 56，圆角 16）。
     pub(super) fn render_single_multi_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let summary = self.multi_summary(Instant::now(), cx);
+        let summary = self.multi_summary(cx);
         let count = summary.ids.len();
         let has_more = summary.queued > 0 || summary.failed_retryable > 0 || summary.limitable > 0;
         div()
@@ -837,7 +838,7 @@ impl Shell {
             .iter()
             .filter_map(|id| tasks.row(*id))
             .filter(|row| !pausing || batch || loses_progress(row))
-            .map(|row| multi_table_row(row, tasks.queue_rank(row.task.id), Instant::now()));
+            .map(|row| multi_table_row(row, tasks.queue_rank(row.task.id), tasks.rate_at()));
         let action = if pausing {
             tr!("仍然暂停", "仍然暫停", "Pause anyway")
         } else if discard {

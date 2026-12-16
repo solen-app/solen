@@ -2,7 +2,6 @@
 //! 所有弹出层共享窗口级透明遮罩（点外面关闭）与 Esc 最高优先级关闭。
 
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -244,7 +243,6 @@ impl Shell {
         &self,
         column: f32,
         layout: Layout,
-        now: Instant,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let popover = self.popover?;
@@ -260,7 +258,6 @@ impl Shell {
                         tr!("全局限速", "全域限速", "Global speed limit"),
                         true,
                         self.tasks.read(cx).settings().download_limit,
-                        now,
                         cx,
                     )
                     .w_full()
@@ -279,7 +276,6 @@ impl Shell {
                     tr!("单任务限速", "單任務限速", "Task speed limit"),
                     false,
                     current,
-                    now,
                     cx,
                 )
                 .absolute()
@@ -299,7 +295,6 @@ impl Shell {
                     tr!("批量限速", "批次限速", "Set speed limit"),
                     false,
                     current,
-                    now,
                     cx,
                 )
                 .absolute()
@@ -355,7 +350,6 @@ impl Shell {
         title: &'static str,
         global: bool,
         current: Option<NonZeroU64>,
-        now: Instant,
         cx: &Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let Some(state) = &self.speed_popover else {
@@ -367,7 +361,7 @@ impl Shell {
             .filter(|bps| bps.is_multiple_of(1_000_000))
             .map(|bps| bps / 1_000_000);
         let live_note = if global {
-            let activity = self.tasks.read(cx).activity(now);
+            let activity = self.tasks.read(cx).activity();
             if activity.live_count > 0 {
                 let saturated =
                     current.is_some_and(|limit| activity.live_rate >= limit.get() as f64);
@@ -771,7 +765,7 @@ impl Shell {
     }
 
     fn render_multi_more_card(&self, cx: &Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let summary = self.multi_summary(Instant::now(), cx);
+        let summary = self.multi_summary(cx);
         div()
             .id("multi-more-card")
             .occlude()

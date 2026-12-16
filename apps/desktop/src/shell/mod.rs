@@ -1545,7 +1545,7 @@ impl Render for Shell {
         self.sync_output(window, cx);
         self.sync_batch_stage(window, cx);
         self.sync_stage_plugin_login(window, cx);
-        let now = Instant::now();
+        let rate_at = self.tasks.read(cx).rate_at();
         let size = window.viewport_size();
         let (width, height) = (f32::from(size.width), f32::from(size.height));
         let single = single_column(window);
@@ -1570,7 +1570,7 @@ impl Render for Shell {
         };
         let placed = self.place_page(web.as_ref().map(|(id, _)| *id), single, cx);
         let scene = if staged && !multi && selected_batch_id.is_none() && web.is_none() {
-            self.scene(now, cx)
+            self.scene(rate_at, cx)
         } else {
             None
         };
@@ -1580,14 +1580,20 @@ impl Render for Shell {
             Layout::beside(COLUMN_LEFT + column, width, height)
         };
         let stage = if multi && !single {
-            Some(self.render_multi_stage(layout, now, cx))
+            Some(self.render_multi_stage(layout, rate_at, cx))
         } else if let Some(bid) = selected_batch_id {
             let batch_clone = self.tasks.read(cx).batch(bid).cloned();
-            batch_clone.map(|batch| self.render_batch_stage(&batch, layout, now, cx))
+            batch_clone.map(|batch| self.render_batch_stage(&batch, layout, rate_at, cx))
         } else {
             self.selected_row(self.tasks.read(cx), cx).and_then(|row| {
                 if let Some(offer) = self.active_stage_account_offer(row) {
-                    return Some(self.render_stage_plugin_login(row, offer, layout, now, cx));
+                    return Some(self.render_stage_plugin_login(
+                        row,
+                        offer,
+                        layout,
+                        Instant::now(),
+                        cx,
+                    ));
                 }
                 match (web, scene) {
                     (Some((_, heading)), _) => {
@@ -1621,7 +1627,7 @@ impl Render for Shell {
             .is_some()
             .then(|| stage::corner_disc(width, height, cx));
         let single_multi_bar = (multi && single).then(|| self.render_single_multi_bar(cx));
-        let popover = self.render_popover(column, layout, now, cx);
+        let popover = self.render_popover(column, layout, cx);
         let cx = &*cx;
         let tasks = self.tasks.read(cx);
         widgets::typeset(div())
@@ -1646,7 +1652,7 @@ impl Render for Shell {
             .text_size(px(14.))
             .child(backdrop::layer())
             .children(corner)
-            .child(self.render_header(tasks, now, single, cx))
+            .child(self.render_header(tasks, single, cx))
             .child(body)
             .children(stage)
             .children(single_multi_bar)
