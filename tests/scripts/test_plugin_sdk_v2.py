@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, TextIO, cast
 
+import pytest
+
 import solen_plugin
 from solen_plugin import AccountRequiredError, ControlUpdate, Plugin
 
@@ -266,19 +268,32 @@ def test_multiplex_cancel_keeps_sibling_download_alive_and_throttles(tmp_path: P
             stream.close()
 
 
-def test_control_applies_to_queued_downloads() -> None:
+@pytest.mark.parametrize("queue_name", ["thread_pool", "event_loop"])
+def test_control_applies_to_queued_downloads(queue_name: str) -> None:
     plugin = Plugin("mux-queued", "1.0.0", protocol=EXPECTED_PROTOCOL_V2, session_mode="multiplex")
     release = threading.Event()
 
-    @plugin.op("resolve")
     def resolve(ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
         ctx.stage("started")
         assert release.wait(timeout=5)
         return {}
 
-    @plugin.op("download")
     def download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
         return {"proxy": req["proxy"], "speed": ctx.speed_limit}
+
+    async def async_resolve(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return resolve(ctx, req)
+
+    async def async_download(ctx: solen_plugin.Context, req: Mapping[str, object]) -> Mapping[str, object]:
+        return download(ctx, req)
+
+    @plugin.op("claim")
+    def claim(_ctx: solen_plugin.Context, _req: Mapping[str, object]) -> Mapping[str, object]:
+        return {"accept": True}
+
+    event_loop = queue_name == "event_loop"
+    plugin.register("resolve", async_resolve if event_loop else resolve)
+    plugin.register("download", async_download if event_loop else download)
 
     req_r, req_w = _open_pipe_pair()
     rep_r, rep_w = _open_pipe_pair()
@@ -289,24 +304,30 @@ def test_control_applies_to_queued_downloads() -> None:
     try:
         _send(req_w, {"id": 0, "op": "hello", "protocol": EXPECTED_PROTOCOL_V2, "session": {"mode": "multiplex"}})
         assert "ok" in _recv(rep_r)
-        workers = solen_plugin.MULTIPLEX_WORKERS
+        workers = 1 if event_loop else solen_plugin.MULTIPLEX_WORKERS
         for rid in range(1, workers + 1):
             _send(req_w, {"id": rid, "op": "resolve"})
             assert _recv(rep_r) == {"id": rid, "stage": "started"}
         queued = workers + 1
         proxy = "socks5://127.0.0.1:1080"
         _send(req_w, {"id": queued, "op": "download", "proxy": "", "speed_limit": 3000})
-        _send(req_w, {"id": queued + 1, "op": "control", "proxy": proxy, "downloads": {str(queued): 100}})
-        assert _recv(rep_r) == {"id": queued + 1, "ok": {}}
+        control = queued + 1
+        if event_loop:
+            # 后续同步请求已完成，download 已离开线程池队列，仍需等事件循环空闲。
+            _send(req_w, {"id": control, "op": "claim"})
+            assert _recv(rep_r) == {"id": control, "ok": {"accept": True}}
+            control += 1
+        _send(req_w, {"id": control, "op": "control", "proxy": proxy, "downloads": {str(queued): 100}})
+        assert _recv(rep_r) == {"id": control, "ok": {}}
         release.set()
         replies = [_recv(rep_r) for _ in range(queued)]
         assert {"id": queued, "ok": {"proxy": proxy, "speed": 100}} in replies
 
         # 控制帧之后的请求仍可使用系统代理针对具体网址的绕过结果。
-        _send(req_w, {"id": queued + 2, "op": "download", "proxy": ""})
-        assert _recv(rep_r) == {"id": queued + 2, "ok": {"proxy": "", "speed": None}}
-        _send(req_w, {"id": queued + 3, "op": "shutdown"})
-        assert _recv(rep_r) == {"id": queued + 3, "ok": {}}
+        _send(req_w, {"id": control + 1, "op": "download", "proxy": ""})
+        assert _recv(rep_r) == {"id": control + 1, "ok": {"proxy": "", "speed": None}}
+        _send(req_w, {"id": control + 2, "op": "shutdown"})
+        assert _recv(rep_r) == {"id": control + 2, "ok": {}}
     finally:
         release.set()
         req_w.close()

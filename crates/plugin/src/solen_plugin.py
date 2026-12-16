@@ -397,9 +397,15 @@ class _AsyncLoopRunner:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
 
-    def run_coroutine(self, coro: Awaitable[Mapping[str, object]], ctx: Context) -> Mapping[str, object]:
+    def run_coroutine(
+        self, handler: AsyncHandler, ctx: Context, request: Callable[[], Mapping[str, object]]
+    ) -> Mapping[str, object]:
+        async def invoke() -> Mapping[str, object]:
+            ctx.check_cancelled()
+            return await handler(ctx, request())
+
         loop = self._ensure_loop()
-        future = asyncio.run_coroutine_threadsafe(_await_mapping(coro), loop)
+        future = asyncio.run_coroutine_threadsafe(invoke(), loop)
 
         def _cancel_future() -> None:
             with contextlib.suppress(RuntimeError):
@@ -436,10 +442,6 @@ class _AsyncLoopRunner:
             self._loop = None
         if loop is not None:
             loop.call_soon_threadsafe(loop.stop)
-
-
-async def _await_mapping(coro: Awaitable[Mapping[str, object]]) -> Mapping[str, object]:
-    return await coro
 
 
 @dataclass(frozen=True)
@@ -888,9 +890,8 @@ class Plugin:
                     continue
                 req = cast("dict[str, object]", raw)
                 req_id = _extract_id(req)
-                op_name = str(req.get("op") or "")
                 ctx = state.context(req_id, functools.partial(channel.write_intermediate, req_id), req=req)
-                self._execute_handler(ctx, op_name, req, channel, async_runner)
+                self._execute_handler(ctx, req, channel, async_runner)
             finally:
                 if guard is not None:
                     guard.end_request()
@@ -919,17 +920,13 @@ class Plugin:
             req_id: int, op_name: str, req: dict[str, object], token: _CancelToken, queued_proxy: str
         ) -> None:
             try:
-                # 队列里的请求也可能先收到 control。代理没变时保留宿主按目标网址选出的直连或代理。
-                current_proxy = state.rate_controller.proxy
-                if "proxy" in req and current_proxy != queued_proxy:
-                    req["proxy"] = current_proxy
                 ctx = state.context(
                     req_id,
                     functools.partial(channel.write_intermediate, req_id),
                     req=req,
                     cancel_token=token,
                 )
-                self._execute_handler(ctx, op_name, req, channel, async_runner)
+                self._execute_handler(ctx, req, channel, async_runner, queued_proxy=queued_proxy)
             finally:
                 if op_name == "download":
                     state.rate_controller.unbind_request(req_id)
@@ -1112,11 +1109,13 @@ class Plugin:
     def _execute_handler(
         self,
         ctx: Context,
-        op: str,
         req: Mapping[str, object],
         channel: _ReplyChannel,
         async_runner: _AsyncLoopRunner,
+        *,
+        queued_proxy: str | None = None,
     ) -> None:
+        op = str(req.get("op") or "")
         handler = self._handlers.get(op)
         if handler is None:
             channel.write_terminal(
@@ -1124,13 +1123,20 @@ class Plugin:
                 {"id": ctx.req_id, "error": {"kind": "unsupported", "message": f"未实现操作：{op}"}},
             )
             return
+
+        def request() -> Mapping[str, object]:
+            # 在线程池或事件循环排队期间代理可能变化。未变时保留宿主按目标网址选出的路由。
+            if queued_proxy is not None and "proxy" in req and (current := ctx.proxy) != queued_proxy:
+                return {**req, "proxy": current}
+            return req
+
         try:
             ctx.check_cancelled()
             if inspect.iscoroutinefunction(handler):
-                result = async_runner.run_coroutine(handler(ctx, req), ctx)
+                result = async_runner.run_coroutine(handler, ctx, request)
             else:
                 sync_handler = cast("SyncHandler", handler)
-                result = sync_handler(ctx, req)
+                result = sync_handler(ctx, request())
         except PluginError as failure:
             channel.write_terminal(ctx.req_id, {"id": ctx.req_id, "error": failure.to_wire()})
             return
