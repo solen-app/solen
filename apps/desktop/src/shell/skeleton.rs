@@ -355,6 +355,9 @@ impl Shell {
                 .into_any_element(),
             );
         }
+        if let Some(review) = stage::recording_review(row, &self.tasks) {
+            content.push(review.into_any_element());
+        }
         if show_checksum {
             content.push(self.checksum_section(row, cx).into_any_element());
         }

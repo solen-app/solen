@@ -661,36 +661,11 @@ impl Tasks {
                 if row.task.spec.pending().is_some() => {}
             Status::Paused | Status::Failed(_) | Status::Queued => self.inspect(id, false, cx),
             Status::Done => {
-                let spec = &row.task.spec;
-                // HLS 为 MP4 与本地 HLS 目录，文件任务为文件，BT 与云离线为内容的根
-                let outputs: Vec<PathBuf> = spec.outputs().into_iter().map(PathBuf::from).collect();
-                let video = match &spec.kind {
-                    Kind::Hls(hls) => hls.output.options().target.file().is_some(),
-                    Kind::Web(_) => true,
-                    Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
-                };
-                let cloud = spec.cloud().is_some();
-                let checking = cx.background_executor().spawn(async move {
-                    Present {
-                        // 主要输出在先
-                        playable: video && outputs.first().is_some_and(|path| path.is_file()),
-                        shown: outputs.into_iter().find(|path| path.exists()),
-                    }
-                });
+                let cloud = row.task.spec.cloud().is_some();
+                self.check_output(id, None, cx);
                 if cloud {
                     self.read_cloud_files(id);
                 }
-                cx.spawn(async move |this, cx| {
-                    let present = checking.await;
-                    // 查的期间应用退出时不再需要结果
-                    let _gone = this.update(cx, |this, cx| {
-                        if let Some(row) = this.row_mut(id) {
-                            row.present = Some(present);
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
             }
             // 放弃没做完的任务目录可能已删了一部分，读出来的不说明什么
             Status::Preparing
@@ -698,6 +673,53 @@ impl Tasks {
             | Status::Running
             | Status::DiscardUnfinished => {}
         }
+    }
+
+    /// 不改任务记录和做种路径。手工定位只用于本次会话中的打开和显示。
+    pub fn check_output(&mut self, id: TaskId, located: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .row_mut(id)
+            .filter(|r| r.task.status == Status::Done && !r.discarding)
+        else {
+            return;
+        };
+        let spec = &row.task.spec;
+        let paths: Vec<_> = spec.outputs().into_iter().map(PathBuf::from).collect();
+        let video = match &spec.kind {
+            Kind::Hls(hls) => hls.output.options().target.file().is_some(),
+            Kind::Web(_) => true,
+            Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
+        };
+        let expected = row.task.checksums.sha256.clone();
+        let size = row.task.result.as_ref().map(|res| res.bytes);
+        row.reading += 1;
+        let reading = row.reading;
+        row.present = None;
+        let checking = cx
+            .background_executor()
+            .spawn(async move { check_paths(&paths, video, located, expected.as_deref(), size) });
+        cx.spawn(async move |this, cx| {
+            let result = checking.await;
+            let _closed = this.update(cx, |this, cx| {
+                let Some(row) = this
+                    .row_mut(id)
+                    .filter(|r| r.task.status == Status::Done && r.reading == reading)
+                else {
+                    return;
+                };
+                row.present = Some(match result {
+                    Ok(present) => present,
+                    Err(reason) => Present {
+                        playable: false,
+                        shown: None,
+                        issue: Some(reason),
+                    },
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// 读云离线任务的文件各自取回到哪了；读不出时为原因。
@@ -1342,4 +1364,113 @@ impl Tasks {
         }
         cx.notify();
     }
+}
+
+fn check_paths(
+    outputs: &[PathBuf],
+    video: bool,
+    located: Option<PathBuf>,
+    digest: Option<&str>,
+    size: Option<u64>,
+) -> Result<Present, String> {
+    let unavailable = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => tr_format!(
+            "没有访问权限 · {error}",
+            "沒有存取權限 · {error}",
+            "Permission denied · {error}"
+        ),
+        _ => tr_format!(
+            "无法读取文件 · {error}",
+            "無法讀取檔案 · {error}",
+            "Cannot read file · {error}"
+        ),
+    };
+    let main = outputs
+        .first()
+        .ok_or_else(|| tr!("找不到输出位置", "找不到輸出位置", "No output location").to_owned())?;
+    if let Some(path) = located {
+        let meta = path.metadata().map_err(unavailable)?;
+        if !meta.is_file() || path.extension() != main.extension() {
+            return Err(tr!(
+                "请选择与原文件类型相同的文件",
+                "請選擇與原檔案類型相同的檔案",
+                "Choose a file with the original extension"
+            )
+            .to_owned());
+        }
+        let matches = if let Some(expected) = digest {
+            let sum = solen_app::compute_checksum(
+                &path,
+                solen_app::ChecksumMode::Sha256,
+                &hs_m3u8_core::CancellationToken::new(),
+                |_, _| {},
+            )
+            .map_err(unavailable)?;
+            sum.sha256.as_deref() == Some(expected)
+        } else {
+            path.file_name() == main.file_name() && size == Some(meta.len())
+        };
+        if !matches {
+            return Err(tr!(
+                "文件与下载记录不符，请重新选择",
+                "檔案與下載紀錄不符，請重新選擇",
+                "The file does not match this download. Choose another file."
+            )
+            .to_owned());
+        }
+        let issue = if digest.is_some() {
+            tr!(
+                "SHA-256 一致 · 本次打开期间使用新位置",
+                "SHA-256 一致 · 本次開啟期間使用新位置",
+                "SHA-256 matched · Using this location for this session"
+            )
+        } else {
+            tr!(
+                "仅核对了名称和大小 · 本次打开期间使用新位置",
+                "僅核對名稱和大小 · 本次開啟期間使用新位置",
+                "Only the name and size match · Using this location for this session"
+            )
+        };
+        return Ok(Present {
+            playable: video,
+            shown: Some(path),
+            issue: Some(issue.to_owned()),
+        });
+    }
+    for (index, path) in outputs.iter().enumerate() {
+        match path.metadata() {
+            Ok(meta) => {
+                return Ok(Present {
+                    playable: video && index == 0 && meta.is_file(),
+                    shown: Some(path.clone()),
+                    issue: (index > 0).then(|| {
+                        tr!(
+                            "找不到主文件，已定位到本地 HLS",
+                            "找不到主檔案，已定位到本地 HLS",
+                            "Main file unavailable. Showing local HLS."
+                        )
+                        .to_owned()
+                    }),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    if let Some(parent) = main.parent()
+        && !parent.try_exists().map_err(unavailable)?
+    {
+        return Err(tr!(
+            "原目录不可用，请检查磁盘连接或目录位置",
+            "原目錄無法使用，請檢查磁碟連線或目錄位置",
+            "Folder unavailable. Check the drive or folder location."
+        )
+        .to_owned());
+    }
+    Err(tr!(
+        "原目录中没有此文件，可能已移动或删除",
+        "原目錄中沒有此檔案，可能已移動或刪除",
+        "File missing from its original folder. It may have been moved or deleted."
+    )
+    .to_owned())
 }

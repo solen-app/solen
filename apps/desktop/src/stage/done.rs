@@ -28,7 +28,11 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             )
         }));
     }
-    let output = main_output(&row.task.spec).map(Path::to_path_buf);
+    let output = row
+        .present
+        .as_ref()
+        .and_then(|p| p.shown.clone())
+        .or_else(|| main_output(&row.task.spec).map(Path::to_path_buf));
     cells.extend(output.map(|output| {
         Stat::text(
             tr!("保存为", "儲存為", "Saved as"),
@@ -60,12 +64,19 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             "Files removed from cloud storage and skipped · {skipped}"
         )));
     }
-    if row.present.as_ref().is_some_and(|at| at.shown.is_none()) {
-        notes.push(Note::warn(tr!(
-            "文件已不在原处",
-            "檔案已不在原處",
-            "File no longer at this location"
-        )));
+    match &row.present {
+        Some(at) => {
+            if let Some(issue) = &at.issue {
+                notes.push(if at.shown.is_none() {
+                    Note::warn(issue.clone())
+                } else {
+                    Note::plain(issue.clone())
+                });
+            }
+        }
+        None => notes.push(Note::plain(
+            tr!("正在核对文件…", "正在核對檔案…", "Checking file…").to_owned(),
+        )),
     }
     let big = match result {
         Some(result) => result

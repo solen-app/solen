@@ -8,7 +8,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, ParentElement as _, Styled as _, Subscription,
     Task, Window, div, px,
 };
-use solen_app::{Handle, Offer, OutputPreview, TaskId};
+use solen_app::{Handle, Offer, OutputPreview, Recognized, TaskId};
 
 use super::Shell;
 use crate::stage::{self, Pick, Picks};
@@ -29,7 +29,7 @@ pub(super) struct Draft {
 
 impl Draft {
     pub fn ready(&self) -> bool {
-        matches!(&self.result, Some(Ok(_)))
+        matches!(&self.result, Some(Ok(_))) && matches!(self.free, Some(Ok(_)))
     }
 }
 
@@ -130,6 +130,22 @@ impl Shell {
                 return;
             }
         };
+        let required = match offer {
+            Offer::Confirm(Recognized::File(file)) => file.length,
+            Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => Some(
+                info.files
+                    .iter()
+                    .zip(&draft.picks.wanted)
+                    .filter(|(_, selected)| **selected)
+                    .map(|(f, _)| f.size)
+                    .sum::<u64>(),
+            ),
+            Offer::WebQuality(web) => web.choices[draft.picks.tier]
+                .size
+                .filter(|s| s.exact)
+                .map(|s| s.bytes),
+            _ => None,
+        };
         let folder = draft.picks.folder.clone();
         let base = row.task.spec.pending().map(|p| p.folder.clone());
         let manual = draft.picks.manual_folder;
@@ -143,17 +159,32 @@ impl Shell {
                     .timer(Duration::from_millis(130))
                     .await;
             }
-            let (result, space) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = handle.preview_output(id, &answer, name.as_deref());
-                    let target = match folder.try_exists() {
-                        Ok(false) if !manual => base.as_deref().unwrap_or(&folder),
-                        _ => &folder,
-                    };
-                    (result, crate::tasks::free_space(target))
-                })
-                .await;
+            let check = cx.background_executor().spawn(async move {
+                let result = handle.preview_output(id, &answer, name.as_deref());
+                let target = match folder.try_exists() {
+                    Ok(false) if !manual => base.as_deref().unwrap_or(&folder),
+                    _ => &folder,
+                };
+                let space = crate::tasks::free_space(target).and_then(|available| {
+                    if let Some(bytes) = required.filter(|b| *b > available) {
+                        let free = format::bytes(available);
+                        let need = format::bytes(bytes);
+                        return Err(tr_format!(
+                            "可用 {free}，需要 {need}。请更改目录或释放空间",
+                            "可用 {free}，需要 {need}。請更改目錄或釋放空間",
+                            "{free} free, {need} required. Choose a folder or free up space."
+                        ));
+                    }
+                    Ok(available)
+                });
+                (result.map_err(|e| crate::i18n::error(&e)), space)
+            });
+            let mut check = std::pin::pin!(check);
+            let checked = crate::wait::within(
+                check.as_mut(),
+                cx.background_executor().timer(Duration::from_secs(5)),
+            )
+            .await;
             let _closed = this.update_in(cx, |this, window, cx| {
                 let focus = this.focus_output == Some(id)
                     && this.selected(cx) == Some(id)
@@ -164,6 +195,16 @@ impl Shell {
                     && (!super::single_column(window) || this.viewing);
                 let Some(draft) = this.outputs.get_mut(&id).filter(|d| d.picks.since == since)
                 else {
+                    return;
+                };
+                let Some((result, space)) = checked else {
+                    draft.result = Some(Err(tr!(
+                        "保存位置检查超时",
+                        "儲存位置檢查逾時",
+                        "Destination check timed out"
+                    )
+                    .to_owned()));
+                    cx.notify();
                     return;
                 };
                 if let Ok(p) = &result {
@@ -183,7 +224,7 @@ impl Shell {
                     }
                 }
                 draft.free = Some(space);
-                draft.result = Some(result.map_err(|e| crate::i18n::error(&e)));
+                draft.result = Some(result);
                 cx.notify();
             });
         }));
@@ -208,6 +249,26 @@ impl Shell {
             .iter()
             .find(|path| **path != d.picks.folder)
             .cloned();
+        let tasks = self.tasks.read(cx);
+        let offer = tasks.row(id).and_then(stage::offer);
+        let selected = match offer {
+            Some(Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)))
+                if !d.picks.audio_only =>
+            {
+                probe
+                    .master
+                    .as_ref()
+                    .and_then(|m| m.variants.get(d.picks.tier))
+                    .and_then(|v| v.resolution)
+                    .map(|r| r.height.min(r.width))
+            }
+            Some(Offer::WebQuality(web)) => web.choices[d.picks.tier].short_side(),
+            _ => None,
+        };
+        let over = tasks
+            .settings()
+            .max_height
+            .filter(|limit| selected.is_some_and(|s| s > limit.get()));
         let info = match &d.result {
             None => widgets::note(
                 tr!(
@@ -299,7 +360,9 @@ impl Shell {
                         ),
                 )
             })
+            .when_some(over,|col,limit|col.child(widgets::note(tr_format!("所选画质超过偏好上限 {limit}p，开始后将按所选画质下载","所選畫質超過偏好上限 {limit}p，開始後將依所選畫質下載","Selected quality exceeds your {limit}p preference. Starting uses the selected quality."),true)))
             .child(div().pl(px(92.)).child(info))
+            .when(matches!(d.result,Some(Err(_))) || matches!(d.free,Some(Err(_))),|col|col.child(Button::new("retry-preview",tr!("重新检查","重新檢查","Check again"),Kind::Text).size(Size::Small).on_click(cx.listener(move|this,_,window,cx|this.check_output(id,window,cx)))))
             .when_some(d.free.as_ref(), |col, free| {
                 let note = match free {
                     Ok(n) => {

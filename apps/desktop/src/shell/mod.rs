@@ -274,11 +274,14 @@ impl Shell {
             |this: &mut Self, _, event: &TasksEvent, window, cx| match event {
                 TasksEvent::Configured(settings) => {
                     this.configured = Ok((**settings).clone());
+                    this.paste.update(cx, |_, cx| cx.notify());
                     this.sync_clipboard_monitor(window, cx);
                     cx.notify();
                 }
                 TasksEvent::BatchCreated(id) => {
-                    if this.question.is_none() {
+                    if this.list.read(cx).selected_item().is_none()
+                        && !this.busy_editing(window, cx)
+                    {
                         this.select_batch(*id, By::Paste, cx);
                     }
                 }
@@ -417,7 +420,11 @@ impl Shell {
     /// 再次打开应用时转交来的（已接手，窗口已在前台）：有链接就建任务。
     pub fn handed_over(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         if let Handoff::Link(link) = handoff {
-            self.submit(link, window, cx);
+            if self.busy_editing(window, cx) {
+                self.submit_internal(link, true, window, cx);
+            } else {
+                self.submit(link, window, cx);
+            }
         }
         cx.notify();
     }
@@ -435,7 +442,7 @@ impl Shell {
                 .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
             return;
         }
-        self.submit_internal(text, window, cx);
+        self.submit_internal(text, false, window, cx);
     }
 
     /// 剪贴板监听发现新可下载内容时的自动提交入口（不走手动粘贴的防重复拦截，底层同样汇入 `submit_text` 支持多行进批量预览）。
@@ -445,17 +452,27 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_internal(text, window, cx);
+        self.submit_internal(text, true, window, cx);
     }
 
-    fn submit_internal(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_internal(
+        &mut self,
+        text: String,
+        background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let submitted = match self
             .tasks
             .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
         {
             Ok(submitted) => submitted,
             Err(reason) => {
-                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                if background {
+                    self.tell(reason, cx);
+                } else {
+                    self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
+                }
                 return;
             }
         };
@@ -469,21 +486,46 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(outcome) = submitted.await else {
                 let _closed = this.update(cx, |this, cx| {
-                    this.paste.update(cx, |bar, cx| {
-                        bar.refuse(
-                            tr!(
-                                "提交意外中断，请重试",
-                                "送出意外中斷，請重試",
-                                "Submission interrupted. Try again."
-                            )
-                            .to_owned(),
-                            cx,
-                        )
-                    })
+                    let reason = tr!(
+                        "提交意外中断，请重试",
+                        "送出意外中斷，請重試",
+                        "Submission interrupted. Try again."
+                    )
+                    .to_owned();
+                    if background {
+                        this.tell(reason, cx);
+                    } else {
+                        this.paste.update(cx, |bar, cx| bar.refuse(reason, cx));
+                    }
                 });
                 return;
             };
             let _closed = this.update_in(cx, |this, window, cx| match outcome {
+                Submitted::Single(pasted) if background => {
+                    for refusal in pasted.refused {
+                        this.tell(refusal.reason, cx);
+                    }
+                    if !pasted.created.is_empty() {
+                        this.tell(
+                            tr_format!(
+                                "已添加 {} 项任务",
+                                "已加入 {} 項任務",
+                                "Tasks added · {}",
+                                pasted.created.len()
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                Submitted::Batch(_) if background => this.tell(
+                    tr!(
+                        "批次已加入列表",
+                        "批次已加入清單",
+                        "Batch added to the list"
+                    )
+                    .to_owned(),
+                    cx,
+                ),
                 Submitted::Single(pasted) => this.pasted(&text, pasted, window, cx),
                 Submitted::Batch(batch_id) => {
                     this.paste
@@ -594,13 +636,28 @@ impl Shell {
             .update(cx, |list, cx| list.select_batch(id, by, cx));
     }
 
-    /// 响应浏览器扩展批量提交：收起设置/插件覆盖面板并立即选中新建的批量预览。
+    fn busy_editing(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.confirm_multi_remove.is_some()
+            || self.list.read(cx).is_multi()
+            || !matches!(
+                self.clipboard_suppression(window, cx),
+                crate::clipboard::ClipboardSuppression::None
+            )
+    }
+
+    /// 浏览器提交与手动编辑同时发生时，保留当前草稿和键盘焦点。
     pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.question.is_some() {
+        if self.busy_editing(window, cx) {
+            self.tell(
+                tr!(
+                    "浏览器发送的批次已加入列表",
+                    "瀏覽器傳送的批次已加入清單",
+                    "Browser batch added to the list"
+                )
+                .to_owned(),
+                cx,
+            );
             return;
-        }
-        if self.overlay.is_some() {
-            self.close_overlay(window, cx);
         }
         self.select_batch(id, By::Paste, cx);
     }

@@ -35,7 +35,7 @@ pub struct PasteBar {
     tasks: Entity<Tasks>,
     input: Entity<InputState>,
     /// 多行链接和 cURL 的简写与原文。只有内容仍匹配时才提交原文。
-    command: Option<(SharedString, String)>,
+    command: Option<(SharedString, String, bool)>,
     submitting: bool,
     /// 写在栏下面的：上次没建成的行与原因、选目录没成的原因；改了框里的内容即清掉
     problems: Vec<String>,
@@ -69,7 +69,7 @@ impl PasteBar {
                     if this
                         .command
                         .as_ref()
-                        .is_some_and(|(shown, _)| *shown != this.input.read(cx).value())
+                        .is_some_and(|(shown, _, _)| *shown != this.input.read(cx).value())
                     {
                         this.command = None;
                     }
@@ -120,7 +120,7 @@ impl PasteBar {
     fn submission(&self, cx: &gpui_kit::App) -> String {
         let value = self.input.read(cx).value();
         match &self.command {
-            Some((shown, command)) if *shown == value => command.clone(),
+            Some((shown, command, _)) if *shown == value => command.clone(),
             _ => value.to_string(),
         }
     }
@@ -158,7 +158,7 @@ impl PasteBar {
                         "{}：{}",
                         "{}：{}",
                         "{} · {}",
-                        first_line(&refusal.text),
+                        tr!("未添加", "未加入", "Not added"),
                         refusal.reason
                     )
                 })
@@ -183,22 +183,14 @@ impl PasteBar {
         cx.notify();
     }
 
-    /// 把 `text` 放进框里：curl 命令换成它的地址（命令里的凭据不明文显示）并记下整条命令，认不出的命令照原样放。
+    /// 含请求头的原文只用于提交，解析失败也不把命令回填到输入框。
     fn put(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let command = curl::is_command(text)
-            .then(|| curl::parse(text).ok())
-            .flatten()
-            .map(|request| SharedString::from(request.url.to_string()));
-        let command = command.or_else(|| {
-            (text.trim().lines().count() > 1).then(|| SharedString::from(first_line(text.trim())))
-        });
-        match command {
-            Some(shown) => {
-                self.set_text(shown.to_string(), window, cx);
-                self.command = Some((shown, text.to_owned()));
-            }
-            None => self.set_text(text.trim().to_owned(), window, cx),
-        }
+        let Some((shown, multiple)) = summary(text) else {
+            self.set_text(text.trim().to_owned(), window, cx);
+            return;
+        };
+        self.set_text(shown.clone(), window, cx);
+        self.command = Some((shown.into(), text.to_owned(), multiple));
     }
 
     fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -274,15 +266,35 @@ impl PasteBar {
     }
 }
 
-/// 多行文字的第一行，后面还有时加省略号。
-fn first_line(text: &str) -> String {
-    let mut lines = text.trim().lines();
-    let first = lines.next().unwrap_or_default();
-    if lines.next().is_some() {
-        format!("{first}…")
-    } else {
-        first.to_owned()
+fn summary(text: &str) -> Option<(String, bool)> {
+    let count = text.lines().filter(|line| !line.trim().is_empty()).count();
+    if curl::is_command(text) {
+        match curl::parse(text) {
+            Ok(request) => return Some((request.url.to_string(), false)),
+            Err(curl::CurlError::MultipleCommands) if count > 1 => {}
+            Err(_) => {
+                return Some((
+                    tr!(
+                        "无法解析的 cURL 命令",
+                        "無法解析的 cURL 指令",
+                        "Invalid cURL command"
+                    )
+                    .to_owned(),
+                    false,
+                ));
+            }
+        }
     }
+    (count > 1).then(|| {
+        (
+            tr_format!(
+                "{count} 行待预览",
+                "{count} 行待預覽",
+                "{count} lines to review"
+            ),
+            true,
+        )
+    })
 }
 
 impl Render for PasteBar {
@@ -294,7 +306,7 @@ impl Render for PasteBar {
         } else if self
             .command
             .as_ref()
-            .is_some_and(|(_, raw)| !curl::is_command(raw) && raw.trim().lines().count() > 1)
+            .is_some_and(|(_, _, multiple)| *multiple)
         {
             tr!("预览批次 ↵", "預覽批次 ↵", "Preview ↵")
         } else if confirm {
@@ -375,5 +387,23 @@ impl Render for PasteBar {
                     }),
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary;
+    #[test]
+    fn request_headers_stay_out_of_the_paste_bar() {
+        let cmd = "curl 'https://example.org/video' -H 'Cookie: session=example-secret'";
+        for (text, many) in [
+            (cmd.to_owned(), false),
+            (format!("{cmd}\nhttps://example.org/b"), true),
+            ("curl -H 'Cookie: session=example-secret'".to_owned(), false),
+        ] {
+            let (shown, batch) = summary(&text).unwrap();
+            assert_eq!(batch, many);
+            assert!(!shown.contains("example-secret"));
+        }
     }
 }
