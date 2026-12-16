@@ -57,9 +57,7 @@ impl Navigation {
                 if action == target || tools.iter().any(|tool| &tool.id == action) {
                     // 第三级操作期间用户可能已返回列表，不能再替用户展开内容区。
                     if index < 2 {
-                        self.show_content = index == 1
-                            && action == target
-                            && (next.blocks.len() > 2 || !next.actions.is_empty());
+                        self.show_content = index == 1 && action == target;
                     }
                     break;
                 }
@@ -113,6 +111,9 @@ impl ActiveDetailFlow {
         };
         let group = value.as_deref().unwrap_or_default();
         let nav = &mut self.navigation;
+        if view.blocks.len() == 2 && view.actions.is_empty() {
+            nav.show_content = false;
+        }
         nav.positions
             .retain(|id, _| id == group || parents.iter().any(|p| p.id == *id));
         let scroll = nav.positions.entry(group.to_owned()).or_default();
