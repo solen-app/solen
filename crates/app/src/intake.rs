@@ -41,7 +41,7 @@ pub struct Intake {
 /// 粘贴的文字里没建成任务的一段。
 #[derive(Debug)]
 pub struct Rejected {
-    /// 那一行（整段不收时为整段）
+    /// 未收的输入。批量预览或混有 cURL 时仅保留位置，避免回显请求头。
     pub text: String,
     /// 原因：不是链接、行数太多为 [`Error::Intake`]，种子已在别的任务里为 [`Error::TorrentTaken`]，其余为建任务
     /// 时的错误
@@ -52,11 +52,33 @@ pub struct Rejected {
 /// 非空行一条（支持单行链接、磁力链接、种子地址、专用链接或单行 curl 命令混排），某一行不合法时只那一行不收。没有非空行、
 /// 超过 [`MAX_LINES`] 行、或单条 curl 命令本身拆不出时整段不收（[`Error::Intake`]）。
 pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>, Error> {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
+    split_text(text, folder, None)
+}
+
+/// 统计是否达到批量预览门槛时，按全部输入或仅按可解析输入计算。
+#[derive(Clone, Copy)]
+pub(crate) enum CountBy {
+    Entries,
+    ValidEntries,
+}
+
+fn numbered_lines(text: &str) -> Vec<(usize, &str)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let line = line.trim();
+            (!line.is_empty()).then_some((index + 1, line))
+        })
+        .collect()
+}
+
+/// 批次可跨进程恢复，未解析的行可能包含请求头或凭据，只保留位置与错误类别。
+pub(crate) fn split_text(
+    text: &str,
+    folder: &Path,
+    batch: Option<CountBy>,
+) -> Result<Vec<Result<Intake, Rejected>>, Error> {
+    let lines = numbered_lines(text);
     if lines.is_empty() {
         return Err(InputError::Empty.into());
     }
@@ -69,17 +91,30 @@ pub fn split(text: &str, folder: &Path) -> Result<Vec<Result<Intake, Rejected>>,
                     folder: folder.to_path_buf(),
                 })]);
             }
-            // 多行混排（首行是单行 curl 命令，后续紧跟其他链接或单行 curl）时退回按行拆解
-            Err(curl::CurlError::MultipleCommands) if lines.len() > 1 => {}
+            // 预览按行报告错误，首行的命令语法错误不能阻止后续链接进入预览。
+            Err(problem)
+                if lines.len() > 1
+                    && (matches!(batch, Some(CountBy::Entries))
+                        || problem == curl::CurlError::MultipleCommands) => {}
             Err(problem) => return Err(InputError::Curl(problem).into()),
         }
     }
     if lines.len() > MAX_LINES {
         return Err(InputError::TooMany(lines.len()).into());
     }
+    let hide_input = (batch.is_some() && lines.len() > 1)
+        || lines.iter().any(|(_, line)| curl::is_command(line));
     Ok(lines
         .into_iter()
-        .map(|line| parse_line(line, folder))
+        .map(|(number, line)| {
+            parse_line(line, folder).map_err(|err| {
+                if hide_input {
+                    err.at(format!("#{number}"))
+                } else {
+                    err
+                }
+            })
+        })
         .collect())
 }
 
@@ -97,7 +132,12 @@ pub fn split_paths(
         return Err(InputError::Empty.into());
     }
     let mut items = Vec::new();
-    for path in paths {
+    for (index, path) in paths.iter().enumerate() {
+        let position = |line: Option<usize>| match line {
+            Some(n) if paths.len() == 1 => format!("#{n}"),
+            Some(n) => format!("#{}:{n}", index + 1),
+            None => format!("#{}", index + 1),
+        };
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -109,16 +149,14 @@ pub fn split_paths(
                     path: path.clone(),
                     cause,
                 })?;
-                let text_lines: Vec<&str> = content
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .collect();
+                let text_lines = numbered_lines(&content);
                 if items.len() + text_lines.len() > MAX_LINES {
                     return Err(InputError::TooMany(items.len() + text_lines.len()).into());
                 }
-                for line in text_lines {
-                    items.push(parse_line(line, folder));
+                for (number, line) in text_lines {
+                    items.push(
+                        parse_line(line, folder).map_err(|err| err.at(position(Some(number)))),
+                    );
                 }
             }
             Some("torrent") => {
@@ -132,7 +170,7 @@ pub fn split_paths(
                         folder: folder.to_path_buf(),
                     })),
                     _ => items.push(Err(Rejected {
-                        text: path.display().to_string(),
+                        text: position(None),
                         reason: Box::new(InputError::Unsupported.into()),
                     })),
                 }
@@ -142,7 +180,7 @@ pub fn split_paths(
                     return Err(InputError::TooMany(items.len() + 1).into());
                 }
                 items.push(Err(Rejected {
-                    text: path.display().to_string(),
+                    text: position(None),
                     reason: Box::new(InputError::Unsupported.into()),
                 }));
             }
@@ -152,6 +190,28 @@ pub fn split_paths(
         return Err(InputError::Empty.into());
     }
     Ok(items)
+}
+
+impl Rejected {
+    fn at(self, position: String) -> Self {
+        // 错误本身也可能含参数值、Cookie 文件名或专用链接解码出的地址。
+        let reason = match *self.reason {
+            Error::Intake(InputError::Curl(curl::CurlError::Unclosed)) => {
+                Error::InvalidInput("cURL 命令不完整，请单独粘贴完整命令".to_owned())
+            }
+            Error::Intake(InputError::Curl(_)) => {
+                Error::InvalidInput("无法解析 cURL 命令".to_owned())
+            }
+            Error::Intake(InputError::Scheme(_)) => {
+                Error::InvalidInput("专用链接中的地址不是 http 或 https".to_owned())
+            }
+            reason => reason,
+        };
+        Self {
+            text: position,
+            reason: Box::new(reason),
+        }
+    }
 }
 
 fn parse_line(line: &str, folder: &Path) -> Result<Intake, Rejected> {
@@ -183,7 +243,7 @@ fn parse_line(line: &str, folder: &Path) -> Result<Intake, Rejected> {
 
 /// 一行文字里的链接：磁力链接或种子文件的地址（见 [`torrent_link`]），迅雷等专用链接里的地址（见
 /// [`special_link::unwrap`]），或 http(s) 链接；都不是时为给用户的原因。
-fn link(line: &str) -> Result<Url, InputError> {
+pub(crate) fn link(line: &str) -> Result<Url, InputError> {
     if let Some(url) = torrent_link(line) {
         return Ok(url);
     }

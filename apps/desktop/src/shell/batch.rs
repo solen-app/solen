@@ -122,6 +122,13 @@ impl MinSizeFilter {
     }
 }
 
+struct LinkCorrection {
+    item_id: BatchItemId,
+    input: Entity<InputState>,
+    error: Option<String>,
+    _sub: Subscription,
+}
+
 enum BatchDiscard {
     Preview,
     All,
@@ -148,6 +155,7 @@ pub(super) struct BatchStageState {
     pub active_search_open: bool,
     pub focused_index: usize,
     confirm_discard: Option<BatchDiscard>,
+    correction: Option<LinkCorrection>,
     pub editing_title: Option<(Entity<InputState>, Subscription)>,
     pub search_input: Entity<InputState>,
     pub _search_sub: Subscription,
@@ -222,6 +230,7 @@ impl BatchStageState {
             active_search_open: false,
             focused_index: 0,
             confirm_discard: None,
+            correction: None,
             editing_title: None,
             search_input,
             _search_sub: search_sub,
@@ -255,6 +264,15 @@ impl Shell {
             self.batch_stage = Some(BatchStageState::new(&batch, window, cx));
         }
         if let Some(st) = &mut self.batch_stage {
+            if st.correction.as_ref().is_some_and(|editor| {
+                batch.phase != BatchPhase::Previewing
+                    || !batch.items.iter().any(|item| {
+                        item.id == editor.item_id && item.can_correct_link(&batch.source)
+                    })
+            }) {
+                st.correction = None;
+                self.stage_focus.focus(window, cx);
+            }
             if batch.phase == BatchPhase::Previewing {
                 if st.naming_synced != batch.preferences.naming_template
                     && !st.naming_input.read(cx).focus_handle(cx).is_focused(window)
@@ -387,6 +405,7 @@ impl Shell {
                 || st.dropdown.is_some()
                 || st.editing_title.is_some()
                 || st.confirm_discard.is_some()
+                || st.correction.is_some()
         })
     }
 
@@ -419,7 +438,7 @@ impl Shell {
             cx.notify();
             return true;
         }
-        if st.confirm_discard.take().is_some() {
+        if st.confirm_discard.take().is_some() || st.correction.take().is_some() {
             self.stage_focus.focus(window, cx);
             cx.notify();
             return true;
@@ -755,6 +774,181 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    fn open_link_correction(
+        &mut self,
+        batch_id: BatchId,
+        item_id: BatchItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(st) = self
+            .batch_stage
+            .as_mut()
+            .filter(|st| st.batch_id == batch_id)
+        else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            let state = crate::i18n::input(window, cx, || {
+                tr!(
+                    "粘贴一条链接或磁力链接",
+                    "貼上一條連結或磁力連結",
+                    "Paste one URL or magnet link"
+                )
+            });
+            state.focus(window, cx);
+            state
+        });
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_link_correction(window, cx),
+                    InputEvent::Change => {
+                        if let Some(editor) = this
+                            .batch_stage
+                            .as_mut()
+                            .and_then(|st| st.correction.as_mut())
+                        {
+                            editor.error = None;
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
+        st.correction = Some(LinkCorrection {
+            item_id,
+            input,
+            error: None,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn submit_link_correction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = &mut self.batch_stage else {
+            return;
+        };
+        let Some(editor) = &mut st.correction else {
+            return;
+        };
+        let value = editor.input.read(cx).value();
+        match self
+            .tasks
+            .read(cx)
+            .service()
+            .correct_batch_link(st.batch_id, editor.item_id, &value)
+        {
+            Ok(_) => {
+                st.correction = None;
+                self.stage_focus.focus(window, cx);
+            }
+            Err(error) => {
+                editor.error = Some(crate::i18n::error(&error));
+                editor.input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_link_correction(
+        &self,
+        batch: &Batch,
+        editor: &LinkCorrection,
+        layout: Layout,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = batch.items.iter().find(|i| i.id == editor.item_id) else {
+            return div().into_any_element();
+        };
+        let position = item.display_title();
+        let shell = cx.entity().downgrade();
+        let input = Input::new(&editor.input)
+            .appearance(false)
+            .on_paste(move |item, _, cx| {
+                let Some(text) = item.text() else {
+                    return false;
+                };
+                crate::clipboard::mark_consumed(&text);
+                if !text.trim().contains(['\r', '\n']) && !solen_app::curl::is_command(&text) {
+                    return false;
+                }
+                let _ = shell.update(cx, |this, cx| {
+                    if let Some(editor) = this
+                        .batch_stage
+                        .as_mut()
+                        .and_then(|st| st.correction.as_mut())
+                    {
+                        editor.error = Some(
+                            tr!(
+                                "一次只能补填一条链接。请在主输入栏单独粘贴完整 cURL 命令。",
+                                "一次只能補填一條連結。請在主輸入欄單獨貼上完整 cURL 指令。",
+                                "Enter one link. Paste full cURL commands in the main input."
+                            )
+                            .to_owned(),
+                        );
+                        cx.notify();
+                    }
+                });
+                true
+            });
+        self.batch_dialog(
+            layout,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tr_format!(
+                            "补填链接 · {position}",
+                            "補填連結 · {position}",
+                            "Enter link · {position}"
+                        )),
+                )
+                .child(widgets::input_frame().w_full().child(input))
+                .children(
+                    editor
+                        .error
+                        .as_ref()
+                        .map(|err| widgets::error_text(err.clone()).text_size(px(12.))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "batch-correction-cancel",
+                                tr!("取消", "取消", "Cancel"),
+                                ButtonKind::Secondary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.dismiss_batch_layer(window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(
+                                "batch-correction-apply",
+                                tr!("更新预览", "更新預覽", "Update preview"),
+                                ButtonKind::Primary,
+                            )
+                            .disabled(editor.input.read(cx).value().trim().is_empty())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.submit_link_correction(window, cx),
+                            )),
+                        ),
+                ),
+        )
     }
 
     fn open_item_override_editor(
@@ -1338,6 +1532,11 @@ impl Shell {
             .children(dropdown_overlay)
             .children(override_overlay)
             .children(
+                st.correction
+                    .as_ref()
+                    .map(|editor| self.render_link_correction(batch, editor, layout, cx)),
+            )
+            .children(
                 st.confirm_discard
                     .as_ref()
                     .map(|scope| self.render_batch_discard(batch, scope, &[], layout, cx)),
@@ -1598,7 +1797,24 @@ impl Shell {
                         let shell_jump = shell.clone();
                         let shell_more = shell.clone();
 
-                        let status_cell: AnyElement = if let Some(tid) = existing_jump {
+                        let status_cell: AnyElement = if data.can_correct {
+                            div()
+                                .id(("pcorrect", item_id.0 as u64))
+                                .w(px(if single { 138. } else { 196. }))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(theme::accent())
+                                .cursor_pointer()
+                                .hover(|s| s.underline())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = shell_jump.update(cx, |this, cx| {
+                                        this.open_link_correction(batch_id, item_id, window, cx);
+                                    });
+                                })
+                                .child(tr!("补填链接…", "補填連結…", "Enter link…"))
+                                .into_any_element()
+                        } else if let Some(tid) = existing_jump {
                             div()
                                 .id(("pjump", item_id.0 as u64))
                                 .w(px(if single { 138. } else { 196. }))
@@ -3244,8 +3460,72 @@ impl Shell {
             }
             cx.notify();
         });
+        self.batch_dialog(
+            layout,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme::ink_2())
+                        .child(detail),
+                )
+                .child(
+                    uniform_list("batch-discard-items", count, move |range, _, _| {
+                        range
+                            .map(|i| {
+                                div()
+                                    .h(px(26.))
+                                    .text_size(px(12.5))
+                                    .truncate()
+                                    .child(labels[i].clone())
+                            })
+                            .collect()
+                    })
+                    .h(px(26. * count.min(6) as f32))
+                    .w_full(),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(
+                                "batch-discard-cancel",
+                                tr!("取消", "取消", "Cancel"),
+                                ButtonKind::Secondary,
+                            )
+                            .on_click(cancel),
+                        )
+                        .child(
+                            Button::new(
+                                "batch-discard-confirm",
+                                if preview {
+                                    tr!("移除预览", "移除預覽", "Remove preview")
+                                } else {
+                                    tr!("确认放弃", "確認放棄", "Discard")
+                                },
+                                ButtonKind::Warn,
+                            )
+                            .disabled(count == 0)
+                            .on_click(confirm),
+                        ),
+                ),
+        )
+    }
+
+    fn batch_dialog(&self, layout: Layout, content: Div) -> AnyElement {
         div()
-            .id("batch-discard-backdrop")
+            .id("batch-dialog-backdrop")
             .occlude()
             .absolute()
             .top_0()
@@ -3254,7 +3534,7 @@ impl Shell {
             .bg(theme::alpha(gpui_kit::black(), 0.62))
             .child(
                 div()
-                    .id("batch-discard-panel")
+                    .id("batch-dialog-panel")
                     .occlude()
                     .absolute()
                     .left(px(layout.left))
@@ -3272,65 +3552,9 @@ impl Shell {
                             .bg(theme::bg())
                             .border_1()
                             .border_color(theme::outline())
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(theme::ink_2())
-                                    .child(detail),
-                            )
-                            .child(
-                                uniform_list("batch-discard-items", count, move |range, _, _| {
-                                    range
-                                        .map(|i| {
-                                            div()
-                                                .h(px(26.))
-                                                .text_size(px(12.5))
-                                                .truncate()
-                                                .child(labels[i].clone())
-                                        })
-                                        .collect()
-                                })
-                                .h(px(26. * count.min(6) as f32))
-                                .w_full(),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .gap(px(8.))
-                                    .child(
-                                        Button::new(
-                                            "batch-discard-cancel",
-                                            tr!("取消", "取消", "Cancel"),
-                                            ButtonKind::Secondary,
-                                        )
-                                        .on_click(cancel),
-                                    )
-                                    .child(
-                                        Button::new(
-                                            "batch-discard-confirm",
-                                            if preview {
-                                                tr!("移除预览", "移除預覽", "Remove preview")
-                                            } else {
-                                                tr!("确认放弃", "確認放棄", "Discard")
-                                            },
-                                            ButtonKind::Warn,
-                                        )
-                                        .disabled(count == 0)
-                                        .on_click(confirm),
-                                    ),
-                            ),
+                            .child(content),
                     )
-                    .focus_trap("batch-discard-trap", &self.question_focus),
+                    .focus_trap("batch-dialog-trap", &self.question_focus),
             )
             .into_any_element()
     }
@@ -3827,6 +4051,7 @@ struct PreviewRowData {
     checked: bool,
     can_check: bool,
     can_override: bool,
+    can_correct: bool,
     has_overrides: bool,
     existing_task: Option<TaskId>,
 }
@@ -4081,7 +4306,11 @@ fn build_preview_row_data(batch: &Batch, item: &BatchItem, tasks: &Tasks) -> Pre
         Some(bytes) => tr_format!("约 {}", "約 {}", "≈ {}", format::bytes(bytes)),
         None => "—".to_owned(),
     };
-    let narrow_sub = format!("{kind_text} · {size_text}");
+    let narrow_sub = if item.can_correct_link(&batch.source) {
+        sub_parts.join(" · ")
+    } else {
+        format!("{kind_text} · {size_text}")
+    };
 
     let mut existing_task = None;
     let (status_text, status_tone) = match (&item.probe_state, &item.duplicate) {
@@ -4268,6 +4497,7 @@ fn build_preview_row_data(batch: &Batch, item: &BatchItem, tasks: &Tasks) -> Pre
         checked: item.checked,
         can_check: item.can_check(),
         can_override: item.probe_state.checkable(),
+        can_correct: item.can_correct_link(&batch.source),
         has_overrides: !item.overrides.is_empty(),
         existing_task,
     }

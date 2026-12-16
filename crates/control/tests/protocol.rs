@@ -1135,7 +1135,7 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let mut client = rig.client().await;
 
-        let mixed = format!("http://{addr}/one.bin\n无效行");
+        let mixed = format!("http://{addr}/one.bin\n无效行\ncurl 'http://{addr}/two.bin' \\\n -H 'Cookie: demo=sample-secret'");
         let input = rig.dir.join("links.txt");
         std::fs::write(&input, &mixed).unwrap();
         let folder = rig.dir.join("downloads");
@@ -1155,6 +1155,8 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
             assert_eq!(batch["phase"], "previewing");
             assert_eq!(batch["preferences"]["autoCategorize"], false);
             assert_eq!(batch["items"][1]["canCheck"], false);
+            assert_eq!(batch["items"][3]["rawText"], "#4");
+            assert!(!preview.to_string().contains("sample-secret"));
             assert_eq!(
                 client.call("tasks.list", json!({})).await.unwrap()["tasks"],
                 json!([])
@@ -1172,6 +1174,7 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
             .unwrap();
         assert_eq!(single["kind"], "single");
         assert_eq!(single["lines"][1]["error"]["message"], "invalid-input");
+        assert!(!single.to_string().contains("sample-secret"));
         let first_id = single["lines"][0]["id"].as_i64().unwrap();
         client
             .until(|method, params| {
@@ -1244,7 +1247,7 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let bad_item = probed_items
             .iter()
-            .find(|i| i["rawText"] == "无效行")
+            .find(|i| i["rawText"] == "#4")
             .unwrap();
         assert_eq!(bad_item["probeState"]["state"], "unusable");
         assert_eq!(bad_item["probeState"]["reason"]["kind"], "invalid-link");

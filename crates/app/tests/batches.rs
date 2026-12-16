@@ -577,11 +577,7 @@ fn deduplication_keeps_distinct_resources_with_reused_etags_and_respects_track_o
     assert!(!hls_item.checked);
 
     // 无效行保留为 Unusable 且不可勾选
-    let invalid_item = probed
-        .items
-        .iter()
-        .find(|i| i.raw_text == "not-a-valid-url")
-        .unwrap();
+    let invalid_item = probed.items.iter().find(|i| i.raw_text == "#9").unwrap();
     assert!(matches!(
         invalid_item.probe_state,
         BatchProbeState::Unusable { .. }
@@ -870,6 +866,86 @@ async fn retry_server_handler(
 }
 
 #[test]
+fn preview_keeps_rejected_line_positions_private_and_accepts_safe_corrections() {
+    let dir = scratch("rejected");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let (service, _events) = open_service(&dir);
+    let cmd = "curl 'https://example.invalid/a' \\\n  -H 'Cookie: demo=sample-secret'";
+    let input = dir.join("links.txt");
+    std::fs::write(&input, cmd).unwrap();
+    let SubmitOutcome::Batch(imported) = rt
+        .block_on(service.preview_paths(vec![input], None, downloads.clone(), true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("含 cURL 续行的文件应标出错误位置")
+    };
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let text = format!(
+        "{hash}\n\n{cmd}\nCURL.EXE ^\"https://example.invalid/b^\" ^\r\n -u demo:sample-secret\nX-Token: sample-secret"
+    );
+    let SubmitOutcome::Batch(pasted) = rt
+        .block_on(service.preview_text(&text, None, &downloads, true, 2))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("混合多行应预览")
+    };
+    for (batch, first, expected) in [
+        (imported, 0, vec!["#1", "#2"]),
+        (pasted, 1, vec!["#3", "#4", "#5", "#6", "#7"]),
+    ] {
+        let snapshot = service.batch(batch.id).unwrap();
+        assert_eq!(*batch, snapshot);
+        assert!(!format!("{snapshot:?}").contains("sample-secret"));
+        assert_eq!(
+            snapshot.items[first..]
+                .iter()
+                .map(|i| i.display_title())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            snapshot.items[first..]
+                .iter()
+                .all(|i| i.can_correct_link(&snapshot.source) && !i.can_check())
+        );
+        let target = snapshot.items[first].id;
+        assert!(
+            service
+                .correct_batch_link(snapshot.id, target, &text)
+                .is_err()
+        );
+        assert_eq!(service.batch(snapshot.id).unwrap(), snapshot);
+        let edited = service
+            .correct_batch_link(snapshot.id, target, hash)
+            .unwrap();
+        assert_eq!(edited.items.len(), expected.len());
+        assert_eq!(edited.items[0].merged_lines.len(), first + 1);
+        assert!(edited.items[0].checked);
+        assert_eq!(
+            edited.items[0].raw_text,
+            format!("magnet:?xt=urn:btih:{hash}")
+        );
+        assert_eq!(service.batch(snapshot.id).unwrap(), edited);
+        assert!(
+            service
+                .correct_batch_link(snapshot.id, target, hash)
+                .is_err()
+        );
+        assert!(service.tasks().unwrap().is_empty());
+    }
+    service.close().unwrap();
+    let db = std::fs::read(dir.join("tasks.sqlite")).unwrap();
+    assert!(
+        !db.windows(b"sample-secret".len())
+            .any(|chunk| chunk == b"sample-secret")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
     let dir = scratch("manual");
     let downloads = dir.join("downloads");
@@ -901,7 +977,40 @@ fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
         panic!("文件导入应保留无效项并预览");
     };
     assert_eq!(imported.original_count, 3);
+    let target = imported.items[0].id;
+    let corrected_url = format!("{url}?corrected");
+    service
+        .correct_batch_link(imported.id, target, &corrected_url)
+        .unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let edited = service.batch(imported.id).unwrap();
+            let fixed = &edited.items[0];
+            assert_eq!(fixed.id, target);
+            assert_eq!(fixed.raw_text, corrected_url);
+            assert_eq!(fixed.url.as_ref().unwrap().as_str(), corrected_url);
+            if fixed.probe_state == BatchProbeState::Ready {
+                assert!(fixed.checked);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     service.discard_preview(imported.id).unwrap();
+    let mixed = format!("curl https://example.invalid/$VAR\n{url}");
+    let SubmitOutcome::Batch(recovered) = rt
+        .block_on(service.preview_text(&mixed, None, &downloads, true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("首行命令错误不应阻止后续链接预览")
+    };
+    assert_eq!(recovered.items[0].raw_text, "#1");
+    assert!(!recovered.items[0].can_check());
+    assert_eq!(recovered.items[1].raw_text, url);
+    service.discard_preview(recovered.id).unwrap();
     let SubmitOutcome::Batch(preview) = rt
         .block_on(service.preview_text(&text, Some("links".into()), &downloads, true, 2))
         .unwrap()

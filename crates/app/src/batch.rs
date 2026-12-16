@@ -314,7 +314,7 @@ pub struct BatchItem {
     pub batch_id: BatchId,
     /// 批内从 0 起的稳定顺序（开始下载时按此顺序分配连续 `queue_pos` 与 `{序号}`）
     pub ordinal: usize,
-    /// 代表项的原始输入行
+    /// 代表项的输入。粘贴或导入时解析失败的行仅保留位置。
     pub raw_text: String,
     /// 被合并进本行的全部原始输入行（含首项自身；长度 >= 2 表示发生过批内合并，显示 `×N 已合并`）
     pub merged_lines: Vec<String>,
@@ -370,6 +370,20 @@ impl BatchItem {
         } else {
             trimmed.to_owned()
         }
+    }
+
+    /// 仅允许补填用户粘贴或从文件导入时无法解析的行，不能替换插件和浏览器提供的地址。
+    pub fn can_correct_link(&self, source: &BatchSource) -> bool {
+        matches!(
+            source,
+            BatchSource::Paste | BatchSource::TextFile { .. } | BatchSource::Torrents
+        ) && self.url.is_none()
+            && matches!(
+                self.probe_state,
+                BatchProbeState::Unusable {
+                    reason: BatchUnusable::InvalidLink { .. }
+                }
+            )
     }
 
     /// 该行此刻是否允许勾选（无法下载项及底层锁定的已存在 BT 种子不可勾选）。

@@ -21,6 +21,7 @@ use crate::batch::{
     BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, RawContentId,
     fallback_url_title, magnet_info_hash, reconcile_preview_batch_with_ephemeral,
 };
+use crate::intake::CountBy;
 use crate::store::{self, NewPending};
 use crate::web::pick_preferred;
 use crate::{
@@ -51,11 +52,6 @@ pub enum SubmitOutcome {
 enum BatchInput {
     Text(String, BatchSource),
     Paths(Vec<PathBuf>),
-}
-
-enum CountBy {
-    Entries,
-    ValidEntries,
 }
 
 impl Handle {
@@ -245,6 +241,38 @@ impl Handle {
         self.shared.update_batch_item_override(id, item_id, modify)
     }
 
+    /// 为未解析的预览行补填一个链接，重新去重并探测。拒绝覆盖已解析的条目。
+    pub fn correct_batch_link(
+        &self,
+        id: BatchId,
+        item_id: BatchItemId,
+        text: &str,
+    ) -> Result<Batch, Error> {
+        let text = text.trim();
+        if text.contains(['\r', '\n']) {
+            return Err(intake::InputError::Unsupported.into());
+        }
+        let url = intake::link(text).map_err(|_| intake::InputError::Unsupported)?;
+        self.shared
+            .update_preview_item(id, item_id, |source, item| {
+                if !item.can_correct_link(source) {
+                    return Err(Error::InvalidInput("仅可补填未解析的链接".to_owned()));
+                }
+                let mut corrected = parsed_preview_item(
+                    item.id,
+                    item.ordinal,
+                    url.to_string(),
+                    BatchParsedInput::plain(url, Vec::new()),
+                );
+                if !corrected.probe_state.checkable() {
+                    return Err(intake::InputError::Unsupported.into());
+                }
+                corrected.batch_id = id;
+                *item = corrected;
+                Ok(matches!(item.probe_state, BatchProbeState::Probing))
+            })
+    }
+
     /// 开始下载批次中所有已勾选的可下载条目：不必等后台探测全部结束，按预览顺序连续排入队列并自动套用批次规则。
     pub fn start_batch(&self, id: BatchId, started_at: i64) -> JoinHandle<Result<Batch, Error>> {
         let shared = self.shared.clone();
@@ -355,6 +383,81 @@ impl Handle {
         self.shared
             .runtime
             .spawn(async move { shared.discard_batch(id).await })
+    }
+}
+
+fn parsed_preview_item(
+    id: BatchItemId,
+    ordinal: usize,
+    raw_text: String,
+    parsed: BatchParsedInput,
+) -> BatchItem {
+    let magnet_hash = magnet_info_hash(&parsed.url);
+    let content_id = if let Some(hash) = magnet_hash {
+        Some(RawContentId::Torrent { info_hash: hash })
+    } else {
+        parsed
+            .prefilled_media
+            .map(|(extractor, video_id)| RawContentId::Media {
+                extractor,
+                video_id,
+            })
+    };
+    let media_kind = parsed.prefilled_kind.unwrap_or_else(|| {
+        if parsed.url.scheme() == "magnet" || parsed.url.scheme() == "file" {
+            BatchMediaKind::Torrent
+        } else {
+            BatchMediaKind::Unknown
+        }
+    });
+    // 磁力链接无需联网探测即可在预览中就绪；其余进入后台限并发探测
+    let probe_state = if parsed.url.scheme() == "magnet" {
+        if content_id.is_some() {
+            BatchProbeState::Ready
+        } else {
+            BatchProbeState::Unusable {
+                reason: BatchUnusable::InvalidLink {
+                    detail: "磁力链接缺少有效的信息哈希".to_owned(),
+                },
+            }
+        }
+    } else {
+        BatchProbeState::Probing
+    };
+    let checked = probe_state.checkable();
+    let title = parsed
+        .prefilled_title
+        .map(|t| naming::clean_file_name(&t))
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
+    BatchItem {
+        id,
+        batch_id: BatchId(0),
+        ordinal,
+        raw_text: raw_text.clone(),
+        merged_lines: vec![raw_text],
+        merged_basis: None,
+        url: Some(parsed.url),
+        headers: parsed.headers,
+        checked,
+        user_toggled: false,
+        media_kind,
+        probe_state,
+        meta: BatchProbeMeta {
+            title,
+            extension: None,
+            size: parsed.prefilled_size,
+            exact_size: parsed.prefilled_exact_size,
+            duration_secs: parsed.prefilled_duration.map(|d| d.as_secs()),
+            resolution: parsed.prefilled_resolution,
+            live: false,
+            content_id,
+            selected_video_key: None,
+            has_video: media_kind.uses_video_preferences(),
+        },
+        duplicate: BatchDuplicate::None,
+        overrides: BatchItemOverride::default(),
+        task_id: None,
     }
 }
 
@@ -520,7 +623,11 @@ impl Shared {
             return Err(Error::RelativeFolder(folder));
         }
         let (parsed, source, batch_title) = match input {
-            BatchInput::Text(text, source) => (intake::split(&text, &folder)?, source, batch_title),
+            BatchInput::Text(text, source) => (
+                intake::split_text(&text, &folder, Some(count_by))?,
+                source,
+                batch_title,
+            ),
             BatchInput::Paths(paths) => {
                 let source = infer_paths_source(&paths);
                 let title = batch_title.or_else(|| infer_paths_title(&paths));
@@ -564,13 +671,6 @@ impl Shared {
                 Ok(one) => BatchEntryInput {
                     raw_text: one.url.to_string(),
                     parsed: Ok(BatchParsedInput::plain(one.url, one.headers)),
-                },
-                // 解析错误也可能回显 cURL 参数。命令和错误都不写入持久化预览。
-                Err(rejected) if curl::is_command(&rejected.text) => BatchEntryInput {
-                    raw_text: "curl …".to_owned(),
-                    parsed: Err(BatchUnusable::InvalidLink {
-                        detail: "无法解析 cURL 命令".to_owned(),
-                    }),
                 },
                 Err(rejected) => BatchEntryInput {
                     raw_text: rejected.text,
@@ -856,25 +956,7 @@ impl Shared {
             // 负数哨兵仅用于 create_batch 内部追踪 reconcile_preview_batch 合并前后的代表项敏感头（不触发 removed_ids，且 insert_batch 会覆写为数据库分配的正数 ID）
             let sentinel = BatchItemId(-(i64::try_from(ordinal).unwrap_or(0) + 1));
             match entry.parsed {
-                Ok(parsed) => {
-                    let magnet_hash = magnet_info_hash(&parsed.url);
-                    let content_id = if let Some(hash) = magnet_hash {
-                        Some(RawContentId::Torrent { info_hash: hash })
-                    } else {
-                        parsed
-                            .prefilled_media
-                            .map(|(extractor, video_id)| RawContentId::Media {
-                                extractor,
-                                video_id,
-                            })
-                    };
-                    let media_kind = parsed.prefilled_kind.unwrap_or_else(|| {
-                        if parsed.url.scheme() == "magnet" || parsed.url.scheme() == "file" {
-                            BatchMediaKind::Torrent
-                        } else {
-                            BatchMediaKind::Unknown
-                        }
-                    });
+                Ok(mut parsed) => {
                     // 校验 HTTP(S) 请求头并剥离非 HTTP(S) 链接的请求头
                     let sanitized_headers = if matches!(parsed.url.scheme(), "http" | "https") {
                         let mut bad_header = None;
@@ -922,55 +1004,13 @@ impl Shared {
                     } else {
                         sanitized_headers
                     };
-                    // 磁力链接无需联网探测即可在预览中就绪；其余进入后台限并发探测
-                    let probe_state = if parsed.url.scheme() == "magnet" {
-                        if content_id.is_some() {
-                            BatchProbeState::Ready
-                        } else {
-                            BatchProbeState::Unusable {
-                                reason: BatchUnusable::InvalidLink {
-                                    detail: "磁力链接缺少有效的信息哈希".to_owned(),
-                                },
-                            }
-                        }
-                    } else {
-                        BatchProbeState::Probing
-                    };
-                    let checked = probe_state.checkable();
-                    let title = parsed
-                        .prefilled_title
-                        .map(|t| naming::clean_file_name(&t))
-                        .filter(|t| !t.trim().is_empty())
-                        .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
-                    items.push(BatchItem {
-                        id: sentinel,
-                        batch_id: BatchId(0),
+                    parsed.headers = stored_headers;
+                    items.push(parsed_preview_item(
+                        sentinel,
                         ordinal,
-                        raw_text: entry.raw_text.clone(),
-                        merged_lines: vec![entry.raw_text],
-                        merged_basis: None,
-                        url: Some(parsed.url),
-                        headers: stored_headers,
-                        checked,
-                        user_toggled: false,
-                        media_kind,
-                        probe_state,
-                        meta: BatchProbeMeta {
-                            title,
-                            extension: None,
-                            size: parsed.prefilled_size,
-                            exact_size: parsed.prefilled_exact_size,
-                            duration_secs: parsed.prefilled_duration.map(|d| d.as_secs()),
-                            resolution: parsed.prefilled_resolution,
-                            live: false,
-                            content_id,
-                            selected_video_key: None,
-                            has_video: media_kind.uses_video_preferences(),
-                        },
-                        duplicate: BatchDuplicate::None,
-                        overrides: BatchItemOverride::default(),
-                        task_id: None,
-                    });
+                        entry.raw_text,
+                        parsed,
+                    ));
                 }
                 Err(reason) => {
                     items.push(BatchItem {
@@ -2136,23 +2176,7 @@ impl Shared {
         item_id: BatchItemId,
         modify: impl FnOnce(&mut BatchItemOverride),
     ) -> Result<Batch, Error> {
-        let (batch, needs_reprobe) = {
-            let mut store = lock(&self.store);
-            let tasks = self.tasks_in(&mut store)?;
-            let discarding = lock(&self.discarding).clone();
-            let tx = store.transaction()?;
-            let applied = self.apply_unsaved(&tx)?;
-            let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-            if batch.phase != BatchPhase::Previewing {
-                return Err(crate::BatchError::AlreadyStarted(id).into());
-            }
-            let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
-                return Err(crate::BatchError::ItemNotFound {
-                    batch: id,
-                    item: item_id,
-                }
-                .into());
-            };
+        self.update_preview_item(id, item_id, |_, item| {
             let old_ov = item.overrides.clone();
             let mut overrides = old_ov.clone();
             modify(&mut overrides);
@@ -2182,6 +2206,35 @@ impl Shared {
                     cancel_and_restart = true;
                 }
             }
+            Ok(cancel_and_restart)
+        })
+    }
+
+    /// 修改单条预览并重新计算重复项。回调返回是否需要重新启动探测。
+    fn update_preview_item(
+        self: &Arc<Self>,
+        id: BatchId,
+        item_id: BatchItemId,
+        modify: impl FnOnce(&BatchSource, &mut BatchItem) -> Result<bool, Error>,
+    ) -> Result<Batch, Error> {
+        let (batch, needs_reprobe) = {
+            let mut store = lock(&self.store);
+            let tasks = self.tasks_in(&mut store)?;
+            let discarding = lock(&self.discarding).clone();
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+            if batch.phase != BatchPhase::Previewing {
+                return Err(crate::BatchError::AlreadyStarted(id).into());
+            }
+            let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
+                return Err(crate::BatchError::ItemNotFound {
+                    batch: id,
+                    item: item_id,
+                }
+                .into());
+            };
+            let cancel_and_restart = modify(&batch.source, item)?;
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
             let item_scopes = self.batch_item_account_scopes(&batch);
