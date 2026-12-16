@@ -705,6 +705,11 @@ def control(update):
 def resolve(ctx, req):
     with Path("requests").open("a", encoding="utf8") as f:
         print(ctx.proxy, req["proxy"], sep="|", file=f)
+    if req["url"].endswith("/pending"):
+        pending = Path("pending")
+        pending.touch()
+        while pending.exists():
+            time.sleep(0.01)
     return {"redirect": {"url": req["url"], "headers": {}}}
 
 @plugin.on("download")
@@ -798,12 +803,16 @@ plugin.run()
         });
         broadcasts.push(runner.refresh_proxy());
     }
-    runner.resolve(&request, None, &cancel).await.unwrap();
+    let (_, selected) = runner
+        .resolve_with_proxy(&request, None, &cancel)
+        .await
+        .unwrap();
     for broadcast in broadcasts.into_iter().rev() {
         broadcast.await;
     }
     runner.update_control(None, Some(Some(7777)), None).await;
     let latest = "socks5://127.0.0.1:8085";
+    assert_eq!(selected.as_ref().map(Url::as_str), Some(latest));
     let output = runner.slot_staging_task_dir(None, 17).join("media.bin");
     let format = solen_plugin::FormatKey {
         id: "one".to_owned(),
@@ -824,10 +833,11 @@ plugin.run()
         format!("{latest}|{latest}")
     );
     let bypass = ResolveRequest::new(Url::parse("https://local.test/file").unwrap());
-    runner
-        .resolve(&bypass, Some(&proxy), &cancel)
+    let (_, selected) = runner
+        .resolve_with_proxy(&bypass, Some(&proxy), &cancel)
         .await
         .unwrap();
+    assert!(selected.is_none());
     assert!(requests().ends_with(&format!("{latest}|{latest}\n{latest}|\n")));
 
     let failed = std::sync::atomic::AtomicBool::new(false);
@@ -849,6 +859,37 @@ plugin.run()
         .await
         .unwrap();
     assert_eq!(requests(), format!("{before}|\n"));
+
+    // 在插件收到请求后切换代理，第一次结果失效。仅调速不影响第二次解析签发的地址。
+    let pending = data.join("pending");
+    let slow = ResolveRequest::new(Url::parse("https://control.test/pending").unwrap());
+    let wait_pending = async || {
+        while !pending.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let change = async |target: Option<Url>| {
+        wait_pending().await;
+        runner.set_proxy_resolver(move |_| Ok(target.clone()));
+        runner.refresh_proxy().await;
+        std::fs::remove_file(&pending).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(runner.resolve_with_proxy(&slow, None, &cancel), async {
+            change(Some(proxy.clone())).await;
+            wait_pending().await;
+            runner.update_control(None, Some(Some(1234)), None).await;
+            std::fs::remove_file(&pending).unwrap();
+        });
+        assert_eq!(result.unwrap().1.as_ref(), Some(&proxy));
+        let (result, ()) = tokio::join!(runner.resolve_with_proxy(&slow, None, &cancel), async {
+            change(None).await;
+            change(Some(proxy.clone())).await;
+        });
+        assert!(matches!(result, Err(PluginError::Network(_))));
+    })
+    .await
+    .unwrap();
     runner.stop_workers().await;
 }
 

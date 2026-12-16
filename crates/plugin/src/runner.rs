@@ -176,11 +176,31 @@ type ProxyResolver = Arc<dyn Fn(Option<&Url>) -> Result<Option<Url>, PluginError
 #[derive(Clone)]
 pub(crate) struct RunnerControlState {
     proxy: String,
+    proxy_revision: u64,
     resolver: Option<ProxyResolver>,
     proxy_error: Option<PluginError>,
     process_speed_limit: Option<u64>,
     slot_speed_limits: BTreeMap<SlotKey, Option<u64>>,
     pub(crate) task_limits: BTreeMap<i64, Option<u64>>,
+}
+
+/// 与单次调用一起保留。无状态进程不接收代理变更，因而没有版本号。
+struct RequestProxy {
+    url: Option<Url>,
+    revision: Option<u64>,
+}
+
+struct PreparedRequest<'a> {
+    frame: (serde_json::Value, RwLockReadGuard<'a, RunnerControlState>),
+    proxy: RequestProxy,
+}
+
+fn proxy_from_wire(wire: &str) -> Result<Option<Url>, PluginError> {
+    (!wire.is_empty())
+        .then(|| {
+            Url::parse(wire).map_err(|error| PluginError::Proxy(format!("代理地址无效：{error}")))
+        })
+        .transpose()
 }
 
 impl RunnerControlState {
@@ -235,6 +255,7 @@ impl Runner {
         let effective_settings = config.plugin.manifest.effective_settings(&config.settings);
         let control_state = RunnerControlState {
             proxy: config.initial_proxy.clone(),
+            proxy_revision: 0,
             resolver: None,
             proxy_error: None,
             process_speed_limit: config.initial_speed_limit,
@@ -411,6 +432,7 @@ impl Runner {
     fn record_proxy(&self, state: &mut RunnerControlState, proxy: &str) {
         if state.proxy != proxy || state.proxy_error.is_some() {
             proxy.clone_into(&mut state.proxy);
+            state.proxy_revision += 1;
             // 改正代理配置后，已退出槽的上一条控制错误不再适用。
             for proc in self.active_tracked_multiplex() {
                 proc.clear_control_error();
@@ -489,24 +511,31 @@ impl Runner {
         &self,
         mut payload: serde_json::Value,
         previous_proxy: &str,
-        direct: &mut bool,
-    ) -> Result<(serde_json::Value, RwLockReadGuard<'_, RunnerControlState>), PluginError> {
+    ) -> Result<PreparedRequest<'_>, PluginError> {
         let state = self.current_control().await?;
-        if payload.get("proxy").is_some() {
-            let wire = if let Some(resolve) = &state.resolver {
+        let mut selected = None;
+        if let Some(wire) = payload.get("proxy") {
+            selected = if let Some(resolve) = &state.resolver {
                 let url = payload["url"]
                     .as_str()
                     .map(|raw| Url::parse(raw).expect("请求网址由 Url 序列化"));
-                Some(resolve(url.as_ref())?.map_or_else(String::new, |url| url.to_string()))
+                resolve(url.as_ref())?
+            } else if previous_proxy != state.proxy {
+                proxy_from_wire(&state.proxy)?
             } else {
-                (previous_proxy != state.proxy).then(|| state.proxy.clone())
+                proxy_from_wire(wire.as_str().expect("代理地址由宿主序列化为字符串"))?
             };
-            if let Some(proxy) = wire {
-                *direct = proxy.is_empty();
-                payload["proxy"] = serde_json::Value::String(proxy);
-            }
+            payload["proxy"] = serde_json::Value::String(
+                selected.as_ref().map_or_else(String::new, Url::to_string),
+            );
         }
-        Ok((payload, state))
+        Ok(PreparedRequest {
+            proxy: RequestProxy {
+                url: selected,
+                revision: Some(state.proxy_revision),
+            },
+            frame: (payload, state),
+        })
     }
 
     /// 关停指定账号的常驻多路复用子进程并等待跨代际槽锁彻底释放（供退登与同号重登目录替换前调用）。
@@ -736,7 +765,6 @@ impl Runner {
                 None,
                 req,
                 CallOptions::standard(CallTimeout::Fixed(limit), false),
-                true,
                 cancel,
             )
             .await?
@@ -774,7 +802,6 @@ impl Runner {
                 None,
                 req,
                 CallOptions::standard(CallTimeout::Fixed(limit), false),
-                true,
                 cancel,
             )
             .await?
@@ -798,7 +825,6 @@ impl Runner {
             validate_account_id(acc).map_err(PluginError::Other)?;
         }
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
-        let direct = proxy_url.is_empty();
         let req = serde_json::json!({
             "op": "logout",
             "account_id": account_id,
@@ -811,7 +837,6 @@ impl Runner {
                 account_id,
                 req,
                 CallOptions::standard(CallTimeout::Fixed(BEST_EFFORT_OP_TIMEOUT), false),
-                direct,
                 cancel,
             )
             .await?
@@ -854,7 +879,6 @@ impl Runner {
                 account_id,
                 req,
                 CallOptions::standard(CallTimeout::Fixed(BEST_EFFORT_OP_TIMEOUT), false),
-                true,
                 cancel,
             )
             .await?
@@ -890,7 +914,7 @@ impl Runner {
         }
 
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
-        let mut direct = proxy_url.is_empty();
+        let direct = proxy_url.is_empty();
         let req = serde_json::json!({
             "op": "login",
             "flow": flow,
@@ -919,10 +943,7 @@ impl Runner {
                     return Err(err);
                 }
             };
-            let prepared = match self
-                .prepare_request(req, &previous_proxy, &mut direct)
-                .await
-            {
+            let prepared = match self.prepare_request(req, &previous_proxy).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     drop(lease);
@@ -932,9 +953,10 @@ impl Runner {
                     return Err(error);
                 }
             };
+            let direct = prepared.proxy.url.is_none();
             let reply = match proc
                 .call(
-                    prepared,
+                    prepared.frame,
                     CallOptions::standard(CallTimeout::Fixed(FLOW_OPEN_TIMEOUT), true),
                     |_| {},
                     cancel,
@@ -1053,7 +1075,7 @@ impl Runner {
         }
 
         let proxy_url = proxy.map_or_else(String::new, Url::to_string);
-        let mut direct = proxy_url.is_empty();
+        let direct = proxy_url.is_empty();
         let req = serde_json::json!({
             "op": "browse",
             "flow": flow,
@@ -1065,8 +1087,8 @@ impl Runner {
 
         let (mut session, raw_len, ok_val) = if self.is_multiplex() {
             let slot_key = self.business_slot_key(account_id);
-            let (proc, lease, reply) = self
-                .open_browse_on_multiplex(slot_key, account_id, flow, req, &mut direct, cancel)
+            let (proc, lease, reply, direct) = self
+                .open_browse_on_multiplex(slot_key, account_id, flow, req, cancel)
                 .await?;
             let ok = match (reply.ok, reply.error) {
                 (Some(ok), None) => ok,
@@ -1149,6 +1171,45 @@ impl Runner {
         proxy: Option<&Url>,
         cancel: &CancellationToken,
     ) -> Result<ResolveOutput, PluginError> {
+        self.resolve_once(request, proxy, cancel)
+            .await
+            .map(|(output, _)| output)
+    }
+
+    /// 返回与本次解析出的地址配对的出口，供宿主直接下载。代理由宿主选择，插件不能指定。
+    pub async fn resolve_with_proxy(
+        &self,
+        request: &ResolveRequest,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<(ResolveOutput, Option<Url>), PluginError> {
+        let mut proxy = proxy.cloned();
+        for _ in 0..2 {
+            let (output, selected) = self.resolve_once(request, proxy.as_ref(), cancel).await?;
+            if let Some(revision) = selected.revision {
+                let state = self.control_state.read().await;
+                if let Some(error) = &state.proxy_error {
+                    return Err(error.clone());
+                }
+                // SDK 排队期间也会同步代理。在途切换后无法确定签发地址的出口，重新解析一次。
+                if revision != state.proxy_revision {
+                    proxy = proxy_from_wire(&state.proxy)?;
+                    continue;
+                }
+            }
+            return Ok((output, selected.url));
+        }
+        Err(PluginError::Network(
+            "解析期间代理多次变更，请稍后重试".to_owned(),
+        ))
+    }
+
+    async fn resolve_once(
+        &self,
+        request: &ResolveRequest,
+        proxy: Option<&Url>,
+        cancel: &CancellationToken,
+    ) -> Result<(ResolveOutput, RequestProxy), PluginError> {
         self.ensure_op(Op::Resolve)?;
         if let Some(acc) = &request.account_id {
             validate_account_id(acc).map_err(PluginError::Other)?;
@@ -1189,17 +1250,18 @@ impl Runner {
                 normal: self.config.timeout,
                 cookie_wait: has_browser_perm.then_some(COOKIE_WAIT),
             };
-            let raw_ok = self
-                .call_multiplex_json(
+            let (raw_ok, selected) = self
+                .call_multiplex_streaming(
                     slot_key,
                     request.account_id.as_deref(),
                     payload,
                     CallOptions::standard(timeout_policy, false),
-                    direct,
+                    |_| {},
                     cancel,
                 )
                 .await?;
-            return self.validate_resolve_ok(raw_ok, None).await;
+            let output = self.validate_resolve_ok(raw_ok, None).await?;
+            return Ok((output, selected));
         }
 
         let _slot = tokio::select! {
@@ -1260,7 +1322,16 @@ impl Runner {
         };
 
         match (envelope.ok, envelope.error) {
-            (Some(raw_ok), None) => self.validate_resolve_ok(raw_ok, Some(worker)).await,
+            (Some(raw_ok), None) => {
+                let output = self.validate_resolve_ok(raw_ok, Some(worker)).await?;
+                Ok((
+                    output,
+                    RequestProxy {
+                        url: proxy.cloned(),
+                        revision: None,
+                    },
+                ))
+            }
             (None, Some(err)) => {
                 if self.retired.load(Ordering::Acquire) || self.closing.is_cancelled() {
                     worker.stop().await;
@@ -1463,7 +1534,8 @@ impl Runner {
             };
             let _ok = self
                 .call_multiplex_streaming(
-                    (slot_key, request.account_id.as_deref(), direct),
+                    slot_key,
+                    request.account_id.as_deref(),
                     payload,
                     dl_opts,
                     |ev| {
@@ -1685,13 +1757,13 @@ impl Runner {
         account_id: Option<&str>,
         flow: &str,
         req: serde_json::Value,
-        direct: &mut bool,
         cancel: &CancellationToken,
     ) -> Result<
         (
             Arc<MultiplexProc>,
             MultiplexFlowLease,
             crate::multiplex::TerminalReply,
+            bool,
         ),
         PluginError,
     > {
@@ -1708,17 +1780,17 @@ impl Runner {
                 }
                 continue;
             };
+            let prepared = self.prepare_request(req.clone(), &previous_proxy).await?;
             match proc
                 .call(
-                    self.prepare_request(req.clone(), &previous_proxy, direct)
-                        .await?,
+                    prepared.frame,
                     CallOptions::standard(CallTimeout::Fixed(FLOW_OPEN_TIMEOUT), false),
                     |_| {},
                     cancel,
                 )
                 .await
             {
-                Ok(reply) => return Ok((proc, lease, reply)),
+                Ok(reply) => return Ok((proc, lease, reply, prepared.proxy.url.is_none())),
                 Err(PluginError::Replacing)
                     if attempt == 0
                         && !self.closing.is_cancelled()
@@ -1745,45 +1817,36 @@ impl Runner {
         account_id: Option<&str>,
         payload: serde_json::Value,
         options: CallOptions,
-        direct: bool,
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value, PluginError> {
-        self.call_multiplex_streaming(
-            (slot_key, account_id, direct),
-            payload,
-            options,
-            |_| {},
-            cancel,
-        )
-        .await
+        self.call_multiplex_streaming(slot_key, account_id, payload, options, |_| {}, cancel)
+            .await
+            .map(|(ok, _)| ok)
     }
 
     async fn call_multiplex_streaming(
         &self,
-        route: (SlotKey, Option<&str>, bool),
+        slot_key: SlotKey,
+        account_id: Option<&str>,
         payload: serde_json::Value,
         options: CallOptions,
         mut on_intermediate: impl FnMut(IntermediateEvent),
         cancel: &CancellationToken,
-    ) -> Result<serde_json::Value, PluginError> {
-        let (slot_key, account_id, mut direct) = route;
+    ) -> Result<(serde_json::Value, RequestProxy), PluginError> {
         let previous_proxy = self.current_control().await?.proxy.clone();
         let mut attempt = 0u8;
-        let reply = loop {
+        let (reply, selected) = loop {
             let proc = self
                 .get_or_spawn_multiplex(slot_key.clone(), account_id, cancel)
                 .await?;
+            let prepared = self
+                .prepare_request(payload.clone(), &previous_proxy)
+                .await?;
             match proc
-                .call(
-                    self.prepare_request(payload.clone(), &previous_proxy, &mut direct)
-                        .await?,
-                    options,
-                    &mut on_intermediate,
-                    cancel,
-                )
+                .call(prepared.frame, options, &mut on_intermediate, cancel)
                 .await
             {
-                Ok(reply) => break reply,
+                Ok(reply) => break (reply, prepared.proxy),
                 Err(PluginError::Replacing)
                     if attempt == 0
                         && !self.closing.is_cancelled()
@@ -1797,8 +1860,8 @@ impl Runner {
         };
 
         match (reply.ok, reply.error) {
-            (Some(ok), None) => Ok(ok),
-            (None, Some(err)) => Err(self.sanitize_wire_error(err, direct)),
+            (Some(ok), None) => Ok((ok, selected)),
+            (None, Some(err)) => Err(self.sanitize_wire_error(err, selected.url.is_none())),
             _ => Err(PluginError::Crashed(
                 "响应须恰好包含 ok 或 error 之一".to_owned(),
             )),
@@ -2946,7 +3009,6 @@ impl HookSessionInner {
                     self.account_id.as_deref(),
                     req_obj,
                     CallOptions::standard(CallTimeout::Fixed(self.runner.config.timeout), false),
-                    true,
                     cancel,
                 )
                 .await?;

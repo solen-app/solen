@@ -445,7 +445,7 @@ impl Shared {
             expected_id: Some(spec.video_id.clone()),
             account_id: account_id.clone(),
         };
-        // 系统代理按网页地址定下一个，解析与下载都走它：直链与出口绑定，而格式地址的主机可能在系统代理的例外里
+        // 启动时按网页地址选择出口。常驻插件会在每次解析时重新选路，签发的直链沿用该次出口。
         let proxy = match proxy {
             Proxy::System => hs_m3u8_core::system_proxy()
                 .map_err(|error| Stop::core(&error))?
@@ -574,7 +574,7 @@ impl Shared {
         self: &Arc<Self>,
         base: Ctx<'_>,
         runner: &mut Arc<Runner>,
-    ) -> Result<Media, Stop> {
+    ) -> Result<(Media, Proxy), Stop> {
         let (id, spec, account_id, request, proxy, cancel) = (
             base.id,
             base.spec,
@@ -596,10 +596,14 @@ impl Shared {
             );
             async move {
                 shared.plugins.ensure_runtimes().await?;
-                let first = using.resolve(&request, proxy_url.as_ref(), &cancel).await;
+                let first = using
+                    .resolve_with_proxy(&request, proxy_url.as_ref(), &cancel)
+                    .await;
                 let retried = match first {
                     Err(PluginError::CollateralReset(_)) if !cancel.is_cancelled() => {
-                        using.resolve(&request, proxy_url.as_ref(), &cancel).await
+                        using
+                            .resolve_with_proxy(&request, proxy_url.as_ref(), &cancel)
+                            .await
                     }
                     other => other,
                 };
@@ -610,7 +614,7 @@ impl Shared {
                 })
             }
         };
-        let output = match once(runner.clone()).await {
+        let (output, selected) = match once(runner.clone()).await {
             Err(error) if super::resolve::outdated(&error) => {
                 let (newer, _) = self.bring_current(&spec.plugin, runner).await;
                 match newer {
@@ -646,7 +650,7 @@ impl Shared {
                 format!("网页中的视频已更换（{}，原为 {}）", media.id, spec.video_id),
             ));
         }
-        Ok(*media)
+        Ok((*media, selected.map_or(Proxy::Direct, Proxy::Url)))
     }
 
     fn map_web_plugin_error(
@@ -767,7 +771,7 @@ impl Shared {
         let done_sum: u64 = have.iter().flatten().map(|(_, sz)| *sz).sum();
         base.saved_bytes.fetch_max(done_sum, Ordering::Relaxed);
 
-        let mut info = self.resolve_web(base, &mut runner).await?;
+        let (mut info, mut proxy) = self.resolve_web(base, &mut runner).await?;
         // 启动下载前先对所有未完成轨统一核对 FormatKey 仍然匹配，避免下载一半才发现另一轨规格已变
         for (idx, lane) in lanes.iter().enumerate() {
             if have[idx].is_none() {
@@ -812,6 +816,7 @@ impl Shared {
                 };
                 let ctx = Ctx {
                     runner: &runner,
+                    proxy: &proxy,
                     ..base
                 };
                 match self.fetch_part(ctx, at, lane, &info, format).await {
@@ -827,7 +832,7 @@ impl Shared {
                             ));
                         }
                         relinks += 1;
-                        info = self.resolve_web(base, &mut runner).await?;
+                        (info, proxy) = self.resolve_web(base, &mut runner).await?;
                     }
                     Err(stop) => return Err(stop),
                 }
