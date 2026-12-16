@@ -686,10 +686,10 @@ fn preview_retries_busy_commit_without_repeating_the_http_probe() {
         source: BatchSource::Paste,
         entries: vec![solen_app::BatchEntryInput {
             raw_text: url.clone(),
-            parsed: Ok(solen_app::BatchParsedInput::plain(
-                Url::parse(&url).unwrap(),
-                vec![],
-            )),
+            parsed: Ok(solen_app::BatchParsedInput {
+                prefilled_kind: Some(solen_app::BatchMediaKind::File),
+                ..solen_app::BatchParsedInput::plain(Url::parse(&url).unwrap(), vec![])
+            }),
         }],
         folder: dir.join("downloads"),
         auto_categorize: false,
@@ -732,6 +732,21 @@ fn preview_retries_busy_commit_without_repeating_the_http_probe() {
     assert_eq!(ready.items[0].probe_state, BatchProbeState::Ready);
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
+    let started = rt
+        .block_on(service.start_batch(ready.id, 2))
+        .unwrap()
+        .unwrap();
+    let existing = started.items[0].task_id.unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while service.task(existing).unwrap().status != Status::Done {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap()
+    });
+
     // 非锁冲突不得无限重试或假报就绪。事件和后续读取都应说明失败原因。
     other
         .execute_batch(
@@ -751,6 +766,17 @@ fn preview_retries_busy_commit_without_repeating_the_http_probe() {
     assert_eq!(renamed, wait_change(&mut events, failed.id));
     other.execute_batch("DROP TRIGGER reject_probe").unwrap();
     drop(other);
+
+    // 删除已有任务会重算预览的重复状态，新快照仍须包含探测写入失败的原因。
+    assert!(matches!(
+        renamed.items[0].duplicate,
+        BatchDuplicate::ExistingTask { task_id, .. } if task_id == existing
+    ));
+    rt.block_on(service.forget(existing)).unwrap().unwrap();
+    let changed = wait_change(&mut events, failed.id);
+    assert_eq!(changed.items[0].duplicate, BatchDuplicate::None);
+    assert_eq!(changed.items[0].probe_state, blocked.items[0].probe_state);
+    assert_eq!(changed, service.batch(failed.id).unwrap());
     service.close().unwrap();
     drop(service);
     let (service, mut events) = open_service(&dir);

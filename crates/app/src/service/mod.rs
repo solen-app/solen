@@ -2409,9 +2409,7 @@ impl Shared {
             self.events.send(Event::BatchRemoved { id: batch_id });
         }
         for batch in effects.changed_batches {
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch),
-            });
+            self.announce_batch(batch);
         }
     }
 
@@ -2517,9 +2515,7 @@ impl Shared {
         if let Ok(tx) = store.transaction()
             && let Ok(Some(batch)) = crate::batch_store::get_batch(&tx, bid)
         {
-            self.events.send(Event::BatchChanged {
-                batch: Box::new(batch),
-            });
+            self.announce_batch(batch);
         }
     }
 

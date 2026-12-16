@@ -1155,7 +1155,7 @@ impl Shared {
         });
     }
 
-    fn announce_batch(&self, mut batch: Batch) {
+    pub(super) fn announce_batch(&self, mut batch: Batch) {
         self.show_probe_failures(&mut batch);
         self.events.send(Event::BatchChanged {
             batch: Box::new(batch),
