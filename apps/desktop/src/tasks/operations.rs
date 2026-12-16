@@ -1474,3 +1474,26 @@ fn check_paths(
     )
     .to_owned())
 }
+
+#[cfg(test)]
+mod output_tests {
+    use super::check_paths;
+    #[test]
+    fn a_relocated_file_must_match_the_saved_checksum() {
+        let root = std::env::temp_dir().join(format!("solen-relocate-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("source.mp4");
+        let dst = root.join("moved.mp4");
+        std::fs::write(&src, b"original").unwrap();
+        let expected = solen_app::sha256_hex(b"original");
+        let paths = std::slice::from_ref(&src);
+        let check = |path| check_paths(paths, true, path, Some(&expected), Some(8));
+        assert!(check(None).unwrap().playable);
+        std::fs::rename(&src, &dst).unwrap();
+        assert!(check(None).is_err());
+        assert_eq!(check(Some(dst.clone())).unwrap().shown.as_ref(), Some(&dst));
+        std::fs::write(&dst, b"mismatch").unwrap();
+        assert!(check(Some(dst)).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

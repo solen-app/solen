@@ -143,9 +143,9 @@ pub fn recording_review(row: &Row, tasks: &Entity<Tasks>) -> Option<Div> {
         .fold(0usize, |sum, mark| sum.saturating_add(mark.missing));
     let summary = if missing > 0 {
         tr_format!(
-            "录制记录 · {count} 处 · 缺少 {missing} 个分片",
-            "錄製記錄 · {count} 處 · 缺少 {missing} 個片段",
-            "Recording · Missing segments {missing}"
+            "录制记录 · {count} 处 · 检测到缺片 {missing} 次",
+            "錄製記錄 · {count} 處 · 偵測到缺片 {missing} 次",
+            "Recording · {missing} missing segments detected"
         )
     } else {
         tr_format!(
@@ -167,9 +167,9 @@ pub fn recording_review(row: &Row, tasks: &Entity<Tasks>) -> Option<Div> {
         let pages = count.div_ceil(PER_PAGE);
         let start = page * PER_PAGE;
         let hint = tr!(
-            "时间为检测到变化时的已录时长，可在附近复查。",
-            "時間為偵測到變化時的已錄時長，可在附近複查。",
-            "Times show the recorded duration when each change was detected. Check nearby footage."
+            "时间为检测时的已录时长。续录可能补回缺片，请在附近复查成片。",
+            "時間為偵測時的已錄時長。續錄可能補回缺片，請在附近複查成片。",
+            "Check the footage near each recorded time. Resuming may have restored missing segments."
         );
         review = review
             .child(widgets::note(hint, false))
@@ -222,9 +222,9 @@ fn recording_line(mark: &RecordingMark) -> Div {
     if count > 0 {
         line = line.child(widgets::note(
             tr_format!(
-                "缺少 {count} 个分片",
-                "缺少 {count} 個片段",
-                "Missing segments · {count}"
+                "检测时缺少 {count} 个分片",
+                "偵測時缺少 {count} 個片段",
+                "Missing at the time · {count}"
             ),
             true,
         ));

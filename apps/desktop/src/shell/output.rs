@@ -147,7 +147,6 @@ impl Shell {
             _ => None,
         };
         let folder = draft.picks.folder.clone();
-        let base = row.task.spec.pending().map(|p| p.folder.clone());
         let manual = draft.picks.manual_folder;
         let handle = Handle::clone(tasks.service());
         let name = draft.name.clone();
@@ -162,10 +161,25 @@ impl Shell {
             let check = cx.background_executor().spawn(async move {
                 let result = handle.preview_output(id, &answer, name.as_deref());
                 let target = match folder.try_exists() {
-                    Ok(false) if !manual => base.as_deref().unwrap_or(&folder),
+                    Ok(false) if !manual => folder.parent().unwrap_or(&folder),
                     _ => &folder,
                 };
                 let space = crate::tasks::free_space(target).and_then(|available| {
+                    let meta = target.metadata().map_err(|e| {
+                        tr_format!(
+                            "无法读取保存目录 · {e}",
+                            "無法讀取儲存目錄 · {e}",
+                            "Cannot read destination · {e}"
+                        )
+                    })?;
+                    if !meta.is_dir() || meta.permissions().readonly() {
+                        return Err(tr!(
+                            "保存位置不是可写目录",
+                            "儲存位置不是可寫入的目錄",
+                            "Choose a writable folder"
+                        )
+                        .to_owned());
+                    }
                     if let Some(bytes) = required.filter(|b| *b > available) {
                         let free = format::bytes(available);
                         let need = format::bytes(bytes);

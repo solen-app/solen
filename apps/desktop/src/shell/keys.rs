@@ -54,7 +54,7 @@ pub fn key_bindings() -> [KeyBinding; 11] {
 impl Shell {
     /// 此刻的键盘上下文。
     pub(super) fn key_context(&self) -> &'static str {
-        if self.question.is_some() || self.confirm_multi_remove.is_some() {
+        if self.question.is_some() || self.confirm_bulk.is_some() {
             LEAVING
         } else if self.overlay.is_some()
             || self.popover.is_some()
@@ -120,7 +120,7 @@ impl Shell {
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
-        } else if self.confirm_multi_remove.take().is_some() {
+        } else if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
         } else if self.dismiss_batch_layer(window, cx) {
             return;
@@ -199,7 +199,7 @@ impl Shell {
         if self.question.is_some() {
             return self.answer_default(window, cx);
         }
-        if self.confirm_multi_remove.take().is_some() {
+        if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
             return cx.notify();
         }

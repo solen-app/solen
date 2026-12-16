@@ -135,8 +135,8 @@ pub struct Shell {
     popover: Option<Popover>,
     /// 限速弹出层的编辑状态（与 `popover` 联动）
     speed_popover: Option<SpeedPopoverState>,
-    /// 多选移除二次确认
-    confirm_multi_remove: Option<multi::Removal>,
+    /// 批量暂停或移除前确认
+    confirm_bulk: Option<multi::PendingBulk>,
     outputs: HashMap<TaskId, output::Draft>,
     focus_output: Option<TaskId>,
     recent_folders: Vec<PathBuf>,
@@ -254,7 +254,7 @@ impl Shell {
                     by,
                 } => this.selected_changed(item, from_batch, by, window, cx),
                 ListEvent::SelectionChanged => {
-                    this.confirm_multi_remove = None;
+                    this.confirm_bulk = None;
                     cx.notify();
                 }
                 ListEvent::OpenConcurrency => {
@@ -350,7 +350,7 @@ impl Shell {
             search_input,
             popover: None,
             speed_popover: None,
-            confirm_multi_remove: None,
+            confirm_bulk: None,
             outputs: HashMap::new(),
             focus_output: None,
             recent_folders: Vec::new(),
@@ -637,7 +637,7 @@ impl Shell {
     }
 
     fn busy_editing(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.confirm_multi_remove.is_some()
+        self.confirm_bulk.is_some()
             || self.list.read(cx).is_multi()
             || !matches!(
                 self.clipboard_suppression(window, cx),
@@ -1022,6 +1022,17 @@ impl Shell {
                         && row.preparation.is_none()
                         && row.idle()
                 });
+            if let Some(id) = id
+                && self.tasks.read(cx).row(id).is_some_and(|r| {
+                    r.task.status == Status::Done
+                        && r.present.as_ref().is_some_and(|p| {
+                            p.shown.as_deref() == crate::tasks::main_output(&r.task.spec)
+                        })
+                })
+            {
+                self.tasks
+                    .update(cx, |tasks, cx| tasks.check_output(id, None, cx));
+            }
             if let (true, Some(id)) = (stale, id) {
                 self.tasks.update(cx, |tasks, cx| {
                     // 开始不了时原因已提示
@@ -1618,7 +1629,7 @@ impl Render for Shell {
             .children(single_multi_bar)
             .children(popover)
             .child(self.render_notices(tasks, column, cx))
-            .children(self.removal_panel(width, height, cx))
+            .children(self.bulk_panel(width, height, cx))
             .children(self.render_question(width, height, cx))
     }
 }

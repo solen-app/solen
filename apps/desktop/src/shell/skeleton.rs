@@ -355,6 +355,44 @@ impl Shell {
                 .into_any_element(),
             );
         }
+        if row.task.status == Status::Done
+            && let Some(at) = &row.present
+            && let Some(path) = at.shown.as_deref()
+        {
+            let fallback = !at.playable
+                && row
+                    .task
+                    .spec
+                    .hls()
+                    .is_some_and(|h| h.output.options().target.file().is_some())
+                && Some(path) != crate::tasks::main_output(&row.task.spec);
+            content.push(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .when(fallback, |d| {
+                        d.child(self.act(row, stage::Act::LocateOutput, cx))
+                    })
+                    .child(
+                        Button::new(
+                            "refresh-path",
+                            tr!(
+                                "重新检查原位置",
+                                "重新檢查原位置",
+                                "Check original location"
+                            ),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tasks
+                                .update(cx, |tasks, cx| tasks.check_output(id, None, cx))
+                        })),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(review) = stage::recording_review(row, &self.tasks) {
             content.push(review.into_any_element());
         }

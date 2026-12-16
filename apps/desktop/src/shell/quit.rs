@@ -60,22 +60,12 @@ pub(super) struct Question {
 
 enum Prompt {
     Unsaved(Box<solen_app::Error>),
-    Busy {
-        background: bool,
-        busy: usize,
-        recording: bool,
-        pages: usize,
-    },
+    Busy { background: bool },
 }
 
 impl Prompt {
-    fn choices(&self, cx: &gpui_kit::App) -> Vec<Choice> {
-        let Self::Busy {
-            background,
-            recording,
-            ..
-        } = self
-        else {
+    fn choices(&self, tasks: &Tasks, cx: &gpui_kit::App) -> Vec<Choice> {
+        let Self::Busy { background } = self else {
             return vec![Choice::Retry, Choice::Leave];
         };
         let mut choices = Vec::new();
@@ -83,13 +73,13 @@ impl Prompt {
             choices.push(Choice::Background);
         }
         choices.push(Choice::Pause);
-        if *recording {
+        if tasks.recording() {
             choices.push(Choice::StopRecordings);
         }
         choices
     }
 
-    fn text(&self, cx: &gpui_kit::App) -> (String, String) {
+    fn text(&self, tasks: &Tasks, cx: &gpui_kit::App) -> (String, String) {
         match self {
             Self::Unsaved(error) => {
                 let error = crate::i18n::error(error);
@@ -107,12 +97,9 @@ impl Prompt {
                     ),
                 )
             }
-            Self::Busy {
-                background,
-                busy,
-                recording,
-                pages,
-            } => {
+            Self::Busy { background } => {
+                let busy = tasks.busy();
+                let pages = tasks.rows().iter().filter(|row| needs_window(row)).count();
                 let mut detail = Vec::new();
                 if *background && let Some(back) = crate::main_window::back(cx) {
                     detail.push(tr_format!(
@@ -120,7 +107,7 @@ impl Prompt {
                         "在背景繼續時，{back}。",
                         "While Solen runs in the background, {back}."
                     ));
-                    if *pages > 0 {
+                    if pages > 0 {
                         detail.push(tr_format!(
                             "{pages} 个任务需要内置网页，窗口打开后才继续。",
                             "{pages} 個任務需要內建網頁，視窗開啟後才繼續。",
@@ -128,7 +115,7 @@ impl Prompt {
                         ));
                     }
                 }
-                if *recording {
+                if tasks.recording() {
                     detail.push(
                         tr!(
                             "录制暂停期间的直播内容无法补录。",
@@ -188,7 +175,7 @@ impl Shell {
                 return false;
             }
             Departure::Unsaved(error) => (Asked::App, Prompt::Unsaved(Box::new(error))),
-            Departure::Busy { busy, recording } => {
+            Departure::Busy { .. } => {
                 let asked = match leave {
                     Leave::App => Asked::App,
                     Leave::Window => Asked::Window {
@@ -196,24 +183,10 @@ impl Shell {
                     },
                 };
                 let background = leave == Leave::Window;
-                let pages = self
-                    .tasks
-                    .read(cx)
-                    .rows()
-                    .iter()
-                    .filter(|row| needs_window(row))
-                    .count();
-                (
-                    asked,
-                    Prompt::Busy {
-                        busy,
-                        recording,
-                        background,
-                        pages,
-                    },
-                )
+                (asked, Prompt::Busy { background })
             }
         };
+        self.confirm_bulk = None;
         self.question = Some(Question {
             prompt,
             before: window.focused(cx),
@@ -230,7 +203,7 @@ impl Shell {
     /// 选默认的一项。
     pub(super) fn answer_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(question) = &self.question {
-            let choice = question.prompt.choices(cx)[0];
+            let choice = question.prompt.choices(self.tasks.read(cx), cx)[0];
             self.answer(choice, window, cx);
         }
     }
@@ -288,10 +261,10 @@ impl Shell {
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
         let question = self.question.as_ref()?;
-        let (title, detail) = question.prompt.text(cx);
+        let (title, detail) = question.prompt.text(self.tasks.read(cx), cx);
         let choices = question
             .prompt
-            .choices(cx)
+            .choices(self.tasks.read(cx), cx)
             .into_iter()
             .enumerate()
             .map(|(index, choice)| {
@@ -311,10 +284,7 @@ impl Shell {
             .rows()
             .iter()
             .filter(|row| {
-                matches!(question.prompt, Prompt::Busy { .. })
-                    && row.task.status == Status::Running
-                    && row.task.spec.file().is_some()
-                    && !row.resumable()
+                matches!(question.prompt, Prompt::Busy { .. }) && super::multi::loses_progress(row)
             })
             .map(|row| {
                 let mut label = row.task.spec.title.clone();

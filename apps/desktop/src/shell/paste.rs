@@ -271,7 +271,7 @@ fn summary(text: &str) -> Option<(String, bool)> {
     if curl::is_command(text) {
         match curl::parse(text) {
             Ok(request) => return Some((request.url.to_string(), false)),
-            Err(curl::CurlError::MultipleCommands) if count > 1 => {}
+            Err(_) if count > 1 => {}
             Err(_) => {
                 return Some((
                     tr!(

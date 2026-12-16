@@ -530,11 +530,6 @@ impl Shell {
                 resume.push(row.task.id);
             }
         }
-        pause.sort_by_key(|id| {
-            tasks
-                .row(*id)
-                .is_none_or(|r| r.task.status != Status::Queued)
-        });
         let confirm = tasks.settings().confirm_before_start;
         let mode = |active: bool, key: &'static str, label: &'static str| {
             widgets::chip(
@@ -568,7 +563,7 @@ impl Shell {
                     .child(mode(
                         true,
                         "queue-confirm",
-                        tr!("先确认", "先確認", "Review first"),
+                        tr!("先确认", "先確認", "Ask first"),
                     ))
                     .child(mode(
                         false,
@@ -597,21 +592,23 @@ impl Shell {
                                 )
                                 .size(Size::Small)
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        let tasks = this.tasks.read(cx);
-                                        for id in &pause {
-                                            if tasks.row(*id).is_some_and(|r| {
-                                                r.idle()
-                                                    && !r.recording()
-                                                    && !r.task.spec.is_live()
-                                                    && super::multi::row_plan(r)
-                                                        .actions
-                                                        .contains(&Action::Pause)
-                                            }) {
-                                                tasks.pause(*id);
-                                            }
-                                        }
+                                    move |this, _, window, cx| {
                                         this.close_popover(cx);
+                                        let downloads = pause
+                                            .iter()
+                                            .copied()
+                                            .filter(|id| {
+                                                this.tasks.read(cx).row(*id).is_some_and(|r| {
+                                                    r.idle()
+                                                        && !r.recording()
+                                                        && !r.task.spec.is_live()
+                                                        && super::multi::row_plan(r)
+                                                            .actions
+                                                            .contains(&Action::Pause)
+                                                })
+                                            })
+                                            .collect();
+                                        this.pause_group(downloads, window, cx);
                                     },
                                 )),
                             )

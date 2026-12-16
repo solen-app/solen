@@ -45,7 +45,11 @@ pub(super) struct MultiSummary {
     pub overall_mode: Mode,
 }
 
-pub(super) struct Removal {
+pub(super) fn loses_progress(row: &Row) -> bool {
+    row.task.status == Status::Running && row.task.spec.file().is_some() && !row.resumable()
+}
+
+pub(super) struct PendingBulk {
     action: Action,
     ids: Vec<TaskId>,
 }
@@ -108,7 +112,7 @@ impl Shell {
                 continue;
             };
             let actions = row_plan(row).actions;
-            if actions.contains(&Action::Pause) {
+            if !row.task.spec.is_live() && !row.recording() && actions.contains(&Action::Pause) {
                 s.pausable += 1;
             }
             match row.task.status {
@@ -432,8 +436,8 @@ impl Shell {
                                                 ButtonKind::Secondary,
                                             )
                                             .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.multi_pause(cx);
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.multi_pause(window, cx);
                                                 }),
                                             ),
                                         )
@@ -532,7 +536,7 @@ impl Shell {
                         ButtonKind::Text,
                     )
                     .size(Size::Small)
-                    .on_click(cx.listener(|this, _, _, cx| this.multi_pause(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.multi_pause(window, cx))),
                 )
             })
             .when(summary.paused_resumable > 0, |bar| {
@@ -562,26 +566,55 @@ impl Shell {
             })
     }
 
-    pub(super) fn multi_pause(&mut self, cx: &mut Context<Self>) {
-        let ids = self.list.read(cx).multi_selected();
+    fn multi_pause(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        let ids = self.targets(Action::Pause, cx);
+        self.pause_group(ids, window, cx);
+    }
+
+    pub(super) fn pause_group(
+        &mut self,
+        mut ids: Vec<TaskId>,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
         let tasks = self.tasks.read(cx);
-        // 先暂停排队中再暂停运行中
-        for &id in &ids {
-            if tasks
-                .row(id)
-                .is_some_and(|r| r.task.status == Status::Queued)
-            {
-                tasks.pause(id);
-            }
-        }
-        for &id in &ids {
-            if tasks.row(id).is_some_and(|r| {
-                r.task.status != Status::Queued && row_plan(r).actions.contains(&Action::Pause)
-            }) {
+        ids.sort_by_key(|id| {
+            tasks
+                .row(*id)
+                .is_none_or(|r| r.task.status != Status::Queued)
+        });
+        if ids
+            .iter()
+            .filter_map(|id| tasks.row(*id))
+            .any(loses_progress)
+        {
+            self.confirm_bulk = Some(PendingBulk {
+                action: Action::Pause,
+                ids,
+            });
+            self.question_focus.focus(window, cx);
+        } else {
+            for id in ids {
                 tasks.pause(id);
             }
         }
         cx.notify();
+    }
+
+    fn still_valid(&self, r: &PendingBulk, cx: &Context<Self>) -> bool {
+        if r.action == Action::Pause {
+            let tasks = self.tasks.read(cx);
+            r.ids.iter().all(|id| {
+                tasks.row(*id).is_some_and(|row| {
+                    row.idle()
+                        && row_plan(row).actions.contains(&Action::Pause)
+                        && !row.task.spec.is_live()
+                        && !row.recording()
+                })
+            })
+        } else {
+            self.targets(r.action, cx) == r.ids
+        }
     }
 
     pub(super) fn multi_resume(&mut self, cx: &mut Context<Self>) {
@@ -637,9 +670,12 @@ impl Shell {
             .multi_selected()
             .into_iter()
             .filter(|id| {
-                tasks
-                    .row(*id)
-                    .is_some_and(|row| row.idle() && row_plan(row).actions.contains(&action))
+                tasks.row(*id).is_some_and(|row| {
+                    row.idle()
+                        && (action != Action::Pause
+                            || (!row.task.spec.is_live() && !row.recording()))
+                        && row_plan(row).actions.contains(&action)
+                })
             })
             .collect()
     }
@@ -669,7 +705,7 @@ impl Shell {
                     .size(Size::Small)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.targets(action, cx) == ids {
-                            this.confirm_multi_remove = Some(Removal {
+                            this.confirm_bulk = Some(PendingBulk {
                                 action,
                                 ids: ids.clone(),
                             });
@@ -682,16 +718,23 @@ impl Shell {
         buttons
     }
 
-    pub(super) fn removal_panel(&self, width: f32, height: f32, cx: &Context<Self>) -> Option<Div> {
-        let r = self.confirm_multi_remove.as_ref()?;
+    pub(super) fn bulk_panel(&self, width: f32, height: f32, cx: &Context<Self>) -> Option<Div> {
+        let r = self.confirm_bulk.as_ref()?;
         if self.question.is_some() {
             return None;
         }
         let tasks = self.tasks.read(cx);
         let discard = r.action == Action::Discard;
-        let unchanged = self.targets(r.action, cx) == r.ids;
+        let unchanged = self.still_valid(r, cx);
         let n = r.ids.len();
-        let title = if discard {
+        let pausing = r.action == Action::Pause;
+        let title = if pausing {
+            tr_format!(
+                "暂停 {n} 个任务？以下文件不支持续传，将从头下载",
+                "暫停 {n} 個任務？以下檔案不支援續傳，將從頭下載",
+                "Pause {n} tasks? These files will restart from the beginning."
+            )
+        } else if discard {
             tr_format!(
                 "放弃 {n} 个任务并清除已下载内容？",
                 "放棄 {n} 個任務並清除已下載內容？",
@@ -708,8 +751,11 @@ impl Shell {
             .ids
             .iter()
             .filter_map(|id| tasks.row(*id))
+            .filter(|row| !pausing || loses_progress(row))
             .map(|row| multi_table_row(row, tasks.queue_rank(row.task.id), Instant::now()));
-        let action = if discard {
+        let action = if pausing {
+            tr!("仍然暂停", "仍然暫停", "Pause anyway")
+        } else if discard {
             tr!("放弃并删除", "放棄並刪除", "Discard and delete")
         } else {
             tr!("仅移除记录", "僅移除紀錄", "Remove records")
@@ -761,7 +807,7 @@ impl Shell {
                             ButtonKind::Secondary,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_multi_remove = None;
+                            this.confirm_bulk = None;
                             this.focus.focus(window, cx);
                             cx.notify();
                         })),
@@ -770,7 +816,7 @@ impl Shell {
                         d.child(
                             Button::new("remove-yes", action, ButtonKind::Warn).on_click(
                                 cx.listener(|this, _, window, cx| {
-                                    if this.confirm_removal(cx) {
+                                    if this.confirm_group(cx) {
                                         this.focus.focus(window, cx);
                                     }
                                 }),
@@ -803,29 +849,32 @@ impl Shell {
         )
     }
 
-    fn confirm_removal(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(r) = self.confirm_multi_remove.as_ref() else {
+    fn confirm_group(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.confirm_bulk.as_ref() else {
             return false;
         };
-        if self.targets(r.action, cx) != r.ids {
+        if !self.still_valid(r, cx) {
             cx.notify();
             return false;
         }
-        let Some(r) = self.confirm_multi_remove.take() else {
+        let Some(r) = self.confirm_bulk.take() else {
             return false;
         };
         self.tasks.update(cx, |tasks, cx| {
             for id in r.ids {
                 match r.action {
                     Action::Forget => tasks.forget(id, cx),
+                    Action::Pause => tasks.pause(id),
                     Action::Discard => tasks.discard(id),
                     _ => {
-                        unreachable!("a removal must either forget the record or discard the task")
+                        unreachable!("批量确认只支持暂停、移除记录或放弃任务")
                     }
                 }
             }
         });
-        self.list.update(cx, |list, cx| list.clear_multi(cx));
+        if r.action != Action::Pause {
+            self.list.update(cx, |list, cx| list.clear_multi(cx));
+        }
         cx.notify();
         true
     }
