@@ -1063,12 +1063,12 @@ impl Shared {
     }
 
     /// 严格按 5 步生命周期顺序执行账号退登（撤销）。
-    pub(super) async fn logout_plugin_account(
+    async fn logout_plugin_account(
         self: &Arc<Self>,
         plugin_id: &str,
         account_id: &str,
     ) -> Result<(), Error> {
-        let logout_key = (plugin_id.to_owned(), account_id.to_owned());
+        // 浏览在存储锁内核对退出标记并注册。拿到锁后，先前获准的会话已全部可见。
         let remaining_other_accounts = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
@@ -1078,29 +1078,8 @@ impl Shared {
                     "插件 {plugin_id} 没有已登录账号 {account_id}"
                 )));
             }
-            // 与浏览注册共用存储锁，确保退出时能找到所有已绑定此账号的会话。
-            if !lock(&self.logging_out_accounts).insert(logout_key.clone()) {
-                return Err(self.account_signing_out_error());
-            }
             accounts.len().saturating_sub(1)
         };
-
-        // 退出过程中的提前返回也必须释放标记。
-        struct LogoutGuard {
-            shared: Arc<Shared>,
-            key: (String, String),
-        }
-        impl Drop for LogoutGuard {
-            fn drop(&mut self) {
-                lock(&self.shared.logging_out_accounts).remove(&self.key);
-                self.shared.plugin_flows.bump();
-            }
-        }
-        let logout_guard = LogoutGuard {
-            shared: self.clone(),
-            key: logout_key,
-        };
-        self.plugin_flows.bump();
 
         // 第 1 步：使绑定该账号的活跃 browse flow 立即失效、取消并等待所有在途预览探测退出（防止删目录与删表窗口复活孤儿账号目录），
         // 并将正在使用该账号运行的任务停在 account_required(Specific)
@@ -1193,23 +1172,15 @@ impl Shared {
         let verified_bytes = self
             .verified_bytes_for_account_tasks(plugin_id, account_id)
             .await;
-        let updated_tasks = {
-            let mut store = lock(&self.store);
-            let updated = self.write_in(&mut store, |tx| {
-                store::logout_plugin_account(tx, plugin_id, account_id, &verified_bytes)
-            })?;
-            for task in &updated {
-                self.events.send(Event::Changed {
-                    task: Box::new(task.clone()),
-                });
-            }
-            updated
-        };
-        let _ = updated_tasks;
-        drop(logout_guard);
-        self.plugin_changed(plugin_id);
-        self.refresh_plugin_preview_batches(plugin_id, Some(account_id), false);
-        self.restore_batch_probers();
+        let mut store = lock(&self.store);
+        let updated = self.write_in(&mut store, |tx| {
+            store::logout_plugin_account(tx, plugin_id, account_id, &verified_bytes)
+        })?;
+        for task in updated {
+            self.events.send(Event::Changed {
+                task: Box::new(task),
+            });
+        }
         Ok(())
     }
 
@@ -1971,10 +1942,40 @@ impl Handle {
         plugin_id: &str,
         account_id: &str,
     ) -> JoinHandle<Result<(), Error>> {
+        // 在交给运行时之前占用账号，下一次点击无需等待后台调度或存储锁。
         let shared = self.shared.clone();
         let (plugin, account) = (plugin_id.to_owned(), account_id.to_owned());
-        self.runtime()
-            .spawn(async move { shared.logout_plugin_account(&plugin, &account).await })
+        let logout_key = (plugin.clone(), account.clone());
+        if !lock(&shared.logging_out_accounts).insert(logout_key.clone()) {
+            return self
+                .runtime()
+                .spawn(async move { Err(shared.account_signing_out_error()) });
+        }
+        // 退出过程中的提前返回也必须释放标记。
+        struct LogoutGuard {
+            shared: Arc<Shared>,
+            key: (String, String),
+        }
+        impl Drop for LogoutGuard {
+            fn drop(&mut self) {
+                lock(&self.shared.logging_out_accounts).remove(&self.key);
+                self.shared.plugin_flows.bump();
+            }
+        }
+        let logout_guard = LogoutGuard {
+            shared: shared.clone(),
+            key: logout_key,
+        };
+        shared.plugin_flows.bump();
+
+        self.runtime().spawn(async move {
+            shared.logout_plugin_account(&plugin, &account).await?;
+            drop(logout_guard);
+            shared.plugin_changed(&plugin);
+            shared.refresh_plugin_preview_batches(&plugin, Some(&account), false);
+            shared.restore_batch_probers();
+            Ok(())
+        })
     }
 
     /// 统计此刻因同一插件且相同等待目标停在 `Ask::AccountRequired` 的其他任务数量（即排除 `exclude_task` 后的 `K`）。

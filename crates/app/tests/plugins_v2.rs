@@ -3094,6 +3094,7 @@ if __name__ == "__main__":
     // 插件尚未完成远端注销时，新浏览和重复退出都不能再使用这个账号。
     std::fs::write(alpha_data_dir.join("hold-logout"), []).unwrap();
     let logout = service.logout_plugin_account("browse-hub", "u-alpha");
+    assert!(service.plugin_account_signing_out("browse-hub", "u-alpha"));
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !alpha_data_dir.join("signing-out").exists() {
@@ -3103,7 +3104,6 @@ if __name__ == "__main__":
         .await
         .expect("插件未进入退出登录流程");
     });
-    assert!(service.plugin_account_signing_out("browse-hub", "u-alpha"));
     assert!(!service.plugin_account_signing_out("browse-hub", "u-beta"));
     let blocked = service
         .open_plugin_browse("browse-hub", "channels")
