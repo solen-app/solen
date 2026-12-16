@@ -74,6 +74,14 @@ async fn serve(State(files): State<Files>, uri: Uri) -> Response {
             "<html><body>没有视频</body></html>",
         )
             .into_response(),
+        "long-name" => (
+            [(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}.mp3\"", "a".repeat(200)),
+            )],
+            file_body(),
+        )
+            .into_response(),
         "changing.bin" => {
             let mut body = file_body();
             if files.changing.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -1325,6 +1333,107 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     assert_eq!(rt.block_on(ended(&mut events, hls, |_| {})), Status::Done);
     assert!(preview.path.is_file());
     assert!(preview.secondary.unwrap().join("index.m3u8").is_file());
+}
+
+#[test]
+fn file_confirmation_keeps_the_extension_for_classification() {
+    let dir = test_dir("long-file-name");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    service.set_confirm_before_start(true).unwrap();
+    let id = paste(
+        &rt,
+        &service,
+        server.base.join("long-name").unwrap().as_str(),
+        &dir,
+    )
+    .id;
+    rt.block_on(stopped_waiting(&mut events, id));
+    let title = service.task(id).unwrap().spec.title;
+    assert_eq!(title, format!("{}.mp3", "a".repeat(200)));
+    assert_eq!(
+        service.settings().unwrap().categories.classify_file(&title),
+        solen_app::Category::Audio
+    );
+    let answer = Answer::File {
+        folder: dir.clone(),
+    };
+    let preview = service.preview_output(id, &answer, None).unwrap();
+    assert_eq!(preview.path, dir.join(title));
+    service.choose(id, answer).unwrap();
+    assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+    assert!(preview.path.is_file());
+}
+
+/// 两种封装共用主名和任务目录，只有另一种输出已存在时仍应询问，且不能覆盖它。
+#[test]
+fn hls_duplicate_prompt_matches_preview_for_related_outputs() {
+    let dir = test_dir("hls-dupes");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    service.set_confirm_before_start(true).unwrap();
+    service
+        .set_on_duplicate(solen_app::DuplicatePolicy::Ask)
+        .unwrap();
+    for (audio_only, existing, suggested) in [
+        (true, "clip.mp4", "clip 2.m4a"),
+        (false, "clip.m4a", "clip 2.mp4"),
+    ] {
+        let folder = dir.join(existing);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(existing), b"original").unwrap();
+        let id = paste(
+            &rt,
+            &service,
+            server.base.join("index.m3u8").unwrap().as_str(),
+            &folder,
+        )
+        .id;
+        rt.block_on(stopped_waiting(&mut events, id));
+        let answer = Answer::Hls {
+            preference: Preference::default(),
+            output: OutputKind::Mp4,
+            audio_only,
+            folder: folder.clone(),
+        };
+        let (name, stem, expected) = if audio_only {
+            ("讲义.mp4", "讲义.mp4", "讲义.mp4.m4a")
+        } else {
+            ("讲义.mp4.mp4", "讲义.mp4", "讲义.mp4.mp4")
+        };
+        let named = service.preview_output(id, &answer, Some(name)).unwrap();
+        assert_eq!(named.stem, stem);
+        assert_eq!(named.path, folder.join(expected));
+        let preview = service.preview_output(id, &answer, Some("clip")).unwrap();
+        assert!(preview.conflict);
+        assert_eq!(preview.path, folder.join(suggested));
+        service.choose_named(id, answer, "clip".to_owned()).unwrap();
+        let offer = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), asked(&mut events, id))
+                .await
+                .expect("重名后应等待另存或改名")
+        });
+        let Offer::Duplicate(offer) = offer else {
+            panic!("重名后未询问")
+        };
+        assert_eq!(offer.suggested, suggested);
+        assert!(!offer.can_overwrite);
+        assert!(matches!(
+            service.choose(id, Answer::Duplicate(solen_app::DuplicateChoice::Overwrite)),
+            Err(Error::InvalidInput(_))
+        ));
+        service
+            .choose(
+                id,
+                Answer::Duplicate(solen_app::DuplicateChoice::AutoNumber),
+            )
+            .unwrap();
+        assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+        assert!(preview.path.is_file());
+        assert_eq!(std::fs::read(folder.join(existing)).unwrap(), b"original");
+    }
 }
 
 /// 地址回的是网页而这个平台没有解析组件：以「回的是网页」失败，还没定下；每个订阅方都收到同样的事件。

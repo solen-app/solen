@@ -92,7 +92,7 @@ pub struct DuplicateOffer {
     pub name: String,
     /// 自动编号后的建议文件名/主名
     pub suggested: String,
-    /// 是否允许覆盖（当且仅当没有其他未完成任务占用此路径或任务目录时为 true）
+    /// 能否覆盖本次要写出的目标。未完成任务占用时不允许覆盖。
     pub can_overwrite: bool,
 }
 
@@ -132,7 +132,7 @@ pub enum Offer {
     /// 用户自己打开了网页（[`Answer::OpenPage`]）：网页由宿主显示着，找到的流随时列在里面；任务不自己往下走，等用户说
     /// 找好了（[`Answer::Found`]）
     Browsing(Vec<StreamOption>),
-    /// 目标目录已有同名文件（设置「重名时 = 询问」），等用户选另存、覆盖或改名
+    /// 名称已占用（设置「重名时 = 询问」），等待选择另存、覆盖或改名
     Duplicate(DuplicateOffer),
     /// 插件要求登录或重登账号后才能继续访问（仅含非敏感插件与等待目标摘要，不含交互表单或二维码）
     AccountRequired(AccountOffer),
@@ -1540,15 +1540,13 @@ impl Shared {
         });
     }
 
-    /// 准备中知道了更好的名字：换掉标题（整理成文件主名，什么都不剩或与 `task` 里的相同时不动；属于批次的任务同步套用批次命名模板），发
-    /// [`Event::Changed`]。
-    pub(super) fn rename(&self, flow: &Flow, task: &Task, title: &str) -> Result<(), Stop> {
-        let cleaned = naming::clean_title(title);
+    /// 调用方按来源整理标题。文件名保留扩展名，以便确认时按完整名称分类。
+    fn rename(&self, flow: &Flow, task: &Task, cleaned: String) -> Result<(), Stop> {
         if cleaned.is_empty() {
             return Ok(());
         }
         let formatted = if task.batch_id.is_some()
-            && let Ok(Some(rule)) = self.batch_rule(flow.id)
+            && let Some(rule) = self.batch_rule(flow.id).map_err(|error| Stop::of(&error))?
         {
             super::format_filename_with_rule(&cleaned, &task.spec.url, &rule)
         } else {
@@ -1960,14 +1958,14 @@ impl Shared {
         let forced_name = self.redownload_preset(task.id).map(|p| p.custom_name);
         let name = forced_name
             .unwrap_or_else(|| resolved_file_name(&info, origin.as_ref(), suggested.as_deref()));
-        self.rename(flow, task, &name)?;
+        let cat = settings.categories.classify_file(&name);
+        self.rename(flow, task, name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
                 origin,
                 ..Asked::plain(Offer::Confirm(Recognized::File(Box::new(info))))
             })
         } else {
-            let cat = settings.categories.classify_file(&name);
             let folder = categorized(task, folder, settings, cat);
             Next::Settle(Box::new(file_draft(
                 task,
@@ -2292,7 +2290,7 @@ impl Shared {
                 .in_page(flow, &task, folder, settings, failure, false)
                 .await;
         }
-        self.rename(flow, &task, &resolved.media.title)?;
+        self.rename(flow, &task, naming::clean_title(&resolved.media.title))?;
         let batch_rule = if task.batch_id.is_some() {
             self.batch_rule(task.id).map_err(|e| Stop::of(&e))?
         } else {
@@ -2500,7 +2498,7 @@ impl Shared {
             .probe(&source)
             .await
             .map_err(|error| Stop::Failed(Failure::of(&error)))?;
-        self.rename(flow, task, &resolved.media.title)?;
+        self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
         let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {
             url,
@@ -2553,7 +2551,7 @@ impl Shared {
             .await
             .expect("读种子信息不会 panic，运行时关闭时本任务也一起丢弃")
             .map_err(|error| Stop::failed(FailureKind::Malformed, error.to_string()))?;
-        self.rename(flow, task, &info.name)?;
+        self.rename(flow, task, naming::clean_title(&info.name))?;
         let in_batch = task.batch_id.is_some()
             && self
                 .batch_rule(task.id)
@@ -2873,18 +2871,22 @@ impl Shared {
                     DuplicateChoice::Overwrite => {
                         if !offer.can_overwrite {
                             return Err(Error::InvalidInput(
-                                "目标路径已被其他未完成任务占用，无法覆盖".to_owned(),
+                                "此名称不可覆盖，请另存或改名".to_owned(),
                             ));
                         }
                         draft.overwrite = true;
                         draft.auto_number = false;
                     }
                     DuplicateChoice::Rename(name) => {
-                        let cleaned = naming::clean_file_name(&name);
-                        if cleaned.is_empty() {
-                            return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                        if matches!(draft.kind, DraftKind::Hls { .. }) {
+                            output::set_name(&mut draft, None, &name)?;
+                        } else {
+                            let cleaned = naming::clean_file_name(&name);
+                            if cleaned.is_empty() {
+                                return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                            }
+                            draft.custom_name = Some(cleaned);
                         }
-                        draft.custom_name = Some(cleaned);
                         draft.overwrite = false;
                         draft.auto_number = false;
                     }

@@ -150,7 +150,7 @@ const EXTENSION_LIMIT: usize = 16;
 
 /// 文件任务的文件名：服务器给的 `given`（Content-Disposition），没给或整理后什么都不剩时取地址路径的最后一段（百分号
 /// 解码后），再没有时用主机名。整理同标题：文件名里不能出现的字符与控制字符换成 `_`，去掉首尾的空白与 `.`，主名超过
-/// 200 字节时在字符边界截断；扩展名（最后一个 `.` 之后、不超过 16 字节、只有字母与数字的部分）保留，不计入截断。
+/// 200 字节时在字符边界截断。扩展名（含常见 tar 压缩后缀）保留，不计入截断。
 pub fn file_name(url: &Url, given: Option<&str>) -> String {
     let last = url
         .path_segments()
@@ -167,7 +167,7 @@ pub fn file_name(url: &Url, given: Option<&str>) -> String {
 /// 把 `name` 整理成能用的文件名：主名照 [`clean_title`]，扩展名里不能出现在文件名里的字符换成 `_`。主名什么都不剩
 /// 时为空。
 pub(crate) fn clean_file_name(name: &str) -> String {
-    let (stem, extension) = split_extension(name.trim());
+    let (stem, extension) = split_output_name(name.trim());
     let stem = clean_title(stem);
     match extension {
         _ if stem.is_empty() => String::new(),
@@ -262,6 +262,22 @@ pub(crate) fn split_extension(name: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// 用于命名、预览和重名编号。分类仍按最后一段扩展名匹配。
+pub(crate) fn split_output_name(name: &str) -> (&str, Option<&str>) {
+    let (stem, extension) = split_extension(name);
+    if let Some(ext) = extension
+        && ["gz", "xz", "bz2", "zst"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        && let Some((base, tar)) = stem.rsplit_once('.')
+        && !base.is_empty()
+        && tar.eq_ignore_ascii_case("tar")
+    {
+        return (base, Some(&name[base.len() + 1..]));
+    }
+    (stem, extension)
+}
+
 /// 在 `folder` 里给文件名 `name`（[`file_name`] 整理过的）选一个文件名并拼出输出路径，返回选定的文件名与路径：为
 /// `name`，被占用时主名后依次加 ` 2`、` 3`……。这个文件名与它的任务目录（[`file_work_dir`]）在磁盘上已存在、或键在
 /// `taken` 里，都算占用（同 [`output_for`]）。
@@ -270,7 +286,7 @@ pub fn file_output_for(
     name: &str,
     taken: &HashSet<String>,
 ) -> Result<(String, PathBuf), Error> {
-    let (stem, extension) = split_extension(name);
+    let (stem, extension) = split_output_name(name);
     let named = |stem: &str| match extension {
         Some(extension) => format!("{stem}.{extension}"),
         None => stem.to_owned(),
@@ -344,6 +360,16 @@ fn free_stem(
     Ok(chosen)
 }
 
+/// 这些输出形式共用同一任务目录，必须一起检查占用。
+pub(crate) fn hls_names(stem: &str) -> Vec<String> {
+    vec![
+        format!("{stem}.mp4"),
+        format!("{stem}.m4a"),
+        stem.to_owned(),
+        format!("{stem}.hsdl"),
+    ]
+}
+
 /// 在 `folder` 里给标题 `title` 选主名并拼出输出，返回主名与输出：主名为 `title`，被占用时依次加 ` 2`、` 3`……。
 /// 主名下的 MP4 / M4A、本地 HLS 目录与任务目录（`<主名>.hsdl`）在磁盘上已存在、或键（[`path_key`]）在 `taken`（存储
 /// 里已有任务的输出与任务目录）里，都算占用；这样新任务不会与已有任务共用任务目录，即使那个任务还没在磁盘上留下任何东西。
@@ -355,14 +381,7 @@ pub fn output_for(
     audio_only: bool,
     taken: &HashSet<String>,
 ) -> Result<(String, OutputSpec), Error> {
-    let stem = free_stem(folder, title, taken, |stem| {
-        vec![
-            format!("{stem}.mp4"),
-            format!("{stem}.m4a"),
-            stem.to_owned(),
-            format!("{stem}.hsdl"),
-        ]
-    })?;
+    let stem = free_stem(folder, title, taken, hls_names)?;
     if audio_only {
         return Ok((
             stem.clone(),
@@ -428,7 +447,7 @@ fn root_for(
 ) -> Result<(String, PathBuf), Error> {
     let cleaned = root_name(name, single_file, fallback);
     let (stem, extension) = if single_file {
-        split_extension(&cleaned)
+        split_output_name(&cleaned)
     } else {
         (cleaned.as_str(), None)
     };
@@ -672,6 +691,22 @@ mod tests {
             file_output_for(&dir, "a.zip", &none).unwrap(),
             ("a 3.zip".to_owned(), dir.join("a 3.zip"))
         );
+        for ext in ["tar.gz", "tar.xz", "TAR.BZ2", "tar.zst"] {
+            let name = format!("备份.{ext}");
+            std::fs::write(dir.join(&name), b"existing").unwrap();
+            let next = format!("备份 2.{ext}");
+            std::fs::create_dir(file_work_dir(&dir.join(&next))).unwrap();
+            assert_eq!(
+                file_output_for(&dir, &name, &none).unwrap().0,
+                format!("备份 3.{ext}")
+            );
+            assert_eq!(
+                torrent_root_for(&dir, &name, true, "hash", &none)
+                    .unwrap()
+                    .0,
+                next
+            );
+        }
         let taken = HashSet::from([path_key(&dir.join("B").to_string_lossy())]);
         assert_eq!(
             file_output_for(&dir, "b", &taken).unwrap(),

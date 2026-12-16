@@ -3431,11 +3431,7 @@ impl Shared {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                     }
                     let ext = if audio_only { "m4a" } else { "mp4" };
-                    let orig_names = vec![
-                        format!("{base}.{ext}"),
-                        base.clone(),
-                        format!("{base}.hsdl"),
-                    ];
+                    let orig_names = naming::hls_names(&base);
                     if draft.overwrite {
                         let folder_c = folder.clone();
                         let names_c = orig_names.clone();
@@ -3477,19 +3473,16 @@ impl Shared {
                             }
                             crate::OutputKind::Hls => base.clone(),
                         };
+                        let mut targets = vec![orig_display.clone()];
+                        if output_kind == OutputKind::Both {
+                            targets.push(base.clone());
+                        }
                         let folder_c = folder.clone();
                         let base_c = base.clone();
-                        let names_c = orig_names.clone();
                         let taken_c = taken.clone();
                         let active_c = taken_active.clone();
-                        let (occupied, (title, output_spec), can_overwrite) =
+                        let ((title, output_spec), can_overwrite) =
                             named(&draft.folder, move || {
-                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
-                                let can_ow = names_c.iter().all(|n| {
-                                    !active_c.contains(&naming::path_key(
-                                        &folder_c.join(n).to_string_lossy(),
-                                    ))
-                                });
                                 let res = naming::output_for(
                                     &folder_c,
                                     &base_c,
@@ -3497,10 +3490,19 @@ impl Shared {
                                     audio_only,
                                     &taken_c,
                                 )?;
-                                Ok((occ, res, can_ow))
+                                // 仅关联名称被占用时也要询问，但没有可被本次输出替换的目标。
+                                let can_ow = ask_duplicate
+                                    && res.0 != base_c
+                                    && orig_names.iter().all(|n| {
+                                        !active_c.contains(&naming::path_key(
+                                            &folder_c.join(n).to_string_lossy(),
+                                        ))
+                                    })
+                                    && naming::any_occupied(&folder_c, &targets, &HashSet::new())?;
+                                Ok((res, can_ow))
                             })
                             .await?;
-                        if ask_duplicate && occupied {
+                        if ask_duplicate && title != base {
                             let suggested = match output_kind {
                                 crate::OutputKind::Mp4 | crate::OutputKind::Both => {
                                     format!("{title}.{ext}")
@@ -5335,51 +5337,24 @@ fn format_batch_base(
     }
 }
 
-fn compound_extension(name: &str) -> Option<(&str, &str)> {
-    for compound in ["tar.zst", "tar.gz", "tar.xz", "tar.bz2"] {
-        let dot = format!(".{compound}");
-        if name.len() > dot.len()
-            && name.is_char_boundary(name.len() - dot.len())
-            && name[name.len() - dot.len()..].eq_ignore_ascii_case(&dot)
-        {
-            return Some((
-                &name[..name.len() - dot.len()],
-                &name[name.len() - compound.len()..],
-            ));
-        }
-    }
-    None
-}
-
 pub(super) fn format_filename_with_rule(
     name: &str,
     url: &Url,
     rule: &crate::BatchTaskRule,
 ) -> String {
-    let mut split = compound_extension(name);
-    if split.is_none()
-        && let Some((stem, ext)) = name.rsplit_once('.')
-        && !stem.is_empty()
-        && !ext.is_empty()
-        && ext.len() <= 10
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    let (stem, extension) = naming::split_output_name(name);
+    let Some(ext) = extension.filter(|ext| ext.len() <= 10 && ext.is_ascii()) else {
+        return rule.format_title(name, url);
+    };
+    let formatted = rule.format_title(stem, url);
+    let suffix = format!(".{ext}");
+    if formatted.len() > suffix.len()
+        && formatted.is_char_boundary(formatted.len() - suffix.len())
+        && formatted[formatted.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
     {
-        split = Some((stem, ext));
-    }
-    match split {
-        Some((stem, ext)) => {
-            let formatted = rule.format_title(stem, url);
-            let suffix = format!(".{ext}");
-            if formatted.len() > suffix.len()
-                && formatted.is_char_boundary(formatted.len() - suffix.len())
-                && formatted[formatted.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-            {
-                formatted
-            } else {
-                format!("{formatted}.{ext}")
-            }
-        }
-        None => rule.format_title(name, url),
+        formatted
+    } else {
+        format!("{formatted}.{ext}")
     }
 }
 

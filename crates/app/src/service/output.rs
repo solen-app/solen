@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use super::{compound_extension, format_batch_base, strip_ascii_suffix_ignore_case};
+use super::{format_batch_base, strip_ascii_suffix_ignore_case};
 use crate::task::{Draft, DraftKind};
 use crate::{Error, OutputKind, OutputSpec, TorrentInfo, naming};
 
@@ -60,11 +60,8 @@ pub(super) fn draft_base(
     }
     let base = if let Some(custom) = &draft.custom_name {
         match &draft.kind {
-            DraftKind::Hls { audio_only, .. } => {
-                let ext = if *audio_only { ".m4a" } else { ".mp4" };
-                let stem = strip_ascii_suffix_ignore_case(custom, ext);
-                let stem = strip_ascii_suffix_ignore_case(stem, ".mp4");
-                let cleaned = naming::clean_title(stem);
+            DraftKind::Hls { .. } => {
+                let cleaned = naming::clean_title(custom);
                 if cleaned.is_empty() {
                     return Err(Error::InvalidInput("文件名不能为空".to_owned()));
                 }
@@ -140,8 +137,7 @@ fn parts<'a>(kind: &DraftKind, base: &'a str, single: bool) -> (&'a str, &'a str
         DraftKind::Hls { .. } => (base, ".mp4"),
         DraftKind::Torrent { .. } if !single => (base, ""),
         _ => {
-            let stem = compound_extension(base)
-                .map_or_else(|| naming::split_extension(base).0, |(stem, _)| stem);
+            let stem = naming::split_output_name(base).0;
             (stem, &base[stem.len()..])
         }
     }
@@ -164,11 +160,16 @@ pub(super) fn set_name(
             "请输入有效的文件名，不能含路径、保留字符或超过 200 字节".to_owned(),
         ));
     }
-    let full = format!("{stem}{suffix}");
-    if !matches!(draft.kind, DraftKind::Hls { .. }) && naming::clean_file_name(&full) != full {
-        return Err(Error::InvalidInput("文件名无效或过长".to_owned()));
-    }
-    draft.custom_name = Some(full);
+    // HLS 草稿与另存重下都只存主名。只有当前输出的固定后缀可省略，其他点号属于名称。
+    draft.custom_name = Some(if matches!(draft.kind, DraftKind::Hls { .. }) {
+        stem.to_owned()
+    } else {
+        let full = format!("{stem}{suffix}");
+        if naming::clean_file_name(&full) != full {
+            return Err(Error::InvalidInput("文件名无效或过长".to_owned()));
+        }
+        full
+    });
     Ok(())
 }
 
