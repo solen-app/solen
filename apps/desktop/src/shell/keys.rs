@@ -122,12 +122,12 @@ impl Shell {
             self.cancel_leaving(window, cx);
         } else if self.confirm_bulk.take().is_some() {
             self.focus.focus(window, cx);
-        } else if self.dismiss_batch_layer(window, cx) {
-            return;
         } else if self.popover.take().is_some() || self.more.take().is_some() {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
+        } else if self.dismiss_batch_layer(window, cx) {
+            return;
         } else if self.stage_login.is_some() {
             self.cancel_stage_login(window, cx);
         } else if self.list.read(cx).is_multi() {

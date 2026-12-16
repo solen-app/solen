@@ -355,15 +355,10 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
                     tr!("等待扫码", "等待掃碼", "Scan QR code").to_owned()
                 });
             }
-            if kind == FlowKind::Browse
-                && let Some(acc) = &snap.account_label
-            {
-                return Some(acc.clone());
-            }
-            if view.rev > 1 {
-                Some(tr_format!("第 {} 步", "第 {} 步", "Step {}", view.rev))
-            } else {
-                None
+            // rev 是视图版本，刷新和翻页也会增加，不能据此推断操作步骤。
+            match kind {
+                FlowKind::Browse => snap.account_label.clone(),
+                FlowKind::Login => None,
             }
         }
         PluginFlowPhase::Failed {
@@ -491,11 +486,6 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 )
                 .child(widgets::note(message.clone(), true));
             let cancel_cb = on_cancel_rc.clone();
-            let close_label = if show_view_title {
-                tr!("关闭", "關閉", "Close")
-            } else {
-                tr!("返回详情", "返回詳情", "Back to details")
-            };
             let primary_btn = if *account_required && let Some(sign_in_cb) = on_sign_in_opt {
                 Button::new(
                     "flow-go-sign-in",
@@ -516,18 +506,26 @@ pub fn render_flow_body_and_actions<V: 'static>(
                     reopen_cb(this, window, cx);
                 }))
             };
+            // 详情页的返回按钮固定在顶栏。任务内登录面板由底栏提供关闭操作。
             let actions = div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .gap(px(10.))
-                .child(
-                    Button::new("flow-close-failed", close_label, Kind::Text).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cancel_cb(this, window, cx);
-                        }),
-                    ),
-                )
+                .when(show_view_title, |row| {
+                    row.justify_between().child(
+                        Button::new(
+                            "flow-close-failed",
+                            tr!("关闭", "關閉", "Close"),
+                            Kind::Text,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                cancel_cb(this, window, cx);
+                            },
+                        )),
+                    )
+                })
                 .child(primary_btn);
             (body, actions)
         }
@@ -1053,9 +1051,13 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 );
             }
 
+            let has_list = view
+                .blocks
+                .iter()
+                .any(|block| matches!(block, UiBlock::List { .. }));
             let body = div()
                 .w_full()
-                .max_w(px(560.))
+                .when(!has_list, |body| body.max_w(px(560.)))
                 .flex()
                 .flex_col()
                 .gap(px(16.))

@@ -1644,29 +1644,11 @@ impl PluginsView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        Button::new(
-                            "flow-back-detail",
-                            tr!("‹ 详情", "‹ 詳情", "‹ Details"),
-                            Kind::Text,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_active_flow(window, cx);
-                        })),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::ink())
-                            .child(title_text),
-                    ),
+                    .truncate()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child(title_text),
             )
             .child(
                 div()

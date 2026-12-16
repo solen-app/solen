@@ -1047,13 +1047,22 @@ impl Shared {
         Ok(count)
     }
 
+    fn account_signing_out_error(&self) -> Error {
+        let message = match (*self.language.borrow()).unwrap_or_else(crate::Language::system) {
+            crate::Language::Hans => "此账号正在退出登录，请稍候。",
+            crate::Language::Hant => "此帳號正在登出，請稍候。",
+            crate::Language::English => "This account is signing out. Please wait.",
+        };
+        Error::InvalidInput(message.to_owned())
+    }
+
     /// 严格按 5 步生命周期顺序执行账号退登（撤销）。
     pub(super) async fn logout_plugin_account(
         self: &Arc<Self>,
         plugin_id: &str,
         account_id: &str,
     ) -> Result<(), Error> {
-        // 核对账号存在
+        let logout_key = (plugin_id.to_owned(), account_id.to_owned());
         let remaining_other_accounts = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
@@ -1063,10 +1072,14 @@ impl Shared {
                     "插件 {plugin_id} 没有已登录账号 {account_id}"
                 )));
             }
+            // 与浏览注册共用存储锁，确保退出时能找到所有已绑定此账号的会话。
+            if !lock(&self.logging_out_accounts).insert(logout_key.clone()) {
+                return Err(self.account_signing_out_error());
+            }
             accounts.len().saturating_sub(1)
         };
 
-        // 登记退登中标记（RAII 守卫确保退出函数时清理），立即阻断任意新起或待执行的预览探测继续使用该账号
+        // 退出过程中的提前返回也必须释放标记。
         struct LogoutGuard {
             shared: Arc<Shared>,
             key: (String, String),
@@ -1076,8 +1089,6 @@ impl Shared {
                 lock(&self.shared.logging_out_accounts).remove(&self.key);
             }
         }
-        let logout_key = (plugin_id.to_owned(), account_id.to_owned());
-        lock(&self.logging_out_accounts).insert(logout_key.clone());
         let logout_guard = LogoutGuard {
             shared: self.clone(),
             key: logout_key,
@@ -1407,8 +1418,13 @@ impl Shared {
             .as_ref()
             .and_then(|ui| ui.entries.iter().find(|e| e.key == entry_key));
         let requires_account = target_entry.is_some_and(|e| e.requires_account);
+        let proxy_url = self.plugin_proxy_url(plugin_id)?;
+        let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
+            self.plugins.source_summary(plugin_id);
+        let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+        // 读取默认账号与登记浏览会话之间不能插入退出登录操作。
+        let mut store = lock(&self.store);
         let (account_id, account_label, has_any_account) = {
-            let mut store = lock(&self.store);
             let tx = store.transaction()?;
             let accounts = store::plugin_accounts(&tx, plugin_id)?;
             let active_default = PluginAccountInfo::for_browse(&accounts);
@@ -1424,10 +1440,11 @@ impl Shared {
             };
             return Err(Error::InvalidInput(msg.to_owned()));
         }
-        let proxy_url = self.plugin_proxy_url(plugin_id)?;
-        let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
-            self.plugins.source_summary(plugin_id);
-        let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+        if let Some(id) = &account_id
+            && lock(&self.logging_out_accounts).contains(&(plugin_id.to_owned(), id.clone()))
+        {
+            return Err(self.account_signing_out_error());
+        }
         let source_name = plugin_name_i18n
             .get(lang.tag())
             .unwrap_or(&plugin_name)
@@ -1460,6 +1477,7 @@ impl Shared {
             closed: AtomicBool::new(false),
         });
         lock(&self.plugin_flows.browses).insert(flow_id.clone(), flow.clone());
+        drop(store);
         self.plugin_flows.bump();
 
         let shared = self.clone();
@@ -1686,6 +1704,7 @@ impl Shared {
     pub(super) fn submit_plugin_browse(
         self: &Arc<Self>,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         mut values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
@@ -1703,6 +1722,11 @@ impl Shared {
                     shared.plugins.unavailable_reason(&flow.plugin_id),
                 ));
             };
+            // 提交前先独占会话。排队等待会把同一页的第二次点击应用到下一页。
+            let Ok(mut session_guard) = flow.session.try_lock() else {
+                wipe_submission_values(&mut values);
+                return Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
+            };
             let prepared = {
                 let current = flow.state_tx.borrow().clone();
                 let PluginFlowPhase::Showing {
@@ -1712,6 +1736,10 @@ impl Shared {
                     wipe_submission_values(&mut values);
                     return Err(Error::InvalidInput("浏览视图尚未就绪".to_owned()));
                 };
+                if view.rev != rev {
+                    wipe_submission_values(&mut values);
+                    return Err(Error::InvalidInput("浏览页面已更新，请重新选择".to_owned()));
+                }
                 if busy_action.is_some() {
                     wipe_submission_values(&mut values);
                     return Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
@@ -1746,7 +1774,6 @@ impl Shared {
             });
             shared.plugin_flows.bump();
 
-            let mut session_guard = flow.session.lock().await;
             if flow.closed.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -1971,14 +1998,16 @@ impl Handle {
         self.shared.open_plugin_browse(plugin_id, entry_key)
     }
 
-    /// 提交 `browse` 当前视图的一个动作。
+    /// 提交 `browse` 动作。只有用户看到的视图版本 `rev` 仍然有效时才发送。
     pub fn submit_plugin_browse(
         &self,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
-        self.shared.submit_plugin_browse(flow_id, action_id, values)
+        self.shared
+            .submit_plugin_browse(flow_id, rev, action_id, values)
     }
 
     /// 幂等取消 `browse` 会话。

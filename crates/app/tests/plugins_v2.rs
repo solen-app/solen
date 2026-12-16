@@ -1550,7 +1550,7 @@ if __name__ == "__main__":
     bvals.insert("kw".to_owned(), serde_json::json!("archive"));
     bvals.insert("plat".to_owned(), serde_json::json!("macos"));
     bvals.insert("pre".to_owned(), serde_json::json!(false));
-    rt.block_on(service.submit_plugin_browse(&bflow, "fetch", bvals))
+    rt.block_on(service.submit_plugin_browse(&bflow, 1, "fetch", bvals))
         .unwrap()
         .unwrap();
     let outcome = rt.block_on(async {
@@ -2638,7 +2638,14 @@ def handle_login(ctx, req):
     return {{"cancelled": True}}
 
 @plugin.on("logout")
-def handle_logout(_ctx, _req):
+def handle_logout(ctx, _req):
+    import time
+    data = Path(ctx.data_dir)
+    if (data / "hold-logout").exists():
+        (data / "signing-out").touch()
+        deadline = time.monotonic() + 4
+        while not (data / "finish-logout").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     return {{}}
 
 @plugin.on("browse")
@@ -2868,7 +2875,7 @@ if __name__ == "__main__":
         });
         let mut vals = BTreeMap::new();
         vals.insert("mode".to_owned(), serde_json::json!(mode));
-        rt.block_on(svc.submit_plugin_browse(&bflow, "go", vals))
+        rt.block_on(svc.submit_plugin_browse(&bflow, 1, "go", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -3084,9 +3091,29 @@ if __name__ == "__main__":
         .join(solen_app::plugin::account_dir_key("u-alpha"));
     assert!(alpha_data_dir.is_dir());
 
-    rt.block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
+    // 插件尚未完成远端注销时，新浏览和重复退出都不能再使用这个账号。
+    std::fs::write(alpha_data_dir.join("hold-logout"), []).unwrap();
+    let logout = service.logout_plugin_account("browse-hub", "u-alpha");
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !alpha_data_dir.join("signing-out").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("插件未进入退出登录流程");
+    });
+    let blocked = service
+        .open_plugin_browse("browse-hub", "channels")
+        .unwrap_err();
+    assert!(blocked.to_string().contains("正在退出"), "{blocked}");
+    let duplicate = rt
+        .block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("正在退出"), "{duplicate}");
+    std::fs::write(alpha_data_dir.join("finish-logout"), []).unwrap();
+    rt.block_on(logout).unwrap().unwrap();
     assert!(
         !alpha_data_dir.exists(),
         "退登后 u-alpha 本地账号目录须立即清除"
@@ -3473,13 +3500,16 @@ def handle_login(_ctx, req):
 @plugin.on("browse")
 def handle_browse(ctx, req):
     ev = req.get("event")
-    if ev == "open":
+    if ev == "open" or (ev == "submit" and req["action"] == "next"):
         return {
             "view": {
-                "rev": 1,
+                "rev": 1 if ev == "open" else req["rev"] + 1,
                 "title": "Select item",
                 "blocks": [{"type": "note", "text": "Ready to submit"}],
-                "actions": [{"id": "go", "label": "Continue", "send": []}],
+                "actions": [
+                    {"id": "go", "label": "Continue", "send": []},
+                    {"id": "next", "label": "Next", "send": []},
+                ],
             }
         }
     if ev == "submit":
@@ -3546,12 +3576,25 @@ if __name__ == "__main__":
         }
     });
 
+    // 连点两次下一页，只允许一个请求成功。旧视图的延迟点击同样不得继续翻页。
+    let next = || service.submit_plugin_browse(&flow_id, 1, "next", BTreeMap::new());
+    let first = next();
+    let second = next();
+    assert_ne!(
+        rt.block_on(first).unwrap().is_ok(),
+        rt.block_on(second).unwrap().is_ok()
+    );
+    assert!(rt.block_on(next()).unwrap().is_err());
+    assert!(
+        matches!(&browse_rx.borrow().phase, PluginFlowPhase::Showing {view, busy_action: None, ..} if view.rev == 2)
+    );
+
     // 清空已有事件，验证 submit 触发过期后广播 Event::Plugin
     while events.try_recv().is_ok() {}
 
     // 4. submit 返回 account_required(expired) -> 流落入 Failed { account_required: true } 且账号标过期
     let submit_res = rt
-        .block_on(service.submit_plugin_browse(&flow_id, "go", BTreeMap::new()))
+        .block_on(service.submit_plugin_browse(&flow_id, 2, "go", BTreeMap::new()))
         .unwrap();
     assert!(submit_res.is_err());
 

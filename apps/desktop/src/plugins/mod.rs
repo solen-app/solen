@@ -1546,7 +1546,9 @@ impl PluginsView {
             FlowKind::Login => {
                 service.submit_plugin_login(&plugin_id, &flow_id, &action_id, values)
             }
-            FlowKind::Browse => service.submit_plugin_browse(&flow_id, &action_id, values),
+            FlowKind::Browse => {
+                service.submit_plugin_browse(&flow_id, view.rev, &action_id, values)
+            }
         };
         self._flow_submit_task = cx.spawn(async move |this, cx| {
             let _ = handle.await;
@@ -1666,12 +1668,19 @@ impl PluginsView {
     ) {
         self.detail_error = None;
         self.detail_notice = None;
-        let active_count = self
+        let result = self
             .tasks
             .read(cx)
             .service()
-            .active_tasks_using_account(&plugin_id, &account_id)
-            .unwrap_or(0);
+            .active_tasks_using_account(&plugin_id, &account_id);
+        let active_count = match result {
+            Ok(count) => count,
+            Err(err) => {
+                self.detail_error = Some(crate::i18n::error(&err));
+                cx.notify();
+                return;
+            }
+        };
         if active_count > 0 {
             self.confirm_logout = Some((plugin_id, account_id, active_count));
             cx.notify();
