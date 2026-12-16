@@ -217,6 +217,15 @@ pub struct PluginAccountInfo {
     pub logged_in_at: i64,
 }
 
+impl PluginAccountInfo {
+    /// 浏览只使用有效的默认账号，登录过期时由用户决定是否切换账号。
+    pub fn for_browse(accounts: &[Self]) -> Option<&Self> {
+        accounts
+            .iter()
+            .find(|account| account.is_default && account.state == PluginAccountState::Active)
+    }
+}
+
 /// 一个装上（或等着装）的插件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {

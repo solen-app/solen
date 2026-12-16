@@ -1677,6 +1677,8 @@ impl PluginsView {
                     .when_some(status_pill, |right, pill| {
                         right.child(
                             div()
+                                .max_w(px(160.))
+                                .truncate()
                                 .px(px(9.))
                                 .py(px(3.))
                                 .rounded(px(7.))
@@ -1772,8 +1774,9 @@ impl PluginsView {
                     .child(body)
                     .overflow_y_scrollbar()
                     .id(SharedString::from(format!(
-                        "detail-flow-scroll-{}",
-                        snap.flow_id
+                        "detail-flow-scroll-{}-{}",
+                        snap.flow_id,
+                        active.inputs.as_ref().map_or(0, |inputs| inputs.rev)
                     ))),
             )
             .child(
@@ -1937,10 +1940,12 @@ impl PluginsView {
         }
 
         if has_browse {
-            let has_active_account = info
-                .accounts
-                .iter()
-                .any(|a| a.state == PluginAccountState::Active);
+            let browse_account = PluginAccountInfo::for_browse(&info.accounts);
+            let mut heading = tr!("浏览", "瀏覽", "Browse").to_owned();
+            if let Some(account) = browse_account.filter(|_| info.accounts.len() > 1) {
+                heading.push_str(" · ");
+                heading.push_str(account.handle.as_deref().unwrap_or(&account.account_id));
+            }
             let any_requires_account = info.ui_entries.iter().any(|e| e.requires_account);
             let entry_buttons: Vec<AnyElement> = info
                 .ui_entries
@@ -1950,7 +1955,7 @@ impl PluginsView {
                     let ekey = entry.key.clone();
                     let label = crate::i18n::plugin(&entry.label, &entry.label_i18n).to_owned();
                     let fallback = label.clone();
-                    let blocked = entry.requires_account && !has_active_account;
+                    let blocked = entry.requires_account && browse_account.is_none();
                     Button::new(
                         SharedString::from(format!("plugin-browse-{id}-{}", entry.key)),
                         label,
@@ -1970,9 +1975,15 @@ impl PluginsView {
                 })
                 .collect();
 
-            let blocked_hint = (any_requires_account && !has_active_account).then(|| {
+            let blocked_hint = (any_requires_account && browse_account.is_none()).then(|| {
                 let text = if info.accounts.is_empty() {
                     tr!("登录账号后可用", "登入帳號後可用", "Sign in to use")
+                } else if info.accounts.iter().any(|a| a.state == PluginAccountState::Active) {
+                    tr!(
+                        "默认账号已过期。请重新登录，或将其他账号设为默认。",
+                        "預設帳號已過期。請重新登入，或將其他帳號設為預設。",
+                        "Your default account has expired. Sign in again or set another account as default."
+                    )
                 } else {
                     tr!(
                         "重新登录账号后可用",
@@ -1993,7 +2004,7 @@ impl PluginsView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(widgets::caption(tr!("浏览", "瀏覽", "Browse")))
+                    .child(widgets::caption(heading).truncate())
                     .child(
                         div()
                             .flex()

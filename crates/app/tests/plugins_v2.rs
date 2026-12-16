@@ -3467,7 +3467,7 @@ def handle_resolve(_ctx, _req):
 @plugin.on("login")
 def handle_login(_ctx, req):
     if req.get("event") == "open":
-        return {"account": {"id": "u-100", "name": "Alice"}}
+        return {"account": {"id": req["flow"], "name": "Alice"}}
     return {"cancelled": True}
 
 @plugin.on("browse")
@@ -3513,16 +3513,21 @@ if __name__ == "__main__":
         "未登录应拦截 requires_account 入口：{err}"
     );
 
-    // 2. 登录获取 u-100
-    let mut login_rx = service.open_plugin_login("gated-browse", false).unwrap();
-    rt.block_on(async {
-        loop {
-            if matches!(login_rx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
-                break;
-            }
-            login_rx.changed().await.unwrap();
-        }
-    });
+    // 每次登录创建一个独立账号。
+    let login = || {
+        let mut rx = service.open_plugin_login("gated-browse", false).unwrap();
+        rt.block_on(async {
+            let done = tokio::time::timeout(
+                Duration::from_secs(5),
+                rx.wait_for(|snap| matches!(snap.phase, PluginFlowPhase::LoginDone { .. })),
+            )
+            .await
+            .expect("等待登录超时")
+            .unwrap();
+            done.flow_id.clone()
+        })
+    };
+    let first_id = login();
     assert_eq!(
         service.plugin_accounts("gated-browse").unwrap()[0].state,
         PluginAccountState::Active
@@ -3594,6 +3599,20 @@ if __name__ == "__main__":
         err2.to_string().contains("过期"),
         "过期后再次打开应提示重新登录：{err2}"
     );
+
+    // 即使有其他在线账号，也不能替用户切换浏览身份。
+    let second_id = login();
+    service
+        .set_default_plugin_account("gated-browse", &first_id)
+        .unwrap();
+    let accounts = service.plugin_accounts("gated-browse").unwrap();
+    assert!(accounts.iter().any(|a| a.account_id == second_id
+        && !a.is_default
+        && a.state == PluginAccountState::Active));
+    let err = service
+        .open_plugin_browse("gated-browse", "private_list")
+        .unwrap_err();
+    assert!(err.to_string().contains("过期"), "{err}");
 
     service.close().unwrap();
 }

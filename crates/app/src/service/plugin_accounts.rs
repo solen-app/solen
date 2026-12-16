@@ -1411,21 +1411,14 @@ impl Shared {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
             let accounts = store::plugin_accounts(&tx, plugin_id)?;
-            let active_default = accounts
-                .iter()
-                .find(|a| a.is_default && a.state == crate::PluginAccountState::Active)
-                .or_else(|| {
-                    accounts
-                        .iter()
-                        .find(|a| a.state == crate::PluginAccountState::Active)
-                });
+            let active_default = PluginAccountInfo::for_browse(&accounts);
             let id = active_default.map(|a| a.account_id.clone());
             let label = active_default.map(|a| a.name.clone());
             (id, label, !accounts.is_empty())
         };
         if requires_account && account_id.is_none() {
             let msg = if has_any_account {
-                "账号登录态已过期，请重新登录后再浏览"
+                "默认账号已过期，请重新登录或切换默认账号后再浏览"
             } else {
                 "此浏览入口需要登录账号后才能使用"
             };
