@@ -1372,6 +1372,8 @@ impl PluginsView {
         cx: &mut Context<Self>,
     ) {
         self.detach_or_cancel_flow_on_switch(window, cx);
+        // 交互流程及其错误页属于插件详情，窗口切换为单栏时保持在该页面。
+        self.single_viewing = true;
         let initial = rx.borrow_and_update().clone();
         let flow_id = initial.flow_id.clone();
         let mut inputs = None;

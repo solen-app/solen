@@ -396,7 +396,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 - **协议 2 握手**额外携带 `"ui_versions": [1, 2]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`。`HelloAck` 返回 `"protocol": 2`、`"ui_version": 1 | 2 | null` 与 `"session": "stateless" | "multiplex"`。`ui_version` 必须与清单 `ui.version` 一致且受宿主支持。清单未声明 `ui` 时返回 `null`。
 - **原生界面**的两版 `view` 均包含 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（1–16 个块）和 `actions`（最多 4 个底部按钮，每项显式声明 `send` 输入键数组）。支持提示 `note`、表单 `form` 和单选列表 `list`。表单支持 `text`、`bool`、`enum`。仅 `login` 可用 `otp`、`password` 和最多一个由宿主离线编码的 `qr` 二维码。`otp` 与 `password` 禁止携带初值，提交后宿主立即清空输入。含二维码或可点击导航的视图可写 `"actions":[]`，其余视图至少提供一个底部按钮。
-- **回车提交**。桌面端将 `actions[0]` 作为主操作。仅当它的 `send` 包含当前 `text`、`otp` 或 `password` 输入框的键时，按回车才提交该主操作。次要操作需点击按钮。搜索与导入同屏时，将搜索列为主操作，让用户输入关键词后按回车查询。
+- **回车提交**。桌面端将 `actions[0]` 作为回车对应的主操作。仅有一个操作提交多选列表时，桌面端会突出该按钮并显示已选数量。仅当它的 `send` 包含当前 `text`、`otp` 或 `password` 输入框的键时，按回车才提交该主操作。次要操作需点击按钮。搜索与导入同屏时，将搜索列为主操作，让用户输入关键词后按回车查询。
 - **`login` 与 `logout`**：
   - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
   - `logout`：`{"id": M, "op": "logout", "account_id": "<id>", "proxy": "<url>"}`（5 秒尽最大努力吊销服务端会话，随后宿主关停进程并整目录清除本地会话与缓存）。
@@ -449,7 +449,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | 点击「刷新」 | `refresh` | `{}` | `view` |
 | 勾选两张照片后点击「导入」 | `import` | `{"photos":["a","b"]}` | `view` 或 `entries` |
 
-- 导航块连续放在 `blocks` 开头，最多 3 个。`items` 可为空，`value` 可省略，提供时须匹配一项。点击条目直接提交，只发送当前块的键和条目 ID。每块可附最多 3 个 `tools` 按钮，`send` 必须为 `[]`。导航和工具的成功响应只允许返回完整新视图，插件按 `flow` 保存各级选择，并在新视图中标明选中项。
+- 导航块连续放在 `blocks` 开头，最多 3 个。`items` 可为空，`value` 可省略，提供时须匹配一项。点击条目直接提交，只发送当前块的键和条目 ID。窄窗口中，点选当前分组返回列表、点选当前条目重新展开已有的交互内容时仅切换面板，保留尚未提交的输入。每块可附最多 3 个 `tools` 按钮，`send` 必须为 `[]`。导航和工具的成功响应只允许返回完整新视图，插件按 `flow` 保存各级选择，并在新视图中标明选中项。
 - `navigation.action`、`tools[].id` 与 `actions[].id` 在同一视图中不能重复。底部按钮的 `send` 不能包含导航键。各列表和表单字段的 `key` 全局唯一，合计最多 32 个。动作 ID 和输入键均须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`。
 - `multi_list` 与 `list` 的 `items` 必须非空。多选初值 `value` 为条目 ID 数组，`[]` 表示尚未选择。勾选只改变本地选择。按钮的 `send` 包含该键时才提交，提交数组不能为空。初值与提交值都只能包含本列表中的 ID，且不得重复。
 - 各列表最多 100 项。条目 `id` 为列表内唯一的 1–128 字节字符串，`title` 与可选 `detail` 均为非空单行文本，每项最多 256 字节。可选 `avatar_jpeg` 仅接受标准 Base64 编码的 JPEG，解码后文件不超过 64 KiB，宽高各不超过 256 像素。无头像时省略该字段。宿主不读取路径或远程图片，响应按整行计算，包含编码后的头像与换行符，总计不超过 256 KiB。

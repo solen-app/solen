@@ -55,7 +55,12 @@ impl Navigation {
                     break;
                 };
                 if action == target || tools.iter().any(|tool| &tool.id == action) {
-                    self.show_content = index == 2 || (index == 1 && action == target);
+                    // 第三级操作期间用户可能已返回列表，不能再替用户展开内容区。
+                    if index < 2 {
+                        self.show_content = index == 1
+                            && action == target
+                            && (next.blocks.len() > 2 || !next.actions.is_empty());
+                    }
                     break;
                 }
             }
@@ -109,7 +114,7 @@ impl ActiveDetailFlow {
         let group = value.as_deref().unwrap_or_default();
         let nav = &mut self.navigation;
         nav.positions
-            .retain(|id, _| parents.iter().any(|p| p.id == *id));
+            .retain(|id, _| id == group || parents.iter().any(|p| p.id == *id));
         let scroll = nav.positions.entry(group.to_owned()).or_default();
         let first = items.first().map(|item| item.id.clone());
         if nav
@@ -266,7 +271,8 @@ impl ActiveDetailFlow {
                     .hover(|s| s.bg(theme::wash()))
             };
             let rev = view.rev;
-            let has_content = view.blocks.len() > 2 || !view.actions.is_empty();
+            let has_content = matches!(view.blocks.get(2), Some(UiBlock::Navigation { .. }))
+                || !view.actions.is_empty();
             let picked = item.id.clone();
             let key = key.clone();
             let action = action.clone();
@@ -280,9 +286,10 @@ impl ActiveDetailFlow {
                             return;
                         }
                         if selected
-                            && index < 2
-                            && active.navigation.search.is_some()
-                            && has_content
+                            && crate::shell::single_column(window)
+                            && active.has_secondary_navigation()
+                            && ((index == 0 && active.navigation.show_content)
+                                || (index == 1 && has_content))
                         {
                             active.navigation.show_content = index == 1;
                             cx.notify();
