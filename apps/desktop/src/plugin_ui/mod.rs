@@ -69,14 +69,41 @@ pub struct FlowViewInputs {
     media: Option<choices::MediaList>,
 }
 
-/// 回车只能提交当前输入框参与的主操作。次要操作需要用户明确点击。
-fn enter_action<'a>(actions: &'a [UiAction], key: &str) -> Option<&'a str> {
-    let primary = actions.first()?;
-    primary
-        .send
+/// 输入框参与即时筛选时，回车优先筛选。普通表单仍只允许提交首个操作。
+fn enter_action<'a>(view: &'a UiView, key: &str) -> Option<&'a str> {
+    let uses_input = |action: &UiAction| action.send.iter().any(|input| input == key);
+    view.actions
         .iter()
-        .any(|input| input == key)
-        .then_some(primary.id.as_str())
+        .find(|action| uses_input(action) && view.is_change_action(&action.id))
+        .or_else(|| view.actions.first().filter(|action| uses_input(action)))
+        .map(|action| action.id.as_str())
+}
+
+/// 即时筛选值仅用于本次请求。在新视图到达前，选中项和列表始终来自同一版视图。
+fn take_choice(
+    view: &UiView,
+    values: &mut BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<serde_json::Value> {
+    let current = values.get_mut(key)?;
+    for block in &view.blocks {
+        let UiBlock::Form { fields } = block else {
+            continue;
+        };
+        for field in fields {
+            if let UiField::Enum {
+                key: name,
+                value,
+                on_change: Some(_),
+                ..
+            } = field
+                && name == key
+            {
+                return Some(std::mem::replace(current, value.clone().into()));
+            }
+        }
+    }
+    Some(current.clone())
 }
 
 impl FlowViewInputs {
@@ -221,7 +248,7 @@ impl FlowViewInputs {
         }
 
         for (key, (input, _)) in &text_inputs {
-            let Some(action) = enter_action(&view.actions, key) else {
+            let Some(action) = enter_action(view, key) else {
                 continue;
             };
             let action = FlowAction::new(&snap.flow_id, view.rev, action);
@@ -383,8 +410,8 @@ impl FlowViewInputs {
                     input.update(cx, |st, cx| st.set_value("", window, cx));
                 }
                 out.insert(key.clone(), serde_json::Value::String(raw));
-            } else if let Some(val) = self.values.get(key) {
-                out.insert(key.clone(), val.clone());
+            } else if let Some(val) = take_choice(view, &mut self.values, key) {
+                out.insert(key.clone(), val);
             }
         }
         out
@@ -1238,7 +1265,7 @@ fn render_view_actions<V: 'static>(
     on_submit: SubmitActionFn<V>,
     cx: &Context<V>,
 ) -> Vec<AnyElement> {
-    // 仅在存在唯一的多选提交操作时强调该按钮。输入框回车仍只提交首个操作。
+    // 仅在存在唯一的多选提交操作时强调该按钮。按钮顺序不影响回车绑定。
     let mut ordered: Vec<_> = view
         .actions
         .iter()
@@ -1331,27 +1358,83 @@ pub const QR_TICK_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use solen_app::plugin::{Op, UI_PROTOCOL_V2};
 
     #[test]
     fn enter_only_submits_the_primary_action_for_its_own_fields() {
-        let mut actions = [
-            UiAction {
-                id: "import".into(),
-                label: "导入".into(),
-                label_i18n: Translations::default(),
-                send: vec!["selection".into()],
-            },
-            UiAction {
-                id: "search".into(),
-                label: "搜索".into(),
-                label_i18n: Translations::default(),
-                send: vec!["category".into(), "keyword".into()],
-            },
-        ];
-        assert_eq!(enter_action(&actions, "keyword"), None);
-        actions.swap(0, 1);
-        assert_eq!(enter_action(&actions, "keyword"), Some("search"));
-        actions[0].send.clear();
-        assert_eq!(enter_action(&actions, "keyword"), None);
+        let mut view: UiView = serde_json::from_value(json!({
+            "rev":1, "title":"搜索", "blocks":[
+                {"type":"form","fields":[
+                    {"type":"text","key":"keyword","label":"关键词","value":""},
+                    {"type":"bool","key":"selection","label":"仅选中项","value":true}
+                ]}
+            ],
+            "actions":[
+                {"id":"import","label":"导入","send":["selection"]},
+                {"id":"search","label":"搜索","send":["keyword"]}
+            ]
+        }))
+        .unwrap();
+        view.validate(Op::Browse, 0).unwrap();
+        assert_eq!(enter_action(&view, "keyword"), None);
+        view.actions.swap(0, 1);
+        assert_eq!(enter_action(&view, "keyword"), Some("search"));
+        view.actions[0].send.clear();
+        assert_eq!(enter_action(&view, "keyword"), None);
+    }
+
+    #[test]
+    fn failed_filter_keeps_displayed_kind_and_enter_retries_filter_before_import() {
+        let mut view: UiView = serde_json::from_value(json!({
+            "rev":1, "title":"媒体",
+            "blocks":[
+                {"type":"form","fields":[
+                    {"type":"text","key":"q","label":"关键词","value":"","required":true},
+                    {"type":"enum","key":"kind","label":"类型","value":"all","on_change":"filter",
+                     "options":[{"value":"all","label":"全部"},{"value":"video","label":"视频"}]}
+                ]},
+                {"type":"multi_list","key":"files","label":"文件",
+                 "items":[{"id":"a","title":"文件 A"}],"value":["a"]}
+            ],
+            "actions":[
+                {"id":"import","label":"导入","send":["files"]},
+                {"id":"filter","label":"筛选","send":["q","kind"]}
+            ]
+        }))
+        .unwrap();
+        view.validate_for_ui(Op::Browse, 0, UI_PROTOCOL_V2).unwrap();
+        let mut values = BTreeMap::from([
+            ("kind".into(), json!("video")),
+            ("files".into(), json!(["a"])),
+        ]);
+        let mut request = BTreeMap::from([
+            (
+                "kind".into(),
+                take_choice(&view, &mut values, "kind").unwrap(),
+            ),
+            ("q".into(), json!("")),
+        ]);
+        assert_eq!(request["kind"], "video");
+        assert_eq!(
+            view.prepare_submission("filter", &request)
+                .unwrap_err()
+                .field_key
+                .as_deref(),
+            Some("q")
+        );
+        assert_eq!(values["kind"], "all");
+        assert_eq!(values["files"], json!(["a"]));
+        assert_eq!(enter_action(&view, "q"), Some("filter"));
+        view.actions[0].send.push("q".into());
+        let action = enter_action(&view, "q").unwrap();
+        assert_eq!(action, "filter");
+        request.insert("q".into(), json!("山谷"));
+        request.insert(
+            "kind".into(),
+            take_choice(&view, &mut values, "kind").unwrap(),
+        );
+        let retry = view.prepare_submission(action, &request).unwrap();
+        assert_eq!(retry["kind"], "all");
     }
 }
