@@ -226,6 +226,17 @@ fn the_packaged_app_downloads_and_keeps_tasks_across_restarts() {
 
         println!("文件：暂停再继续");
         let id = paste(&mut client, FILE).await;
+        assert_eq!(offer(&mut client, id).await["kind"], "confirm");
+        let folder = home.0.join("Archives");
+        client
+            .call(
+                "tasks.choose",
+                json!({
+                    "id": id, "answer": { "kind": "file", "name": "Blender", "folder": folder }
+                }),
+            )
+            .await
+            .unwrap();
         downloading(&mut client, id).await;
         act(&mut client, id, "pause").await;
         ended(&mut client, id, "paused").await;
@@ -233,7 +244,13 @@ fn the_packaged_app_downloads_and_keeps_tasks_across_restarts() {
         ended(&mut client, id, "done").await;
         output(&mut client, id).await;
 
+        assert!(folder.join("Blender.zip").is_file());
+
         println!("有任务在运行时退出，再打开");
+        client
+            .call("settings.set", json!({"confirmBeforeStart": false}))
+            .await
+            .unwrap();
         let id = paste(&mut client, LARGE).await;
         downloading(&mut client, id).await;
         let asked = client.call("app.quit", json!({})).await.unwrap();

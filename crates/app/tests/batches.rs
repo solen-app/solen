@@ -49,6 +49,11 @@ fn open_service(dir: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
     (service, events)
 }
 
+/// 取走服务，使 SQLite 连接在读取库文件、重开服务或删除临时目录之前释放。
+fn close_service(service: Service) {
+    service.close().unwrap();
+}
+
 fn fixture_ts_segment() -> Vec<u8> {
     std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
@@ -316,8 +321,8 @@ fn hundred_item_mixed_batch_completes_ninety_seven_while_three_wait_or_fail() {
         "第 97 条完成任务须套用 097 前缀"
     );
 
-    service.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    close_service(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -577,11 +582,7 @@ fn deduplication_keeps_distinct_resources_with_reused_etags_and_respects_track_o
     assert!(!hls_item.checked);
 
     // 无效行保留为 Unusable 且不可勾选
-    let invalid_item = probed
-        .items
-        .iter()
-        .find(|i| i.raw_text == "not-a-valid-url")
-        .unwrap();
+    let invalid_item = probed.items.iter().find(|i| i.raw_text == "#9").unwrap();
     assert!(matches!(
         invalid_item.probe_state,
         BatchProbeState::Unusable { .. }
@@ -642,8 +643,8 @@ fn deduplication_keeps_distinct_resources_with_reused_etags_and_respects_track_o
     assert_eq!(out_path.file_name().unwrap(), "提取音频演讲.m4a");
     assert!(out_path.is_file());
 
-    service.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    close_service(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -777,13 +778,11 @@ fn preview_retries_busy_commit_without_repeating_the_http_probe() {
     assert_eq!(changed.items[0].duplicate, BatchDuplicate::None);
     assert_eq!(changed.items[0].probe_state, blocked.items[0].probe_state);
     assert_eq!(changed, service.batch(failed.id).unwrap());
-    service.close().unwrap();
-    drop(service);
+    close_service(service);
     let (service, mut events) = open_service(&dir);
     let recovered = wait_change(&mut events, failed.id);
     assert_eq!(recovered.items[0].probe_state, BatchProbeState::Ready);
-    service.close().unwrap();
-    drop(service);
+    close_service(service);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -817,7 +816,7 @@ async fn retry_server_handler(
             )
                 .into_response()
         }
-        "/flaky.bin" => {
+        "/flaky.bin" | "/other-flaky.bin" => {
             if !st.flaky_healthy.load(Ordering::SeqCst) {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -836,7 +835,7 @@ async fn retry_server_handler(
             )
                 .into_response()
         }
-        "/protected.bin" => {
+        "/protected.bin" | "/other-protected.bin" | "/hidden.bin" => {
             let authed = headers
                 .get("x-token")
                 .and_then(|v| v.to_str().ok())
@@ -867,6 +866,335 @@ async fn retry_server_handler(
             .into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+#[test]
+fn preview_keeps_rejected_line_positions_private_and_accepts_safe_corrections() {
+    let dir = scratch("rejected");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let (service, _events) = open_service(&dir);
+    let cmd = "curl 'https://example.invalid/a' \\\n  -H 'Cookie: demo=sample-secret'";
+    let input = dir.join("links.txt");
+    std::fs::write(&input, cmd).unwrap();
+    let SubmitOutcome::Batch(imported) = rt
+        .block_on(service.preview_paths(vec![input], None, downloads.clone(), true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("含 cURL 续行的文件应标出错误位置")
+    };
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let text = format!(
+        "{hash}\n\n{cmd}\nCURL.EXE ^\"https://example.invalid/b^\" ^\r\n -u demo:sample-secret\nX-Token: sample-secret"
+    );
+    let SubmitOutcome::Batch(pasted) = rt
+        .block_on(service.preview_text(&text, None, &downloads, true, 2))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("混合多行应预览")
+    };
+    for (batch, first, expected) in [
+        (imported, 0, vec!["#1", "#2"]),
+        (pasted, 1, vec!["#3", "#4", "#5", "#6", "#7"]),
+    ] {
+        let snapshot = service.batch(batch.id).unwrap();
+        assert_eq!(*batch, snapshot);
+        assert!(!format!("{snapshot:?}").contains("sample-secret"));
+        assert_eq!(
+            snapshot.items[first..]
+                .iter()
+                .map(|i| i.display_title())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            snapshot.items[first..]
+                .iter()
+                .all(|i| i.can_correct_link(&snapshot.source) && !i.can_check())
+        );
+        let target = snapshot.items[first].id;
+        assert!(
+            service
+                .correct_batch_link(snapshot.id, target, &text)
+                .is_err()
+        );
+        assert_eq!(service.batch(snapshot.id).unwrap(), snapshot);
+        let edited = service
+            .correct_batch_link(snapshot.id, target, hash)
+            .unwrap();
+        assert_eq!(edited.items.len(), expected.len());
+        assert_eq!(edited.items[0].merged_lines.len(), first + 1);
+        assert!(edited.items[0].checked);
+        assert_eq!(
+            edited.items[0].raw_text,
+            format!("magnet:?xt=urn:btih:{hash}")
+        );
+        assert_eq!(service.batch(snapshot.id).unwrap(), edited);
+        assert!(
+            service
+                .correct_batch_link(snapshot.id, target, hash)
+                .is_err()
+        );
+        assert!(service.tasks().unwrap().is_empty());
+    }
+    close_service(service);
+    let db = std::fs::read(dir.join("tasks.sqlite")).unwrap();
+    assert!(
+        !db.windows(b"sample-secret".len())
+            .any(|chunk| chunk == b"sample-secret")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
+    let dir = scratch("manual");
+    let downloads = dir.join("downloads");
+    let rt = Runtime::new().unwrap();
+    let url = rt.block_on(async {
+        let app = axum::Router::new().route(
+            "/data.bin",
+            axum::routing::get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    vec![1u8; 1024],
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/data.bin")
+    });
+    let (service, _events) = open_service(&dir);
+    let text = format!("invalid line\n{url}\n\ncurl '{url}' -b private-data");
+    let input = dir.join("links.txt");
+    std::fs::write(&input, &text).unwrap();
+    let SubmitOutcome::Batch(imported) = rt
+        .block_on(service.preview_paths(vec![input], None, downloads.clone(), true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("文件导入应保留无效项并预览");
+    };
+    assert_eq!(imported.original_count, 3);
+    let target = imported.items[0].id;
+    let corrected_url = format!("{url}?corrected");
+    service
+        .correct_batch_link(imported.id, target, &corrected_url)
+        .unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let edited = service.batch(imported.id).unwrap();
+            let fixed = &edited.items[0];
+            assert_eq!(fixed.id, target);
+            assert_eq!(fixed.raw_text, corrected_url);
+            assert_eq!(fixed.url.as_ref().unwrap().as_str(), corrected_url);
+            if fixed.probe_state == BatchProbeState::Ready {
+                assert!(fixed.checked);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    service.discard_preview(imported.id).unwrap();
+    let invalid = "magnet:?xt=urn:btih:123&dn=private-data";
+    let SubmitOutcome::Batch(magnets) = rt
+        .block_on(service.preview_text(&format!("{invalid}\n{url}"), None, &downloads, true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("无效磁力链接与普通链接混排应预览")
+    };
+    let item = &magnets.items[0];
+    assert_eq!(item.raw_text, "#1");
+    assert!(item.can_correct_link(&magnets.source));
+    assert!(
+        service
+            .correct_batch_link(magnets.id, item.id, invalid)
+            .is_err()
+    );
+    let v2 =
+        "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let corrected = service.correct_batch_link(magnets.id, item.id, v2).unwrap();
+    assert_eq!(corrected.items[0].probe_state, BatchProbeState::Ready);
+    assert_eq!(corrected.items[0].raw_text, v2);
+    service.discard_preview(magnets.id).unwrap();
+    let mixed = format!("curl https://example.invalid/$VAR\n{url}");
+    let SubmitOutcome::Batch(recovered) = rt
+        .block_on(service.preview_text(&mixed, None, &downloads, true, 1))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("首行命令错误不应阻止后续链接预览")
+    };
+    assert_eq!(recovered.items[0].raw_text, "#1");
+    assert!(!recovered.items[0].can_check());
+    assert_eq!(recovered.items[1].raw_text, url);
+    service.discard_preview(recovered.id).unwrap();
+    let SubmitOutcome::Batch(preview) = rt
+        .block_on(service.preview_text(&text, Some("links".into()), &downloads, true, 2))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("含无效输入的多行粘贴应先预览");
+    };
+    assert!(service.tasks().unwrap().is_empty());
+    let persisted = service.batch(preview.id).unwrap();
+    assert_eq!(persisted.items.len(), 3);
+    assert!(!format!("{persisted:?}").contains("private-data"));
+    assert_eq!(
+        persisted
+            .items
+            .iter()
+            .filter(|i| i.can_check() && i.checked)
+            .count(),
+        1
+    );
+    rt.block_on(service.start_batch(preview.id, 3))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        service.discard_preview(preview.id),
+        Err(solen_app::Error::Batch(
+            solen_app::BatchError::AlreadyStarted(_)
+        ))
+    ));
+    assert_eq!(service.tasks().unwrap().len(), 1);
+    rt.block_on(service.discard_batch(preview.id))
+        .unwrap()
+        .unwrap();
+    let SubmitOutcome::Single(lines) = rt
+        .block_on(service.submit_text(&text, None, BatchSource::Paste, &downloads, true, 4))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("控制协议按有效项数量分流");
+    };
+    assert_eq!(lines.iter().filter(|r| r.is_ok()).count(), 1);
+    let command = format!("curl '{url}?second' \\\n  -H 'Accept: */*'");
+    let SubmitOutcome::Single(parsed) = rt
+        .block_on(service.preview_text(&command, Some("links".into()), &downloads, true, 5))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("多行 cURL 应当作为一项处理");
+    };
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].is_ok());
+    close_service(service);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn filtered_failures_only_act_on_the_selected_tasks_still_in_their_group() {
+    let dir = scratch("filtered");
+    let rt = Runtime::new().unwrap();
+    let state = RetryServerState {
+        ok_downloads: Arc::new(AtomicUsize::new(0)),
+        flaky_healthy: Arc::new(AtomicBool::new(false)),
+        auth_fixed: Arc::new(Mutex::new(false)),
+    };
+    let base = rt.block_on(async {
+        let app = axum::Router::new()
+            .fallback(retry_server_handler)
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    let (service, _events) = open_service(&dir);
+    let text = format!(
+        "{base}/flaky.bin\n{base}/other-flaky.bin\n{base}/protected.bin\n{base}/other-protected.bin\n{base}/hidden.bin"
+    );
+    let SubmitOutcome::Batch(preview) = rt
+        .block_on(service.preview_text(
+            &text,
+            Some("test".to_owned()),
+            &dir.join("downloads"),
+            true,
+            1,
+        ))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("应进入预览");
+    };
+    let id = preview.id;
+    let active = rt.block_on(service.start_batch(id, 2)).unwrap().unwrap();
+    let task = |i: usize| active.items[i].task_id.unwrap();
+    let wait_for_failures = |expected: usize| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let tasks = service.tasks().unwrap();
+                    let failed = tasks
+                        .iter()
+                        .filter(|t| matches!(t.status, Status::Failed(_)))
+                        .count();
+                    let done = tasks.iter().filter(|t| t.status == Status::Done).count();
+                    if failed == expected && done == 5 - expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap()
+        })
+    };
+    wait_for_failures(5);
+    state.flaky_healthy.store(true, Ordering::SeqCst);
+    assert_eq!(service.retry_selected_failures(id, None, &[]).unwrap(), 0);
+    assert_eq!(
+        service
+            .retry_selected_failures(id, None, &[task(0), task(0)])
+            .unwrap(),
+        1
+    );
+    let forbidden = FailureKind::Status(403);
+    let curl = format!("curl '{base}/protected.bin' -H 'X-Token: open-sesame'");
+    assert_eq!(
+        service
+            .apply_curl_to_selected_failures(id, forbidden, &[task(2)], &curl)
+            .unwrap(),
+        1
+    );
+    wait_for_failures(3);
+    let completed = service.task(task(2)).unwrap();
+    let output = PathBuf::from(completed.spec.outputs()[0]);
+    assert!(output.is_file());
+    assert!(service.task(task(3)).unwrap().spec.headers.is_empty());
+    let discard = |ids| {
+        rt.block_on(service.discard_selected_failures(id, forbidden, ids))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(discard(vec![task(1), task(2)]), 0);
+    assert_eq!(discard(vec![task(3)]), 1);
+    assert!(service.task(task(1)).is_ok());
+    assert_eq!(service.task(task(2)).unwrap().status, Status::Done);
+    assert!(output.is_file());
+    assert!(matches!(
+        service.task(task(3)),
+        Err(solen_app::Error::NotFound(_))
+    ));
+    assert!(
+        matches!(service.task(task(4)).unwrap().status,Status::Failed(f) if f.kind == forbidden)
+    );
+    assert_eq!(
+        rt.block_on(service.discard_batch_failed_group(id, forbidden))
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    close_service(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -918,7 +1246,7 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
         };
         // 在预览态关闭服务，验证重启后 Previewing 批次完整恢复
         let id = b.id;
-        service.close().unwrap();
+        close_service(service);
         id
     };
 
@@ -981,7 +1309,7 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
         assert!(hits >= 1);
 
         // 在已开始且部分失败态关闭服务，验证第二次重开恢复 Active 批次与子任务归属
-        service.close().unwrap();
+        close_service(service);
         (out, hits)
     };
 
@@ -1054,10 +1382,10 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
         assert!(service.batches().unwrap().is_empty());
         assert!(service.tasks().unwrap().is_empty());
 
-        service.close().unwrap();
+        close_service(service);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1525,8 +1853,8 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
             .block_on(service.discard_batch(page_batch.id))
             .unwrap()
             .unwrap();
-        service.close().unwrap();
+        close_service(service);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }

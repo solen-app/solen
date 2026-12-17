@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
-use solen_app::{Seeding, TorrentPhase};
+use gpui_kit::{Div, Entity, ParentElement as _, Styled as _, div, px};
+use solen_app::{RecordingMark, Seeding, Status, TorrentPhase};
 use solen_scene::Mode;
 
 use super::{Around, Big, Note, Readout, Scene, stats, steps, stopped};
-use crate::tasks::{Disk, Row, finished_text, main_output};
-use crate::widgets::{Stat, Step};
+use crate::tasks::{Disk, Row, Tasks, finished_text, main_output};
+use crate::widgets::{self, Button, Kind, Size, Stat, Step};
 use crate::{clock, format, theme};
 
 pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
@@ -19,7 +20,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 Stat::new(tr!("时长", "時長", "Duration"), format::clock(duration))
             }),
         );
-        cells.push(stats::bytes(tr!("大小", "大小", "Size"), result.bytes));
+        let size_label = if result.segment_bytes {
+            tr!("分片合计", "片段合計", "Segments")
+        } else {
+            tr!("大小", "大小", "Size")
+        };
+        cells.push(stats::bytes(size_label, result.bytes));
         cells.extend(result.resolution.map(|(width, height)| {
             Stat::new(
                 tr!("画面", "畫面", "Resolution"),
@@ -27,7 +33,11 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             )
         }));
     }
-    let output = main_output(&row.task.spec).map(Path::to_path_buf);
+    let output = row
+        .present
+        .as_ref()
+        .and_then(|p| p.shown.clone())
+        .or_else(|| main_output(&row.task.spec).map(Path::to_path_buf));
     cells.extend(output.map(|output| {
         Stat::text(
             tr!("保存为", "儲存為", "Saved as"),
@@ -59,12 +69,19 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             "Files removed from cloud storage and skipped · {skipped}"
         )));
     }
-    if row.present.as_ref().is_some_and(|at| at.shown.is_none()) {
-        notes.push(Note::warn(tr!(
-            "文件已不在原处",
-            "檔案已不在原處",
-            "File no longer at this location"
-        )));
+    match &row.present {
+        Some(at) => {
+            if let Some(issue) = &at.issue {
+                notes.push(if at.shown.is_none() {
+                    Note::warn(issue.clone())
+                } else {
+                    Note::plain(issue.clone())
+                });
+            }
+        }
+        None => notes.push(Note::plain(
+            tr!("正在核对文件…", "正在核對檔案…", "Checking file…").to_owned(),
+        )),
     }
     let big = match result {
         Some(result) => result
@@ -99,6 +116,125 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             steps::finished(row, &after),
         )
     }
+}
+
+/// 一页只创建少量行，长时间断续的录制也能逐页核对。
+pub fn recording_review(row: &Row, tasks: &Entity<Tasks>) -> Option<Div> {
+    const PER_PAGE: usize = 6;
+    let marks = row.task.recording.marks();
+    if row.task.status != Status::Done || marks.is_empty() || row.discarding {
+        return None;
+    }
+    let id = row.task.id;
+    let button = |key: &'static str, label: &'static str, page| {
+        let tasks = tasks.clone();
+        Button::new(key, label, Kind::Text)
+            .size(Size::Small)
+            .on_click(move |_, _, cx| {
+                tasks.update(cx, |tasks, cx| tasks.show_recording_page(id, page, cx));
+            })
+    };
+    let toggle = match row.recording_page {
+        Some(_) => button("recording-toggle", tr!("收起", "收合", "Collapse"), None),
+        None => button(
+            "recording-toggle",
+            tr!("查看时间点", "查看時間點", "Show times"),
+            Some(0),
+        ),
+    };
+    let count = marks.len();
+    let missing = marks
+        .iter()
+        .fold(0usize, |sum, mark| sum.saturating_add(mark.missing));
+    let summary = if missing > 0 {
+        tr_format!(
+            "录制记录 · {count} 处 · 检测到缺片 {missing} 次",
+            "錄製記錄 · {count} 處 · 偵測到缺片 {missing} 次",
+            "Recording · {missing} missing segments detected"
+        )
+    } else {
+        tr_format!(
+            "录制记录 · 重连 {count} 次",
+            "錄製記錄 · 重新連線 {count} 次",
+            "Recording · Reconnects {count}"
+        )
+    };
+    let mut review = div().flex().flex_col().gap(px(6.)).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(widgets::note(summary, missing > 0))
+            .child(toggle),
+    );
+    if let Some(page) = row.recording_page {
+        let pages = count.div_ceil(PER_PAGE);
+        let start = page * PER_PAGE;
+        let hint = tr!(
+            "时间为检测时的已录时长。续录可能补回缺片，请在附近复查成片。",
+            "時間為偵測時的已錄時長。續錄可能補回缺片，請在附近複查成片。",
+            "Check the footage near each recorded time. Resuming may have restored missing segments."
+        );
+        review = review
+            .child(widgets::note(hint, false))
+            .children(marks[start..].iter().take(PER_PAGE).map(recording_line));
+        if pages > 1 {
+            review = review.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "recording-prev",
+                            tr!("上一页", "上一頁", "Previous"),
+                            page.checked_sub(1),
+                        )
+                        .disabled(page == 0),
+                    )
+                    .child(widgets::note(format!("{} / {pages}", page + 1), false))
+                    .child(
+                        button(
+                            "recording-next",
+                            tr!("下一页", "下一頁", "Next"),
+                            Some(page + 1),
+                        )
+                        .disabled(page + 1 == pages),
+                    ),
+            );
+        }
+    }
+    Some(review)
+}
+
+fn recording_line(mark: &RecordingMark) -> Div {
+    let mut line = div().flex().items_center().gap(px(12.)).child(
+        widgets::mono(div())
+            .min_w(px(74.))
+            .text_size(px(12.))
+            .text_color(theme::ink())
+            .child(format::clock(mark.at)),
+    );
+    if mark.reconnected {
+        line = line.child(widgets::note(
+            tr!("已重连", "已重新連線", "Reconnected"),
+            false,
+        ));
+    }
+    let count = mark.missing;
+    if count > 0 {
+        line = line.child(widgets::note(
+            tr_format!(
+                "检测时缺少 {count} 个分片",
+                "偵測時缺少 {count} 個片段",
+                "Missing at the time · {count}"
+            ),
+            true,
+        ));
+    }
+    line
 }
 
 /// 做种：开始时先校验已下载的文件，之后大字为分享率。
@@ -240,6 +376,7 @@ mod tests {
         done.task.result = Some(Finished {
             duration: Some(Duration::from_secs(48 * 60 + 12)),
             bytes: 1_420_000_000,
+            segment_bytes: false,
             resolution: Some((1920, 1080)),
         });
         let seen = scene(&done, &around());

@@ -25,6 +25,7 @@ mod plugins;
 mod preference;
 mod proxy_probe;
 mod public_trackers;
+mod recording;
 pub mod redact;
 mod service;
 mod settings;
@@ -53,7 +54,7 @@ pub use browser::{
 pub use category::{Category, CategoryRule, CategoryRules, parse_extensions};
 pub use checksum::{
     ChecksumAlgorithm, ChecksumMatch, ChecksumMode, Checksums, compare as compare_checksum,
-    parse_expected as parse_expected_checksum, sha256_hex,
+    compute as compute_checksum, parse_expected as parse_expected_checksum, sha256_hex,
 };
 pub use crash::{set_crash_dir, write_crash_log};
 pub use data_dir::{DataDir, clear_relaunch_retry, take_relaunch_retry, write_relaunch_retry};
@@ -81,11 +82,12 @@ pub use plugins::{
 };
 pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
+pub use recording::{RecordingLog, RecordingMark, RecordingRun};
 pub use service::{
     Answer, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events,
-    GitHub, Handle, MismatchItem, Offer, PikPakLogin, PluginConfig, Recognized, ReplaceInput,
-    ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption, SubmitOutcome,
-    UnconfirmedSource, UpdateDownload, WebProgress,
+    GitHub, Handle, MismatchItem, Offer, OutputPreview, PikPakLogin, PluginConfig, Recognized,
+    ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption,
+    SubmitOutcome, UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,

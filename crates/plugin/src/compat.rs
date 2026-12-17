@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::manifest::{ManifestError, PROTOCOL_V2, PROTOCOL_VERSION, RuntimeKind, UI_PROTOCOL_V1};
+use crate::manifest::{ManifestError, PROTOCOL_V2, PROTOCOL_VERSION, RuntimeKind, UI_VERSIONS};
 
 /// `min_solen_version` 字段、三语清单与协议 2 等能力引入的最低 Solen 版本。
 pub const MIN_CAPABILITY_SOLEN_VERSION: SolenVersion = SolenVersion::new(0, 7, 0);
@@ -120,7 +120,7 @@ impl HostCompat {
         Self {
             solen_version: SolenVersion::host_default(),
             protocols: vec![PROTOCOL_VERSION, PROTOCOL_V2],
-            ui_versions: vec![UI_PROTOCOL_V1],
+            ui_versions: UI_VERSIONS.to_vec(),
             runtimes: BTreeSet::from([RuntimeKind::Python, RuntimeKind::QuickJs]),
         }
     }

@@ -314,7 +314,7 @@ pub struct BatchItem {
     pub batch_id: BatchId,
     /// 批内从 0 起的稳定顺序（开始下载时按此顺序分配连续 `queue_pos` 与 `{序号}`）
     pub ordinal: usize,
-    /// 代表项的原始输入行
+    /// 代表项的输入。粘贴或导入时解析失败的行仅保留位置。
     pub raw_text: String,
     /// 被合并进本行的全部原始输入行（含首项自身；长度 >= 2 表示发生过批内合并，显示 `×N 已合并`）
     pub merged_lines: Vec<String>,
@@ -370,6 +370,20 @@ impl BatchItem {
         } else {
             trimmed.to_owned()
         }
+    }
+
+    /// 仅允许补填用户粘贴或从文件导入时无法解析的行，不能替换插件和浏览器提供的地址。
+    pub fn can_correct_link(&self, source: &BatchSource) -> bool {
+        matches!(
+            source,
+            BatchSource::Paste | BatchSource::TextFile { .. } | BatchSource::Torrents
+        ) && self.url.is_none()
+            && matches!(
+                self.probe_state,
+                BatchProbeState::Unusable {
+                    reason: BatchUnusable::InvalidLink { .. }
+                }
+            )
     }
 
     /// 该行此刻是否允许勾选（无法下载项及底层锁定的已存在 BT 种子不可勾选）。
@@ -712,63 +726,14 @@ fn split_known_ext(name: &str, kind: BatchMediaKind) -> (&str, Option<&str>) {
     (name, None)
 }
 
-/// 从磁力链接 `xt=urn:btih:...` 提取 40 位小写十六进制 `info_hash`（兼容 40 位 Hex 与 32 位 RFC 4648 Base32）。
+/// 使用下载时的磁力链接解析器，返回 40 位小写十六进制种子编号（优先 v1，否则为 v2 的前 20 字节）。
 pub fn magnet_info_hash(url: &Url) -> Option<String> {
     if url.scheme() != "magnet" {
         return None;
     }
-    for (key, value) in url.query_pairs() {
-        if key != "xt" {
-            continue;
-        }
-        let Some(raw) = value
-            .as_bytes()
-            .get(..9)
-            .filter(|prefix| prefix.eq_ignore_ascii_case(b"urn:btih:"))
-            .map(|_| &value[9..])
-        else {
-            continue;
-        };
-        let raw = raw.trim();
-        if raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(raw.to_ascii_lowercase());
-        }
-        if raw.len() == 32
-            && let Some(decoded) = decode_base32_btih(raw)
-        {
-            return Some(decoded);
-        }
-    }
-    None
-}
-
-fn decode_base32_btih(input: &str) -> Option<String> {
-    let mut bits: u32 = 0;
-    let mut count: u8 = 0;
-    let mut out = Vec::with_capacity(20);
-    for b in input.bytes() {
-        let val: u32 = match b {
-            b'A'..=b'Z' => u32::from(b - b'A'),
-            b'a'..=b'z' => u32::from(b - b'a'),
-            b'2'..=b'7' => u32::from(b - b'2' + 26),
-            _ => return None,
-        };
-        bits = (bits << 5) | val;
-        count += 5;
-        if count >= 8 {
-            count -= 8;
-            out.push(((bits >> count) & 0xff) as u8);
-        }
-    }
-    if out.len() != 20 {
-        return None;
-    }
-    let mut hex = String::with_capacity(40);
-    for byte in out {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Some(hex)
+    solen_torrent::magnet_id(url.as_str())
+        .ok()
+        .map(|id| id.to_string())
 }
 
 /// 将后序同哈希磁力链接中的 Tracker（`tr`）与缺失的显示名（`dn`）合并进代表项 URL，不重复追加已有 `tr`。
@@ -1650,6 +1615,7 @@ mod tests {
             result: Some(Finished {
                 duration: Some(Duration::from_secs(120)),
                 bytes: 220_700_000,
+                segment_bytes: false,
                 resolution: Some((1920, 1080)),
             }),
             write_only: false,
@@ -1666,6 +1632,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
         let existing_file = Task {
             id: TaskId(8),
@@ -1707,6 +1674,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
         let existing_bt = Task {
             id: TaskId(9),
@@ -1740,6 +1708,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
 
         // 1. 同一 (extractor, video_id) 不同短链，同一 1080p 视频格式 "137" -> 命中列表已有，默认取消勾选
@@ -1978,6 +1947,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
 
         let mut item = make_item(1, 0, hls_url.as_str());
@@ -2054,6 +2024,7 @@ mod tests {
             plugin_account: Some("acc-1".to_owned()),
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         };
 
         let mut first = make_item(1, 0, url.as_str());

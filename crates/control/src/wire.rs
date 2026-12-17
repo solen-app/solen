@@ -703,10 +703,9 @@ pub fn event(event: &Event, lang: solen_app::Language) -> Notice {
         Event::Ended {
             id,
             status,
-            result: _,
-            total: _,
             leftovers,
             unsaved,
+            ..
         } => plain(
             Some(*id),
             "task.ended",

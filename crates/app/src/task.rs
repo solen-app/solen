@@ -48,7 +48,7 @@ pub(crate) struct Draft {
     pub overwrite: bool,
     /// 是否强制按自动编号避开重名（用户在重名询问中选择另存为时为 true）
     pub auto_number: bool,
-    /// 用户在重名询问中指定的自定义文件名/主名
+    /// 用户在确认或重名询问中指定的文件名或主名
     pub custom_name: Option<String>,
     /// 网页视频任务定稿时固化绑定的插件账号 ID
     pub plugin_account: Option<String>,
@@ -603,6 +603,8 @@ pub struct Task {
     pub account_wait: Option<AccountWait>,
     /// 网页视频任务低频持久化的已下载字节数（暂停、失败、`account_required` 或关闭落盘时写入，退登时归零）
     pub web_saved_bytes: u64,
+    /// 直播在暂停、失败或完成时保存的录制记录。
+    pub recording: crate::RecordingLog,
 }
 
 /// 完成时写出的结果，供之后显示。
@@ -610,10 +612,24 @@ pub struct Task {
 pub struct Finished {
     /// MP4 里视频流的时长，没有 MP4 或没有视频流时为第 0 条轨分片的声明时长之和；都没有时与文件任务为 None
     pub duration: Option<std::time::Duration>,
-    /// 主输出文件的字节数。只保存本地 HLS 时为解密后分片与 init 段的总字节数，BT 为选中文件的总字节数
+    /// 主输出文件的字节数，BT 和云离线为所下载文件的总量。分片总量见 [`Self::segment_bytes`]。
     pub bytes: u64,
+    /// 为真时 [`Self::bytes`] 统计解密后的分片与 init 段，不能用于核对合并文件的大小。
+    pub segment_bytes: bool,
     /// MP4 里视频流的宽与高；没有时与文件任务为 None
     pub resolution: Option<(u32, u32)>,
+}
+
+impl Finished {
+    /// 只记录输出文件的总字节数。
+    pub(crate) fn files(bytes: u64) -> Self {
+        Self {
+            duration: None,
+            bytes,
+            segment_bytes: false,
+            resolution: None,
+        }
+    }
 }
 
 impl From<&hs_m3u8_core::FileInfo> for Expected {

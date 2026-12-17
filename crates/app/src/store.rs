@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 21] = [
+const MIGRATIONS: [Migration; 23] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -52,7 +52,30 @@ const MIGRATIONS: [Migration; 21] = [
     crate::batch_store::migrate_v19,
     rebuild_with_plugin_accounts,
     add_clipboard_monitor,
+    add_recording_log,
+    add_segment_bytes,
 ];
+
+/// 第 23 版：已有 HLS 结果按分片总量标记，保留原始字节数，不据此推算合并文件的大小。
+fn add_segment_bytes(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN segment_bytes INTEGER NOT NULL DEFAULT 0 CHECK (
+            segment_bytes = 0 OR (segment_bytes = 1 AND kind = 'hls' AND bytes IS NOT NULL)
+         );
+         UPDATE task SET segment_bytes = 1 WHERE kind = 'hls' AND bytes IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+/// 第 22 版：录制记录随任务保存。未录制或没有历史记录的任务为 NULL。
+fn add_recording_log(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN recording TEXT CHECK (
+            recording IS NULL OR (kind = 'hls' AND live = 1 AND json_valid(recording) AND json_type(recording) = 'object')
+        );",
+    )?;
+    Ok(())
+}
 
 /// 第 21 版：设置新增剪贴板监听显式开关（默认关闭 0）。
 fn add_clipboard_monitor(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1417,6 +1440,15 @@ impl Store {
     /// 被一个进程打开：先对同目录的 `<文件名>.lock` 加排他锁，已被别的进程锁着时报 [`Error::InUse`]；锁随存储释放，
     /// 进程退出时由系统释放。
     pub fn open(path: &Path) -> Result<Store, Error> {
+        Self::open_with_confirmation(path, false)
+    }
+
+    /// 与 [`Store::open`] 相同，首次建库时默认开启开始前确认。已保存的设置保持不变。
+    pub fn open_for_desktop(path: &Path) -> Result<Store, Error> {
+        Self::open_with_confirmation(path, true)
+    }
+
+    fn open_with_confirmation(path: &Path, confirm: bool) -> Result<Store, Error> {
         let parent_dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         if let Some(dir) = parent_dir {
             std::fs::create_dir_all(dir).map_err(io(crate::IoAction::Create, dir))?;
@@ -1449,7 +1481,7 @@ impl Store {
             path: Some(path.to_path_buf()),
             _lock: Some(lock),
         };
-        store.migrate()?;
+        store.migrate(confirm)?;
         Ok(store)
     }
 
@@ -1467,7 +1499,7 @@ impl Store {
             path: None,
             _lock: None,
         };
-        store.migrate()?;
+        store.migrate(false)?;
         Ok(store)
     }
 
@@ -1475,7 +1507,7 @@ impl Store {
         Ok(self.conn.transaction()?)
     }
 
-    fn migrate(&mut self) -> Result<(), Error> {
+    fn migrate(&mut self, confirm: bool) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let version = usize::try_from(version)
@@ -1488,6 +1520,9 @@ impl Store {
         }
         for migration in &MIGRATIONS[version..] {
             migration(&tx)?;
+        }
+        if version == 0 && confirm {
+            set_confirm_before_start(&tx, true)?;
         }
         tx.pragma_update(None, "user_version", schema_version(MIGRATIONS.len()))?;
         tx.commit()?;
@@ -1504,7 +1539,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes";
+                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -2861,6 +2896,23 @@ pub fn set_total(tx: &Transaction<'_>, id: TaskId, total: usize) -> Result<(), E
     Ok(())
 }
 
+pub(crate) fn set_recording(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    recording: &crate::RecordingLog,
+) -> Result<(), Error> {
+    let data =
+        serde_json::to_string(recording).expect("录制记录只含时长、分片数、会话编号和重连标志");
+    if tx.execute(
+        "UPDATE task SET recording = ?2 WHERE id = ?1",
+        params![id.0, data],
+    )? == 0
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
+
 /// 记下完成时写出的结果；没有这个任务时报 [`Error::NotFound`]。
 pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result<(), Error> {
     let millis = result
@@ -2869,8 +2921,8 @@ pub fn set_result(tx: &Transaction<'_>, id: TaskId, result: &Finished) -> Result
     let bytes = i64::try_from(result.bytes).expect("字节数远小于 i64 的上限");
     let (width, height) = result.resolution.unzip();
     if tx.execute(
-        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5 WHERE id = ?1",
-        params![id.0, millis, bytes, width, height],
+        "UPDATE task SET duration_ms = ?2, bytes = ?3, width = ?4, height = ?5, segment_bytes = ?6 WHERE id = ?1",
+        params![id.0, millis, bytes, width, height, result.segment_bytes],
     )? == 0
     {
         return Err(Error::NotFound(id));
@@ -3629,6 +3681,8 @@ struct Row {
     plugin_account: Option<String>,
     account_wait: Option<String>,
     web_saved_bytes: i64,
+    recording: Option<String>,
+    segment_bytes: bool,
 }
 
 impl Row {
@@ -3699,6 +3753,8 @@ impl Row {
             plugin_account: row.get(62)?,
             account_wait: row.get(63)?,
             web_saved_bytes: row.get(64)?,
+            recording: row.get(65)?,
+            segment_bytes: row.get(66)?,
         })
     }
 
@@ -3895,6 +3951,7 @@ impl Row {
                     .transpose()
                     .map_err(|_| corrupt("时长"))?,
                 bytes: u64::try_from(bytes).map_err(|_| corrupt("字节数"))?,
+                segment_bytes: self.segment_bytes,
                 resolution: width.zip(height),
             }),
             _ => return Err(corrupt("写出的结果")),
@@ -3969,6 +4026,16 @@ impl Row {
         if !matches!(kind, Kind::Web(_)) && web_saved_bytes != 0 {
             return Err(corrupt("网页暂存进度"));
         }
+        let recording = if let Some(text) = self.recording {
+            let log: crate::RecordingLog =
+                serde_json::from_str(&text).map_err(|_| corrupt("录制记录"))?;
+            if !log.valid() || !matches!(&kind, Kind::Hls(hls) if hls.live) {
+                return Err(corrupt("录制记录"));
+            }
+            log
+        } else {
+            crate::RecordingLog::default()
+        };
         Ok(Task {
             id,
             spec: TaskSpec {
@@ -4001,6 +4068,7 @@ impl Row {
             plugin_account: self.plugin_account,
             account_wait,
             web_saved_bytes,
+            recording,
         })
     }
 }
@@ -5783,6 +5851,27 @@ mod tests {
     }
 
     #[test]
+    fn desktop_confirmation_is_initialized_only_once() {
+        let dir = scratch("desktop-confirm");
+        let path = dir.join("tasks.sqlite");
+        {
+            let mut store = Store::open_for_desktop(&path).unwrap();
+            let tx = store.transaction().unwrap();
+            assert!(settings(&tx).unwrap().confirm_before_start);
+            set_confirm_before_start(&tx, false).unwrap();
+            tx.commit().unwrap();
+        }
+        let library = dir.join("library.sqlite");
+        drop(Store::open(&library).unwrap());
+        for existing in [path, library] {
+            let mut store = Store::open_for_desktop(&existing).unwrap();
+            let tx = store.transaction().unwrap();
+            assert!(!settings(&tx).unwrap().confirm_before_start);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_store_from_a_newer_version_is_refused() {
         let dir = scratch("newer");
         let path = dir.join("tasks.sqlite");
@@ -7129,6 +7218,64 @@ mod tests {
         drop(tx);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v23_marks_only_existing_hls_results_as_segment_bytes_until_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.sqlite");
+        let (media, file, unfinished) = {
+            let mut raw = Connection::open(&path).unwrap();
+            raw.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = raw.transaction().unwrap();
+            for migration in &MIGRATIONS[..21] {
+                migration(&tx).unwrap();
+            }
+            let media = insert(
+                &tx,
+                &spec(OutputSpec::Mp4(m("a.mp4"))),
+                Some(&m("a.hsdl")),
+                None,
+                1,
+            )
+            .unwrap();
+            let file = insert(&tx, &file_spec(m("b.zip")), Some(&m("b.hsdl")), None, 2).unwrap();
+            let unfinished = insert(
+                &tx,
+                &spec(OutputSpec::Mp4(m("c.mp4"))),
+                Some(&m("c.hsdl")),
+                None,
+                3,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE task SET status = 'done', bytes = 4096 WHERE id IN (?1, ?2)",
+                params![media.0, file.0],
+            )
+            .unwrap();
+            tx.pragma_update(None, "user_version", 21).unwrap();
+            tx.commit().unwrap();
+            (media, file, unfinished)
+        };
+        {
+            let mut store = Store::open(&path).unwrap();
+            let tx = store.transaction().unwrap();
+            let result = get(&tx, media).unwrap().unwrap().result.unwrap();
+            assert_eq!(result.bytes, 4096);
+            assert!(result.segment_bytes);
+            assert_eq!(
+                get(&tx, file).unwrap().unwrap().result,
+                Some(Finished::files(4096))
+            );
+            assert!(get(&tx, unfinished).unwrap().unwrap().result.is_none());
+            set_result(&tx, media, &Finished::files(3520)).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let tx = store.transaction().unwrap();
+        let result = get(&tx, media).unwrap().unwrap().result.unwrap();
+        assert_eq!(result.bytes, 3520);
+        assert!(!result.segment_bytes);
     }
 
     #[test]

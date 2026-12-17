@@ -9,6 +9,8 @@ use crate::tasks::Row;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Act {
     Do(Action, Rank),
+    RecheckOutput,
+    LocateOutput,
     /// 放不下的其余操作（两个以上），点开后在按钮上方列出
     More(Vec<Action>),
     /// 把还没定下的磁力任务交给 PikPak 云离线
@@ -115,6 +117,30 @@ pub(super) fn planned(row: &Row, plugin_installable: bool) -> Vec<Act> {
     let last = actions
         .pop()
         .expect("放弃或从列表移除总在最后：只有正在放弃的任务没有操作，它的状态不在这里");
+    if row.task.status == Status::Done && row.present.as_ref().is_none_or(|p| p.shown.is_none()) {
+        let mut acts = vec![Act::Do(last, Rank::Minor)];
+        acts.extend(
+            actions
+                .into_iter()
+                .filter(|a| matches!(a, Action::OpenSourcePage | Action::StopSeeding))
+                .map(|a| Act::Do(a, Rank::Secondary)),
+        );
+        if row.present.is_some() {
+            if matches!(
+                &row.task.spec.kind,
+                solen_app::Kind::File(_) | solen_app::Kind::Web(_)
+            ) || row
+                .task
+                .spec
+                .hls()
+                .is_some_and(|hls| hls.output.options().target.file().is_some())
+            {
+                acts.push(Act::LocateOutput);
+            }
+            acts.push(Act::RecheckOutput);
+        }
+        return acts;
+    }
     if actions.is_empty() {
         return vec![Act::Do(last, Rank::Primary)];
     }
@@ -247,18 +273,25 @@ mod tests {
         );
     }
 
-    /// 输出已不在原处：不能播放与显示，只剩从列表移除。
     #[test]
-    fn a_finished_task_whose_output_is_gone_can_only_be_forgotten() {
+    fn missing_outputs_offer_recovery_instead_of_playback() {
         let mut done = row(Status::Done, false, None);
-        assert_eq!(planned(&done, false).len(), 3);
+        assert_eq!(
+            planned(&done, false),
+            [Act::Do(Action::Forget, Rank::Minor)]
+        );
         done.present = Some(Present {
             playable: false,
+            issue: None,
             shown: None,
         });
         assert_eq!(
             planned(&done, false),
-            [Act::Do(Action::Forget, Rank::Primary)]
+            [
+                Act::Do(Action::Forget, Rank::Minor),
+                Act::LocateOutput,
+                Act::RecheckOutput
+            ]
         );
     }
 

@@ -29,6 +29,7 @@ mod cloud;
 pub(crate) mod hooks;
 mod in_page;
 mod login;
+mod output;
 mod pages;
 mod plugin_accounts;
 mod plugins;
@@ -44,6 +45,7 @@ mod web_tests;
 
 pub use batches::SubmitOutcome;
 pub use cloud::{CloudPhase, CloudProgress};
+pub use output::OutputPreview;
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
     Answer, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step, StreamOption,
@@ -176,6 +178,8 @@ pub enum Event {
         status: Status,
         result: Option<Finished>,
         total: Option<usize>,
+        /// 本次录制结束后的全部记录。存储忙而无法发出 Changed 时也随结束状态交付。
+        recording: Option<crate::RecordingLog>,
         leftovers: Vec<Leftover>,
         unsaved: Option<String>,
     },
@@ -583,6 +587,8 @@ struct Ending {
     account_wait: Option<crate::AccountWait>,
     /// 网页视频任务低频持久化的已下载暂存字节数；None 时不改存储里的
     web_saved_bytes: Option<u64>,
+    /// 直播本次停下时的全部记录，包含续录前的部分。
+    recording: Option<crate::RecordingLog>,
 }
 
 impl Ending {
@@ -598,6 +604,7 @@ impl Ending {
             finished_at: None,
             account_wait: None,
             web_saved_bytes: None,
+            recording: None,
         }
     }
 
@@ -607,6 +614,7 @@ impl Ending {
         self.total = self.total.or(earlier.total);
         self.resume = self.resume.or_else(|| earlier.resume.clone());
         self.web_saved_bytes = self.web_saved_bytes.or(earlier.web_saved_bytes);
+        self.recording = self.recording.or_else(|| earlier.recording.clone());
         self
     }
 
@@ -618,6 +626,9 @@ impl Ending {
             task.finished_at = self.finished_at;
         }
         task.result.clone_from(&self.result);
+        if let Some(log) = &self.recording {
+            task.recording.clone_from(log);
+        }
         if self.total.is_some() {
             task.total = self.total;
         }
@@ -1210,7 +1221,14 @@ impl Handle {
     /// [`Error::Running`]）。
     pub fn choose(&self, id: TaskId, answer: Answer) -> Result<Task, Error> {
         let _entered = self.runtime().enter();
-        self.shared.choose(id, answer)
+        self.shared.choose(id, answer, None)
+    }
+
+    /// 同 [`Handle::choose`]，同时指定本次输出名称。仅用于文件、音视频或种子选项。
+    /// `name` 为主名，可带原扩展名。名称无效时返回 [`Error::InvalidInput`]，仍可重新选择。
+    pub fn choose_named(&self, id: TaskId, answer: Answer, name: String) -> Result<Task, Error> {
+        let _entered = self.runtime().enter();
+        self.shared.choose(id, answer, Some(&name))
     }
 
     /// 把还没定下的磁力任务 `id` 交给网盘 `provider` 云离线（整包离线，不分文件），存到建任务时给的保存目录：在取
@@ -1896,8 +1914,15 @@ impl Handle {
     /// 30 秒内做不完报 [`Error::TimedOut`]（之后再放弃从做到的地方接着做）。做完之前任务记为正在放弃，继续与移除都报
     /// [`Error::Discarding`]，再放弃一次同样报这个错误。返回的句柄在任何执行器上都可等待。
     pub fn discard(&self, id: TaskId) -> JoinHandle<Result<Vec<Leftover>, Error>> {
+        self.discard_in(id, &mut lock(&self.shared.store))
+    }
+
+    fn discard_in(
+        &self,
+        id: TaskId,
+        _store: &mut store::Store,
+    ) -> JoinHandle<Result<Vec<Leftover>, Error>> {
         let stopped = {
-            let _store = lock(&self.shared.store);
             if !lock(&self.shared.discarding).insert(id) {
                 return self
                     .runtime()
@@ -3336,15 +3361,7 @@ impl Shared {
         for (name, value) in &draft.headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
-        if !draft.folder.is_absolute() {
-            return Err(Error::RelativeFolder(draft.folder));
-        }
-        // 规整成与核心算任务目录时相同的写法（去掉 `.` 与重复的分隔符），取名查的与插入时比较的才是同一个路径
-        let folder = std::path::absolute(&draft.folder).map_err(|cause| Error::Io {
-            action: crate::IoAction::Normalize,
-            path: draft.folder.clone(),
-            cause,
-        })?;
+        let folder = output::normalized_folder(&draft)?;
         let info = match &draft.kind {
             DraftKind::Torrent { resume, wanted } => {
                 // 解析整个续传数据（大种子有几 MB），在阻塞线程上做
@@ -3357,27 +3374,7 @@ impl Shared {
                 Some(info)
             }
             DraftKind::Hls { .. } | DraftKind::File { .. } => None,
-            DraftKind::Web(web) => {
-                // 扩展名拼进输出与任务目录里各路的文件名
-                let exts = [Some(web.ext.as_str())]
-                    .into_iter()
-                    .chain(
-                        [&web.video, &web.audio]
-                            .into_iter()
-                            .flatten()
-                            .map(|key| key.ext.as_deref()),
-                    )
-                    .flatten();
-                for ext in exts {
-                    if ext.is_empty()
-                        || ext.len() > 16
-                        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                    {
-                        return Err(Error::InvalidInput(format!(
-                            "扩展名只能是字母与数字：{ext:?}"
-                        )));
-                    }
-                }
+            DraftKind::Web(_) => {
                 web_task::check_headers(&draft.headers)?;
                 None
             }
@@ -3397,74 +3394,7 @@ impl Shared {
                 .map(|_| EstablishOutcome::Settled);
             }
         };
-        let base = if let Some(custom) = &draft.custom_name {
-            match &draft.kind {
-                DraftKind::Hls { audio_only, .. } => {
-                    let ext = if *audio_only { ".m4a" } else { ".mp4" };
-                    let stem = strip_ascii_suffix_ignore_case(custom, ext);
-                    let stem = strip_ascii_suffix_ignore_case(stem, ".mp4");
-                    let cleaned = naming::clean_title(stem);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    cleaned
-                }
-                DraftKind::File { .. } => {
-                    let cleaned = naming::clean_file_name(custom);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    cleaned
-                }
-                DraftKind::Web(web) => {
-                    let suffix = format!(".{}", web.ext);
-                    let stem = strip_ascii_suffix_ignore_case(custom, &suffix);
-                    let cleaned = naming::clean_title(stem);
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    format!("{cleaned}.{}", web.ext)
-                }
-                DraftKind::Torrent { .. } => {
-                    let single = info.as_ref().is_some_and(TorrentInfo::single_file);
-                    let cleaned = if single {
-                        naming::clean_file_name(custom)
-                    } else {
-                        naming::clean_title(custom)
-                    };
-                    if cleaned.is_empty() {
-                        return Err(Error::InvalidInput("文件名不能为空".to_owned()));
-                    }
-                    cleaned
-                }
-                DraftKind::Cloud { .. } => unreachable!("云离线已在上方返回"),
-            }
-        } else {
-            match (&draft.kind, &info) {
-                (DraftKind::Hls { title, .. }, _) => {
-                    naming::task_title(&draft.url, title.as_deref())
-                }
-                (DraftKind::File { name, .. }, _) => naming::file_name(&draft.url, name.as_deref()),
-                (DraftKind::Torrent { .. }, Some(info)) => info.name.clone(),
-                (DraftKind::Torrent { .. }, None) => unreachable!("BT 的草稿上面已读出种子信息"),
-                (DraftKind::Cloud { .. }, _) => unreachable!("云离线的草稿上面已交给 create_cloud"),
-                (DraftKind::Web(web), _) => {
-                    format!(
-                        "{}.{}",
-                        naming::task_title(&draft.url, Some(&web.title)),
-                        web.ext
-                    )
-                }
-            }
-        };
-        let base = if draft.custom_name.is_none()
-            && let Some(rule) = batch_rule
-            && (rule.custom_name.is_some() || !rule.naming_template.trim().is_empty())
-        {
-            format_batch_base(&base, &draft, info.as_ref(), rule)
-        } else {
-            base
-        };
+        let base = output::draft_base(&draft, info.as_ref(), batch_rule)?;
         let preference = match &draft.kind {
             DraftKind::Hls { preference, .. } => Some(StoredPreference::try_from(preference)?),
             DraftKind::File { .. }
@@ -3503,11 +3433,7 @@ impl Shared {
                         return Err(Error::InvalidInput("仅音频任务不能输出本地 HLS".to_owned()));
                     }
                     let ext = if audio_only { "m4a" } else { "mp4" };
-                    let orig_names = vec![
-                        format!("{base}.{ext}"),
-                        base.clone(),
-                        format!("{base}.hsdl"),
-                    ];
+                    let orig_names = naming::hls_names(&base);
                     if draft.overwrite {
                         let folder_c = folder.clone();
                         let names_c = orig_names.clone();
@@ -3549,19 +3475,16 @@ impl Shared {
                             }
                             crate::OutputKind::Hls => base.clone(),
                         };
+                        let mut targets = vec![orig_display.clone()];
+                        if output_kind == OutputKind::Both {
+                            targets.push(base.clone());
+                        }
                         let folder_c = folder.clone();
                         let base_c = base.clone();
-                        let names_c = orig_names.clone();
                         let taken_c = taken.clone();
                         let active_c = taken_active.clone();
-                        let (occupied, (title, output_spec), can_overwrite) =
+                        let ((title, output_spec), can_overwrite) =
                             named(&draft.folder, move || {
-                                let occ = naming::any_occupied(&folder_c, &names_c, &taken_c)?;
-                                let can_ow = names_c.iter().all(|n| {
-                                    !active_c.contains(&naming::path_key(
-                                        &folder_c.join(n).to_string_lossy(),
-                                    ))
-                                });
                                 let res = naming::output_for(
                                     &folder_c,
                                     &base_c,
@@ -3569,10 +3492,19 @@ impl Shared {
                                     audio_only,
                                     &taken_c,
                                 )?;
-                                Ok((occ, res, can_ow))
+                                // 仅关联名称被占用时也要询问，但没有可被本次输出替换的目标。
+                                let can_ow = ask_duplicate
+                                    && res.0 != base_c
+                                    && orig_names.iter().all(|n| {
+                                        !active_c.contains(&naming::path_key(
+                                            &folder_c.join(n).to_string_lossy(),
+                                        ))
+                                    })
+                                    && naming::any_occupied(&folder_c, &targets, &HashSet::new())?;
+                                Ok((res, can_ow))
                             })
                             .await?;
-                        if ask_duplicate && occupied {
+                        if ask_duplicate && title != base {
                             let suggested = match output_kind {
                                 crate::OutputKind::Mp4 | crate::OutputKind::Both => {
                                     format!("{title}.{ext}")
@@ -3675,17 +3607,7 @@ impl Shared {
                     let info = info.as_ref().expect("BT 的草稿上面已读出种子信息");
                     let (single, info_hash) = (info.single_file(), info.info_hash.clone());
                     let fallback = info_hash.clone();
-                    let cleaned = if single {
-                        naming::clean_file_name(&base)
-                    } else {
-                        naming::clean_title(&base)
-                    };
-                    let cleaned = if cleaned.is_empty() {
-                        fallback.clone()
-                    } else {
-                        cleaned
-                    };
-                    let orig_names = vec![cleaned.clone()];
+                    let orig_names = vec![base.clone()];
                     let (root_name, root, renamed) = if draft.overwrite {
                         return Err(Error::InvalidInput(
                             "BT 任务不支持覆盖已有文件或目录，请另存或改名".to_owned(),
@@ -3711,12 +3633,12 @@ impl Shared {
                         if ask_duplicate && occupied {
                             return Ok(EstablishOutcome::Duplicate(DuplicateOffer {
                                 folder,
-                                name: cleaned,
+                                name: base,
                                 suggested: root_name,
                                 can_overwrite: false,
                             }));
                         }
-                        let renamed = (root_name != cleaned).then_some(cleaned);
+                        let renamed = (root_name != base).then_some(base);
                         (root_name, root, renamed)
                     };
                     let (resume, root_named, wanted) =
@@ -4604,6 +4526,7 @@ impl Shared {
             status: ending.status,
             result: ending.result,
             total: ending.total,
+            recording: ending.recording,
             leftovers,
             unsaved,
         });
@@ -4613,6 +4536,7 @@ impl Shared {
     fn track_hls(self: &Arc<Self>, task: &Task, job: Job, run: Run, occupies_slot: bool) {
         let (id, total) = (task.id, task.total);
         let live = task.spec.hls().is_some_and(|hls| hls.live);
+        let recording = crate::RecordingRun::resume(task.recording.clone());
         let control = job.control();
         let guard = self.register(id, Control::Hls(control.clone()), occupies_slot);
         let shared = self.clone();
@@ -4623,17 +4547,19 @@ impl Shared {
                 id,
                 control.clone(),
                 total,
+                recording,
                 done.clone(),
             ));
             let result = job.wait().await;
             done.cancel();
-            let forwarded = forwarding
+            let mut forwarded = forwarding
                 .await
                 .expect("转发进度的任务不会 panic，运行时关闭时本任务也一起丢弃");
             shared.speed.clear_live_rate(id);
             // 转发按节流取样，下得快时可能没见过下载阶段；按最后的进度再定一次点播的总片数。停在下载或写出阶段的，
             // 请求不开录制的必是点播，开了录制的要没见过录制阶段才是
             let last = control.progress().borrow().clone();
+            forwarded.recording.observe(&last);
             let vod = match &result {
                 Ok(output) => output.live.is_none(),
                 // 只写出已录的必是直播
@@ -4662,6 +4588,7 @@ impl Shared {
             let ending = Ending {
                 result,
                 total,
+                recording: forwarded.recording.finish(),
                 ..Ending::of(status)
             };
             shared.conclude(id, ending, leftovers, guard);
@@ -4684,11 +4611,7 @@ impl Shared {
             let result = run.work.await;
             let (status, result, leftovers) = match result {
                 Ok(output) => {
-                    let result = Finished {
-                        duration: None,
-                        bytes: output.bytes,
-                        resolution: None,
-                    };
+                    let result = Finished::files(output.bytes);
                     (Status::Done, Some(result), output.leftovers)
                 }
                 Err(hs_m3u8_core::Error::Cancelled) => (Status::Paused, None, Vec::new()),
@@ -4717,14 +4640,7 @@ impl Shared {
         self.tracker.spawn(async move {
             let ended = run.work.await;
             let (status, result) = match ended.outcome {
-                Outcome::Finished(bytes) => (
-                    Status::Done,
-                    Some(Finished {
-                        duration: None,
-                        bytes,
-                        resolution: None,
-                    }),
-                ),
+                Outcome::Finished(bytes) => (Status::Done, Some(Finished::files(bytes))),
                 Outcome::Paused => (Status::Paused, None),
                 Outcome::Failed(failure) => (Status::Failed(failure), None),
             };
@@ -5113,6 +5029,7 @@ struct Forwarded {
     total: Option<usize>,
     /// 见过录制阶段
     recorded: bool,
+    recording: crate::RecordingRun,
 }
 
 /// 转发 HLS 任务 `id` 的进度，同时记下点播的总片数，直到 `done` 取消或进度不再更新；`total` 为开始时知道的总片数。
@@ -5121,10 +5038,12 @@ async fn forward_hls(
     id: TaskId,
     control: JobControl,
     total: Option<usize>,
+    recording: crate::RecordingRun,
     done: CancellationToken,
 ) -> Forwarded {
     let mut seen = Forwarded {
         total,
+        recording,
         recorded: false,
     };
     let mut last_received = 0u64;
@@ -5132,6 +5051,7 @@ async fn forward_hls(
     throttled(control.progress(), done, |snapshot: Progress| {
         let delta = snapshot.received.saturating_sub(last_received);
         last_received = snapshot.received;
+        seen.recording.observe(&snapshot);
         if snapshot.stage == JobStage::Recording {
             seen.recorded = true;
             in_recording = true;
@@ -5261,6 +5181,7 @@ async fn finished_result(output: &Output, declared: Duration) -> Result<Finished
             .or(audio_duration)
             .or((declared > Duration::ZERO).then_some(declared)),
         bytes,
+        segment_bytes: output.merged.is_none(),
         resolution: video
             .map(|(_, resolution)| resolution)
             .filter(|&(width, height)| width > 0 && height > 0),
@@ -5279,6 +5200,9 @@ fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {
     store::set_status_with_wait(tx, id, &ending.status, ending.account_wait.as_ref())?;
     store::add_run(tx, id, ending.ran, ending.finished_at)?;
+    if let Some(recording) = &ending.recording {
+        store::set_recording(tx, id, recording)?;
+    }
     if let Some(result) = &ending.result {
         store::set_result(tx, id, result)?;
     }
@@ -5411,54 +5335,29 @@ pub(super) fn format_filename_with_rule(
     url: &Url,
     rule: &crate::BatchTaskRule,
 ) -> String {
-    let mut split: Option<(&str, &str)> = None;
-    for compound in ["tar.zst", "tar.gz", "tar.xz", "tar.bz2"] {
-        let dot = format!(".{compound}");
-        if name.len() > dot.len()
-            && name.is_char_boundary(name.len() - dot.len())
-            && name[name.len() - dot.len()..].eq_ignore_ascii_case(&dot)
-        {
-            split = Some((
-                &name[..name.len() - dot.len()],
-                &name[name.len() - compound.len()..],
-            ));
-            break;
-        }
-    }
-    if split.is_none()
-        && let Some((stem, ext)) = name.rsplit_once('.')
-        && !stem.is_empty()
-        && !ext.is_empty()
-        && ext.len() <= 10
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    let (stem, extension) = naming::split_output_name(name);
+    let Some(ext) = extension.filter(|ext| ext.len() <= 10 && ext.is_ascii()) else {
+        return rule.format_title(name, url);
+    };
+    let formatted = rule.format_title(stem, url);
+    let suffix = format!(".{ext}");
+    if formatted.len() > suffix.len()
+        && formatted.is_char_boundary(formatted.len() - suffix.len())
+        && formatted[formatted.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
     {
-        split = Some((stem, ext));
-    }
-    match split {
-        Some((stem, ext)) => {
-            let formatted = rule.format_title(stem, url);
-            let suffix = format!(".{ext}");
-            if formatted.len() > suffix.len()
-                && formatted.is_char_boundary(formatted.len() - suffix.len())
-                && formatted[formatted.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
-            {
-                formatted
-            } else {
-                format!("{formatted}.{ext}")
-            }
-        }
-        None => rule.format_title(name, url),
+        formatted
+    } else {
+        format!("{formatted}.{ext}")
     }
 }
 
-/// 忽略 ASCII 大小写地去掉字符串末尾的纯 ASCII 后缀，对含中文等多字节 UTF-8 字符安全。
+/// 去掉相同后缀，ASCII 字母忽略大小写。
 fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
-    let n = suffix.len();
-    if suffix.is_ascii()
-        && s.len() >= n
-        && s.as_bytes()[s.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+    let at = s.len().saturating_sub(suffix.len());
+    if s.get(at..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
     {
-        &s[..s.len() - n]
+        &s[..at]
     } else {
         s
     }
@@ -5483,5 +5382,6 @@ mod tests {
         assert_eq!(strip_ascii_suffix_ignore_case("视频.MP4", ".mp4"), "视频");
         assert_eq!(strip_ascii_suffix_ignore_case(".mp4", ".mp4"), "");
         assert_eq!(strip_ascii_suffix_ignore_case("a.MKV", ".mkv"), "a");
+        assert_eq!(strip_ascii_suffix_ignore_case("笔记.文本", ".文本"), "笔记");
     }
 }

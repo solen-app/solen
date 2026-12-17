@@ -479,9 +479,9 @@ fn torrent_choices_are_checked() {
     let dir = test_dir("choices");
     let (seeder, id) = seed(&dir.join("seed"), false, false);
     let rt = runtime();
-    let (service, _events) = service(&dir.join("tasks.sqlite"));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
     let folder = dir.join("downloads");
-    let (task, _) = paste(&rt, &service, &magnet(&id, &seeder), &folder);
+    let (task, info) = paste(&rt, &service, &magnet(&id, &seeder), &folder);
     let files = |wanted| Answer::Files {
         wanted,
         folder: folder.clone(),
@@ -497,6 +497,22 @@ fn torrent_choices_are_checked() {
     assert_eq!(
         service.task(task).unwrap().status,
         Status::Waiting(Ask::Files)
+    );
+
+    let answer = files(vec![index_of(&info, "a.bin")]);
+    let name = "专辑.2026";
+    let preview = service.preview_output(task, &answer, Some(name)).unwrap();
+    assert_eq!(preview.stem, name);
+    assert!(preview.suffix.is_empty());
+    assert_eq!(preview.path, folder.join(name));
+    service.choose_named(task, answer, name.to_owned()).unwrap();
+    assert_eq!(
+        rt.block_on(until(&mut events, task, |_| false)),
+        Some(Status::Done)
+    );
+    assert_eq!(
+        std::fs::read(preview.path.join("a.bin")).unwrap(),
+        content(A, 1)
     );
 
     let broken = dir.join("broken.torrent");

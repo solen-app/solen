@@ -180,17 +180,21 @@ pub enum Answer {
         #[serde(default, rename = "audioOnly")]
         audio_only: bool,
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     Web {
         choice: usize,
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     Files {
         wanted: Vec<i32>,
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     File {
         folder: Option<PathBuf>,
+        name: Option<String>,
     },
     Stream {
         index: usize,
@@ -611,6 +615,8 @@ pub struct BatchPaste {
     pub text: String,
     pub title: Option<String>,
     pub folder: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_mixed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -619,6 +625,8 @@ pub struct BatchImportPaths {
     pub paths: Vec<PathBuf>,
     pub title: Option<String>,
     pub folder: Option<PathBuf>,
+    #[serde(default)]
+    pub preview_mixed: bool,
 }
 
 #[derive(Debug, Deserialize)]

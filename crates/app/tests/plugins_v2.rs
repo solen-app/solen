@@ -760,7 +760,7 @@ if __name__ == "__main__":
     let mut wrong_vals = BTreeMap::new();
     wrong_vals.insert("who".to_owned(), serde_json::json!("acc-1"));
     wrong_vals.insert("pw".to_owned(), serde_json::json!("wrong-pw"));
-    rt.block_on(service.submit_plugin_login("td-media", &flow_id, "verify", wrong_vals))
+    rt.block_on(service.submit_plugin_login("td-media", &flow_id, 2, "verify", wrong_vals))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -777,7 +777,7 @@ if __name__ == "__main__":
     let mut right_vals = BTreeMap::new();
     right_vals.insert("who".to_owned(), serde_json::json!("acc-1"));
     right_vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
-    rt.block_on(service.submit_plugin_login("td-media", &flow_id, "verify", right_vals))
+    rt.block_on(service.submit_plugin_login("td-media", &flow_id, 3, "verify", right_vals))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -837,7 +837,7 @@ if __name__ == "__main__":
             rx2.changed().await.unwrap();
         }
     });
-    rt.block_on(service.submit_plugin_login("td-media", &flow2, "manual", BTreeMap::new()))
+    rt.block_on(service.submit_plugin_login("td-media", &flow2, 1, "manual", BTreeMap::new()))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -853,7 +853,7 @@ if __name__ == "__main__":
     let mut acc2_vals = BTreeMap::new();
     acc2_vals.insert("who".to_owned(), serde_json::json!("acc-2"));
     acc2_vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
-    rt.block_on(service.submit_plugin_login("td-media", &flow2, "verify", acc2_vals))
+    rt.block_on(service.submit_plugin_login("td-media", &flow2, 2, "verify", acc2_vals))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -936,7 +936,7 @@ if __name__ == "__main__":
                 rx.changed().await.unwrap();
             }
         });
-        rt.block_on(service.submit_plugin_login("td-media", &fid, "manual", BTreeMap::new()))
+        rt.block_on(service.submit_plugin_login("td-media", &fid, 1, "manual", BTreeMap::new()))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -952,7 +952,7 @@ if __name__ == "__main__":
         let mut vals = BTreeMap::new();
         vals.insert("who".to_owned(), serde_json::json!(who));
         vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
-        rt.block_on(service.submit_plugin_login("td-media", &fid, "verify", vals))
+        rt.block_on(service.submit_plugin_login("td-media", &fid, 2, "verify", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -1434,7 +1434,7 @@ def on_resolve(_ctx, req):
     return {{"media": {{
         "source": "GitHubRelease",
         "id": f"asset-{{name}}-{{mode}}",
-        "title": name.replace(".zip", ""),
+        "title": name,
         "formats": [{{
             "id": mode,
             "url": f"{{BASE}}/asset.zip",
@@ -1504,9 +1504,15 @@ if __name__ == "__main__":
             lrx.changed().await.unwrap();
         }
     });
-    rt.block_on(service.submit_plugin_login("github-releases", &lflow, "use_pat", BTreeMap::new()))
-        .unwrap()
-        .unwrap();
+    rt.block_on(service.submit_plugin_login(
+        "github-releases",
+        &lflow,
+        1,
+        "use_pat",
+        BTreeMap::new(),
+    ))
+    .unwrap()
+    .unwrap();
     rt.block_on(async {
         loop {
             if let PluginFlowPhase::Showing { view, .. } = &lrx.borrow().phase
@@ -1519,7 +1525,7 @@ if __name__ == "__main__":
     });
     let mut pat_vals = BTreeMap::new();
     pat_vals.insert("pat".to_owned(), serde_json::json!("ghp_secret_pat_token"));
-    rt.block_on(service.submit_plugin_login("github-releases", &lflow, "auth", pat_vals))
+    rt.block_on(service.submit_plugin_login("github-releases", &lflow, 2, "auth", pat_vals))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -1550,7 +1556,7 @@ if __name__ == "__main__":
     bvals.insert("kw".to_owned(), serde_json::json!("archive"));
     bvals.insert("plat".to_owned(), serde_json::json!("macos"));
     bvals.insert("pre".to_owned(), serde_json::json!(false));
-    rt.block_on(service.submit_plugin_browse(&bflow, "fetch", bvals))
+    rt.block_on(service.submit_plugin_browse(&bflow, 1, "fetch", bvals))
         .unwrap()
         .unwrap();
     let outcome = rt.block_on(async {
@@ -1720,21 +1726,45 @@ if __name__ == "__main__":
     assert_ne!(numbered_path, &auto_conflict);
     assert_eq!(std::fs::read(numbered_path).unwrap(), zip_bytes);
 
-    // 5. 同卷覆盖（DuplicateChoice::Overwrite）崩溃安全 .tmp 原子替换落盘
-    service.set_confirm_before_start(false).unwrap();
+    // 5. 确认时给插件的普通文件改名，重名后同卷原子替换落盘
+    service.set_confirm_before_start(true).unwrap();
     service.set_on_duplicate(DuplicatePolicy::Ask).unwrap();
     let overwrite_target = out_dir.join("overwrite-me.zip");
     std::fs::write(&overwrite_target, b"OLD_VERSION_TO_BE_ATOMICALY_REPLACED").unwrap();
     let tid_ov = rt
-        .block_on(service.paste(
-            "https://ghrel.test/private/overwrite-me.zip",
-            &out_dir,
-            2040,
-        ))
+        .block_on(service.paste("https://ghrel.test/private/package.zip", &out_dir, 2040))
         .unwrap()[0]
         .as_ref()
         .unwrap()
         .id;
+    let choice = rt.block_on(async {
+        loop {
+            if let Some(Stage::Asking(Offer::WebQuality(resolved))) = service.stage(tid_ov).unwrap()
+            {
+                let option = &resolved.choices[resolved.preferred];
+                assert_eq!(
+                    service.settings().unwrap().categories.classify_web(option),
+                    solen_app::Category::Archive
+                );
+                break resolved.preferred;
+            }
+            events.recv().await.unwrap();
+        }
+    });
+    let answer = solen_app::Answer::Web {
+        choice,
+        folder: out_dir.clone(),
+    };
+    let original = service.preview_output(tid_ov, &answer, None).unwrap();
+    assert_eq!(original.path, out_dir.join("package.zip"));
+    let named = service
+        .preview_output(tid_ov, &answer, Some("overwrite-me"))
+        .unwrap();
+    assert!(named.conflict);
+    assert_eq!(named.path, out_dir.join("overwrite-me 2.zip"));
+    service
+        .choose_named(tid_ov, answer, "overwrite-me.zip".to_owned())
+        .unwrap();
     rt.block_on(async {
         loop {
             if matches!(
@@ -2144,7 +2174,7 @@ if __name__ == "__main__":
         });
         let mut vals = BTreeMap::new();
         vals.insert(field.to_owned(), serde_json::json!(uid));
-        rt.block_on(svc.submit_plugin_login(pid, &fid, "ok", vals))
+        rt.block_on(svc.submit_plugin_login(pid, &fid, 1, "ok", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -2614,7 +2644,14 @@ def handle_login(ctx, req):
     return {{"cancelled": True}}
 
 @plugin.on("logout")
-def handle_logout(_ctx, _req):
+def handle_logout(ctx, _req):
+    import time
+    data = Path(ctx.data_dir)
+    if (data / "hold-logout").exists():
+        (data / "signing-out").touch()
+        deadline = time.monotonic() + 4
+        while not (data / "finish-logout").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
     return {{}}
 
 @plugin.on("browse")
@@ -2819,7 +2856,7 @@ if __name__ == "__main__":
         });
         let mut vals = BTreeMap::new();
         vals.insert("uid".to_owned(), serde_json::json!(uid));
-        rt.block_on(svc.submit_plugin_login("browse-hub", &lflow, "ok", vals))
+        rt.block_on(svc.submit_plugin_login("browse-hub", &lflow, 1, "ok", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -2844,7 +2881,7 @@ if __name__ == "__main__":
         });
         let mut vals = BTreeMap::new();
         vals.insert("mode".to_owned(), serde_json::json!(mode));
-        rt.block_on(svc.submit_plugin_browse(&bflow, "go", vals))
+        rt.block_on(svc.submit_plugin_browse(&bflow, 1, "go", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -3060,9 +3097,32 @@ if __name__ == "__main__":
         .join(solen_app::plugin::account_dir_key("u-alpha"));
     assert!(alpha_data_dir.is_dir());
 
-    rt.block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
+    // 插件尚未完成远端注销时，新浏览和重复退出都不能再使用这个账号。
+    std::fs::write(alpha_data_dir.join("hold-logout"), []).unwrap();
+    let logout = service.logout_plugin_account("browse-hub", "u-alpha");
+    assert!(service.plugin_account_signing_out("browse-hub", "u-alpha"));
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !alpha_data_dir.join("signing-out").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("插件未进入退出登录流程");
+    });
+    assert!(!service.plugin_account_signing_out("browse-hub", "u-beta"));
+    let blocked = service
+        .open_plugin_browse("browse-hub", "channels")
+        .unwrap_err();
+    assert!(blocked.to_string().contains("正在退出"), "{blocked}");
+    let duplicate = rt
+        .block_on(service.logout_plugin_account("browse-hub", "u-alpha"))
         .unwrap()
-        .unwrap();
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("正在退出"), "{duplicate}");
+    std::fs::write(alpha_data_dir.join("finish-logout"), []).unwrap();
+    rt.block_on(logout).unwrap().unwrap();
+    assert!(!service.plugin_account_signing_out("browse-hub", "u-alpha"));
     assert!(
         !alpha_data_dir.exists(),
         "退登后 u-alpha 本地账号目录须立即清除"
@@ -3443,19 +3503,22 @@ def handle_resolve(_ctx, _req):
 @plugin.on("login")
 def handle_login(_ctx, req):
     if req.get("event") == "open":
-        return {"account": {"id": "u-100", "name": "Alice"}}
+        return {"account": {"id": req["flow"], "name": "Alice"}}
     return {"cancelled": True}
 
 @plugin.on("browse")
 def handle_browse(ctx, req):
     ev = req.get("event")
-    if ev == "open":
+    if ev == "open" or (ev == "submit" and req["action"] == "next"):
         return {
             "view": {
-                "rev": 1,
+                "rev": 1 if ev == "open" else req["rev"] + 1,
                 "title": "Select item",
                 "blocks": [{"type": "note", "text": "Ready to submit"}],
-                "actions": [{"id": "go", "label": "Continue", "send": []}],
+                "actions": [
+                    {"id": "go", "label": "Continue", "send": []},
+                    {"id": "next", "label": "Next", "send": []},
+                ],
             }
         }
     if ev == "submit":
@@ -3489,16 +3552,21 @@ if __name__ == "__main__":
         "未登录应拦截 requires_account 入口：{err}"
     );
 
-    // 2. 登录获取 u-100
-    let mut login_rx = service.open_plugin_login("gated-browse", false).unwrap();
-    rt.block_on(async {
-        loop {
-            if matches!(login_rx.borrow().phase, PluginFlowPhase::LoginDone { .. }) {
-                break;
-            }
-            login_rx.changed().await.unwrap();
-        }
-    });
+    // 每次登录创建一个独立账号。
+    let login = || {
+        let mut rx = service.open_plugin_login("gated-browse", false).unwrap();
+        rt.block_on(async {
+            let done = tokio::time::timeout(
+                Duration::from_secs(5),
+                rx.wait_for(|snap| matches!(snap.phase, PluginFlowPhase::LoginDone { .. })),
+            )
+            .await
+            .expect("等待登录超时")
+            .unwrap();
+            done.flow_id.clone()
+        })
+    };
+    let first_id = login();
     assert_eq!(
         service.plugin_accounts("gated-browse").unwrap()[0].state,
         PluginAccountState::Active
@@ -3517,12 +3585,25 @@ if __name__ == "__main__":
         }
     });
 
+    // 连点两次下一页，只允许一个请求成功。旧视图的延迟点击同样不得继续翻页。
+    let next = || service.submit_plugin_browse(&flow_id, 1, "next", BTreeMap::new());
+    let first = next();
+    let second = next();
+    assert_ne!(
+        rt.block_on(first).unwrap().is_ok(),
+        rt.block_on(second).unwrap().is_ok()
+    );
+    assert!(rt.block_on(next()).unwrap().is_err());
+    assert!(
+        matches!(&browse_rx.borrow().phase, PluginFlowPhase::Showing {view, busy_action: None, ..} if view.rev == 2)
+    );
+
     // 清空已有事件，验证 submit 触发过期后广播 Event::Plugin
     while events.try_recv().is_ok() {}
 
     // 4. submit 返回 account_required(expired) -> 流落入 Failed { account_required: true } 且账号标过期
     let submit_res = rt
-        .block_on(service.submit_plugin_browse(&flow_id, "go", BTreeMap::new()))
+        .block_on(service.submit_plugin_browse(&flow_id, 2, "go", BTreeMap::new()))
         .unwrap();
     assert!(submit_res.is_err());
 
@@ -3571,5 +3652,320 @@ if __name__ == "__main__":
         "过期后再次打开应提示重新登录：{err2}"
     );
 
+    // 即使有其他在线账号，也不能替用户切换浏览身份。
+    let second_id = login();
+    service
+        .set_default_plugin_account("gated-browse", &first_id)
+        .unwrap();
+    let accounts = service.plugin_accounts("gated-browse").unwrap();
+    assert!(accounts.iter().any(|a| a.account_id == second_id
+        && !a.is_default
+        && a.state == PluginAccountState::Active));
+    let err = service
+        .open_plugin_browse("gated-browse", "private_list")
+        .unwrap_err();
+    assert!(err.to_string().contains("过期"), "{err}");
+
+    service.close().unwrap();
+}
+
+#[test]
+fn browse_late_navigation_updates_idle_page_and_accepts_click_during_poll() {
+    let dir = test_dir("late-navigation");
+    let rt = Runtime::new().unwrap();
+    let pkg = dir.join("library");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "id": "library", "name": "Library", "version": "1.0.0",
+            "protocol": 2, "min_solen_version": "0.7.0", "entry": "main.py",
+            "runtimes": ["python"], "ops": ["browse"], "claims": [],
+            "session": {"mode": "multiplex", "scope": "plugin"},
+            "ui": {"version": 2, "entries": [{"key": "photos", "op": "browse", "label": "Photos"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"from pathlib import Path
+import time
+import solen_plugin
+
+plugin = solen_plugin.Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+items = [{"id": "all", "title": "All"}, {"id": "new", "title": "New"}]
+
+@plugin.on("browse")
+def browse(ctx, req):
+    event = req["event"]
+    if event == "cancel":
+        return {"cancelled": True}
+    if event == "avatars":
+        assert req["key"] == "photo" and req["ids"] == ["x"]
+        flag = Path(ctx.data_dir) / "avatar"
+        if not flag.exists():
+            flag.touch()
+            solen_plugin.fail("network", "Could not load photo")
+        return {"items": [{"id":"x"}]}
+    if event == "extend" and req["key"] == "media":
+        assert req["offset"] == 1 and req["rev"] == 1
+        flag = Path(ctx.data_dir) / "media"
+        if not flag.exists():
+            assert req["progress"] == 0
+            flag.touch()
+            solen_plugin.fail("network", "Could not load media")
+        if req["progress"] == 0:
+            return {"items": [], "more": True}
+        assert req["progress"] == 1
+        return {"items": [{"id": "two", "title": "Second"}], "more": False}
+    if event == "extend":
+        assert req["key"] == "photo" and req["offset"] == 1 and req["rev"] == 1
+        attempt = Path(ctx.data_dir) / "extended"
+        if not attempt.exists():
+            attempt.touch()
+            solen_plugin.fail("network", "Connection lost")
+        return {"items": [{"id": "y", "title": "Autumn"}], "more": False}
+    if event == "poll":
+        data = Path(ctx.data_dir)
+        if req["rev"] == 1 and not (data / "ready").exists():
+            (data / "ready").touch()
+            return {"pending": True}
+        if req["rev"] == 2:
+            (data / "polling").touch()
+            while not (data / "release").exists():
+                time.sleep(0.01)
+            solen_plugin.fail("network", "Fetching folders failed")
+        return {"items": items}
+    rev = 1 if event == "open" else req["rev"] + 1
+    selected = "all" if rev == 1 else req["values"]["folder"]
+    nav = {"type": "navigation", "key": "folder", "action": "pick", "label": "Folders",
+           "items": items[:1] if rev == 1 else items, "value": selected, "pending": rev < 3}
+    photos = {"type": "navigation", "key": "photo", "action": "view", "label": "Photos",
+              "items": [{"id": "x", "title": "Spring", "avatar_pending": True}], "more": True}
+    media = {"type":"multi_list", "key":"media", "label":"Files", "value":["one"],
+             "items":[{"id":"one","title":"First"}], "more":True}
+    return {"view": {"title": selected, "rev": rev, "blocks": [nav, photos, media] if rev == 1 else [nav], "actions": []}}
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let (service, _events) = open_service_and_install(
+        &rt,
+        &dir,
+        "http://127.0.0.1:1/index.json",
+        vec![("library", pkg)],
+    );
+    let data = dir.join("plugins/installed/library/data");
+    let mut rx = service.open_plugin_browse("library", "photos").unwrap();
+    let flow = rx.borrow().flow_id.clone();
+    let pick = |rev, id: &str| {
+        service.submit_plugin_browse(
+            &flow,
+            rev,
+            "pick",
+            BTreeMap::from([("folder".to_owned(), serde_json::json!(id))]),
+        )
+    };
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            rx.wait_for(|s| {
+                matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: Some(_), ..}
+                if view.rev == 1 && !view.navigation_pending() && view.navigation_more())
+            })
+            .await
+            .unwrap();
+            // 自动补齐分组时不预读屏幕外的媒体或头像。两者并发失败后要能独立从原处继续。
+            assert!(!data.join("media").exists() && !data.join("avatar").exists());
+            let photos = || service.load_plugin_avatars(&flow, 1, "photo", &["x".to_owned()]);
+            let more = |progress| service.extend_plugin_media(&flow, 1, "media", progress);
+            assert!(photos());
+            more(0);
+            rx.wait_for(|s| matches!(&s.phase, PluginFlowPhase::Showing {
+                avatar_error: Some(_), media_error: Some(_), media_loading: false, avatar_loading: false, ..
+            })).await.unwrap();
+            assert!(!photos());
+            assert!(service.retry_plugin_navigation(&flow, 2).is_err());
+            service.retry_plugin_navigation(&flow, 1).unwrap();
+            assert!(service.retry_plugin_navigation(&flow, 1).is_err());
+            assert!(photos());
+            more(0);
+            more(0);
+            rx.wait_for(|s| {
+                matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: None,
+                    media_loading: false, avatar_loading: false, ..
+                } if view.rev == 1 && !view.navigation_pending() && !view.navigation_more()
+                && matches!(view.blocks.last(), Some(solen_plugin::UiBlock::MultiList {
+                    progress:1, more:Some(true), ..
+                })))
+            }).await.unwrap();
+            assert!(!photos());
+            // 即使空批次没有增加条目数量，旧的触底通知也不能重复推进。
+            more(0);
+            assert!(matches!(&rx.borrow().phase, PluginFlowPhase::Showing {view, media_loading:false, ..} if view.media_more()));
+            more(1);
+            rx.wait_for(|s| matches!(&s.phase, PluginFlowPhase::Showing {view, ..}
+                if !view.media_more() && matches!(view.blocks.last(), Some(solen_plugin::UiBlock::MultiList {
+                    items, value, progress:2, ..
+                }) if items.len()==2 && value == &["one"]))).await.unwrap();
+            pick(1, "new").await.unwrap().unwrap();
+            while !data.join("polling").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let click = pick(2, "all");
+            rx.wait_for(|s| {
+                matches!(
+                    &s.phase,
+                    PluginFlowPhase::Showing {
+                        busy_action: Some(_),
+                        ..
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            assert!(pick(2, "new").await.unwrap().is_err());
+            std::fs::write(data.join("release"), []).unwrap();
+            click.await.unwrap().unwrap();
+            assert!(
+                matches!(&rx.borrow().phase, PluginFlowPhase::Showing {view, busy_action: None, ..}
+                if view.rev == 3 && view.title == "all")
+            );
+            service.cancel_plugin_browse(&flow).await.unwrap();
+        })
+        .await
+        .expect("首栏自动同步或同步期间提交超时");
+    });
+    service.close().unwrap();
+}
+
+#[test]
+fn switching_login_during_a_qr_poll_uses_only_the_current_view() {
+    let dir = test_dir("switch-login");
+    let rt = Runtime::new().unwrap();
+    let pkg = dir.join("login");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "id": "signin", "name": "Sign in", "version": "1.0.0",
+            "protocol": 2, "min_solen_version": "0.7.0", "entry": "main.py",
+            "runtimes": ["python"], "ops": ["login","logout","resolve"],
+            "claims": [{"hosts":["signin.test"]}],
+            "session": {"mode": "stateless"}, "ui": {"version": 1}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(pkg.join("main.py"), r#"from pathlib import Path
+import time
+import solen_plugin
+plugin = solen_plugin.Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("login")
+def login(ctx, req):
+    event = req["event"]
+    data = Path(ctx.data_dir)
+    if event == "cancel":
+        return {"cancelled": True}
+    if event == "open":
+        return {"view": {"rev": 1, "title": "Sign in",
+                "blocks": [{"type": "qr", "payload": "https://signin.test/qr", "expires_in": 60, "poll_ms": 1000}],
+                "actions": [{"id": "next", "label": "Use phone", "send": []}]}}
+    if event == "poll":
+        (data / "polling").touch()
+        while not (data / "release").exists():
+            time.sleep(0.01)
+        if not (data / "scanned").exists():
+            return {"pending": True}
+    else:
+        assert event == "submit" and req["action"] == "next" and req["values"] == {}
+        if req["rev"] == 2:
+            (data / "confirmed").touch()
+            return {"view": {"rev": 3, "title": "Confirmed", "blocks": [{"type":"note","text":"OK"}],
+                    "actions": [{"id": "done", "label": "Done", "send": []}]}}
+        assert req["rev"] == 1
+    title = "Scanned" if event == "poll" else "Phone"
+    return {"view": {"rev": 2, "title": title, "blocks": [{"type": "note", "text": title}],
+            "actions": [{"id": "next", "label": "Confirm sign-in", "send": []}]}}
+
+@plugin.on("logout")
+def logout(ctx, req):
+    return {}
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    solen_plugin.fail("other", "No files")
+
+plugin.run()
+"#).unwrap();
+    let (service, _events) = open_service_and_install(
+        &rt,
+        &dir,
+        "http://127.0.0.1:1/index.json",
+        vec![("signin", pkg)],
+    );
+    let data = dir.join("plugins/installed/signin/data");
+    rt.block_on(async {
+        for scanned in [false, true] {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let mut rx = service.open_plugin_login("signin", true).unwrap();
+                let id = rx.borrow().flow_id.clone();
+                while !data.join("polling").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let (rev, action) = match &rx.borrow().phase {
+                    PluginFlowPhase::Showing { view, .. } => (view.rev, view.actions[0].id.clone()),
+                    _ => panic!("应显示扫码登录"),
+                };
+                let click =
+                    |rev| service.submit_plugin_login("signin", &id, rev, &action, BTreeMap::new());
+                let submit = click(rev);
+                rx.wait_for(|snap| {
+                    matches!(
+                        &snap.phase,
+                        PluginFlowPhase::Showing {
+                            busy_action: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .await
+                .unwrap();
+                if scanned {
+                    std::fs::write(data.join("scanned"), []).unwrap();
+                }
+                std::fs::write(data.join("release"), []).unwrap();
+                assert_eq!(submit.await.unwrap().is_ok(), !scanned);
+                rx.wait_for(|snap| {
+                    matches!(&snap.phase,PluginFlowPhase::Showing{view,busy_action:None,..}
+                    if view.rev==2 && view.title==if scanned {"Scanned"}else{"Phone"})
+                })
+                .await
+                .unwrap();
+                if scanned {
+                    // 两屏复用了同一动作编号。来自旧画面的点击不能触发新画面的确认。
+                    assert!(click(rev).await.unwrap().is_err());
+                    assert!(!data.join("confirmed").exists());
+                    assert!(matches!(&rx.borrow().phase, PluginFlowPhase::Showing {
+                        view, busy_action: None, inline_error: None, ..
+                    } if view.rev == 2));
+                    click(2).await.unwrap().unwrap();
+                    assert!(data.join("confirmed").exists());
+                }
+                service
+                    .cancel_plugin_login("signin", Some(&id))
+                    .await
+                    .unwrap();
+                if !scanned {
+                    std::fs::remove_file(data.join("polling")).unwrap();
+                    std::fs::remove_file(data.join("release")).unwrap();
+                }
+            })
+            .await
+            .expect("切换登录方式或扫码后更新视图超时");
+        }
+    });
     service.close().unwrap();
 }

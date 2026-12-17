@@ -530,11 +530,17 @@ fn quality_limit_and_audio_only_work_over_ws() {
                 .await,
             Err("invalid-input".to_owned())
         );
-        // 省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        // 非法名称不消耗确认，省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        assert_eq!(
+            client.call("tasks.choose", json!({
+                "id": id, "answer": { "kind": "hls", "name": "../audio" }
+            })).await,
+            Err("invalid-input".to_owned())
+        );
         client
             .call(
                 "tasks.choose",
-                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true } }),
+                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true, "name": "采访.M4A" } }),
             )
             .await
             .unwrap();
@@ -548,7 +554,7 @@ fn quality_limit_and_audio_only_work_over_ws() {
         let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
         assert_eq!(got["task"]["audioOnly"], true);
         let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
-        assert_eq!(output.extension().and_then(|e| e.to_str()), Some("m4a"));
+        assert_eq!(output.file_name().and_then(|e| e.to_str()), Some("采访.m4a"));
         assert!(output.is_file());
     });
 }
@@ -1129,15 +1135,46 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let mut client = rig.client().await;
 
-        // 1 条有效链接走 single 分支
-        let single = client
-            .call(
+        let mixed = format!("http://{addr}/one.bin\n无效行\ncurl 'http://{addr}/two.bin' \\\n -H 'Cookie: demo=sample-secret'");
+        let input = rig.dir.join("links.txt");
+        std::fs::write(&input, &mixed).unwrap();
+        let folder = rig.dir.join("downloads");
+        for (method, params) in [
+            (
                 "batches.paste",
-                json!({ "text": format!("http://{addr}/one.bin") }),
-            )
+                json!({"text":mixed,"previewMixed":true,"folder":folder}),
+            ),
+            (
+                "batches.importPaths",
+                json!({"paths":[input],"previewMixed":true,"folder":folder}),
+            ),
+        ] {
+            let preview = client.call(method, params).await.unwrap();
+            assert_eq!(preview["kind"], "batch");
+            let batch = &preview["batch"];
+            assert_eq!(batch["phase"], "previewing");
+            assert_eq!(batch["preferences"]["autoCategorize"], false);
+            assert_eq!(batch["items"][1]["canCheck"], false);
+            assert_eq!(batch["items"][3]["rawText"], "#4");
+            assert!(!preview.to_string().contains("sample-secret"));
+            assert_eq!(
+                client.call("tasks.list", json!({})).await.unwrap()["tasks"],
+                json!([])
+            );
+            client
+                .call("batches.act", json!({"id":batch["id"],"action":"discard"}))
+                .await
+                .unwrap();
+        }
+
+        // 省略 previewMixed 的既有客户端仍逐行取得成功与拒收结果。
+        let single = client
+            .call("batches.paste", json!({ "text": mixed }))
             .await
             .unwrap();
         assert_eq!(single["kind"], "single");
+        assert_eq!(single["lines"][1]["error"]["message"], "invalid-input");
+        assert!(!single.to_string().contains("sample-secret"));
         let first_id = single["lines"][0]["id"].as_i64().unwrap();
         client
             .until(|method, params| {
@@ -1210,7 +1247,7 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let bad_item = probed_items
             .iter()
-            .find(|i| i["rawText"] == "无效行")
+            .find(|i| i["rawText"] == "#4")
             .unwrap();
         assert_eq!(bad_item["probeState"]["state"], "unusable");
         assert_eq!(bad_item["probeState"]["reason"]["kind"], "invalid-link");
@@ -1646,7 +1683,7 @@ if __name__ == "__main__":
             );
             tokio::time::timeout(
                 Duration::from_secs(10),
-                service.submit_plugin_login("ctrl-v2", &flow_id, "go", values),
+                service.submit_plugin_login("ctrl-v2", &flow_id, 1, "go", values),
             )
             .await
             .expect("等待 submit_plugin_login 超时")

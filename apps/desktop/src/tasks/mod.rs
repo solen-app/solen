@@ -17,7 +17,7 @@ use hs_m3u8_core::{Leftover, Stage};
 use solen_app::{Event, Events, Finished, SeedEnd, Service, Settings, Status, TaskId};
 use solen_instance::{Handoff, Handoffs, Received};
 
-pub use self::breaks::hour_share;
+pub use self::breaks::{hour_share, this_hour};
 pub use self::operations::{Pasted, Refusal, Submitted, resume_label};
 pub use self::pikpak::PikPak;
 pub use self::quit::{Asked, Departure, Quit};
@@ -37,7 +37,7 @@ const FREE_SPACE_INTERVAL: Duration = Duration::from_secs(10);
 const FREE_SPACE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 保存目录 `folder` 所在盘对本用户可用的字节数；目录不在（被删、所在的盘没接上）或读不出时为原因（顶栏照原样显示）。
-fn free_space(folder: &std::path::Path) -> Result<u64, String> {
+pub(crate) fn free_space(folder: &std::path::Path) -> Result<u64, String> {
     match folder.try_exists() {
         Ok(true) => fs4::available_space(folder).map_err(|error| {
             tr_format!(
@@ -99,6 +99,8 @@ pub struct Tasks {
     service: Rc<Service>,
     /// 按新建先后
     rows: Vec<Row>,
+    /// 缓存的列表与每帧绘制的详情共用同一测速窗口。无进度时每秒推进，停传后速度仍能降到零。
+    rate_at: Instant,
     /// 全部批次（含预览中与已开始）
     batches: Vec<solen_app::Batch>,
     /// 下一个进入新状态的行的 [`Row::since`]
@@ -233,6 +235,7 @@ impl Tasks {
                                         matches!(i.probe_state, solen_app::BatchProbeState::Probing)
                                     })
                             }) {
+                                this.rate_at = Instant::now();
                                 cx.notify();
                             }
                         });
@@ -246,6 +249,7 @@ impl Tasks {
         let mut tasks = Tasks {
             service,
             next_since: rows.len() as u64,
+            rate_at: now,
             rows,
             batches,
             settings,
@@ -324,7 +328,7 @@ impl Tasks {
                         row.signal(level, text);
                     }
                     if progress.stage == Stage::Recording
-                        && let Some(session) = row.breaks.observe(row.progress.as_ref(), &progress)
+                        && let Some(session) = row.breaks.observe(&progress)
                     {
                         row.signal(Level::Warn, Message::NewSession(session + 1));
                     }
@@ -449,9 +453,15 @@ impl Tasks {
                 status,
                 result,
                 total,
+                recording,
                 leftovers,
                 unsaved,
             } => {
+                if let Some(recording) = recording
+                    && let Some(row) = self.row_mut(id)
+                {
+                    row.task.recording = recording;
+                }
                 let title = self.title(id);
                 let mut problems: Vec<String> = leftovers
                     .iter()
@@ -595,6 +605,7 @@ impl Tasks {
                 }
             }
         }
+        self.rate_at = Instant::now();
         cx.notify();
     }
 
@@ -866,8 +877,11 @@ impl Tasks {
         });
     }
 
-    /// 任务此刻合起来的样子；速度按 `now` 时的时间窗算。
-    pub fn activity(&self, now: Instant) -> Activity {
+    pub fn rate_at(&self) -> Instant {
+        self.rate_at
+    }
+
+    pub fn activity(&self) -> Activity {
         let running: Vec<&Row> = self
             .rows
             .iter()
@@ -887,7 +901,7 @@ impl Tasks {
         for row in &running {
             if row.recording() {
                 live_count += 1;
-                let rate = row.rate.bytes_per_second(now);
+                let rate = row.rate.bytes_per_second(self.rate_at);
                 if rate > 0.0 {
                     live_rate += rate;
                 } else if let Some(amount) = Amount::of(row) {
@@ -902,7 +916,7 @@ impl Tasks {
             running: running.len() + preparing,
             speed: running
                 .iter()
-                .map(|row| row.rate.bytes_per_second(now))
+                .map(|row| row.rate.bytes_per_second(self.rate_at))
                 .sum(),
             progress: (!shares.is_empty())
                 .then(|| shares.iter().sum::<f32>() / shares.len() as f32),
@@ -956,6 +970,13 @@ impl Tasks {
 
     pub fn row(&self, id: TaskId) -> Option<&Row> {
         self.rows.iter().find(|row| row.task.id == id)
+    }
+
+    pub fn show_recording_page(&mut self, id: TaskId, page: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(row) = self.row_mut(id) {
+            row.recording_page = page;
+            cx.notify();
+        }
     }
 
     fn row_mut(&mut self, id: TaskId) -> Option<&mut Row> {

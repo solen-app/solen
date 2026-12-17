@@ -55,8 +55,7 @@ impl Shell {
         Some((id, heading))
     }
 
-    /// 把该显示的网页摆上屏幕、别的藏起来：`page` 为占着舞台的。盖在网页上的东西显示着时都藏起来：退出的询问；单栏
-    /// （`single`）时还有提示。
+    /// 原生网页会遮挡弹出层与确认框，弹层关闭后再显示同一个网页。单栏下提示也会覆盖网页。
     pub(super) fn place_page(
         &self,
         page: Option<TaskId>,
@@ -69,7 +68,8 @@ impl Shell {
             Quit::Waiting => single,
             Quit::Staying | Quit::Leaving => single && !tasks.notices().is_empty(),
         };
-        let page = page.filter(|_| !covered);
+        let page =
+            page.filter(|_| !covered && self.popover.is_none() && self.confirm_bulk.is_none());
         self.pages
             .update(cx, |pages, cx| pages.put_on_screen(page, cx));
         page.is_some()

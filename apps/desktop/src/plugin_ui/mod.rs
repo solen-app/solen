@@ -1,27 +1,28 @@
-//! 协议第 2 版声明式插件交互界面的共享原生渲染器（`ui.version = 1`）。
+//! 协议第 2 版声明式插件交互界面的共享原生渲染器。
 //!
 //! 插件详情内（`L2` 登录、`L3` 浏览）与任务舞台内（`L4` `account_required` 就地登录）共用同一套视图状态管理、
 //! 本地二维码编码、倒计时刷新与敏感输入即用即擦逻辑。
 
+mod choices;
 pub mod qr;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Subscription, Window, div, px,
 };
-use solen_app::plugin::{NoteTone, Translations, UiAction, UiBlock, UiField, UiView};
+use solen_app::plugin::{NoteTone, Translations, UiAction, UiBlock, UiField, UiListItem, UiView};
 use solen_app::{PluginFlowPhase, PluginFlowSnapshot, PluginSource};
 
 use self::qr::QrMatrix;
 use crate::plugins::text as plugin_text;
 use crate::theme;
-use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward};
+use crate::widgets::{self, Button, Kind, Size, Toward};
 
 /// 交互会话的业务种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,29 @@ pub enum FlowKind {
     Login,
     Browse,
 }
+
+/// 同一动作编号在不同页面可能有不同含义，点击和回车只作用于绑定控件时的页面。
+pub struct FlowAction {
+    pub flow_id: String,
+    pub rev: u32,
+    pub id: String,
+}
+
+impl FlowAction {
+    pub fn new(flow_id: &str, rev: u32, id: &str) -> Self {
+        Self {
+            flow_id: flow_id.to_owned(),
+            rev,
+            id: id.to_owned(),
+        }
+    }
+
+    pub fn matches(&self, flow_id: &str, rev: u32) -> bool {
+        self.flow_id == flow_id && self.rev == rev
+    }
+}
+
+type Avatar = Result<std::sync::Arc<gpui_kit::RenderImage>, solen_app::plugin::ui::AvatarError>;
 
 /// 单个活跃视图版本（`(flow_id, rev)`）在桌面端的本地输入状态。
 ///
@@ -40,6 +64,46 @@ pub struct FlowViewInputs {
     input_subs: Vec<Subscription>,
     values: BTreeMap<String, serde_json::Value>,
     qr_cache: Option<(String, Result<QrMatrix, &'static str>)>,
+    avatars: HashMap<String, Avatar>,
+    visible_avatars: VecDeque<String>,
+    media: Option<choices::MediaList>,
+}
+
+/// 输入框参与即时筛选时，回车优先筛选。普通表单仍只允许提交首个操作。
+fn enter_action<'a>(view: &'a UiView, key: &str) -> Option<&'a str> {
+    let uses_input = |action: &UiAction| action.send.iter().any(|input| input == key);
+    view.actions
+        .iter()
+        .find(|action| uses_input(action) && view.is_change_action(&action.id))
+        .or_else(|| view.actions.first().filter(|action| uses_input(action)))
+        .map(|action| action.id.as_str())
+}
+
+/// 即时筛选值仅用于本次请求。在新视图到达前，选中项和列表始终来自同一版视图。
+fn take_choice(
+    view: &UiView,
+    values: &mut BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<serde_json::Value> {
+    let current = values.get_mut(key)?;
+    for block in &view.blocks {
+        let UiBlock::Form { fields } = block else {
+            continue;
+        };
+        for field in fields {
+            if let UiField::Enum {
+                key: name,
+                value,
+                on_change: Some(_),
+                ..
+            } = field
+                && name == key
+            {
+                return Some(std::mem::replace(current, value.clone().into()));
+            }
+        }
+    }
+    Some(current.clone())
 }
 
 impl FlowViewInputs {
@@ -49,7 +113,7 @@ impl FlowViewInputs {
         snapshot: Option<&PluginFlowSnapshot>,
         window: &mut Window,
         cx: &mut Context<V>,
-        on_enter: impl Fn(&mut V, String, &mut Window, &mut Context<V>) + Clone + 'static,
+        on_enter: impl Fn(&mut V, &FlowAction, &mut Window, &mut Context<V>) + Clone + 'static,
     ) {
         let Some(snap) = snapshot else {
             if let Some(mut prev) = slot.take() {
@@ -63,24 +127,24 @@ impl FlowViewInputs {
             }
             return;
         };
-        if let Some(existing) = slot.as_ref()
+        if let Some(existing) = slot.as_mut()
             && existing.flow_id == snap.flow_id
             && existing.rev == view.rev
         {
+            existing.sync_lists(view, None);
             return;
         }
-        if let Some(mut prev) = slot.take() {
-            prev.wipe_all(window, cx);
-        }
-
+        let mut previous = slot.take();
         let mut text_inputs = HashMap::new();
         let mut input_subs = Vec::new();
         let mut values = BTreeMap::new();
         let mut qr_cache = None;
-        let default_action_id = view.actions.first().map(|a| a.id.clone());
-
         for block in &view.blocks {
             match block {
+                UiBlock::Navigation { .. } => {}
+                UiBlock::MultiList { key, value, .. } => {
+                    values.insert(key.clone(), serde_json::json!(value));
+                }
                 UiBlock::Qr { payload, .. } => {
                     if qr_cache.is_none() {
                         qr_cache = Some((payload.clone(), QrMatrix::encode(payload)));
@@ -132,38 +196,12 @@ impl FlowViewInputs {
                                     .detach();
                                     st
                                 });
-                                if let Some(act_id) = default_action_id.clone() {
-                                    let on_enter_cb = on_enter.clone();
-                                    let sub = cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        move |this: &mut V, _, ev: &InputEvent, window, cx| {
-                                            if matches!(ev, InputEvent::PressEnter { .. }) {
-                                                on_enter_cb(this, act_id.clone(), window, cx);
-                                            }
-                                        },
-                                    );
-                                    input_subs.push(sub);
-                                }
                                 text_inputs.insert(key.clone(), (input, false));
                             }
                             UiField::Otp { key, length, .. } => {
                                 let ph = "•".repeat(usize::from((*length).clamp(4, 10)));
                                 let input =
                                     cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-                                if let Some(act_id) = default_action_id.clone() {
-                                    let on_enter_cb = on_enter.clone();
-                                    let sub = cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        move |this: &mut V, _, ev: &InputEvent, window, cx| {
-                                            if matches!(ev, InputEvent::PressEnter { .. }) {
-                                                on_enter_cb(this, act_id.clone(), window, cx);
-                                            }
-                                        },
-                                    );
-                                    input_subs.push(sub);
-                                }
                                 text_inputs.insert(key.clone(), (input, true));
                             }
                             UiField::Password {
@@ -200,19 +238,6 @@ impl FlowViewInputs {
                                     .detach();
                                     st
                                 });
-                                if let Some(act_id) = default_action_id.clone() {
-                                    let on_enter_cb = on_enter.clone();
-                                    let sub = cx.subscribe_in(
-                                        &input,
-                                        window,
-                                        move |this: &mut V, _, ev: &InputEvent, window, cx| {
-                                            if matches!(ev, InputEvent::PressEnter { .. }) {
-                                                on_enter_cb(this, act_id.clone(), window, cx);
-                                            }
-                                        },
-                                    );
-                                    input_subs.push(sub);
-                                }
                                 text_inputs.insert(key.clone(), (input, true));
                             }
                         }
@@ -222,19 +247,138 @@ impl FlowViewInputs {
             }
         }
 
-        *slot = Some(Self {
+        for (key, (input, _)) in &text_inputs {
+            let Some(action) = enter_action(view, key) else {
+                continue;
+            };
+            let action = FlowAction::new(&snap.flow_id, view.rev, action);
+            let on_enter = on_enter.clone();
+            input_subs.push(cx.subscribe_in(
+                input,
+                window,
+                move |this: &mut V, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        on_enter(this, &action, window, cx);
+                    }
+                },
+            ));
+        }
+
+        let mut next = Self {
             flow_id: snap.flow_id.clone(),
             rev: view.rev,
             text_inputs,
             input_subs,
             values,
             qr_cache,
-        });
+            avatars: HashMap::new(),
+            visible_avatars: VecDeque::new(),
+            media: None,
+        };
+        next.sync_lists(
+            view,
+            previous
+                .as_mut()
+                .filter(|prev| prev.flow_id == snap.flow_id),
+        );
+        if let Some(mut prev) = previous {
+            prev.wipe_all(window, cx);
+        }
+        *slot = Some(next);
+    }
+
+    /// 同一版视图可追加条目和更新头像，初始勾选只在建立视图时读取一次。
+    fn sync_lists(&mut self, view: &UiView, mut previous: Option<&mut Self>) {
+        for block in &view.blocks {
+            let pinned = match block {
+                UiBlock::Navigation {
+                    items,
+                    value: Some(id),
+                    ..
+                } => {
+                    let selected = items
+                        .iter()
+                        .find(|item| item.id == *id)
+                        .expect("导航选中项已校验");
+                    std::slice::from_ref(selected)
+                }
+                UiBlock::List { items, .. }
+                | UiBlock::MultiList {
+                    items, more: None, ..
+                } => items.as_slice(),
+                UiBlock::MultiList {
+                    items,
+                    more: Some(more),
+                    ..
+                } => {
+                    if let Some(list) = &mut self.media {
+                        list.append(items.len(), *more);
+                    } else {
+                        self.media = Some(choices::MediaList::new(items.len(), *more));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for item in pinned {
+                let Some(data) = &item.avatar_jpeg else {
+                    continue;
+                };
+                // 标题也会显示选中项，不能随列表滚动淘汰。
+                self.visible_avatars.retain(|avatar| avatar != data);
+                if !self.avatars.contains_key(data) {
+                    let image = previous
+                        .as_mut()
+                        .and_then(|prev| prev.avatars.remove(data))
+                        .unwrap_or_else(|| Self::decode_avatar(item));
+                    self.avatars.insert(data.clone(), image);
+                }
+            }
+        }
+    }
+
+    fn decode_avatar(item: &UiListItem) -> Avatar {
+        let mut pixels = item.avatar_rgba()?.expect("存在头像数据");
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Ok(std::sync::Arc::new(gpui_kit::RenderImage::new([
+            image::Frame::new(pixels),
+        ])))
+    }
+
+    /// 固定容量只约束虚拟列表，选中导航项和普通列表的头像随视图释放。
+    pub(crate) fn prepare_visible_avatar(&mut self, item: &UiListItem, window: &mut Window) {
+        let Some(data) = &item.avatar_jpeg else {
+            return;
+        };
+        if self.avatars.contains_key(data) {
+            return;
+        }
+        // 每张最大 256 × 256 RGBA，共用的 128 张缓存最多占用 32 MiB 像素数据。
+        if self.visible_avatars.len() == 128 {
+            let first = self.visible_avatars.pop_front().expect("头像缓存已满");
+            if let Ok(image) = self.avatars.remove(&first).expect("队列与缓存同步增删") {
+                window.drop_image(image).expect("释放已离开视口的头像");
+            }
+        }
+        self.avatars.insert(data.clone(), Self::decode_avatar(item));
+        self.visible_avatars.push_back(data.clone());
     }
 
     /// 修改非文本型的选择值（`bool` / `enum` / `list`）。
     pub fn set_value(&mut self, key: String, value: serde_json::Value) {
-        self.values.insert(key, value);
+        if let Some(serde_json::Value::Array(ids)) = self.values.get_mut(&key)
+            && value.is_string()
+        {
+            if let Some(index) = ids.iter().position(|id| id == &value) {
+                ids.remove(index);
+            } else if ids.len() < solen_app::plugin::ui::MAX_MULTI_SELECTION {
+                ids.push(value);
+            }
+        } else {
+            self.values.insert(key, value);
+        }
     }
 
     /// 收集指定 `action.send` 所需的输入键值，并在同一同步帧内立即清空涉及的敏感输入框（`otp` / `password`）。
@@ -246,6 +390,16 @@ impl FlowViewInputs {
         cx: &mut App,
     ) -> BTreeMap<String, serde_json::Value> {
         let mut out = BTreeMap::new();
+        for block in &view.blocks {
+            if let UiBlock::Navigation { key, action, .. } = block
+                && action == action_id
+            {
+                if let Some(id) = self.values.remove(key) {
+                    out.insert(key.clone(), id);
+                }
+                return out;
+            }
+        }
         let Some(action) = view.actions.iter().find(|a| a.id == action_id) else {
             return out;
         };
@@ -256,8 +410,8 @@ impl FlowViewInputs {
                     input.update(cx, |st, cx| st.set_value("", window, cx));
                 }
                 out.insert(key.clone(), serde_json::Value::String(raw));
-            } else if let Some(val) = self.values.get(key) {
-                out.insert(key.clone(), val.clone());
+            } else if let Some(val) = take_choice(view, &mut self.values, key) {
+                out.insert(key.clone(), val);
             }
         }
         out
@@ -270,6 +424,13 @@ impl FlowViewInputs {
                 input.update(cx, |st, cx| st.set_value("", window, cx));
             }
         }
+        for (_, avatar) in self.avatars.drain() {
+            let Ok(image) = avatar else { continue };
+            window
+                .drop_image(image)
+                .expect("从当前窗口的图集中移除已释放的头像");
+        }
+        self.visible_avatars.clear();
         self.values.clear();
         self.qr_cache = None;
         self.input_subs.clear();
@@ -355,8 +516,17 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
             qr_expired,
             ..
         } => {
-            if busy_action.is_some() {
-                return Some(tr!("正在提交…", "正在提交…", "Submitting…").to_owned());
+            if let Some(action) = busy_action {
+                return Some(
+                    if !view.is_change_action(action)
+                        && view.actions.iter().any(|a| &a.id == action)
+                    {
+                        tr!("正在提交…", "正在提交…", "Submitting…")
+                    } else {
+                        tr!("正在加载…", "正在載入…", "Loading…")
+                    }
+                    .to_owned(),
+                );
             }
             let has_qr = view.blocks.iter().any(|b| matches!(b, UiBlock::Qr { .. }));
             if has_qr {
@@ -368,15 +538,10 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
                     tr!("等待扫码", "等待掃碼", "Scan QR code").to_owned()
                 });
             }
-            if kind == FlowKind::Browse
-                && let Some(acc) = &snap.account_label
-            {
-                return Some(acc.clone());
-            }
-            if view.rev > 1 {
-                Some(tr_format!("第 {} 步", "第 {} 步", "Step {}", view.rev))
-            } else {
-                None
+            // rev 是视图版本，刷新和翻页也会增加，不能据此推断操作步骤。
+            match kind {
+                FlowKind::Browse => snap.account_label.clone(),
+                FlowKind::Login => None,
             }
         }
         PluginFlowPhase::Failed {
@@ -398,12 +563,19 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
 }
 
 pub type SelectValueFn<V> = std::rc::Rc<dyn Fn(&mut V, String, serde_json::Value, &mut Context<V>)>;
-pub type SubmitActionFn<V> = std::rc::Rc<dyn Fn(&mut V, String, &mut Window, &mut Context<V>)>;
+pub type SubmitActionFn<V> = std::rc::Rc<dyn Fn(&mut V, &FlowAction, &mut Window, &mut Context<V>)>;
 pub type FlowControlFn<V> = std::rc::Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
+
+/// 列表只在绘制可见行时借用当前视图。追加请求由会话、版本、列表键及已完成批次数定位。
+pub struct MediaCallbacks<V: 'static> {
+    pub current: fn(&mut V) -> Option<(&PluginFlowSnapshot, &mut FlowViewInputs)>,
+    pub more: fn(&mut V, &str, u32, &str, usize, &mut Context<V>),
+}
 
 /// 渲染插件交互流的回调集合，支持在 `PluginsView` 与 `Shell` 两种实体上下文中零拷贝复用。
 pub struct FlowCallbacks<V: 'static> {
     pub toward: Toward,
+    pub media: Option<MediaCallbacks<V>>,
     pub on_select_value: SelectValueFn<V>,
     pub on_submit_action: SubmitActionFn<V>,
     pub on_cancel: FlowControlFn<V>,
@@ -425,6 +597,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
 ) -> (Div, Div) {
     let FlowCallbacks {
         toward,
+        media,
         on_select_value: on_select_rc,
         on_submit_action: on_submit_rc,
         on_cancel: on_cancel_rc,
@@ -504,11 +677,6 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 )
                 .child(widgets::note(message.clone(), true));
             let cancel_cb = on_cancel_rc.clone();
-            let close_label = if show_view_title {
-                tr!("关闭", "關閉", "Close")
-            } else {
-                tr!("返回详情", "返回詳情", "Back to details")
-            };
             let primary_btn = if *account_required && let Some(sign_in_cb) = on_sign_in_opt {
                 Button::new(
                     "flow-go-sign-in",
@@ -529,18 +697,26 @@ pub fn render_flow_body_and_actions<V: 'static>(
                     reopen_cb(this, window, cx);
                 }))
             };
+            // 详情页的返回按钮固定在顶栏。任务内登录面板由底栏提供关闭操作。
             let actions = div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .gap(px(10.))
-                .child(
-                    Button::new("flow-close-failed", close_label, Kind::Text).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cancel_cb(this, window, cx);
-                        }),
-                    ),
-                )
+                .when(show_view_title, |row| {
+                    row.justify_between().child(
+                        Button::new(
+                            "flow-close-failed",
+                            tr!("关闭", "關閉", "Close"),
+                            Kind::Text,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                cancel_cb(this, window, cx);
+                            },
+                        )),
+                    )
+                })
                 .child(primary_btn);
             (body, actions)
         }
@@ -550,7 +726,33 @@ pub fn render_flow_body_and_actions<V: 'static>(
             qr_expires_at,
             qr_expired,
             inline_error,
+            ..
         } => {
+            let browsing = matches!(view.blocks.first(), Some(UiBlock::Navigation { .. }));
+            let continuous = matches!(
+                view.blocks.last(),
+                Some(UiBlock::MultiList { more: Some(_), .. })
+            );
+            let compact_form = browsing || continuous;
+            let mut media_list = None;
+            // 列表和枚举事件可能来自上一版视图，须在变更本地选择前核对。
+            let on_select_rc: SelectValueFn<V> = if let Some(callbacks) = &media {
+                let current = callbacks.current;
+                let flow_id = snap.flow_id.clone();
+                let rev = view.rev;
+                std::rc::Rc::new(move |this, key, value, cx| {
+                    if let Some((snap, _)) = current(this)
+                        && snap.flow_id == flow_id
+                        && matches!(&snap.phase, PluginFlowPhase::Showing {
+                            view, busy_action: None, ..
+                        } if view.rev == rev)
+                    {
+                        on_select_rc(this, key, value, cx);
+                    }
+                })
+            } else {
+                on_select_rc
+            };
             let busy = busy_action.is_some();
             let remaining_secs = qr_expires_at
                 .map(|dl| dl.saturating_duration_since(now).as_secs())
@@ -719,134 +921,39 @@ pub fn render_flow_body_and_actions<V: 'static>(
                             );
                         }
                     }
-                    UiBlock::List {
-                        key,
-                        label,
-                        label_i18n,
-                        items,
-                        value,
-                    } => {
-                        let current = inputs
-                            .and_then(|inp| inp.values.get(key))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(value.as_str());
-                        let list_label = crate::i18n::plugin(label, label_i18n).to_owned();
-                        let rows: Vec<AnyElement> = items
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, item)| {
-                                let selected = current == item.id;
-                                let item_title =
-                                    crate::i18n::plugin(&item.title, &item.title_i18n).to_owned();
-                                let item_detail = item
-                                    .detail
-                                    .as_deref()
-                                    .map(|d| crate::i18n::plugin(d, &item.detail_i18n).to_owned());
-                                let k = key.clone();
-                                let picked_id = item.id.clone();
-                                let select_cb = on_select_rc.clone();
-
-                                let dot = div()
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .rounded_full()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .border_1()
-                                    .border_color(if selected {
-                                        theme::accent()
-                                    } else {
-                                        theme::outline()
-                                    })
-                                    .when(selected, |d| {
-                                        d.child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(theme::accent()),
-                                        )
-                                    });
-
-                                let row = div()
-                                    .id(SharedString::from(format!(
-                                        "flow-list-{}-{b_idx}-{idx}",
-                                        snap.flow_id
-                                    )))
-                                    .w_full()
-                                    .px(px(14.))
-                                    .py(px(10.))
-                                    .rounded(px(CONTROL_RADIUS))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .child(dot)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::ink())
-                                                    .truncate()
-                                                    .child(item_title),
-                                            )
-                                            .when_some(item_detail, |col, det| {
-                                                col.child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .text_color(theme::ink_2())
-                                                        .truncate()
-                                                        .child(det),
-                                                )
-                                            }),
-                                    );
-                                let styled = if selected {
-                                    widgets::lit(row, toward, theme::accent())
-                                } else {
-                                    row.border_1()
-                                        .border_color(gpui_kit::transparent_black())
-                                        .hover(|s| s.bg(theme::wash()))
-                                };
-                                if busy {
-                                    styled.opacity(0.6).into_any_element()
-                                } else {
-                                    styled
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, _, cx| {
-                                                select_cb(
-                                                    this,
-                                                    k.clone(),
-                                                    serde_json::Value::String(picked_id.clone()),
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                        .into_any_element()
-                                }
-                            })
-                            .collect();
-
-                        block_els.push(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(widgets::caption(list_label))
-                                .child(div().flex().flex_col().gap(px(4.)).children(rows))
-                                .into_any_element(),
-                        );
+                    // 导航由浏览页在内容区之外绘制。
+                    UiBlock::Navigation { .. } => {}
+                    UiBlock::List { .. } | UiBlock::MultiList { .. } => {
+                        let choices = choices::Choices {
+                            inputs,
+                            busy,
+                            toward,
+                            select: &on_select_rc,
+                        };
+                        if matches!(block, UiBlock::MultiList { more: Some(_), .. }) {
+                            media_list = Some(choices.render_media(
+                                block,
+                                media.as_ref().expect("浏览页面支持连续列表"),
+                                cx,
+                            ));
+                        } else {
+                            block_els.push(choices.render(block, cx).into_any_element());
+                        }
                     }
                     UiBlock::Form { fields } => {
                         let mut field_els: Vec<AnyElement> = Vec::with_capacity(fields.len());
+                        let field_row = |label: String| {
+                            let row = div().flex().gap(px(6.));
+                            if compact_form {
+                                row.items_center().child(
+                                    widgets::caption(label)
+                                        .w(px(if continuous { 66. } else { 90. }))
+                                        .flex_none(),
+                                )
+                            } else {
+                                row.flex_col().child(widgets::caption(label))
+                            }
+                        };
                         for (f_idx, field) in fields.iter().enumerate() {
                             match field {
                                 UiField::Text {
@@ -873,12 +980,10 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                         widgets::input_frame().w_full()
                                     };
                                     field_els.push(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .child(widgets::caption(lbl))
-                                            .child(frame)
+                                        field_row(lbl)
+                                            .child(
+                                                frame.when(compact_form, |d| d.flex_1().min_w_0()),
+                                            )
                                             .into_any_element(),
                                     );
                                 }
@@ -984,6 +1089,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                     label_i18n,
                                     options,
                                     value,
+                                    on_change,
                                     ..
                                 } => {
                                     let current = inputs
@@ -1001,37 +1107,46 @@ pub fn render_flow_body_and_actions<V: 'static>(
                                             let k = key.clone();
                                             let val = opt.value.clone();
                                             let cb = on_select_rc.clone();
+                                            let selected = current == opt.value;
+                                            let submit = on_submit_rc.clone();
+                                            let change = on_change.as_ref().map(|action| {
+                                                FlowAction::new(&snap.flow_id, view.rev, action)
+                                            });
                                             widgets::chip(
                                                 SharedString::from(format!(
                                                     "flow-enum-{b_idx}-{f_idx}-{o_idx}"
                                                 )),
                                                 opt_label,
-                                                current == opt.value,
+                                                selected,
                                                 toward,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if !busy {
-                                                        cb(
-                                                            this,
-                                                            k.clone(),
-                                                            serde_json::Value::String(val.clone()),
-                                                            cx,
-                                                        );
+                                                cx.listener(move |this, _, window, cx| {
+                                                    if busy || selected {
+                                                        return;
+                                                    }
+                                                    cb(
+                                                        this,
+                                                        k.clone(),
+                                                        serde_json::Value::String(val.clone()),
+                                                        cx,
+                                                    );
+                                                    if let Some(action) = &change {
+                                                        submit(this, action, window, cx);
                                                     }
                                                 }),
                                             )
+                                            .when(continuous, |chip| {
+                                                chip.px(px(8.)).max_w_full().truncate()
+                                            })
                                             .into_any_element()
                                         })
                                         .collect();
                                     field_els.push(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .child(widgets::caption(lbl))
+                                        field_row(lbl)
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_wrap()
+                                                    .when(compact_form, |d| d.flex_1().min_w_0())
                                                     .gap(px(6.))
                                                     .children(chips),
                                             )
@@ -1044,7 +1159,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(14.))
+                                .gap(px(if compact_form { 8. } else { 14. }))
                                 .children(field_els)
                                 .into_any_element(),
                         );
@@ -1052,7 +1167,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 }
             }
 
-            if let Some(err) = inline_error {
+            if !browsing && let Some(err) = inline_error {
                 block_els.push(widgets::error_text(err.clone()).into_any_element());
             }
             if let Some(extra) = extra_footer_note {
@@ -1066,32 +1181,67 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 );
             }
 
-            let body = div()
+            let has_list = view.blocks.iter().any(|block| {
+                matches!(
+                    block,
+                    UiBlock::List { .. } | UiBlock::MultiList { .. } | UiBlock::Navigation { .. }
+                )
+            });
+            let mut body = div()
                 .w_full()
-                .max_w(px(560.))
+                .when(!has_list, |body| body.max_w(px(560.)))
                 .flex()
                 .flex_col()
-                .gap(px(16.))
-                .children(block_els);
+                .gap(px(if compact_form { 10. } else { 16. }));
+            if let Some(list) = media_list {
+                body = body.flex_1().min_h_0().min_w_0();
+                if !block_els.is_empty() {
+                    // 滚动容器默认占满父级，筛选栏按内容高度排列，换行时最多占一半。
+                    let controls = div()
+                        .flex_none()
+                        .h_auto()
+                        .min_h_0()
+                        .max_h(gpui_kit::relative(0.5))
+                        .child(div().flex().flex_col().gap(px(10.)).children(block_els))
+                        .overflow_y_scrollbar()
+                        .id(SharedString::from(format!(
+                            "flow-filters-{}-{}",
+                            snap.flow_id, view.rev
+                        )));
+                    body = body.child(controls);
+                }
+                body = body.child(list);
+            } else {
+                body = body.children(block_els);
+            }
 
             let cancel_cb = on_cancel_rc.clone();
-            let action_buttons: Vec<AnyElement> =
-                render_view_actions(&view.actions, busy_action.as_deref(), on_submit_rc, cx);
+            let action_buttons: Vec<AnyElement> = render_view_actions(
+                &snap.flow_id,
+                view,
+                inputs,
+                busy_action.as_deref(),
+                on_submit_rc,
+                cx,
+            );
 
             let actions = div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(
-                    Button::new("flow-cancel", tr!("取消", "取消", "Cancel"), Kind::Text).on_click(
-                        cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cancel_cb(this, window, cx);
-                        }),
-                    ),
-                )
+                .when(!browsing, |row| {
+                    row.child(
+                        Button::new("flow-cancel", tr!("取消", "取消", "Cancel"), Kind::Text)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cancel_cb(this, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -1108,22 +1258,54 @@ pub fn render_flow_body_and_actions<V: 'static>(
 }
 
 fn render_view_actions<V: 'static>(
-    actions: &[UiAction],
+    flow_id: &str,
+    view: &UiView,
+    inputs: Option<&FlowViewInputs>,
     busy_action: Option<&str>,
     on_submit: SubmitActionFn<V>,
     cx: &Context<V>,
 ) -> Vec<AnyElement> {
-    let total = actions.len();
-    // 按界面惯例（次要在左、主操作在最右），`actions[0]` 作为主按钮排在最右，其余次要按钮排在左侧
-    let mut ordered: Vec<(usize, &UiAction)> = actions.iter().enumerate().collect();
-    if total > 1 {
-        let primary = ordered.remove(0);
-        ordered.push(primary);
+    // 仅在存在唯一的多选提交操作时强调该按钮。按钮顺序不影响回车绑定。
+    let mut ordered: Vec<_> = view
+        .actions
+        .iter()
+        .filter(|action| !view.is_change_action(&action.id))
+        .map(|action| {
+            let mut count = None;
+            let mut empty = false;
+            for block in &view.blocks {
+                if let UiBlock::MultiList { key, .. } = block
+                    && action.send.contains(key)
+                {
+                    let n = inputs
+                        .and_then(|i| i.values.get(key)?.as_array())
+                        .map_or(0, Vec::len);
+                    *count.get_or_insert(0) += n;
+                    empty |= n == 0;
+                }
+            }
+            (action, count, empty)
+        })
+        .collect();
+    let mut multi = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, count, _))| count.is_some());
+    let primary = multi
+        .next()
+        .map(|(index, _)| index)
+        .filter(|_| multi.next().is_none())
+        .unwrap_or(0);
+    if !ordered.is_empty() {
+        let action = ordered.remove(primary);
+        ordered.push(action);
     }
+    let visible = ordered.len();
     ordered
         .into_iter()
-        .map(|(orig_idx, act)| {
-            let is_primary = orig_idx == 0;
+        .enumerate()
+        .map(|(idx, (act, count, empty))| {
+            let is_primary = idx + 1 == visible;
             let is_this_busy = busy_action == Some(act.id.as_str());
             let label = if is_this_busy {
                 tr_format!(
@@ -1140,16 +1322,18 @@ fn render_view_actions<V: 'static>(
             } else {
                 Kind::Secondary
             };
-            let act_id = act.id.clone();
+            let action = FlowAction::new(flow_id, view.rev, &act.id);
             let submit_cb = on_submit.clone();
             Button::new(
-                SharedString::from(format!("flow-act-{}", act.id)),
+                SharedString::from(format!("flow-act-{flow_id}-{}-{}", view.rev, act.id)),
                 label,
                 kind,
             )
-            .disabled(busy_action.is_some())
+            .max_w_full()
+            .when_some(count, |button, n| button.detail(format!("({n})")))
+            .disabled(busy_action.is_some() || empty)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                submit_cb(this, act_id.clone(), window, cx);
+                submit_cb(this, &action, window, cx);
             }))
             .into_any_element()
         })
@@ -1170,3 +1354,87 @@ pub fn needs_qr_countdown_tick(snap: &PluginFlowSnapshot, now: Instant) -> bool 
 
 /// 二维码倒计时刷新的固定周期（1 秒）。
 pub const QR_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use solen_app::plugin::{Op, UI_PROTOCOL_V2};
+
+    #[test]
+    fn enter_only_submits_the_primary_action_for_its_own_fields() {
+        let mut view: UiView = serde_json::from_value(json!({
+            "rev":1, "title":"搜索", "blocks":[
+                {"type":"form","fields":[
+                    {"type":"text","key":"keyword","label":"关键词","value":""},
+                    {"type":"bool","key":"selection","label":"仅选中项","value":true}
+                ]}
+            ],
+            "actions":[
+                {"id":"import","label":"导入","send":["selection"]},
+                {"id":"search","label":"搜索","send":["keyword"]}
+            ]
+        }))
+        .unwrap();
+        view.validate(Op::Browse, 0).unwrap();
+        assert_eq!(enter_action(&view, "keyword"), None);
+        view.actions.swap(0, 1);
+        assert_eq!(enter_action(&view, "keyword"), Some("search"));
+        view.actions[0].send.clear();
+        assert_eq!(enter_action(&view, "keyword"), None);
+    }
+
+    #[test]
+    fn failed_filter_keeps_displayed_kind_and_enter_retries_filter_before_import() {
+        let mut view: UiView = serde_json::from_value(json!({
+            "rev":1, "title":"媒体",
+            "blocks":[
+                {"type":"form","fields":[
+                    {"type":"text","key":"q","label":"关键词","value":"","required":true},
+                    {"type":"enum","key":"kind","label":"类型","value":"all","on_change":"filter",
+                     "options":[{"value":"all","label":"全部"},{"value":"video","label":"视频"}]}
+                ]},
+                {"type":"multi_list","key":"files","label":"文件",
+                 "items":[{"id":"a","title":"文件 A"}],"value":["a"]}
+            ],
+            "actions":[
+                {"id":"import","label":"导入","send":["files"]},
+                {"id":"filter","label":"筛选","send":["q","kind"]}
+            ]
+        }))
+        .unwrap();
+        view.validate_for_ui(Op::Browse, 0, UI_PROTOCOL_V2).unwrap();
+        let mut values = BTreeMap::from([
+            ("kind".into(), json!("video")),
+            ("files".into(), json!(["a"])),
+        ]);
+        let mut request = BTreeMap::from([
+            (
+                "kind".into(),
+                take_choice(&view, &mut values, "kind").unwrap(),
+            ),
+            ("q".into(), json!("")),
+        ]);
+        assert_eq!(request["kind"], "video");
+        assert_eq!(
+            view.prepare_submission("filter", &request)
+                .unwrap_err()
+                .field_key
+                .as_deref(),
+            Some("q")
+        );
+        assert_eq!(values["kind"], "all");
+        assert_eq!(values["files"], json!(["a"]));
+        assert_eq!(enter_action(&view, "q"), Some("filter"));
+        view.actions[0].send.push("q".into());
+        let action = enter_action(&view, "q").unwrap();
+        assert_eq!(action, "filter");
+        request.insert("q".into(), json!("山谷"));
+        request.insert(
+            "kind".into(),
+            take_choice(&view, &mut values, "kind").unwrap(),
+        );
+        let retry = view.prepare_submission(action, &request).unwrap();
+        assert_eq!(retry["kind"], "all");
+    }
+}

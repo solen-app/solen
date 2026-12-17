@@ -54,7 +54,7 @@ pub fn key_bindings() -> [KeyBinding; 11] {
 impl Shell {
     /// 此刻的键盘上下文。
     pub(super) fn key_context(&self) -> &'static str {
-        if self.question.is_some() {
+        if self.question.is_some() || self.confirm_bulk.is_some() {
             LEAVING
         } else if self.overlay.is_some()
             || self.popover.is_some()
@@ -103,33 +103,34 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.question.is_some()
-            || self.overlay.is_some()
-            || self.popover.is_some()
-            || (super::single_column(window) && self.viewing)
-        {
+        if self.question.is_some() || self.overlay.is_some() || self.popover.is_some() {
+            return;
+        }
+        if self.stage_focus.is_focused(window) && self.batch_select_all(cx) {
+            return;
+        }
+        if super::single_column(window) && self.viewing {
             return;
         }
         self.list.update(cx, |list, cx| list.select_all_visible(cx));
         cx.notify();
     }
 
-    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 舞台内插件登录会话 → 清搜索 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表。
+    /// Esc 按 2.12 优先级：退出询问 → 弹出层（popover / 更多 / 批次二级面板）→ 盖着的面板 → 舞台内插件登录会话 → 取消多选 → 编辑请求头 → 返回父批次 → 单栏回列表 → 清搜索。
     pub(super) fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             self.cancel_leaving(window, cx);
-        } else if self.dismiss_batch_layer(window, cx) {
-            return;
+        } else if self.confirm_bulk.take().is_some() {
+            self.focus.focus(window, cx);
         } else if self.popover.take().is_some() || self.more.take().is_some() {
             self.speed_popover = None;
         } else if self.overlay.is_some() {
             self.dismiss_overlay(window, cx);
+        } else if self.dismiss_batch_layer(window, cx) {
+            return;
         } else if self.stage_login.is_some() {
             self.cancel_stage_login(window, cx);
-        } else if !self.list.read(cx).search().is_empty() {
-            self.clear_search(window, cx);
         } else if self.list.read(cx).is_multi() {
-            self.confirm_multi_remove = false;
             self.list.update(cx, |list, cx| list.clear_multi(cx));
         } else if self.editing_headers.take().is_some() {
             self.sync_clipboard_baseline_if_enabled(cx);
@@ -138,6 +139,10 @@ impl Shell {
         {
             self.return_to_batch = None;
             self.select_batch(bid, super::list::By::Key, cx);
+        } else if super::single_column(window) && self.viewing {
+            self.viewing = false;
+        } else if !self.list.read(cx).search().is_empty() {
+            self.clear_search(window, cx);
         } else {
             self.viewing = false;
         }
@@ -189,10 +194,14 @@ impl Shell {
         Some(Pick::Tier(usable[next].at))
     }
 
-    /// 回车：问要不要退出时选默认的一项；单栏的列表里打开选中的任务/批次；否则做选中任务或批次的主操作。
+    /// 回车：问要不要退出时选默认的一项；单栏的列表里打开选中的任务/批次；批次预览中进入表格或编辑当前行，单任务只执行可撤销的主操作。
     pub(super) fn primary(&mut self, _: &Primary, window: &mut Window, cx: &mut Context<Self>) {
         if self.question.is_some() {
             return self.answer_default(window, cx);
+        }
+        if self.confirm_bulk.take().is_some() {
+            self.focus.focus(window, cx);
+            return cx.notify();
         }
         if self.list.read(cx).is_multi() {
             return;
@@ -201,15 +210,14 @@ impl Shell {
             self.viewing = self.list.read(cx).selected_item().is_some();
             return cx.notify();
         }
-        if self.batch_primary_action(cx) {
+        if self.batch_primary_action(window, cx) {
             return;
         }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {
             scene.acts.into_iter().find(|act| match act {
                 Act::Do(action, Rank::Primary) => !irreversible(*action),
-                Act::Start { ready, .. } => *ready,
+                Act::Start { ready, .. } => *ready && self.output_for_selected(cx).is_none(),
                 Act::ShowPage
-                | Act::DuplicateAutoNumber(_)
                 | Act::PluginLogin { .. }
                 | Act::OpenDiskAccessSettings { primary: true }
                 | Act::RecheckDiskAccess => true,
@@ -231,7 +239,7 @@ impl Shell {
         if self.list.read(cx).is_multi() {
             return;
         }
-        if self.batch_space_action(cx) {
+        if self.batch_space_action(window, cx) {
             return;
         }
         let act = self.scene(std::time::Instant::now(), cx).and_then(|scene| {

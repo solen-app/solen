@@ -281,7 +281,7 @@ impl Tray {
     fn refresh(&mut self, tasks: &Entity<Tasks>, cx: &mut Context<Self>) {
         self.refreshed_at = Some(Instant::now());
         let read = tasks.read(cx);
-        let activity = read.activity(Instant::now());
+        let activity = read.activity();
         let status = format::activity(activity.running, activity.speed).unwrap_or_else(|| {
             tr!("没有进行中的任务", "沒有進行中的任務", "No active tasks").to_owned()
         });

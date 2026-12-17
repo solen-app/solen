@@ -36,6 +36,16 @@ impl Shell {
             Act::DiskAccessMore { plugin, relaunch } => {
                 return self.disk_access_more(row, plugin.clone(), *relaunch, cx);
             }
+            Act::LocateOutput => Button::new(
+                "locate-output",
+                tr!("定位文件…", "定位檔案…", "Locate file…"),
+                Kind::Secondary,
+            ),
+            Act::RecheckOutput => Button::new(
+                "check-output",
+                tr!("重新检查", "重新檢查", "Check again"),
+                Kind::Primary,
+            ),
             Act::Offload => Button::new(
                 "offload",
                 tr!("交给 PikPak 云离线", "交給 PikPak 雲離線", "Send to PikPak"),
@@ -215,8 +225,12 @@ impl Shell {
                     Some(id)
                 }
             }
+            Act::RecheckOutput => self
+                .tasks
+                .update(cx, |tasks, cx| tasks.check_output(id, None, cx)),
+            Act::LocateOutput => self.locate_output(id, cx),
             Act::Offload => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
-            Act::Start { .. } => self.start_chosen(id, cx),
+            Act::Start { .. } => self.request_start(id, window, cx),
             Act::SkipInstall => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示
                 let _chosen = tasks.choose(id, Answer::SkipInstall, cx);
@@ -592,7 +606,7 @@ impl Shell {
             Action::LogIn => self.log_in_pikpak(window, cx),
             Action::OpenPage => self.tasks.update(cx, |tasks, cx| tasks.open_page(id, cx)),
             Action::LocalTorrent => self.submit(spec.url.to_string(), window, cx),
-            Action::Pause => self.tasks.read(cx).pause(id),
+            Action::Pause => self.pause_group(vec![id], window, cx),
             Action::StartNow => self.tasks.update(cx, |tasks, cx| tasks.start_now(id, cx)),
             Action::MoveToFront => self
                 .tasks
@@ -613,8 +627,14 @@ impl Shell {
                 .tasks
                 .update(cx, |tasks, cx| tasks.stop_seeding(id, cx)),
             Action::Play => {
-                let output = main_output(spec).expect("完成的任务都有输出").to_path_buf();
-                cx.open_with_system(&output);
+                if let Some(path) = row
+                    .present
+                    .as_ref()
+                    .filter(|p| p.playable)
+                    .and_then(|p| p.shown.as_deref())
+                {
+                    cx.open_with_system(path);
+                }
             }
             Action::Reveal => {
                 let shown = row
@@ -627,6 +647,44 @@ impl Shell {
                 cx.reveal_path(&path);
             }
         }
+    }
+
+    fn locate_output(&mut self, id: TaskId, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr!("定位文件", "定位檔案", "Locate file").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let selected = picked.await;
+            let _closed = this.update(cx, |this, cx| match selected {
+                Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
+                    this.tasks.update(cx, |tasks, cx| {
+                        tasks.check_output(id, Some(paths.swap_remove(0)), cx)
+                    })
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => this.tell(
+                    tr_format!(
+                        "无法选择文件 · {e}",
+                        "無法選擇檔案 · {e}",
+                        "Cannot choose file · {e}"
+                    ),
+                    cx,
+                ),
+                Err(_) => this.tell(
+                    tr!(
+                        "文件选择没有返回结果",
+                        "檔案選擇沒有回傳結果",
+                        "The file picker did not respond"
+                    )
+                    .to_owned(),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     fn install_plugin_label(&self, row: &Row, cx: &Context<Self>) -> SharedString {

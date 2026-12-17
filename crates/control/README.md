@@ -67,8 +67,8 @@ solen --control-port 0    # 0 为由系统分配端口
 | `browser.register` | `browser?`（`chrome` \| `edge` \| `firefox`，省略则全部重新注册） | `{ minExtensionVersion, browsers }` |
 | `batches.list` | | `{ batches }`：全部批次（预览中与已开始） |
 | `batches.get` | `id` | `{ batch }` |
-| `batches.paste` | `text`，`title?`，`folder?` | 有效链接 ≤ 1 条时为 `{ kind: "single", lines }`，≥ 2 条时进入批量预览 `{ kind: "batch", batch }` |
-| `batches.importPaths` | `paths`，`title?`，`folder?` | 导入 `.txt` 或多个 `.torrent` 文件，分流规则与结果同 `batches.paste` |
+| `batches.paste` | `text`，`title?`，`folder?`，`previewMixed?` | 默认按有效链接数分流，≤ 1 条时为 `{ kind: "single", lines }`，≥ 2 条时进入批量预览 `{ kind: "batch", batch }` |
+| `batches.importPaths` | `paths`，`title?`，`folder?`，`previewMixed?` | 导入 `.txt` 或多个 `.torrent` 文件，分流规则与结果同 `batches.paste` |
 | `batches.rename` | `id`，`title` | `{ batch }` |
 | `batches.setPreferences` | `id`，`maxHeight?`，`webPreference?`，`audioOnly?`，`folder?`，`autoCategorize?`，`namingTemplate?` | `{ batch }`（仅限 `"previewing"` 阶段） |
 | `batches.setChecked` | `id`，`itemIds`，`checked` | `{ batch }`（仅限 `"previewing"` 阶段） |
@@ -83,7 +83,8 @@ solen --control-port 0    # 0 为由系统分配端口
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
 - `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）。
 - 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `expired`（是否因下载地址过期或上游返回网页而停在待换源恢复态）、`sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）、`pluginAccount`（绑定的插件账号编号或 `null`）、`webSavedBytes`（网页任务低频持久化已下字节数）及 `batchId`（所属批次编号或 `null`）。`tasks.list` 与 `tasks.get` 返回的任务快照另含 `unconfirmedSource`（换源核对未通过时的 `{ reasons: [{ code, text }], downloadedBytes, suggestedSaveAs }` 或 `null`）与 `replaceablePlugin`（可重新解析该任务的插件 `{ id, name, name_i18n }` 或 `null`）。
-- `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 保持逐行直接新建单任务；`batches.paste` 在拆出 2 条及以上有效链接时先进入批量预览（夹杂的无效行以「无法下载」留在预览列表中）。
+- `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 逐行新建单任务。
+- `batches.paste` 和 `batches.importPaths` 默认在有效项达到 2 条时先预览。传入 `"previewMixed": true` 时与桌面端一致，至少有 2 项输入就先预览，无效项显示为「无法下载」，不参与下载。空行忽略，整段粘贴的一条多行 cURL 算 1 项。仅有 1 项输入时仍走单任务流程。批次预览中的无效输入只保留原因和位置，`rawText`、`mergedLines` 中的 `#3` 表示原文第 3 行，`#2:3` 表示第 2 个文件的第 3 行。
 - 批次对象 `batch` 包含 `id`、`title`、`source`（`kind: "paste" \| "text-file" \| "torrents" \| "plugin" \| "extension"`，其中 `plugin` 含 `pluginId`、`sourceName`、`accountId`［可为 `null`，仅为非敏感账号标识］，`extension` 含 `browser`、`pageTitle`、`pageUrl`）、`phase`（`"previewing"` 或 `"active"`）、`originalCount`、`mergedDuplicateCount`、`showsVideoPreferences`、`previewFirstFileName`、`createdAt`、`startedAt`、`preferences` 与 `items`。插件 `browse` 返回的非空 `entries`（含单条与多条）均经 `source.kind == "plugin"` 进入批量预览确认，确认开始时仅对仍由同一插件认领的条目继承 `accountId`。每个条目 `items[]` 包含 `id`、`ordinal`、`title`、`rawText`、`mergedLines`、`mergedBasis`、`url`、`headers`、`checked`、`canCheck`、`mediaKind`（`"unknown" \| "file" \| "hls" \| "dash" \| "web-video" \| "web-page" \| "torrent" \| "cloud"`）、`probeState`（`state` 为 `"probing"`、`"ready"`、`"needs-attention"` 或 `"unusable"`）、`meta`（含 `exactSize`、`duration` 毫秒、`selectedVideoKey`、`hasVideo`、`contentId` 等 camelCase 字段）、`duplicate`（`kind` 为 `"none"`、`"existing-task"` 或 `"suspected"`）、`overrides`（`maxHeight` 为 `"inherit"`、`null` 或正整数，另有 `audioOnly`、`customName`）、`hasOverrides` 与 `taskId`（开始下载后指向对应的子任务编号）。找不到批次时与找不到任务共用错误码 `4`（`"not-found"`，`parameters` 携带 `batch`）。
 - 答复只说明请求收下了，任务随后怎样以通知报来。
 - `app.quit` 在有任务运行时不退出（`reason` 为 `busy`，`tasks` 为个数，`recording` 为其中有直播在录制）；`force` 为 `true` 时暂停它们再退出，下次打开后可以继续。`reason` 为 `asking` 时应用正在询问用户，由用户决定；为 `unsaved` 时有任务的状态未能保存。
@@ -98,10 +99,10 @@ solen --control-port 0    # 0 为由系统分配端口
 
 | `offer.kind` | `answer` |
 |---|---|
-| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder? }` |
-| `web-quality` | `{ kind: "web", choice, folder? }`：`choices` 的下标 |
-| `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder? }` |
-| `confirm`（有 `file`） | `{ kind: "file", folder? }` |
+| `quality`、`confirm`（有 `hls`） | `{ kind: "hls", variant?, audio?, output?: "mp4" \| "hls" \| "both", audioOnly?, folder?, name? }` |
+| `web-quality` | `{ kind: "web", choice, folder?, name? }`：`choices` 的下标 |
+| `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
+| `confirm`（有 `file`） | `{ kind: "file", folder?, name? }` |
 | `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
 | `browsing` | `{ kind: "found" }` |
 | `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
@@ -112,7 +113,11 @@ solen --control-port 0    # 0 为由系统分配端口
 
 `streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
 
-`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。`folder` 不写时为添加任务时的保存目录。
+`variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。
+
+文件、播放列表、网页和种子任务可在确认时用 `folder` 指定本次保存的绝对目录，省略时沿用添加任务时的目录与分目录设置。`name` 是文件主名或多文件种子的根目录名，最长 200 字节，不能包含路径。输出扩展名由来源和所选格式决定，也可在名称中带上相同的后缀。重名仍按设置处理。例如 `{"kind":"file","name":"讲义","folder":"/tmp/course"}` 会将 PDF 保存为 `/tmp/course/讲义.pdf`。
+
+桌面应用首次建库默认开启开始前确认，已有设置保持不变。需要自动开始的客户端可通过 `settings.set` 显式设置 `{"confirmBeforeStart":false}`。单档播放列表有多个独立音轨时也会停在 `quality`。
 
 ## 通知
 

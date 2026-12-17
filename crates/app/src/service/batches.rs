@@ -21,11 +21,12 @@ use crate::batch::{
     BatchProbeMeta, BatchProbeState, BatchSource, BatchTaskRule, BatchUnusable, RawContentId,
     fallback_url_title, magnet_info_hash, reconcile_preview_batch_with_ephemeral,
 };
+use crate::intake::CountBy;
 use crate::store::{self, NewPending};
 use crate::web::pick_preferred;
 use crate::{
-    Action, Error, Failure, FailureKind, Intake, Rejected, Status, Task, TaskId, TorrentInfo,
-    batch_store, curl, intake, maybe_a_page, naming, torrent,
+    Action, Error, Failure, FailureKind, Rejected, Status, Task, TaskId, TorrentInfo, batch_store,
+    curl, intake, maybe_a_page, naming, torrent,
 };
 
 /// 预览阶段后台探测的并发上限。
@@ -39,13 +40,18 @@ pub(super) struct BatchProberHandle {
     failures: HashMap<Option<BatchItemId>, String>,
 }
 
-/// 多条提交（粘贴、导入文本或拖入文件）的分流结果：1 条及以下走原有单任务流程，2 条及以上有效项进入批量预览。
+/// 粘贴、导入文本或拖入文件的分流结果。
 #[derive(Debug)]
 pub enum SubmitOutcome {
-    /// 有效链接不超过 1 条：按单任务流程逐行返回建出的任务或拒收原因
+    /// 按单任务流程逐行返回建出的任务或拒收原因
     Single(Vec<Result<Task, Rejected>>),
-    /// 有效链接达到 2 条及以上：已创建预览态批次并启动后台限并发探测
+    /// 已创建预览批次并启动后台探测
     Batch(Box<Batch>),
+}
+
+enum BatchInput {
+    Text(String, BatchSource),
+    Paths(Vec<PathBuf>),
 }
 
 impl Handle {
@@ -96,25 +102,14 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
-        let text = text.to_owned();
-        let folder = folder.to_path_buf();
-        let shared = self.shared.clone();
-        self.shared.runtime.spawn(async move {
-            if !folder.is_absolute() {
-                return Err(Error::RelativeFolder(folder));
-            }
-            let split = intake::split(&text, &folder)?;
-            shared
-                .dispatch_parsed_intake(
-                    split,
-                    batch_title,
-                    source,
-                    folder,
-                    auto_categorize,
-                    created_at,
-                )
-                .await
-        })
+        self.submit_input(
+            BatchInput::Text(text.to_owned(), source),
+            batch_title,
+            folder.to_owned(),
+            auto_categorize,
+            created_at,
+            CountBy::ValidEntries,
+        )
     }
 
     /// 智能提交选定或拖入的文件路径（支持 `.torrent` 与 `.txt`）：合计 2 条及以上有效项时进入批量预览，否则走单任务流程。
@@ -126,29 +121,67 @@ impl Handle {
         auto_categorize: bool,
         created_at: i64,
     ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(
+            BatchInput::Paths(paths),
+            batch_title,
+            folder,
+            auto_categorize,
+            created_at,
+            CountBy::ValidEntries,
+        )
+    }
+
+    /// 提交文本。有多项输入时先预览，即使只有一项可用也保留其余项的错误。
+    pub fn preview_text(
+        &self,
+        text: &str,
+        title: Option<String>,
+        folder: &Path,
+        auto_categorize: bool,
+        created_at: i64,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(
+            BatchInput::Text(text.to_owned(), BatchSource::Paste),
+            title,
+            folder.to_owned(),
+            auto_categorize,
+            created_at,
+            CountBy::Entries,
+        )
+    }
+
+    /// 导入文件。文本文件的每个非空行、种子及不支持的文件各算一项。
+    pub fn preview_paths(
+        &self,
+        paths: Vec<PathBuf>,
+        title: Option<String>,
+        folder: PathBuf,
+        auto_categorize: bool,
+        created_at: i64,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
+        self.submit_input(
+            BatchInput::Paths(paths),
+            title,
+            folder,
+            auto_categorize,
+            created_at,
+            CountBy::Entries,
+        )
+    }
+
+    fn submit_input(
+        &self,
+        input: BatchInput,
+        title: Option<String>,
+        folder: PathBuf,
+        auto_categorize: bool,
+        created_at: i64,
+        count_by: CountBy,
+    ) -> JoinHandle<Result<SubmitOutcome, Error>> {
         let shared = self.shared.clone();
         self.shared.runtime.spawn(async move {
-            if !folder.is_absolute() {
-                return Err(Error::RelativeFolder(folder));
-            }
-            let source = infer_paths_source(&paths);
-            let derived_title = batch_title.or_else(|| infer_paths_title(&paths));
-            let split = tokio::task::spawn_blocking({
-                let paths = paths.clone();
-                let folder = folder.clone();
-                move || intake::split_paths(&paths, &folder)
-            })
-            .await
-            .expect("拆分导入文件路径不会 panic")?;
             shared
-                .dispatch_parsed_intake(
-                    split,
-                    derived_title,
-                    source,
-                    folder,
-                    auto_categorize,
-                    created_at,
-                )
+                .dispatch_intake(input, title, folder, auto_categorize, created_at, count_by)
                 .await
         })
     }
@@ -208,6 +241,38 @@ impl Handle {
         self.shared.update_batch_item_override(id, item_id, modify)
     }
 
+    /// 为未解析的预览行补填一个链接，重新去重并探测。拒绝覆盖已解析的条目。
+    pub fn correct_batch_link(
+        &self,
+        id: BatchId,
+        item_id: BatchItemId,
+        text: &str,
+    ) -> Result<Batch, Error> {
+        let text = text.trim();
+        if text.contains(['\r', '\n']) {
+            return Err(intake::InputError::Unsupported.into());
+        }
+        let url = intake::link(text).map_err(|_| intake::InputError::Unsupported)?;
+        self.shared
+            .update_preview_item(id, item_id, |source, item| {
+                if !item.can_correct_link(source) {
+                    return Err(Error::InvalidInput("仅可补填未解析的链接".to_owned()));
+                }
+                let mut corrected = parsed_preview_item(
+                    item.id,
+                    item.ordinal,
+                    url.to_string(),
+                    BatchParsedInput::plain(url, Vec::new()),
+                );
+                if !corrected.probe_state.checkable() {
+                    return Err(intake::InputError::Unsupported.into());
+                }
+                corrected.batch_id = id;
+                *item = corrected;
+                Ok(matches!(item.probe_state, BatchProbeState::Probing))
+            })
+    }
+
     /// 开始下载批次中所有已勾选的可下载条目：不必等后台探测全部结束，按预览顺序连续排入队列并自动套用批次规则。
     pub fn start_batch(&self, id: BatchId, started_at: i64) -> JoinHandle<Result<Batch, Error>> {
         let shared = self.shared.clone();
@@ -237,17 +302,45 @@ impl Handle {
         id: BatchId,
         only_kind: Option<FailureKind>,
     ) -> Result<usize, Error> {
-        self.shared.retry_batch_failed(id, only_kind)
+        self.shared.retry_batch_failed(id, only_kind, None)
+    }
+
+    /// 仅重试指定编号中仍符合批次与失败类型的任务。空集合不执行任何操作。
+    pub fn retry_selected_failures(
+        &self,
+        id: BatchId,
+        only_kind: Option<FailureKind>,
+        ids: &[TaskId],
+    ) -> Result<usize, Error> {
+        self.shared.retry_batch_failed(id, only_kind, Some(ids))
     }
 
     /// 对批次中因插件未安装或已损坏（`FailureKind::Plugin`）而失败的网页视频子任务，安装/重装对应插件并自动继续重试。
     pub fn reinstall_batch_failed_plugins(&self, id: BatchId) -> Result<usize, Error> {
-        self.shared.reinstall_batch_failed_plugins(id)
+        self.shared.reinstall_batch_failed_plugins(id, None)
+    }
+
+    /// 仅为指定编号中仍因插件失败的任务重装插件。
+    pub fn reinstall_selected_plugins(&self, id: BatchId, ids: &[TaskId]) -> Result<usize, Error> {
+        self.shared.reinstall_batch_failed_plugins(id, Some(ids))
     }
 
     /// 用一条 cURL 命令中的同源请求头批量更新批次内缺请求头类失败项（如 401/403）并立即重试。
     pub fn apply_curl_to_batch_failed(&self, id: BatchId, curl_text: &str) -> Result<usize, Error> {
-        self.shared.apply_curl_to_batch_failed(id, curl_text)
+        self.shared
+            .apply_curl_to_batch_failed(id, curl_text, None, None)
+    }
+
+    /// 只向指定失败组内已选中且同源的任务应用请求头。
+    pub fn apply_curl_to_selected_failures(
+        &self,
+        id: BatchId,
+        kind: FailureKind,
+        ids: &[TaskId],
+        curl_text: &str,
+    ) -> Result<usize, Error> {
+        self.shared
+            .apply_curl_to_batch_failed(id, curl_text, Some(kind), Some(ids))
     }
 
     /// 批量放弃批次中某一失败种类（如「不支持 · 再试也一样」）的全部失败子任务。
@@ -259,7 +352,29 @@ impl Handle {
         let shared = self.shared.clone();
         self.shared
             .runtime
-            .spawn(async move { shared.discard_batch_failed_group(id, kind).await })
+            .spawn(async move { shared.discard_batch_failed_group(id, kind, None).await })
+    }
+
+    /// 只放弃指定编号中仍属于该失败组的任务。
+    pub fn discard_selected_failures(
+        &self,
+        id: BatchId,
+        kind: FailureKind,
+        ids: Vec<TaskId>,
+    ) -> JoinHandle<Result<usize, Error>> {
+        let shared = self.shared.clone();
+        self.shared
+            .runtime
+            .spawn(async move { shared.discard_batch_failed_group(id, kind, Some(ids)).await })
+    }
+
+    /// 移除预览。若任务已由其他入口启动，保留整个批次并返回错误。
+    pub fn discard_preview(&self, id: BatchId) -> Result<(), Error> {
+        if self.shared.delete_preview(id)? {
+            Ok(())
+        } else {
+            Err(crate::BatchError::AlreadyStarted(id).into())
+        }
     }
 
     /// 放弃整个批次：预览态直接取消探测并删除批次；已开始态停止并放弃未完成子任务、从列表移除已完成子任务（保留已完成文件）并删除批次。
@@ -268,6 +383,81 @@ impl Handle {
         self.shared
             .runtime
             .spawn(async move { shared.discard_batch(id).await })
+    }
+}
+
+fn parsed_preview_item(
+    id: BatchItemId,
+    ordinal: usize,
+    raw_text: String,
+    parsed: BatchParsedInput,
+) -> BatchItem {
+    let magnet_hash = magnet_info_hash(&parsed.url);
+    let content_id = if let Some(hash) = magnet_hash {
+        Some(RawContentId::Torrent { info_hash: hash })
+    } else {
+        parsed
+            .prefilled_media
+            .map(|(extractor, video_id)| RawContentId::Media {
+                extractor,
+                video_id,
+            })
+    };
+    let media_kind = parsed.prefilled_kind.unwrap_or_else(|| {
+        if parsed.url.scheme() == "magnet" || parsed.url.scheme() == "file" {
+            BatchMediaKind::Torrent
+        } else {
+            BatchMediaKind::Unknown
+        }
+    });
+    // 磁力链接无需联网探测即可在预览中就绪；其余进入后台限并发探测
+    let probe_state = if parsed.url.scheme() == "magnet" {
+        if content_id.is_some() {
+            BatchProbeState::Ready
+        } else {
+            BatchProbeState::Unusable {
+                reason: BatchUnusable::InvalidLink {
+                    detail: "磁力链接缺少有效的信息哈希".to_owned(),
+                },
+            }
+        }
+    } else {
+        BatchProbeState::Probing
+    };
+    let checked = probe_state.checkable();
+    let title = parsed
+        .prefilled_title
+        .map(|t| naming::clean_file_name(&t))
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
+    BatchItem {
+        id,
+        batch_id: BatchId(0),
+        ordinal,
+        raw_text: raw_text.clone(),
+        merged_lines: vec![raw_text],
+        merged_basis: None,
+        url: Some(parsed.url),
+        headers: parsed.headers,
+        checked,
+        user_toggled: false,
+        media_kind,
+        probe_state,
+        meta: BatchProbeMeta {
+            title,
+            extension: None,
+            size: parsed.prefilled_size,
+            exact_size: parsed.prefilled_exact_size,
+            duration_secs: parsed.prefilled_duration.map(|d| d.as_secs()),
+            resolution: parsed.prefilled_resolution,
+            live: false,
+            content_id,
+            selected_video_key: None,
+            has_video: media_kind.uses_video_preferences(),
+        },
+        duplicate: BatchDuplicate::None,
+        overrides: BatchItemOverride::default(),
+        task_id: None,
     }
 }
 
@@ -420,17 +610,41 @@ impl Shared {
         scopes
     }
 
-    async fn dispatch_parsed_intake(
+    async fn dispatch_intake(
         self: &Arc<Self>,
-        parsed: Vec<Result<Intake, Rejected>>,
+        input: BatchInput,
         batch_title: Option<String>,
-        source: BatchSource,
         folder: PathBuf,
         auto_categorize: bool,
         created_at: i64,
+        count_by: CountBy,
     ) -> Result<SubmitOutcome, Error> {
-        let valid_count = parsed.iter().filter(|r| r.is_ok()).count();
-        if valid_count <= 1 {
+        if !folder.is_absolute() {
+            return Err(Error::RelativeFolder(folder));
+        }
+        let (parsed, source, batch_title) = match input {
+            BatchInput::Text(text, source) => (
+                intake::split_text(&text, &folder, Some(count_by))?,
+                source,
+                batch_title,
+            ),
+            BatchInput::Paths(paths) => {
+                let source = infer_paths_source(&paths);
+                let title = batch_title.or_else(|| infer_paths_title(&paths));
+                let parsed = tokio::task::spawn_blocking({
+                    let folder = folder.clone();
+                    move || intake::split_paths(&paths, &folder)
+                })
+                .await
+                .expect("拆分导入文件路径不会 panic")?;
+                (parsed, source, title)
+            }
+        };
+        let count = match count_by {
+            CountBy::Entries => parsed.len(),
+            CountBy::ValidEntries => parsed.iter().filter(|entry| entry.is_ok()).count(),
+        };
+        if count <= 1 {
             let mut out = Vec::with_capacity(parsed.len());
             for item in parsed {
                 match item {
@@ -742,25 +956,7 @@ impl Shared {
             // 负数哨兵仅用于 create_batch 内部追踪 reconcile_preview_batch 合并前后的代表项敏感头（不触发 removed_ids，且 insert_batch 会覆写为数据库分配的正数 ID）
             let sentinel = BatchItemId(-(i64::try_from(ordinal).unwrap_or(0) + 1));
             match entry.parsed {
-                Ok(parsed) => {
-                    let magnet_hash = magnet_info_hash(&parsed.url);
-                    let content_id = if let Some(hash) = magnet_hash {
-                        Some(RawContentId::Torrent { info_hash: hash })
-                    } else {
-                        parsed
-                            .prefilled_media
-                            .map(|(extractor, video_id)| RawContentId::Media {
-                                extractor,
-                                video_id,
-                            })
-                    };
-                    let media_kind = parsed.prefilled_kind.unwrap_or_else(|| {
-                        if parsed.url.scheme() == "magnet" || parsed.url.scheme() == "file" {
-                            BatchMediaKind::Torrent
-                        } else {
-                            BatchMediaKind::Unknown
-                        }
-                    });
+                Ok(mut parsed) => {
                     // 校验 HTTP(S) 请求头并剥离非 HTTP(S) 链接的请求头
                     let sanitized_headers = if matches!(parsed.url.scheme(), "http" | "https") {
                         let mut bad_header = None;
@@ -808,55 +1004,13 @@ impl Shared {
                     } else {
                         sanitized_headers
                     };
-                    // 磁力链接无需联网探测即可在预览中就绪；其余进入后台限并发探测
-                    let probe_state = if parsed.url.scheme() == "magnet" {
-                        if content_id.is_some() {
-                            BatchProbeState::Ready
-                        } else {
-                            BatchProbeState::Unusable {
-                                reason: BatchUnusable::InvalidLink {
-                                    detail: "磁力链接缺少有效的信息哈希".to_owned(),
-                                },
-                            }
-                        }
-                    } else {
-                        BatchProbeState::Probing
-                    };
-                    let checked = probe_state.checkable();
-                    let title = parsed
-                        .prefilled_title
-                        .map(|t| naming::clean_file_name(&t))
-                        .filter(|t| !t.trim().is_empty())
-                        .or_else(|| crate::batch::magnet_explicit_dn(&parsed.url));
-                    items.push(BatchItem {
-                        id: sentinel,
-                        batch_id: BatchId(0),
+                    parsed.headers = stored_headers;
+                    items.push(parsed_preview_item(
+                        sentinel,
                         ordinal,
-                        raw_text: entry.raw_text.clone(),
-                        merged_lines: vec![entry.raw_text],
-                        merged_basis: None,
-                        url: Some(parsed.url),
-                        headers: stored_headers,
-                        checked,
-                        user_toggled: false,
-                        media_kind,
-                        probe_state,
-                        meta: BatchProbeMeta {
-                            title,
-                            extension: None,
-                            size: parsed.prefilled_size,
-                            exact_size: parsed.prefilled_exact_size,
-                            duration_secs: parsed.prefilled_duration.map(|d| d.as_secs()),
-                            resolution: parsed.prefilled_resolution,
-                            live: false,
-                            content_id,
-                            selected_video_key: None,
-                            has_video: media_kind.uses_video_preferences(),
-                        },
-                        duplicate: BatchDuplicate::None,
-                        overrides: BatchItemOverride::default(),
-                        task_id: None,
-                    });
+                        entry.raw_text,
+                        parsed,
+                    ));
                 }
                 Err(reason) => {
                     items.push(BatchItem {
@@ -2022,23 +2176,7 @@ impl Shared {
         item_id: BatchItemId,
         modify: impl FnOnce(&mut BatchItemOverride),
     ) -> Result<Batch, Error> {
-        let (batch, needs_reprobe) = {
-            let mut store = lock(&self.store);
-            let tasks = self.tasks_in(&mut store)?;
-            let discarding = lock(&self.discarding).clone();
-            let tx = store.transaction()?;
-            let applied = self.apply_unsaved(&tx)?;
-            let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-            if batch.phase != BatchPhase::Previewing {
-                return Err(crate::BatchError::AlreadyStarted(id).into());
-            }
-            let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
-                return Err(crate::BatchError::ItemNotFound {
-                    batch: id,
-                    item: item_id,
-                }
-                .into());
-            };
+        self.update_preview_item(id, item_id, |_, item| {
             let old_ov = item.overrides.clone();
             let mut overrides = old_ov.clone();
             modify(&mut overrides);
@@ -2068,6 +2206,35 @@ impl Shared {
                     cancel_and_restart = true;
                 }
             }
+            Ok(cancel_and_restart)
+        })
+    }
+
+    /// 修改单条预览并重新计算重复项。回调返回是否需要重新启动探测。
+    fn update_preview_item(
+        self: &Arc<Self>,
+        id: BatchId,
+        item_id: BatchItemId,
+        modify: impl FnOnce(&BatchSource, &mut BatchItem) -> Result<bool, Error>,
+    ) -> Result<Batch, Error> {
+        let (batch, needs_reprobe) = {
+            let mut store = lock(&self.store);
+            let tasks = self.tasks_in(&mut store)?;
+            let discarding = lock(&self.discarding).clone();
+            let tx = store.transaction()?;
+            let applied = self.apply_unsaved(&tx)?;
+            let mut batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+            if batch.phase != BatchPhase::Previewing {
+                return Err(crate::BatchError::AlreadyStarted(id).into());
+            }
+            let Some(item) = batch.items.iter_mut().find(|i| i.id == item_id) else {
+                return Err(crate::BatchError::ItemNotFound {
+                    batch: id,
+                    item: item_id,
+                }
+                .into());
+            };
+            let cancel_and_restart = modify(&batch.source, item)?;
             let item_ephemeral = lock(&self.ephemeral_batch_headers).clone();
             let task_ephemeral = lock(&self.ephemeral_headers).clone();
             let item_scopes = self.batch_item_account_scopes(&batch);
@@ -2593,66 +2760,73 @@ impl Shared {
         Ok(count)
     }
 
+    fn failed_members(
+        &self,
+        store: &mut store::Store,
+        id: BatchId,
+        kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
+    ) -> Result<Vec<Task>, Error> {
+        let selected = ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+        let mut members = self.batch_member_tasks(store, id)?;
+        members.retain(|task| {
+            let Status::Failed(failure) = &task.status else {
+                return false;
+            };
+            selected.as_ref().is_none_or(|ids| ids.contains(&task.id))
+                && kind.is_none_or(|kind| failure.kind == kind)
+        });
+        Ok(members)
+    }
+
     fn retry_batch_failed(
         self: &Arc<Self>,
         id: BatchId,
         only_kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
+    ) -> Result<usize, Error> {
+        self.resume_failed_members(id, only_kind, ids, Action::Resume, Run::Resume)
+    }
+
+    fn reinstall_batch_failed_plugins(
+        self: &Arc<Self>,
+        id: BatchId,
+        ids: Option<&[TaskId]>,
+    ) -> Result<usize, Error> {
+        self.resume_failed_members(
+            id,
+            Some(FailureKind::Plugin),
+            ids,
+            Action::InstallPlugin,
+            Run::InstallPlugin,
+        )
+    }
+
+    fn resume_failed_members(
+        self: &Arc<Self>,
+        id: BatchId,
+        kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
+        action: Action,
+        run: Run,
     ) -> Result<usize, Error> {
         let _entered = self.runtime.enter();
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
-        let members = self.batch_member_tasks(&mut store, id)?;
+        let members = self.failed_members(&mut store, id, kind, ids)?;
         let mut count = 0;
         for task in members {
-            let Status::Failed(ref failure) = task.status else {
-                continue;
-            };
-            if let Some(wanted) = only_kind {
-                if failure.kind != wanted {
-                    continue;
-                }
-            } else if !failure.kind.retry_helps() {
+            if kind.is_none() && !matches!(&task.status, Status::Failed(f) if f.kind.retry_helps())
+            {
                 continue;
             }
-            if !self.plan(&task).actions.contains(&Action::Resume) {
+            if !self.plan(&task).actions.contains(&action) {
                 continue;
             }
-            match self.resume_in(&mut store, task.id, Run::Resume, false) {
-                Ok(_) => count += 1,
-                Err(err @ (Error::Store(_) | Error::Closed)) => return Err(err),
-                Err(_) => {}
-            }
-        }
-        Ok(count)
-    }
-
-    fn reinstall_batch_failed_plugins(self: &Arc<Self>, id: BatchId) -> Result<usize, Error> {
-        let _entered = self.runtime.enter();
-        let mut store = lock(&self.store);
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(Error::Closed);
-        }
-        let members = self.batch_member_tasks(&mut store, id)?;
-        let mut count = 0;
-        for task in members {
-            let Status::Failed(ref failure) = task.status else {
-                continue;
-            };
-            if failure.kind != FailureKind::Plugin {
-                continue;
-            }
-            if !self.plan(&task).actions.contains(&Action::InstallPlugin) {
-                continue;
-            }
-            match self.resume_in(&mut store, task.id, Run::InstallPlugin, false) {
-                Ok(_) => count += 1,
-                Err(err @ (Error::Store(_) | Error::Closed | Error::PluginUnavailable)) => {
-                    return Err(err);
-                }
-                Err(_) => {}
-            }
+            self.resume_in(&mut store, task.id, run, false)?;
+            count += 1;
         }
         Ok(count)
     }
@@ -2661,6 +2835,8 @@ impl Shared {
         self: &Arc<Self>,
         id: BatchId,
         curl_text: &str,
+        kind: Option<FailureKind>,
+        ids: Option<&[TaskId]>,
     ) -> Result<usize, Error> {
         let request = curl::parse(curl_text).map_err(intake::InputError::Curl)?;
         for (name, value) in &request.headers {
@@ -2671,7 +2847,7 @@ impl Shared {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
-        let members = self.batch_member_tasks(&mut store, id)?;
+        let members = self.failed_members(&mut store, id, kind, ids)?;
         let mut targets: Vec<(TaskId, Vec<(String, String)>)> = Vec::new();
         {
             let running = lock(&self.running);
@@ -2738,11 +2914,8 @@ impl Shared {
         }
         let mut resumed = 0;
         for (tid, _) in targets {
-            match self.resume_in(&mut store, tid, Run::Resume, false) {
-                Ok(_) => resumed += 1,
-                Err(err @ (Error::Store(_) | Error::Closed)) => return Err(err),
-                Err(_) => {}
-            }
+            self.resume_in(&mut store, tid, Run::Resume, false)?;
+            resumed += 1;
         }
         Ok(resumed)
     }
@@ -2751,12 +2924,12 @@ impl Shared {
         self: &Arc<Self>,
         id: BatchId,
         kind: FailureKind,
+        ids: Option<Vec<TaskId>>,
     ) -> Result<usize, Error> {
         let target_ids: Vec<TaskId> = {
             let mut store = lock(&self.store);
-            self.batch_member_tasks(&mut store, id)?
+            self.failed_members(&mut store, id, Some(kind), ids.as_deref())?
                 .into_iter()
-                .filter(|t| matches!(&t.status, Status::Failed(f) if f.kind == kind))
                 .map(|t| t.id)
                 .collect()
         };
@@ -2766,32 +2939,30 @@ impl Shared {
         let mut removed = 0;
         let mut first_err: Option<Error> = None;
         for tid in target_ids {
-            let task = match self.task(tid) {
-                Ok(t) => t,
-                Err(Error::NotFound(_)) => continue,
-                Err(err) => {
-                    first_err.get_or_insert(err);
+            // 清理前一个任务期间，后续任务可能已恢复。复查与登记放弃必须共用一次存储锁。
+            let job = {
+                let mut store = lock(&self.store);
+                let task = match self.task_in(&mut store, tid) {
+                    Ok(t) => t,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(err) => {
+                        first_err.get_or_insert(err);
+                        continue;
+                    }
+                };
+                if task.batch_id != Some(id)
+                    || !matches!(&task.status, Status::Failed(f) if f.kind == kind)
+                    || lock(&self.running).contains_key(&tid)
+                {
                     continue;
                 }
+                handle.discard_in(tid, &mut store)
             };
-            if !matches!(&task.status, Status::Failed(f) if f.kind == kind) {
-                continue;
-            }
-            if self.plan(&task).actions.contains(&Action::Forget) {
-                match handle.forget(tid).await.expect("移除任务协程不会 panic") {
-                    Ok(()) => removed += 1,
-                    Err(Error::NotFound(_)) => {}
-                    Err(err) => {
-                        first_err.get_or_insert(err);
-                    }
-                }
-            } else {
-                match handle.discard(tid).await.expect("放弃任务协程不会 panic") {
-                    Ok(_) => removed += 1,
-                    Err(Error::NotFound(_)) => {}
-                    Err(err) => {
-                        first_err.get_or_insert(err);
-                    }
+            match job.await.expect("放弃任务协程不会 panic") {
+                Ok(_) => removed += 1,
+                Err(Error::NotFound(_)) => {}
+                Err(err) => {
+                    first_err.get_or_insert(err);
                 }
             }
         }
@@ -2801,25 +2972,25 @@ impl Shared {
         Ok(removed)
     }
 
+    fn delete_preview(&self, id: BatchId) -> Result<bool, Error> {
+        let mut store = lock(&self.store);
+        let tx = store.transaction()?;
+        let applied = self.apply_unsaved(&tx)?;
+        let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
+        if batch.phase != BatchPhase::Previewing {
+            return Ok(false);
+        }
+        let item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
+        batch_store::delete_batch(&tx, id)?;
+        self.commit(tx, applied)?;
+        self.cancel_batch_prober(id);
+        self.clear_batch_ephemeral(id, &item_ids);
+        self.events.send(Event::BatchRemoved { id });
+        Ok(true)
+    }
+
     async fn discard_batch(self: &Arc<Self>, id: BatchId) -> Result<Vec<Leftover>, Error> {
-        let preview_deleted = {
-            let mut store = lock(&self.store);
-            let tx = store.transaction()?;
-            let applied = self.apply_unsaved(&tx)?;
-            let batch = batch_store::get_batch(&tx, id)?.ok_or(Error::BatchNotFound(id))?;
-            if batch.phase == BatchPhase::Previewing {
-                let item_ids: Vec<BatchItemId> = batch.items.iter().map(|i| i.id).collect();
-                batch_store::delete_batch(&tx, id)?;
-                self.commit(tx, applied)?;
-                self.cancel_batch_prober(id);
-                self.clear_batch_ephemeral(id, &item_ids);
-                self.events.send(Event::BatchRemoved { id });
-                true
-            } else {
-                false
-            }
-        };
-        if preview_deleted {
+        if self.delete_preview(id)? {
             return Ok(Vec::new());
         }
 

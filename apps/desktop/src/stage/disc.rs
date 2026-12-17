@@ -135,26 +135,28 @@ pub fn corner_disc(width: f32, height: f32, cx: &App) -> Div {
 /// 盘内读数，圆盘半径为 `radius`：状态小字、大字与一行说明，居中。
 pub fn readout(readout: &Readout, radius: f32) -> Div {
     let width = TEXT_WIDTH.min(2. * (radius - DISC_PADDING));
+    let figure_size = FIGURE_SIZE.min(width / 4.);
+    let phrase_size = PHRASE_SIZE.min(width / 5.);
     let big = match &readout.big {
         Big::Figure { number, unit } => div()
             .flex()
             .items_baseline()
-            .text_size(px(FIGURE_SIZE))
-            .line_height(px(FIGURE_SIZE))
+            .text_size(px(figure_size))
+            .line_height(px(figure_size))
             .font_weight(FontWeight::LIGHT)
             .child(number.clone())
             .children(unit.clone().map(|unit| {
                 div()
                     .ml(px(3.))
-                    .text_size(px(FIGURE_SIZE * 0.4))
+                    .text_size(px(figure_size * 0.4))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(theme::ink_2())
                     .child(unit)
             })),
         Big::Phrase(text) => div()
             .max_w(px(width))
-            .text_size(px(PHRASE_SIZE))
-            .line_height(px(PHRASE_SIZE * 1.3))
+            .text_size(px(phrase_size))
+            .line_height(px(phrase_size * 1.3))
             .font_weight(FontWeight::MEDIUM)
             .truncate()
             .child(text.clone()),
@@ -163,7 +165,7 @@ pub fn readout(readout: &Readout, radius: f32) -> Div {
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(10.))
+        .gap(px(if radius < 100. { 5. } else { 10. }))
         .text_center()
         .child(
             div()

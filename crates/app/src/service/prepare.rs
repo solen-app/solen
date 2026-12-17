@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use super::plugins::{Claim, Suggest};
 use super::resolve::{PluginResolved, Resolved};
-use super::{Control, Ending, Event, Run, RunningGuard, Shared, lock};
+use super::{Control, Ending, Event, OutputPreview, Run, RunningGuard, Shared, lock, output};
 use crate::intake::{self, Intake};
 use crate::page::{Check, Found, StreamMedia};
 use crate::store::{self, NewPending};
@@ -92,7 +92,7 @@ pub struct DuplicateOffer {
     pub name: String,
     /// 自动编号后的建议文件名/主名
     pub suggested: String,
-    /// 是否允许覆盖（当且仅当没有其他未完成任务占用此路径或任务目录时为 true）
+    /// 能否覆盖本次要写出的目标。未完成任务占用时不允许覆盖。
     pub can_overwrite: bool,
 }
 
@@ -110,7 +110,7 @@ pub enum DuplicateChoice {
 /// 停下等用户时给出的可选项；在等什么（[`Ask`]）由它得出。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
-    /// HLS / DASH 有两档以上：各档变体、音轨、时长、是否直播
+    /// HLS / DASH 有可选画质或音轨：各档变体、音轨、时长、是否直播
     Quality(Box<Probe>),
     /// 网页视频解析出的各档画质
     WebQuality(Box<Resolved>),
@@ -132,7 +132,7 @@ pub enum Offer {
     /// 用户自己打开了网页（[`Answer::OpenPage`]）：网页由宿主显示着，找到的流随时列在里面；任务不自己往下走，等用户说
     /// 找好了（[`Answer::Found`]）
     Browsing(Vec<StreamOption>),
-    /// 目标目录已有同名文件（设置「重名时 = 询问」），等用户选另存、覆盖或改名
+    /// 名称已占用（设置「重名时 = 询问」），等待选择另存、覆盖或改名
     Duplicate(DuplicateOffer),
     /// 插件要求登录或重登账号后才能继续访问（仅含非敏感插件与等待目标摘要，不含交互表单或二维码）
     AccountRequired(AccountOffer),
@@ -194,7 +194,7 @@ pub enum Answer {
     Files { wanted: Vec<i32>, folder: PathBuf },
     /// 单个文件（认出文件的 [`Offer::Confirm`]）：保存目录
     File { folder: PathBuf },
-    /// 网页里找到的流（[`Offer::Streams`]）：用可选项里的第几条，须是探测成功的；它有两档以上时接着停下选画质
+    /// 网页里找到的流（[`Offer::Streams`]）：采用探测成功的第几条，接着按流的类型和设置决定是否等待选择
     Stream(usize),
     /// 打开网页、由用户在里面找（[`Offer::Streams`]）：要的不在找到的流里，或要先登录、换一集、点播放
     OpenPage,
@@ -224,7 +224,7 @@ pub(super) enum Entry {
     Install(Box<PluginOffer>),
     /// 不装插件：不查认领，从自己取这个地址走起
     Unclaimed,
-    /// 用网页里找到的这条流：有两档以上时停下选画质，否则定下
+    /// 采用网页里找到的流，按类型进入确认或下载
     Stream(Box<Adopted>),
     /// 打开网页、由用户在里面找
     Page,
@@ -619,10 +619,20 @@ fn hls_draft(
     }
 }
 
-/// 认出 HLS / DASH（探测结果 `probe`，来历 `origin` 同 [`hls_draft`]）之后：
-/// - 设了画质上限且主播放列表有标明分辨率的变体、未开开始前确认时，直接沿用核心按上限与取向选定的变体
-///   （合规最高档，全部超限时自动回退为短边最小的最低档）并锁定具体身份开始；
-/// - 未设上限或开启开始前确认时，两档以上停在 [`Offer::Quality`]，单档按开始前确认决定停下或直接开始。
+/// 同一音轨的低码率备选不算独立选项。只看当前画质引用的音频组。
+fn multiple_audio(probe: &Probe) -> bool {
+    probe.master.as_ref().is_some_and(|master| {
+        let group = master.selected.variant.audio_group.as_ref();
+        master
+            .audio
+            .iter()
+            .filter(|track| track.separate && !track.alternate && Some(&track.group) == group)
+            .nth(1)
+            .is_some()
+    })
+}
+
+/// 批次按统一规则开始。单任务的画质上限只决定推荐画质，不代替开始前确认或音轨选择。
 fn hls_next_with_rule(
     task: &Task,
     probe: Box<Probe>,
@@ -649,28 +659,13 @@ fn hls_next_with_rule(
             origin.as_ref(),
         )));
     }
-    let has_sized_variant = probe
-        .master
-        .as_ref()
-        .is_some_and(|master| master.variants.iter().any(|v| v.resolution.is_some()));
-    if settings.max_height.is_some() && has_sized_variant && !settings.confirm_before_start {
-        let preference = default_preference(&probe);
-        let folder = categorized(task, folder, settings, crate::Category::Video);
-        return Next::Settle(Box::new(hls_draft(
-            task,
-            &probe,
-            preference,
-            OutputKind::Mp4,
-            false,
-            folder,
-            origin.as_ref(),
-        )));
-    }
-    let several = probe
-        .master
-        .as_ref()
-        .is_some_and(|master| master.variants.len() >= 2);
-    let offer = if several {
+    let choose_quality = probe.master.as_ref().is_some_and(|master| {
+        let auto_select = !settings.confirm_before_start
+            && settings.max_height.is_some()
+            && master.variants.iter().any(|v| v.resolution.is_some());
+        master.variants.len() >= 2 && !auto_select
+    });
+    let offer = if choose_quality || multiple_audio(&probe) {
         Offer::Quality(probe)
     } else if settings.confirm_before_start {
         Offer::Confirm(Recognized::Hls(probe))
@@ -815,6 +810,93 @@ pub(super) struct AddMeta {
     pub force_auto_number: bool,
     pub plugin_account: Option<String>,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
+}
+
+fn apply_preset(draft: &mut Draft, preset: super::replace::RedownloadPreset) {
+    draft.auto_number = true;
+    draft.overwrite = false;
+    if let DraftKind::File { chunk_size, .. } = &mut draft.kind
+        && let Some(size) = preset.chunk_size
+    {
+        *chunk_size = Some(size);
+    }
+    if draft.custom_name.is_none() {
+        draft.custom_name = Some(preset.custom_name);
+    }
+    if let (
+        Some((preset_out, preset_ao)),
+        DraftKind::Hls {
+            output, audio_only, ..
+        },
+    ) = (preset.hls_mode, &mut draft.kind)
+    {
+        if preset_ao {
+            *audio_only = true;
+            *output = OutputKind::Mp4;
+        } else if !*audio_only {
+            *output = preset_out;
+        }
+    }
+    if let (Some((_, want_container)), DraftKind::Web(web)) = (preset.web_mode, &mut draft.kind)
+        && want_container == crate::web::Container::Matroska
+        && web.container == crate::web::Container::Mp4
+    {
+        web.container = crate::web::Container::Matroska;
+        web.ext = if web.video.is_none() {
+            "mka".to_owned()
+        } else {
+            "mkv".to_owned()
+        };
+    }
+}
+
+impl Offer {
+    fn torrent_info(&self) -> Option<&TorrentInfo> {
+        match self {
+            Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => Some(info),
+            _ => None,
+        }
+    }
+}
+
+impl super::Handle {
+    /// 预览确认后的输出路径。只读取任务与目录，不创建文件、不预留名称。
+    /// 目标可能在网络盘上，界面应从后台线程调用。
+    pub fn preview_output(
+        &self,
+        id: TaskId,
+        answer: &Answer,
+        name: Option<&str>,
+    ) -> Result<OutputPreview, Error> {
+        let (draft, base, torrent, taken) = {
+            let mut store = lock(&self.shared.store);
+            if self.shared.closed.load(Ordering::Relaxed) {
+                return Err(Error::Closed);
+            }
+            if lock(&self.shared.discarding).contains(&id) {
+                return Err(Error::Discarding(id));
+            }
+            let tx = store.transaction()?;
+            let task = store::get(&tx, id)?.ok_or(Error::NotFound(id))?;
+            let offers = lock(&self.shared.offers);
+            let asked = offers
+                .get(&id)
+                .ok_or_else(|| Error::InvalidInput(format!("{id}没有在等选择")))?;
+            let draft = self
+                .shared
+                .output_draft(&tx, &task, asked, answer.clone(), name)?;
+            let info = asked.offer.torrent_info();
+            let rule = if task.batch_id.is_some() {
+                crate::batch_store::task_rule(&tx, id)?
+            } else {
+                None
+            };
+            let base = output::draft_base(&draft, info, rule.as_ref())?;
+            let torrent = info.map(|info| (info.single_file(), info.info_hash.clone()));
+            (draft, base, torrent, store::taken_paths(&tx)?)
+        };
+        output::preview(&draft, &base, torrent, &taken)
+    }
 }
 
 impl Shared {
@@ -1082,7 +1164,23 @@ impl Shared {
     }
 
     /// 见 [`crate::Handle::choose`]；调用方须在运行时里。
-    pub(super) fn choose(self: &Arc<Self>, id: TaskId, answer: Answer) -> Result<Task, Error> {
+    pub(super) fn choose(
+        self: &Arc<Self>,
+        id: TaskId,
+        answer: Answer,
+        name: Option<&str>,
+    ) -> Result<Task, Error> {
+        if name.is_some()
+            && !matches!(
+                answer,
+                Answer::Hls { .. }
+                    | Answer::Web { .. }
+                    | Answer::Files { .. }
+                    | Answer::File { .. }
+            )
+        {
+            return Err(Error::InvalidInput("当前步骤不能指定输出名称".to_owned()));
+        }
         let mut store = lock(&self.store);
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
@@ -1148,7 +1246,7 @@ impl Shared {
                     }
                 }
             }
-            let entry = self.entry_for(&tx, &mut task, asked, answer)?;
+            let entry = self.entry_for(&tx, &mut task, asked, answer, name)?;
             if matches!(entry, Entry::Page) {
                 lock(&self.browsing_pages).insert(id);
             } else {
@@ -1384,6 +1482,7 @@ impl Shared {
                     status: task.status,
                     result: None,
                     total: None,
+                    recording: None,
                     leftovers: Vec::new(),
                     unsaved: None,
                 });
@@ -1442,15 +1541,13 @@ impl Shared {
         });
     }
 
-    /// 准备中知道了更好的名字：换掉标题（整理成文件主名，什么都不剩或与 `task` 里的相同时不动；属于批次的任务同步套用批次命名模板），发
-    /// [`Event::Changed`]。
-    pub(super) fn rename(&self, flow: &Flow, task: &Task, title: &str) -> Result<(), Stop> {
-        let cleaned = naming::clean_title(title);
+    /// 调用方按来源整理标题。文件名保留扩展名，以便确认时按完整名称分类。
+    fn rename(&self, flow: &Flow, task: &Task, cleaned: String) -> Result<(), Stop> {
         if cleaned.is_empty() {
             return Ok(());
         }
         let formatted = if task.batch_id.is_some()
-            && let Ok(Some(rule)) = self.batch_rule(flow.id)
+            && let Some(rule) = self.batch_rule(flow.id).map_err(|error| Stop::of(&error))?
         {
             super::format_filename_with_rule(&cleaned, &task.spec.url, &rule)
         } else {
@@ -1484,6 +1581,7 @@ impl Shared {
         };
         if rule.is_none()
             && !settings.confirm_before_start
+            && !multiple_audio(&probe)
             && let Some((preset_output, preset_audio_only)) =
                 self.redownload_preset(task.id).and_then(|p| p.hls_mode)
         {
@@ -1861,14 +1959,14 @@ impl Shared {
         let forced_name = self.redownload_preset(task.id).map(|p| p.custom_name);
         let name = forced_name
             .unwrap_or_else(|| resolved_file_name(&info, origin.as_ref(), suggested.as_deref()));
-        self.rename(flow, task, &name)?;
+        let cat = settings.categories.classify_file(&name);
+        self.rename(flow, task, name)?;
         Ok(if settings.confirm_before_start {
             Next::ask(Asked {
                 origin,
                 ..Asked::plain(Offer::Confirm(Recognized::File(Box::new(info))))
             })
         } else {
-            let cat = settings.categories.classify_file(&name);
             let folder = categorized(task, folder, settings, cat);
             Next::Settle(Box::new(file_draft(
                 task,
@@ -2193,7 +2291,7 @@ impl Shared {
                 .in_page(flow, &task, folder, settings, failure, false)
                 .await;
         }
-        self.rename(flow, &task, &resolved.media.title)?;
+        self.rename(flow, &task, naming::clean_title(&resolved.media.title))?;
         let batch_rule = if task.batch_id.is_some() {
             self.batch_rule(task.id).map_err(|e| Stop::of(&e))?
         } else {
@@ -2210,11 +2308,7 @@ impl Shared {
                 resolved.preferred
             };
             let option = &resolved.choices[chosen];
-            let cat = if option.video.is_none() && option.audio.is_some() {
-                crate::Category::Audio
-            } else {
-                crate::Category::Video
-            };
+            let cat = settings.categories.classify_web(option);
             let folder = categorized(&task, folder, settings, cat);
             return Ok(Next::Settle(Box::new(web_draft(
                 &task, &resolved, chosen, folder,
@@ -2250,15 +2344,7 @@ impl Shared {
             && (single_video_only || (settings.max_height.is_some() && has_sized_video));
         Ok(if auto_pick {
             let option = &resolved.choices[resolved.preferred];
-            let cat = if option.is_generic_asset() {
-                settings
-                    .categories
-                    .classify_file(&format!("asset.{}", option.ext))
-            } else if option.video.is_none() && option.audio.is_some() {
-                crate::Category::Audio
-            } else {
-                crate::Category::Video
-            };
+            let cat = settings.categories.classify_web(option);
             let folder = categorized(&task, folder, settings, cat);
             Next::Settle(Box::new(web_draft(
                 &task,
@@ -2413,7 +2499,7 @@ impl Shared {
             .probe(&source)
             .await
             .map_err(|error| Stop::Failed(Failure::of(&error)))?;
-        self.rename(flow, task, &resolved.media.title)?;
+        self.rename(flow, task, naming::clean_title(&resolved.media.title))?;
         let title = naming::clean_title(&resolved.media.title);
         let origin = Origin {
             url,
@@ -2466,7 +2552,7 @@ impl Shared {
             .await
             .expect("读种子信息不会 panic，运行时关闭时本任务也一起丢弃")
             .map_err(|error| Stop::failed(FailureKind::Malformed, error.to_string()))?;
-        self.rename(flow, task, &info.name)?;
+        self.rename(flow, task, naming::clean_title(&info.name))?;
         let in_batch = task.batch_id.is_some()
             && self
                 .batch_rule(task.id)
@@ -2505,42 +2591,7 @@ impl Shared {
             draft.overwrite = false;
         }
         if let Some(preset) = lock(&self.redownload_presets).remove(&flow.id) {
-            draft.auto_number = true;
-            draft.overwrite = false;
-            if let DraftKind::File { chunk_size, .. } = &mut draft.kind
-                && let Some(size) = preset.chunk_size
-            {
-                *chunk_size = Some(size);
-            }
-            if draft.custom_name.is_none() {
-                draft.custom_name = Some(preset.custom_name);
-            }
-            if let (
-                Some((preset_out, preset_ao)),
-                DraftKind::Hls {
-                    output, audio_only, ..
-                },
-            ) = (preset.hls_mode, &mut draft.kind)
-            {
-                if preset_ao {
-                    *audio_only = true;
-                    *output = OutputKind::Mp4;
-                } else if !*audio_only {
-                    *output = preset_out;
-                }
-            }
-            if let (Some((_, want_container)), DraftKind::Web(web)) =
-                (preset.web_mode, &mut draft.kind)
-                && want_container == crate::web::Container::Matroska
-                && web.container == crate::web::Container::Mp4
-            {
-                web.container = crate::web::Container::Matroska;
-                web.ext = if web.video.is_none() {
-                    "mka".to_owned()
-                } else {
-                    "mkv".to_owned()
-                };
-            }
+            apply_preset(&mut draft, preset);
         }
         let original = draft.clone();
         let batch_rule = if self.get(flow.id).is_ok_and(|t| t.batch_id.is_some()) {
@@ -2657,37 +2708,18 @@ impl Shared {
         Ok(task)
     }
 
-    /// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报
-    /// [`Error::InvalidInput`]。选择带来的请求头写进 `tx` 与 `task`（私密任务按内存边界脱敏）。
-    fn entry_for(
+    /// 只读地核对本次选择，预览与提交都使用同一份草稿规则。
+    fn output_draft(
         &self,
         tx: &Transaction<'_>,
-        task: &mut Task,
+        task: &Task,
         asked: &Asked,
         answer: Answer,
-    ) -> Result<Entry, Error> {
+        name: Option<&str>,
+    ) -> Result<Draft, Error> {
         let id = task.id;
         let origin = asked.origin.as_ref();
-        let draft = match (&asked.offer, answer) {
-            (_, Answer::Headers(headers)) => {
-                for (name, value) in &headers {
-                    check_option_header(name, value).map_err(Error::InvalidInput)?;
-                }
-                if intake::torrent_source(&task.spec.url) {
-                    return Err(Error::InvalidInput(format!("{id}没有请求头")));
-                }
-                task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
-                return Ok(Entry::Fresh);
-            }
-            (Offer::AccountRequired(_), _) => {
-                return Err(Error::InvalidInput(
-                    "请通过插件原生登录入口完成账号授权".to_owned(),
-                ));
-            }
-            (Offer::Components(offer), Answer::Install) => {
-                return Ok(Entry::Install(Box::new(offer.clone())));
-            }
-            (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
+        let mut draft = match (&asked.offer, answer) {
             (
                 Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)),
                 Answer::Hls {
@@ -2710,42 +2742,6 @@ impl Shared {
                     }
                 }
                 hls_draft(task, probe, preference, output, audio_only, folder, origin)
-            }
-            (Offer::Streams(options), Answer::Stream(index)) => {
-                let picked = options
-                    .get(index)
-                    .zip(asked.streams.get(index))
-                    .ok_or_else(|| {
-                        Error::InvalidInput(format!(
-                            "没有第 {index} 条流：只有 {} 条",
-                            options.len()
-                        ))
-                    })?;
-                let (
-                    StreamOption {
-                        probed: Ok(media), ..
-                    },
-                    Some(origin),
-                ) = picked
-                else {
-                    return Err(Error::InvalidInput(format!(
-                        "第 {index} 条流没探测成，不能用"
-                    )));
-                };
-                return Ok(Entry::Stream(Box::new(Adopted {
-                    media: media.clone(),
-                    origin: origin.clone(),
-                })));
-            }
-            (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
-            (Offer::Browsing(options), Answer::Found) => {
-                if options.iter().all(|option| option.probed.is_err()) {
-                    return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
-                }
-                return Ok(Entry::Found(Box::new(Asked {
-                    offer: Offer::Streams(options.clone()),
-                    ..asked.clone()
-                })));
             }
             (Offer::WebQuality(resolved), Answer::Web { choice, folder }) => {
                 absolute(&folder)?;
@@ -2782,6 +2778,86 @@ impl Shared {
                 let suggested = self.ephemeral_filename(id);
                 file_draft(task, info, folder, origin, suggested.as_deref())
             }
+            _ => {
+                return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
+            }
+        };
+        if let Some(preset) = self.redownload_preset(id) {
+            apply_preset(&mut draft, preset);
+        }
+        if let Some(name) = name {
+            output::set_name(&mut draft, asked.offer.torrent_info(), name)?;
+        }
+        Ok(draft)
+    }
+
+    /// 用户对 `asked` 里的可选项的选择 `answer` 让任务 `task` 接着从哪里走：对不上、选的不在可选项里时报
+    /// [`Error::InvalidInput`]。选择带来的请求头写进 `tx` 与 `task`（私密任务按内存边界脱敏）。
+    fn entry_for(
+        &self,
+        tx: &Transaction<'_>,
+        task: &mut Task,
+        asked: &Asked,
+        answer: Answer,
+        name: Option<&str>,
+    ) -> Result<Entry, Error> {
+        let id = task.id;
+        let draft = match (&asked.offer, answer) {
+            (_, Answer::Headers(headers)) => {
+                for (name, value) in &headers {
+                    check_option_header(name, value).map_err(Error::InvalidInput)?;
+                }
+                if intake::torrent_source(&task.spec.url) {
+                    return Err(Error::InvalidInput(format!("{id}没有请求头")));
+                }
+                task.spec.headers = self.persist_headers_respecting_ephemeral(tx, id, headers)?;
+                return Ok(Entry::Fresh);
+            }
+            (Offer::AccountRequired(_), _) => {
+                return Err(Error::InvalidInput(
+                    "请通过插件原生登录入口完成账号授权".to_owned(),
+                ));
+            }
+            (Offer::Components(offer), Answer::Install) => {
+                return Ok(Entry::Install(Box::new(offer.clone())));
+            }
+            (Offer::Components(_), Answer::SkipInstall) => return Ok(Entry::Unclaimed),
+            (Offer::Streams(options), Answer::Stream(index)) => {
+                let picked = options
+                    .get(index)
+                    .zip(asked.streams.get(index))
+                    .ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "没有第 {index} 条流：只有 {} 条",
+                            options.len()
+                        ))
+                    })?;
+                let (
+                    StreamOption {
+                        probed: Ok(media), ..
+                    },
+                    Some(origin),
+                ) = picked
+                else {
+                    return Err(Error::InvalidInput(format!(
+                        "第 {index} 条流没探测成，不能用"
+                    )));
+                };
+                return Ok(Entry::Stream(Box::new(Adopted {
+                    media: media.clone(),
+                    origin: origin.clone(),
+                })));
+            }
+            (Offer::Streams(_), Answer::OpenPage) => return Ok(Entry::Page),
+            (Offer::Browsing(options), Answer::Found) => {
+                if options.iter().all(|option| option.probed.is_err()) {
+                    return Err(Error::InvalidInput("还没有可用的视频流".to_owned()));
+                }
+                return Ok(Entry::Found(Box::new(Asked {
+                    offer: Offer::Streams(options.clone()),
+                    ..asked.clone()
+                })));
+            }
             (Offer::Duplicate(offer), Answer::Duplicate(choice)) => {
                 let mut draft = asked
                     .pending_draft
@@ -2796,27 +2872,29 @@ impl Shared {
                     DuplicateChoice::Overwrite => {
                         if !offer.can_overwrite {
                             return Err(Error::InvalidInput(
-                                "目标路径已被其他未完成任务占用，无法覆盖".to_owned(),
+                                "此名称不可覆盖，请另存或改名".to_owned(),
                             ));
                         }
                         draft.overwrite = true;
                         draft.auto_number = false;
                     }
                     DuplicateChoice::Rename(name) => {
-                        let cleaned = naming::clean_file_name(&name);
-                        if cleaned.is_empty() {
-                            return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                        if matches!(draft.kind, DraftKind::Hls { .. }) {
+                            output::set_name(&mut draft, None, &name)?;
+                        } else {
+                            let cleaned = naming::clean_file_name(&name);
+                            if cleaned.is_empty() {
+                                return Err(Error::InvalidInput("新文件名不能为空".to_owned()));
+                            }
+                            draft.custom_name = Some(cleaned);
                         }
-                        draft.custom_name = Some(cleaned);
                         draft.overwrite = false;
                         draft.auto_number = false;
                     }
                 }
                 draft
             }
-            _ => {
-                return Err(Error::InvalidInput(format!("这个选择与{id}在等的对不上")));
-            }
+            (_, answer) => self.output_draft(tx, task, asked, answer, name)?,
         };
         Ok(Entry::Settle(Box::new(draft)))
     }

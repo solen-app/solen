@@ -11,10 +11,10 @@ use crate::format;
 use crate::tasks::Row;
 
 /// HLS 各档的环的半径对舞台圆盘半径之比：最高一档最外，最低一档最内，其余等距。
-const OUTER_RING: f32 = 1.27;
-const INNER_RING: f32 = 0.6;
+const OUTER_RING: f32 = 1.;
+const INNER_RING: f32 = 0.85;
 
-/// HLS / DASH 的选清晰度：`probe` 有主播放列表（两档以上）。
+/// HLS / DASH 的主播放列表有多个画质或独立音轨。
 pub(super) fn hls(row: &Row, probe: &Probe, picks: &Picks, around: &Around<'_>) -> Scene {
     let master = probe.master.as_ref().expect("停下选清晰度时必有主播放列表");
     let duration = format::probe_duration(probe);
@@ -194,6 +194,29 @@ pub(super) fn web(row: &Row, resolved: &Resolved, picks: &Picks, around: &Around
         })
         .collect();
     let option = &resolved.choices[picks.tier];
+    if option.is_generic_asset() && resolved.choices.len() == 1 {
+        return choose::waiting(
+            Readout {
+                state: tr!("文件", "檔案", "File").into(),
+                tone: tone(),
+                big: option.size.map_or_else(Big::none, |s| Big::bytes(s.bytes)),
+                line: option.ext.to_uppercase(),
+            },
+            steps::waiting(row, Ask::Quality, &[tr!("下载", "下載", "Download")]),
+            Some(Choosing {
+                options: Options::None,
+                groups: vec![choose::folder(picks, around)],
+            }),
+            vec![
+                DISCARD,
+                Act::Start {
+                    label: tr!("开始下载", "開始下載", "Start download").to_owned(),
+                    detail: None,
+                    ready: true,
+                },
+            ],
+        );
+    }
     let tier = web_tier(option);
     choose::waiting(
         Readout {
@@ -255,6 +278,9 @@ pub(super) fn outputs(selected: OutputKind, audio_only: bool) -> Group {
 
 /// 网页视频一档画质的清晰度：`1080p60`、`2160p HDR10`；只要音频的为「音频」，不知道分辨率的为「原画」。
 pub fn web_tier(option: &Choice) -> String {
+    if option.is_generic_asset() {
+        return option.ext.to_uppercase();
+    }
     let resolution = match (option.video.is_some(), option.short_side()) {
         (false, _) => tr!("音频", "音訊", "Audio").to_owned(),
         (true, Some(side)) => {

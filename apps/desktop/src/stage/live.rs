@@ -3,7 +3,7 @@
 use solen_scene::Mode;
 
 use super::{Around, Readout, Scene, stats, steps, stopped};
-use crate::tasks::{Amount, Row, hour_share};
+use crate::tasks::{Amount, Row, hour_share, this_hour};
 use crate::widgets::Stat;
 use crate::{clock, format, theme};
 
@@ -43,7 +43,7 @@ pub(super) fn scene(row: &Row, _around: &Around<'_>) -> Scene {
             "直播錄製不受總限速",
             "Live recording is not affected by the global speed limit"
         ))],
-        gaps: Some(row.breaks.this_hour(recorded)),
+        gaps: Some(this_hour(row.breaks.marks(), recorded)),
         ..Scene::new(
             Readout {
                 state: tr!("录制中", "錄製中", "Recording").into(),
@@ -66,11 +66,11 @@ fn breaks(row: &Row) -> Stat {
         .progress
         .as_ref()
         .is_some_and(|progress| progress.refresh_errors.iter().any(Option::is_some));
-    let count = row.breaks.count();
+    let count = row.breaks.marks().len();
     let stat = Stat::new(tr!("断流", "斷流", "Interruptions"), count.to_string());
-    match (lost, count) {
-        (true, _) => stat.unit(tr!("次 · 正在重连", "次 · 正在重連", " · Reconnecting")),
-        (false, 0) => stat.unit(tr!("次", "次", "")),
-        (false, _) => stat.unit(tr!("次 · 已接上", "次 · 已接上", " · Restored")),
+    if lost {
+        stat.unit(tr!("次 · 正在重连", "次 · 正在重連", " · Reconnecting"))
+    } else {
+        stat.unit(tr!("次", "次", ""))
     }
 }

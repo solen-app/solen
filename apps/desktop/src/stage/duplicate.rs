@@ -9,23 +9,25 @@ use crate::theme;
 
 pub(super) fn scene(row: &Row, offer: &DuplicateOffer) -> Scene {
     let existing_name = offer.name.clone();
-    let mut notes = vec![Note::plain(tr_format!(
-        "目标目录中已存在同名文件「{existing_name}」。可自动编号另存、覆盖原文件或输入新文件名。",
-        "目標目錄中已存在同名檔案「{existing_name}」。可自動編號另存、覆蓋原檔案或輸入新檔案名稱。",
-        "“{existing_name}” already exists in this folder. Save with a new number, overwrite, or rename."
-    ))];
-    if !offer.can_overwrite {
-        notes.push(Note::warn(tr!(
-            "有其他未完成的任务正在使用该路径，当前不可覆盖",
-            "有其他未完成的任務正在使用該路徑，目前不可覆蓋",
-            "Another active task uses this path, so overwriting is unavailable."
-        )));
-    }
+    let suggested = &offer.suggested;
+    let message = if offer.can_overwrite {
+        tr_format!(
+            "覆盖会替换原文件。要保留原文件，可另存为「{suggested}」。",
+            "覆寫會取代原檔案。若要保留原檔案，可另存為「{suggested}」。",
+            "Overwrite replaces the original. Save as “{suggested}” to keep both."
+        )
+    } else {
+        tr_format!(
+            "可另存为「{suggested}」或输入新名称。",
+            "可另存為「{suggested}」或輸入新名稱。",
+            "Save as “{suggested}” or enter a different name."
+        )
+    };
     let mut scene = choose::waiting(
         Readout {
             state: tr!("需要处理", "需要處理", "Needs attention").into(),
             tone: theme::warn(),
-            big: Big::Phrase(tr!("已有同名文件", "已有同名檔案", "File already exists").to_owned()),
+            big: Big::Phrase(tr!("名称已占用", "名稱已使用", "Name in use").to_owned()),
             line: existing_name,
         },
         steps::waiting(row, Ask::Duplicate, &[tr!("下载", "下載", "Download")]),
@@ -39,7 +41,7 @@ pub(super) fn scene(row: &Row, offer: &DuplicateOffer) -> Scene {
             Act::DuplicateAutoNumber(offer.suggested.clone()),
         ],
     );
-    scene.notes = notes;
+    scene.notes = vec![Note::plain(message)];
     scene.duplicate = Some(offer.clone());
     scene
 }

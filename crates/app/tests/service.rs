@@ -74,6 +74,17 @@ async fn serve(State(files): State<Files>, uri: Uri) -> Response {
             "<html><body>没有视频</body></html>",
         )
             .into_response(),
+        "live-gap.m3u8" if !*files.gate.open.lock().unwrap() => {
+            LIVE_START.as_bytes().into_response()
+        }
+        "long-name" => (
+            [(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}.mp3\"", "a".repeat(200)),
+            )],
+            file_body(),
+        )
+            .into_response(),
         "changing.bin" => {
             let mut body = file_body();
             if files.changing.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -94,6 +105,13 @@ const MASTER: &str = "#EXTM3U\n\
     #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8?low\n\
     #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,AUDIO=\"b\"\nindex.m3u8\n";
 
+const LIVE_START: &str = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg0.ts\n";
+
+const BILINGUAL: &str = "#EXTM3U\n\
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,URI=\"index.m3u8?en\"\n\
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Chinese\",LANGUAGE=\"zh\",URI=\"index.m3u8?zh\"\n\
+    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"a\"\nindex.m3u8\n";
+
 impl Server {
     async fn start(gate_open: bool) -> Server {
         let fixtures =
@@ -102,6 +120,11 @@ impl Server {
             ("index.m3u8".to_owned(), PLAYLIST.as_bytes().to_vec()),
             ("gated.m3u8".to_owned(), PLAYLIST.as_bytes().to_vec()),
             ("master.m3u8".to_owned(), MASTER.as_bytes().to_vec()),
+            ("bilingual.m3u8".to_owned(), BILINGUAL.as_bytes().to_vec()),
+            (
+                "live-gap.m3u8".to_owned(),
+                format!("{LIVE_START}#EXT-X-GAP\n#EXTINF:1,\nmissing.ts\n").into_bytes(),
+            ),
             (
                 "seg0.ts".to_owned(),
                 std::fs::read(fixtures.join("seg0.ts")).unwrap(),
@@ -312,6 +335,11 @@ fn a_task_downloads_and_is_recorded_as_done() {
     assert_eq!(done.status, Status::Done);
     let result = done.result.expect("完成时记下写出的结果");
     assert!(result.bytes > 0 && result.duration.is_some(), "{result:?}");
+    assert!(!result.segment_bytes);
+    assert_eq!(
+        result.bytes,
+        folder.join("index.mp4").metadata().unwrap().len()
+    );
     assert_eq!(done.total, Some(2));
     assert!(done.finished_at.is_some() && !done.active.is_zero());
     assert!(matches!(
@@ -528,6 +556,95 @@ fn an_ending_that_cannot_be_saved_is_saved_later() {
     let task = service.tasks().unwrap().remove(0);
     assert_eq!((task.id, task.status), (id, Status::Done));
     assert!(task.result.is_some());
+}
+
+async fn wait_for_gap(events: &mut mpsc::UnboundedReceiver<Event>, id: TaskId) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.unwrap() {
+                Event::Progress { id: at, progress } if at == id && progress.segments.gap == 1 => {
+                    return;
+                }
+                Event::Ended { id: at, status, .. } if at == id => {
+                    panic!("未检测到缺片就已停止：{status:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("等待来源标记的缺片超时");
+}
+
+/// 录制中断后历史和结束状态一起补写，重开应用续录再只合并已录内容时仍保留同一条记录。
+#[test]
+fn recording_marks_survive_a_failed_commit_restart_and_write_only() {
+    let dir = test_dir("recording-history");
+    let store = dir.join("tasks.sqlite");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(false));
+    let (id, saved) = {
+        let (service, mut events) = service(&store);
+        let url = server.base.join("live-gap.m3u8").unwrap();
+        let id = start(&rt, &service, &url, &dir.join("out")).id;
+        rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                first_segment(&mut events, id),
+            )
+            .await
+            .expect("等待直播首个分片超时");
+            // 等到首片落盘后再让来源报告 GAP，保证两轮都在同一个已录位置检测到它。
+            server.gate.open();
+            wait_for_gap(&mut events, id).await;
+        });
+        let mut other = rusqlite::Connection::open(&store).unwrap();
+        let holding = other
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+            .unwrap();
+        service.pause(id);
+        let log = rt.block_on(async {
+            loop {
+                if let Event::Ended {
+                    id: at,
+                    status,
+                    recording,
+                    unsaved,
+                    ..
+                } = events.recv().await.unwrap()
+                    && at == id
+                {
+                    assert_eq!(status, Status::Paused);
+                    assert!(unsaved.is_some());
+                    break recording.expect("数据库被锁时结束事件也应包含录制记录");
+                }
+            }
+        });
+        drop(holding);
+        assert_eq!(service.task(id).unwrap().recording, log);
+        let [mark] = log.marks() else {
+            panic!("来源声明恰好一个分片缺失：{log:?}");
+        };
+        assert_eq!(mark.missing, 1);
+        assert!(!mark.reconnected);
+        service.flush().unwrap();
+        (id, log)
+    };
+    {
+        let (service, mut events) = service(&store);
+        assert_eq!(service.task(id).unwrap().recording, saved);
+        service.resume(id).unwrap();
+        rt.block_on(wait_for_gap(&mut events, id));
+        service.pause(id);
+        assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Paused);
+        assert_eq!(service.task(id).unwrap().recording, saved);
+        service.write_recorded(id).unwrap();
+        assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+    }
+    let (service, _events) = service(&store);
+    let task = service.task(id).unwrap();
+    assert_eq!(task.status, Status::Done);
+    assert_eq!(task.recording, saved);
 }
 
 /// 关闭服务：运行中的任务取消、停下、按暂停写进存储；之后不再开始任务。
@@ -757,6 +874,7 @@ fn a_paused_task_can_switch_to_local_hls() {
     assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
     assert!(folder.join("index").join("index.m3u8").is_file());
     assert!(!folder.join("index.mp4").exists());
+    assert!(service.task(id).unwrap().result.unwrap().segment_bytes);
 }
 
 /// 只回 403 的 HTTP 代理：记下经它的请求行。
@@ -1108,6 +1226,46 @@ fn a_preparing_task_pauses_resumes_and_discards() {
     assert_eq!(output(&done), OutputSpec::Mp4(folder.join("gated.mp4")));
 }
 
+#[test]
+fn single_resolution_still_offers_independent_audio_tracks() {
+    let dir = test_dir("bilingual");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    service
+        .set_max_height(std::num::NonZeroU32::new(720))
+        .unwrap();
+    for confirm in [false, true] {
+        service.set_confirm_before_start(confirm).unwrap();
+        let id = paste(
+            &rt,
+            &service,
+            server.base.join("bilingual.m3u8").unwrap().as_str(),
+            &dir.join("out"),
+        )
+        .id;
+        let Offer::Quality(probe) = rt.block_on(asked(&mut events, id)) else {
+            panic!("多语言音轨应等待选择");
+        };
+        let master = probe.master.as_ref().unwrap();
+        assert_eq!(master.variants.len(), 1);
+        let track = master
+            .audio
+            .iter()
+            .find(|a| a.language.as_deref() == Some("zh"))
+            .unwrap();
+        let answer = Answer::Hls {
+            preference: solen_app::track_preference(&probe, None, Some(track.index)).unwrap(),
+            output: OutputKind::Mp4,
+            audio_only: false,
+            folder: dir.join("out"),
+        };
+        let preview = service.preview_output(id, &answer, None).unwrap();
+        assert_eq!(preview.path, dir.join("out/bilingual.mp4"));
+        rt.block_on(service.discard(id)).unwrap().unwrap();
+    }
+}
+
 /// 设置里开了「开始前先停下确认」：没有要选的任务也停下，确认时可改保存目录与输出；换请求头即从头准备、再停在同一处。
 #[test]
 fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
@@ -1147,17 +1305,49 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     ));
     rt.block_on(stopped_waiting(&mut events, file));
     let elsewhere = dir.join("elsewhere");
+    let answer = Answer::File {
+        folder: elsewhere.clone(),
+    };
+    for invalid in [
+        "",
+        "../report",
+        "  ",
+        "a:b",
+        "CON",
+        ".pdf",
+        &"长".repeat(67),
+    ] {
+        assert!(matches!(
+            service.choose_named(file, answer.clone(), invalid.to_owned()),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    let preview = service.preview_output(file, &answer, None).unwrap();
+    assert_eq!(preview.stem, "report");
+    assert_eq!(preview.suffix, ".pdf");
+    assert_eq!(preview.path, elsewhere.join("report.pdf"));
+    assert!(!preview.conflict);
+    assert!(!elsewhere.exists());
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("讲义.pdf"), b"existing").unwrap();
+    let named = service
+        .preview_output(file, &answer, Some("讲义.PDF"))
+        .unwrap();
+    assert!(named.conflict);
+    assert_eq!(named.stem, "讲义");
+    assert_eq!(named.path, elsewhere.join("讲义 2.pdf"));
+    // 预览不占用路径，提交时须重新核对工作目录和同名文件。
+    std::fs::create_dir(elsewhere.join("讲义 2.pdf.hsdl")).unwrap();
     service
-        .choose(
-            file,
-            Answer::File {
-                folder: elsewhere.clone(),
-            },
-        )
+        .choose_named(file, answer, "讲义.PDF".to_owned())
         .unwrap();
     assert_eq!(rt.block_on(ended(&mut events, file, |_| {})), Status::Done);
     assert_eq!(
-        std::fs::read(elsewhere.join("report.pdf")).unwrap(),
+        std::fs::read(elsewhere.join("讲义.pdf")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(
+        std::fs::read(elsewhere.join("讲义 3.pdf")).unwrap(),
         file_body()
     );
     assert_eq!(service.task(file).unwrap().spec.headers, cookie);
@@ -1175,20 +1365,126 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
         "{offer:?}"
     );
     rt.block_on(stopped_waiting(&mut events, hls));
+    let answer = Answer::Hls {
+        preference: Preference::default(),
+        output: OutputKind::Both,
+        audio_only: false,
+        folder: elsewhere.clone(),
+    };
+    let preview = service
+        .preview_output(hls, &answer, Some("课程.mp4"))
+        .unwrap();
+    assert_eq!(preview.stem, "课程");
+    assert_eq!(preview.suffix, ".mp4");
+    assert_eq!(preview.path, elsewhere.join("课程.mp4"));
+    assert_eq!(preview.secondary, Some(elsewhere.join("课程")));
     service
-        .choose(
-            hls,
-            Answer::Hls {
-                preference: Preference::default(),
-                output: OutputKind::Both,
-                audio_only: false,
-                folder: elsewhere.clone(),
-            },
-        )
+        .choose_named(hls, answer, "课程".to_owned())
         .unwrap();
     assert_eq!(rt.block_on(ended(&mut events, hls, |_| {})), Status::Done);
-    assert!(elsewhere.join("index.mp4").is_file());
-    assert!(elsewhere.join("index").join("index.m3u8").is_file());
+    assert!(preview.path.is_file());
+    assert!(preview.secondary.unwrap().join("index.m3u8").is_file());
+}
+
+#[test]
+fn file_confirmation_keeps_the_extension_for_classification() {
+    let dir = test_dir("long-file-name");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    service.set_confirm_before_start(true).unwrap();
+    let id = paste(
+        &rt,
+        &service,
+        server.base.join("long-name").unwrap().as_str(),
+        &dir,
+    )
+    .id;
+    rt.block_on(stopped_waiting(&mut events, id));
+    let title = service.task(id).unwrap().spec.title;
+    assert_eq!(title, format!("{}.mp3", "a".repeat(200)));
+    assert_eq!(
+        service.settings().unwrap().categories.classify_file(&title),
+        solen_app::Category::Audio
+    );
+    let answer = Answer::File {
+        folder: dir.clone(),
+    };
+    let preview = service.preview_output(id, &answer, None).unwrap();
+    assert_eq!(preview.path, dir.join(title));
+    service.choose(id, answer).unwrap();
+    assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+    assert!(preview.path.is_file());
+}
+
+/// 两种封装共用主名和任务目录，只有另一种输出已存在时仍应询问，且不能覆盖它。
+#[test]
+fn hls_duplicate_prompt_matches_preview_for_related_outputs() {
+    let dir = test_dir("hls-dupes");
+    let rt = runtime();
+    let server = rt.block_on(Server::start(true));
+    let (service, mut events) = service(&dir.join("tasks.sqlite"));
+    service.set_confirm_before_start(true).unwrap();
+    service
+        .set_on_duplicate(solen_app::DuplicatePolicy::Ask)
+        .unwrap();
+    for (audio_only, existing, suggested) in [
+        (true, "clip.mp4", "clip 2.m4a"),
+        (false, "clip.m4a", "clip 2.mp4"),
+    ] {
+        let folder = dir.join(existing);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(existing), b"original").unwrap();
+        let id = paste(
+            &rt,
+            &service,
+            server.base.join("index.m3u8").unwrap().as_str(),
+            &folder,
+        )
+        .id;
+        rt.block_on(stopped_waiting(&mut events, id));
+        let answer = Answer::Hls {
+            preference: Preference::default(),
+            output: OutputKind::Mp4,
+            audio_only,
+            folder: folder.clone(),
+        };
+        let (name, stem, expected) = if audio_only {
+            ("讲义.mp4", "讲义.mp4", "讲义.mp4.m4a")
+        } else {
+            ("讲义.mp4.mp4", "讲义.mp4", "讲义.mp4.mp4")
+        };
+        let named = service.preview_output(id, &answer, Some(name)).unwrap();
+        assert_eq!(named.stem, stem);
+        assert_eq!(named.path, folder.join(expected));
+        let preview = service.preview_output(id, &answer, Some("clip")).unwrap();
+        assert!(preview.conflict);
+        assert_eq!(preview.path, folder.join(suggested));
+        service.choose_named(id, answer, "clip".to_owned()).unwrap();
+        let offer = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), asked(&mut events, id))
+                .await
+                .expect("重名后应等待另存或改名")
+        });
+        let Offer::Duplicate(offer) = offer else {
+            panic!("重名后未询问")
+        };
+        assert_eq!(offer.suggested, suggested);
+        assert!(!offer.can_overwrite);
+        assert!(matches!(
+            service.choose(id, Answer::Duplicate(solen_app::DuplicateChoice::Overwrite)),
+            Err(Error::InvalidInput(_))
+        ));
+        service
+            .choose(
+                id,
+                Answer::Duplicate(solen_app::DuplicateChoice::AutoNumber),
+            )
+            .unwrap();
+        assert_eq!(rt.block_on(ended(&mut events, id, |_| {})), Status::Done);
+        assert!(preview.path.is_file());
+        assert_eq!(std::fs::read(folder.join(existing)).unwrap(), b"original");
+    }
 }
 
 /// 地址回的是网页而这个平台没有解析组件：以「回的是网页」失败，还没定下；每个订阅方都收到同样的事件。

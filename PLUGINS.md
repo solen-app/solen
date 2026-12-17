@@ -54,7 +54,7 @@
 | `author` | 否 | 作者名称，存在时不可为空白 |
 | `entry` | 是 | 包内相对路径（`/` 分隔，禁止 `..`、`.`、反斜杠与绝对路径），须以 `.py` 结尾 |
 | `ops` | 是 | 非空数组，元素不重复。协议 1 支持：`resolve`、`download`、`claim`、`options`、`key`、`segment`、`search`；协议 2 另支持：`login`、`logout`、`browse`、`cleanup`（非 `scope: "account"` 插件若声明 `login` 则 `ops` 必须同时包含 `logout`） |
-| `ui` | 条件必填 | 仅允许 `protocol >= 2` 声明；当 `ops` 含 `login` 或 `browse` 时必填：`{"version": 1, "entries"?: [{"key": "...", "op": "browse", "label": "...", "label_i18n"?: {...}}]}` |
+| `ui` | 条件必填 | 仅用于 `protocol: 2`。`ops` 含 `login` 或 `browse` 时必填。`version` 取 `1` 或 `2`。声明 `browse` 时，`entries` 必须包含 1–16 个入口，例如 `{"key":"media","op":"browse","label":"媒体"}`。入口支持 `label_i18n`，需要登录时加 `"requires_account":true` 并声明 `login` |
 | `session` | 否 | 仅允许 `protocol >= 2` 声明：`{"mode": "stateless"}`（默认）或 `{"mode": "multiplex", "scope": "plugin" \| "account"}` |
 | `runtimes` | 否 | 默认为 `["python"]`；必须包含 `"python"`，需要解 JavaScript 挑战的插件可加 `"quickjs"`。插件包内不得自带可执行二进制文件 |
 | `permissions` | 否 | 数组，元素取 `"browser-cookies"` 或 `"any-host"`，不可重复 |
@@ -394,17 +394,151 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 
 ### 4.8 协议第 2 版交互与控制操作（`login`、`logout`、`browse`、`cancel`、`control`、`cleanup`、`shutdown`）
 
-- **握手扩展（`protocol: 2`）**：`hello` 额外携带 `"ui_versions": [1]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`；`HelloAck` 返回 `"protocol": 2`、协商后的 `"ui_version": 1 | null` 与 `"session": "stateless" | "multiplex"`。
-- **原生界面模型（`ui.version = 1`）**：交互步骤返回的 `view` 对象包含严格递增的 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（`1..=16` 个，支持 `note`、`form`、`list` 及仅限 `login` 最多 1 个由宿主本地离线编码渲染的 `qr` 二维码块）与 `actions`（`0..=4` 个，每项显式声明 `send: [<输入键>...]`）。表单字段支持 `text`、`bool`、`enum`、`otp`、`password`；其中 `otp` 与 `password` **严禁携带任何初始值属性**，宿主界面提交后立即原地清零。
+- **协议 2 握手**额外携带 `"ui_versions": [1, 2]`、`"session": {"mode": "...", "scope": "...", "role": "account" | "login" | "anonymous" | "quick" | "worker", "account_id": "..." | null}` 以及初始 `"proxy"` 与 `"speed_limit"`。`HelloAck` 返回 `"protocol": 2`、`"ui_version": 1 | 2 | null` 与 `"session": "stateless" | "multiplex"`。`ui_version` 必须与清单 `ui.version` 一致且受宿主支持。清单未声明 `ui` 时返回 `null`。
+- **原生界面**的两版 `view` 均包含 `rev`（首屏为 `1`，每次新视图加 `1`）、`title`、`blocks`（1–16 个块）和 `actions`（最多 4 个底部按钮，每项显式声明 `send` 输入键数组）。支持提示 `note`、表单 `form` 和单选列表 `list`。表单支持 `text`、`bool`、`enum`。仅 `login` 可用 `otp`、`password` 和最多一个由宿主离线编码的 `qr` 二维码。`otp` 与 `password` 禁止携带初值，提交后宿主立即清空输入。含二维码或可点击导航的视图可写 `"actions":[]`，其余视图至少提供一个底部按钮。
+- **回车提交**。在 `text`、`otp` 或 `password` 输入框按回车时，桌面端优先提交 `actions` 中第一个由 `enum.on_change` 绑定且 `send` 包含当前输入框键的操作。没有匹配项时，仅当 `actions[0].send` 包含当前输入框键才提交首个操作。只有一个可见按钮提交多选列表时，桌面端会突出该按钮并显示已选数量。按钮的显示顺序不影响回车绑定。
 - **`login` 与 `logout`**：
   - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
   - `logout`：`{"id": M, "op": "logout", "account_id": "<id>", "proxy": "<url>"}`（5 秒尽最大努力吊销服务端会话，随后宿主关停进程并整目录清除本地会话与缓存）。
-- **`browse`**：支持 `event: "open" | "submit" | "cancel"`（`open` 携带 `entry` 与当前默认 `account_id`），终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`；宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
+- **`browse`** 支持 `event: "open" | "submit" | "cancel"`。`open` 携带 `entry` 与当前默认 `account_id`。界面第 2 版还支持 `poll` 补齐首栏、`extend` 追加条目、`avatars` 更新可见头像。终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`。宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
 - **控制面与清理**：
-  - `{"id": M, "op": "cancel", "target_id": N}`：置位在途请求 `N` 的取消信号并在 5 秒内回 `{"cancelled": true}`，`N` 结束底层传输后返回 `error.kind = "cancelled"`。
+  - `{"id": M, "op": "cancel", "target_id": N}`：置位在途请求 `N` 的取消信号并在 5 秒内回 `{"cancelled": true}`，`N` 结束底层传输后返回 `error.kind = "cancelled"`。取消或超时的请求属于登录或浏览会话时，仍可用的共享进程还会收到该 `flow` 的 `event: "cancel"`。插件按 `flow` 幂等释放状态，不能关闭其他会话。
   - `{"id": M, "op": "control", "proxy"?: "...", "speed_limit"?: ..., "downloads"?: {"<req_id>": ...}}`：动态更新代理与进程级/单下载级限速配额。
   - `{"id": M, "op": "cleanup", "url": "...", "account_id": ..., "media_id": "...", "format_id": "..."}`：放弃未完成任务后 5 秒限时清理插件内部残留缓存块。
   - `{"id": M, "op": "shutdown"}`：停止接收新请求、刷盘关闭内部数据库后返回 `{}` 并以退出码 `0` 结束。
+
+### 4.9 浏览导航与多选（`ui.version = 2`）
+
+仅 `browse` 支持 `navigation`、`multi_list`、内嵌头像和 `enum.on_change`。`login` 与界面第 1 版均拒绝这些扩展。仓库在 `index-v2.json` 中分别保留 `ui_version` 为 `1` 和 `2` 的兼容包，旧宿主按所支持的版本选包。
+
+下面的 `ok` 载荷展示了一个可切换分组、打开相册、选择文件的视图。
+
+```json
+{
+  "view": {
+    "rev": 1,
+    "title": "照片",
+    "blocks": [
+      {
+        "type": "navigation", "key": "group", "label": "分组", "action": "switch_group",
+        "items": [{"id":"all","title":"全部"},{"id":"starred","title":"收藏"}],
+        "value": "all"
+      },
+      {
+        "type": "navigation", "key": "album", "label": "相册", "action": "open_album",
+        "items": [{"id":"spring","title":"春游","avatar_pending":true}],
+        "value": "spring",
+        "more": true,
+        "tools": [{"id":"refresh","label":"刷新","send":[]}]
+      },
+      {
+        "type": "form",
+        "fields": [
+          {"type":"text","key":"q","label":"关键词","value":""},
+          {
+            "type":"enum","key":"kind","label":"类型","value":"all","on_change":"filter",
+            "options":[{"value":"all","label":"全部"},{"value":"photo","label":"照片"}]
+          }
+        ]
+      },
+      {
+        "type": "multi_list", "key": "photos", "label": "选择照片",
+        "items": [{"id":"a","title":"山谷.jpg","caption":"春游第一天\n清晨"},{"id":"b","title":"湖面.jpg"}],
+        "value": [], "more": true
+      }
+    ],
+    "actions": [
+      {"id":"filter","label":"筛选","send":["q","kind"]},
+      {"id":"import","label":"导入","send":["photos"]}
+    ]
+  }
+}
+```
+
+宿主对下列操作发送 `event: "submit"`，请求中同时携带当前 `flow` 和 `rev`。
+
+| 操作 | `action` | `values` | 成功响应 |
+|---|---|---|---|
+| 点击「收藏」 | `switch_group` | `{"group":"starred"}` | `view` |
+| 点击「刷新」 | `refresh` | `{}` | `view` |
+| 选择「照片」 | `filter` | `{"q":"","kind":"photo"}` | `view` |
+| 在关键词框输入「山谷」后按回车 | `filter` | `{"q":"山谷","kind":"photo"}` | `view` |
+| 勾选两张照片后点击「导入」 | `import` | `{"photos":["a","b"]}` | `view` 或 `entries` |
+
+- 导航块连续放在 `blocks` 开头，最多 3 个。`items` 可为空，`value` 可省略，提供时须匹配一项。点击条目直接提交，只发送当前块的键和条目 ID。窄窗口中，点选当前分组返回列表、点选当前条目重新展开已有的交互内容时仅切换面板，保留尚未提交的输入。每块可附最多 3 个 `tools` 按钮，`send` 必须为 `[]`。导航和工具的成功响应只允许返回完整新视图，插件按 `flow` 保存各级选择，并在新视图中标明选中项。
+- `navigation.action`、`tools[].id` 与 `actions[].id` 在同一视图中不能重复。底部按钮的 `send` 不能包含导航键。各列表和表单字段的 `key` 全局唯一，合计最多 32 个。动作 ID 和输入键均须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`。
+- `enum.on_change` 必须引用 `view.actions` 中的操作，且该操作的 `send` 包含此枚举的键。切换选项立即提交，宿主隐藏对应按钮。绑定的操作只能返回新视图，禁止直接导入条目。插件须在新视图中用 `value` 标明已生效的选项。新视图到达前，宿主保留当前视图的选中项。上例即使将 `import` 排在 `filter` 前，关键词框按回车仍会触发 `filter`。
+- `list` 和未声明 `more` 的 `multi_list` 必须提供非空 `items`。多选初值 `value` 为条目 ID 数组，`[]` 表示尚未选择。勾选只改变本地选择。操作的 `send` 包含该键时才提交，须选择 1–100 项，可跨批次选择。初值与提交值都只能包含本列表已加载的 ID，且不得重复。
+- 仅 `multi_list` 条目支持多行附文 `caption`。提供时不可全为空白，最多 4096 个 UTF-8 字节，控制字符仅允许 `\n` 和 `\t`。
+- 每个列表单次最多发送 100 项。条目 `id` 为列表内唯一的 1–128 字节字符串，`title` 与可选 `detail` 均为非空单行文本，每项最多 256 字节。可选 `avatar_jpeg` 仅接受标准 Base64 编码的 JPEG，解码后文件不超过 64 KiB，宽高各不超过 256 像素。无头像时省略该字段。编码、文件头或尺寸不合规会拒绝视图。JPEG 内容损坏时仅在对应条目标明头像错误，仍可选择该项。宿主不读取路径或远程图片，响应按整行计算，包含编码后的头像与换行符，总计不超过 256 KiB。
+
+#### 补齐首栏
+
+首个 `navigation` 块可声明 `"pending":true` 表示部分条目仍在同步。省略与 `false` 都表示同步完成。其余块禁止声明该字段。首栏同步期间，已有条目仍可点击。
+
+宿主在当前 `flow` 和 `rev` 下串行发送轮询请求，例如 `{"id":7,"op":"browse","event":"poll","flow":"b1","rev":1}`。插件只读取本地同步快照，不发起网络请求或等待同步结束。每次请求限时 15 秒，成功响应的 `ok` 只能是以下两种对象之一。
+
+| `ok` | 宿主处理 |
+|---|---|
+| `{"pending":true}` | 保留视图，继续等待 |
+| `{"items":[{"id":"all","title":"全部"},{"id":"starred","title":"收藏"}]}` | 用完整列表替换首栏条目并结束轮询，`rev`、当前选择及其他输入保持不变 |
+
+`items` 可以添加条目、重新排序，并更新 `detail` 和 `detail_i18n` 以区分同名条目。已有条目的 `id`、`title`、`title_i18n` 和 `avatar_jpeg` 必须原样保留，新增条目不可携带头像。轮询响应行和补齐后的视图（紧凑 JSON）分别受 256 KiB 上限约束。第二、三栏和连续多选列表的条目单独计量，不重复计入补齐后的视图大小。
+
+#### 追加与复用导航列表
+
+第二、三栏的 `navigation` 块可以设置 `"more":true`。宿主优先对最深的未完成栏发送 `extend`，携带当前视图版本、栏目的 `key` 和已接收的条目数 `offset`。每次追加请求限时 60 秒，成功响应的 `ok` 必须只包含 `items` 和布尔值 `more`。
+
+```json
+{"id":8,"op":"browse","event":"extend","flow":"b1","rev":1,"key":"album","offset":1}
+```
+
+```json
+{"id":8,"ok":{"items":[{"id":"winter","title":"初雪"}],"more":false}}
+```
+
+- 每批最多 100 项，整行最多 256 KiB。每个 ID 在本栏所有批次中唯一。`more` 为 `true` 时，新增条目不能为空。追加时 `rev` 和选择不变，已有条目按原顺序保留，新增条目可带头像。第二、三栏合计最多 10,000 条，两栏 `items` 数组的紧凑 JSON 合计最多 32 MiB。
+- 同一 `flow` 的下一版视图可以声明 `"items":[], "reuse":true`，沿用上一版同一位置的完整列表。要求本栏的 `key`、`action`、`more` 不变，且每个上级栏的 `key` 和选中值 `value` 均不变。本栏可以更换 `value`，但必须命中复用的条目。首次打开、切换上级分组或更换列表时须发送实际条目。
+- `more`、`reuse` 省略时均为 `false`，首栏禁止声明这两个字段。插件须维护当前 `flow` 的列表顺序及已发送位置，复用后从已有条目总数继续追加。
+
+#### 连续多选列表
+
+`multi_list` 显式提供 `more` 布尔值即启用连续滚动，初始 `items` 可以为空。连续列表必须放在 `blocks` 末尾，最多搭配两个导航栏。`more` 为 `true` 时，宿主按需追加内容，与导航加载独立。每次限时 60 秒。
+
+```json
+{"id":9,"op":"browse","event":"extend","flow":"b1","rev":1,"key":"photos","offset":2,"progress":0}
+```
+
+```json
+{"id":9,"ok":{"items":[],"more":true}}
+```
+
+- `offset` 是本列表已加载的条目数。`progress` 是同一版视图中已成功追加的批次数，从 0 开始，不含初始列表。上例表示本批没有符合条件的条目，但仍有后续内容。下一次请求使用 `offset: 2, progress: 1`。插件必须推进读取位置，失败重试时保持两个参数不变。
+- `ok` 仅包含 `items` 与布尔值 `more`。每次最多追加 100 项，整行最多 256 KiB。宿主保留当前 `rev`、已有顺序与勾选，按顺序追加未出现过的条目。单个连续列表累计最多 10,000 项、32 MiB（`items` 数组紧凑 JSON），最多追加 10,000 批，达到批次上限时须返回 `more:false`。新视图重新计数，不复用旧列表。
+
+#### 按需加载导航头像
+
+仅第二、三栏的导航项可声明 `"avatar_pending":true`，可同时提供 `avatar_jpeg` 缩略图。宿主每次请求同一栏内 1–2 个可见且仍待更新的不同 ID。请求限时 15 秒。
+
+```json
+{"id":10,"op":"browse","event":"avatars","flow":"b1","rev":1,"key":"album","ids":["spring"]}
+```
+
+```json
+{"id":10,"ok":{"items":[{"id":"spring","pending":true}]}}
+```
+
+`ok` 仅含 `items`，每个请求的 ID 必须恰好出现一次，顺序不限。条目除 `id` 外只接受可选的布尔值 `pending`、图片 `avatar_jpeg` 和单项失败说明 `error`。
+
+- `pending:true` 表示尚未就绪，不得附图。宿主保留原图，允许稍后重试。
+- 单张头像加载失败时返回 `{"id":"spring","error":"图片已失效"}`。`error` 须为非空单行文本，最多 256 个 UTF-8 字节，不得包含敏感信息，且不能同时返回 `pending` 或 `avatar_jpeg`。宿主结束该项加载，保留原图和当前会话内的错误提示，继续更新其他条目。
+- 其余情况表示该项更新结束，有图则替换，无图则保留原图。图片遵守相同的 JPEG、单行和导航累计字节上限。尺寸合规但无法解码的 JPEG 仅标记该项失败，保留原图。头像更新不改变条目顺序、`rev` 和当前选择。
+
+#### 后台加载失败
+
+仅当 `browse` 的 `poll`、`extend` 或 `avatars` 明确返回 `error.kind` 为 `network`、`reset`、`unreachable`、`proxy`、`rate_limited` 或 `changed` 时，宿主保留当前视图并报告错误。插件须保留原 `flow`、`rev`、列表、选中项、偏移及批次进度，允许宿主重试相同请求或直接提交当前视图的操作。列表顺序变化、暂时无法续取时可返回 `changed`。
+
+其他错误以及 `open`、`submit` 失败会结束会话。仍可用的共享进程会收到该 `flow` 的 `event: "cancel"`，携带宿主确认的最后一个 `rev`（尚未收到有效视图时为 `0`）。插件应按 `flow` 幂等清理，即使该会话已经释放也应确认取消。
 
 ---
 
@@ -426,7 +560,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | `reset` | 连接建立后在握手或传输阶段被对端重置（宿主结合直连/代理状态给出排障提示） |
 | `unreachable` | 建立连接超时（同上） |
 | `proxy` | 代理服务器不可达、建隧道失败或要求认证（407） |
-| `changed` | `download` 重新解析时未找到目标 `FormatKey` |
+| `changed` | `download` 重新解析时未找到目标 `FormatKey`，或浏览时列表发生变化 |
 | `disk` | 本地文件读写失败 |
 | `other` | 其余未预期错误（多为目标网站改版、需要更新插件） |
 
