@@ -39,11 +39,13 @@ https://solenapp.org/watch/second-contact/
 2. Open the task under **Needs attention**. Select the **HLS** stream named `master.m3u8` and click **Use stream**.
 3. Choose **720p** and **MP4**, check the destination and click **Start download**. Open the file to watch all eight seconds offline.
 
-> Want to choose a folder first? Select **Settings → Download → Start download → Ask first**. A single file may start immediately in 0.7.1. In the desktop preview, you can also change this preference under **Download settings** in the title bar and edit the file name and folder for just this task.
+> Starting with 0.7.2, new installations use **Ask first**. Upgrades keep your existing preference. Choose **Download settings → Ask first** in the title bar to review the file name and folder for each download.
 
 <a id="下载安装"></a>
 
 ## Installation
+
+**Upgrading from 0.7.1 or earlier?** Quit Solen and back up its data folder if you may need to go back. Older versions cannot open the task database after 0.7.2 upgrades it.
 
 - **[macOS · DMG](https://solenapp.org/dl/macos)** — Apple Silicon, macOS 11 or later. Drag Solen to Applications. Signed with Developer ID and notarized by Apple.
 - **[Windows · Installer](https://solenapp.org/dl/windows)** — Windows 10 or 11, x64. Installs for your user account. For a fresh install, choose an empty folder dedicated to Solen.
@@ -147,9 +149,11 @@ Run `make check` before submitting a change. For offline builds, packaging and t
 
 ## Help and feedback
 
+[Ask a question](https://github.com/solen-app/solen/discussions/categories/q-a) or [suggest a feature](https://github.com/solen-app/solen/discussions/categories/ideas) in GitHub Discussions.
+
 If a download fails, include your OS, Solen version, steps to reproduce and a public example in [an issue](https://github.com/solen-app/solen/issues/new). Review any exported diagnostics before sharing. Omit cookies, private links and authorization headers.
 
-For Telegram and other official plugins, [report the issue in the plugin repository](https://github.com/solen-app/plugins/issues/new). Include the plugin version and the step that failed. Leave out login codes and session data.
+For the unofficial Telegram plugin or any other plugin in the default repository, [report the issue in the plugin repository](https://github.com/solen-app/plugins/issues/new). Include the plugin version and the step that failed. Leave out login codes and session data.
 
 If Solen helped you save something worth keeping, [star Solen on GitHub](https://github.com/solen-app/solen) or share [Second Contact](https://solenapp.org/watch/second-contact/) with a friend.
 

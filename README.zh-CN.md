@@ -39,9 +39,11 @@ https://solenapp.org/zh/watch/second-contact/
 2. 在「等你处理」里打开任务。选择 **HLS** 一行的 `master.m3u8`，点「使用这条」。
 3. 选择 **720p** 和 **MP4**，核对保存位置，点「开始下载」。打开成片，确认能离线播放完整的 8 秒。
 
-> 想先选目录？在「设置 → 下载 → 开始下载」中选择「先确认」。0.7.1 的单文件下载可能直接开始。桌面预览版可在顶栏「下载设置」中切换启动方式，在详情中修改文件名和本次保存目录。
+> 从 0.7.2 起，全新安装默认「先确认」，升级会保留原来的选择。在顶栏「下载设置」中切换启动方式。选择「先确认」后，可以在任务详情中修改文件名和本次保存目录。
 
 ## 下载安装
+
+**从 0.7.1 或更早版本升级时**，如需保留回退能力，请先退出 Solen 并备份应用数据目录。旧版本无法直接打开经 0.7.2 升级的任务库。
 
 - **[macOS · DMG](https://solenapp.org/dl/macos)**　适用于搭载 Apple 芯片、运行 macOS 11 及以上版本的 Mac。打开后将 Solen 拖入「应用程序」。应用已签名并通过 Apple 公证。
 - **[Windows · 安装版](https://solenapp.org/dl/windows)**　适用于 Windows 10 / 11 x64。默认安装到当前用户目录，首次安装请为 Solen 选择专用的空文件夹。
@@ -145,9 +147,11 @@ cargo run --locked -p solen
 
 ## 反馈与支持
 
+在 GitHub 讨论区[提问](https://github.com/solen-app/solen/discussions/categories/q-a)或[提出功能建议](https://github.com/solen-app/solen/discussions/categories/ideas)。
+
 [提交问题](https://github.com/solen-app/solen/issues/new)时，请附上操作系统、Solen 版本、复现步骤和可公开访问的示例。分享诊断包前请检查内容，移除 Cookie、私有链接和授权请求头。
 
-遇到 Telegram 等官方插件的问题，请到[插件仓库反馈](https://github.com/solen-app/plugins/issues/new)，附上插件版本和出错步骤。请勿提供验证码或登录会话。
+遇到 Telegram（非官方）或默认仓库中其他插件的问题，请到[插件仓库反馈](https://github.com/solen-app/plugins/issues/new)，附上插件版本和出错步骤。请勿提供验证码或登录会话。
 
 如果 Solen 帮你留住了想保存的内容，欢迎在 [GitHub 上点亮 Star](https://github.com/solen-app/solen)，或把[《食既》](https://solenapp.org/zh/watch/second-contact/)分享给朋友。
 
