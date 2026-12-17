@@ -49,6 +49,11 @@ fn open_service(dir: &Path) -> (Service, mpsc::UnboundedReceiver<Event>) {
     (service, events)
 }
 
+/// 取走服务，使 SQLite 连接在读取库文件、重开服务或删除临时目录之前释放。
+fn close_service(service: Service) {
+    service.close().unwrap();
+}
+
 fn fixture_ts_segment() -> Vec<u8> {
     std::fs::read(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/media/ts_a/seg0.ts"),
@@ -316,8 +321,8 @@ fn hundred_item_mixed_batch_completes_ninety_seven_while_three_wait_or_fail() {
         "第 97 条完成任务须套用 097 前缀"
     );
 
-    service.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    close_service(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -638,8 +643,8 @@ fn deduplication_keeps_distinct_resources_with_reused_etags_and_respects_track_o
     assert_eq!(out_path.file_name().unwrap(), "提取音频演讲.m4a");
     assert!(out_path.is_file());
 
-    service.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    close_service(service);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -773,13 +778,11 @@ fn preview_retries_busy_commit_without_repeating_the_http_probe() {
     assert_eq!(changed.items[0].duplicate, BatchDuplicate::None);
     assert_eq!(changed.items[0].probe_state, blocked.items[0].probe_state);
     assert_eq!(changed, service.batch(failed.id).unwrap());
-    service.close().unwrap();
-    drop(service);
+    close_service(service);
     let (service, mut events) = open_service(&dir);
     let recovered = wait_change(&mut events, failed.id);
     assert_eq!(recovered.items[0].probe_state, BatchProbeState::Ready);
-    service.close().unwrap();
-    drop(service);
+    close_service(service);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -936,7 +939,7 @@ fn preview_keeps_rejected_line_positions_private_and_accepts_safe_corrections() 
         );
         assert!(service.tasks().unwrap().is_empty());
     }
-    service.close().unwrap();
+    close_service(service);
     let db = std::fs::read(dir.join("tasks.sqlite")).unwrap();
     assert!(
         !db.windows(b"sample-secret".len())
@@ -1083,8 +1086,7 @@ fn manual_intake_keeps_mixed_input_in_preview_until_explicit_start() {
     };
     assert_eq!(parsed.len(), 1);
     assert!(parsed[0].is_ok());
-    service.close().unwrap();
-    drop(service);
+    close_service(service);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1191,8 +1193,7 @@ fn filtered_failures_only_act_on_the_selected_tasks_still_in_their_group() {
             .unwrap(),
         1
     );
-    service.close().unwrap();
-    drop(service);
+    close_service(service);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1245,7 +1246,7 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
         };
         // 在预览态关闭服务，验证重启后 Previewing 批次完整恢复
         let id = b.id;
-        service.close().unwrap();
+        close_service(service);
         id
     };
 
@@ -1308,7 +1309,7 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
         assert!(hits >= 1);
 
         // 在已开始且部分失败态关闭服务，验证第二次重开恢复 Active 批次与子任务归属
-        service.close().unwrap();
+        close_service(service);
         (out, hits)
     };
 
@@ -1381,10 +1382,10 @@ fn retry_failed_only_skips_completed_and_unretryable_and_survives_restart() {
         assert!(service.batches().unwrap().is_empty());
         assert!(service.tasks().unwrap().is_empty());
 
-        service.close().unwrap();
+        close_service(service);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1852,8 +1853,8 @@ fn preference_cap_change_reprobes_hls_and_early_duplicate_torrents_merge_on_star
             .block_on(service.discard_batch(page_batch.id))
             .unwrap()
             .unwrap();
-        service.close().unwrap();
+        close_service(service);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
