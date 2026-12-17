@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ pub const MAX_VIEW_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_VIEW_BLOCKS: usize = 16;
 /// 单个 `view` 跨所有表单和列表允许的最大输入项总数。
 pub const MAX_VIEW_INPUTS: usize = 32;
-/// 单个 `enum` 或列表允许的最大候选项数。
+/// 单个 `enum` 或列表每批允许的最大候选项数。
 pub const MAX_CHOICE_ITEMS: usize = 100;
 /// 单个 `view.actions` 允许的最大按钮数。
 pub const MAX_VIEW_ACTIONS: usize = 4;
@@ -32,6 +33,9 @@ pub const MIN_QR_POLL_MS: u64 = 1000;
 pub const MAX_ACCOUNT_FIELD_LEN: usize = 128;
 const MAX_NAVIGATION_BLOCKS: usize = 3;
 const MAX_NAVIGATION_TOOLS: usize = 3;
+/// 第二、三栏合计上限。按两栏条目数组的紧凑 JSON 大小计算，包含 Base64 头像。
+const MAX_NAVIGATION_ITEMS: usize = 10_000;
+const MAX_NAVIGATION_BYTES: usize = 32 * 1024 * 1024;
 const MAX_AVATAR_BYTES: usize = 64 * 1024;
 const MAX_AVATAR_EDGE: u32 = 256;
 /// `list.items[].id` 允许的最大字节长度。
@@ -377,7 +381,7 @@ pub enum UiBlock {
         label: String,
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
-        items: Vec<UiListItem>,
+        items: Vec<Arc<UiListItem>>,
         value: String,
     },
     Navigation {
@@ -385,7 +389,7 @@ pub enum UiBlock {
         label: String,
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
-        items: Vec<UiListItem>,
+        items: Vec<Arc<UiListItem>>,
         #[serde(
             default,
             deserialize_with = "value_if_present",
@@ -399,6 +403,23 @@ pub enum UiBlock {
             skip_serializing_if = "Option::is_none"
         )]
         pending: Option<bool>,
+        /// 仅第二、三栏可继续加载，缺省表示本栏已完整。
+        #[serde(
+            default,
+            deserialize_with = "value_if_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        more: Option<bool>,
+        /// 仅在插件返回新视图时使用。宿主交付视图前将其展开为实际条目。
+        #[serde(
+            default,
+            deserialize_with = "value_if_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reuse: Option<bool>,
+        /// 宿主记录已校验条目的紧凑 JSON 字节数，追加时只序列化新增部分。
+        #[serde(skip)]
+        loaded_bytes: usize,
         action: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<UiAction>,
@@ -408,7 +429,7 @@ pub enum UiBlock {
         label: String,
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
-        items: Vec<UiListItem>,
+        items: Vec<Arc<UiListItem>>,
         value: Vec<String>,
     },
     Qr {
@@ -456,10 +477,10 @@ pub struct UiSubmitError {
 enum InputSpec<'a> {
     Field(&'a UiField),
     List {
-        items: &'a [UiListItem],
+        items: &'a [Arc<UiListItem>],
         default_value: &'a str,
     },
-    MultiList(&'a [UiListItem]),
+    MultiList(&'a [Arc<UiListItem>]),
 }
 
 fn register_action<'a>(ids: &mut BTreeSet<&'a str>, id: &'a str) -> Result<(), String> {
@@ -471,7 +492,7 @@ fn register_action<'a>(ids: &mut BTreeSet<&'a str>, id: &'a str) -> Result<(), S
 }
 
 fn validate_items<'a>(
-    items: &'a [UiListItem],
+    items: &'a [Arc<UiListItem>],
     key: &str,
     min: usize,
 ) -> Result<BTreeSet<&'a str>, String> {
@@ -501,7 +522,7 @@ fn validate_items<'a>(
     Ok(item_ids)
 }
 
-fn validate_avatars(items: &[UiListItem], browse_v2: bool) -> Result<(), String> {
+fn validate_avatars(items: &[Arc<UiListItem>], browse_v2: bool) -> Result<(), String> {
     for item in items.iter().filter(|item| item.avatar_jpeg.is_some()) {
         if !browse_v2 {
             return Err("avatar_jpeg 仅限界面协议第 2 版的 browse 视图使用".to_owned());
@@ -525,10 +546,171 @@ fn valid_selection<'a>(
 #[serde(rename_all = "snake_case")]
 enum NavigationPoll {
     Pending(bool),
-    Items(Vec<UiListItem>),
+    Items(Vec<Arc<UiListItem>>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NavigationBatch {
+    items: Vec<Arc<UiListItem>>,
+    more: bool,
+}
+
+fn items_size(items: &[Arc<UiListItem>]) -> Result<usize, String> {
+    serde_json::to_vec(items)
+        .map(|bytes| bytes.len())
+        .map_err(|err| format!("序列化导航条目失败：{err}"))
+}
+
+fn same_parent(current: &UiBlock, previous: &UiBlock) -> bool {
+    matches!(
+        (current, previous),
+        (
+            UiBlock::Navigation { key, value, .. },
+            UiBlock::Navigation { key: old_key, value: old_value, .. }
+        ) if key == old_key && value == old_value
+    )
 }
 
 impl UiView {
+    /// 是否仍有导航条目可追加。后续请求优先补齐最深的导航栏。
+    pub fn navigation_more(&self) -> bool {
+        self.next_navigation_batch().is_some()
+    }
+
+    pub(crate) fn next_navigation_batch(&self) -> Option<(usize, &str, usize)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, block)| match block {
+                UiBlock::Navigation {
+                    key,
+                    items,
+                    more: Some(true),
+                    ..
+                } => Some((idx, key.as_str(), items.len())),
+                _ => None,
+            })
+    }
+
+    fn check_navigation_limits(&self) -> Result<(), String> {
+        let mut rows = 0;
+        let mut bytes = 0;
+        for block in self.blocks.iter().skip(1) {
+            let UiBlock::Navigation {
+                items,
+                loaded_bytes,
+                ..
+            } = block
+            else {
+                break;
+            };
+            rows += items.len();
+            bytes += loaded_bytes;
+        }
+        if rows > MAX_NAVIGATION_ITEMS || bytes > MAX_NAVIGATION_BYTES {
+            return Err(format!(
+                "导航列表累计不能超过 {MAX_NAVIGATION_ITEMS} 项或 {MAX_NAVIGATION_BYTES} 字节"
+            ));
+        }
+        Ok(())
+    }
+
+    /// 只从同一会话的上版视图复用已校验的行，不能从插件输入中取得复用资格。
+    fn resolve_navigation(&mut self, previous: Option<&Self>) -> Result<Vec<usize>, String> {
+        let mut reused = Vec::new();
+        for idx in 1..self.blocks.len().min(MAX_NAVIGATION_BLOCKS) {
+            let (parents, tail) = self.blocks.split_at_mut(idx);
+            let UiBlock::Navigation {
+                key,
+                action,
+                more,
+                reuse,
+                items,
+                loaded_bytes,
+                ..
+            } = &mut tail[0]
+            else {
+                break;
+            };
+            if reuse.take() != Some(true) {
+                *loaded_bytes = items_size(items)?;
+                continue;
+            }
+            if !items.is_empty() {
+                return Err("复用导航列表时 items 必须为空数组".to_owned());
+            }
+            let Some(old) = previous else {
+                return Err("首次打开视图不能复用导航列表".to_owned());
+            };
+            let Some(UiBlock::Navigation {
+                key: old_key,
+                action: old_action,
+                more: old_more,
+                items: old_items,
+                loaded_bytes: old_bytes,
+                ..
+            }) = old.blocks.get(idx)
+            else {
+                return Err("上一版视图中没有对应的导航栏".to_owned());
+            };
+            if key != old_key
+                || action != old_action
+                || more.unwrap_or(false) != old_more.unwrap_or(false)
+                || !parents
+                    .iter()
+                    .zip(&old.blocks)
+                    .all(|(now, before)| same_parent(now, before))
+            {
+                return Err("导航栏、上级选择或加载状态发生变化，无法复用列表".to_owned());
+            }
+            items.clone_from(old_items);
+            *loaded_bytes = *old_bytes;
+            reused.push(idx);
+        }
+        self.check_navigation_limits()?;
+        Ok(reused)
+    }
+
+    pub(crate) fn append_navigation(
+        &self,
+        idx: usize,
+        raw_len: usize,
+        ok: serde_json::Value,
+    ) -> Result<Self, String> {
+        check_view_size(raw_len, "browse.extend 响应")?;
+        if !ok.is_object() {
+            return Err("browse.extend 的 ok 必须为对象".to_owned());
+        }
+        let batch: NavigationBatch = serde_json::from_value(ok)
+            .map_err(|err| format!("browse.extend 的 ok 载荷结构不符合白名单：{err}"))?;
+        let mut view = self.clone();
+        let UiBlock::Navigation {
+            items,
+            key,
+            more,
+            loaded_bytes,
+            ..
+        } = &mut view.blocks[idx]
+        else {
+            unreachable!("追加请求只会指向当前可继续加载的导航栏")
+        };
+        let ids = validate_items(&batch.items, key, usize::from(batch.more))?;
+        if items.iter().any(|item| ids.contains(item.id.as_str())) {
+            return Err("追加的导航条目 ID 与已加载的条目重复".to_owned());
+        }
+        if !batch.items.is_empty() {
+            validate_avatars(&batch.items, true)?;
+            // 合并两个数组时移除一对方括号。已有条目时还要增加一个分隔逗号。
+            *loaded_bytes += items_size(&batch.items)? - 2 + usize::from(!items.is_empty());
+            items.extend(batch.items);
+        }
+        *more = Some(batch.more);
+        view.check_navigation_limits()?;
+        Ok(view)
+    }
+
     /// 首栏正在同步时，宿主可在同一版视图上请求补齐条目。
     pub fn navigation_pending(&self) -> bool {
         matches!(
@@ -588,8 +770,16 @@ impl UiView {
         // 其余字段沿用已校验的视图。保留了所有原 ID，因此当前选择仍有效。
         *items = next;
         *pending = Some(false);
+        // 第二、三栏可跨多次请求累积，单独计量，不重复计入首栏快照。
+        let mut snapshot = view.clone();
+        for block in snapshot.blocks.iter_mut().skip(1) {
+            let UiBlock::Navigation { items, .. } = block else {
+                break;
+            };
+            items.clear();
+        }
         let merged =
-            serde_json::to_vec(&view).map_err(|err| format!("序列化导航视图失败：{err}"))?;
+            serde_json::to_vec(&snapshot).map_err(|err| format!("序列化导航视图失败：{err}"))?;
         check_view_size(merged.len(), "补齐后的视图")?;
         Ok(Some(view))
     }
@@ -621,6 +811,16 @@ impl UiView {
 
     /// 按已协商的界面协议版本、操作种类和上一版视图编号检查完整视图。
     pub fn validate_for_ui(&self, op: Op, prev_rev: u32, ui_version: u32) -> Result<(), String> {
+        self.validate_view(op, prev_rev, ui_version, &[])
+    }
+
+    fn validate_view(
+        &self,
+        op: Op,
+        prev_rev: u32,
+        ui_version: u32,
+        reused: &[usize],
+    ) -> Result<(), String> {
         if !UI_VERSIONS.contains(&ui_version) {
             return Err(format!("不支持界面协议版本 {ui_version}"));
         }
@@ -816,16 +1016,22 @@ impl UiView {
                         return Err(format!("单个 view 输入项总数不能超过 {MAX_VIEW_INPUTS}"));
                     }
                     validate_single_line(label, "list.label", false, MAX_LABEL_LEN)?;
-                    let ids = validate_items(items, key, usize::from(!nav))?;
-                    validate_avatars(items, browse_v2)?;
                     let selection = match block {
                         UiBlock::Navigation {
                             value,
                             pending,
+                            more,
+                            reuse,
                             action,
                             tools,
                             ..
                         } => {
+                            if idx == 0 && (more.is_some() || reuse.is_some()) {
+                                return Err("首个导航块不能声明 more 或 reuse".to_owned());
+                            }
+                            if *reuse == Some(true) {
+                                return Err("复用导航列表需要上一版视图".to_owned());
+                            }
                             if idx != 0 && pending.is_some() {
                                 return Err("仅首个导航块可以声明 pending".to_owned());
                             }
@@ -860,7 +1066,17 @@ impl UiView {
                         UiBlock::List { value, .. } => std::slice::from_ref(value),
                         _ => unreachable!("只有列表块参与选中项校验"),
                     };
-                    if !valid_selection(selection.iter().map(|id| Some(id.as_str())), &ids) {
+                    let valid = if reused.contains(&idx) {
+                        // 复用只适用于单选导航，已有 ID 和头像都已校验。
+                        selection
+                            .iter()
+                            .all(|id| items.iter().any(|item| &item.id == id))
+                    } else {
+                        let ids = validate_items(items, key, usize::from(!nav))?;
+                        validate_avatars(items, browse_v2)?;
+                        valid_selection(selection.iter().map(|id| Some(id.as_str())), &ids)
+                    };
+                    if !valid {
                         return Err(format!("列表 {key} 的初值重复或不在候选项中"));
                     }
                 }
@@ -1238,12 +1454,23 @@ pub fn parse_browse_step_for_ui(
     prev_rev: u32,
     ui_version: u32,
 ) -> Result<BrowseStep, String> {
+    parse_browse_reply(raw_bytes_len, ok, prev_rev, ui_version, None)
+}
+
+pub(crate) fn parse_browse_reply(
+    raw_bytes_len: usize,
+    ok: serde_json::Value,
+    prev_rev: u32,
+    ui_version: u32,
+    previous: Option<&UiView>,
+) -> Result<BrowseStep, String> {
     check_view_size(raw_bytes_len, "browse 响应")?;
     let parsed: RawBrowseOk = serde_json::from_value(ok)
         .map_err(|err| format!("browse 的 ok 载荷结构不符合白名单：{err}"))?;
     match (parsed.view, parsed.entries) {
-        (Some(view), None) => {
-            view.validate_for_ui(Op::Browse, prev_rev, ui_version)?;
+        (Some(mut view), None) => {
+            let reused = view.resolve_navigation(previous)?;
+            view.validate_view(Op::Browse, prev_rev, ui_version, &reused)?;
             Ok(BrowseStep::View(view))
         }
         (None, Some(entries)) => {
@@ -1549,6 +1776,78 @@ mod tests {
         let len = update.to_string().len();
         assert!(len < MAX_VIEW_JSON_BYTES);
         assert!(view.navigation_update(len, update).is_err());
+    }
+
+    #[test]
+    fn navigation_reuse_is_scoped_to_the_same_parent_path_and_batch_cursor() {
+        let group = json!({"type":"navigation", "key":"folder","label":"目录","action":"pick",
+                          "items":[{"id":"a","title":"A"},{"id":"b","title":"B"}],"value":"a"});
+        let list = json!({"type":"navigation","key":"album","label":"相册","action":"open",
+                         "items":[{"id":"x","title":"X"}],"value":"x","more":true});
+        let initial = json!({"view":{"rev":1,"title":"资料","actions":[],"blocks":[group,list]}});
+        let parse = |ok: serde_json::Value, previous: Option<&UiView>| {
+            parse_browse_reply(
+                ok.to_string().len(),
+                ok,
+                previous.map_or(0, |v| v.rev),
+                UI_PROTOCOL_V2,
+                previous,
+            )
+        };
+        for (idx, field, value) in [
+            (0, "more", json!(false)),
+            (0, "reuse", json!(true)),
+            (1, "more", json!(null)),
+            (1, "reuse", json!(null)),
+            (1, "loaded_bytes", json!(1)),
+        ] {
+            let mut bad = initial.clone();
+            bad["view"]["blocks"][idx][field] = value;
+            assert!(parse(bad, None).is_err(), "{field}");
+        }
+        let BrowseStep::View(view) = parse(initial.clone(), None).unwrap() else {
+            panic!("应打开列表")
+        };
+        let append = |ok: serde_json::Value| view.append_navigation(1, ok.to_string().len(), ok);
+        for invalid in [
+            json!([[], false]),
+            json!({"items":[],"more":true}),
+            json!({"items":[{"id":"x","title":"重复"}],"more":false}),
+            json!({"items":[{"id":"y","title":"1"},{"id":"y","title":"2"}],"more":false}),
+            json!({"items":[],"more":false,"entries":[]}),
+            json!({"items":[{"id":"y","title":"1","avatar_jpeg":"invalid"}],"more":true}),
+            json!({"items":[]}),
+            json!({"items":[],"more":null}),
+        ] {
+            assert!(append(invalid.clone()).is_err(), "{invalid}");
+        }
+        let mut reuse = initial.clone();
+        reuse["view"]["blocks"][1]["items"] = json!([]);
+        reuse["view"]["blocks"][1]["reuse"] = json!(true);
+        assert!(parse(reuse.clone(), None).is_err());
+        reuse["view"]["rev"] = json!(2);
+        assert!(parse(reuse.clone(), Some(&view)).is_ok());
+        for (path, value) in [
+            ("/view/blocks/0/value", json!("b")),
+            ("/view/blocks/0/key", json!("other")),
+            ("/view/blocks/1/action", json!("different")),
+            ("/view/blocks/1/key", json!("another")),
+            ("/view/blocks/1/value", json!("missing")),
+            ("/view/blocks/1/more", json!(false)),
+            ("/view/blocks/1/items", json!([{"id":"x","title":"X"}])),
+        ] {
+            let mut bad = reuse.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(parse(bad, Some(&view)).is_err(), "{path}");
+        }
+        let oversized = (0..=MAX_CHOICE_ITEMS)
+            .map(|i| json!({"id":i.to_string(),"title":"A"}))
+            .collect::<Vec<_>>();
+        assert!(append(json!({"items":oversized,"more":false})).is_err());
+        assert!(
+            view.append_navigation(1, MAX_VIEW_JSON_BYTES + 1, json!({"items":[],"more":false}))
+                .is_err()
+        );
     }
 
     #[test]

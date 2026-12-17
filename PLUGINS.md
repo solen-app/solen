@@ -400,9 +400,9 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - **`login` 与 `logout`**：
   - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
   - `logout`：`{"id": M, "op": "logout", "account_id": "<id>", "proxy": "<url>"}`（5 秒尽最大努力吊销服务端会话，随后宿主关停进程并整目录清除本地会话与缓存）。
-- **`browse`** 支持 `event: "open" | "submit" | "cancel"`。`open` 携带 `entry` 与当前默认 `account_id`。仅当界面第 2 版的首栏正在同步时，宿主还可发送 `event: "poll"`。终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`。宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
+- **`browse`** 支持 `event: "open" | "submit" | "cancel"`。`open` 携带 `entry` 与当前默认 `account_id`。界面第 2 版的首栏同步和后续栏追加分别使用 `event: "poll"` 和 `event: "extend"`。终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`。宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
 - **控制面与清理**：
-  - `{"id": M, "op": "cancel", "target_id": N}`：置位在途请求 `N` 的取消信号并在 5 秒内回 `{"cancelled": true}`，`N` 结束底层传输后返回 `error.kind = "cancelled"`。
+  - `{"id": M, "op": "cancel", "target_id": N}`：置位在途请求 `N` 的取消信号并在 5 秒内回 `{"cancelled": true}`，`N` 结束底层传输后返回 `error.kind = "cancelled"`。取消或超时的请求属于登录或浏览会话时，仍可用的共享进程还会收到该 `flow` 的 `event: "cancel"`。插件按 `flow` 幂等释放状态，不能关闭其他会话。
   - `{"id": M, "op": "control", "proxy"?: "...", "speed_limit"?: ..., "downloads"?: {"<req_id>": ...}}`：动态更新代理与进程级/单下载级限速配额。
   - `{"id": M, "op": "cleanup", "url": "...", "account_id": ..., "media_id": "...", "format_id": "..."}`：放弃未完成任务后 5 秒限时清理插件内部残留缓存块。
   - `{"id": M, "op": "shutdown"}`：停止接收新请求、刷盘关闭内部数据库后返回 `{}` 并以退出码 `0` 结束。
@@ -428,6 +428,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
         "type": "navigation", "key": "album", "label": "相册", "action": "open_album",
         "items": [{"id":"spring","title":"春游","detail":"2 张照片"}],
         "value": "spring",
+        "more": true,
         "tools": [{"id":"refresh","label":"刷新","send":[]}]
       },
       {
@@ -452,7 +453,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - 导航块连续放在 `blocks` 开头，最多 3 个。`items` 可为空，`value` 可省略，提供时须匹配一项。点击条目直接提交，只发送当前块的键和条目 ID。窄窗口中，点选当前分组返回列表、点选当前条目重新展开已有的交互内容时仅切换面板，保留尚未提交的输入。每块可附最多 3 个 `tools` 按钮，`send` 必须为 `[]`。导航和工具的成功响应只允许返回完整新视图，插件按 `flow` 保存各级选择，并在新视图中标明选中项。
 - `navigation.action`、`tools[].id` 与 `actions[].id` 在同一视图中不能重复。底部按钮的 `send` 不能包含导航键。各列表和表单字段的 `key` 全局唯一，合计最多 32 个。动作 ID 和输入键均须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`。
 - `multi_list` 与 `list` 的 `items` 必须非空。多选初值 `value` 为条目 ID 数组，`[]` 表示尚未选择。勾选只改变本地选择。按钮的 `send` 包含该键时才提交，提交数组不能为空。初值与提交值都只能包含本列表中的 ID，且不得重复。
-- 各列表最多 100 项。条目 `id` 为列表内唯一的 1–128 字节字符串，`title` 与可选 `detail` 均为非空单行文本，每项最多 256 字节。可选 `avatar_jpeg` 仅接受标准 Base64 编码的 JPEG，解码后文件不超过 64 KiB，宽高各不超过 256 像素。无头像时省略该字段。编码、文件头或尺寸不合规会拒绝视图。JPEG 内容损坏时仅在对应条目标明头像错误，仍可选择该项。宿主不读取路径或远程图片，响应按整行计算，包含编码后的头像与换行符，总计不超过 256 KiB。
+- 每个列表单次最多发送 100 项。条目 `id` 为列表内唯一的 1–128 字节字符串，`title` 与可选 `detail` 均为非空单行文本，每项最多 256 字节。可选 `avatar_jpeg` 仅接受标准 Base64 编码的 JPEG，解码后文件不超过 64 KiB，宽高各不超过 256 像素。无头像时省略该字段。编码、文件头或尺寸不合规会拒绝视图。JPEG 内容损坏时仅在对应条目标明头像错误，仍可选择该项。宿主不读取路径或远程图片，响应按整行计算，包含编码后的头像与换行符，总计不超过 256 KiB。
 
 #### 补齐首栏
 
@@ -465,7 +466,23 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | `{"pending":true}` | 保留视图，继续等待 |
 | `{"items":[{"id":"all","title":"全部"},{"id":"starred","title":"收藏"}]}` | 用完整列表替换首栏条目并结束轮询，`rev`、当前选择及其他输入保持不变 |
 
-`items` 可以添加条目、重新排序，并更新 `detail` 和 `detail_i18n` 以区分同名条目。已有条目的 `id`、`title`、`title_i18n` 和 `avatar_jpeg` 必须原样保留，新增条目不可携带头像。响应行和补齐后的完整视图（紧凑 JSON）分别受 256 KiB 上限约束。需要修改其他内容时，由用户触发的 `submit` 返回下一版完整视图。
+`items` 可以添加条目、重新排序，并更新 `detail` 和 `detail_i18n` 以区分同名条目。已有条目的 `id`、`title`、`title_i18n` 和 `avatar_jpeg` 必须原样保留，新增条目不可携带头像。轮询响应行和补齐后的视图（紧凑 JSON）分别受 256 KiB 上限约束。第二、三栏的条目单独计量，不重复计入补齐后的视图大小。
+
+#### 追加与复用导航列表
+
+第二、三栏的 `navigation` 块可以设置 `"more":true`。宿主优先对最深的未完成栏发送 `extend`，携带当前视图版本、栏目的 `key` 和已接收的条目数 `offset`。每次追加请求限时 60 秒，成功响应的 `ok` 必须只包含 `items` 和布尔值 `more`。
+
+```json
+{"id":8,"op":"browse","event":"extend","flow":"b1","rev":1,"key":"album","offset":1}
+```
+
+```json
+{"id":8,"ok":{"items":[{"id":"winter","title":"初雪"}],"more":false}}
+```
+
+- 每批最多 100 项，整行最多 256 KiB。每个 ID 在本栏所有批次中唯一。`more` 为 `true` 时，新增条目不能为空。追加时 `rev` 和选择不变，已有条目按原顺序保留，新增条目可带头像。第二、三栏合计最多 10,000 条，两栏 `items` 数组的紧凑 JSON 合计最多 32 MiB。
+- 同一 `flow` 的下一版视图可以声明 `"items":[], "reuse":true`，沿用上一版同一位置的完整列表。要求本栏的 `key`、`action`、`more` 不变，且每个上级栏的 `key` 和选中值 `value` 均不变。本栏可以更换 `value`，但必须命中复用的条目。首次打开、切换上级分组或更换列表时须发送实际条目。
+- `more`、`reuse` 省略时均为 `false`，首栏禁止声明这两个字段。插件须维护当前 `flow` 的列表顺序及已发送位置，复用后从已有条目总数继续追加。
 
 ---
 

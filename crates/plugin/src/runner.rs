@@ -32,8 +32,8 @@ use crate::protocol::{
     SegmentRequest, WireError, WireResolveOk, format_key_wire,
 };
 use crate::ui::{
-    BrowseStep, LoginStep, UiView, account_dir_key, parse_browse_step_for_ui, parse_login_step,
-    validate_account_id, validate_ui_key,
+    BrowseStep, LoginStep, UiView, account_dir_key, parse_login_step, validate_account_id,
+    validate_ui_key,
 };
 
 /// 随应用分发的 Python 辅助与引导模块源码。
@@ -969,8 +969,9 @@ impl Runner {
                     drop(lease);
                     if ephemeral {
                         proc.shutdown_now().await;
-                    } else if matches!(err, PluginError::TimedOut(_)) && proc.is_usable() {
-                        send_best_effort_flow_cancel_multiplex(&proc, Op::Login, flow, 0).await;
+                    } else if needs_flow_cancel(&err, &proc) {
+                        self.cancel_multiplex_flow(&proc, Op::Login, flow, 0, direct)
+                            .await?;
                     }
                     return Err(err);
                 }
@@ -1803,8 +1804,15 @@ impl Runner {
                 }
                 Err(err) => {
                     drop(lease);
-                    if matches!(err, PluginError::TimedOut(_)) && proc.is_usable() {
-                        send_best_effort_flow_cancel_multiplex(&proc, Op::Browse, flow, 0).await;
+                    if needs_flow_cancel(&err, &proc) {
+                        self.cancel_multiplex_flow(
+                            &proc,
+                            Op::Browse,
+                            flow,
+                            0,
+                            prepared.proxy.url.is_none(),
+                        )
+                        .await?;
                     }
                     return Err(err);
                 }
@@ -1866,6 +1874,28 @@ impl Runner {
             _ => Err(PluginError::Crashed(
                 "响应须恰好包含 ok 或 error 之一".to_owned(),
             )),
+        }
+    }
+
+    async fn cancel_multiplex_flow(
+        &self,
+        proc: &MultiplexProc,
+        op: Op,
+        flow: &str,
+        rev: u32,
+        direct: bool,
+    ) -> Result<(), PluginError> {
+        let reply = proc
+            .call_control_frame(
+                flow_cancel_message(op, flow, rev),
+                FLOW_CANCEL_TIMEOUT,
+                op == Op::Login,
+            )
+            .await?;
+        match (reply.ok, reply.error) {
+            (Some(_), None) => Ok(()),
+            (None, Some(err)) => Err(self.sanitize_wire_error(err, direct)),
+            _ => Err(PluginError::Crashed("cancel 响应格式错误".to_owned())),
         }
     }
 
@@ -2542,6 +2572,48 @@ impl FlowSession {
         }
     }
 
+    /// 向最深的未完成导航栏追加一批条目，保持当前选择、输入和视图版本。
+    pub async fn extend_navigation(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<UiView, PluginError> {
+        if self.op != Op::Browse || self.finished {
+            return Err(PluginError::Other("browse 会话已结束".to_owned()));
+        }
+        let Some((idx, key, offset)) = self
+            .current_view
+            .as_ref()
+            .and_then(UiView::next_navigation_batch)
+        else {
+            return Err(PluginError::Other(
+                "当前浏览视图没有待加载的导航条目".to_owned(),
+            ));
+        };
+        let req = serde_json::json!({
+            "op": "browse",
+            "flow": self.flow,
+            "rev": self.current_rev,
+            "event": "extend",
+            "key": key,
+            "offset": offset,
+        });
+        let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
+        let current = self
+            .current_view
+            .as_ref()
+            .expect("加载请求成功时当前浏览视图仍然有效");
+        match current.append_navigation(idx, raw_len, ok) {
+            Ok(view) => {
+                self.current_view = Some(view.clone());
+                Ok(view)
+            }
+            Err(violation) => {
+                self.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
+    }
+
     fn parse_browse_reply(
         &self,
         raw_len: usize,
@@ -2554,7 +2626,13 @@ impl FlowSession {
             .manifest
             .ui_version()
             .expect("打开浏览会话前已核对清单中的入口与界面版本");
-        let step = parse_browse_step_for_ui(raw_len, ok, self.current_rev, ui_version)?;
+        let step = crate::ui::parse_browse_reply(
+            raw_len,
+            ok,
+            self.current_rev,
+            ui_version,
+            self.current_view.as_ref(),
+        )?;
         if navigating && matches!(step, BrowseStep::Entries(_)) {
             return Err("导航操作必须返回新视图，不能导入条目".to_owned());
         }
@@ -2608,13 +2686,6 @@ impl FlowSession {
         }
         self.finished = true;
         self.current_view = None;
-        let cancel_req = serde_json::json!({
-            "op": self.op.as_str(),
-            "flow": self.flow,
-            "event": "cancel",
-            "rev": self.current_rev,
-        });
-
         match &mut self.backend {
             FlowBackend::Multiplex(lease_opt) => {
                 let Some(lease) = lease_opt.take() else {
@@ -2629,23 +2700,20 @@ impl FlowSession {
                     }
                     return Ok(());
                 }
-                let res = proc
-                    .call_control_frame(cancel_req, FLOW_CANCEL_TIMEOUT, self.op == Op::Login)
+                let result = self
+                    .runner
+                    .cancel_multiplex_flow(
+                        &proc,
+                        self.op,
+                        &self.flow,
+                        self.current_rev,
+                        self.direct,
+                    )
                     .await;
                 if self.ephemeral_login {
                     proc.shutdown_now().await;
                 }
-                match res {
-                    Ok(reply) if reply.ok.is_some() && reply.error.is_none() => Ok(()),
-                    Ok(reply) => {
-                        if let Some(err) = reply.error {
-                            Err(self.runner.sanitize_wire_error(err, self.direct))
-                        } else {
-                            Err(PluginError::Crashed("cancel 响应格式错误".to_owned()))
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
+                result
             }
             FlowBackend::Stateless(worker_opt) => {
                 let Some(mut worker) = worker_opt.take() else {
@@ -2655,7 +2723,7 @@ impl FlowSession {
                     .runner
                     .call_stateless_flow_step(
                         &mut worker,
-                        cancel_req,
+                        flow_cancel_message(self.op, &self.flow, self.current_rev),
                         FLOW_CANCEL_TIMEOUT,
                         self.direct,
                         self.op == Op::Login,
@@ -2735,8 +2803,10 @@ impl FlowSession {
                         *lease_opt = None;
                         if ephemeral {
                             proc.shutdown_now().await;
-                        } else if matches!(err, PluginError::TimedOut(_)) && proc.is_usable() {
-                            send_best_effort_flow_cancel_multiplex(&proc, op, &flow, rev).await;
+                        } else if needs_flow_cancel(&err, &proc) {
+                            self.runner
+                                .cancel_multiplex_flow(&proc, op, &flow, rev, self.direct)
+                                .await?;
                         }
                         Err(err)
                     }
@@ -2874,21 +2944,18 @@ impl Drop for FlowSession {
     }
 }
 
-async fn send_best_effort_flow_cancel_multiplex(
-    proc: &MultiplexProc,
-    op: Op,
-    flow: &str,
-    rev: u32,
-) {
-    let payload = serde_json::json!({
+// 请求级取消只终止当前操作。常驻进程还需释放该 flow 保存的登录或浏览状态。
+fn needs_flow_cancel(error: &PluginError, proc: &MultiplexProc) -> bool {
+    matches!(error, PluginError::TimedOut(_) | PluginError::Cancelled) && proc.is_usable()
+}
+
+fn flow_cancel_message(op: Op, flow: &str, rev: u32) -> serde_json::Value {
+    serde_json::json!({
         "op": op.as_str(),
         "flow": flow,
         "event": "cancel",
         "rev": rev,
-    });
-    let _ = proc
-        .call_control_frame(payload, FLOW_CANCEL_TIMEOUT, op == Op::Login)
-        .await;
+    })
 }
 
 /// 一次 HLS 下载专属的回调进程池（或 `multiplex` 常驻槽转发器），处理 `key` 与 `segment`。
