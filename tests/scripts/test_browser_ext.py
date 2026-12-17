@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 def test_verify_extension_matches_rust_and_locales() -> None:
     info = browser_ext.verify_extension()
-    assert info["version"] == "0.7.1"
+    assert info["version"] == "0.7.4"
     assert info["chromium_id"] == "pmollacndcnpihhfnhlmakahlehhinhg"
     assert info["firefox_id"] == "browser-extension@solenapp.org"
     assert info["native_host"] == "org.solenapp.solen"
@@ -119,6 +119,16 @@ assert.equal(
   true,
 );
 
+const download = {{
+  url: "https://cdn.example.test/files/release.zip",
+  fileSize: 5_000_000,
+  method: "GET",
+  appRunning: true,
+}};
+for (const rules of [null, {{ ...baseRules, minSizeBytes: -1 }}, {{ ...baseRules, extensions: null }}]) {{
+  assert.equal(shouldAutoTakeover({{ ...download, rules }}).reason, "invalid-rules");
+}}
+
 // POST 下载必须放行给浏览器
 assert.equal(
   shouldAutoTakeover({{
@@ -192,9 +202,14 @@ for (const bypass of [true, false]) {{
   const next = {{ ...get, url: "https://cdn.example.test/slow.zip" }};
   slow.observe(get, 0, bypass);
   slow.observe({{ ...get, statusCode: 302 }}, 3000);
-  slow.observe(next, 3001, !bypass);
+  const via = {{ ...get, url: "https://docs.google.com/redirect" }};
+  slow.observe(via, 3001);
+  slow.observe({{ ...via, statusCode: 302 }}, 3002);
+  slow.observe(next, 3003, !bypass);
   slow.observe({{ ...next, statusCode: 200 }}, 6000);
-  assert.equal(slow.match({{ ...item, finalUrl: next.url }}, 6001).altBypass, bypass);
+  const matched = slow.match({{ ...item, finalUrl: next.url }}, 6001);
+  assert.equal(matched.altBypass, bypass);
+  assert.equal(shouldAutoTakeover({{ ...download, rules: baseRules, hosts: matched.hosts }}).reason, "site-excluded");
 }}
 
 // 私密 Cookie Store 判定：严禁把普通 Store 或 Firefox Multi-Account Containers 当作私密 Store

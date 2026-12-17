@@ -802,6 +802,7 @@ fn torrent_draft(task: &Task, resume: Vec<u8>, wanted: Vec<i32>, folder: PathBuf
 
 /// 内部建任务时的来源与隐私元数据。
 pub(super) struct AddMeta {
+    pub expires_at: Option<std::time::SystemTime>,
     pub auto_categorize: bool,
     pub source_page: Option<Url>,
     pub source_browser: Option<crate::BrowserKind>,
@@ -919,6 +920,7 @@ impl Shared {
             intake,
             created_at,
             AddMeta {
+                expires_at: None,
                 auto_categorize,
                 source_page: None,
                 source_browser: None,
@@ -936,6 +938,7 @@ impl Shared {
         self: &Arc<Self>,
         submission: crate::BrowserSubmission,
         created_at: i64,
+        expires_at: Option<std::time::SystemTime>,
     ) -> Result<Task, Error> {
         let source_page = submission
             .source_page
@@ -953,6 +956,7 @@ impl Shared {
             intake,
             created_at,
             AddMeta {
+                expires_at,
                 auto_categorize: submission.auto_categorize,
                 source_page,
                 source_browser: Some(submission.browser),
@@ -978,6 +982,7 @@ impl Shared {
             folder,
         } = intake;
         let AddMeta {
+            expires_at,
             auto_categorize,
             source_page,
             source_browser,
@@ -1078,6 +1083,10 @@ impl Shared {
             created_at,
         )?;
         let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
+        // 写事务可能等待其他写入。此时退出会回滚新行，也不会发布任务或保留私密请求头。
+        if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
+            return Err(Error::HandoffExpired);
+        }
         if let Some(secret) = ephemeral_secret {
             lock(&self.ephemeral_headers).insert(id, secret);
         }

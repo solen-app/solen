@@ -578,7 +578,24 @@ async fn handle_download_request(
         incognito,
         auto_categorize: true,
     };
-    let handle = service.add_from_browser(submission, now);
+    let expires_at = match (mode, payload.get("expiresAtMs")) {
+        ("auto", Some(value)) => {
+            let Some(deadline) = value.as_u64().and_then(|ms| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+            }) else {
+                return json!({
+                    "ok": false,
+                    "accepted": false,
+                    "appRunning": true,
+                    "code": "invalid-deadline",
+                    "message": "Invalid handoff deadline",
+                });
+            };
+            Some(deadline)
+        }
+        _ => None,
+    };
+    let handle = service.add_from_browser_until(submission, now, expires_at);
     let added = cx.background_executor().spawn(handle).await;
     match added {
         Ok(Ok(task)) => json!({
@@ -586,6 +603,13 @@ async fn handle_download_request(
             "accepted": true,
             "appRunning": true,
             "taskId": task.id.0,
+        }),
+        Ok(Err(error @ solen_app::Error::HandoffExpired)) => json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "timeout",
+            "message": crate::i18n::error(&error),
         }),
         Ok(Err(error)) => {
             let reason = crate::i18n::error(&error);

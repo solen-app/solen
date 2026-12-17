@@ -1130,9 +1130,19 @@ impl Handle {
         submission: crate::BrowserSubmission,
         at: i64,
     ) -> JoinHandle<Result<Task, Error>> {
+        self.add_from_browser_until(submission, at, None)
+    }
+
+    /// 交接期限包含等待运行时与任务库写锁的时间。到期后回滚建单，由浏览器继续下载。
+    pub fn add_from_browser_until(
+        &self,
+        submission: crate::BrowserSubmission,
+        at: i64,
+        expires_at: Option<std::time::SystemTime>,
+    ) -> JoinHandle<Result<Task, Error>> {
         let shared = self.shared.clone();
         self.runtime()
-            .spawn(async move { shared.add_from_browser(submission, at).await })
+            .spawn(async move { shared.add_from_browser(submission, at, expires_at).await })
     }
 
     /// 记录某浏览器扩展的一次活跃连接（版本号与 Unix 秒），并通知界面与控制协议刷新状态。

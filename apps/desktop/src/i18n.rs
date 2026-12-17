@@ -333,6 +333,14 @@ pub fn error(err: &solen_app::Error) -> String {
                 id.0
             );
         }
+        E::HandoffExpired => {
+            return tr!(
+                "交接超时，下载由浏览器继续",
+                "交接逾時，下載由瀏覽器繼續",
+                "Handoff timed out. The download stays in your browser."
+            )
+            .to_owned();
+        }
         E::Closed => {
             return tr!(
                 "正在退出，无法开始任务",

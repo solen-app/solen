@@ -119,7 +119,7 @@ function renderStatus(state) {
   } else {
     elStatusDot.classList.add("warn");
     elStatusTitle.textContent = msg("statusDisconnected");
-    elStatusDetail.textContent = host.lastError || msg("statusDisconnectedDetail");
+    elStatusDetail.textContent = [msg("statusDisconnectedDetail"), host.lastError].filter(Boolean).join(" ");
     elSettings.disabled = true;
   }
   const incognito = Boolean(state.tab?.incognito);
@@ -361,9 +361,10 @@ elRefresh.addEventListener("click", () => {
 
 elSettings.addEventListener("click", async () => {
   try {
-    await sendBg({ type: "popup_open_settings" });
-  } catch {
-    // 忽略
+    const reply = await sendBg({ type: "popup_open_settings" });
+    if (!reply?.ok) showFeedback(msg("sendFailed", [reply?.message || msg("statusDisconnectedDetail")]));
+  } catch (err) {
+    showFeedback(msg("sendFailed", [err instanceof Error ? err.message : String(err)]));
   }
 });
 
