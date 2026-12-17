@@ -176,8 +176,6 @@ pub struct Shell {
     configured: Result<Settings, String>,
     /// 窗口的动态背景
     backdrop: Backdrop,
-    /// 每隔 [`backdrop::FRAME`] 给背景送一次参数、换上画好的图；换了图时让窗口重画（列表是缓存的视图，不跟着重画）
-    _frames: gpui_kit::Task<()>,
     /// 点过一次「放弃任务」、等着再点一次确认的任务
     confirm_discard: Option<TaskId>,
     /// 点开了「更多」的任务
@@ -297,36 +295,7 @@ impl Shell {
             this.focus.focus(window, cx);
         });
         let released = cx.on_release(Self::released);
-        let frames = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(backdrop::FRAME).await;
-                let keep_going = this.update_in(cx, |this, _, cx| {
-                    if this.backdrop.stopped() {
-                        return false;
-                    }
-                    let changed = match this.backdrop.tick(cx) {
-                        Ok(changed) => changed,
-                        Err(backdrop::Stopped { reason, software }) => {
-                            let message = if software {
-                                tr_format!("检测到软件渲染（{reason}），已切换为纯色背景", "檢測到軟體渲染（{reason}），已切換為純色背景", "Software rendering detected ({reason}). Using a solid background.")
-                            } else {
-                                tr_format!("动态背景无法启用，已改用纯色背景：{reason}", "動態背景無法啟用，已改用純色背景：{reason}", "Dynamic background unavailable. Using a solid background. {reason}")
-                            };
-                            this.tell(message, cx);
-                            true
-                        }
-                    };
-                    if changed {
-                        cx.notify();
-                    }
-                    !this.backdrop.stopped()
-                });
-                // 窗口关了或动态背景已停用：退出循环避免后台空转唤醒
-                if !matches!(keep_going, Ok(true)) {
-                    break;
-                }
-            }
-        });
+        cx.on_next_frame(window, Self::advance_backdrop);
         let mut flow_gen = tasks.read(cx).service().subscribe_plugin_flows();
         let flow_listener = cx.spawn_in(window, async move |this, cx| {
             while flow_gen.changed().await.is_ok() {
@@ -376,7 +345,6 @@ impl Shell {
             clipboard: None,
             configured,
             backdrop: Backdrop::new(cx),
-            _frames: frames,
             confirm_discard: None,
             more: None,
             editing_headers: None,
@@ -414,6 +382,45 @@ impl Shell {
             shell.submit(link, window, cx);
         }
         shell
+    }
+
+    /// 每次只安排一次唤醒，渲染线程停用或窗口关闭后结束。
+    fn advance_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.backdrop.tick(cx) {
+            Ok(true) => cx.notify(),
+            Ok(false) => {}
+            Err(backdrop::Stopped { reason, software }) => {
+                let message = if software {
+                    tr_format!(
+                        "检测到软件渲染（{reason}），已切换为纯色背景",
+                        "檢測到軟體渲染（{reason}），已切換為純色背景",
+                        "Software rendering detected ({reason}). Using a solid background."
+                    )
+                } else {
+                    tr_format!(
+                        "动态背景无法启用，已改用纯色背景：{reason}",
+                        "動態背景無法啟用，已改用純色背景：{reason}",
+                        "Dynamic background unavailable. Using a solid background. {reason}"
+                    )
+                };
+                self.tell(message, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if self.backdrop.stopped() {
+            return;
+        }
+        if self.backdrop.moving(cx) {
+            cx.on_next_frame(window, Self::advance_backdrop);
+        } else {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(backdrop::FRAME).await;
+                // 窗口关闭后无需再唤醒。
+                let _closed = this.update_in(cx, Self::advance_backdrop);
+            })
+            .detach();
+        }
     }
 
     /// 再次打开应用时转交来的（已接手，窗口已在前台）：有链接就建任务。

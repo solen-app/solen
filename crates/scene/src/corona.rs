@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::Palette;
 
-/// 状态切换时各项滑过去的时长：指数逼近，走完这段时间剩下的约 2%，再过约 0.3 秒落到目标上。
+/// 圆心与半径在这段时间内到达目标。光效按指数逼近，同期完成约 98%。
 const FADE: Duration = Duration::from_millis(400);
 /// 光芒在动的状态里走完一个循环的时长：循环首尾相接，画面不跳。
 const LOOP: Duration = Duration::from_secs(24);
@@ -14,9 +14,8 @@ const SPIN: Duration = Duration::from_millis(2400);
 const SPIN_ARC: f32 = 0.28;
 /// 「慢」的状态里光芒走的快慢（相对 [`LOOP`]）。
 const SLOW: f32 = 0.5;
-/// 离目标多近就落到目标上：0 到 1 的各项与颜色按这个差，圆心与半径按 [`NEAR_POINTS`]（逻辑点）。小于一个灰阶，看不出。
+/// 光效与颜色距目标不足一个灰阶时直接取目标值。
 const NEAR: f32 = 1e-3;
-const NEAR_POINTS: f32 = 0.1;
 
 /// 两套主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +218,53 @@ pub struct Target {
 pub struct Motion {
     /// 第一次有目标之前为 None
     corona: Option<Corona>,
+    slide: Option<Slide>,
+}
+
+/// 只跟踪几何位置（圆心 x、y 和半径，单位为逻辑点），进度与速度变化不影响移动时间。
+#[derive(Debug)]
+struct Slide {
+    from: [f32; 3],
+    to: [f32; 3],
+    elapsed: Duration,
+}
+
+impl Slide {
+    fn step(
+        slide: &mut Option<Self>,
+        corona: &mut Corona,
+        target: &Target,
+        elapsed: Duration,
+        still: bool,
+    ) {
+        let [x, y] = target.center;
+        let to = [x, y, target.radius];
+        let [x, y] = corona.center;
+        let from = [x, y, corona.radius];
+        if !still && from != to {
+            if slide.as_ref().is_some_and(|s| s.to != to) {
+                *slide = None;
+            }
+            let s = slide.get_or_insert(Self {
+                from,
+                to,
+                elapsed: Duration::ZERO,
+            });
+            s.elapsed += elapsed;
+            if s.elapsed < FADE {
+                let t = s.elapsed.as_secs_f32() / FADE.as_secs_f32();
+                let share = t * t * (3. - 2. * t);
+                let [x, y, radius] =
+                    std::array::from_fn(|i| s.from[i] + (to[i] - s.from[i]) * share);
+                corona.center = [x, y];
+                corona.radius = radius;
+                return;
+            }
+        }
+        *slide = None;
+        corona.center = target.center;
+        corona.radius = target.radius;
+    }
 }
 
 impl Motion {
@@ -231,6 +277,20 @@ impl Motion {
         self.corona
     }
 
+    /// 圆盘正在移动或缩放，需要跟随窗口刷新。
+    pub fn moving(&self) -> bool {
+        self.slide.is_some()
+    }
+
+    /// 窗口连续缩放时圆盘跟随布局，光芒和进度弧继续按原速度走。
+    pub fn align(&mut self, target: &Target) {
+        self.slide = None;
+        if let Some(corona) = &mut self.corona {
+            corona.center = target.center;
+            corona.radius = target.radius;
+        }
+    }
+
     /// 走 `elapsed`，主题为 `theme`。`target` 为 None（页面上没有圆盘）时只把强度降到 0，其余留在原处。第一次有目标
     /// 时直接到它的位置与样子，强度从 0 亮起。`still`（窗口不在前台、系统要求减少动态效果）时各项直接到目标，光芒
     /// 停住，不定进度的弧停在 12 点。
@@ -241,6 +301,7 @@ impl Motion {
             1. - (-elapsed.as_secs_f32() / (FADE.as_secs_f32() / 4.)).exp()
         };
         let Some(target) = target else {
+            self.slide = None;
             if let Some(corona) = &mut self.corona {
                 corona.strength = approach(corona.strength, 0., share, NEAR);
             }
@@ -274,10 +335,7 @@ impl Motion {
         } else {
             0.
         };
-        for (value, aimed) in corona.center.iter_mut().zip(target.center) {
-            *value = approach(*value, aimed, share, NEAR_POINTS);
-        }
-        corona.radius = approach(corona.radius, target.radius, share, NEAR_POINTS);
+        Slide::step(&mut self.slide, corona, target, elapsed, still);
         corona.strength = approach(corona.strength, aim.strength, share, NEAR);
         corona.progress = approach(corona.progress, aim.progress, share, NEAR);
         corona.reach = approach(corona.reach, aim.reach, share, NEAR);
@@ -368,6 +426,57 @@ mod tests {
         // 失败是不动的状态：再走也不变
         run(&mut motion, Some(&failed), Duration::from_secs(1));
         assert_eq!(motion.corona(), Some(settled));
+    }
+
+    #[test]
+    fn slide_eases_both_ends_and_ignores_progress_updates() {
+        let mut motion = Motion::new();
+        let home = target(Mode::Standby);
+        motion.step(Some(&home), Theme::Eclipse, Duration::ZERO, true);
+        let mut dst = Target {
+            center: [1500., 1020.],
+            radius: 330.,
+            mode: Mode::Settings,
+        };
+        let mut positions = Vec::new();
+        for i in 0..4 {
+            if i > 0 {
+                dst.mode = Mode::Downloading {
+                    progress: i as f32 / 4.,
+                    speed: 1e6,
+                };
+            }
+            motion.step(Some(&dst), Theme::Eclipse, FADE / 4, false);
+            positions.push(motion.corona().unwrap().center[0]);
+            assert_eq!(motion.moving(), i < 3);
+        }
+        assert_eq!(positions, [825., 1100., 1375., 1500.]);
+        let end = motion.corona().unwrap();
+        assert_eq!((end.center, end.radius), (dst.center, dst.radius));
+    }
+
+    #[test]
+    fn reversing_starts_at_current_position_and_still_or_absent_disc_cancels_motion() {
+        let mut motion = Motion::new();
+        let home = target(Mode::Standby);
+        let corner = Target {
+            center: [1500., 1020.],
+            radius: 330.,
+            mode: Mode::Settings,
+        };
+        motion.step(Some(&home), Theme::Eclipse, Duration::ZERO, false);
+        motion.step(Some(&corner), Theme::Eclipse, FADE / 2, false);
+        motion.step(Some(&home), Theme::Eclipse, FADE / 2, false);
+        let back = motion.corona().unwrap();
+        assert_eq!((back.center, back.radius), ([900., 540.], 195.));
+        motion.step(None, Theme::Eclipse, FRAME, false);
+        assert!(!motion.moving());
+        assert_eq!(motion.corona().unwrap().center, back.center);
+        motion.step(Some(&corner), Theme::Eclipse, FRAME, false);
+        assert!(motion.moving());
+        motion.step(Some(&corner), Theme::Eclipse, FRAME, true);
+        assert!(!motion.moving());
+        assert_eq!(motion.corona().unwrap().center, corner.center);
     }
 
     /// 不定进度的弧停下后，起点顺时针转回 12 点并停在 0，不倒着走。

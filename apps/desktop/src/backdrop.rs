@@ -1,8 +1,7 @@
 //! 窗口的动态背景：日冕（着色器、各状态的样子与过渡见 solen-scene）。
 //!
-//! 一个后台线程持有 GPU 渲染器，按界面送来的最新参数画一帧、读回成图；界面每隔 [`FRAME`] 送一次参数、取走画好的
-//! 图，铺在窗口最底层（[`layer`]）。日冕的圆与它代表的状态不另写一份：圆盘在布局时报上来（[`report_disc`]），下一次
-//! 送参数时用。
+//! 后台线程按最新参数用 GPU 画一帧、读回成图。界面在圆盘移动时随窗口刷新，其余时间每隔 [`FRAME`] 送参数、
+//! 取图并铺在窗口最底层（[`layer`]）。圆盘在布局时上报位置与状态（[`report_disc`]），下一次送参数时用。
 //!
 //! 圆盘也由着色器画（亮边与盘里的底色），界面只放盘里的读数：读数放在铺着的这一帧里日冕的圆心（[`shown_disc`]），
 //! 日冕在两处之间滑动时读数跟着走。还没有图或背景已停时界面自己画盘底（[`disc_floor`]）。
@@ -19,7 +18,7 @@ use solen_scene::{Mode, Motion, Params, Renderer, Target, Theme};
 
 use crate::theme;
 
-/// 多久送一次参数、取一次图：每秒 30 帧。
+/// 圆盘停稳后只需更新光效，约每秒 30 帧。
 pub const FRAME: Duration = Duration::from_millis(33);
 /// 背景每个逻辑点画几个像素，高分屏上由界面放大铺满：背景都是柔和的光，开销与像素数成正比（每帧整张图要上传给
 /// 界面），按屏幕的像素画在 2 倍屏上要多花 4 倍。
@@ -197,9 +196,17 @@ impl Backdrop {
         }
     }
 
-    /// 背景已停。
+    /// 关闭窗口后重开时，渲染器可能已经停用且报过原因。
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// 渲染线程异步交回图片，取到终点那一帧再降频。
+    pub fn moving(&self, cx: &App) -> bool {
+        self.motion.moving()
+            || matches!((&self.sent, shown_disc(cx)), (Some(sent), Some((center, radius)))
+                if sent.corona.center != [f32::from(center.x), f32::from(center.y)]
+                    || sent.corona.radius != radius)
     }
 
     /// 走一步动画、按最近一帧的布局送参数、取走画好的图。返回是否换了图（要重画窗口）；背景停了时返回原因，只返回
@@ -265,15 +272,22 @@ impl Backdrop {
             mode: disc.mode,
         });
         let still = !viewport.active || reduce_motion;
+        let scale = DETAIL.min(viewport.scale);
+        let width = (f32::from(viewport.size.width) * scale).round() as u32;
+        let height = (f32::from(viewport.size.height) * scale).round() as u32;
+        if let (Some(last), Some(target)) = (&self.sent, &target)
+            && (last.width, last.height, last.scale) != (width, height, scale)
+        {
+            self.motion.align(target);
+        }
         self.motion.step(target.as_ref(), theme(), elapsed, still);
         // 还没有报过圆盘：没有要画的
         let Some(corona) = self.motion.corona() else {
             return Ok(changed);
         };
-        let scale = DETAIL.min(viewport.scale);
         let params = Params {
-            width: (f32::from(viewport.size.width) * scale).round() as u32,
-            height: (f32::from(viewport.size.height) * scale).round() as u32,
+            width,
+            height,
             scale,
             corona,
             ground: srgb(theme::bg()),
