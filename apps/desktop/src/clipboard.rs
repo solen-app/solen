@@ -1,10 +1,7 @@
 //! 剪贴板监听状态机、应用自写剪贴板摘要登记与可下载输入识别。
 //!
-//! 严格遵守四条铁律：
-//! 1. 开关关闭时不轮询、不读取系统剪贴板；
-//! 2. 开启瞬间或启动时已开启，仅记录当前剪贴板摘要基线，不自动提交开启前的陈旧内容；
-//! 3. 应用自身写入剪贴板时同步登记摘要，轮询遇到自写摘要只更新基线、绝不自触发；
-//! 4. 应用内活跃输入框聚焦或手动粘贴时推进已见摘要并去重，临时覆层/弹出层遮挡时暂缓而不吞掉未消费链接。
+//! 只在开启后处理新内容。手动粘贴、应用自写和编辑中的内容不自动提交。
+//! 遮挡期间暂缓识别，未确认用途的网页仅提示。
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -30,10 +27,8 @@ pub fn text_digest(text: &str) -> Option<String> {
 
 /// 登记一段已在应用内输入框粘贴或提交消费的剪贴板文本摘要，防止面板/覆层关闭后轮询误触发自动建单。
 pub fn mark_consumed(text: &str) {
-    if let Some(digest) = text_digest(text)
-        && let Ok(mut guard) = OWN_CLIPBOARD_DIGEST.lock()
-    {
-        *guard = Some(digest);
+    if let Some(digest) = text_digest(text) {
+        *OWN_CLIPBOARD_DIGEST.lock().expect("剪贴板摘要锁不应中毒") = Some(digest);
     }
 }
 
@@ -44,12 +39,12 @@ pub fn write_text(text: impl Into<String>, cx: &mut gpui_kit::App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
-/// 读取最近一次应用自写或框内消费的剪贴板摘要。
-pub fn own_digest() -> Option<String> {
+/// 只对下一次读到的文本去重。此后由监听基线去重，外部重新复制同一地址仍能识别。
+pub fn take_own_digest() -> Option<String> {
     OWN_CLIPBOARD_DIGEST
         .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
+        .expect("剪贴板摘要锁不应中毒")
+        .take()
 }
 
 /// 当前窗口对后台剪贴板监听的抑制形态。
@@ -70,6 +65,8 @@ pub enum ClipboardPollOutcome {
     Ignore,
     /// 识别出可下载内容，自动提交新建任务（多行自动进入批量预览）
     Submit(String),
+    /// 单条普通网页仅在窗口内提示，用户明确点击前不探测。
+    Suggest(Url),
     /// 剪贴板是一条 `curl` 命令但包含不支持的选项（如 POST / `-d` 请求体），向用户明确提示原因
     InvalidCurl(solen_app::curl::CurlError),
 }
@@ -80,7 +77,7 @@ pub struct ClipboardMonitor {
     enabled: bool,
     last_seen_digest: Option<String>,
     last_auto_submitted: Option<(String, Instant)>,
-    /// 最近一次由后台监听静默自动建单、尚未被用户手动按粘贴键确认过的摘要（防止用户超过 3s 切回空粘贴栏按 `Cmd+V` 重复建第二单）
+    /// 最近一次自动提交后未手动确认的摘要。超过 3 秒后首次手动提交相同内容仍去重。
     unacknowledged_auto_digest: Option<String>,
 }
 
@@ -112,6 +109,19 @@ impl ClipboardMonitor {
     pub fn note_manual_paste(&mut self, text: &str) {
         if let Some(digest) = text_digest(text) {
             self.last_seen_digest = Some(digest);
+        }
+    }
+
+    /// 提交失败后允许手动重试。较早的失败不能撤销另一条链接的去重状态。
+    pub fn submission_failed(&mut self, text: &str) {
+        if let Some(digest) = text_digest(text)
+            && self
+                .last_auto_submitted
+                .as_ref()
+                .is_some_and(|(last, _)| *last == digest)
+        {
+            self.last_auto_submitted = None;
+            self.unacknowledged_auto_digest = None;
         }
     }
 
@@ -176,22 +186,13 @@ impl ClipboardMonitor {
             }
         }
 
-        match classify_clipboard_text(raw, is_claimed) {
-            ClipboardClassification::Submit(downloadable) => {
-                self.last_auto_submitted = Some((digest.clone(), now));
-                self.unacknowledged_auto_digest = Some(digest);
-                ClipboardPollOutcome::Submit(downloadable)
-            }
-            ClipboardClassification::InvalidCurl(err) => ClipboardPollOutcome::InvalidCurl(err),
-            ClipboardClassification::Ignore => ClipboardPollOutcome::Ignore,
+        let outcome = classify_clipboard_text(raw, is_claimed);
+        if matches!(outcome, ClipboardPollOutcome::Submit(_)) {
+            self.last_auto_submitted = Some((digest.clone(), now));
+            self.unacknowledged_auto_digest = Some(digest);
         }
+        outcome
     }
-}
-
-enum ClipboardClassification {
-    Submit(String),
-    InvalidCurl(solen_app::curl::CurlError),
-    Ignore,
 }
 
 /// 判定剪贴板文本是否为可自动新建任务的下载输入（普通聊天文字、未认领普通网页及无协议前缀的裸哈希/密钥静默返回 `None`）：
@@ -208,18 +209,17 @@ pub fn extract_downloadable_clipboard(
     is_claimed: impl Fn(&Url) -> bool,
 ) -> Option<String> {
     match classify_clipboard_text(text, is_claimed) {
-        ClipboardClassification::Submit(out) => Some(out),
-        ClipboardClassification::InvalidCurl(_) | ClipboardClassification::Ignore => None,
+        ClipboardPollOutcome::Submit(out) => Some(out),
+        ClipboardPollOutcome::Suggest(_)
+        | ClipboardPollOutcome::InvalidCurl(_)
+        | ClipboardPollOutcome::Ignore => None,
     }
 }
 
-fn classify_clipboard_text(
-    text: &str,
-    is_claimed: impl Fn(&Url) -> bool,
-) -> ClipboardClassification {
+fn classify_clipboard_text(text: &str, is_claimed: impl Fn(&Url) -> bool) -> ClipboardPollOutcome {
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return ClipboardClassification::Ignore;
+        return ClipboardPollOutcome::Ignore;
     }
     let raw_lines: Vec<&str> = trimmed
         .lines()
@@ -227,17 +227,17 @@ fn classify_clipboard_text(
         .filter(|line| !line.is_empty())
         .collect();
     if raw_lines.is_empty() {
-        return ClipboardClassification::Ignore;
+        return ClipboardPollOutcome::Ignore;
     }
     if solen_app::curl::is_command(trimmed) {
         match solen_app::curl::parse(trimmed) {
             Ok(parsed) if matches!(parsed.url.scheme(), "http" | "https") => {
-                return ClipboardClassification::Submit(trimmed.to_owned());
+                return ClipboardPollOutcome::Submit(trimmed.to_owned());
             }
-            Ok(_) => return ClipboardClassification::Ignore,
+            Ok(_) => return ClipboardPollOutcome::Ignore,
             // 多行混排（多条单行 curl，或首行单行 curl 紧跟其他链接）时退回按行拆解，与 `intake::split` 保持一致
             Err(solen_app::curl::CurlError::MultipleCommands) if raw_lines.len() > 1 => {}
-            Err(err) => return ClipboardClassification::InvalidCurl(err),
+            Err(err) => return ClipboardPollOutcome::InvalidCurl(err),
         }
     }
 
@@ -245,29 +245,30 @@ fn classify_clipboard_text(
         if solen_app::curl::is_command(raw_line)
             && let Err(err) = solen_app::curl::parse(raw_line)
         {
-            return ClipboardClassification::InvalidCurl(err);
+            return ClipboardPollOutcome::InvalidCurl(err);
         }
     }
 
     let Ok(parsed_lines) = solen_app::intake::split(trimmed, Path::new("/")) else {
-        return ClipboardClassification::Ignore;
+        return ClipboardPollOutcome::Ignore;
     };
     if parsed_lines.len() != raw_lines.len() {
-        return ClipboardClassification::Ignore;
+        return ClipboardPollOutcome::Ignore;
     }
+    let single = raw_lines.len() == 1;
     for (raw_line, item) in raw_lines.into_iter().zip(parsed_lines) {
         let Ok(intake) = item else {
-            return ClipboardClassification::Ignore;
+            return ClipboardPollOutcome::Ignore;
         };
         if solen_app::curl::is_command(raw_line) {
             if !matches!(intake.url.scheme(), "http" | "https") {
-                return ClipboardClassification::Ignore;
+                return ClipboardPollOutcome::Ignore;
             }
             continue;
         }
         let unwrapped_special = match solen_app::special_link::unwrap(raw_line) {
             Some(Ok(inner)) => Some(inner),
-            Some(Err(_)) => return ClipboardClassification::Ignore,
+            Some(Err(_)) => return ClipboardPollOutcome::Ignore,
             None => None,
         };
         let from_special = unwrapped_special.is_some();
@@ -280,14 +281,22 @@ fn classify_clipboard_text(
                 .get(..7)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("magnet:"));
             if !has_explicit_magnet_prefix {
-                return ClipboardClassification::Ignore;
+                return ClipboardPollOutcome::Ignore;
             }
         }
         if !is_downloadable_url(&intake.url, from_special, &is_claimed) {
-            return ClipboardClassification::Ignore;
+            if single
+                && matches!(intake.url.scheme(), "http" | "https")
+                && intake.url.username().is_empty()
+                && intake.url.password().is_none()
+                && !raw_line.contains(char::is_whitespace)
+            {
+                return ClipboardPollOutcome::Suggest(intake.url);
+            }
+            return ClipboardPollOutcome::Ignore;
         }
     }
-    ClipboardClassification::Submit(trimmed.to_owned())
+    ClipboardPollOutcome::Submit(trimmed.to_owned())
 }
 
 fn is_downloadable_url(
@@ -620,6 +629,49 @@ mod tests {
             monitor.poll(Some(post_curl), None, ClipboardSuppression::None, now, none),
             ClipboardPollOutcome::InvalidCurl(_)
         ));
+    }
+
+    #[test]
+    fn failed_automatic_submissions_can_be_retried_without_losing_later_deduplication() {
+        let now = Instant::now();
+        let mut monitor = ClipboardMonitor::new();
+        monitor.enable_with_baseline(None);
+        let first = "https://example.org/a.zip";
+        let second = "https://example.org/b.zip";
+        for text in [first, second] {
+            assert!(matches!(
+                monitor.poll(Some(text), None, ClipboardSuppression::None, now, |_| false),
+                ClipboardPollOutcome::Submit(_)
+            ));
+        }
+        monitor.submission_failed(first);
+        assert!(monitor.consume_auto_submitted_duplicate(second, now));
+        monitor.submission_failed(second);
+        assert!(!monitor.consume_auto_submitted_duplicate(second, now));
+    }
+
+    #[test]
+    fn a_single_web_page_only_offers_a_choice_and_does_not_consume_manual_submission() {
+        let now = Instant::now();
+        let mut monitor = ClipboardMonitor::new();
+        monitor.enable_with_baseline(None);
+        let page = "https://example.org/watch?v=42";
+        let poll = |monitor: &mut ClipboardMonitor, text| {
+            monitor.poll(Some(text), None, ClipboardSuppression::None, now, |_| false)
+        };
+        assert_eq!(
+            poll(&mut monitor, page),
+            ClipboardPollOutcome::Suggest(Url::parse(page).unwrap())
+        );
+        assert_eq!(poll(&mut monitor, page), ClipboardPollOutcome::Ignore);
+        assert!(!monitor.consume_auto_submitted_duplicate(page, now));
+        for text in [
+            "https://example.org/watch?v=42\nhttps://cdn.example/file.zip",
+            "https://example.org/watch more",
+            "https://user:password@example.org/watch",
+        ] {
+            assert_eq!(poll(&mut monitor, text), ClipboardPollOutcome::Ignore);
+        }
     }
 
     #[test]

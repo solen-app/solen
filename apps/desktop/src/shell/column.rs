@@ -203,7 +203,7 @@ impl Shell {
     }
 }
 
-/// 剪贴板里有一条还不是任务的链接：「剪贴板里有一条链接 … 用它 ↵」（粘贴栏空着时回车即用它）。
+/// 网页的路径和参数可能含有私密信息，提示只显示主机名。
 pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
     let shown = match clip.url.scheme() {
         "magnet" => clip
@@ -214,11 +214,11 @@ pub(super) fn clipboard_hint(clip: &Clip, cx: &Context<Shell>) -> AnyElement {
                 || tr!("磁力链接", "磁力連結", "Magnet link").to_owned(),
                 |(_, name)| name.into_owned(),
             ),
-        _ => format!(
-            "{}{}",
-            clip.url.host_str().unwrap_or_default(),
-            clip.url.path()
-        ),
+        _ => clip
+            .url
+            .host_str()
+            .expect("剪贴板中的 HTTP(S) 地址必须有主机名")
+            .to_owned(),
     };
     div()
         .flex()

@@ -2,6 +2,7 @@
 //! 应用时重新打开窗口（或带到前面）。退出应用的请求（托盘、macOS 的程序坞与菜单、注销、关机）也从这里进来。
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
@@ -11,6 +12,7 @@ use gpui_kit::{
 use solen_app::Settings;
 use solen_instance::Handoff;
 
+use crate::clipboard::{ClipboardMonitor, ClipboardPollOutcome, ClipboardSuppression};
 use crate::pages::Host;
 use crate::shell::{By, Leave, MIN_HEIGHT, MIN_WIDTH, Shell};
 use crate::tasks::{Departure, Quit, Tasks, TasksEvent};
@@ -26,6 +28,8 @@ struct MainWindow {
     /// 服务开内置网页的一端：每次开主窗口时接上它
     pages: Arc<Host>,
     updates: Entity<Updates>,
+    clipboard: ClipboardMonitor,
+    clipboard_poll: Option<gpui_kit::Task<()>>,
     open: Option<(AnyWindowHandle, WeakEntity<Shell>)>,
 }
 
@@ -87,12 +91,16 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
         | TasksEvent::BatchCreated(_) => {}
     })
     .detach();
+    let monitor = tasks.read(cx).settings().clipboard_monitor;
     cx.set_global(MainWindow {
         tasks,
         pages,
         updates,
+        clipboard: ClipboardMonitor::new(),
+        clipboard_poll: None,
         open: None,
     });
+    monitor_clipboard(monitor, cx);
 }
 
 #[cfg(target_os = "macos")]
@@ -112,7 +120,7 @@ fn menus(cx: &mut App) {
     ])]);
 }
 
-/// 设置改成了 `settings`：外观、内置网页的代理与自动检查更新随即照它。
+/// 应用级设置也在主窗口关闭期间生效。
 fn configured(settings: &Settings, cx: &mut App) {
     let Some((tasks, updates)) = tasks(cx).zip(updates(cx)) else {
         return;
@@ -136,6 +144,85 @@ fn configured(settings: &Settings, cx: &mut App) {
         route.update(cx, |route, _| route.setting_changed(&settings.proxy));
     }
     updates.update(cx, |updates, cx| updates.follow(settings.check_updates, cx));
+    monitor_clipboard(settings.clipboard_monitor, cx);
+}
+
+pub(crate) fn clipboard_monitor(cx: &mut App) -> &mut ClipboardMonitor {
+    &mut cx.global_mut::<MainWindow>().clipboard
+}
+
+/// 窗口关到托盘时仍监听。重开窗口不重新取基线，以免漏掉刚复制的链接。
+fn monitor_clipboard(enabled: bool, cx: &mut App) {
+    if enabled == clipboard_monitor(cx).is_enabled() {
+        return;
+    }
+    let baseline = if enabled {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        clipboard_monitor(cx).enable_with_baseline(text.as_deref());
+        let poll = cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                cx.update(poll_clipboard);
+            }
+        });
+        cx.global_mut::<MainWindow>().clipboard_poll = Some(poll);
+        text
+    } else {
+        cx.global_mut::<MainWindow>().clipboard_poll = None;
+        clipboard_monitor(cx).disable();
+        None
+    };
+    if let Some((_, shell)) = find(cx) {
+        shell.update(cx, |shell, cx| shell.clipboard_baseline(baseline, cx));
+    }
+}
+
+fn poll_clipboard(cx: &mut App) {
+    let main = cx.global::<MainWindow>();
+    let tasks = main.tasks.read(cx);
+    if !main.clipboard.is_enabled() || tasks.quit() != Quit::Staying {
+        return;
+    }
+    let service = tasks.service().clone();
+    let current = cx.read_from_clipboard().and_then(|item| item.text());
+    let open = find(cx);
+    let suppression = if let Some((handle, shell)) = &open {
+        match handle.update(cx, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.clipboard_state(current.as_deref(), window, cx)
+            })
+        }) {
+            Ok(state) => state,
+            // 关窗过程中暂缓，下一轮按实际窗口状态重新判断。
+            Err(_) => return,
+        }
+    } else {
+        ClipboardSuppression::None
+    };
+    let own = current
+        .as_ref()
+        .and_then(|_| crate::clipboard::take_own_digest());
+    match clipboard_monitor(cx).poll(
+        current.as_deref(),
+        own.as_deref(),
+        suppression,
+        Instant::now(),
+        |url| service.is_claimed(url),
+    ) {
+        ClipboardPollOutcome::Ignore => {}
+        ClipboardPollOutcome::Submit(text) => with_shell(cx, |shell, window, cx| {
+            shell.submit_from_clipboard_monitor(text, window, cx);
+        }),
+        ClipboardPollOutcome::Suggest(url) => {
+            if let Some((_, shell)) = open {
+                let text = current.expect("网页提示只能来自非空的剪贴板文本");
+                shell.update(cx, |shell, cx| shell.offer_clipboard(text, url, cx));
+            }
+        }
+        ClipboardPollOutcome::InvalidCurl(error) => tell(crate::i18n::curl_error(&error), cx),
+    }
 }
 
 /// 更新；还没 [`install`] 时（启动失败）为 None。
