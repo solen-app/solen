@@ -20,25 +20,89 @@ use std::ops::Range;
 
 const ROW_HEIGHT: f32 = 60.;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ListPath {
+    parent_key: String,
+    parent_action: String,
+    parent_value: Option<String>,
+    key: String,
+    action: String,
+}
+
+impl ListPath {
+    fn new(parent: &UiBlock, child: &UiBlock) -> Self {
+        let (
+            UiBlock::Navigation {
+                key: parent_key,
+                action: parent_action,
+                value,
+                ..
+            },
+            UiBlock::Navigation { key, action, .. },
+        ) = (parent, child)
+        else {
+            unreachable!("只有相邻导航栏能组成路径")
+        };
+        Self {
+            parent_key: parent_key.clone(),
+            parent_action: parent_action.clone(),
+            parent_value: value.clone(),
+            key: key.clone(),
+            action: action.clone(),
+        }
+    }
+
+    fn same_parent(&self, other: &Self) -> bool {
+        self.parent_key == other.parent_key && self.parent_action == other.parent_action
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
-    // 二级列表按父项记住滚动位置，父项消失即释放。
-    groups: HashMap<String, GroupList>,
-    group: Option<String>,
+    // ID 只在本栏内唯一。每个父项只保存最近一次打开的子栏。
+    groups: HashMap<ListPath, GroupList>,
+    group: Option<ListPath>,
     folders: UniformListScrollHandle,
-    topics: UniformListScrollHandle,
-    selected: Option<String>,
     pub show_content: bool,
 }
 
 struct GroupList {
-    scroll: UniformListScrollHandle,
-    restore: Option<Pixels>,
+    position: ListPosition,
+    topics: Topics,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
 
-impl GroupList {
+#[derive(Default)]
+struct Topics {
+    path: Option<ListPath>,
+    position: ListPosition,
+}
+
+impl Topics {
+    fn sync(&mut self, parent: &UiBlock, next: Option<&UiBlock>) {
+        let Some(column @ UiBlock::Navigation { items, more, .. }) = next else {
+            // 查看内容时第三栏暂时隐藏，返回同一列表时仍需恢复位置。
+            self.position.remember();
+            return;
+        };
+        let path = ListPath::new(parent, column);
+        if self.path.as_ref() != Some(&path) {
+            self.path = Some(path);
+            self.position = ListPosition::default();
+        }
+        self.position
+            .restore_position(*more == Some(true), items.len());
+    }
+}
+
+#[derive(Default)]
+struct ListPosition {
+    scroll: UniformListScrollHandle,
+    restore: Option<Pixels>,
+}
+
+impl ListPosition {
     fn remember(&mut self) {
         let handle = &self.scroll.0.borrow().base_handle;
         let offset = handle.offset();
@@ -147,52 +211,50 @@ impl ActiveDetailFlow {
             return;
         };
         let [
-            UiBlock::Navigation {
-                items: parents,
-                value,
-                ..
-            },
-            UiBlock::Navigation {
-                items,
-                value: selected,
-                more,
-                ..
-            },
+            parent @ UiBlock::Navigation { items: parents, .. },
+            child @ UiBlock::Navigation { items, more, .. },
             ..,
         ] = view.blocks.as_slice()
         else {
             self.navigation = Navigation::default();
             return;
         };
-        let group = value.as_deref().unwrap_or_default();
+        let group = ListPath::new(parent, child);
         let nav = &mut self.navigation;
         if view.blocks.len() == 2 && view.actions.is_empty() {
             nav.show_content = false;
         }
-        if nav.group.as_deref() != Some(group) {
-            if let Some(previous) = nav.group.take()
-                && let Some(list) = nav.groups.get_mut(&previous)
-            {
-                list.remember();
+        if nav.group.as_ref() != Some(&group) {
+            if let Some(previous) = nav.group.take() {
+                if !previous.same_parent(&group) {
+                    nav.groups.clear();
+                    nav.folders = UniformListScrollHandle::new();
+                } else if let Some(list) = nav.groups.get_mut(&previous) {
+                    list.position.remember();
+                    list.topics.position.remember();
+                }
             }
-            nav.group = Some(group.to_owned());
+            nav.group = Some(group.clone());
         }
-        if &nav.selected != selected {
-            nav.selected = selected.clone();
-            nav.topics = UniformListScrollHandle::new();
-        }
-        nav.groups
-            .retain(|id, _| id == group || parents.iter().any(|p| p.id == *id));
-        let list = nav.groups.entry(group.to_owned()).or_insert_with(|| {
+        nav.groups.retain(|path, _| {
+            if path.parent_value == group.parent_value {
+                path == &group
+            } else {
+                path.parent_value
+                    .as_ref()
+                    .is_some_and(|id| parents.iter().any(|p| p.id == *id))
+            }
+        });
+        let list = nav.groups.entry(group.clone()).or_insert_with(|| {
             let input = cx.new(|cx| i18n::input(window, cx, || tr!("搜索", "搜尋", "Search")));
-            let id = group.to_owned();
             let sub = cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change)
                     && let Some(active) = this.active_flow.as_mut()
-                    && let Some(list) = active.navigation.groups.get_mut(&id)
+                    && let Some(list) = active.navigation.groups.get_mut(&group)
                 {
-                    list.restore = None;
-                    list.scroll
+                    list.position.restore = None;
+                    list.position
+                        .scroll
                         .0
                         .borrow()
                         .base_handle
@@ -201,19 +263,20 @@ impl ActiveDetailFlow {
                 }
             });
             GroupList {
-                scroll: UniformListScrollHandle::new(),
-                restore: None,
+                position: ListPosition::default(),
+                topics: Topics::default(),
                 input,
                 _subscription: sub,
             }
         });
-        if list.restore.is_some() {
+        list.topics.sync(child, view.blocks.get(2));
+        if list.position.restore.is_some() {
             let query = list.input.read(cx).value().trim().to_lowercase();
             let count = items
                 .iter()
                 .filter(|item| matches_query(item, &query))
                 .count();
-            list.restore_position(*more == Some(true), count);
+            list.position.restore_position(*more == Some(true), count);
         }
     }
 
@@ -262,8 +325,8 @@ impl ActiveDetailFlow {
         let detail = item
             .detail
             .as_deref()
-            .filter(|_| avatar_error.is_none())
             .map(|s| i18n::plugin(s, &item.detail_i18n).to_owned());
+        let three_lines = avatar_error.is_some() && detail.is_some();
         let selected = value.as_ref() == Some(&item.id);
         let button = div()
             .id(SharedString::from(format!("flow-nav-{index}-{}", item.id)))
@@ -274,7 +337,7 @@ impl ActiveDetailFlow {
             .w_full()
             .h_full()
             .px(px(if index == 0 { 7. } else { 10. }))
-            .py(px(7.))
+            .py(px(if three_lines { 3. } else { 7. }))
             .rounded(px(CONTROL_RADIUS))
             .when(index == 1 || item.avatar_jpeg.is_some(), |row| {
                 row.child(inputs.avatar(item, 36.))
@@ -297,7 +360,8 @@ impl ActiveDetailFlow {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .when(three_lines, |d| d.line_height(px(16.)))
+                    .when(!three_lines, |d| d.gap(px(3.)))
                     .child(
                         div()
                             .truncate()
@@ -310,7 +374,6 @@ impl ActiveDetailFlow {
                             })
                             .child(title),
                     )
-                    .children(avatar_error)
                     .when_some(detail, |d, text| {
                         d.child(
                             div()
@@ -319,7 +382,8 @@ impl ActiveDetailFlow {
                                 .text_color(theme::ink_2())
                                 .child(text),
                         )
-                    }),
+                    })
+                    .children(avatar_error),
             );
         let button = if selected {
             widgets::lit(button, Toward::Right, theme::accent())
@@ -390,13 +454,21 @@ impl ActiveDetailFlow {
                 ..
             }
         );
-        let loading = *more == Some(true);
-        let group = self
+        let incomplete = *more == Some(true);
+        let loading = incomplete
+            && !matches!(
+                &self.snapshot.phase,
+                PluginFlowPhase::Showing {
+                    navigation_error: Some(_),
+                    ..
+                }
+            );
+        let current = self
             .navigation
             .group
             .as_ref()
-            .filter(|_| index == 1)
             .map(|id| &self.navigation.groups[id]);
+        let group = current.filter(|_| index == 1);
         let query = group
             .map(|g| g.input.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
@@ -436,7 +508,8 @@ impl ActiveDetailFlow {
                     )
                 }),
         );
-        if let Some(search) = group.filter(|_| !items.is_empty() || loading || !query.is_empty()) {
+        if let Some(search) = group.filter(|_| !items.is_empty() || incomplete || !query.is_empty())
+        {
             column = column.child(
                 widgets::input_frame()
                     .flex_none()
@@ -447,10 +520,11 @@ impl ActiveDetailFlow {
         }
         let mut body = div().flex_1().min_h_0().relative();
         if count > 0 {
-            let scroll = match group {
-                Some(list) => &list.scroll,
-                None if index == 0 => &self.navigation.folders,
-                None => &self.navigation.topics,
+            let scroll = match (index, current) {
+                (0, _) => &self.navigation.folders,
+                (1, Some(list)) => &list.position.scroll,
+                (2, Some(list)) => &list.topics.position.scroll,
+                _ => unreachable!("子栏必须有对应的上级导航状态"),
             };
             let id = SharedString::from(format!("navigation-{}-{key}", self.snapshot.flow_id));
             let height = if index == 0
@@ -481,7 +555,7 @@ impl ActiveDetailFlow {
             .track_scroll(scroll)
             .size_full();
             body = body.child(rows).vertical_scrollbar(scroll);
-        } else if !loading
+        } else if !incomplete
             && !(index == 1
                 && items.is_empty()
                 && matches!(view.blocks.get(2), Some(UiBlock::Note { .. })))
@@ -659,5 +733,78 @@ impl ActiveDetailFlow {
                     .child(actions),
             )
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn column(key: &str, action: &str, selected: &str) -> UiBlock {
+        serde_json::from_value(json!({
+            "type": "navigation", "key": key, "label": "Items", "action": action,
+            "items": [
+                {"id": "1", "title": "One"},
+                {"id": "2", "title": "Two"},
+                {"id": "3", "title": "Three"}
+            ],
+            "value": selected
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn search_follows_parent_selection_and_column_identity() {
+        let parent = column("group", "pick", "1");
+        let child = column("album", "open", "1");
+        let path = ListPath::new(&parent, &child);
+        assert_eq!(path, ListPath::new(&parent, &column("album", "open", "2")));
+        for other in [
+            column("folder", "pick", "1"),
+            column("group", "switch", "1"),
+            column("group", "pick", "2"),
+        ] {
+            assert_ne!(path, ListPath::new(&other, &child));
+        }
+        for other in [column("book", "open", "1"), column("album", "read", "1")] {
+            assert_ne!(path, ListPath::new(&parent, &other));
+        }
+    }
+
+    #[test]
+    fn topic_scroll_waits_for_rows_and_respects_user_scroll_and_changed_path() {
+        let parent = column("album", "open", "1");
+        let mut topics = Topics::default();
+        let mut page = column("topic", "pick", "1");
+        topics.sync(&parent, Some(&page));
+        let handle = {
+            let mut state = topics.position.scroll.0.borrow_mut();
+            state.last_item_size.get_or_insert_default().item.height = px(ROW_HEIGHT);
+            state.base_handle.clone()
+        };
+        let original = gpui_kit::point(px(0.), px(-2. * ROW_HEIGHT));
+        handle.set_offset(original);
+        topics.sync(&parent, None);
+        if let UiBlock::Navigation { more, items, .. } = &mut page {
+            *more = Some(true);
+            items.truncate(2);
+        }
+        topics.sync(&parent, Some(&page));
+        assert_eq!(handle.offset().y, px(0.));
+        let full = column("topic", "pick", "1");
+        topics.sync(&parent, Some(&full));
+        assert_eq!(handle.offset(), original);
+        topics.sync(&parent, None);
+        topics.sync(&parent, Some(&page));
+        let user = gpui_kit::point(px(0.), px(-12.));
+        handle.set_offset(user);
+        topics.sync(&parent, Some(&full));
+        assert_eq!(handle.offset(), user);
+        topics.sync(&column("album", "open", "2"), Some(&full));
+        assert_eq!(
+            topics.position.scroll.0.borrow().base_handle.offset().y,
+            px(0.)
+        );
     }
 }
