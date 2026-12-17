@@ -451,7 +451,6 @@ impl Shell {
     /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：多行链接进入批量预览，
     /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        crate::clipboard::mark_consumed(&text);
         if clipboard_monitor(cx).consume_auto_submitted_duplicate(&text, Instant::now()) {
             self.paste
                 .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
@@ -484,9 +483,6 @@ impl Shell {
         {
             Ok(submitted) => submitted,
             Err(reason) => {
-                if source == Submission::Clipboard {
-                    clipboard_monitor(cx).submission_failed(&text);
-                }
                 if background {
                     self.tell(reason, cx);
                 } else {
@@ -502,26 +498,39 @@ impl Shell {
         {
             self.clipboard = None;
         }
+        if source == Submission::Clipboard {
+            clipboard_monitor(cx).submission_started(&text, Instant::now());
+        }
+        let app = cx.to_async();
+        let tasks = self.tasks.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(outcome) = submitted.await else {
-                let _closed = this.update(cx, |this, cx| {
-                    let reason = tr!(
-                        "提交意外中断，请重试",
-                        "送出意外中斷，請重試",
-                        "Submission interrupted. Try again."
-                    )
-                    .to_owned();
-                    if source == Submission::Clipboard {
-                        clipboard_monitor(cx).submission_failed(&text);
-                    }
-                    if background {
-                        this.tell(reason, cx);
-                    } else {
+            let result = submitted.await;
+            // 自动提交与去重跟随应用。等待过程中窗口可能已关到托盘。
+            if source == Submission::Clipboard
+                && (result.is_err() || matches!(&result, Ok(Submitted::Single(pasted)) if pasted_target(pasted).is_none()))
+            {
+                app.update(|cx| clipboard_monitor(cx).submission_failed(&text));
+            }
+            let Ok(outcome) = result else {
+                let reason = tr!(
+                    "提交意外中断，请重试",
+                    "送出意外中斷，請重試",
+                    "Submission interrupted. Try again."
+                ).to_owned();
+                if background {
+                    app.update(|cx| tasks.update(cx, |tasks, cx| tasks.tell(reason, cx)));
+                } else {
+                    let _closed = this.update(cx, |this, cx| {
                         this.paste.update(cx, |bar, cx| bar.refuse(reason, cx));
-                    }
-                });
+                    });
+                }
                 return;
             };
+            if background && let Submitted::Single(pasted) = &outcome {
+                for refusal in &pasted.refused {
+                    app.update(|cx| tasks.update(cx, |tasks, cx| tasks.tell(refusal.reason.clone(), cx)));
+                }
+            }
             let _closed = this.update_in(cx, |this, window, cx| {
                 // 建单期间可能已开始编辑。自动选中任务不聚焦文件名，避免下一条链接被当作编辑内容。
                 let reveal = source == Submission::Clipboard
@@ -530,14 +539,8 @@ impl Shell {
                 match outcome {
                     Submitted::Single(pasted) if background => {
                         let target = pasted_target(&pasted);
-                        if source == Submission::Clipboard && target.is_none() {
-                            clipboard_monitor(cx).submission_failed(&text);
-                        }
-                        for refusal in pasted.refused {
-                            this.tell(refusal.reason, cx);
-                        }
                         if let (true, Some(id)) = (reveal, target) {
-                            this.select(id, By::Click, cx);
+                            this.select(id, By::Clipboard, cx);
                         } else if !pasted.created.is_empty() {
                             this.tell(
                                 tr_format!(
@@ -550,7 +553,7 @@ impl Shell {
                             );
                         }
                     }
-                    Submitted::Batch(id) if reveal => this.select_batch(id, By::Paste, cx),
+                    Submitted::Batch(id) if reveal => this.select_batch(id, By::Clipboard, cx),
                     Submitted::Batch(_) if background => this.tell(
                         tr!(
                             "批次已加入列表",
@@ -1033,7 +1036,7 @@ impl Shell {
             self.sync_clipboard_baseline_if_enabled(cx);
         }
         match by {
-            By::Click | By::Paste => self.viewing = true,
+            By::Click | By::Paste | By::Clipboard => self.viewing = true,
             By::List => self.viewing = false,
             By::Key => {}
         }
@@ -1051,7 +1054,7 @@ impl Shell {
             self.tasks
                 .update(cx, |tasks, cx| tasks.check_output(id, located, cx));
         }
-        if matches!(by, By::Click | By::Paste) {
+        if matches!(by, By::Click | By::Paste | By::Clipboard) {
             self.close_overlay(window, cx);
             if matches!(by, By::Paste)
                 && let Some(SelectedItem::Task(tid)) = item
@@ -1095,9 +1098,11 @@ impl Shell {
 
     /// 开启时已有的下载地址只提供入口，绝不自动提交。
     pub(crate) fn clipboard_baseline(&mut self, baseline: Option<String>, cx: &mut Context<Self>) {
-        let service = self.tasks.read(cx).service();
         self.clipboard = baseline.and_then(|text| {
-            let url = clipboard_link(&text, |url| service.is_claimed(url))?;
+            let suggested = clipboard_monitor(cx).is_suggested_page(&text);
+            let url = clipboard_link(&text, |url| {
+                suggested || self.tasks.read(cx).service().is_claimed(url)
+            })?;
             Some(Clip { text, url })
         });
         self.drop_used_clipboard(cx);
@@ -1134,7 +1139,7 @@ impl Shell {
             return;
         }
         if let Some(current) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            clipboard_monitor(cx).note_manual_paste(&current);
+            clipboard_monitor(cx).note_consumed(&current);
         }
     }
 
@@ -1503,7 +1508,7 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
 }
 
 /// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 HLS / DASH 链接（路径以 `.m3u8` 或
-/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。
+/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及插件认领或监听期间已提示的网页地址。
 /// 其余普通网址不提示。
 fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
     let text = text.trim();
@@ -1653,7 +1658,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_streams_magnets_claimed_pages_and_curl_commands_are_offered_from_the_clipboard() {
+    fn clipboard_baseline_only_offers_streams_magnets_known_pages_and_curl_commands() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let none = |_: &Url| false;
         let only_video = |url: &Url| url.host_str() == Some("video.example");

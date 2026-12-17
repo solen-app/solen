@@ -197,7 +197,6 @@ impl Shell {
         if text.trim().is_empty() {
             return;
         }
-        crate::clipboard::mark_consumed(&text);
         self.replace_source_with(id, ReplaceInput::Pasted(text), true, window, cx);
     }
 

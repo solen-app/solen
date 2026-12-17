@@ -2,7 +2,7 @@
 //! 应用时重新打开窗口（或带到前面）。退出应用的请求（托盘、macOS 的程序坞与菜单、注销、关机）也从这里进来。
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
@@ -204,13 +204,9 @@ fn poll_clipboard(cx: &mut App) {
     let own = current
         .as_ref()
         .and_then(|_| crate::clipboard::take_own_digest());
-    match clipboard_monitor(cx).poll(
-        current.as_deref(),
-        own.as_deref(),
-        suppression,
-        Instant::now(),
-        |url| service.is_claimed(url),
-    ) {
+    match clipboard_monitor(cx).poll(current.as_deref(), own.as_deref(), suppression, |url| {
+        service.is_claimed(url)
+    }) {
         ClipboardPollOutcome::Ignore => {}
         ClipboardPollOutcome::Submit(text) => with_shell(cx, |shell, window, cx| {
             shell.submit_from_clipboard_monitor(text, window, cx);
@@ -221,7 +217,23 @@ fn poll_clipboard(cx: &mut App) {
                 shell.update(cx, |shell, cx| shell.offer_clipboard(text, url, cx));
             }
         }
-        ClipboardPollOutcome::InvalidCurl(error) => tell(crate::i18n::curl_error(&error), cx),
+        // 解析错误可能携带凭据、路径和请求头，后台提示不回显参数。
+        ClipboardPollOutcome::InvalidCurl(error) => {
+            use solen_app::curl::CurlError;
+            let reason = match error {
+                CurlError::Method(_) | CurlError::Data(_) => tr!(
+                    "剪贴板中的 cURL 未添加，仅支持无请求体的 GET 请求",
+                    "剪貼簿中的 cURL 未加入，僅支援無請求本文的 GET 請求",
+                    "Clipboard cURL not added. Only GET requests without a body are supported."
+                ),
+                _ => tr!(
+                    "剪贴板中的 cURL 无效或包含不支持的参数",
+                    "剪貼簿中的 cURL 無效或含有不支援的參數",
+                    "Invalid or unsupported cURL command on the clipboard."
+                ),
+            };
+            tell(reason.to_owned(), cx);
+        }
     }
 }
 
