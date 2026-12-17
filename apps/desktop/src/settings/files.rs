@@ -524,9 +524,9 @@ impl SettingsView {
         row(
             tr!("监听剪贴板", "監聽剪貼簿", "Monitor clipboard"),
             Some(tr!(
-                "自动识别新复制的下载链接、磁力或 curl 命令并新建任务",
-                "自動識別新複製的下載連結、磁力或 curl 指令並新建任務",
-                "Automatically add newly copied download links, magnets, or cURL commands"
+                "复制下载链接、磁力或 cURL 后弹出任务。普通网页仅提示，编辑时暂停识别",
+                "複製下載連結、磁力或 cURL 後顯示任務。一般網頁僅提示，編輯時暫停辨識",
+                "Show tasks for copied download links, magnets or cURL. Other pages need a click. Paused while editing."
             )),
             div()
                 .flex()
