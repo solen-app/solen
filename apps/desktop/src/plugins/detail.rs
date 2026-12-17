@@ -1754,11 +1754,19 @@ impl PluginsView {
             .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()));
         if let Some(view) = active.browser() {
             let page = if let PluginFlowPhase::Showing {
-                navigation_error: Some(error),
+                group_error,
+                navigation_error,
                 busy_action,
                 ..
             } = &snap.phase
+                && (group_error.is_some() || navigation_error.is_some())
             {
+                let error = group_error
+                    .iter()
+                    .chain(navigation_error)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let flow_id = snap.flow_id.clone();
                 let rev = view.rev;
                 page.child(
@@ -1799,7 +1807,7 @@ impl PluginsView {
                                         && let PluginFlowPhase::Showing {
                                             view,
                                             busy_action: None,
-                                            navigation_error: Some(message),
+                                            inline_error,
                                             ..
                                         } = &mut active.snapshot.phase
                                         && view.rev == rev
@@ -1809,7 +1817,7 @@ impl PluginsView {
                                             .service()
                                             .retry_plugin_navigation(&flow_id, rev)
                                     {
-                                        *message = crate::i18n::error(&err);
+                                        *inline_error = Some(crate::i18n::error(&err));
                                         cx.notify();
                                     }
                                 },

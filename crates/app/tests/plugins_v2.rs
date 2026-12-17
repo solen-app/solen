@@ -3746,7 +3746,7 @@ plugin.run()
         tokio::time::timeout(Duration::from_secs(12), async {
             rx.wait_for(|s| {
                 matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: Some(_), ..}
-                if view.rev == 1 && view.navigation_more())
+                if view.rev == 1 && !view.navigation_pending() && view.navigation_more())
             })
             .await
             .unwrap();

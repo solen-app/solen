@@ -133,6 +133,12 @@ impl ActiveLoginFlow {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NavigationRequest {
+    Poll,
+    Extend,
+}
+
 pub(super) struct ActiveBrowseFlow {
     plugin_id: String,
     source_name: String,
@@ -338,6 +344,7 @@ impl Shared {
                         qr_expires_at,
                         qr_expired: false,
                         inline_error: None,
+                        group_error: None,
                         navigation_error: None,
                     };
                 });
@@ -1491,8 +1498,9 @@ impl Shared {
         }
         match step {
             BrowseStep::View(view) => {
-                let pending =
-                    (view.navigation_pending() || view.navigation_more()).then_some(view.rev);
+                let rev = view.rev;
+                let pending = view.navigation_pending();
+                let more = view.navigation_more();
                 flow.state_tx.send_modify(|snap| {
                     if flow.cancel.is_cancelled() {
                         return;
@@ -1503,12 +1511,26 @@ impl Shared {
                         qr_expires_at: None,
                         qr_expired: false,
                         inline_error: None,
+                        group_error: None,
                         navigation_error: None,
                     };
                 });
                 self.plugin_flows.bump();
-                if let Some(rev) = pending {
-                    self.watch_navigation(flow.clone(), runner.clone(), rev);
+                if pending {
+                    self.watch_navigation(
+                        flow.clone(),
+                        runner.clone(),
+                        rev,
+                        NavigationRequest::Poll,
+                    );
+                }
+                if more {
+                    self.watch_navigation(
+                        flow.clone(),
+                        runner.clone(),
+                        rev,
+                        NavigationRequest::Extend,
+                    );
                 }
             }
             BrowseStep::Entries(raw_entries) => {
@@ -1556,34 +1578,21 @@ impl Shared {
         }
     }
 
-    // 首栏等待同步时逐渐降低查询频率。其他栏连续追加，用户操作在两次请求之间优先执行。
+    // 两类请求分别等待与重试，共用会话锁串行收发，避免某一栏失败导致其他栏一直不更新。
     fn watch_navigation(
         self: &Arc<Self>,
         flow: Arc<ActiveBrowseFlow>,
         runner: Arc<Runner>,
         rev: u32,
+        request: NavigationRequest,
     ) {
         let weak = Arc::downgrade(self);
         self.runtime.spawn(async move {
-            let mut interval = Duration::from_millis(500);
-            let mut poll_at = Instant::now() + interval;
+            let mut wait = match request {
+                NavigationRequest::Poll => Duration::from_millis(500),
+                NavigationRequest::Extend => Duration::from_millis(16),
+            };
             loop {
-                let (pending, more) = match &flow.state_tx.borrow().phase {
-                    PluginFlowPhase::Showing {
-                        view,
-                        busy_action: None,
-                        ..
-                    } if view.rev == rev => (view.navigation_pending(), view.navigation_more()),
-                    _ => return,
-                };
-                if !pending && !more {
-                    return;
-                }
-                let wait = if more {
-                    Duration::from_millis(16)
-                } else {
-                    poll_at.saturating_duration_since(Instant::now())
-                };
                 tokio::select! {
                     () = flow.cancel.cancelled() => return,
                     () = tokio::time::sleep(wait) => {}
@@ -1601,17 +1610,21 @@ impl Shared {
                     return;
                 }
                 let Some(shared) = weak.upgrade() else { return };
-                let update = if !more || (pending && Instant::now() >= poll_at) {
-                    session.poll_navigation(&flow.cancel).await
-                } else {
-                    session.extend_navigation(&flow.cancel).await.map(Some)
+                let update = match request {
+                    NavigationRequest::Poll => session.poll_navigation(&flow.cancel).await,
+                    NavigationRequest::Extend => {
+                        session.extend_navigation(&flow.cancel).await.map(Some)
+                    }
                 };
                 match update {
                     Ok(None) => {
-                        interval = (interval * 2).min(Duration::from_secs(5));
-                        poll_at = Instant::now() + interval;
+                        wait = (wait * 2).min(Duration::from_secs(5));
                     }
                     Ok(Some(updated)) => {
+                        let again = match request {
+                            NavigationRequest::Poll => updated.navigation_pending(),
+                            NavigationRequest::Extend => updated.navigation_more(),
+                        };
                         // 保留同步期间用户刚提交的动作和输入校验错误。
                         if flow.state_tx.send_if_modified(|snap| {
                             if let PluginFlowPhase::Showing { view, .. } = &mut snap.phase
@@ -1625,19 +1638,27 @@ impl Shared {
                         }) {
                             shared.plugin_flows.bump();
                         }
+                        if !again {
+                            return;
+                        }
                     }
                     Err(err) if !session.is_finished() => {
                         // 仅暂停本次自动加载。持锁期间登记的前台操作仍会使用这个会话。
                         if flow.state_tx.send_if_modified(|snap| {
                             if let PluginFlowPhase::Showing {
                                 view,
+                                group_error,
                                 navigation_error,
                                 ..
                             } = &mut snap.phase
                                 && view.rev == rev
                                 && !flow.cancel.is_cancelled()
                             {
-                                *navigation_error = Some(err.to_string());
+                                let error = match request {
+                                    NavigationRequest::Poll => group_error,
+                                    NavigationRequest::Extend => navigation_error,
+                                };
+                                *error = Some(err.to_string());
                                 return true;
                             }
                             false
@@ -2092,24 +2113,40 @@ impl Handle {
         let runner = self.shared.plugins.runner(&flow.plugin_id).ok_or_else(|| {
             Error::InvalidInput(self.shared.plugins.unavailable_reason(&flow.plugin_id))
         })?;
+        let mut retry_groups = false;
+        let mut retry_items = false;
         if !flow.state_tx.send_if_modified(|snap| {
             if let PluginFlowPhase::Showing {
                 view,
                 busy_action: None,
+                group_error,
                 navigation_error,
                 ..
             } = &mut snap.phase
                 && view.rev == rev
                 && !flow.cancel.is_cancelled()
             {
-                return navigation_error.take().is_some();
+                retry_groups = group_error.take().is_some();
+                retry_items = navigation_error.take().is_some();
+                return retry_groups || retry_items;
             }
             false
         }) {
             return Err(Error::InvalidInput("当前列表无法重试".to_owned()));
         }
         self.shared.plugin_flows.bump();
-        self.shared.watch_navigation(flow, runner, rev);
+        if retry_groups {
+            self.shared.watch_navigation(
+                flow.clone(),
+                runner.clone(),
+                rev,
+                NavigationRequest::Poll,
+            );
+        }
+        if retry_items {
+            self.shared
+                .watch_navigation(flow, runner, rev, NavigationRequest::Extend);
+        }
         Ok(())
     }
 
