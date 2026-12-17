@@ -973,6 +973,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const targets = altBypassByTab.get(tabId) ?? new Map();
       if (!msg.enabled) {
         targets.delete("");
+        targets.delete(msg.url);
         sendResponse({ ok: true });
         return false;
       }
