@@ -578,28 +578,24 @@ async fn handle_download_request(
         incognito,
         auto_categorize: true,
     };
-    // 主窗口繁忙时请求可能排队，超过扩展给出的建单期限就由浏览器保存。
-    if mode == "auto"
-        && let Some(deadline) = payload.get("expiresAtMs")
-        && !deadline.as_u64().is_some_and(|ms| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .is_ok_and(|now| now.as_millis() < u128::from(ms))
-        })
-    {
-        return json!({
-            "ok": false,
-            "accepted": false,
-            "appRunning": true,
-            "code": "timeout",
-            "message": tr!(
-                "交接超时，下载由浏览器继续",
-                "交接逾時，下載由瀏覽器繼續",
-                "Handoff timed out. The download stays in your browser."
-            ),
-        });
-    }
-    let handle = service.add_from_browser(submission, now);
+    let expires_at = match (mode, payload.get("expiresAtMs")) {
+        ("auto", Some(value)) => {
+            let Some(deadline) = value.as_u64().and_then(|ms| {
+                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
+            }) else {
+                return json!({
+                    "ok": false,
+                    "accepted": false,
+                    "appRunning": true,
+                    "code": "invalid-deadline",
+                    "message": "Invalid handoff deadline",
+                });
+            };
+            Some(deadline)
+        }
+        _ => None,
+    };
+    let handle = service.add_from_browser_until(submission, now, expires_at);
     let added = cx.background_executor().spawn(handle).await;
     match added {
         Ok(Ok(task)) => json!({
@@ -607,6 +603,13 @@ async fn handle_download_request(
             "accepted": true,
             "appRunning": true,
             "taskId": task.id.0,
+        }),
+        Ok(Err(error @ solen_app::Error::HandoffExpired)) => json!({
+            "ok": false,
+            "accepted": false,
+            "appRunning": true,
+            "code": "timeout",
+            "message": crate::i18n::error(&error),
         }),
         Ok(Err(error)) => {
             let reason = crate::i18n::error(&error);

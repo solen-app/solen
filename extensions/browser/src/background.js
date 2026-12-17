@@ -687,13 +687,18 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
       syncHostAndRules(),
       resolveTabContext(tabId, Boolean(item.incognito)),
     ]);
-    const pageUrl = item.referrer || ctx.pageUrl;
+    // 站点规则需要知道来源，但不能用当前标签页重建被浏览器隐藏的 Referer。
+    const referrer = item.referrer || "";
+    if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl)) {
+      markDownloadHandled(item.id);
+      return;
+    }
     const resolvedFilename =
       options.filename || pendingFilenames.get(item.id) || item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
-      referrer: pageUrl,
+      referrer: referrer || ctx.pageUrl,
       filename: resolvedFilename,
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes,
       method: "GET",
@@ -718,7 +723,7 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
       const reply = await submitSingleDownload({
         mode: "auto",
         url: downloadUrl,
-        pageUrl,
+        pageUrl: referrer,
         filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
         incognito: ctx.incognito,
         cookieStoreId: ctx.cookieStoreId,
@@ -966,6 +971,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender.tab && typeof sender.tab.id === "number") {
       const tabId = sender.tab.id;
       const targets = altBypassByTab.get(tabId) ?? new Map();
+      if (!msg.enabled) {
+        targets.delete("");
+        sendResponse({ ok: true });
+        return false;
+      }
       const until = Date.now() + ALT_BYPASS_WINDOW_MS;
       targets.set(msg.url, until);
       altBypassByTab.set(tabId, targets);

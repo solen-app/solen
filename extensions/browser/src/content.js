@@ -48,12 +48,14 @@
 
   // 点击前通知后台，避免同一标签页紧接着的普通下载也被放行。
   function notifyAltBypass(event) {
-    if (!event.isTrusted || !event.altKey) return;
+    if (!event.isTrusted) return;
     const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
-    void sendBg({
-      type: "alt_bypass",
-      url: link?.href?.split("#")[0] || "",
-    }).catch((err) => console.error(err));
+    const href = link?.href?.split("#")[0] || "";
+    // 按钮与页内锚点可能由点击事件生成下载地址，下一次普通点击会清除这次放行。
+    const target = /^https?:\/\//i.test(href) && href !== location.href.split("#")[0] ? href : "";
+    void sendBg({ type: "alt_bypass", enabled: event.altKey, url: target }).catch((err) => {
+      window.reportError(err);
+    });
   }
 
   window.addEventListener("mousedown", notifyAltBypass, true);

@@ -1027,7 +1027,7 @@ pub(crate) fn add_navigating_headers(url: &Url, headers: &mut Vec<(String, Strin
 
 /// 在文件下载或续传正式启动前执行防 HTML 登录页/错误页伪装预检（同时支持 `406` 网页导航请求头自动回退）。
 /// - 若上游已变成 HTML 页面、播放列表或不再支持断点续传（`downloaded_bytes > 0 && !accepts_ranges`），立即返回 `CoreError::NotExpected`；
-/// - 已下载区间仅在同一地址的强 ETag 一致时免于逐字节核对。
+/// - 下载记录只含入口地址，无法确认重定向后的资源。续传前逐字节核对已下载区间。
 pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
     engine: &Engine,
     mut request: FileRequest,
@@ -1078,15 +1078,13 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
             {
                 return Err(not_expected());
             }
-            let same_resource = !local.has_identity
-                && local.url_digest.as_deref() == Some(&sha256_hex(request.source.url.as_str()));
             // 网页解析器的格式编号只标识选档，核对通过后才能将记录交给新地址。
-            let adopt = request.expected.is_none() && local.has_record && !same_resource;
-            let trusted = same_resource
-                && info.url == request.source.url
-                && strong_etag(local.recorded_etag.as_deref())
-                    .is_some_and(|tag| Some(tag) == strong_etag(info.etag.as_deref()));
-            if adopt || (local.downloaded_bytes > 0 && !trusted) {
+            let adopt = request.expected.is_none()
+                && local.has_record
+                && (local.has_identity
+                    || local.url_digest.as_deref()
+                        != Some(&sha256_hex(request.source.url.as_str())));
+            if adopt || local.downloaded_bytes > 0 {
                 let changed = || CoreError::WorkDir {
                     path: work_dir.to_owned(),
                     problem: WorkDirProblem::FileChanged,

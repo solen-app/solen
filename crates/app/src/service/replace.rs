@@ -484,6 +484,7 @@ impl Shared {
             intake,
             at,
             AddMeta {
+                expires_at: None,
                 auto_categorize: false,
                 source_page: task.spec.openable_source_page().cloned(),
                 source_browser: task.spec.source_browser,
