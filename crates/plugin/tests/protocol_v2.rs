@@ -1612,6 +1612,7 @@ fn stateless_protocol_v2_exclusive_flows_and_graceful_shutdown() {
     std::fs::write(
         pdir.join("main.py"),
         r#"from __future__ import annotations
+import time
 from pathlib import Path
 from solen_plugin import Plugin, fail
 
@@ -1620,9 +1621,23 @@ _step_token: str | None = None
 
 
 @plugin.on("login")
-def on_login(_ctx, req):
+def on_login(ctx, req):
     global _step_token
     ev = str(req["event"])
+    if req["flow"] == "qr":
+        data = Path(ctx.data_dir)
+        if ev == "open":
+            return {"view":{"rev":1, "title":"扫码登录",
+                "blocks":[{"type":"qr", "payload":"https://slv2.test/qr", "expires_in":45, "poll_ms":1000}],
+                "actions":[{"id":"phone", "label":"手机号登录", "send":[]}]}}
+        if ev == "poll":
+            (data / "polling").touch()
+            while not (data / "release").exists():
+                time.sleep(0.01)
+            return {"pending":True}
+        if ev == "submit":
+            (data / "unexpected-submit").touch()
+            return {"account":{"id":"unexpected", "name":"unexpected"}}
     if ev == "cancel":
         return {"cancelled": True}
     if ev == "open":
@@ -1698,6 +1713,27 @@ if __name__ == "__main__":
         Duration::from_secs(10),
     );
     assert!(!runner.is_multiplex());
+
+    rt.block_on(async {
+        let data = dir.join("work/data");
+        let (mut qr, _) = runner.open_login("qr", None, &cancel).await.unwrap();
+        // 条件成立时直接丢弃轮询 future，此时插件尚未写出对应的终态。
+        tokio::select! {
+            result = qr.poll_login(&cancel) => panic!("轮询提前结束：{result:?}"),
+            () = async {
+                while !data.join("polling").is_file() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        std::fs::write(data.join("release"), b"").unwrap();
+        let next = qr.submit_login("phone", &BTreeMap::new(), &cancel).await;
+        assert!(matches!(next, Err(PluginError::Other(_))), "{next:?}");
+        assert!(qr.is_finished());
+        assert!(qr.current_view().is_none());
+        qr.cancel().await.unwrap();
+        assert!(!data.join("unexpected-submit").exists());
+    });
 
     let (mut lsess, _) = rt
         .block_on(runner.open_login("sl-f1", None, &cancel))

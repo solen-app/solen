@@ -982,7 +982,6 @@ impl Runner {
                 flow: flow.to_owned(),
                 current_rev: 0,
                 current_view: None,
-                finished: false,
                 ephemeral_login: ephemeral,
                 direct,
                 backend: FlowBackend::Multiplex(Some(lease)),
@@ -1001,7 +1000,6 @@ impl Runner {
                 flow: flow.to_owned(),
                 current_rev: 0,
                 current_view: None,
-                finished: false,
                 ephemeral_login: false,
                 direct,
                 backend: FlowBackend::Stateless(Some(Box::new(worker))),
@@ -1079,7 +1077,6 @@ impl Runner {
                 flow: flow.to_owned(),
                 current_rev: 0,
                 current_view: None,
-                finished: false,
                 ephemeral_login: false,
                 direct,
                 backend: FlowBackend::Multiplex(Some(lease)),
@@ -1105,7 +1102,6 @@ impl Runner {
                 flow: flow.to_owned(),
                 current_rev: 0,
                 current_view: None,
-                finished: false,
                 ephemeral_login: false,
                 direct,
                 backend: FlowBackend::Stateless(Some(Box::new(worker))),
@@ -2388,6 +2384,8 @@ enum FlowEvent<'a> {
 
 /// 绑定在同一插件子进程上的分步交互会话（`login` 或 `browse`）。
 ///
+/// 无状态模式的交互请求须等待终态。中途丢弃已开始通信的 future 会关闭会话及其独占进程。
+///
 /// 对 `scope: "account"` 的 `login` 临时槽会话，一旦进入 `LoginStep::Account` 终态、出错或取消，
 /// 会话立即优雅关停临时子进程并等待句柄释放，确保调用方可随即原子移交或清理 `ephemeral/<flow>`。
 pub struct FlowSession {
@@ -2396,7 +2394,6 @@ pub struct FlowSession {
     flow: String,
     current_rev: u32,
     current_view: Option<UiView>,
-    finished: bool,
     ephemeral_login: bool,
     direct: bool,
     backend: FlowBackend,
@@ -2421,7 +2418,10 @@ impl FlowSession {
 
     /// 导航轮询或追加失败后，未结束的会话可保留当前视图，原地重试或提交已有选项。
     pub fn is_finished(&self) -> bool {
-        self.finished
+        matches!(
+            self.backend,
+            FlowBackend::Multiplex(None) | FlowBackend::Stateless(None)
+        )
     }
 
     /// 校验并提交 `login` 当前视图的动作（仅提交 `action.send` 列出的输入键，60 秒限时）。
@@ -2431,7 +2431,7 @@ impl FlowSession {
         raw_inputs: &BTreeMap<String, serde_json::Value>,
         cancel: &CancellationToken,
     ) -> Result<LoginStep, PluginError> {
-        if self.op != Op::Login || self.finished {
+        if self.op != Op::Login || self.is_finished() {
             return Err(PluginError::Other("login 会话已结束".to_owned()));
         }
         let view = self
@@ -2460,7 +2460,7 @@ impl FlowSession {
         &mut self,
         cancel: &CancellationToken,
     ) -> Result<LoginStep, PluginError> {
-        if self.op != Op::Login || self.finished {
+        if self.op != Op::Login || self.is_finished() {
             return Err(PluginError::Other("login 会话已结束".to_owned()));
         }
         let has_qr = self
@@ -2489,7 +2489,7 @@ impl FlowSession {
         &mut self,
         cancel: &CancellationToken,
     ) -> Result<Option<UiView>, PluginError> {
-        if self.op != Op::Browse || self.finished {
+        if self.op != Op::Browse || self.is_finished() {
             return Err(PluginError::Other("browse 会话已结束".to_owned()));
         }
         if !self
@@ -2523,7 +2523,7 @@ impl FlowSession {
         &mut self,
         cancel: &CancellationToken,
     ) -> Result<UiView, PluginError> {
-        if self.op != Op::Browse || self.finished {
+        if self.op != Op::Browse || self.is_finished() {
             return Err(PluginError::Other("browse 会话已结束".to_owned()));
         }
         let Some((idx, key, offset)) = self
@@ -2591,7 +2591,7 @@ impl FlowSession {
         raw_inputs: &BTreeMap<String, serde_json::Value>,
         cancel: &CancellationToken,
     ) -> Result<BrowseStep, PluginError> {
-        if self.op != Op::Browse || self.finished {
+        if self.op != Op::Browse || self.is_finished() {
             return Err(PluginError::Other("browse 会话已结束".to_owned()));
         }
         let view = self
@@ -2619,10 +2619,9 @@ impl FlowSession {
 
     /// 幂等取消交互会话：发送 `event: "cancel"`（5 秒确认限时），若为 `login` 临时槽则随即优雅关停临时子进程。
     pub async fn cancel(mut self) -> Result<(), PluginError> {
-        if self.finished {
+        if self.is_finished() {
             return Ok(());
         }
-        self.finished = true;
         self.current_view = None;
         match &mut self.backend {
             FlowBackend::Multiplex(lease_opt) => {
@@ -2714,14 +2713,19 @@ impl FlowSession {
                     Err(error) => Err(error),
                 }
             }
-            FlowBackend::Stateless(Some(worker)) => {
-                self.runner
-                    .call_stateless_flow_step(worker, req, timeout, suppress_stderr, cancel)
-                    .await
+            FlowBackend::Stateless(slot) => {
+                // 串行管道中途丢弃请求时可能残留半条消息。请求持有进程和视图，读完终态后才可继续使用。
+                let mut worker = slot.take().expect("未结束的会话必须持有进程");
+                let view = self.current_view.take();
+                let result = self
+                    .runner
+                    .call_stateless_flow_step(&mut worker, req, timeout, suppress_stderr, cancel)
+                    .await;
+                *slot = Some(worker);
+                self.current_view = view;
+                result
             }
-            FlowBackend::Multiplex(None) | FlowBackend::Stateless(None) => {
-                unreachable!("未结束的会话必须持有进程")
-            }
+            FlowBackend::Multiplex(None) => unreachable!("未结束的会话必须持有进程"),
         };
         match result {
             Ok(reply) => self.accept_reply(reply, navigation).await,
@@ -2762,7 +2766,6 @@ impl FlowSession {
             }
             LoginStep::Pending => {}
             LoginStep::Account(_) => {
-                self.finished = true;
                 self.current_view = None;
                 self.finish_backend_cleanly().await;
             }
@@ -2776,7 +2779,6 @@ impl FlowSession {
                 self.current_view = Some(view.clone());
             }
             BrowseStep::Entries(_) => {
-                self.finished = true;
                 self.current_view = None;
                 self.finish_backend_cleanly().await;
             }
@@ -2814,7 +2816,6 @@ impl FlowSession {
     }
 
     async fn terminate_on_error(&mut self, mut error: PluginError) -> PluginError {
-        self.finished = true;
         self.current_view = None;
         match &mut self.backend {
             FlowBackend::Multiplex(lease_opt) => {
