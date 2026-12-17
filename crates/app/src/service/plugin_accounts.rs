@@ -133,13 +133,15 @@ impl ActiveLoginFlow {
     }
 }
 
-#[derive(Clone, Copy)]
 enum NavigationRequest {
     Poll,
     Extend,
+    Media,
+    Avatars { key: String, ids: Vec<String> },
 }
 
 pub(super) struct ActiveBrowseFlow {
+    runner: Arc<Runner>,
     plugin_id: String,
     source_name: String,
     entry_label: String,
@@ -346,6 +348,10 @@ impl Shared {
                         inline_error: None,
                         group_error: None,
                         navigation_error: None,
+                        media_loading: false,
+                        media_error: None,
+                        avatar_loading: false,
+                        avatar_error: None,
                     };
                 });
                 self.plugin_flows.bump();
@@ -1433,6 +1439,7 @@ impl Shared {
         };
         let (state_tx, rx) = watch::channel(initial);
         let flow = Arc::new(ActiveBrowseFlow {
+            runner: runner.clone(),
             plugin_id: plugin_id.to_owned(),
             source_name,
             entry_label,
@@ -1514,24 +1521,18 @@ impl Shared {
                         inline_error: None,
                         group_error: None,
                         navigation_error: None,
+                        media_loading: false,
+                        media_error: None,
+                        avatar_loading: false,
+                        avatar_error: None,
                     };
                 });
                 self.plugin_flows.bump();
                 if pending {
-                    self.watch_navigation(
-                        flow.clone(),
-                        runner.clone(),
-                        rev,
-                        NavigationRequest::Poll,
-                    );
+                    self.watch_navigation(flow.clone(), rev, NavigationRequest::Poll);
                 }
                 if more {
-                    self.watch_navigation(
-                        flow.clone(),
-                        runner.clone(),
-                        rev,
-                        NavigationRequest::Extend,
-                    );
+                    self.watch_navigation(flow.clone(), rev, NavigationRequest::Extend);
                 }
             }
             BrowseStep::Entries(raw_entries) => {
@@ -1579,11 +1580,10 @@ impl Shared {
         }
     }
 
-    // 两类请求分别等待与重试，共用会话锁串行收发，避免某一栏失败导致其他栏一直不更新。
+    // 各栏分别等待和重试。同一会话的收发和快照更新串行执行，防止并发请求覆盖已追加的内容。
     fn watch_navigation(
         self: &Arc<Self>,
         flow: Arc<ActiveBrowseFlow>,
-        runner: Arc<Runner>,
         rev: u32,
         request: NavigationRequest,
     ) {
@@ -1592,6 +1592,7 @@ impl Shared {
             let mut wait = match request {
                 NavigationRequest::Poll => Duration::from_millis(500),
                 NavigationRequest::Extend => Duration::from_millis(16),
+                NavigationRequest::Media | NavigationRequest::Avatars { .. } => Duration::ZERO,
             };
             loop {
                 tokio::select! {
@@ -1611,10 +1612,14 @@ impl Shared {
                     return;
                 }
                 let Some(shared) = weak.upgrade() else { return };
-                let update = match request {
+                let update = match &request {
                     NavigationRequest::Poll => session.poll_navigation(&flow.cancel).await,
                     NavigationRequest::Extend => {
                         session.extend_navigation(&flow.cancel).await.map(Some)
+                    }
+                    NavigationRequest::Media => session.extend_media(&flow.cancel).await.map(Some),
+                    NavigationRequest::Avatars { key, ids } => {
+                        session.load_avatars(key, ids, &flow.cancel).await.map(Some)
                     }
                 };
                 match update {
@@ -1625,13 +1630,24 @@ impl Shared {
                         let again = match request {
                             NavigationRequest::Poll => updated.navigation_pending(),
                             NavigationRequest::Extend => updated.navigation_more(),
+                            NavigationRequest::Media | NavigationRequest::Avatars { .. } => false,
                         };
                         // 保留同步期间用户刚提交的动作和输入校验错误。
                         if flow.state_tx.send_if_modified(|snap| {
-                            if let PluginFlowPhase::Showing { view, .. } = &mut snap.phase
+                            if let PluginFlowPhase::Showing {
+                                view,
+                                media_loading,
+                                avatar_loading,
+                                ..
+                            } = &mut snap.phase
                                 && view.rev == rev
                                 && !flow.cancel.is_cancelled()
                             {
+                                match request {
+                                    NavigationRequest::Media => *media_loading = false,
+                                    NavigationRequest::Avatars { .. } => *avatar_loading = false,
+                                    _ => {}
+                                }
                                 *view = updated;
                                 return true;
                             }
@@ -1650,6 +1666,10 @@ impl Shared {
                                 view,
                                 group_error,
                                 navigation_error,
+                                media_loading,
+                                media_error,
+                                avatar_loading,
+                                avatar_error,
                                 ..
                             } = &mut snap.phase
                                 && view.rev == rev
@@ -1658,6 +1678,14 @@ impl Shared {
                                 let error = match request {
                                     NavigationRequest::Poll => group_error,
                                     NavigationRequest::Extend => navigation_error,
+                                    NavigationRequest::Media => {
+                                        *media_loading = false;
+                                        media_error
+                                    }
+                                    NavigationRequest::Avatars { .. } => {
+                                        *avatar_loading = false;
+                                        avatar_error
+                                    }
                                 };
                                 *error = Some(err.to_string());
                                 return true;
@@ -1671,7 +1699,7 @@ impl Shared {
                     Err(err) => {
                         *guard = None;
                         drop(guard);
-                        shared.fail_browse_flow(&flow, &runner, err);
+                        shared.fail_browse_flow(&flow, &flow.runner, err);
                         return;
                     }
                 }
@@ -2069,15 +2097,83 @@ impl Handle {
         self.shared.open_plugin_browse(plugin_id, entry_key)
     }
 
+    /// 列表接近末尾时请求下一批。重复绘制、切换筛选或会话关闭后到达的旧请求不产生读操作。
+    pub fn extend_plugin_media(&self, flow_id: &str, rev: u32, key: &str, progress: usize) {
+        self.request_visible(flow_id, rev, NavigationRequest::Media, |view| {
+            matches!(view.blocks.last(), Some(UiBlock::MultiList {
+                key: current, more: Some(true), progress: seen, ..
+            }) if current == key && *seen == progress)
+        });
+    }
+
+    /// 请求同一导航栏内仍待更新的可见头像。返回是否登记成功，供界面安排下一次刷新。
+    pub fn load_plugin_avatars(&self, flow_id: &str, rev: u32, key: &str, ids: &[String]) -> bool {
+        self.request_visible(
+            flow_id,
+            rev,
+            NavigationRequest::Avatars {
+                key: key.to_owned(),
+                ids: ids.to_vec(),
+            },
+            |view| view.avatar_target(key, ids).is_ok(),
+        )
+    }
+
+    fn request_visible(
+        &self,
+        flow_id: &str,
+        rev: u32,
+        request: NavigationRequest,
+        current: impl FnOnce(&UiView) -> bool,
+    ) -> bool {
+        let Some(flow) = lock(&self.shared.plugin_flows.browses)
+            .get(flow_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if !flow.state_tx.send_if_modified(|snap| {
+            let PluginFlowPhase::Showing {
+                view,
+                busy_action: None,
+                media_loading,
+                media_error,
+                avatar_loading,
+                avatar_error,
+                ..
+            } = &mut snap.phase
+            else {
+                return false;
+            };
+            let (loading, error) = match request {
+                NavigationRequest::Media => (media_loading, media_error),
+                NavigationRequest::Avatars { .. } => (avatar_loading, avatar_error),
+                _ => unreachable!("只有按需加载的列表和头像会登记请求"),
+            };
+            if view.rev != rev
+                || *loading
+                || error.is_some()
+                || flow.cancel.is_cancelled()
+                || !current(view)
+            {
+                return false;
+            }
+            *loading = true;
+            true
+        }) {
+            return false;
+        }
+        self.shared.plugin_flows.bump();
+        self.shared.watch_navigation(flow, rev, request);
+        true
+    }
+
     /// 从当前偏移继续补全列表。消费错误和确认版本在同一次写锁内完成，避免重复启动。
     pub fn retry_plugin_navigation(&self, flow_id: &str, rev: u32) -> Result<(), Error> {
         let flow = lock(&self.shared.plugin_flows.browses)
             .get(flow_id)
             .cloned()
             .ok_or_else(|| Error::InvalidInput("浏览会话已结束，请重新打开".to_owned()))?;
-        let runner = self.shared.plugins.runner(&flow.plugin_id).ok_or_else(|| {
-            Error::InvalidInput(self.shared.plugins.unavailable_reason(&flow.plugin_id))
-        })?;
         let mut retry_groups = false;
         let mut retry_items = false;
         if !flow.state_tx.send_if_modified(|snap| {
@@ -2086,6 +2182,8 @@ impl Handle {
                 busy_action: None,
                 group_error,
                 navigation_error,
+                media_error,
+                avatar_error,
                 ..
             } = &mut snap.phase
                 && view.rev == rev
@@ -2093,7 +2191,10 @@ impl Handle {
             {
                 retry_groups = group_error.take().is_some();
                 retry_items = navigation_error.take().is_some();
-                return retry_groups || retry_items;
+                // 按需加载的内容由下一次绘制按当前可见范围重新请求。
+                let retry_media = media_error.take().is_some();
+                let retry_avatars = avatar_error.take().is_some();
+                return retry_groups || retry_items || retry_media || retry_avatars;
             }
             false
         }) {
@@ -2101,16 +2202,12 @@ impl Handle {
         }
         self.shared.plugin_flows.bump();
         if retry_groups {
-            self.shared.watch_navigation(
-                flow.clone(),
-                runner.clone(),
-                rev,
-                NavigationRequest::Poll,
-            );
+            self.shared
+                .watch_navigation(flow.clone(), rev, NavigationRequest::Poll);
         }
         if retry_items {
             self.shared
-                .watch_navigation(flow, runner, rev, NavigationRequest::Extend);
+                .watch_navigation(flow, rev, NavigationRequest::Extend);
         }
         Ok(())
     }

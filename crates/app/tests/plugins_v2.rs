@@ -3701,6 +3701,24 @@ def browse(ctx, req):
     event = req["event"]
     if event == "cancel":
         return {"cancelled": True}
+    if event == "avatars":
+        assert req["key"] == "photo" and req["ids"] == ["x"]
+        flag = Path(ctx.data_dir) / "avatar"
+        if not flag.exists():
+            flag.touch()
+            solen_plugin.fail("network", "Could not load photo")
+        return {"items": [{"id":"x"}]}
+    if event == "extend" and req["key"] == "media":
+        assert req["offset"] == 1 and req["rev"] == 1
+        flag = Path(ctx.data_dir) / "media"
+        if not flag.exists():
+            assert req["progress"] == 0
+            flag.touch()
+            solen_plugin.fail("network", "Could not load media")
+        if req["progress"] == 0:
+            return {"items": [], "more": True}
+        assert req["progress"] == 1
+        return {"items": [{"id": "two", "title": "Second"}], "more": False}
     if event == "extend":
         assert req["key"] == "photo" and req["offset"] == 1 and req["rev"] == 1
         attempt = Path(ctx.data_dir) / "extended"
@@ -3724,8 +3742,10 @@ def browse(ctx, req):
     nav = {"type": "navigation", "key": "folder", "action": "pick", "label": "Folders",
            "items": items[:1] if rev == 1 else items, "value": selected, "pending": rev < 3}
     photos = {"type": "navigation", "key": "photo", "action": "view", "label": "Photos",
-              "items": [{"id": "x", "title": "Spring"}], "more": True}
-    return {"view": {"title": selected, "rev": rev, "blocks": [nav, photos] if rev == 1 else [nav], "actions": []}}
+              "items": [{"id": "x", "title": "Spring", "avatar_pending": True}], "more": True}
+    media = {"type":"multi_list", "key":"media", "label":"Files", "value":["one"],
+             "items":[{"id":"one","title":"First"}], "more":True}
+    return {"view": {"title": selected, "rev": rev, "blocks": [nav, photos, media] if rev == 1 else [nav], "actions": []}}
 
 plugin.run()
 "#,
@@ -3756,15 +3776,39 @@ plugin.run()
             })
             .await
             .unwrap();
+            // 自动补齐分组时不预读屏幕外的媒体或头像。两者并发失败后要能独立从原处继续。
+            assert!(!data.join("media").exists() && !data.join("avatar").exists());
+            let photos = || service.load_plugin_avatars(&flow, 1, "photo", &["x".to_owned()]);
+            let more = |progress| service.extend_plugin_media(&flow, 1, "media", progress);
+            assert!(photos());
+            more(0);
+            rx.wait_for(|s| matches!(&s.phase, PluginFlowPhase::Showing {
+                avatar_error: Some(_), media_error: Some(_), media_loading: false, avatar_loading: false, ..
+            })).await.unwrap();
+            assert!(!photos());
             assert!(service.retry_plugin_navigation(&flow, 2).is_err());
             service.retry_plugin_navigation(&flow, 1).unwrap();
             assert!(service.retry_plugin_navigation(&flow, 1).is_err());
+            assert!(photos());
+            more(0);
+            more(0);
             rx.wait_for(|s| {
-                matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: None, ..}
-                if view.rev == 1 && !view.navigation_pending() && !view.navigation_more())
-            })
-            .await
-            .unwrap();
+                matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: None,
+                    media_loading: false, avatar_loading: false, ..
+                } if view.rev == 1 && !view.navigation_pending() && !view.navigation_more()
+                && matches!(view.blocks.last(), Some(solen_plugin::UiBlock::MultiList {
+                    progress:1, more:Some(true), ..
+                })))
+            }).await.unwrap();
+            assert!(!photos());
+            // 即使空批次没有增加条目数量，旧的触底通知也不能重复推进。
+            more(0);
+            assert!(matches!(&rx.borrow().phase, PluginFlowPhase::Showing {view, media_loading:false, ..} if view.media_more()));
+            more(1);
+            rx.wait_for(|s| matches!(&s.phase, PluginFlowPhase::Showing {view, ..}
+                if !view.media_more() && matches!(view.blocks.last(), Some(solen_plugin::UiBlock::MultiList {
+                    items, value, progress:2, ..
+                }) if items.len()==2 && value == &["one"]))).await.unwrap();
             pick(1, "new").await.unwrap().unwrap();
             while !data.join("polling").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

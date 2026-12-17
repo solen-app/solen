@@ -467,6 +467,11 @@ pub enum PluginFlowPhase {
         /// 首栏同步和子栏追加彼此独立，暂时失败时保留当前选择。
         group_error: Option<String>,
         navigation_error: Option<String>,
+        /// 可见区域触发的请求与导航同步共用会话，各自最多有一个在途请求。
+        media_loading: bool,
+        media_error: Option<String>,
+        avatar_loading: bool,
+        avatar_error: Option<String>,
     },
     /// 会话因网络、插件报错、协议违例或请求超时中止。
     Failed {
