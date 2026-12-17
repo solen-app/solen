@@ -17,6 +17,7 @@ import {
   EXTENSION_VERSION,
   MAX_BATCH_ITEMS,
   MAX_MEDIA_PER_TAB,
+  METHOD_CACHE_TTL_MS,
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
 } from "./shared/constants.js";
 import {
@@ -77,11 +78,18 @@ const overlayPushTimers = new Map();
 /** @type {Set<number>} 已完成最终判定的浏览器下载 ID，避免重复接管 */
 const handledDownloads = new Set();
 
-/** @type {Set<number>} 正在异步评估/交接中的浏览器下载 ID，防重入 */
-const inFlightDownloads = new Set();
+// Firefox 的下载创建、文件名确定与响应头通知没有固定顺序。仅保留仍在下载、尚未交接的条目。
+const pendingDownloads = new Map();
 
-/** @type {Map<number, string>} Firefox 异步评估窗口期收到的新文件名，评估结束后补评一次 */
-const pendingFilenames = new Map();
+function matchPendingDownloads() {
+  for (const [id, item] of pendingDownloads) {
+    if (!item.filename) continue;
+    const request = requests.match(item);
+    if (!request) continue;
+    pendingDownloads.delete(id);
+    void evaluateAndTakeoverDownload(item, request);
+  }
+}
 
 function i18nMsg(key, fallback) {
   try {
@@ -666,22 +674,12 @@ function markDownloadHandled(id) {
   setTimeout(() => handledDownloads.delete(id), 60_000);
 }
 
-async function evaluateAndTakeoverDownload(item, options = {}) {
-  if (!item || typeof item.id !== "number") {
+async function evaluateAndTakeoverDownload(item, request = requests.match(item)) {
+  if (!request || request.altBypass || item.state !== "in_progress" || item.paused || handledDownloads.has(item.id)) {
     return;
   }
-  if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) {
-    return;
-  }
-  const now = Date.now();
-  const request = requests.match(item, now);
-  if (!request || request.altBypass || item.state !== "in_progress" || item.paused) {
-    markDownloadHandled(item.id);
-    return;
-  }
-
+  markDownloadHandled(item.id);
   const { tabId, url: downloadUrl, hosts } = request;
-  inFlightDownloads.add(item.id);
   try {
     const [host, ctx] = await Promise.all([
       syncHostAndRules(),
@@ -690,27 +688,21 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     // 站点规则需要知道来源，但不能用当前标签页重建被浏览器隐藏的 Referer。
     const referrer = item.referrer || "";
     if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl)) {
-      markDownloadHandled(item.id);
       return;
     }
-    const resolvedFilename =
-      options.filename || pendingFilenames.get(item.id) || item.filename || "";
+    const resolvedFilename = item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
       referrer: referrer || ctx.pageUrl,
       filename: resolvedFilename,
-      fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes,
+      fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
       hosts,
       appRunning: host.appRunning,
       rules: host.rules,
     });
 
-    if (!verdict.takeover && options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
-      return;
-    }
-    markDownloadHandled(item.id);
     if (!verdict.takeover) return;
 
     // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
@@ -744,13 +736,6 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     }
   } catch (err) {
     recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
-  } finally {
-    inFlightDownloads.delete(item.id);
-    const filename = pendingFilenames.get(item.id);
-    pendingFilenames.delete(item.id);
-    if (filename && !handledDownloads.has(item.id)) {
-      await evaluateAndTakeoverDownload(item, { filename });
-    }
   }
 }
 
@@ -823,32 +808,24 @@ if (api.downloads?.onDeterminingFilename) {
 } else {
   if (api.downloads?.onCreated) {
     api.downloads.onCreated.addListener((item) => {
-      void evaluateAndTakeoverDownload(item, { deferIfFilenameMissing: true });
+      if (item.state !== "in_progress" || item.paused) return;
+      pendingDownloads.set(item.id, item);
+      matchPendingDownloads();
+      if (pendingDownloads.has(item.id)) {
+        setTimeout(() => pendingDownloads.delete(item.id), METHOD_CACHE_TTL_MS);
+      }
     });
   }
   if (api.downloads?.onChanged) {
     api.downloads.onChanged.addListener((delta) => {
-      if (!delta || typeof delta.id !== "number" || !delta.filename?.current) {
-        return;
+      const item = pendingDownloads.get(delta.id);
+      if (!item) return;
+      if (delta.paused?.current || (delta.state && delta.state.current !== "in_progress")) {
+        pendingDownloads.delete(delta.id);
+      } else if (delta.filename?.current) {
+        pendingDownloads.set(delta.id, { ...item, filename: delta.filename.current });
+        matchPendingDownloads();
       }
-      if (handledDownloads.has(delta.id)) {
-        return;
-      }
-      if (inFlightDownloads.has(delta.id)) {
-        pendingFilenames.set(delta.id, delta.filename.current);
-        setTimeout(() => pendingFilenames.delete(delta.id), 60_000);
-        return;
-      }
-      void (async () => {
-        try {
-          const found = await promisify(api.downloads.search.bind(api.downloads), { id: delta.id });
-          if (Array.isArray(found) && found.length > 0) {
-            await evaluateAndTakeoverDownload(found[0], { filename: delta.filename.current });
-          }
-        } catch {
-          // 忽略已移除的下载条目
-        }
-      })();
     });
   }
 }
@@ -903,9 +880,6 @@ if (api.webRequest) {
 
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
-      requests.observe(details);
-      if (details.tabId < 0) return;
-      if (details.statusCode < 200 || details.statusCode >= 400) return;
       const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
       let contentType = "";
       let sizeBytes = null;
@@ -917,6 +891,9 @@ if (api.webRequest) {
           if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
         }
       }
+      requests.observe({ ...details, sizeBytes });
+      if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
+      if (pendingDownloads.size && details.statusCode < 300) matchPendingDownloads();
       const classified = classifyMediaResource(details.url, contentType);
       if (!classified) return;
       void (async () => {
