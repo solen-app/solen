@@ -83,19 +83,19 @@ const pendingDownloads = new Map();
 
 function matchDownload(item, requestId) {
   const request = requests.candidate(item);
-  if (!request || request.altBypass || (requestId !== undefined && request.requestId !== requestId)) {
+  if (request === null || request?.altBypass || (requestId !== undefined && request?.requestId !== requestId)) {
     pendingDownloads.delete(item.id);
     return;
   }
-  if (request.responded && item.filename) {
+  if (request?.responded && item.filename) {
     pendingDownloads.delete(item.id);
     void evaluateAndTakeoverDownload(item);
     return;
   }
-  if (requestId === undefined) {
+  if (!pendingDownloads.has(item.id)) {
     setTimeout(() => pendingDownloads.delete(item.id), METHOD_CACHE_TTL_MS);
   }
-  pendingDownloads.set(item.id, { item, requestId: request.requestId });
+  pendingDownloads.set(item.id, { item, requestId: request?.requestId });
 }
 
 function i18nMsg(key, fallback) {
@@ -877,6 +877,10 @@ if (api.webRequest) {
       const key = targets?.has(details.url) ? details.url : "";
       const bypass = now < (targets?.get(key) ?? 0);
       if (requests.observe(details, now, bypass) && bypass) targets.delete(key);
+      // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
+      for (const { item, requestId } of pendingDownloads.values()) {
+        if (requestId === undefined && item.url === details.url) matchDownload(item);
+      }
     },
     { urls: ["http://*/*", "https://*/*"] },
   );

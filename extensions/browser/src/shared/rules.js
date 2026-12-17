@@ -146,11 +146,11 @@ export class DownloadRequests {
     }
   }
 
-  // 创建下载项时必须已有唯一的 GET。歧义或非 GET 直接放行，不能等其他请求过期后再猜。
+  // undefined 表示尚未观察到请求，null 表示已排除交接。歧义和非 GET 不可在记录过期后重新匹配。
   candidate(item, now = Date.now()) {
     this.prune(now);
     if (item.method && item.method !== "GET") return null;
-    let match = null;
+    let match;
     for (const request of this.byId.values()) {
       if (item.finalUrl) {
         if (request.initial !== item.url || request.url !== item.finalUrl) continue;
