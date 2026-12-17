@@ -327,6 +327,9 @@ pub struct UiListItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub avatar_pending: Option<bool>,
+    /// 仅在当前会话保留单张头像的加载错误，插件不能通过列表条目提供此字段。
+    #[serde(skip)]
+    pub avatar_error: Option<String>,
     /// 多选列表条目的多行附文。
     #[serde(
         default,
@@ -627,6 +630,8 @@ struct AvatarUpdate {
     avatar_jpeg: Option<String>,
     #[serde(default, deserialize_with = "value_if_present")]
     pending: Option<bool>,
+    #[serde(default, deserialize_with = "value_if_present")]
+    error: Option<String>,
 }
 
 // serde 也接受按字段顺序排列的数组，线上协议只接受对象。
@@ -964,6 +969,12 @@ impl UiView {
             unreachable!("头像请求只会指向已检查的导航栏")
         };
         for update in batch.items {
+            if let Some(error) = &update.error {
+                validate_single_line(error, "avatars.items[].error", false, MAX_LABEL_LEN)?;
+                if update.pending.is_some() || update.avatar_jpeg.is_some() {
+                    return Err("头像加载失败时不能同时返回 pending 或 avatar_jpeg".to_owned());
+                }
+            }
             if update.pending == Some(true) {
                 if update.avatar_jpeg.is_some() {
                     return Err("等待加载的头像不能同时返回图片".to_owned());
@@ -977,9 +988,17 @@ impl UiView {
             let old_size = items_size(std::slice::from_ref(row))?;
             let item = Arc::make_mut(row);
             item.avatar_pending = None;
+            item.avatar_error = update.error;
             if let Some(jpeg) = update.avatar_jpeg {
-                item.avatar_jpeg = Some(jpeg);
-                validate_avatars(std::slice::from_ref(row), true)?;
+                let previous = item.avatar_jpeg.replace(jpeg);
+                match item.avatar_rgba() {
+                    Ok(_) => {}
+                    Err(AvatarError::Invalid(message)) => return Err(message),
+                    Err(AvatarError::Damaged(_)) => {
+                        item.avatar_jpeg = previous;
+                        item.avatar_error = Some("头像文件已损坏".to_owned());
+                    }
+                }
             }
             *loaded_bytes = *loaded_bytes + items_size(std::slice::from_ref(row))? - old_size;
         }
@@ -2061,6 +2080,7 @@ mod tests {
         for (idx, field, value) in [
             (0, "avatar_pending", json!(true)),
             (1, "avatar_pending", json!(null)),
+            (1, "avatar_error", json!("伪造错误")),
             (1, "caption", json!("不允许附文")),
         ] {
             let mut bad = data.clone();
@@ -2094,6 +2114,12 @@ mod tests {
             json!({"items":[{"id":"a"},{"id":"c"}]}),
             json!({"items":[{"id":"a"},{"id":"b","title":"篡改"}]}),
             json!({"items":[{"id":"a"},{"id":"b","pending":null}]}),
+            json!({"items":[{"id":"a"},{"id":"b","error":null}]}),
+            json!({"items":[{"id":"a"},{"id":"b","error":" \t"}]}),
+            json!({"items":[{"id":"a"},{"id":"b","error":"坏\n图"}]}),
+            json!({"items":[{"id":"a"},{"id":"b","error":"错".repeat(86)}]}),
+            json!({"items":[{"id":"a"},{"id":"b","error":"损坏","pending":false}]}),
+            json!({"items":[{"id":"a"},{"id":"b","error":"损坏","avatar_jpeg":"invalid"}]}),
             json!({"items":[{"id":"a"},{"id":"b","avatar_jpeg":null}]}),
             json!({"items":[{"id":"a"},{"id":"b","avatar_jpeg":"invalid"}]}),
             json!({"items":[{"id":"a"},{"id":"b","pending":true,"avatar_jpeg":"invalid"}]}),

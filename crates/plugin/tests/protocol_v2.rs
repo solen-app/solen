@@ -1511,7 +1511,7 @@ def browse(ctx, req):
         return {"cancelled":True}
     if event == "open" or (event == "submit" and req["action"] == "filter"):
         if event == "open":
-            nav = dict(album,items=[{"id":i,"title":i,"avatar_jpeg":thumb,"avatar_pending":True} for i in "ab"])
+            nav = dict(album,items=[{"id":i,"title":i,"avatar_jpeg":thumb,"avatar_pending":True} for i in "abcd"])
             rev, value = 1, "all"
         else:
             assert req["rev"] == 1 and req["values"] == {"kind":"photo"}
@@ -1525,8 +1525,11 @@ def browse(ctx, req):
         assert req["rev"] == 1 and req["key"] == "album"
         avatar_calls += 1
         if avatar_calls == 3:
-            assert req["ids"] == ["b"]
-            return {"items":[{"id":"b"}]}
+            assert req["ids"] == ["b","c"]
+            return {"items":[{"id":"b","error":"资源不可用"},{"id":"c","avatar_jpeg":image}]}
+        if avatar_calls == 4:
+            assert req["ids"] == ["d"]
+            return {"items":[{"id":"d","avatar_jpeg":"/9j/2Q=="}]}
         assert req["ids"] == ["a","b"]
         if avatar_calls == 1:
             fail("network","读取失败")
@@ -1573,8 +1576,11 @@ plugin.run()
             flow.load_avatars("album", &ids, &cancel).await,
             Err(PluginError::Other(_))
         ));
+        flow.load_avatars("album", &["b".to_owned(), "c".to_owned()], &cancel)
+            .await
+            .unwrap();
         let complete = flow
-            .load_avatars("album", &ids[1..], &cancel)
+            .load_avatars("album", &["d".to_owned()], &cancel)
             .await
             .unwrap();
         let mut values = BTreeMap::from([("kind".to_owned(), json!("photo"))]);
@@ -1598,6 +1604,17 @@ plugin.run()
         assert!(items.iter().all(|item| item.avatar_pending.is_none()));
         assert_eq!(items[0].avatar_rgba().unwrap().unwrap().width(), 64);
         assert_eq!(items[1].avatar_rgba().unwrap().unwrap().width(), 8);
+        assert_eq!(items[1].avatar_error.as_deref(), Some("资源不可用"));
+        assert!(
+            serde_json::to_value(&items[1])
+                .unwrap()
+                .get("avatar_error")
+                .is_none()
+        );
+        assert_eq!(items[2].avatar_rgba().unwrap().unwrap().width(), 64);
+        assert!(items[2].avatar_error.is_none());
+        assert_eq!(items[3].avatar_rgba().unwrap().unwrap().width(), 8);
+        assert!(items[3].avatar_error.is_some());
         let empty = flow.extend_media(&cancel).await.unwrap();
         assert!(empty.media_more());
         assert!(matches!(
