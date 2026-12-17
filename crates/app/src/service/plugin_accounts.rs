@@ -338,6 +338,7 @@ impl Shared {
                         qr_expires_at,
                         qr_expired: false,
                         inline_error: None,
+                        navigation_error: None,
                     };
                 });
                 self.plugin_flows.bump();
@@ -1502,6 +1503,7 @@ impl Shared {
                         qr_expires_at: None,
                         qr_expired: false,
                         inline_error: None,
+                        navigation_error: None,
                     };
                 });
                 self.plugin_flows.bump();
@@ -1623,6 +1625,26 @@ impl Shared {
                         }) {
                             shared.plugin_flows.bump();
                         }
+                    }
+                    Err(err) if !session.is_finished() => {
+                        // 仅暂停本次自动加载。持锁期间登记的前台操作仍会使用这个会话。
+                        if flow.state_tx.send_if_modified(|snap| {
+                            if let PluginFlowPhase::Showing {
+                                view,
+                                navigation_error,
+                                ..
+                            } = &mut snap.phase
+                                && view.rev == rev
+                                && !flow.cancel.is_cancelled()
+                            {
+                                *navigation_error = Some(err.to_string());
+                                return true;
+                            }
+                            false
+                        }) {
+                            shared.plugin_flows.bump();
+                        }
+                        return;
                     }
                     Err(err) => {
                         *guard = None;
@@ -2059,6 +2081,36 @@ impl Handle {
     ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
         let _entered = self.runtime().enter();
         self.shared.open_plugin_browse(plugin_id, entry_key)
+    }
+
+    /// 从当前偏移继续补全列表。消费错误和确认版本在同一次写锁内完成，避免重复启动。
+    pub fn retry_plugin_navigation(&self, flow_id: &str, rev: u32) -> Result<(), Error> {
+        let flow = lock(&self.shared.plugin_flows.browses)
+            .get(flow_id)
+            .cloned()
+            .ok_or_else(|| Error::InvalidInput("浏览会话已结束，请重新打开".to_owned()))?;
+        let runner = self.shared.plugins.runner(&flow.plugin_id).ok_or_else(|| {
+            Error::InvalidInput(self.shared.plugins.unavailable_reason(&flow.plugin_id))
+        })?;
+        if !flow.state_tx.send_if_modified(|snap| {
+            if let PluginFlowPhase::Showing {
+                view,
+                busy_action: None,
+                navigation_error,
+                ..
+            } = &mut snap.phase
+                && view.rev == rev
+                && !flow.cancel.is_cancelled()
+            {
+                return navigation_error.take().is_some();
+            }
+            false
+        }) {
+            return Err(Error::InvalidInput("当前列表无法重试".to_owned()));
+        }
+        self.shared.plugin_flows.bump();
+        self.shared.watch_navigation(flow, runner, rev);
+        Ok(())
     }
 
     /// 提交 `browse` 动作。只有用户看到的视图版本 `rev` 仍然有效时才发送。

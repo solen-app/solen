@@ -464,6 +464,8 @@ pub enum PluginFlowPhase {
         qr_expired: bool,
         /// 本地必填项校验未通过时的即时提示。
         inline_error: Option<String>,
+        /// 自动补全列表失败，保留当前选择并等待用户决定是否重试。
+        navigation_error: Option<String>,
     },
     /// 会话因网络、插件报错、协议违例或请求超时中止。
     Failed {

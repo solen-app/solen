@@ -1754,6 +1754,72 @@ impl PluginsView {
             .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()));
         if let Some(view) = active.browser() {
             let page = if let PluginFlowPhase::Showing {
+                navigation_error: Some(error),
+                busy_action,
+                ..
+            } = &snap.phase
+            {
+                let flow_id = snap.flow_id.clone();
+                let rev = view.rev;
+                page.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(pad_x))
+                        .py(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .max_h(px(72.))
+                                .child(widgets::error_text(tr_format!(
+                                    "列表未完整加载。{error}",
+                                    "清單未完整載入。{error}",
+                                    "Could not load the full list. {error}"
+                                )))
+                                .overflow_y_scrollbar()
+                                .id("flow-navigation-error"),
+                        )
+                        .child(
+                            Button::new(
+                                "flow-retry-navigation",
+                                tr!("重试", "重試", "Retry"),
+                                Kind::Secondary,
+                            )
+                            .size(Size::Small)
+                            .disabled(busy_action.is_some())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let Some(active) = this.active_flow.as_mut() else {
+                                        return;
+                                    };
+                                    if active.snapshot.flow_id == flow_id
+                                        && let PluginFlowPhase::Showing {
+                                            view,
+                                            busy_action: None,
+                                            navigation_error: Some(message),
+                                            ..
+                                        } = &mut active.snapshot.phase
+                                        && view.rev == rev
+                                        && let Err(err) = this
+                                            .tasks
+                                            .read(cx)
+                                            .service()
+                                            .retry_plugin_navigation(&flow_id, rev)
+                                    {
+                                        *message = crate::i18n::error(&err);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        ),
+                )
+            } else {
+                page
+            };
+            let page = if let PluginFlowPhase::Showing {
                 inline_error: Some(err),
                 ..
             } = &snap.phase

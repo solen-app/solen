@@ -3697,6 +3697,10 @@ def browse(ctx, req):
         return {"cancelled": True}
     if event == "extend":
         assert req["key"] == "photo" and req["offset"] == 1 and req["rev"] == 1
+        attempt = Path(ctx.data_dir) / "extended"
+        if not attempt.exists():
+            attempt.touch()
+            solen_plugin.fail("network", "Connection lost")
         return {"items": [{"id": "y", "title": "Autumn"}], "more": False}
     if event == "poll":
         data = Path(ctx.data_dir)
@@ -3707,6 +3711,7 @@ def browse(ctx, req):
             (data / "polling").touch()
             while not (data / "release").exists():
                 time.sleep(0.01)
+            solen_plugin.fail("network", "Fetching folders failed")
         return {"items": items}
     rev = 1 if event == "open" else req["rev"] + 1
     selected = "all" if rev == 1 else req["values"]["folder"]
@@ -3740,7 +3745,16 @@ plugin.run()
     rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(12), async {
             rx.wait_for(|s| {
-                matches!(&s.phase, PluginFlowPhase::Showing {view, ..}
+                matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: Some(_), ..}
+                if view.rev == 1 && view.navigation_more())
+            })
+            .await
+            .unwrap();
+            assert!(service.retry_plugin_navigation(&flow, 2).is_err());
+            service.retry_plugin_navigation(&flow, 1).unwrap();
+            assert!(service.retry_plugin_navigation(&flow, 1).is_err());
+            rx.wait_for(|s| {
+                matches!(&s.phase, PluginFlowPhase::Showing {view, navigation_error: None, ..}
                 if view.rev == 1 && !view.navigation_pending() && !view.navigation_more())
             })
             .await

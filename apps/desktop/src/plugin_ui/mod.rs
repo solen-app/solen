@@ -634,6 +634,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
             qr_expires_at,
             qr_expired,
             inline_error,
+            ..
         } => {
             let browsing = matches!(view.blocks.first(), Some(UiBlock::Navigation { .. }));
             let busy = busy_action.is_some();
