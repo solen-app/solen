@@ -22,6 +22,7 @@ uv run --no-sync python scripts/browser_ext.py build --out target/browser-ext
 - Native Messaging 宿主名固定为 `org.solenapp.solen`，清单 `"path"` 直接指向 `solen` 主程序二进制（不附带任何命令行参数）。
 - 在「设置 → 浏览器扩展」查看注册状态与最近连接时间。Windows 便携版需要在此手动注册浏览器，注册后该浏览器将连接到便携版。其他版本在启动时为已安装的 Chrome / Edge / Firefox 自动注册。
 - 自动接管需要扩展 0.7.1 或更高版本。只有下载项能唯一对应到全程为 GET 的 HTTP(S) 请求，且 Solen 已确认建单，扩展才会取消浏览器下载。表单 POST、请求来源不明或按住 Option（Windows / Linux 为 Alt）时，下载由浏览器完成。
+- 每次自动交接前向桌面端读取当前规则。来源页或重定向链中的任一站点被排除、规则读取失败或应用无响应时，由浏览器继续下载。通信结束后关闭本次连接。
 - 根据链接、来源页和浏览器权限，扩展可附带 `Referer`、`User-Agent` 和与目标地址匹配的 `Cookie`。扩展不读取 `Authorization`。
 - 私密窗口提交的 `Cookie` 仅在内存中用于预览和传输。下载记录和来源地址仍保存在本机。私密窗口关闭悬浮按钮的选择只在当前会话生效。
 - 右键「用 Solen 下载全部链接」（优先采集当前选区，否则采集整页有效 `http(s)` / `magnet:` 链接）按同站点/目标源严格隔离匹配 `Cookie`，绝不向跨站外链混发主页面 `Cookie`；2 条及以上进入 Solen 批量预览（默认标题为来源网页标题）。

@@ -1,21 +1,8 @@
 // Solen 浏览器扩展共享常量（与主程序 crates/app/src/browser.rs 保持一致）。
 
 export const NATIVE_HOST_NAME = "org.solenapp.solen";
-export const EXTENSION_VERSION = "0.7.1";
+export const EXTENSION_VERSION = "0.7.4";
 export const MIN_EXTENSION_VERSION = "0.7.1";
-
-export const DEFAULT_RULES = Object.freeze({
-  autoTakeover: true,
-  minSizeBytes: 2_000_000,
-  extensions: [
-    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst",
-    "dmg", "pkg", "exe", "msi", "deb", "rpm", "appimage", "iso", "img", "apk",
-    "mp4", "mkv", "webm", "mov", "avi", "flv", "ts",
-    "mp3", "m4a", "opus", "flac", "wav",
-    "pdf", "epub",
-  ],
-  excludedSites: [],
-});
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";
 export const CONTEXT_MENU_DOWNLOAD_ALL_ID = "solen-download-all-links";

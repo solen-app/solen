@@ -163,7 +163,7 @@ pub struct Shell {
     /// 重名询问的改名输入框（任务编号、进入时刻、输入框）
     duplicate_input: Option<(TaskId, u64, Entity<InputState>)>,
     duplicate_input_sub: Option<Subscription>,
-    /// 过期恢复态的换源输入框、脱敏 cURL 命令记录与错误提示
+    /// 换源输入框、脱敏 cURL 命令记录与错误提示
     replace_input: Option<(TaskId, Entity<InputState>)>,
     replace_input_sub: Option<Subscription>,
     replace_command: Option<(TaskId, SharedString, String)>,
@@ -848,7 +848,7 @@ impl Shell {
             self.replace_error = None;
             return;
         };
-        let (done_with_checksum, expected_prefill, dup_offer, expired_idle) = {
+        let (done_with_checksum, expected_prefill, dup_offer, replace_idle) = {
             let tasks = self.tasks.read(cx);
             match tasks.row(id) {
                 Some(row) => {
@@ -856,12 +856,12 @@ impl Shell {
                         Some(Offer::Duplicate(offer)) => Some((row.since, offer.suggested.clone())),
                         _ => None,
                     };
-                    let expired = solen_app::is_expired_download(&row.task) && !row.logging_in();
+                    let replace = stage::can_replace_source(row) && !row.logging_in();
                     (
                         row.task.status == Status::Done && !row.task.checksums.is_empty(),
                         row.task.expected_checksum.clone(),
                         dup,
-                        expired,
+                        replace,
                     )
                 }
                 None => (false, None, None, false),
@@ -928,7 +928,7 @@ impl Shell {
             self.duplicate_input = None;
             self.duplicate_input_sub = None;
         }
-        if expired_idle {
+        if replace_idle {
             if self
                 .replace_input
                 .as_ref()

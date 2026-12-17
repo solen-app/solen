@@ -14,7 +14,6 @@ import {
   ALT_BYPASS_WINDOW_MS,
   CONTEXT_MENU_DOWNLOAD_ALL_ID,
   CONTEXT_MENU_DOWNLOAD_ID,
-  DEFAULT_RULES,
   EXTENSION_VERSION,
   MAX_BATCH_ITEMS,
   MAX_MEDIA_PER_TAB,
@@ -47,19 +46,12 @@ import {
   isPrivateCookieStore,
   DownloadRequests,
   shouldAutoTakeover,
+  validRules,
 } from "./shared/rules.js";
 
 const bridge = new NativeBridgeClient();
 
-/** 运行态宿主连接状态（仅内存，不持久化任何私密信息） */
-const hostState = {
-  reachable: false,
-  appRunning: false,
-  hostVersion: null,
-  rules: { ...DEFAULT_RULES },
-  lastCheckedAt: 0,
-  lastError: null,
-};
+let appRunning = false;
 
 /** 普通窗口持久化的禁用视频悬浮按钮站点列表 */
 let persistedDisabledOverlayHosts = [];
@@ -73,7 +65,7 @@ const tabLastFeedback = new Map();
 
 const requests = new DownloadRequests();
 
-/** @type {Map<number, number>} 按 tabId 记录 Option/Alt 按下放行截止时间戳 */
+/** @type {Map<number, Map<string, number>>} Option/Alt 点击的目标和有效期 */
 const altBypassByTab = new Map();
 
 /** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
@@ -263,26 +255,16 @@ function consumeTabFeedback(tabId) {
 async function syncHostAndRules() {
   try {
     const reply = await bridge.request("hello", {}, 3000);
-    hostState.reachable = true;
-    hostState.appRunning = Boolean(reply.appRunning);
-    hostState.hostVersion = typeof reply.hostVersion === "string" ? reply.hostVersion : null;
-    hostState.lastError = null;
-    if (reply.rules && typeof reply.rules === "object") {
-      hostState.rules = {
-        autoTakeover: Boolean(reply.rules.autoTakeover),
-        minSizeBytes: Number(reply.rules.minSizeBytes ?? DEFAULT_RULES.minSizeBytes),
-        extensions: Array.isArray(reply.rules.extensions) ? reply.rules.extensions : DEFAULT_RULES.extensions,
-        excludedSites: Array.isArray(reply.rules.excludedSites) ? reply.rules.excludedSites : [],
-      };
+    if (reply.ok !== true || (reply.appRunning !== false &&
+        (reply.appRunning !== true || reply.connected !== true || !validRules(reply.rules)))) {
+      throw new Error(reply.message || i18nMsg("errRequestFailed", "Invalid host reply"));
     }
+    appRunning = reply.appRunning;
+    return { reachable: true, appRunning, hostVersion: reply.hostVersion, rules: reply.rules };
   } catch (err) {
-    hostState.reachable = false;
-    hostState.appRunning = false;
-    hostState.lastError = err instanceof Error ? err.message : String(err);
-  } finally {
-    hostState.lastCheckedAt = Date.now();
+    appRunning = false;
+    return { reachable: false, appRunning, lastError: err instanceof Error ? err.message : String(err) };
   }
-  return { ...hostState };
 }
 
 function setupContextMenu() {
@@ -453,18 +435,10 @@ async function collectHeaders(
     (!incognito || isPrivateCookieStore(cookieStoreId)) &&
     (!strictSameSiteCookies || isSameSiteForCookies(pageUrl, downloadUrl));
   if (allowCookies) {
-    try {
-      const query = { url: downloadUrl };
-      if (cookieStoreId) {
-        query.storeId = cookieStoreId;
-      }
-      const cookies = await promisify(api.cookies.getAll.bind(api.cookies), query);
-      if (Array.isArray(cookies) && cookies.length > 0) {
-        cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-      }
-    } catch {
-      // 无权读取 Cookie 时照常提交，不阻断交接
-    }
+    const query = { url: downloadUrl };
+    if (cookieStoreId) query.storeId = cookieStoreId;
+    const cookies = await promisify(api.cookies.getAll.bind(api.cookies), query);
+    cookieHeader = cookies.map((c) => c.name + "=" + c.value).join("; ");
   }
   return buildTargetHeaders({
     targetUrl: downloadUrl,
@@ -524,6 +498,8 @@ async function submitSingleDownload({
     "download",
     {
       mode,
+      // 为主程序建单和返回确认预留两秒，避免它在浏览器已放行后才收到排队的请求。
+      expiresAtMs: mode === "auto" ? Date.now() + 4000 : undefined,
       url,
       pageUrl: pageUrl || null,
       filename: filename || null,
@@ -534,8 +510,7 @@ async function submitSingleDownload({
     6000,
   );
   if (typeof reply.appRunning === "boolean") {
-    hostState.appRunning = reply.appRunning;
-    hostState.reachable = true;
+    appRunning = reply.appRunning;
   }
   return reply;
 }
@@ -556,7 +531,7 @@ async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
     return {
       ok: false,
       accepted: false,
-      appRunning: hostState.appRunning,
+      appRunning,
       code: "frame-too-large",
       message: i18nMsg(
         "errBatchTooLarge",
@@ -566,8 +541,7 @@ async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
   }
   const reply = await bridge.request("download_batch", payload, 10_000);
   if (typeof reply.appRunning === "boolean") {
-    hostState.appRunning = reply.appRunning;
-    hostState.reachable = true;
+    appRunning = reply.appRunning;
   }
   return reply;
 }
@@ -701,18 +675,18 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
   }
   const now = Date.now();
   const request = requests.match(item, now);
-  if (!request || item.state !== "in_progress" || item.paused) {
+  if (!request || request.altBypass || item.state !== "in_progress" || item.paused) {
     markDownloadHandled(item.id);
     return;
   }
 
-  const { tabId, url: downloadUrl, altBypass } = request;
+  const { tabId, url: downloadUrl, hosts } = request;
   inFlightDownloads.add(item.id);
   try {
-    if (!hostState.appRunning || now - hostState.lastCheckedAt > 5000) {
-      await syncHostAndRules();
-    }
-    const ctx = await resolveTabContext(tabId, Boolean(item.incognito));
+    const [host, ctx] = await Promise.all([
+      syncHostAndRules(),
+      resolveTabContext(tabId, Boolean(item.incognito)),
+    ]);
     const pageUrl = item.referrer || ctx.pageUrl;
     const resolvedFilename =
       options.filename || pendingFilenames.get(item.id) || item.filename || "";
@@ -723,9 +697,9 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
       filename: resolvedFilename,
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes,
       method: "GET",
-      altBypass,
-      appRunning: hostState.appRunning,
-      rules: hostState.rules,
+      hosts,
+      appRunning: host.appRunning,
+      rules: host.rules,
     });
 
     if (!verdict.takeover && options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
@@ -914,7 +888,10 @@ if (api.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
       const now = Date.now();
-      requests.observe(details, now, now < (altBypassByTab.get(details.tabId) ?? 0));
+      const targets = altBypassByTab.get(details.tabId);
+      const key = targets?.has(details.url) ? details.url : "";
+      const bypass = now < (targets?.get(key) ?? 0);
+      if (requests.observe(details, now, bypass) && bypass) targets.delete(key);
     },
     { urls: ["http://*/*", "https://*/*"] },
   );
@@ -987,7 +964,15 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 来自内容脚本：Option / Alt 临时放行按键
   if (msg.type === "alt_bypass") {
     if (sender.tab && typeof sender.tab.id === "number") {
-      altBypassByTab.set(sender.tab.id, Date.now() + ALT_BYPASS_WINDOW_MS);
+      const tabId = sender.tab.id;
+      const targets = altBypassByTab.get(tabId) ?? new Map();
+      const until = Date.now() + ALT_BYPASS_WINDOW_MS;
+      targets.set(msg.url, until);
+      altBypassByTab.set(tabId, targets);
+      setTimeout(() => {
+        if (targets.get(msg.url) === until) targets.delete(msg.url);
+        if (!targets.size && altBypassByTab.get(tabId) === targets) altBypassByTab.delete(tabId);
+      }, ALT_BYPASS_WINDOW_MS);
     }
     sendResponse({ ok: true });
     return false;
@@ -1058,7 +1043,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         enabled,
         host,
         incognito,
-        appRunning: hostState.appRunning,
+        appRunning,
         drmDetected: Boolean(bucket?.drmDetected),
         drmSystem: bucket?.drmSystem || null,
         media: bucket ? Array.from(bucket.items.values()) : [],

@@ -1,6 +1,6 @@
 // 接管与放行判定纯函数（可在浏览器与 Node.js 测试中共同运行）。
 
-import { DEFAULT_RULES, METHOD_CACHE_TTL_MS } from "./constants.js";
+import { METHOD_CACHE_TTL_MS } from "./constants.js";
 
 /**
  * 规范化主机名（小写、去掉尾点）。
@@ -116,10 +116,14 @@ export function isPrivateCookieStore(storeId) {
 export class DownloadRequests {
   byId = new Map();
 
+  // 仅新请求可以消费一次临时放行，重定向沿用发起时的决定。
   observe({ requestId, method, url, tabId, type, statusCode }, now = Date.now(), altBypass = false) {
-    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
+    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return false;
     const prior = this.byId.get(requestId);
+    const hosts = prior?.hosts ?? new Set();
+    hosts.add(extractHttpHost(url));
     this.byId.set(requestId, {
+      hosts,
       initial: prior?.initial ?? url,
       url,
       tabId: prior?.tabId ?? tabId,
@@ -130,6 +134,7 @@ export class DownloadRequests {
       at: now,
     });
     if (this.byId.size > 512) this.prune(now);
+    return !prior && statusCode === undefined;
   }
 
   prune(now) {
@@ -158,6 +163,13 @@ export class DownloadRequests {
   }
 }
 
+export function validRules(rules) {
+  const strings = (items) => Array.isArray(items) && items.every((item) => typeof item === "string" && item.trim());
+  return typeof rules?.autoTakeover === "boolean"
+    && Number.isSafeInteger(rules.minSizeBytes) && rules.minSizeBytes >= 0
+    && strings(rules.extensions) && strings(rules.excludedSites);
+}
+
 /**
  * 综合判定是否应自动接管一次浏览器下载。
  *
@@ -178,7 +190,8 @@ export class DownloadRequests {
  *   method?: string,
  *   altBypass?: boolean,
  *   appRunning?: boolean,
- *   rules?: typeof DEFAULT_RULES | null,
+ *   rules?: object,
+ *   hosts?: Set<string>,
  * }} candidate
  * @returns {{ takeover: boolean, reason: string }}
  */
@@ -186,7 +199,8 @@ export function shouldAutoTakeover(candidate) {
   if (!candidate || !candidate.appRunning) {
     return { takeover: false, reason: "app-not-running" };
   }
-  const rules = candidate.rules || DEFAULT_RULES;
+  const rules = candidate.rules;
+  if (!validRules(rules)) return { takeover: false, reason: "invalid-rules" };
   if (!rules.autoTakeover) {
     return { takeover: false, reason: "takeover-disabled" };
   }
@@ -207,18 +221,17 @@ export function shouldAutoTakeover(candidate) {
   const referrerHost = extractHttpHost(candidate.referrer || "");
   if (
     isSiteExcluded(downloadHost, rules.excludedSites) ||
+    Array.from(candidate.hosts ?? []).some((host) => isSiteExcluded(host, rules.excludedSites)) ||
     (referrerHost && isSiteExcluded(referrerHost, rules.excludedSites))
   ) {
     return { takeover: false, reason: "site-excluded" };
   }
-  const minSize = Number(rules.minSizeBytes || 0);
+  const minSize = rules.minSizeBytes;
   const fileSize = Number(candidate.fileSize);
   if (minSize > 0 && Number.isFinite(fileSize) && fileSize > 0 && fileSize < minSize) {
     return { takeover: false, reason: "below-min-size" };
   }
-  const allowedExts = Array.isArray(rules.extensions)
-    ? rules.extensions.map((e) => String(e).trim().replace(/^\./, "").toLowerCase()).filter(Boolean)
-    : [];
+  const allowedExts = rules.extensions.map((e) => e.trim().replace(/^\./, "").toLowerCase());
   if (allowedExts.length > 0) {
     const ext = extractExtension(candidate.filename || "", candidate.url);
     if (!ext || !allowedExts.includes(ext)) {

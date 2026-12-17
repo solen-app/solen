@@ -27,15 +27,19 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         }
     };
     let share = kept.share.unwrap_or(0.);
-    let expired = solen_app::is_expired_download(&row.task);
+    let source_recovery = super::can_replace_source(row);
     let mut notes = kept.note.map(Note::warn).into_iter().collect::<Vec<_>>();
     let (readout, mode, step, trouble) = match &row.task.status {
-        Status::Failed(_) if expired => (
+        Status::Failed(failure) if source_recovery => (
             Readout {
                 state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
                 tone: theme::warn(),
-                big: Big::Phrase(tr!("地址过期", "位址過期", "Link expired").to_owned()),
-                line: expired_kept_line(row, &line),
+                big: Big::Phrase(if failure.kind == FailureKind::SourceChanged {
+                    tr!("内容不符", "內容不符", "Mismatch").to_owned()
+                } else {
+                    tr!("地址过期", "位址過期", "Link expired").to_owned()
+                }),
+                line: kept_line(row, &line),
             },
             Mode::Failed {
                 progress: kept.share.filter(|share| *share > 0.),
@@ -43,7 +47,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             Step::Stopped,
             row.unconfirmed_source
                 .is_none()
-                .then(|| expired_trouble(row, around)),
+                .then(|| source_trouble(row, around)),
         ),
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
@@ -99,7 +103,7 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         ),
     };
     let cells = if row.task.status == Status::DiscardUnfinished
-        || (expired && row.unconfirmed_source.is_some())
+        || (source_recovery && row.unconfirmed_source.is_some())
     {
         Vec::new()
     } else {
@@ -112,13 +116,12 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
         notes,
         trouble,
         files: files::lines(row),
-        expired_recovery: expired,
+        source_recovery,
         ..Scene::new(readout, mode, steps::halted(row, step))
     }
 }
 
-/// 过期恢复态（稿 R2）盘内底行：明确告诉用户已下进度完整保留。
-fn expired_kept_line(row: &Row, fallback: &str) -> String {
+fn kept_line(row: &Row, fallback: &str) -> String {
     if let Some(amount) = FileAmount::of(row).filter(|amount| amount.bytes > 0) {
         let done = format::bytes(amount.bytes);
         return match amount.total {
@@ -148,8 +151,7 @@ fn expired_kept_line(row: &Row, fallback: &str) -> String {
     fallback.to_owned()
 }
 
-/// 过期恢复态（稿 R2）待换源时的标题与指引说明。
-fn expired_trouble(row: &Row, around: &Around<'_>) -> Trouble {
+fn source_trouble(row: &Row, around: &Around<'_>) -> Trouble {
     let advice = if row.task.spec.openable_source_page().is_some()
         || around.replaceable_plugin.is_some()
     {
@@ -166,7 +168,15 @@ fn expired_trouble(row: &Row, around: &Around<'_>) -> Trouble {
         )
     };
     Trouble {
-        reason: tr!("下载地址已过期", "下載位址已過期", "Download link expired"),
+        reason: if solen_app::is_expired_download(&row.task) {
+            tr!("下载地址已过期", "下載位址已過期", "Download link expired")
+        } else {
+            tr!(
+                "文件内容与已下载部分不符",
+                "檔案內容與已下載部分不符",
+                "The file differs from the downloaded data"
+            )
+        },
         advice: advice.to_owned(),
         warning: None,
         plugin: None,
@@ -554,7 +564,7 @@ mod tests {
         expired.progress = Some(Progress::default());
         expired.disk = Disk::Read(Some(saved(105, false)));
         let seen = scene(&expired, &around());
-        assert!(seen.expired_recovery);
+        assert!(seen.source_recovery);
         assert_eq!(
             seen.mode,
             Mode::Failed {
@@ -573,9 +583,35 @@ mod tests {
         failed.progress = Some(Progress::default());
         failed.disk = Disk::Read(Some(saved(105, false)));
         let seen_500 = scene(&failed, &around());
-        assert!(!seen_500.expired_recovery);
+        assert!(!seen_500.source_recovery);
         assert!(matches!(&seen_500.readout.big, Big::Phrase(text) if text == "500"));
         assert_eq!(seen_500.readout.line, "105 / 420 片 · 4.0 MB");
+    }
+
+    #[test]
+    fn changed_file_can_use_another_link_without_reporting_expiry() {
+        let mut failed = row(
+            Status::Failed(Failure {
+                kind: FailureKind::SourceChanged,
+                message: String::new(),
+            }),
+            false,
+            None,
+        );
+        failed.task.spec.kind = Kind::File(solen_app::FileSpec {
+            path: "/m/talk.zip".into(),
+            expected: solen_app::Expected::default(),
+            chunk_size: None,
+        });
+        let seen = crate::stage::scene(&failed, &around(), None);
+        assert!(seen.source_recovery);
+        assert_eq!(seen.trouble.unwrap().reason, "文件内容与已下载部分不符");
+        assert!(matches!(
+            seen.acts.last(),
+            Some(crate::stage::Act::ReplaceSubmitInput)
+        ));
+        failed.task.work_dir = None;
+        assert!(!scene(&failed, &around()).source_recovery);
     }
 
     /// 暂停的直播录制写已录的时长，不写百分比。

@@ -135,11 +135,11 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 /// 提取强 ETag（弱验证器 `W/` 不能用于字节范围等价性核对）。
 pub(crate) fn strong_etag(etag: Option<&str>) -> Option<&str> {
     let trimmed = etag?.trim();
-    if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
-        None
-    } else {
-        Some(trimmed)
-    }
+    let opaque = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    opaque
+        .bytes()
+        .all(|b| matches!(b, 0x21 | 0x23..=0x7e | 0x80..=0xff))
+        .then_some(trimmed)
 }
 
 /// 计算字符串的小写十六进制 SHA-256（与 `hs-m3u8-core` `job.json` 的 `url_digest` 算法一致）。
@@ -739,8 +739,7 @@ pub(crate) async fn verify_saved_ranges(
         let mut start = range.start;
         data.seek(SeekFrom::Start(start)).await.map_err(disk)?;
         while start < range.end {
-            let len = (range.end - start).min(window);
-            let end = start + len - 1;
+            let end = start + (range.end - start).min(window) - 1;
             let resp = send_controlled_get(source, Some((start, end)), cancel).await?;
             let status = resp.status().as_u16();
             if !matches!(status, 200 | 206) {
@@ -782,9 +781,11 @@ pub(crate) async fn verify_saved_ranges(
                     actual,
                 });
             }
-            if first != start || last != end {
+            if first != start || last > end {
                 return Ok(RangeCheck::NoRanges);
             }
+            // 服务器可限制单次响应长度，下一次请求紧接实际返回区间。
+            let len = last - first + 1;
             if etag.is_some_and(|expected| {
                 header(reqwest::header::ETAG).is_some_and(|new| new != expected)
             }) || (etag.is_none()
@@ -1026,8 +1027,7 @@ pub(crate) fn add_navigating_headers(url: &Url, headers: &mut Vec<(String, Strin
 
 /// 在文件下载或续传正式启动前执行防 HTML 登录页/错误页伪装预检（同时支持 `406` 网页导航请求头自动回退）。
 /// - 若上游已变成 HTML 页面、播放列表或不再支持断点续传（`downloaded_bytes > 0 && !accepts_ranges`），立即返回 `CoreError::NotExpected`；
-/// - 若已有续传记录（`local.has_record`）且远端仍是支持 `Range` 的非 HTML 二进制文件，仅长度或验证器变化时交由核心 `start_file`
-///   报 `WorkDirProblem::FileChanged`（归类为 `SourceChanged` 而非「地址过期」）。
+/// - 已下载区间仅在同一地址的强 ETag 一致时免于逐字节核对。
 pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
     engine: &Engine,
     mut request: FileRequest,
@@ -1078,51 +1078,53 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
             {
                 return Err(not_expected());
             }
-            // 网页解析器的格式编号只标识选档。签名地址变化或任务记录带有旧的逻辑标识时，
-            // 必须先核对实际字节，才能将进度交给新地址的 HTTP 验证器。
-            if request.expected.is_none() {
-                if local.has_record
-                    && (local.has_identity
-                        || local.url_digest.as_deref()
-                            != Some(&sha256_hex(request.source.url.as_str())))
+            let same_resource = !local.has_identity
+                && local.url_digest.as_deref() == Some(&sha256_hex(request.source.url.as_str()));
+            // 网页解析器的格式编号只标识选档，核对通过后才能将记录交给新地址。
+            let adopt = request.expected.is_none() && local.has_record && !same_resource;
+            let trusted = same_resource
+                && info.url == request.source.url
+                && strong_etag(local.recorded_etag.as_deref())
+                    .is_some_and(|tag| Some(tag) == strong_etag(info.etag.as_deref()));
+            if adopt || (local.downloaded_bytes > 0 && !trusted) {
+                let changed = || CoreError::WorkDir {
+                    path: work_dir.to_owned(),
+                    problem: WorkDirProblem::FileChanged,
+                };
+                if local
+                    .recorded_length
+                    .is_some_and(|len| Some(len) != info.length)
                 {
-                    let changed = || CoreError::WorkDir {
-                        path: work_dir.to_owned(),
-                        problem: WorkDirProblem::FileChanged,
-                    };
-                    if local
-                        .recorded_length
-                        .is_some_and(|len| Some(len) != info.length)
-                    {
-                        return Err(changed());
-                    }
-                    let matching = {
-                        let relay = enter_relay();
-                        let mut speed = speed.clone();
-                        let task = SpeedLimit::new(*speed.borrow_and_update());
-                        let checking = verify_saved_ranges(
-                            work_dir,
-                            &local,
-                            &request.source,
-                            &info,
-                            request.chunk_size,
-                            (relay.as_ref(), &task),
-                            cancel,
-                        );
-                        tokio::pin!(checking);
-                        loop {
-                            tokio::select! {
-                                result = &mut checking => break result?,
-                                Ok(()) = speed.changed() => task.set(*speed.borrow_and_update()),
-                            }
+                    return Err(changed());
+                }
+                let matching = {
+                    let relay = enter_relay();
+                    let mut speed = speed.clone();
+                    let task = SpeedLimit::new(*speed.borrow_and_update());
+                    let checking = verify_saved_ranges(
+                        work_dir,
+                        &local,
+                        &request.source,
+                        &info,
+                        request.chunk_size,
+                        (relay.as_ref(), &task),
+                        cancel,
+                    );
+                    tokio::pin!(checking);
+                    loop {
+                        tokio::select! {
+                            result = &mut checking => break result?,
+                            Ok(()) = speed.changed() => task.set(*speed.borrow_and_update()),
                         }
-                    };
-                    if matching != RangeCheck::Verified {
-                        return Err(changed());
                     }
-                    if cancel.is_cancelled() {
-                        return Err(CoreError::Cancelled);
-                    }
+                };
+                if matching != RangeCheck::Verified {
+                    return Err(changed());
+                }
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if adopt {
                     let dir = work_dir.to_owned();
                     let url = request.source.url.clone();
                     let etag = info.etag.clone();
@@ -1140,6 +1142,8 @@ pub(crate) async fn preflight_and_start_file<G: AsRef<SpeedLimit>>(
                     .map_err(CoreError::InvalidInput)?
                     .ok_or_else(|| CoreError::InvalidInput("分轨下载记录已丢失".to_owned()))?;
                 }
+            }
+            if request.expected.is_none() {
                 request.expected = Some((&info).into());
             }
         }
@@ -1225,6 +1229,8 @@ mod tests {
         assert_eq!(strong_etag(Some("W/\"abc123\"")), None);
         assert_eq!(strong_etag(Some("w/\"abc123\"")), None);
         assert_eq!(strong_etag(Some("   ")), None);
+        assert_eq!(strong_etag(Some("v1")), None);
+        assert_eq!(strong_etag(Some("\"one\", \"two\"")), None);
         assert_eq!(strong_etag(None), None);
 
         assert_eq!(
