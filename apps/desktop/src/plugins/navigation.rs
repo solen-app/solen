@@ -1,6 +1,7 @@
 //! 浏览视图的导航由宿主统一布局。搜索和滚动仅保留在当前插件会话内。
 
 use super::{ActiveDetailFlow, PluginsView};
+use crate::plugin_ui::FlowAction;
 use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size, Toward};
 use crate::{i18n, theme};
 use gpui_kit::assets::IconName;
@@ -288,10 +289,6 @@ impl ActiveDetailFlow {
         false
     }
 
-    fn can_navigate(&self, rev: u32) -> bool {
-        matches!(&self.snapshot.phase, PluginFlowPhase::Showing {view,busy_action:None,..} if view.rev == rev)
-    }
-
     fn navigation_row(
         &mut self,
         index: usize,
@@ -393,19 +390,21 @@ impl ActiveDetailFlow {
                 .border_color(gpui_kit::transparent_black())
                 .hover(|s| s.bg(theme::wash()))
         };
-        let rev = view.rev;
         let has_content = matches!(view.blocks.get(2), Some(UiBlock::Navigation { .. }))
             || !view.actions.is_empty();
         let picked = item.id.clone();
         let key = key.clone();
-        let action = action.clone();
+        let action = FlowAction::new(&self.snapshot.flow_id, view.rev, action);
         let button = button.when(!busy, |b| {
             b.cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let Some(active) = this.active_flow.as_mut() else {
                         return;
                     };
-                    if !active.can_navigate(rev) {
+                    if !matches!(&active.snapshot.phase, PluginFlowPhase::Showing {
+                        view, busy_action: None, ..
+                    } if action.matches(&active.snapshot.flow_id, view.rev))
+                    {
                         return;
                     }
                     if selected
@@ -423,7 +422,7 @@ impl ActiveDetailFlow {
                         serde_json::Value::String(picked.clone()),
                         cx,
                     );
-                    this.submit_active_flow(action.clone(), window, cx);
+                    this.submit_active_flow(&action, window, cx);
                 }))
         });
         div()
@@ -585,10 +584,9 @@ impl ActiveDetailFlow {
                     .border_t_1()
                     .border_color(theme::rule())
                     .children(tools.iter().map(|tool| {
-                        let rev = view.rev;
-                        let id = tool.id.clone();
+                        let action = FlowAction::new(&self.snapshot.flow_id, view.rev, &tool.id);
                         Button::new(
-                            format!("flow-tool-{id}"),
+                            format!("flow-tool-{}-{}-{}", action.flow_id, action.rev, action.id),
                             i18n::plugin(&tool.label, &tool.label_i18n).to_owned(),
                             Kind::Text,
                         )
@@ -597,13 +595,7 @@ impl ActiveDetailFlow {
                         .max_w_full()
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            if this
-                                .active_flow
-                                .as_ref()
-                                .is_some_and(|flow| flow.can_navigate(rev))
-                            {
-                                this.submit_active_flow(id.clone(), w, cx);
-                            }
+                            this.submit_active_flow(&action, w, cx);
                         }))
                     })),
             )

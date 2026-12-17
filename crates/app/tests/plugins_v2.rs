@@ -760,7 +760,7 @@ if __name__ == "__main__":
     let mut wrong_vals = BTreeMap::new();
     wrong_vals.insert("who".to_owned(), serde_json::json!("acc-1"));
     wrong_vals.insert("pw".to_owned(), serde_json::json!("wrong-pw"));
-    rt.block_on(service.submit_plugin_login("td-media", &flow_id, "verify", wrong_vals))
+    rt.block_on(service.submit_plugin_login("td-media", &flow_id, 2, "verify", wrong_vals))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -777,7 +777,7 @@ if __name__ == "__main__":
     let mut right_vals = BTreeMap::new();
     right_vals.insert("who".to_owned(), serde_json::json!("acc-1"));
     right_vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
-    rt.block_on(service.submit_plugin_login("td-media", &flow_id, "verify", right_vals))
+    rt.block_on(service.submit_plugin_login("td-media", &flow_id, 3, "verify", right_vals))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -837,7 +837,7 @@ if __name__ == "__main__":
             rx2.changed().await.unwrap();
         }
     });
-    rt.block_on(service.submit_plugin_login("td-media", &flow2, "manual", BTreeMap::new()))
+    rt.block_on(service.submit_plugin_login("td-media", &flow2, 1, "manual", BTreeMap::new()))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -853,7 +853,7 @@ if __name__ == "__main__":
     let mut acc2_vals = BTreeMap::new();
     acc2_vals.insert("who".to_owned(), serde_json::json!("acc-2"));
     acc2_vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
-    rt.block_on(service.submit_plugin_login("td-media", &flow2, "verify", acc2_vals))
+    rt.block_on(service.submit_plugin_login("td-media", &flow2, 2, "verify", acc2_vals))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -936,7 +936,7 @@ if __name__ == "__main__":
                 rx.changed().await.unwrap();
             }
         });
-        rt.block_on(service.submit_plugin_login("td-media", &fid, "manual", BTreeMap::new()))
+        rt.block_on(service.submit_plugin_login("td-media", &fid, 1, "manual", BTreeMap::new()))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -952,7 +952,7 @@ if __name__ == "__main__":
         let mut vals = BTreeMap::new();
         vals.insert("who".to_owned(), serde_json::json!(who));
         vals.insert("pw".to_owned(), serde_json::json!("  S3cret Pass!  "));
-        rt.block_on(service.submit_plugin_login("td-media", &fid, "verify", vals))
+        rt.block_on(service.submit_plugin_login("td-media", &fid, 2, "verify", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -1504,9 +1504,15 @@ if __name__ == "__main__":
             lrx.changed().await.unwrap();
         }
     });
-    rt.block_on(service.submit_plugin_login("github-releases", &lflow, "use_pat", BTreeMap::new()))
-        .unwrap()
-        .unwrap();
+    rt.block_on(service.submit_plugin_login(
+        "github-releases",
+        &lflow,
+        1,
+        "use_pat",
+        BTreeMap::new(),
+    ))
+    .unwrap()
+    .unwrap();
     rt.block_on(async {
         loop {
             if let PluginFlowPhase::Showing { view, .. } = &lrx.borrow().phase
@@ -1519,7 +1525,7 @@ if __name__ == "__main__":
     });
     let mut pat_vals = BTreeMap::new();
     pat_vals.insert("pat".to_owned(), serde_json::json!("ghp_secret_pat_token"));
-    rt.block_on(service.submit_plugin_login("github-releases", &lflow, "auth", pat_vals))
+    rt.block_on(service.submit_plugin_login("github-releases", &lflow, 2, "auth", pat_vals))
         .unwrap()
         .unwrap();
     rt.block_on(async {
@@ -2168,7 +2174,7 @@ if __name__ == "__main__":
         });
         let mut vals = BTreeMap::new();
         vals.insert(field.to_owned(), serde_json::json!(uid));
-        rt.block_on(svc.submit_plugin_login(pid, &fid, "ok", vals))
+        rt.block_on(svc.submit_plugin_login(pid, &fid, 1, "ok", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -2850,7 +2856,7 @@ if __name__ == "__main__":
         });
         let mut vals = BTreeMap::new();
         vals.insert("uid".to_owned(), serde_json::json!(uid));
-        rt.block_on(svc.submit_plugin_login("browse-hub", &lflow, "ok", vals))
+        rt.block_on(svc.submit_plugin_login("browse-hub", &lflow, 1, "ok", vals))
             .unwrap()
             .unwrap();
         rt.block_on(async {
@@ -3822,7 +3828,7 @@ def login(ctx, req):
     if event == "open":
         return {"view": {"rev": 1, "title": "Sign in",
                 "blocks": [{"type": "qr", "payload": "https://signin.test/qr", "expires_in": 60, "poll_ms": 1000}],
-                "actions": [{"id": "manual", "label": "Phone", "send": []}]}}
+                "actions": [{"id": "next", "label": "Use phone", "send": []}]}}
     if event == "poll":
         (data / "polling").touch()
         while not (data / "release").exists():
@@ -3830,10 +3836,15 @@ def login(ctx, req):
         if not (data / "scanned").exists():
             return {"pending": True}
     else:
-        assert req["rev"] == 1 and req["action"] == "manual"
+        assert event == "submit" and req["action"] == "next" and req["values"] == {}
+        if req["rev"] == 2:
+            (data / "confirmed").touch()
+            return {"view": {"rev": 3, "title": "Confirmed", "blocks": [{"type":"note","text":"OK"}],
+                    "actions": [{"id": "done", "label": "Done", "send": []}]}}
+        assert req["rev"] == 1
     title = "Scanned" if event == "poll" else "Phone"
     return {"view": {"rev": 2, "title": title, "blocks": [{"type": "note", "text": title}],
-            "actions": [{"id": "next", "label": "Next", "send": []}]}}
+            "actions": [{"id": "next", "label": "Confirm sign-in", "send": []}]}}
 
 @plugin.on("logout")
 def logout(ctx, req):
@@ -3860,7 +3871,13 @@ plugin.run()
                 while !data.join("polling").exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                let submit = service.submit_plugin_login("signin", &id, "manual", BTreeMap::new());
+                let (rev, action) = match &rx.borrow().phase {
+                    PluginFlowPhase::Showing { view, .. } => (view.rev, view.actions[0].id.clone()),
+                    _ => panic!("应显示扫码登录"),
+                };
+                let click =
+                    |rev| service.submit_plugin_login("signin", &id, rev, &action, BTreeMap::new());
+                let submit = click(rev);
                 rx.wait_for(|snap| {
                     matches!(
                         &snap.phase,
@@ -3883,6 +3900,16 @@ plugin.run()
                 })
                 .await
                 .unwrap();
+                if scanned {
+                    // 两屏复用了同一动作编号。来自旧画面的点击不能触发新画面的确认。
+                    assert!(click(rev).await.unwrap().is_err());
+                    assert!(!data.join("confirmed").exists());
+                    assert!(matches!(&rx.borrow().phase, PluginFlowPhase::Showing {
+                        view, busy_action: None, inline_error: None, ..
+                    } if view.rev == 2));
+                    click(2).await.unwrap().unwrap();
+                    assert!(data.join("confirmed").exists());
+                }
                 service
                     .cancel_plugin_login("signin", Some(&id))
                     .await

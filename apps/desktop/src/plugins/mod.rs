@@ -1382,9 +1382,7 @@ impl PluginsView {
             Some(&initial),
             window,
             cx,
-            |this: &mut Self, act_id, window, cx| {
-                this.submit_active_flow(act_id, window, cx);
-            },
+            Self::submit_active_flow,
         );
         let watcher = cx.spawn_in(window, async move |this, cx| {
             while rx.changed().await.is_ok() {
@@ -1536,9 +1534,7 @@ impl PluginsView {
                         Some(&active.snapshot),
                         window,
                         cx,
-                        |this: &mut Self, act_id, window, cx| {
-                            this.submit_active_flow(act_id, window, cx);
-                        },
+                        Self::submit_active_flow,
                     );
                 }
                 cx.notify();
@@ -1563,7 +1559,7 @@ impl PluginsView {
 
     pub(super) fn submit_active_flow(
         &mut self,
-        action_id: String,
+        action: &plugin_ui::FlowAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1576,30 +1572,28 @@ impl PluginsView {
         else {
             return;
         };
-        if busy_action.is_some() {
+        if busy_action.is_some() || !action.matches(&active.snapshot.flow_id, view.rev) {
             return;
         }
         let values = active
             .inputs
             .as_mut()
-            .map(|inp| inp.collect_for_action(view, &action_id, window, cx))
+            .map(|inp| inp.collect_for_action(view, &action.id, window, cx))
             .unwrap_or_default();
-        let rev = view.rev;
-        let plugin_id = active.plugin_id.clone();
-        let flow_id = active.snapshot.flow_id.clone();
+        let rev = action.rev;
+        let plugin_id = &active.plugin_id;
+        let flow_id = action.flow_id.clone();
         // 同一点击周期内就禁止重复提交，不等插件进程收到请求。
         if active.kind == FlowKind::Browse {
-            *busy_action = Some(action_id.clone());
+            *busy_action = Some(action.id.clone());
         }
         let kind = active.kind;
         let service = self.tasks.read(cx).service().clone();
         let handle = match kind {
             FlowKind::Login => {
-                service.submit_plugin_login(&plugin_id, &flow_id, &action_id, values)
+                service.submit_plugin_login(plugin_id, &flow_id, rev, &action.id, values)
             }
-            FlowKind::Browse => {
-                service.submit_plugin_browse(&flow_id, view.rev, &action_id, values)
-            }
+            FlowKind::Browse => service.submit_plugin_browse(&flow_id, rev, &action.id, values),
         };
         self._flow_submit_task = cx.spawn(async move |this, cx| {
             let result = handle.await;

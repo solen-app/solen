@@ -531,10 +531,10 @@ impl Shared {
     fn prepare_flow_submission(
         &self,
         state: &watch::Sender<PluginFlowSnapshot>,
-        expected_rev: Option<u32>,
+        expected_rev: u32,
         action: &str,
         mut values: BTreeMap<String, serde_json::Value>,
-    ) -> Result<(u32, BTreeMap<String, serde_json::Value>), Error> {
+    ) -> Result<BTreeMap<String, serde_json::Value>, Error> {
         let mut prepared = Err(Error::InvalidInput("插件页面尚未就绪".to_owned()));
         if state.send_if_modified(|snap| {
             let PluginFlowPhase::Showing {
@@ -546,7 +546,7 @@ impl Shared {
             else {
                 return false;
             };
-            if expected_rev.is_some_and(|rev| view.rev != rev) {
+            if view.rev != expected_rev {
                 prepared = Err(Error::InvalidInput("插件页面已更新，请重新选择".to_owned()));
                 return false;
             }
@@ -558,7 +558,7 @@ impl Shared {
                 Ok(values) => {
                     *busy_action = Some(action.to_owned());
                     *inline_error = None;
-                    Ok((view.rev, values))
+                    Ok(values)
                 }
                 Err(err) => {
                     let hint = format_submit_validation_error(&err);
@@ -579,6 +579,7 @@ impl Shared {
         self: &Arc<Self>,
         plugin_id: &str,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         mut values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
@@ -593,8 +594,8 @@ impl Shared {
                 wipe_submission_values(&mut values);
                 return Err(Error::InvalidInput("登录会话已结束，请重新打开".to_owned()));
             };
-            let (rev, mut prepared_to_send) =
-                shared.prepare_flow_submission(&flow.state_tx, None, &action, values)?;
+            let mut prepared_to_send =
+                shared.prepare_flow_submission(&flow.state_tx, rev, &action, values)?;
             let mut session_guard = flow.session.lock().await;
             if flow.closed.load(Ordering::Acquire) {
                 wipe_submission_values(&mut prepared_to_send);
@@ -1809,8 +1810,8 @@ impl Shared {
                     shared.plugins.unavailable_reason(&flow.plugin_id),
                 ));
             };
-            let (_, mut prepared_to_send) =
-                shared.prepare_flow_submission(&flow.state_tx, Some(rev), &action, values)?;
+            let mut prepared_to_send =
+                shared.prepare_flow_submission(&flow.state_tx, rev, &action, values)?;
             let mut session_guard = flow.session.lock().await;
             if flow.cancel.is_cancelled() {
                 wipe_submission_values(&mut prepared_to_send);
@@ -1936,16 +1937,17 @@ impl Handle {
         self.shared.open_plugin_login(plugin_id, from_plugin_detail)
     }
 
-    /// 提交插件 `login` 当前视图的一个动作（验证码与密码在构造请求后立即擦除）。
+    /// 只提交用户所见 `rev` 上的登录动作。验证码与密码在构造请求后立即擦除。
     pub fn submit_plugin_login(
         &self,
         plugin_id: &str,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
         self.shared
-            .submit_plugin_login(plugin_id, flow_id, action_id, values)
+            .submit_plugin_login(plugin_id, flow_id, rev, action_id, values)
     }
 
     /// 幂等取消插件 `login` 会话。

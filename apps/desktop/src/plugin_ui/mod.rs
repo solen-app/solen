@@ -30,6 +30,27 @@ pub enum FlowKind {
     Browse,
 }
 
+/// 同一动作编号在不同页面可能有不同含义，点击和回车只作用于绑定控件时的页面。
+pub struct FlowAction {
+    pub flow_id: String,
+    pub rev: u32,
+    pub id: String,
+}
+
+impl FlowAction {
+    pub fn new(flow_id: &str, rev: u32, id: &str) -> Self {
+        Self {
+            flow_id: flow_id.to_owned(),
+            rev,
+            id: id.to_owned(),
+        }
+    }
+
+    pub fn matches(&self, flow_id: &str, rev: u32) -> bool {
+        self.flow_id == flow_id && self.rev == rev
+    }
+}
+
 type Avatar = Result<std::sync::Arc<gpui_kit::RenderImage>, solen_app::plugin::ui::AvatarError>;
 
 /// 单个活跃视图版本（`(flow_id, rev)`）在桌面端的本地输入状态。
@@ -63,7 +84,7 @@ impl FlowViewInputs {
         snapshot: Option<&PluginFlowSnapshot>,
         window: &mut Window,
         cx: &mut Context<V>,
-        on_enter: impl Fn(&mut V, String, &mut Window, &mut Context<V>) + Clone + 'static,
+        on_enter: impl Fn(&mut V, &FlowAction, &mut Window, &mut Context<V>) + Clone + 'static,
     ) {
         let Some(snap) = snapshot else {
             if let Some(mut prev) = slot.take() {
@@ -230,14 +251,14 @@ impl FlowViewInputs {
             let Some(action) = enter_action(&view.actions, key) else {
                 continue;
             };
-            let action = action.to_owned();
+            let action = FlowAction::new(&snap.flow_id, view.rev, action);
             let on_enter = on_enter.clone();
             input_subs.push(cx.subscribe_in(
                 input,
                 window,
                 move |this: &mut V, _, ev: &InputEvent, window, cx| {
                     if matches!(ev, InputEvent::PressEnter { .. }) {
-                        on_enter(this, action.clone(), window, cx);
+                        on_enter(this, &action, window, cx);
                     }
                 },
             ));
@@ -479,7 +500,7 @@ pub fn flow_status_pill(snap: &PluginFlowSnapshot, kind: FlowKind, now: Instant)
 }
 
 pub type SelectValueFn<V> = std::rc::Rc<dyn Fn(&mut V, String, serde_json::Value, &mut Context<V>)>;
-pub type SubmitActionFn<V> = std::rc::Rc<dyn Fn(&mut V, String, &mut Window, &mut Context<V>)>;
+pub type SubmitActionFn<V> = std::rc::Rc<dyn Fn(&mut V, &FlowAction, &mut Window, &mut Context<V>)>;
 pub type FlowControlFn<V> = std::rc::Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
 
 /// 渲染插件交互流的回调集合，支持在 `PluginsView` 与 `Shell` 两种实体上下文中零拷贝复用。
@@ -1054,8 +1075,14 @@ pub fn render_flow_body_and_actions<V: 'static>(
                 .children(block_els);
 
             let cancel_cb = on_cancel_rc.clone();
-            let action_buttons: Vec<AnyElement> =
-                render_view_actions(view, inputs, busy_action.as_deref(), on_submit_rc, cx);
+            let action_buttons: Vec<AnyElement> = render_view_actions(
+                &snap.flow_id,
+                view,
+                inputs,
+                busy_action.as_deref(),
+                on_submit_rc,
+                cx,
+            );
 
             let actions = div()
                 .flex()
@@ -1090,6 +1117,7 @@ pub fn render_flow_body_and_actions<V: 'static>(
 }
 
 fn render_view_actions<V: 'static>(
+    flow_id: &str,
     view: &UiView,
     inputs: Option<&FlowViewInputs>,
     busy_action: Option<&str>,
@@ -1151,10 +1179,10 @@ fn render_view_actions<V: 'static>(
             } else {
                 Kind::Secondary
             };
-            let act_id = act.id.clone();
+            let action = FlowAction::new(flow_id, view.rev, &act.id);
             let submit_cb = on_submit.clone();
             Button::new(
-                SharedString::from(format!("flow-act-{}", act.id)),
+                SharedString::from(format!("flow-act-{flow_id}-{}-{}", view.rev, act.id)),
                 label,
                 kind,
             )
@@ -1162,7 +1190,7 @@ fn render_view_actions<V: 'static>(
             .when_some(count, |button, n| button.detail(format!("({n})")))
             .disabled(busy_action.is_some() || empty)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                submit_cb(this, act_id.clone(), window, cx);
+                submit_cb(this, &action, window, cx);
             }))
             .into_any_element()
         })

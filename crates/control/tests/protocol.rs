@@ -1683,7 +1683,7 @@ if __name__ == "__main__":
             );
             tokio::time::timeout(
                 Duration::from_secs(10),
-                service.submit_plugin_login("ctrl-v2", &flow_id, "go", values),
+                service.submit_plugin_login("ctrl-v2", &flow_id, 1, "go", values),
             )
             .await
             .expect("等待 submit_plugin_login 超时")

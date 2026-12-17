@@ -149,9 +149,7 @@ impl Shell {
             Some(&initial),
             window,
             cx,
-            |this: &mut Self, act_id, window, cx| {
-                this.submit_stage_login(act_id, window, cx);
-            },
+            Self::submit_stage_login,
         );
         let watch_flow_id = flow_id.clone();
         let watcher = cx.spawn_in(window, async move |this, cx| {
@@ -258,9 +256,7 @@ impl Shell {
                         Some(&snap_clone),
                         window,
                         cx,
-                        |this: &mut Self, act_id, window, cx| {
-                            this.submit_stage_login(act_id, window, cx);
-                        },
+                        Self::submit_stage_login,
                     );
                     if let Some(st_after) = self.stage_login.as_mut() {
                         st_after.inputs = slot;
@@ -288,7 +284,7 @@ impl Shell {
 
     pub(super) fn submit_stage_login(
         &mut self,
-        action_id: String,
+        action: &plugin_ui::FlowAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -301,21 +297,21 @@ impl Shell {
         else {
             return;
         };
-        if busy_action.is_some() {
+        if busy_action.is_some() || !action.matches(&st.snapshot.flow_id, view.rev) {
             return;
         }
         let values = st
             .inputs
             .as_mut()
-            .map(|inp| inp.collect_for_action(view, &action_id, window, cx))
+            .map(|inp| inp.collect_for_action(view, &action.id, window, cx))
             .unwrap_or_default();
-        let plugin_id = st.plugin_id.clone();
-        let flow_id = st.flow_id.clone();
-        let handle = self
-            .tasks
-            .read(cx)
-            .service()
-            .submit_plugin_login(&plugin_id, &flow_id, &action_id, values);
+        let handle = self.tasks.read(cx).service().submit_plugin_login(
+            &st.plugin_id,
+            &action.flow_id,
+            action.rev,
+            &action.id,
+            values,
+        );
         st._submit_task = cx.spawn(async move |this, cx| {
             let _ = handle.await;
             let _ = this.update(cx, |_, cx| cx.notify());
@@ -487,9 +483,7 @@ impl Shell {
                 on_select_value: std::rc::Rc::new(|this: &mut Self, key, val, cx| {
                     this.select_stage_login_value(key, val, cx);
                 }),
-                on_submit_action: std::rc::Rc::new(|this: &mut Self, act_id, window, cx| {
-                    this.submit_stage_login(act_id, window, cx);
-                }),
+                on_submit_action: std::rc::Rc::new(Self::submit_stage_login),
                 on_cancel: std::rc::Rc::new(|this: &mut Self, window, cx| {
                     this.cancel_stage_login(window, cx);
                 }),
