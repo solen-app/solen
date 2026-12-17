@@ -1180,6 +1180,115 @@ reply(receive(), {})
     runner.stop_workers().await;
 }
 
+#[tokio::test]
+async fn sdk_browse_poll_completes_first_column_without_advancing_revision() {
+    use serde_json::json;
+    for session in [
+        json!({"mode":"stateless"}),
+        json!({"mode":"multiplex","scope":"plugin"}),
+    ] {
+        let dir = test_dir("navigation-poll");
+        let pkg = dir.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            json!({
+                "protocol":2,"min_solen_version":"0.7.0","id":"navigation","version":"1.0.0",
+                "name":"浏览测试","entry":"main.py","ops":["browse"],"session":session,
+                "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("main.py"),
+            r#"from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+first = {"id": "a", "title": "相册"}
+items = [{"id": "b", "title": "相册", "detail": "2"}, dict(first, detail="1")]
+nav = {"type": "navigation", "key": "album", "label": "目录", "action": "open"}
+files = {"type": "multi_list", "key": "files", "label": "照片", "value": ["x"],
+         "items": [{"id": "x", "title": "春游"}]}
+waiting = True
+
+@plugin.on("browse")
+def browse(ctx, req):
+    global waiting
+    if req["event"] == "open":
+        return {"view": {"rev": 1, "title": "媒体", "actions": [],
+                         "blocks": [dict(nav, items=[first], value="a", pending=True), files]}}
+    if req["event"] == "cancel":
+        return {"cancelled": True}
+    assert req["rev"] == 1
+    if req["event"] == "poll":
+        assert set(req) == {"id", "op", "event", "flow", "rev"}
+        if req["flow"] == "invalid":
+            return {"entries": [{"url": "https://example.test/x"}]}
+        if waiting:
+            waiting = False
+            return {"pending": True}
+        return {"items": items}
+    assert req["event"] == "submit" and req["action"] == "open" and req["values"] == {"album": "b"}
+    return {"view": {"rev": 2, "title": "相册", "actions": [],
+                     "blocks": [dict(nav, items=items, value="b")]}}
+
+plugin.run()
+"#,
+        )
+        .unwrap();
+        let runner = make_arc_runner(
+            &pkg,
+            &dir,
+            Arc::new(SlotGateRegistry::new()),
+            Duration::from_secs(10),
+        );
+        let cancel = CancellationToken::new();
+        let (mut flow, BrowseStep::View(initial)) = runner
+            .open_browse("media", "library", None, None, &cancel)
+            .await
+            .unwrap()
+        else {
+            panic!("应打开目录")
+        };
+        assert!(initial.navigation_pending());
+        assert!(flow.poll_navigation(&cancel).await.unwrap().is_none());
+        assert_eq!(flow.current_view(), Some(&initial));
+        let updated = flow.poll_navigation(&cancel).await.unwrap().unwrap();
+        assert!(!updated.navigation_pending());
+        assert_eq!(updated.rev, initial.rev);
+        assert_eq!(updated.blocks[1..], initial.blocks[1..]);
+        assert_eq!(flow.current_view(), Some(&updated));
+        let solen_plugin::UiBlock::Navigation { items, value, .. } = &updated.blocks[0] else {
+            panic!("应保留首栏")
+        };
+        assert_eq!(value.as_deref(), Some("a"));
+        assert_eq!(items[0].id, "b");
+        assert_eq!(items[1].detail.as_deref(), Some("1"));
+        assert!(matches!(
+            flow.poll_navigation(&cancel).await,
+            Err(PluginError::Other(_))
+        ));
+        let values = BTreeMap::from([("album".to_owned(), json!("b"))]);
+        flow.submit_browse("open", &values, &cancel).await.unwrap();
+        assert_eq!(flow.current_rev(), 2);
+        flow.cancel().await.unwrap();
+
+        let (mut invalid, _) = runner
+            .open_browse("invalid", "library", None, None, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            invalid.poll_navigation(&cancel).await,
+            Err(PluginError::Crashed(_))
+        ));
+        assert!(invalid.is_finished());
+        assert!(invalid.current_view().is_none());
+        runner.stop_workers().await;
+    }
+}
+
 #[test]
 fn stateless_protocol_v2_exclusive_flows_and_graceful_shutdown() {
     let dir = test_dir("stateless-v2");

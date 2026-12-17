@@ -2501,6 +2501,47 @@ impl FlowSession {
         }
     }
 
+    /// 在当前 `rev` 补齐首栏。None 表示插件尚未同步完成，Some 返回保留其余内容的完整视图。
+    pub async fn poll_navigation(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<UiView>, PluginError> {
+        if self.op != Op::Browse || self.finished {
+            return Err(PluginError::Other("browse 会话已结束".to_owned()));
+        }
+        if !self
+            .current_view
+            .as_ref()
+            .is_some_and(UiView::navigation_pending)
+        {
+            return Err(PluginError::Other(
+                "当前浏览视图没有待同步的导航栏".to_owned(),
+            ));
+        }
+        let req = serde_json::json!({
+            "op": "browse",
+            "flow": self.flow,
+            "rev": self.current_rev,
+            "event": "poll",
+        });
+        let (raw_len, ok) = self.call_step(req, FLOW_POLL_TIMEOUT, cancel).await?;
+        let current = self
+            .current_view
+            .as_ref()
+            .expect("轮询请求成功时当前浏览视图仍然有效");
+        match current.navigation_update(raw_len, ok) {
+            Ok(None) => Ok(None),
+            Ok(Some(view)) => {
+                self.current_view = Some(view.clone());
+                Ok(Some(view))
+            }
+            Err(violation) => {
+                self.terminate_on_error().await;
+                Err(PluginError::Crashed(violation))
+            }
+        }
+    }
+
     fn parse_browse_reply(
         &self,
         raw_len: usize,

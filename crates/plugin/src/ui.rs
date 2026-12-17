@@ -299,14 +299,17 @@ pub struct UiListItem {
     /// 内嵌 JPEG 的标准 Base64 文本，不接受路径、URL 或显式 null。
     #[serde(
         default,
-        deserialize_with = "string_if_present",
+        deserialize_with = "value_if_present",
         skip_serializing_if = "Option::is_none"
     )]
     pub avatar_jpeg: Option<String>,
 }
 
-fn string_if_present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(de).map(Some)
+// 缺省由 serde 的 default 处理，显式传入 null 不符合字段类型。
+fn value_if_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
 }
 
 /// 协议错误拒绝整个视图。尺寸受限的 JPEG 内容损坏仅影响该条目的头像。
@@ -385,10 +388,17 @@ pub enum UiBlock {
         items: Vec<UiListItem>,
         #[serde(
             default,
-            deserialize_with = "string_if_present",
+            deserialize_with = "value_if_present",
             skip_serializing_if = "Option::is_none"
         )]
         value: Option<String>,
+        /// 仅限第一栏。缺省表示条目已齐全，后续栏禁止提供此字段。
+        #[serde(
+            default,
+            deserialize_with = "value_if_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pending: Option<bool>,
         action: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<UiAction>,
@@ -464,7 +474,6 @@ fn validate_items<'a>(
     items: &'a [UiListItem],
     key: &str,
     min: usize,
-    allow_avatar: bool,
 ) -> Result<BTreeSet<&'a str>, String> {
     if !(min..=MAX_CHOICE_ITEMS).contains(&items.len()) {
         return Err(format!(
@@ -488,16 +497,20 @@ fn validate_items<'a>(
         if !item_ids.insert(item.id.as_str()) {
             return Err(format!("列表 {key} 条目 id 重复：{}", item.id));
         }
-        if item.avatar_jpeg.is_some() {
-            if !allow_avatar {
-                return Err("avatar_jpeg 仅限界面协议第 2 版的 browse 视图使用".to_owned());
-            }
-            if let Err(AvatarError::Invalid(message)) = item.avatar_rgba() {
-                return Err(message);
-            }
-        }
     }
     Ok(item_ids)
+}
+
+fn validate_avatars(items: &[UiListItem], browse_v2: bool) -> Result<(), String> {
+    for item in items.iter().filter(|item| item.avatar_jpeg.is_some()) {
+        if !browse_v2 {
+            return Err("avatar_jpeg 仅限界面协议第 2 版的 browse 视图使用".to_owned());
+        }
+        if let Err(AvatarError::Invalid(message)) = item.avatar_rgba() {
+            return Err(message);
+        }
+    }
+    Ok(())
 }
 
 fn valid_selection<'a>(
@@ -508,7 +521,79 @@ fn valid_selection<'a>(
     values.all(|value| value.is_some_and(|item| items.contains(item) && unique.insert(item)))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NavigationPoll {
+    Pending(bool),
+    Items(Vec<UiListItem>),
+}
+
 impl UiView {
+    /// 首栏正在同步时，宿主可在同一版视图上请求补齐条目。
+    pub fn navigation_pending(&self) -> bool {
+        matches!(
+            self.blocks.first(),
+            Some(UiBlock::Navigation {
+                pending: Some(true),
+                ..
+            })
+        )
+    }
+
+    /// 仅替换首栏条目。用户可在同步期间选择任何已展示的 ID，已显示的标题和头像必须保持不变。
+    pub(crate) fn navigation_update(
+        &self,
+        raw_len: usize,
+        ok: serde_json::Value,
+    ) -> Result<Option<Self>, String> {
+        check_view_size(raw_len, "browse.poll 响应")?;
+        let next = match serde_json::from_value(ok)
+            .map_err(|err| format!("browse.poll 的 ok 载荷结构不符合白名单：{err}"))?
+        {
+            NavigationPoll::Pending(true) => return Ok(None),
+            NavigationPoll::Pending(false) => {
+                return Err("browse.poll 的 pending 只能为 true".to_owned());
+            }
+            NavigationPoll::Items(items) => items,
+        };
+        let mut view = self.clone();
+        let Some(UiBlock::Navigation {
+            key,
+            items,
+            pending,
+            ..
+        }) = view.blocks.first_mut()
+        else {
+            unreachable!("仅首栏声明同步时才能轮询")
+        };
+        validate_items(&next, key, 0)?;
+        // 同一版视图复用已校验的头像，不允许同步时替换或新增图片。
+        let mut previous: BTreeMap<_, _> =
+            items.iter().map(|item| (item.id.as_str(), item)).collect();
+        for item in &next {
+            if let Some(old) = previous.remove(item.id.as_str()) {
+                if item.title != old.title
+                    || item.title_i18n != old.title_i18n
+                    || item.avatar_jpeg != old.avatar_jpeg
+                {
+                    return Err("同步首栏不能更改已有条目的标题或头像".to_owned());
+                }
+            } else if item.avatar_jpeg.is_some() {
+                return Err("同步首栏时新增条目不能带头像".to_owned());
+            }
+        }
+        if !previous.is_empty() {
+            return Err("同步首栏不能移除或替换已有条目".to_owned());
+        }
+        // 其余字段沿用已校验的视图。保留了所有原 ID，因此当前选择仍有效。
+        *items = next;
+        *pending = Some(false);
+        let merged =
+            serde_json::to_vec(&view).map_err(|err| format!("序列化导航视图失败：{err}"))?;
+        check_view_size(merged.len(), "补齐后的视图")?;
+        Ok(Some(view))
+    }
+
     /// 返回视图中的唯一 `qr` 块（若有）：`(payload, expires_in_secs, effective_poll_ms, caption, caption_i18n)`。
     pub fn qr_block(&self) -> Option<(&str, u32, u64, Option<&str>, &Translations)> {
         self.blocks.iter().find_map(|block| match block {
@@ -731,14 +816,19 @@ impl UiView {
                         return Err(format!("单个 view 输入项总数不能超过 {MAX_VIEW_INPUTS}"));
                     }
                     validate_single_line(label, "list.label", false, MAX_LABEL_LEN)?;
-                    let ids = validate_items(items, key, usize::from(!nav), browse_v2)?;
+                    let ids = validate_items(items, key, usize::from(!nav))?;
+                    validate_avatars(items, browse_v2)?;
                     let selection = match block {
                         UiBlock::Navigation {
                             value,
+                            pending,
                             action,
                             tools,
                             ..
                         } => {
+                            if idx != 0 && pending.is_some() {
+                                return Err("仅首个导航块可以声明 pending".to_owned());
+                            }
                             if idx != nav_keys.len() || idx >= MAX_NAVIGATION_BLOCKS {
                                 return Err(format!(
                                     "导航块须位于视图开头，最多允许 {MAX_NAVIGATION_BLOCKS} 个"
@@ -1094,6 +1184,15 @@ struct RawBrowseOk {
     entries: Option<Vec<Entry>>,
 }
 
+fn check_view_size(raw_bytes_len: usize, what: &str) -> Result<(), String> {
+    if raw_bytes_len > MAX_VIEW_JSON_BYTES {
+        return Err(format!(
+            "{what}超出 {MAX_VIEW_JSON_BYTES} 字节上限（实际 {raw_bytes_len} 字节）"
+        ));
+    }
+    Ok(())
+}
+
 /// 解析并校验 `login` 单步 `ok` 载荷（含 256 KiB 原始字节上限与 `rev == prev_rev + 1` 严格递增校验）。
 pub fn parse_login_step(
     raw_bytes_len: usize,
@@ -1101,11 +1200,7 @@ pub fn parse_login_step(
     prev_rev: u32,
     is_poll: bool,
 ) -> Result<LoginStep, String> {
-    if raw_bytes_len > MAX_VIEW_JSON_BYTES {
-        return Err(format!(
-            "login 响应超出 {MAX_VIEW_JSON_BYTES} 字节上限（实际 {raw_bytes_len} 字节）"
-        ));
-    }
+    check_view_size(raw_bytes_len, "login 响应")?;
     let parsed: RawLoginOk = serde_json::from_value(ok)
         .map_err(|err| format!("login 的 ok 载荷结构不符合白名单：{err}"))?;
     match (parsed.view, parsed.pending, parsed.account) {
@@ -1143,11 +1238,7 @@ pub fn parse_browse_step_for_ui(
     prev_rev: u32,
     ui_version: u32,
 ) -> Result<BrowseStep, String> {
-    if raw_bytes_len > MAX_VIEW_JSON_BYTES {
-        return Err(format!(
-            "browse 响应超出 {MAX_VIEW_JSON_BYTES} 字节上限（实际 {raw_bytes_len} 字节）"
-        ));
-    }
+    check_view_size(raw_bytes_len, "browse 响应")?;
     let parsed: RawBrowseOk = serde_json::from_value(ok)
         .map_err(|err| format!("browse 的 ok 载荷结构不符合白名单：{err}"))?;
     match (parsed.view, parsed.entries) {
@@ -1380,6 +1471,84 @@ mod tests {
             invalid["view"]["blocks"][0]["tools"] = json!([bad_tool]);
             assert!(check(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn first_navigation_poll_rejects_non_additive_changes_and_oversized_merges() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(8, 8))
+            .unwrap();
+        let item = json!({
+            "id": "a", "title": "目录", "title_i18n": {"en":"Folder"},
+            "avatar_jpeg": base64::engine::general_purpose::STANDARD.encode(jpeg)
+        });
+        let payload = json!({"view":{
+            "rev": 1, "title": "浏览", "actions": [],
+            "blocks": [
+                {"type":"navigation","key":"folders","label":"目录","items":[item],"action":"pick","pending":true},
+                {"type":"navigation","key":"files","label":"文件","items":[],"action":"open"}
+            ]
+        }});
+        let parse = |data: serde_json::Value| {
+            parse_browse_step_for_ui(data.to_string().len(), data, 0, UI_PROTOCOL_V2)
+        };
+        for (index, value) in [
+            (0, json!(null)),
+            (0, json!("yes")),
+            (1, json!(true)),
+            (1, json!(false)),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["view"]["blocks"][index]["pending"] = value;
+            assert!(parse(invalid).is_err());
+        }
+        let BrowseStep::View(view) = parse(payload.clone()).unwrap() else {
+            panic!("应保留目录视图")
+        };
+        assert!(view.navigation_pending());
+        let check = |data: serde_json::Value| view.navigation_update(data.to_string().len(), data);
+        assert!(check(json!({"items":[item]})).unwrap().is_some());
+        for invalid in [
+            json!({"pending":false}),
+            json!({"pending":true,"items":null}),
+            json!({"items":[item],"pending":true}),
+            json!({"items":[item],"rev":1}),
+            json!({"items":[]}),
+            json!({"items":[item,item]}),
+            json!({"view":payload["view"]}),
+        ] {
+            assert!(check(invalid.clone()).is_err(), "{invalid}");
+        }
+        for (field, value) in [
+            ("title", json!("另一个目录")),
+            ("title_i18n", json!({"en":"Other"})),
+            ("avatar_jpeg", json!("another-avatar")),
+            ("detail", json!("非法\n内容")),
+        ] {
+            let mut changed = item.clone();
+            changed[field] = value;
+            assert!(check(json!({"items":[changed]})).is_err(), "{field}");
+        }
+        let mut extra = item.clone();
+        extra["id"] = json!("b");
+        assert!(check(json!({"items":[item,extra]})).is_err());
+        assert!(
+            view.navigation_update(MAX_VIEW_JSON_BYTES + 1, json!({"pending":true}))
+                .is_err()
+        );
+
+        // 视图和补齐消息各自没有超限，合并后仍需检查总长度。
+        let long = "x".repeat(MAX_VIEW_JSON_BYTES / 2);
+        let mut large = payload;
+        large["view"]["title_i18n"] = json!({"en":long});
+        let BrowseStep::View(view) = parse(large).unwrap() else {
+            panic!("应保留目录视图")
+        };
+        let update = json!({"items":[item,{"id":"b","title":"目录","title_i18n":{"en":long}}]});
+        let len = update.to_string().len();
+        assert!(len < MAX_VIEW_JSON_BYTES);
+        assert!(view.navigation_update(len, update).is_err());
     }
 
     #[test]

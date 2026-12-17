@@ -28,7 +28,7 @@ use crate::runner::{
 pub const FLOW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// `login` / `browse` 提交动作（`event: "submit"`）的单次请求终态限时（60 秒）。
 pub const FLOW_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
-/// `login` 二维码轮询（`event: "poll"`）的单次请求终态限时（15 秒）。
+/// `login` 二维码或 `browse` 首栏轮询（`event: "poll"`）的单次请求终态限时（15 秒）。
 pub const FLOW_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 /// `login` / `browse` 会话释放（`event: "cancel"`）的确认限时（5 秒）。
 pub const FLOW_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);

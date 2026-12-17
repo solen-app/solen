@@ -400,7 +400,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - **`login` 与 `logout`**：
   - `login` 支持 `event: "open" | "submit" | "poll" | "cancel"`；`poll` 仅在含未过期 `qr` 块时由宿主按 `max(poll_ms, 1000)` 串行发起（可回 `{"pending": true}` 保持 `rev` 不变），全部验证完成并落盘会话后返回终态 `{"account": {"id": "...", "name": "...", "handle"?: "...", "detail"?: "...", "detail_i18n"?: {...}}}`（严禁携带令牌或密钥）。
   - `logout`：`{"id": M, "op": "logout", "account_id": "<id>", "proxy": "<url>"}`（5 秒尽最大努力吊销服务端会话，随后宿主关停进程并整目录清除本地会话与缓存）。
-- **`browse`**：支持 `event: "open" | "submit" | "cancel"`（`open` 携带 `entry` 与当前默认 `account_id`），终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`；宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
+- **`browse`** 支持 `event: "open" | "submit" | "cancel"`。`open` 携带 `entry` 与当前默认 `account_id`。仅当界面第 2 版的首栏正在同步时，宿主还可发送 `event: "poll"`。终态返回非空 `{"entries": [{"url": "https://...", "id"?: "...", "title"?: "...", "duration"?: ..., "size"?: ...}]}`。宿主对每条 URL 重新执行 `ClaimIndex` 归属核对，仅同插件认领的地址继承本次 `account_id`。
 - **控制面与清理**：
   - `{"id": M, "op": "cancel", "target_id": N}`：置位在途请求 `N` 的取消信号并在 5 秒内回 `{"cancelled": true}`，`N` 结束底层传输后返回 `error.kind = "cancelled"`。
   - `{"id": M, "op": "control", "proxy"?: "...", "speed_limit"?: ..., "downloads"?: {"<req_id>": ...}}`：动态更新代理与进程级/单下载级限速配额。
@@ -453,6 +453,19 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - `navigation.action`、`tools[].id` 与 `actions[].id` 在同一视图中不能重复。底部按钮的 `send` 不能包含导航键。各列表和表单字段的 `key` 全局唯一，合计最多 32 个。动作 ID 和输入键均须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`。
 - `multi_list` 与 `list` 的 `items` 必须非空。多选初值 `value` 为条目 ID 数组，`[]` 表示尚未选择。勾选只改变本地选择。按钮的 `send` 包含该键时才提交，提交数组不能为空。初值与提交值都只能包含本列表中的 ID，且不得重复。
 - 各列表最多 100 项。条目 `id` 为列表内唯一的 1–128 字节字符串，`title` 与可选 `detail` 均为非空单行文本，每项最多 256 字节。可选 `avatar_jpeg` 仅接受标准 Base64 编码的 JPEG，解码后文件不超过 64 KiB，宽高各不超过 256 像素。无头像时省略该字段。编码、文件头或尺寸不合规会拒绝视图。JPEG 内容损坏时仅在对应条目标明头像错误，仍可选择该项。宿主不读取路径或远程图片，响应按整行计算，包含编码后的头像与换行符，总计不超过 256 KiB。
+
+#### 补齐首栏
+
+首个 `navigation` 块可声明 `"pending":true` 表示部分条目仍在同步。省略与 `false` 都表示同步完成。其余块禁止声明该字段。首栏同步期间，已有条目仍可点击。
+
+宿主在当前 `flow` 和 `rev` 下串行发送轮询请求，例如 `{"id":7,"op":"browse","event":"poll","flow":"b1","rev":1}`。插件只读取本地同步快照，不发起网络请求或等待同步结束。每次请求限时 15 秒，成功响应的 `ok` 只能是以下两种对象之一。
+
+| `ok` | 宿主处理 |
+|---|---|
+| `{"pending":true}` | 保留视图，继续等待 |
+| `{"items":[{"id":"all","title":"全部"},{"id":"starred","title":"收藏"}]}` | 用完整列表替换首栏条目并结束轮询，`rev`、当前选择及其他输入保持不变 |
+
+`items` 可以添加条目、重新排序，并更新 `detail` 和 `detail_i18n` 以区分同名条目。已有条目的 `id`、`title`、`title_i18n` 和 `avatar_jpeg` 必须原样保留，新增条目不可携带头像。响应行和补齐后的完整视图（紧凑 JSON）分别受 256 KiB 上限约束。需要修改其他内容时，由用户触发的 `submit` 返回下一版完整视图。
 
 ---
 
