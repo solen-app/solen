@@ -1724,6 +1724,18 @@ impl PluginsView {
             false,
             None,
             FlowCallbacks {
+                media: Some(plugin_ui::MediaCallbacks {
+                    current: |this: &mut Self| {
+                        let active = this.active_flow.as_mut()?;
+                        Some((&active.snapshot, active.inputs.as_mut()?))
+                    },
+                    more: |this, flow_id, rev, key, progress, cx| {
+                        this.tasks
+                            .read(cx)
+                            .service()
+                            .extend_plugin_media(flow_id, rev, key, progress);
+                    },
+                }),
                 toward: Toward::Right,
                 on_select_value: std::rc::Rc::new(|this: &mut Self, key, val, cx| {
                     this.select_flow_value(key, val, cx);
@@ -1752,81 +1764,92 @@ impl PluginsView {
             .child(top_bar)
             .child(source_bar)
             .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()));
-        if let Some(view) = active.browser() {
-            let page = if let PluginFlowPhase::Showing {
-                group_error,
-                navigation_error,
-                busy_action,
-                ..
-            } = &snap.phase
-                && (group_error.is_some() || navigation_error.is_some())
+        let page = if let PluginFlowPhase::Showing {
+            view,
+            group_error,
+            navigation_error,
+            media_error,
+            avatar_error,
+            busy_action,
+            ..
+        } = &snap.phase
+            && [group_error, navigation_error, media_error, avatar_error]
+                .iter()
+                .any(|e| e.is_some())
+        {
+            let mut errors = Vec::new();
+            for error in [group_error, navigation_error, media_error]
+                .into_iter()
+                .flatten()
             {
-                let error = group_error
-                    .iter()
-                    .chain(navigation_error)
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let flow_id = snap.flow_id.clone();
-                let rev = view.rev;
-                page.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .px(px(pad_x))
-                        .py(px(6.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .max_h(px(72.))
-                                .child(widgets::error_text(tr_format!(
-                                    "列表未完整加载。{error}",
-                                    "清單未完整載入。{error}",
-                                    "Could not load the full list. {error}"
-                                )))
-                                .overflow_y_scrollbar()
-                                .id("flow-navigation-error"),
+                errors.push(tr_format!(
+                    "列表未完整加载。{error}",
+                    "清單未完整載入。{error}",
+                    "Could not load the full list. {error}"
+                ));
+            }
+            if let Some(error) = avatar_error {
+                errors.push(tr_format!(
+                    "头像加载失败。{error}",
+                    "頭像載入失敗。{error}",
+                    "Could not load avatars. {error}"
+                ));
+            }
+            let flow_id = snap.flow_id.clone();
+            let rev = view.rev;
+            page.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(pad_x))
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .max_h(px(72.))
+                            .child(widgets::error_text(errors.join(" ")))
+                            .overflow_y_scrollbar()
+                            .id("flow-navigation-error"),
+                    )
+                    .child(
+                        Button::new(
+                            "flow-retry-navigation",
+                            tr!("重试", "重試", "Retry"),
+                            Kind::Secondary,
                         )
-                        .child(
-                            Button::new(
-                                "flow-retry-navigation",
-                                tr!("重试", "重試", "Retry"),
-                                Kind::Secondary,
-                            )
-                            .size(Size::Small)
-                            .disabled(busy_action.is_some())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let Some(active) = this.active_flow.as_mut() else {
-                                        return;
-                                    };
-                                    if active.snapshot.flow_id == flow_id
-                                        && let PluginFlowPhase::Showing {
-                                            view,
-                                            busy_action: None,
-                                            inline_error,
-                                            ..
-                                        } = &mut active.snapshot.phase
-                                        && view.rev == rev
-                                        && let Err(err) = this
-                                            .tasks
-                                            .read(cx)
-                                            .service()
-                                            .retry_plugin_navigation(&flow_id, rev)
-                                    {
-                                        *inline_error = Some(crate::i18n::error(&err));
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        ),
-                )
-            } else {
-                page
-            };
+                        .size(Size::Small)
+                        .disabled(busy_action.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(active) = this.active_flow.as_mut() else {
+                                return;
+                            };
+                            if active.snapshot.flow_id == flow_id
+                                && let PluginFlowPhase::Showing {
+                                    view,
+                                    busy_action: None,
+                                    inline_error,
+                                    ..
+                                } = &mut active.snapshot.phase
+                                && view.rev == rev
+                                && let Err(err) = this
+                                    .tasks
+                                    .read(cx)
+                                    .service()
+                                    .retry_plugin_navigation(&flow_id, rev)
+                            {
+                                *inline_error = Some(crate::i18n::error(&err));
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            )
+        } else {
+            page
+        };
+        if let Some(view) = active.browser() {
             let page = if let PluginFlowPhase::Showing {
                 inline_error: Some(err),
                 ..
@@ -1846,21 +1869,24 @@ impl PluginsView {
             };
             return page.child(active.render_browser(view, single, body, actions_row, cx));
         }
+        let panel = div()
+            .flex_1()
+            .min_h_0()
+            .px(px(pad_x))
+            .py(px(22.))
+            .child(body);
+        let continuous = matches!(&snap.phase, PluginFlowPhase::Showing { view, .. }
+            if super::navigation::continuous(view));
+        let page = if continuous {
+            page.child(panel.flex().flex_col())
+        } else {
+            page.child(panel.overflow_y_scrollbar().id(SharedString::from(format!(
+                "detail-flow-scroll-{}-{}",
+                snap.flow_id,
+                active.inputs.as_ref().map_or(0, |inputs| inputs.rev)
+            ))))
+        };
         page.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .px(px(pad_x))
-                .py(px(22.))
-                .child(body)
-                .overflow_y_scrollbar()
-                .id(SharedString::from(format!(
-                    "detail-flow-scroll-{}-{}",
-                    snap.flow_id,
-                    active.inputs.as_ref().map_or(0, |inputs| inputs.rev)
-                ))),
-        )
-        .child(
             div()
                 .flex_none()
                 .bg(theme::alpha(theme::bg(), 0.94))

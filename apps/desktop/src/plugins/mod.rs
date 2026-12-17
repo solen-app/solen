@@ -1809,6 +1809,10 @@ impl Render for PluginsView {
             .and_then(ActiveDetailFlow::browser)
             .is_some();
         let content = if browser {
+            self.active_flow
+                .as_mut()
+                .expect("导航视图已打开")
+                .begin_avatars(cx);
             self.render_detail(single, cx)
         } else if single {
             if self.single_viewing && self.selected.is_some() {

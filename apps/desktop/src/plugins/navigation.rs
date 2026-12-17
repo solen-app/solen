@@ -18,6 +18,14 @@ use solen_app::PluginFlowPhase;
 use solen_app::plugin::{UiBlock, UiView};
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{Duration, Instant};
+
+pub(super) fn continuous(view: &UiView) -> bool {
+    matches!(
+        view.blocks.last(),
+        Some(UiBlock::MultiList { more: Some(_), .. })
+    )
+}
 
 const ROW_HEIGHT: f32 = 60.;
 
@@ -65,6 +73,79 @@ pub(super) struct Navigation {
     group: Option<ListPath>,
     folders: UniformListScrollHandle,
     pub show_content: bool,
+    avatars: AvatarRequests,
+}
+
+// 布局时虚拟列表还会先测量一行。每栏仅保留最终绘制范围，帧结束后再请求。
+#[derive(Default)]
+struct AvatarRequests {
+    visible: std::collections::BTreeMap<usize, Vec<String>>,
+    retry: HashMap<(usize, String), (Instant, Duration)>,
+    wake: Option<gpui_kit::Task<()>>,
+}
+
+impl AvatarRequests {
+    fn next(
+        &mut self,
+        view: &UiView,
+        flow_id: &str,
+        service: &solen_app::Service,
+    ) -> Option<Duration> {
+        // 窄窗口隐藏会话栏、或选中项滚出屏幕时，标题仍显示当前头像。
+        if let Some(UiBlock::Navigation {
+            value: Some(id),
+            items,
+            ..
+        }) = view.blocks.get(1)
+            && items
+                .iter()
+                .any(|item| item.id == *id && item.avatar_pending == Some(true))
+        {
+            let ids = self.visible.entry(1).or_default();
+            ids.retain(|item| item != id);
+            ids.insert(0, id.clone());
+        }
+        let now = Instant::now();
+        self.retry
+            .retain(|(col, id), _| self.visible.get(col).is_some_and(|ids| ids.contains(id)));
+        let mut due = Vec::new();
+        for (&col, ids) in &self.visible {
+            for id in ids {
+                let pair = (col, id.clone());
+                let at = self.retry.get(&pair).map(|(at, _)| *at);
+                due.push((at, pair));
+            }
+        }
+        due.sort_by_key(|(at, _)| *at);
+        let (at, (col, _)) = due.first()?;
+        if let Some(deadline) = at
+            && *deadline > now
+        {
+            return Some((*deadline - now).min(Duration::from_millis(250)));
+        }
+        let UiBlock::Navigation { key, .. } = &view.blocks[*col] else {
+            unreachable!("可见头像只来自导航栏")
+        };
+        let ids = due
+            .iter()
+            .filter(|(at, (idx, _))| idx == col && at.is_none_or(|t| t <= now))
+            .take(2)
+            .map(|(_, (_, id))| id.clone())
+            .collect::<Vec<_>>();
+        if service.load_plugin_avatars(flow_id, view.rev, key, &ids) {
+            for id in ids {
+                let pair = (*col, id);
+                let delay = self
+                    .retry
+                    .get(&pair)
+                    .map_or(Duration::from_millis(200), |(_, delay)| {
+                        (*delay * 2).min(Duration::from_secs(2))
+                    });
+                self.retry.insert(pair, (now + delay, delay));
+            }
+        }
+        None
+    }
 }
 
 struct GroupList {
@@ -148,6 +229,7 @@ impl Navigation {
         if let PluginFlowPhase::Showing { view: next, .. } = after
             && next.rev != view.rev
         {
+            self.avatars = AvatarRequests::default();
             for (index, block) in view.blocks.iter().enumerate() {
                 let UiBlock::Navigation {
                     action: target,
@@ -182,6 +264,50 @@ fn matches_query(item: &solen_app::plugin::UiListItem, query: &str) -> bool {
 }
 
 impl ActiveDetailFlow {
+    pub(super) fn begin_avatars(&mut self, cx: &mut Context<PluginsView>) {
+        let avatars = &mut self.navigation.avatars;
+        avatars.visible.clear();
+        if avatars.wake.is_some()
+            || !matches!(&self.snapshot.phase, PluginFlowPhase::Showing {
+            view, busy_action: None, avatar_error: None, avatar_loading: false, ..
+        } if matches!(view.blocks.get(1), Some(UiBlock::Navigation { .. })))
+        {
+            return;
+        }
+        avatars.wake = Some(cx.spawn(async move |this, cx| {
+            let delay = this.update(cx, |this, cx| {
+                let active = this.active_flow.as_mut()?;
+                let PluginFlowPhase::Showing {
+                    view,
+                    busy_action: None,
+                    avatar_loading: false,
+                    avatar_error: None,
+                    ..
+                } = &active.snapshot.phase
+                else {
+                    return None;
+                };
+                active.navigation.avatars.next(
+                    view,
+                    &active.snapshot.flow_id,
+                    this.tasks.read(cx).service(),
+                )
+            });
+            let retry = matches!(delay, Ok(Some(_)));
+            if let Ok(Some(delay)) = delay {
+                cx.background_executor().timer(delay).await;
+            }
+            let _closed = this.update(cx, |this, cx| {
+                if let Some(active) = &mut this.active_flow {
+                    active.navigation.avatars.wake = None;
+                    if retry {
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
     pub(super) fn has_secondary_navigation(&self) -> bool {
         self.navigation.group.is_some()
     }
@@ -543,6 +669,19 @@ impl ActiveDetailFlow {
                         .active_flow
                         .as_mut()
                         .expect("渲染导航时会话处于打开状态");
+                    if index > 0
+                        && let PluginFlowPhase::Showing { view, .. } = &active.snapshot.phase
+                        && let UiBlock::Navigation { items, .. } = &view.blocks[index]
+                    {
+                        let visible = active.navigation.avatars.visible.entry(index).or_default();
+                        visible.clear();
+                        for n in range.clone() {
+                            let item = &items[filtered.as_ref().map_or(n, |indices| indices[n])];
+                            if item.avatar_pending == Some(true) {
+                                visible.push(item.id.clone());
+                            }
+                        }
+                    }
                     range
                         .map(|n| {
                             let i = filtered.as_ref().map_or(n, |indices| indices[n]);
@@ -706,25 +845,30 @@ impl ActiveDetailFlow {
                 .py(px(14.))
                 .child(body)
                 .when(topics, |d| d.max_h(px(128.)))
-                .when(!topics, |d| d.flex_1())
-                .overflow_y_scrollbar()
-                .id(SharedString::from(format!(
+                .when(!topics, |d| d.flex_1());
+            content = if continuous(view) {
+                content.child(panel.flex().flex_col())
+            } else {
+                content.child(panel.overflow_y_scrollbar().id(SharedString::from(format!(
                     "flow-results-{}-{}",
                     self.snapshot.flow_id, view.rev
-                )));
-            content = content.child(panel);
+                ))))
+            };
         }
-        layout.child(content.when(!view.actions.is_empty(), |col| {
-            col.child(
-                div()
-                    .flex_none()
-                    .px(px(14.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(theme::rule())
-                    .child(actions),
-            )
-        }))
+        layout.child(content.when(
+            view.actions.iter().any(|a| !view.is_change_action(&a.id)),
+            |col| {
+                col.child(
+                    div()
+                        .flex_none()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .border_t_1()
+                        .border_color(theme::rule())
+                        .child(actions),
+                )
+            },
+        ))
     }
 }
 

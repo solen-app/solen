@@ -479,6 +479,7 @@ impl Shell {
             true,
             extra_footer,
             FlowCallbacks {
+                media: None,
                 toward: Toward::Left,
                 on_select_value: std::rc::Rc::new(|this: &mut Self, key, val, cx| {
                     this.select_stage_login_value(key, val, cx);
