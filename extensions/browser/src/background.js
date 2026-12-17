@@ -81,14 +81,21 @@ const handledDownloads = new Set();
 // Firefox 的下载创建、文件名确定与响应头通知没有固定顺序。仅保留仍在下载、尚未交接的条目。
 const pendingDownloads = new Map();
 
-function matchPendingDownloads() {
-  for (const [id, item] of pendingDownloads) {
-    if (!item.filename) continue;
-    const request = requests.match(item);
-    if (!request) continue;
-    pendingDownloads.delete(id);
-    void evaluateAndTakeoverDownload(item, request);
+function matchDownload(item, requestId) {
+  const request = requests.candidate(item);
+  if (!request || request.altBypass || (requestId !== undefined && request.requestId !== requestId)) {
+    pendingDownloads.delete(item.id);
+    return;
   }
+  if (request.responded && item.filename) {
+    pendingDownloads.delete(item.id);
+    void evaluateAndTakeoverDownload(item);
+    return;
+  }
+  if (requestId === undefined) {
+    setTimeout(() => pendingDownloads.delete(item.id), METHOD_CACHE_TTL_MS);
+  }
+  pendingDownloads.set(item.id, { item, requestId: request.requestId });
 }
 
 function i18nMsg(key, fallback) {
@@ -674,7 +681,8 @@ function markDownloadHandled(id) {
   setTimeout(() => handledDownloads.delete(id), 60_000);
 }
 
-async function evaluateAndTakeoverDownload(item, request = requests.match(item)) {
+async function evaluateAndTakeoverDownload(item) {
+  const request = requests.match(item);
   if (!request || request.altBypass || item.state !== "in_progress" || item.paused || handledDownloads.has(item.id)) {
     return;
   }
@@ -809,22 +817,17 @@ if (api.downloads?.onDeterminingFilename) {
   if (api.downloads?.onCreated) {
     api.downloads.onCreated.addListener((item) => {
       if (item.state !== "in_progress" || item.paused) return;
-      pendingDownloads.set(item.id, item);
-      matchPendingDownloads();
-      if (pendingDownloads.has(item.id)) {
-        setTimeout(() => pendingDownloads.delete(item.id), METHOD_CACHE_TTL_MS);
-      }
+      matchDownload(item);
     });
   }
   if (api.downloads?.onChanged) {
     api.downloads.onChanged.addListener((delta) => {
-      const item = pendingDownloads.get(delta.id);
-      if (!item) return;
+      const pending = pendingDownloads.get(delta.id);
+      if (!pending) return;
       if (delta.paused?.current || (delta.state && delta.state.current !== "in_progress")) {
         pendingDownloads.delete(delta.id);
       } else if (delta.filename?.current) {
-        pendingDownloads.set(delta.id, { ...item, filename: delta.filename.current });
-        matchPendingDownloads();
+        matchDownload({ ...pending.item, filename: delta.filename.current }, pending.requestId);
       }
     });
   }
@@ -892,8 +895,10 @@ if (api.webRequest) {
         }
       }
       requests.observe({ ...details, sizeBytes });
+      for (const { item, requestId } of pendingDownloads.values()) {
+        if (requestId === details.requestId) matchDownload(item, requestId);
+      }
       if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
-      if (pendingDownloads.size && details.statusCode < 300) matchPendingDownloads();
       const classified = classifyMediaResource(details.url, contentType);
       if (!classified) return;
       void (async () => {

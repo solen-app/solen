@@ -124,6 +124,7 @@ export class DownloadRequests {
     hosts.add(extractHttpHost(url));
     this.byId.set(requestId, {
       hosts,
+      requestId,
       initial: prior?.initial ?? url,
       started: prior?.started ?? Math.floor(timeStamp),
       sizeBytes,
@@ -145,7 +146,8 @@ export class DownloadRequests {
     }
   }
 
-  match(item, now = Date.now()) {
+  // 创建下载项时必须已有唯一的 GET。歧义或非 GET 直接放行，不能等其他请求过期后再猜。
+  candidate(item, now = Date.now()) {
     this.prune(now);
     if (item.method && item.method !== "GET") return null;
     let match = null;
@@ -156,13 +158,18 @@ export class DownloadRequests {
         continue;
       }
       if (request.started > Date.parse(item.startTime)) return null;
-      if (match || !request.responded || !request.get || request.tabId < 0) return null;
+      if (match || !request.get || request.tabId < 0) return null;
       if (request.downloadId !== undefined && request.downloadId !== item.id) return null;
       match = request;
     }
-    // 文件名可能稍后才确定，同一响应仅能交给原下载项重试。
-    if (match) match.downloadId = item.id;
     return match;
+  }
+
+  match(item, now = Date.now()) {
+    const request = this.candidate(item, now);
+    if (!request?.responded) return null;
+    request.downloadId = item.id;
+    return request;
   }
 }
 
