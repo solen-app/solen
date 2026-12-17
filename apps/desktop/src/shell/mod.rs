@@ -439,6 +439,15 @@ impl Shell {
     /// 再次打开应用时转交来的（已接手，窗口已在前台）：有链接就建任务。
     pub fn handed_over(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         if let Handoff::Link(link) = handoff {
+            // 外部程序可能同时复制并转交同一链接。只登记确实在剪贴板中的地址。
+            if clipboard_monitor(cx).is_enabled()
+                && cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|current| current.trim() == link.trim())
+            {
+                clipboard_monitor(cx).note_consumed(&link);
+            }
             if self.busy_editing(window, cx) {
                 self.submit_internal(link, Submission::Background, window, cx);
             } else {
@@ -451,15 +460,10 @@ impl Shell {
     /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：多行链接进入批量预览，
     /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if clipboard_monitor(cx).consume_auto_submitted_duplicate(&text, Instant::now()) {
-            self.paste
-                .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
-            return;
-        }
         self.submit_internal(text, Submission::Manual, window, cx);
     }
 
-    /// 剪贴板监听发现新可下载内容时的自动提交入口（不走手动粘贴的防重复拦截，底层同样汇入 `submit_text` 支持多行进批量预览）。
+    /// 自动提交也遵循任务确认设置，多条进入批量预览。
     pub(crate) fn submit_from_clipboard_monitor(
         &mut self,
         text: String,
@@ -477,6 +481,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let background = source != Submission::Manual;
+        if source != Submission::Clipboard
+            && clipboard_monitor(cx).consume_auto_submitted_duplicate(&text, Instant::now())
+        {
+            if !background {
+                self.paste
+                    .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+            }
+            return;
+        }
         let submitted = match self
             .tasks
             .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
@@ -699,6 +712,7 @@ impl Shell {
         if let Some(clip) = self.clipboard.take() {
             let current = cx.read_from_clipboard().and_then(|item| item.text());
             if current.as_ref() == Some(&clip.text) {
+                clipboard_monitor(cx).note_consumed(&clip.text);
                 self.submit(clip.text, window, cx);
             } else {
                 self.tell(
