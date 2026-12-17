@@ -2379,6 +2379,12 @@ enum FlowEvent<'a> {
     Extend {
         key: String,
         offset: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        progress: Option<usize>,
+    },
+    Avatars {
+        key: &'a str,
+        ids: &'a [String],
     },
 }
 
@@ -2416,7 +2422,7 @@ impl FlowSession {
         self.current_view.as_ref()
     }
 
-    /// 导航轮询或追加失败后，未结束的会话可保留当前视图，原地重试或提交已有选项。
+    /// 后台读取失败后，未结束的会话可保留当前视图，原地重试或提交已有选项。
     pub fn is_finished(&self) -> bool {
         matches!(
             self.backend,
@@ -2523,16 +2529,26 @@ impl FlowSession {
         &mut self,
         cancel: &CancellationToken,
     ) -> Result<UiView, PluginError> {
-        if self.op != Op::Browse || self.is_finished() {
-            return Err(PluginError::Other("browse 会话已结束".to_owned()));
-        }
-        let Some((idx, key, offset)) = self
-            .current_view
-            .as_ref()
-            .and_then(UiView::next_navigation_batch)
-        else {
+        self.extend_list(crate::ui::ListKind::Navigation, cancel)
+            .await
+    }
+
+    /// 追加一批连续多选条目。空批次也会推进进度，是否还有内容以返回视图为准。
+    pub async fn extend_media(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<UiView, PluginError> {
+        self.extend_list(crate::ui::ListKind::Multi, cancel).await
+    }
+
+    async fn extend_list(
+        &mut self,
+        kind: crate::ui::ListKind,
+        cancel: &CancellationToken,
+    ) -> Result<UiView, PluginError> {
+        let Some((idx, key, offset, progress)) = self.browse_view()?.next_batch(kind) else {
             return Err(PluginError::Other(
-                "当前浏览视图没有待加载的导航条目".to_owned(),
+                "当前浏览视图没有待加载的列表条目".to_owned(),
             ));
         };
         let (raw_len, ok) = self
@@ -2540,15 +2556,47 @@ impl FlowSession {
                 FlowEvent::Extend {
                     key: key.to_owned(),
                     offset,
+                    progress,
                 },
                 cancel,
             )
             .await?;
-        let current = self
-            .current_view
+        let updated = self.browse_view()?.append_batch(idx, raw_len, ok);
+        self.apply_update(updated).await
+    }
+
+    /// 为同一导航栏中至多两个可见条目请求头像，保留视图版本和其他输入。
+    pub async fn load_avatars(
+        &mut self,
+        key: &str,
+        ids: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<UiView, PluginError> {
+        let idx = self
+            .browse_view()?
+            .avatar_target(key, ids)
+            .map_err(PluginError::Other)?;
+        let (raw_len, ok) = self
+            .call_step(FlowEvent::Avatars { key, ids }, cancel)
+            .await?;
+        let updated = self.browse_view()?.avatar_update(idx, ids, raw_len, ok);
+        self.apply_update(updated).await
+    }
+
+    fn browse_view(&self) -> Result<&UiView, PluginError> {
+        if self.op != Op::Browse || self.is_finished() {
+            return Err(PluginError::Other("browse 会话已结束".to_owned()));
+        }
+        self.current_view
             .as_ref()
-            .expect("加载请求成功时当前浏览视图仍然有效");
-        match current.append_navigation(idx, raw_len, ok) {
+            .ok_or_else(|| PluginError::Other("browse 会话当前没有视图".to_owned()))
+    }
+
+    async fn apply_update(
+        &mut self,
+        updated: Result<UiView, String>,
+    ) -> Result<UiView, PluginError> {
+        match updated {
             Ok(view) => {
                 self.current_view = Some(view.clone());
                 Ok(view)
@@ -2579,7 +2627,7 @@ impl FlowSession {
             self.current_view.as_ref(),
         )?;
         if navigating && matches!(step, BrowseStep::Entries(_)) {
-            return Err("导航操作必须返回新视图，不能导入条目".to_owned());
+            return Err("导航和筛选操作必须返回新视图，不能导入条目".to_owned());
         }
         Ok(step)
     }
@@ -2591,18 +2639,13 @@ impl FlowSession {
         raw_inputs: &BTreeMap<String, serde_json::Value>,
         cancel: &CancellationToken,
     ) -> Result<BrowseStep, PluginError> {
-        if self.op != Op::Browse || self.is_finished() {
-            return Err(PluginError::Other("browse 会话已结束".to_owned()));
-        }
-        let view = self
-            .current_view
-            .as_ref()
-            .ok_or_else(|| PluginError::Other("browse 会话当前没有可提交的视图".to_owned()))?;
+        let view = self.browse_view()?;
         let values = view
             .prepare_submission(action, raw_inputs)
             .map_err(|err| PluginError::Other(err.message))?;
-        // 已通过提交校验的动作中，只有视图底部的按钮可以导入条目。
-        let navigating = !view.actions.iter().any(|button| button.id == action);
+        // 直接切换导航或筛选项不能触发导入。
+        let navigating =
+            view.is_change_action(action) || !view.actions.iter().any(|button| button.id == action);
         let (raw_len, ok) = self
             .call_step(FlowEvent::Submit { action, values }, cancel)
             .await?;
@@ -2690,10 +2733,9 @@ impl FlowSession {
         event: FlowEvent<'_>,
         cancel: &CancellationToken,
     ) -> Result<(usize, serde_json::Value), PluginError> {
-        let navigation =
-            self.op == Op::Browse && matches!(event, FlowEvent::Poll | FlowEvent::Extend { .. });
+        let background = self.op == Op::Browse && !matches!(event, FlowEvent::Submit { .. });
         let timeout = match event {
-            FlowEvent::Poll => FLOW_POLL_TIMEOUT,
+            FlowEvent::Poll | FlowEvent::Avatars { .. } => FLOW_POLL_TIMEOUT,
             FlowEvent::Submit { .. } | FlowEvent::Extend { .. } => FLOW_SUBMIT_TIMEOUT,
         };
         let mut req = serde_json::json!(event);
@@ -2728,7 +2770,7 @@ impl FlowSession {
             FlowBackend::Multiplex(None) => unreachable!("未结束的会话必须持有进程"),
         };
         match result {
-            Ok(reply) => self.accept_reply(reply, navigation).await,
+            Ok(reply) => self.accept_reply(reply, background).await,
             Err(error) => Err(self.terminate_on_error(error).await),
         }
     }
@@ -2736,7 +2778,7 @@ impl FlowSession {
     async fn accept_reply(
         &mut self,
         reply: TerminalReply,
-        navigation: bool,
+        background: bool,
     ) -> Result<(usize, serde_json::Value), PluginError> {
         let error = match (reply.ok, reply.error) {
             (Some(ok), None) => return Ok((reply.raw_len, ok)),
@@ -2744,7 +2786,7 @@ impl FlowSession {
             _ => PluginError::Crashed("交互响应须恰好包含 ok 或 error 之一".to_owned()),
         };
         // 只有插件明确拒绝了本次后台读取，才能确认双方仍持有同一版列表和偏移。
-        if navigation
+        if background
             && matches!(
                 error,
                 PluginError::Network(_)
