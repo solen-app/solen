@@ -484,6 +484,12 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 - 同一 `flow` 的下一版视图可以声明 `"items":[], "reuse":true`，沿用上一版同一位置的完整列表。要求本栏的 `key`、`action`、`more` 不变，且每个上级栏的 `key` 和选中值 `value` 均不变。本栏可以更换 `value`，但必须命中复用的条目。首次打开、切换上级分组或更换列表时须发送实际条目。
 - `more`、`reuse` 省略时均为 `false`，首栏禁止声明这两个字段。插件须维护当前 `flow` 的列表顺序及已发送位置，复用后从已有条目总数继续追加。
 
+#### 后台加载失败
+
+仅当 `browse` 的 `poll` 或 `extend` 明确返回 `error.kind` 为 `network`、`reset`、`unreachable`、`proxy`、`rate_limited` 或 `changed` 时，宿主保留当前视图并报告错误。插件须保留原 `flow`、`rev`、列表、选中项及偏移，允许宿主重试相同请求或直接提交当前视图的操作。列表顺序变化、暂时无法续取时可返回 `changed`。
+
+其他错误以及 `open`、`submit` 失败会结束会话。仍可用的共享进程会收到该 `flow` 的 `event: "cancel"`，携带宿主确认的最后一个 `rev`（尚未收到有效视图时为 `0`）。插件应按 `flow` 幂等清理，即使该会话已经释放也应确认取消。
+
 ---
 
 ## 5. 错误种类（`error.kind`）
@@ -504,7 +510,7 @@ cargo run -p solen-plugin --bin plugin-check -- <插件目录> [--max-ask 20]
 | `reset` | 连接建立后在握手或传输阶段被对端重置（宿主结合直连/代理状态给出排障提示） |
 | `unreachable` | 建立连接超时（同上） |
 | `proxy` | 代理服务器不可达、建隧道失败或要求认证（407） |
-| `changed` | `download` 重新解析时未找到目标 `FormatKey` |
+| `changed` | `download` 重新解析时未找到目标 `FormatKey`，或浏览时列表发生变化 |
 | `disk` | 本地文件读写失败 |
 | `other` | 其余未预期错误（多为目标网站改版、需要更新插件） |
 

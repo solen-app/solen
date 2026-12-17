@@ -23,7 +23,7 @@ use crate::multiplex::{
     BEST_EFFORT_OP_TIMEOUT, CLAIM_TIMEOUT, CallOptions, CallTimeout, FLOW_CANCEL_TIMEOUT,
     FLOW_OPEN_TIMEOUT, FLOW_POLL_TIMEOUT, FLOW_SUBMIT_TIMEOUT, IntermediateEvent,
     MultiplexFlowLease, MultiplexProc, MultiplexSpawnSpec, OPTIONS_TIMEOUT, SessionRole,
-    SlotGateRegistry, SlotKey, V2HelloParams, build_v2_hello, force_kill_child,
+    SlotGateRegistry, SlotKey, TerminalReply, V2HelloParams, build_v2_hello, force_kill_child,
     shutdown_single_process, slot_paths_and_role, validate_hello_ack,
 };
 use crate::protocol::{
@@ -923,7 +923,7 @@ impl Runner {
             "proxy": proxy_url,
         });
 
-        let (mut session, raw_len, ok_val) = if self.is_multiplex() {
+        let (mut session, reply) = if self.is_multiplex() {
             let previous_proxy = self.current_control().await?.proxy.clone();
             let ephemeral = self.session_scope() == SessionScope::Account;
             let proc = if ephemeral {
@@ -976,25 +976,6 @@ impl Runner {
                     return Err(err);
                 }
             };
-            let ok = match (reply.ok, reply.error) {
-                (Some(ok), None) => ok,
-                (None, Some(err)) => {
-                    drop(lease);
-                    if ephemeral {
-                        proc.shutdown_now().await;
-                    }
-                    return Err(self.sanitize_wire_error(err, direct));
-                }
-                _ => {
-                    drop(lease);
-                    if ephemeral {
-                        proc.shutdown_now().await;
-                    }
-                    return Err(PluginError::Crashed(
-                        "login 响应须恰好包含 ok 或 error 之一".to_owned(),
-                    ));
-                }
-            };
             let sess = FlowSession {
                 runner: self.clone(),
                 op: Op::Login,
@@ -1006,13 +987,13 @@ impl Runner {
                 direct,
                 backend: FlowBackend::Multiplex(Some(lease)),
             };
-            (sess, reply.raw_len, ok)
+            (sess, reply)
         } else {
             let (mut worker, _) = self
                 .spawn_and_greet_role(&[], SessionRole::Worker, true, &self.dying, cancel)
                 .await?;
-            let (raw_len, ok) = self
-                .call_stateless_flow_step(&mut worker, req, FLOW_OPEN_TIMEOUT, direct, true, cancel)
+            let reply = self
+                .call_stateless_flow_step(&mut worker, req, FLOW_OPEN_TIMEOUT, true, cancel)
                 .await?;
             let sess = FlowSession {
                 runner: self.clone(),
@@ -1025,18 +1006,18 @@ impl Runner {
                 direct,
                 backend: FlowBackend::Stateless(Some(Box::new(worker))),
             };
-            (sess, raw_len, ok)
+            (sess, reply)
         };
+        let (raw_len, ok_val) = session.accept_reply(reply, false).await?;
 
         match parse_login_step(raw_len, ok_val, 0, false) {
             Ok(step) => {
                 session.apply_login_step(&step).await;
                 Ok((session, step))
             }
-            Err(violation) => {
-                session.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(session
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -1087,26 +1068,11 @@ impl Runner {
             "proxy": proxy_url,
         });
 
-        let (mut session, raw_len, ok_val) = if self.is_multiplex() {
+        let (mut session, reply) = if self.is_multiplex() {
             let slot_key = self.business_slot_key(account_id);
-            let (proc, lease, reply, direct) = self
+            let (lease, reply, direct) = self
                 .open_browse_on_multiplex(slot_key, account_id, flow, req, cancel)
                 .await?;
-            let ok = match (reply.ok, reply.error) {
-                (Some(ok), None) => ok,
-                (None, Some(err)) => {
-                    drop(lease);
-                    return Err(self.sanitize_wire_error(err, direct));
-                }
-                _ => {
-                    drop(lease);
-                    proc.force_kill_due_to(None, "browse 响应缺少 ok 与 error")
-                        .await;
-                    return Err(PluginError::Crashed(
-                        "browse 响应须恰好包含 ok 或 error 之一".to_owned(),
-                    ));
-                }
-            };
             let sess = FlowSession {
                 runner: self.clone(),
                 op: Op::Browse,
@@ -1118,7 +1084,7 @@ impl Runner {
                 direct,
                 backend: FlowBackend::Multiplex(Some(lease)),
             };
-            (sess, reply.raw_len, ok)
+            (sess, reply)
         } else {
             let idle = self.idle.lock().expect("idle 锁不会中毒").pop_front();
             let alive = idle.and_then(|mut w| w.alive().then_some(w));
@@ -1130,15 +1096,8 @@ impl Runner {
                         .0
                 }
             };
-            let (raw_len, ok) = self
-                .call_stateless_flow_step(
-                    &mut worker,
-                    req,
-                    FLOW_OPEN_TIMEOUT,
-                    direct,
-                    false,
-                    cancel,
-                )
+            let reply = self
+                .call_stateless_flow_step(&mut worker, req, FLOW_OPEN_TIMEOUT, false, cancel)
                 .await?;
             let sess = FlowSession {
                 runner: self.clone(),
@@ -1151,18 +1110,18 @@ impl Runner {
                 direct,
                 backend: FlowBackend::Stateless(Some(Box::new(worker))),
             };
-            (sess, raw_len, ok)
+            (sess, reply)
         };
+        let (raw_len, ok_val) = session.accept_reply(reply, false).await?;
 
         match session.parse_browse_reply(raw_len, ok_val, false) {
             Ok(step) => {
                 session.apply_browse_step(&step).await;
                 Ok((session, step))
             }
-            Err(violation) => {
-                session.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(session
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -1760,15 +1719,7 @@ impl Runner {
         flow: &str,
         req: serde_json::Value,
         cancel: &CancellationToken,
-    ) -> Result<
-        (
-            Arc<MultiplexProc>,
-            MultiplexFlowLease,
-            crate::multiplex::TerminalReply,
-            bool,
-        ),
-        PluginError,
-    > {
+    ) -> Result<(MultiplexFlowLease, TerminalReply, bool), PluginError> {
         let previous_proxy = self.current_control().await?.proxy.clone();
         let mut attempt = 0u8;
         loop {
@@ -1792,7 +1743,7 @@ impl Runner {
                 )
                 .await
             {
-                Ok(reply) => return Ok((proc, lease, reply, prepared.proxy.url.is_none())),
+                Ok(reply) => return Ok((lease, reply, prepared.proxy.url.is_none())),
                 Err(PluginError::Replacing)
                     if attempt == 0
                         && !self.closing.is_cancelled()
@@ -1892,6 +1843,10 @@ impl Runner {
                 op == Op::Login,
             )
             .await?;
+        self.check_flow_cancel(reply, direct)
+    }
+
+    fn check_flow_cancel(&self, reply: TerminalReply, direct: bool) -> Result<(), PluginError> {
         match (reply.ok, reply.error) {
             (Some(_), None) => Ok(()),
             (None, Some(err)) => Err(self.sanitize_wire_error(err, direct)),
@@ -1904,10 +1859,9 @@ impl Runner {
         worker: &mut Worker,
         mut req_obj: serde_json::Value,
         limit: Duration,
-        direct: bool,
         suppress_stderr: bool,
         cancel: &CancellationToken,
-    ) -> Result<(usize, serde_json::Value), PluginError> {
+    ) -> Result<TerminalReply, PluginError> {
         let id = worker.next_id;
         worker.next_id += 1;
         req_obj
@@ -1963,13 +1917,11 @@ impl Runner {
             {
                 continue;
             }
-            return match (env.ok, env.error) {
-                (Some(ok), None) => Ok((raw_len, ok)),
-                (None, Some(err)) => Err(self.sanitize_wire_error(err, direct)),
-                _ => Err(PluginError::Crashed(
-                    "交互响应须恰好包含 ok 或 error 之一".to_owned(),
-                )),
-            };
+            return Ok(TerminalReply {
+                raw_len,
+                ok: env.ok,
+                error: env.error,
+            });
         }
     }
 
@@ -2420,6 +2372,20 @@ enum FlowBackend {
     Stateless(Option<Box<Worker>>),
 }
 
+#[derive(serde::Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum FlowEvent<'a> {
+    Submit {
+        action: &'a str,
+        values: BTreeMap<String, serde_json::Value>,
+    },
+    Poll,
+    Extend {
+        key: String,
+        offset: usize,
+    },
+}
+
 /// 绑定在同一插件子进程上的分步交互会话（`login` 或 `browse`）。
 ///
 /// 对 `scope: "account"` 的 `login` 临时槽会话，一旦进入 `LoginStep::Account` 终态、出错或取消，
@@ -2453,6 +2419,7 @@ impl FlowSession {
         self.current_view.as_ref()
     }
 
+    /// 导航轮询或追加失败后，未结束的会话可保留当前视图，原地重试或提交已有选项。
     pub fn is_finished(&self) -> bool {
         self.finished
     }
@@ -2474,24 +2441,17 @@ impl FlowSession {
         let values = view
             .prepare_submission(action, raw_inputs)
             .map_err(|err| PluginError::Other(err.message))?;
-        let req = serde_json::json!({
-            "op": "login",
-            "flow": self.flow,
-            "rev": self.current_rev,
-            "event": "submit",
-            "action": action,
-            "values": values,
-        });
-        let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
+        let (raw_len, ok) = self
+            .call_step(FlowEvent::Submit { action, values }, cancel)
+            .await?;
         match parse_login_step(raw_len, ok, self.current_rev, false) {
             Ok(step) => {
                 self.apply_login_step(&step).await;
                 Ok(step)
             }
-            Err(violation) => {
-                self.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(self
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -2512,22 +2472,15 @@ impl FlowSession {
                 "当前 login 视图不含二维码，无法发起 poll".to_owned(),
             ));
         }
-        let req = serde_json::json!({
-            "op": "login",
-            "flow": self.flow,
-            "rev": self.current_rev,
-            "event": "poll",
-        });
-        let (raw_len, ok) = self.call_step(req, FLOW_POLL_TIMEOUT, cancel).await?;
+        let (raw_len, ok) = self.call_step(FlowEvent::Poll, cancel).await?;
         match parse_login_step(raw_len, ok, self.current_rev, true) {
             Ok(step) => {
                 self.apply_login_step(&step).await;
                 Ok(step)
             }
-            Err(violation) => {
-                self.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(self
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -2548,13 +2501,7 @@ impl FlowSession {
                 "当前浏览视图没有待同步的导航栏".to_owned(),
             ));
         }
-        let req = serde_json::json!({
-            "op": "browse",
-            "flow": self.flow,
-            "rev": self.current_rev,
-            "event": "poll",
-        });
-        let (raw_len, ok) = self.call_step(req, FLOW_POLL_TIMEOUT, cancel).await?;
+        let (raw_len, ok) = self.call_step(FlowEvent::Poll, cancel).await?;
         let current = self
             .current_view
             .as_ref()
@@ -2565,10 +2512,9 @@ impl FlowSession {
                 self.current_view = Some(view.clone());
                 Ok(Some(view))
             }
-            Err(violation) => {
-                self.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(self
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -2589,15 +2535,15 @@ impl FlowSession {
                 "当前浏览视图没有待加载的导航条目".to_owned(),
             ));
         };
-        let req = serde_json::json!({
-            "op": "browse",
-            "flow": self.flow,
-            "rev": self.current_rev,
-            "event": "extend",
-            "key": key,
-            "offset": offset,
-        });
-        let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
+        let (raw_len, ok) = self
+            .call_step(
+                FlowEvent::Extend {
+                    key: key.to_owned(),
+                    offset,
+                },
+                cancel,
+            )
+            .await?;
         let current = self
             .current_view
             .as_ref()
@@ -2607,10 +2553,9 @@ impl FlowSession {
                 self.current_view = Some(view.clone());
                 Ok(view)
             }
-            Err(violation) => {
-                self.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(self
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -2658,24 +2603,17 @@ impl FlowSession {
             .map_err(|err| PluginError::Other(err.message))?;
         // 已通过提交校验的动作中，只有视图底部的按钮可以导入条目。
         let navigating = !view.actions.iter().any(|button| button.id == action);
-        let req = serde_json::json!({
-            "op": "browse",
-            "flow": self.flow,
-            "rev": self.current_rev,
-            "event": "submit",
-            "action": action,
-            "values": values,
-        });
-        let (raw_len, ok) = self.call_step(req, FLOW_SUBMIT_TIMEOUT, cancel).await?;
+        let (raw_len, ok) = self
+            .call_step(FlowEvent::Submit { action, values }, cancel)
+            .await?;
         match self.parse_browse_reply(raw_len, ok, navigating) {
             Ok(step) => {
                 self.apply_browse_step(&step).await;
                 Ok(step)
             }
-            Err(violation) => {
-                self.terminate_on_error().await;
-                Err(PluginError::Crashed(violation))
-            }
+            Err(violation) => Err(self
+                .terminate_on_error(PluginError::Crashed(violation))
+                .await),
         }
     }
 
@@ -2725,11 +2663,11 @@ impl FlowSession {
                         &mut worker,
                         flow_cancel_message(self.op, &self.flow, self.current_rev),
                         FLOW_CANCEL_TIMEOUT,
-                        self.direct,
                         self.op == Op::Login,
                         &CancellationToken::new(),
                     )
-                    .await;
+                    .await
+                    .and_then(|reply| self.runner.check_flow_cancel(reply, self.direct));
                 if self.op == Op::Login
                     || step.is_err()
                     || self.runner.retired.load(Ordering::Acquire)
@@ -2743,104 +2681,77 @@ impl FlowSession {
                         .expect("idle 锁不会中毒")
                         .push_back(*worker);
                 }
-                step.map(|_| ())
+                step
             }
         }
     }
 
     async fn call_step(
         &mut self,
-        req: serde_json::Value,
-        timeout: Duration,
+        event: FlowEvent<'_>,
         cancel: &CancellationToken,
     ) -> Result<(usize, serde_json::Value), PluginError> {
+        let navigation =
+            self.op == Op::Browse && matches!(event, FlowEvent::Poll | FlowEvent::Extend { .. });
+        let timeout = match event {
+            FlowEvent::Poll => FLOW_POLL_TIMEOUT,
+            FlowEvent::Submit { .. } | FlowEvent::Extend { .. } => FLOW_SUBMIT_TIMEOUT,
+        };
+        let mut req = serde_json::json!(event);
+        req["op"] = self.op.as_str().into();
+        req["flow"] = self.flow.as_str().into();
+        req["rev"] = self.current_rev.into();
         let suppress_stderr = self.op == Op::Login;
-        match &mut self.backend {
-            FlowBackend::Multiplex(lease_opt) => {
-                let Some(lease) = lease_opt.as_ref() else {
-                    return Err(PluginError::Other("会话已关闭".to_owned()));
-                };
-                if lease.is_reset() {
-                    self.finished = true;
-                    let proc = lease.proc().clone();
-                    *lease_opt = None;
-                    if self.ephemeral_login {
-                        proc.shutdown_now().await;
-                    }
-                    return Err(PluginError::CollateralReset(
-                        "插件进程已重置，请重新打开".to_owned(),
-                    ));
-                }
-                let proc = lease.proc().clone();
-                let mut step_opts =
-                    CallOptions::standard(CallTimeout::Fixed(timeout), suppress_stderr);
-                step_opts.allow_when_draining = true;
-                let result = match self.runner.current_control().await {
-                    Ok(state) => proc.call((req, state), step_opts, |_| {}, cancel).await,
+        let result = match &mut self.backend {
+            FlowBackend::Multiplex(Some(lease)) if lease.is_reset() => Err(
+                PluginError::CollateralReset("插件进程已重置，请重新打开".to_owned()),
+            ),
+            FlowBackend::Multiplex(Some(lease)) => {
+                let mut opts = CallOptions::standard(CallTimeout::Fixed(timeout), suppress_stderr);
+                opts.allow_when_draining = true;
+                match self.runner.current_control().await {
+                    Ok(state) => lease.proc().call((req, state), opts, |_| {}, cancel).await,
                     Err(error) => Err(error),
-                };
-                match result {
-                    Ok(reply) => match (reply.ok, reply.error) {
-                        (Some(ok), None) => Ok((reply.raw_len, ok)),
-                        (None, Some(err)) => {
-                            self.terminate_on_error().await;
-                            Err(self.runner.sanitize_wire_error(err, self.direct))
-                        }
-                        _ => {
-                            self.terminate_on_error().await;
-                            Err(PluginError::Crashed(
-                                "交互响应须恰好包含 ok 或 error 之一".to_owned(),
-                            ))
-                        }
-                    },
-                    Err(err) => {
-                        let rev = self.current_rev;
-                        let flow = self.flow.clone();
-                        let op = self.op;
-                        let ephemeral = self.ephemeral_login;
-                        self.finished = true;
-                        self.current_view = None;
-                        *lease_opt = None;
-                        if ephemeral {
-                            proc.shutdown_now().await;
-                        } else if needs_flow_cancel(&err, &proc) {
-                            self.runner
-                                .cancel_multiplex_flow(&proc, op, &flow, rev, self.direct)
-                                .await?;
-                        }
-                        Err(err)
-                    }
                 }
             }
-            FlowBackend::Stateless(worker_opt) => {
-                let Some(mut worker) = worker_opt.take() else {
-                    return Err(PluginError::Other("会话已关闭".to_owned()));
-                };
-                match self
-                    .runner
-                    .call_stateless_flow_step(
-                        &mut worker,
-                        req,
-                        timeout,
-                        self.direct,
-                        suppress_stderr,
-                        cancel,
-                    )
+            FlowBackend::Stateless(Some(worker)) => {
+                self.runner
+                    .call_stateless_flow_step(worker, req, timeout, suppress_stderr, cancel)
                     .await
-                {
-                    Ok(res) => {
-                        *worker_opt = Some(worker);
-                        Ok(res)
-                    }
-                    Err(err) => {
-                        self.finished = true;
-                        self.current_view = None;
-                        (*worker).stop().await;
-                        Err(err)
-                    }
-                }
             }
+            FlowBackend::Multiplex(None) | FlowBackend::Stateless(None) => {
+                unreachable!("未结束的会话必须持有进程")
+            }
+        };
+        match result {
+            Ok(reply) => self.accept_reply(reply, navigation).await,
+            Err(error) => Err(self.terminate_on_error(error).await),
         }
+    }
+
+    async fn accept_reply(
+        &mut self,
+        reply: TerminalReply,
+        navigation: bool,
+    ) -> Result<(usize, serde_json::Value), PluginError> {
+        let error = match (reply.ok, reply.error) {
+            (Some(ok), None) => return Ok((reply.raw_len, ok)),
+            (None, Some(err)) => self.runner.sanitize_wire_error(err, self.direct),
+            _ => PluginError::Crashed("交互响应须恰好包含 ok 或 error 之一".to_owned()),
+        };
+        // 只有插件明确拒绝了本次后台读取，才能确认双方仍持有同一版列表和偏移。
+        if navigation
+            && matches!(
+                error,
+                PluginError::Network(_)
+                    | PluginError::Connection { .. }
+                    | PluginError::RateLimited(_)
+                    | PluginError::Changed(_)
+            )
+        {
+            return Err(error);
+        }
+        Err(self.terminate_on_error(error).await)
     }
 
     async fn apply_login_step(&mut self, step: &LoginStep) {
@@ -2902,16 +2813,37 @@ impl FlowSession {
         }
     }
 
-    async fn terminate_on_error(&mut self) {
+    async fn terminate_on_error(&mut self, mut error: PluginError) -> PluginError {
         self.finished = true;
         self.current_view = None;
         match &mut self.backend {
             FlowBackend::Multiplex(lease_opt) => {
                 if let Some(lease) = lease_opt.take() {
-                    let proc = lease.proc().clone();
-                    drop(lease);
+                    let proc = lease.proc();
                     if self.ephemeral_login {
                         proc.shutdown_now().await;
+                    } else if proc.is_usable()
+                        && let Err(cleanup) = self
+                            .runner
+                            .cancel_multiplex_flow(
+                                proc,
+                                self.op,
+                                &self.flow,
+                                self.current_rev,
+                                self.direct,
+                            )
+                            .await
+                    {
+                        // 账号失效仍需由服务层更新本地登录状态。
+                        let message = format!("{error}。清理插件会话失败：{cleanup}");
+                        if let PluginError::AccountRequired {
+                            message: detail, ..
+                        } = &mut error
+                        {
+                            *detail = message;
+                        } else {
+                            return PluginError::Crashed(message);
+                        }
                     }
                 }
             }
@@ -2921,6 +2853,7 @@ impl FlowSession {
                 }
             }
         }
+        error
     }
 }
 

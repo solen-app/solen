@@ -1290,6 +1290,167 @@ plugin.run()
 }
 
 #[tokio::test]
+async fn sdk_navigation_read_errors_preserve_offsets_and_selection_until_a_terminal_error() {
+    use serde_json::json;
+    for session in [
+        json!({"mode":"stateless"}),
+        json!({"mode":"multiplex","scope":"plugin"}),
+    ] {
+        let dir = test_dir("navigation-retry");
+        let pkg = dir.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            json!({
+                "protocol":2, "min_solen_version":"0.7.0", "id":"navigation", "version":"1.0.0",
+                "name":"浏览测试", "entry":"main.py", "ops":["browse", "login", "logout"], "session":session,
+                "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("main.py"),
+            r#"from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+folders = {"type":"navigation", "key":"folder", "action":"pick", "label":"目录",
+           "value":"a", "items":[{"id":"a", "title":"收藏"}], "pending":True}
+albums = {"type":"navigation", "key":"album", "action":"open", "label":"相册",
+          "value":"x", "items":[{"id":"x", "title":"春游"}], "more":True}
+active = {}
+
+@plugin.on("login")
+def login(ctx, req):
+    fail("unsupported", "未打开登录")
+
+@plugin.on("logout")
+def logout(ctx, req):
+    return {}
+
+@plugin.on("browse")
+def browse(ctx, req):
+    flow, event = req["flow"], req["event"]
+    if event == "open":
+        active[flow] = iter(["network", "retry_poll", "changed", "proxy", "ok", "rate_limited"])
+        if flow == "opening":
+            fail("network", "打开失败")
+        return {"view":{"rev":1,"title":"媒体","actions":[],"blocks":[folders, albums]}}
+    if event == "cancel":
+        assert req["rev"] == {"opening":0, "reading":2}.get(flow, 1)
+        del active[flow]
+        with (Path(ctx.data_dir) / "released").open("a", encoding="ascii") as out:
+            print(flow, file=out)
+        return {"cancelled":True}
+    assert req["rev"] == 1 and flow in active
+    if flow == "expired":
+        fail("account_required", "请重新登录", reason="expired")
+    if event == "submit":
+        if flow == "submit":
+            fail("network", "提交失败")
+        assert req["values"] == {"album":"y"}
+        return {"view":{"rev":2,"title":"相册","actions":[],"blocks":[
+            dict(folders, pending=False), dict(albums, items=[], reuse=True, value="y")]}}
+    status = next(active[flow])
+    if status in ("network", "retry_poll"):
+        assert event == "poll"
+        if status == "retry_poll":
+            return {"items": folders["items"]}
+    else:
+        assert event == "extend" and req["key"] == "album"
+        assert req["offset"] == (2 if status == "rate_limited" else 1)
+    if status != "ok":
+        fail(status, status)
+    return {"items":[{"id":"y","title":"初雪"}],"more":True}
+
+plugin.run()
+"#,
+        )
+        .unwrap();
+        let runner = make_arc_runner(
+            &pkg,
+            &dir,
+            Arc::new(SlotGateRegistry::new()),
+            Duration::from_secs(10),
+        );
+        let cancel = CancellationToken::new();
+        let open = |flow| runner.open_browse(flow, "library", None, None, &cancel);
+        let (mut reading, BrowseStep::View(initial)) = open("reading").await.unwrap() else {
+            panic!("应打开目录")
+        };
+        assert!(matches!(
+            reading.poll_navigation(&cancel).await,
+            Err(PluginError::Network(_))
+        ));
+        assert!(!reading.is_finished());
+        assert_eq!(reading.current_view(), Some(&initial));
+        let synced = reading.poll_navigation(&cancel).await.unwrap().unwrap();
+        assert!(!synced.navigation_pending());
+        assert!(matches!(
+            reading.extend_navigation(&cancel).await,
+            Err(PluginError::Changed(_))
+        ));
+        assert!(matches!(
+            reading.extend_navigation(&cancel).await,
+            Err(PluginError::Connection {
+                fault: solen_plugin::ConnectionFault::Proxy,
+                ..
+            })
+        ));
+        assert_eq!(reading.current_view(), Some(&synced));
+        let appended = reading.extend_navigation(&cancel).await.unwrap();
+        assert!(matches!(
+            reading.extend_navigation(&cancel).await,
+            Err(PluginError::RateLimited(_))
+        ));
+        assert_eq!(reading.current_view(), Some(&appended));
+
+        assert!(matches!(
+            open("opening").await,
+            Err(PluginError::Network(_))
+        ));
+        let (mut expired, _) = open("expired").await.unwrap();
+        assert!(matches!(
+            expired.poll_navigation(&cancel).await,
+            Err(PluginError::AccountRequired {
+                reason: AccountReason::Expired,
+                ..
+            })
+        ));
+        assert!(expired.is_finished());
+        assert!(expired.current_view().is_none());
+        expired.cancel().await.unwrap();
+
+        let (mut submit, _) = open("submit").await.unwrap();
+        let mut values = BTreeMap::from([("album".to_owned(), json!("x"))]);
+        assert!(matches!(
+            submit.submit_browse("open", &values, &cancel).await,
+            Err(PluginError::Network(_))
+        ));
+        assert!(submit.is_finished());
+        submit.cancel().await.unwrap();
+        if runner.is_multiplex() {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("data/released"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["opening", "expired", "submit"]
+            );
+        }
+        values.insert("album".to_owned(), json!("y"));
+        reading
+            .submit_browse("open", &values, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(reading.current_rev(), 2);
+        reading.cancel().await.unwrap();
+        runner.stop_workers().await;
+    }
+}
+
+#[tokio::test]
 async fn multiplex_extends_and_reuses_navigation_while_another_flow_is_cancelled() {
     use serde_json::json;
     use solen_plugin::UiBlock;
