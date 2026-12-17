@@ -4,15 +4,15 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, Focusable as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
-    div, px,
+    AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use solen_app::curl;
 
 use crate::tasks::{Refusal, Tasks};
 use crate::theme;
-use crate::widgets::{self, Button, CONTROL_RADIUS, Kind, Size};
+use crate::widgets::{self, Button, Kind, Size};
 
 /// 列表一栏顶上的高；待机时在圆盘下面，高一档。
 const HEIGHT: f32 = 44.;
@@ -35,7 +35,7 @@ pub struct PasteBar {
     /// 多行链接和 cURL 的简写与原文。只有内容仍匹配时才提交原文。
     command: Option<(SharedString, String, bool)>,
     submitting: bool,
-    /// 写在栏下面的：上次没建成的行与原因、选目录没成的原因；改了框里的内容即清掉
+    /// 提交或选择文件失败的原因，编辑输入框时清空。
     problems: Vec<String>,
     /// 在待机页的圆盘下面（高一档）
     standby: bool,
@@ -310,28 +310,27 @@ impl Render for PasteBar {
         } else {
             tr!("直接开始 ↵", "直接開始 ↵", "Start ↵")
         };
+        let can_submit = !self.submitting && self.has_uncommitted_text(cx);
         let bar = div()
             .w_full()
             .h(px(if self.standby { STANDBY_HEIGHT } else { HEIGHT }))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(10.))
-            .pl(px(if self.standby { 18. } else { 14. }))
-            .pr(px(10.))
-            .rounded(px(CONTROL_RADIUS))
-            .bg(theme::wash())
-            .border_1()
-            // 输入时描边换成淡的主色
-            .border_color(if focused {
-                theme::alpha(theme::accent(), 0.5)
-            } else {
-                theme::rule()
-            })
+            .gap(px(8.))
             .child(
-                div()
+                widgets::input_frame()
+                    .id("paste-field")
                     .flex_1()
-                    .min_w_0()
+                    .h_full()
+                    .px(px(4.))
+                    .border_color(if focused {
+                        theme::accent()
+                    } else {
+                        theme::outline()
+                    })
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| this.focus(window, cx)))
                     .text_size(px(if self.standby { 14. } else { 13. }))
                     .child(Input::new(&self.input).appearance(false).on_paste({
                         let bar = cx.entity().downgrade();
@@ -357,16 +356,26 @@ impl Render for PasteBar {
                 Button::new(
                     "open-torrent",
                     tr!("种子文件", "種子檔案", "Torrent file"),
-                    Kind::Text,
+                    Kind::Secondary,
                 )
                 .size(Size::Small)
+                .h_full()
                 .on_click(cx.listener(|this, _, window, cx| this.open_torrent(window, cx))),
             )
             .child(
-                Button::new("submit-link", submit, Kind::Secondary)
-                    .size(Size::Small)
-                    .disabled(self.submitting || !self.has_uncommitted_text(cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                Button::new(
+                    "submit-link",
+                    submit,
+                    if can_submit {
+                        Kind::Primary
+                    } else {
+                        Kind::Secondary
+                    },
+                )
+                .size(Size::Small)
+                .h_full()
+                .disabled(!can_submit)
+                .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
             );
         div()
             .w_full()

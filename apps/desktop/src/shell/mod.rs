@@ -30,7 +30,7 @@ pub use self::quit::Leave;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -51,6 +51,7 @@ use self::quit::Question;
 use self::skeleton::Layout;
 use crate::backdrop::{self, Backdrop};
 use crate::headers::HeadersEditor;
+use crate::main_window::clipboard_monitor;
 use crate::pages::{Host, Pages};
 use crate::plugins::{PluginTarget, PluginsEvent, PluginsView};
 use crate::settings::{Section, SettingsEvent, SettingsView};
@@ -86,7 +87,22 @@ fn column_width(width: f32) -> f32 {
         .max(COLUMN_MIN)
 }
 
-/// 剪贴板里一条可以直接建任务的链接（见 [`clipboard_link`]）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Submission {
+    Manual,
+    Clipboard,
+    Background,
+}
+
+fn pasted_target(pasted: &Pasted) -> Option<TaskId> {
+    pasted
+        .created
+        .first()
+        .copied()
+        .or_else(|| pasted.refused.iter().find_map(|refusal| refusal.existing))
+}
+
+/// 剪贴板里一条待用户确认的链接。
 struct Clip {
     /// 剪贴板里的原文：用它时照原样粘贴
     text: String,
@@ -152,9 +168,6 @@ pub struct Shell {
     replace_input_sub: Option<Subscription>,
     replace_command: Option<(TaskId, SharedString, String)>,
     replace_error: Option<(TaskId, String)>,
-    /// 剪贴板监听状态机与后台定时轮询任务（未开启时严禁读取系统剪贴板）
-    clipboard_monitor: crate::clipboard::ClipboardMonitor,
-    _clipboard_poll: Option<gpui_kit::Task<()>>,
     /// 焦点没落在别处时在主窗口上：按键经它处理（见 keys）
     focus: FocusHandle,
     /// 舞台的：在它上面时上下键换一档
@@ -176,8 +189,6 @@ pub struct Shell {
     configured: Result<Settings, String>,
     /// 窗口的动态背景
     backdrop: Backdrop,
-    /// 每隔 [`backdrop::FRAME`] 给背景送一次参数、换上画好的图；换了图时让窗口重画（列表是缓存的视图，不跟着重画）
-    _frames: gpui_kit::Task<()>,
     /// 点过一次「放弃任务」、等着再点一次确认的任务
     confirm_discard: Option<TaskId>,
     /// 点开了「更多」的任务
@@ -274,7 +285,6 @@ impl Shell {
                 TasksEvent::Configured(settings) => {
                     this.configured = Ok((**settings).clone());
                     this.paste.update(cx, |_, cx| cx.notify());
-                    this.sync_clipboard_monitor(window, cx);
                     cx.notify();
                 }
                 TasksEvent::BatchCreated(id) => {
@@ -297,36 +307,7 @@ impl Shell {
             this.focus.focus(window, cx);
         });
         let released = cx.on_release(Self::released);
-        let frames = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(backdrop::FRAME).await;
-                let keep_going = this.update_in(cx, |this, _, cx| {
-                    if this.backdrop.stopped() {
-                        return false;
-                    }
-                    let changed = match this.backdrop.tick(cx) {
-                        Ok(changed) => changed,
-                        Err(backdrop::Stopped { reason, software }) => {
-                            let message = if software {
-                                tr_format!("检测到软件渲染（{reason}），已切换为纯色背景", "檢測到軟體渲染（{reason}），已切換為純色背景", "Software rendering detected ({reason}). Using a solid background.")
-                            } else {
-                                tr_format!("动态背景无法启用，已改用纯色背景：{reason}", "動態背景無法啟用，已改用純色背景：{reason}", "Dynamic background unavailable. Using a solid background. {reason}")
-                            };
-                            this.tell(message, cx);
-                            true
-                        }
-                    };
-                    if changed {
-                        cx.notify();
-                    }
-                    !this.backdrop.stopped()
-                });
-                // 窗口关了或动态背景已停用：退出循环避免后台空转唤醒
-                if !matches!(keep_going, Ok(true)) {
-                    break;
-                }
-            }
-        });
+        cx.on_next_frame(window, Self::advance_backdrop);
         let mut flow_gen = tasks.read(cx).service().subscribe_plugin_flows();
         let flow_listener = cx.spawn_in(window, async move |this, cx| {
             while flow_gen.changed().await.is_ok() {
@@ -362,8 +343,6 @@ impl Shell {
             replace_input_sub: None,
             replace_command: None,
             replace_error: None,
-            clipboard_monitor: crate::clipboard::ClipboardMonitor::new(),
-            _clipboard_poll: None,
             focus,
             stage_focus: cx.focus_handle().tab_stop(true),
             overlay: None,
@@ -376,7 +355,6 @@ impl Shell {
             clipboard: None,
             configured,
             backdrop: Backdrop::new(cx),
-            _frames: frames,
             confirm_discard: None,
             more: None,
             editing_headers: None,
@@ -408,7 +386,10 @@ impl Shell {
                 subs
             },
         };
-        shell.sync_clipboard_monitor(window, cx);
+        if clipboard_monitor(cx).is_enabled() {
+            let current = cx.read_from_clipboard().and_then(|item| item.text());
+            shell.clipboard_baseline(current, cx);
+        }
         shell.sync_standby(cx);
         if let Some(link) = link {
             shell.submit(link, window, cx);
@@ -416,11 +397,59 @@ impl Shell {
         shell
     }
 
+    /// 每次只安排一次唤醒，渲染线程停用或窗口关闭后结束。
+    fn advance_backdrop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.backdrop.tick(cx) {
+            Ok(true) => cx.notify(),
+            Ok(false) => {}
+            Err(backdrop::Stopped { reason, software }) => {
+                let message = if software {
+                    tr_format!(
+                        "检测到软件渲染（{reason}），已切换为纯色背景",
+                        "檢測到軟體渲染（{reason}），已切換為純色背景",
+                        "Software rendering detected ({reason}). Using a solid background."
+                    )
+                } else {
+                    tr_format!(
+                        "动态背景无法启用，已改用纯色背景：{reason}",
+                        "動態背景無法啟用，已改用純色背景：{reason}",
+                        "Dynamic background unavailable. Using a solid background. {reason}"
+                    )
+                };
+                self.tell(message, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if self.backdrop.stopped() {
+            return;
+        }
+        if self.backdrop.moving(cx) {
+            cx.on_next_frame(window, Self::advance_backdrop);
+        } else {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(backdrop::FRAME).await;
+                // 窗口关闭后无需再唤醒。
+                let _closed = this.update_in(cx, Self::advance_backdrop);
+            })
+            .detach();
+        }
+    }
+
     /// 再次打开应用时转交来的（已接手，窗口已在前台）：有链接就建任务。
     pub fn handed_over(&mut self, handoff: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         if let Handoff::Link(link) = handoff {
+            // 外部程序可能同时复制并转交同一链接。只登记确实在剪贴板中的地址。
+            if clipboard_monitor(cx).is_enabled()
+                && cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|current| current.trim() == link.trim())
+            {
+                clipboard_monitor(cx).note_consumed(&link);
+            }
             if self.busy_editing(window, cx) {
-                self.submit_internal(link, true, window, cx);
+                self.submit_internal(link, Submission::Background, window, cx);
             } else {
                 self.submit(link, window, cx);
             }
@@ -431,36 +460,36 @@ impl Shell {
     /// 粘贴 `text`（粘贴栏、粘贴键、剪贴板提示、启动参数、转交来的、改用本机 BT）：多行链接进入批量预览，
     /// 否则走单任务新建流程。
     pub(super) fn submit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        crate::clipboard::mark_consumed(&text);
-        self.clipboard_monitor.note_manual_paste(&text);
-        if self
-            .clipboard_monitor
-            .consume_auto_submitted_duplicate(&text, Instant::now())
-        {
-            self.paste
-                .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
-            return;
-        }
-        self.submit_internal(text, false, window, cx);
+        self.submit_internal(text, Submission::Manual, window, cx);
     }
 
-    /// 剪贴板监听发现新可下载内容时的自动提交入口（不走手动粘贴的防重复拦截，底层同样汇入 `submit_text` 支持多行进批量预览）。
-    fn submit_from_clipboard_monitor(
+    /// 自动提交也遵循任务确认设置，多条进入批量预览。
+    pub(crate) fn submit_from_clipboard_monitor(
         &mut self,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.submit_internal(text, true, window, cx);
+        self.submit_internal(text, Submission::Clipboard, window, cx);
     }
 
     fn submit_internal(
         &mut self,
         text: String,
-        background: bool,
+        source: Submission,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let background = source != Submission::Manual;
+        if source != Submission::Clipboard
+            && clipboard_monitor(cx).consume_auto_submitted_duplicate(&text, Instant::now())
+        {
+            if !background {
+                self.paste
+                    .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+            }
+            return;
+        }
         let submitted = match self
             .tasks
             .update(cx, |tasks, cx| tasks.submit_text(&text, cx))
@@ -482,55 +511,78 @@ impl Shell {
         {
             self.clipboard = None;
         }
+        if source == Submission::Clipboard {
+            clipboard_monitor(cx).submission_started(&text, Instant::now());
+        }
+        let app = cx.to_async();
+        let tasks = self.tasks.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(outcome) = submitted.await else {
-                let _closed = this.update(cx, |this, cx| {
-                    let reason = tr!(
-                        "提交意外中断，请重试",
-                        "送出意外中斷，請重試",
-                        "Submission interrupted. Try again."
-                    )
-                    .to_owned();
-                    if background {
-                        this.tell(reason, cx);
-                    } else {
+            let result = submitted.await;
+            // 自动提交与去重跟随应用。等待过程中窗口可能已关到托盘。
+            if source == Submission::Clipboard
+                && (result.is_err() || matches!(&result, Ok(Submitted::Single(pasted)) if pasted_target(pasted).is_none()))
+            {
+                app.update(|cx| clipboard_monitor(cx).submission_failed(&text));
+            }
+            let Ok(outcome) = result else {
+                let reason = tr!(
+                    "提交意外中断，请重试",
+                    "送出意外中斷，請重試",
+                    "Submission interrupted. Try again."
+                ).to_owned();
+                if background {
+                    app.update(|cx| tasks.update(cx, |tasks, cx| tasks.tell(reason, cx)));
+                } else {
+                    let _closed = this.update(cx, |this, cx| {
                         this.paste.update(cx, |bar, cx| bar.refuse(reason, cx));
-                    }
-                });
+                    });
+                }
                 return;
             };
-            let _closed = this.update_in(cx, |this, window, cx| match outcome {
-                Submitted::Single(pasted) if background => {
-                    for refusal in pasted.refused {
-                        this.tell(refusal.reason, cx);
-                    }
-                    if !pasted.created.is_empty() {
-                        this.tell(
-                            tr_format!(
-                                "已添加 {} 项任务",
-                                "已加入 {} 項任務",
-                                "Tasks added · {}",
-                                pasted.created.len()
-                            ),
-                            cx,
-                        );
-                    }
+            if background && let Submitted::Single(pasted) = &outcome {
+                for refusal in &pasted.refused {
+                    app.update(|cx| tasks.update(cx, |tasks, cx| tasks.tell(refusal.reason.clone(), cx)));
                 }
-                Submitted::Batch(_) if background => this.tell(
-                    tr!(
-                        "批次已加入列表",
-                        "批次已加入清單",
-                        "Batch added to the list"
-                    )
-                    .to_owned(),
-                    cx,
-                ),
-                Submitted::Single(pasted) => this.pasted(&text, pasted, window, cx),
-                Submitted::Batch(batch_id) => {
-                    this.paste
-                        .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
-                    this.viewing = true;
-                    this.select_batch(batch_id, By::Paste, cx);
+            }
+            let _closed = this.update_in(cx, |this, window, cx| {
+                // 建单期间可能已开始编辑。自动选中任务不聚焦文件名，避免下一条链接被当作编辑内容。
+                let reveal = source == Submission::Clipboard
+                    && this.clipboard_suppression(window, cx)
+                        == crate::clipboard::ClipboardSuppression::None;
+                match outcome {
+                    Submitted::Single(pasted) if background => {
+                        let target = pasted_target(&pasted);
+                        if let (true, Some(id)) = (reveal, target) {
+                            this.select(id, By::Clipboard, cx);
+                        } else if !pasted.created.is_empty() {
+                            this.tell(
+                                tr_format!(
+                                    "已添加 {} 项任务",
+                                    "已加入 {} 項任務",
+                                    "Tasks added · {}",
+                                    pasted.created.len()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    Submitted::Batch(id) if reveal => this.select_batch(id, By::Clipboard, cx),
+                    Submitted::Batch(_) if background => this.tell(
+                        tr!(
+                            "批次已加入列表",
+                            "批次已加入清單",
+                            "Batch added to the list"
+                        )
+                        .to_owned(),
+                        cx,
+                    ),
+                    Submitted::Single(pasted) => this.pasted(&text, pasted, window, cx),
+                    Submitted::Batch(batch_id) => {
+                        this.paste
+                            .update(cx, |paste, cx| paste.finish(&text, &[], window, cx));
+                        this.viewing = true;
+                        this.select_batch(batch_id, By::Paste, cx);
+                    }
                 }
             });
         })
@@ -613,12 +665,7 @@ impl Shell {
         self.paste.update(cx, |paste, cx| {
             paste.finish(text, &pasted.refused, window, cx)
         });
-        let target = pasted
-            .created
-            .first()
-            .copied()
-            .or_else(|| pasted.refused.iter().find_map(|refusal| refusal.existing));
-        if let Some(id) = target {
+        if let Some(id) = pasted_target(&pasted) {
             self.select(id, By::Paste, cx);
             self.focus_output = Some(id);
         }
@@ -636,8 +683,7 @@ impl Shell {
     }
 
     fn busy_editing(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.confirm_bulk.is_some()
-            || self.list.read(cx).is_multi()
+        (window.is_window_active() && self.paste.read(cx).typing(window, cx))
             || !matches!(
                 self.clipboard_suppression(window, cx),
                 crate::clipboard::ClipboardSuppression::None
@@ -666,6 +712,7 @@ impl Shell {
         if let Some(clip) = self.clipboard.take() {
             let current = cx.read_from_clipboard().and_then(|item| item.text());
             if current.as_ref() == Some(&clip.text) {
+                clipboard_monitor(cx).note_consumed(&clip.text);
                 self.submit(clip.text, window, cx);
             } else {
                 self.tell(
@@ -1003,7 +1050,7 @@ impl Shell {
             self.sync_clipboard_baseline_if_enabled(cx);
         }
         match by {
-            By::Click | By::Paste => self.viewing = true,
+            By::Click | By::Paste | By::Clipboard => self.viewing = true,
             By::List => self.viewing = false,
             By::Key => {}
         }
@@ -1021,7 +1068,7 @@ impl Shell {
             self.tasks
                 .update(cx, |tasks, cx| tasks.check_output(id, located, cx));
         }
-        if matches!(by, By::Click | By::Paste) {
+        if matches!(by, By::Click | By::Paste | By::Clipboard) {
             self.close_overlay(window, cx);
             if matches!(by, By::Paste)
                 && let Some(SelectedItem::Task(tid)) = item
@@ -1063,96 +1110,55 @@ impl Shell {
         self.tasks.update(cx, |tasks, cx| tasks.tell(text, cx));
     }
 
-    /// 按设置中的 `clipboard_monitor` 同步剪贴板监听：
-    /// - 关闭时停掉后台轮询，绝不读取系统剪贴板；
-    /// - 开启瞬间仅以当前剪贴板摘要作为基线（不自动提交陈旧内容），随后定时轮询新变化。
-    fn sync_clipboard_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let enabled = self.tasks.read(cx).settings().clipboard_monitor;
-        if !enabled {
-            self.clipboard_monitor.disable();
-            self._clipboard_poll = None;
-            self.clipboard = None;
-            return;
-        }
-        if self.clipboard_monitor.is_enabled() {
-            return;
-        }
-        let baseline = cx.read_from_clipboard().and_then(|item| item.text());
-        self.clipboard_monitor
-            .enable_with_baseline(baseline.as_deref());
-        let service = self.tasks.read(cx).service().clone();
+    /// 开启时已有的下载地址只提供入口，绝不自动提交。
+    pub(crate) fn clipboard_baseline(&mut self, baseline: Option<String>, cx: &mut Context<Self>) {
         self.clipboard = baseline.and_then(|text| {
-            let url = clipboard_link(&text, |url| service.is_claimed(url))?;
+            let suggested = clipboard_monitor(cx).is_suggested_page(&text);
+            let url = clipboard_link(&text, |url| {
+                suggested || self.tasks.read(cx).service().is_claimed(url)
+            })?;
             Some(Clip { text, url })
         });
         self.drop_used_clipboard(cx);
-        self._clipboard_poll = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(750))
-                    .await;
-                let keep_going = this.update_in(cx, |this, window, cx| {
-                    if !this.clipboard_monitor.is_enabled() {
-                        return false;
-                    }
-                    this.poll_clipboard_once(window, cx);
-                    true
-                });
-                if !matches!(keep_going, Ok(true)) {
-                    break;
-                }
-            }
-        }));
+        cx.notify();
     }
 
-    fn poll_clipboard_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.clipboard_monitor.is_enabled() {
-            return;
-        }
-        let current = cx.read_from_clipboard().and_then(|item| item.text());
+    pub(crate) fn offer_clipboard(&mut self, text: String, url: Url, cx: &mut Context<Self>) {
+        self.clipboard = Some(Clip { text, url });
+        self.drop_used_clipboard(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clipboard_state(
+        &mut self,
+        current: Option<&str>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> crate::clipboard::ClipboardSuppression {
         if self
             .clipboard
             .as_ref()
-            .is_some_and(|clip| current.as_ref() != Some(&clip.text))
+            .is_some_and(|clip| current != Some(clip.text.as_str()))
         {
             self.clipboard = None;
             cx.notify();
         }
-        let own = crate::clipboard::own_digest();
-        let suppression = self.clipboard_suppression(window, cx);
-        let service = self.tasks.read(cx).service().clone();
-        match self.clipboard_monitor.poll(
-            current.as_deref(),
-            own.as_deref(),
-            suppression,
-            Instant::now(),
-            |url| service.is_claimed(url),
-        ) {
-            crate::clipboard::ClipboardPollOutcome::Ignore => {}
-            crate::clipboard::ClipboardPollOutcome::Submit(downloadable) => {
-                self.submit_from_clipboard_monitor(downloadable, window, cx);
-            }
-            crate::clipboard::ClipboardPollOutcome::InvalidCurl(err) => {
-                let reason = crate::i18n::curl_error(&err);
-                self.paste.update(cx, |paste, cx| paste.refuse(reason, cx));
-                cx.notify();
-            }
-        }
+        self.clipboard_suppression(window, cx)
     }
 
     /// 仅当剪贴板监听处于开启状态时，将当前系统剪贴板同步为已见基线（关闭时绝不读取系统剪贴板）。
     /// 用于关闭请求头面板、离开换源舞台或框内剪切清空时，防止辅助输入态期间的新剪贴板内容在退出瞬间误建单。
     pub(super) fn sync_clipboard_baseline_if_enabled(&mut self, cx: &mut Context<Self>) {
-        if !self.clipboard_monitor.is_enabled() {
+        if !clipboard_monitor(cx).is_enabled() {
             return;
         }
         if let Some(current) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.clipboard_monitor.note_manual_paste(&current);
+            clipboard_monitor(cx).note_consumed(&current);
         }
     }
 
     /// 判断当前窗口对后台剪贴板监听的抑制形态：
-    /// - 活跃输入框聚焦、换源舞台可见、请求头编辑、舞台插件登录会话或插件页模态框活跃时返回 `ConsumedByInput`（推进基线不自动建单）；
+    /// - 粘贴栏有草稿、其他输入框聚焦、换源舞台可见、请求头编辑、舞台插件登录会话或插件页模态框活跃时返回 `ConsumedByInput`（推进基线不自动建单）；
     /// - 设置页/插件页覆层、退出询问、轻量弹出层或内置网页显示中（未聚焦任何文本输入框）时返回 `DeferredByCover`（暂缓处理而不吞掉外部新复制的未消费链接）。
     fn clipboard_suppression(
         &self,
@@ -1167,9 +1173,6 @@ impl Shell {
             && self.replace_input.is_some()
             && !self.list.read(cx).is_multi()
             && (!single_column(window) || self.viewing);
-        let paste_bar = self.paste.read(cx);
-        let paste_focused_in_active_window =
-            window.is_window_active() && paste_bar.typing(window, cx);
         let batch_input_active = self.has_open_batch_popup()
             || self.batch_stage.as_ref().is_some_and(|st| {
                 st.search_input.read(cx).focus_handle(cx).is_focused(window)
@@ -1199,8 +1202,7 @@ impl Shell {
             || replace_stage_visible
             || self.editing_headers.is_some()
             || self.stage_login.is_some()
-            || paste_bar.has_uncommitted_text(cx)
-            || paste_focused_in_active_window
+            || self.paste.read(cx).has_uncommitted_text(cx)
             || batch_input_active
             || overlay_input_active
             || speed_input_focused
@@ -1224,6 +1226,8 @@ impl Shell {
         if self.question.is_some()
             || self.overlay.is_some()
             || self.popover.is_some()
+            || self.confirm_bulk.is_some()
+            || self.list.read(cx).is_multi()
             || self.web_page(cx).is_some()
         {
             return ClipboardSuppression::DeferredByCover;
@@ -1518,7 +1522,7 @@ fn read_settings(tasks: &Entity<Tasks>, cx: &gpui_kit::App) -> Result<Settings, 
 }
 
 /// 剪贴板里的文字 `text` 是不是值得提示的链接：一条 curl 命令，或单独一行的 HLS / DASH 链接（路径以 `.m3u8` 或
-/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及已装插件认领且非 DRM 的网页地址（由 `claimed` 同步判断）。
+/// `.mpd` 结尾的 http(s) 地址）、磁力链接（带 `xt` 参数）、以及插件认领或监听期间已提示的网页地址。
 /// 其余普通网址不提示。
 fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url> {
     let text = text.trim();
@@ -1668,7 +1672,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_streams_magnets_claimed_pages_and_curl_commands_are_offered_from_the_clipboard() {
+    fn clipboard_baseline_only_offers_streams_magnets_known_pages_and_curl_commands() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let none = |_: &Url| false;
         let only_video = |url: &Url| url.host_str() == Some("video.example");

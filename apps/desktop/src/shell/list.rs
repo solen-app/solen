@@ -204,6 +204,8 @@ pub enum By {
     Click,
     /// 粘贴建出来的，或粘贴的种子已在任务里
     Paste,
+    /// 监听自动添加，保留筛选外的任务详情，不抢占文件名输入焦点
+    Clipboard,
     /// 上下键
     Key,
     /// 选中的任务没了、换到旁边的；原来没有任务、有了第一个
@@ -239,7 +241,7 @@ pub struct TaskList {
     /// 类型筛选
     kind_filter: KindFilter,
     compact: bool,
-    /// 用户主动新建的对象允许在筛选结果外查看，直到下次切换任务或筛选。
+    /// 新建的对象允许在筛选结果外查看，直到下次切换任务或筛选。
     reviewing: Option<SelectedItem>,
     /// 要选中、还没加进列表的对象（粘贴的结果可能比事件先到）：加进来时选中它
     wanted: Option<(SelectedItem, By)>,
@@ -443,7 +445,7 @@ impl TaskList {
             });
         self.clear_multi(cx);
         self.wanted = None;
-        self.reviewing = (by == By::Paste).then_some(target);
+        self.reviewing = matches!(by, By::Paste | By::Clipboard).then_some(target);
         self.selected = Some(target);
         self.anchor = self.selected();
         if let Some((index, _)) =

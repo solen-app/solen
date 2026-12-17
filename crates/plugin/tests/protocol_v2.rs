@@ -1068,7 +1068,11 @@ nav = {"type": "navigation", "key": "folder", "label": "目录", "action": "open
        "items": [{"id": str(i), "title": "目录", "avatar_jpeg": avatar} for i in range(90)],
        "tools": [{"id": "refresh", "label": "刷新", "send": []}]}
 first = {"rev": 1, "title": "目录", "blocks": [nav], "actions": []}
+guard = receive()
+assert guard["flow"] == "guard" and guard["event"] == "open"
+reply(guard, {"view": first})
 req = receive()
+assert req["flow"] == "main" and req["event"] == "open"
 data = json.dumps({"id": req["id"], "ok": {"view": first}}).encode("ascii") + b"\n"
 split = data.rindex(b"\\u") + 2
 sys.stdout.buffer.write(data[:split])
@@ -1094,8 +1098,9 @@ req = receive()
 assert req["action"] == "import" and req["values"] == {"files": ["c", "a"]} and req["rev"] == 3
 results = {"entries": [{"url": "https://example.test/" + i} for i in req["values"]["files"]]}
 reply(req, results)
-reply(receive(), {"view": first})
-reply(receive(), results)
+req = receive()
+assert req["flow"] == "guard" and req["action"] == "open"
+reply(req, results)
 reply(receive(), {})
 "#,
     )
@@ -1107,22 +1112,27 @@ reply(receive(), {})
         Duration::from_secs(10),
     );
     let cancel = CancellationToken::new();
+    // 两个会话共用一个进程。启动和握手由运行器限时，10 秒只计分段读取和并发调速。
+    let (mut guard, _) = runner
+        .open_browse("guard", "media", None, None, &cancel)
+        .await
+        .expect("打开导航校验会话失败");
     let change_speed = async {
         while !dir.join("data/partial").is_file() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         runner.update_control(None, Some(Some(7777)), None).await;
+        Ok(())
     };
-    let (mut flow, first) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
+    let ((mut flow, first), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
             runner.open_browse("main", "media", None, None, &cancel),
             change_speed
         )
-        .0
     })
     .await
-    .unwrap()
-    .unwrap();
+    .expect("分段读取和并发调速超过 10 秒")
+    .expect("打开分段响应的浏览会话失败");
     let BrowseStep::View(view) = first else {
         panic!("应先返回目录")
     };
@@ -1169,12 +1179,8 @@ reply(receive(), {})
     };
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].url.as_deref(), Some("https://example.test/c"));
-    let (mut flow, _) = runner
-        .open_browse("guard", "media", None, None, &cancel)
-        .await
-        .unwrap();
     assert!(matches!(
-        flow.submit_browse("open", &values, &cancel).await,
+        guard.submit_browse("open", &values, &cancel).await,
         Err(PluginError::Crashed(msg)) if msg.contains("导航")
     ));
     runner.stop_workers().await;

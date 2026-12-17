@@ -110,7 +110,6 @@ impl Shell {
             .and_then(|item| item.text())
             .unwrap_or_default();
         crate::clipboard::mark_consumed(&text);
-        self.clipboard_monitor.note_manual_paste(&text);
         if editor.update(cx, |editor, cx| editor.paste_command(&text, cx)) {
             self.save_headers(true, window, cx);
         }
@@ -161,7 +160,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         crate::clipboard::mark_consumed(&raw);
-        self.clipboard_monitor.note_manual_paste(&raw);
         if let Some((_, input)) = self
             .replace_input
             .as_ref()
@@ -199,8 +197,6 @@ impl Shell {
         if text.trim().is_empty() {
             return;
         }
-        crate::clipboard::mark_consumed(&text);
-        self.clipboard_monitor.note_manual_paste(&text);
         self.replace_source_with(id, ReplaceInput::Pasted(text), true, window, cx);
     }
 
