@@ -442,21 +442,10 @@ impl Shared {
                     return;
                 };
                 let op_cancel = flow.begin_op_token();
-                let polled = tokio::select! {
-                    res = sess.poll_login(&op_cancel) => Some(res),
-                    () = poll_token.cancelled() => {
-                        op_cancel.cancel();
-                        None
-                    }
-                    () = tokio::time::sleep_until(deadline) => {
-                        op_cancel.cancel();
-                        None
-                    }
-                };
+                // 切换登录方式和二维码到期只停止后续轮询。已写入的请求必须收完响应，
+                // 以便下一次提交使用同一连接。关闭整个会话时由 op_cancel 终止请求。
+                let polled = sess.poll_login(&op_cancel).await;
                 flow.clear_op_token();
-                let Some(polled) = polled else {
-                    break;
-                };
                 match polled {
                     Ok(LoginStep::Pending) => {
                         drop(session_guard);
@@ -538,6 +527,53 @@ impl Shared {
         }
     }
 
+    // 校验版本、输入并登记动作必须共用一次写锁，等待在途请求期间仍禁止重复提交。
+    fn prepare_flow_submission(
+        &self,
+        state: &watch::Sender<PluginFlowSnapshot>,
+        expected_rev: Option<u32>,
+        action: &str,
+        mut values: BTreeMap<String, serde_json::Value>,
+    ) -> Result<(u32, BTreeMap<String, serde_json::Value>), Error> {
+        let mut prepared = Err(Error::InvalidInput("插件页面尚未就绪".to_owned()));
+        if state.send_if_modified(|snap| {
+            let PluginFlowPhase::Showing {
+                view,
+                busy_action,
+                inline_error,
+                ..
+            } = &mut snap.phase
+            else {
+                return false;
+            };
+            if expected_rev.is_some_and(|rev| view.rev != rev) {
+                prepared = Err(Error::InvalidInput("插件页面已更新，请重新选择".to_owned()));
+                return false;
+            }
+            if busy_action.is_some() {
+                prepared = Err(Error::InvalidInput("正在提交上一步操作，请稍候".to_owned()));
+                return false;
+            }
+            prepared = match view.prepare_submission(action, &values) {
+                Ok(values) => {
+                    *busy_action = Some(action.to_owned());
+                    *inline_error = None;
+                    Ok((view.rev, values))
+                }
+                Err(err) => {
+                    let hint = format_submit_validation_error(&err);
+                    *inline_error = Some(hint.clone());
+                    Err(Error::InvalidInput(hint))
+                }
+            };
+            true
+        }) {
+            self.plugin_flows.bump();
+        }
+        wipe_submission_values(&mut values);
+        prepared
+    }
+
     /// 提交插件 `login` 当前视图的一个动作（敏感字段在构造请求后立即擦除）。
     pub(super) fn submit_plugin_login(
         self: &Arc<Self>,
@@ -557,59 +593,23 @@ impl Shared {
                 wipe_submission_values(&mut values);
                 return Err(Error::InvalidInput("登录会话已结束，请重新打开".to_owned()));
             };
-            let prepared = {
-                let current = flow.state_tx.borrow().clone();
-                let PluginFlowPhase::Showing {
-                    view, busy_action, ..
-                } = current.phase
-                else {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("登录视图尚未就绪".to_owned()));
-                };
-                if busy_action.is_some() {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("正在提交上一步操作，请稍候".to_owned()));
-                }
-                match view.prepare_submission(&action, &values) {
-                    Ok(prepared) => prepared,
-                    Err(err) => {
-                        wipe_submission_values(&mut values);
-                        let hint = format_submit_validation_error(&err);
-                        flow.state_tx.send_modify(|snap| {
-                            if let PluginFlowPhase::Showing { inline_error, .. } = &mut snap.phase {
-                                *inline_error = Some(hint.clone());
-                            }
-                        });
-                        shared.plugin_flows.bump();
-                        return Err(Error::InvalidInput(hint));
-                    }
-                }
-            };
-            wipe_submission_values(&mut values);
-
-            flow.stop_polling();
-            flow.state_tx.send_modify(|snap| {
-                if let PluginFlowPhase::Showing {
-                    busy_action,
-                    inline_error,
-                    ..
-                } = &mut snap.phase
-                {
-                    *busy_action = Some(action.clone());
-                    *inline_error = None;
-                }
-            });
-            shared.plugin_flows.bump();
-
+            let (rev, mut prepared_to_send) =
+                shared.prepare_flow_submission(&flow.state_tx, None, &action, values)?;
             let mut session_guard = flow.session.lock().await;
             if flow.closed.load(Ordering::Acquire) {
+                wipe_submission_values(&mut prepared_to_send);
                 return Ok(());
             }
             let Some(sess) = session_guard.as_mut() else {
+                wipe_submission_values(&mut prepared_to_send);
                 return Err(Error::InvalidInput("登录会话已关闭".to_owned()));
             };
+            if sess.current_rev() != rev {
+                wipe_submission_values(&mut prepared_to_send);
+                return Err(Error::InvalidInput("登录页面已更新，请重新选择".to_owned()));
+            }
+            flow.stop_polling();
             let op_cancel = flow.begin_op_token();
-            let mut prepared_to_send = prepared;
             let submitted = sess
                 .submit_login(&action, &prepared_to_send, &op_cancel)
                 .await;
@@ -1809,45 +1809,8 @@ impl Shared {
                     shared.plugins.unavailable_reason(&flow.plugin_id),
                 ));
             };
-            // 在同一个写锁内校验并登记动作。提交可等待首栏同步，但同一页不能重复提交。
-            let mut prepared = Err(Error::InvalidInput("浏览视图尚未就绪".to_owned()));
-            let changed = flow.state_tx.send_if_modified(|snap| {
-                let PluginFlowPhase::Showing {
-                    view,
-                    busy_action,
-                    inline_error,
-                    ..
-                } = &mut snap.phase
-                else {
-                    return false;
-                };
-                if view.rev != rev {
-                    prepared = Err(Error::InvalidInput("浏览页面已更新，请重新选择".to_owned()));
-                    return false;
-                }
-                if busy_action.is_some() {
-                    prepared = Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
-                    return false;
-                }
-                prepared = match view.prepare_submission(&action, &values) {
-                    Ok(values) => {
-                        *busy_action = Some(action.clone());
-                        *inline_error = None;
-                        Ok(values)
-                    }
-                    Err(err) => {
-                        let hint = format_submit_validation_error(&err);
-                        *inline_error = Some(hint.clone());
-                        Err(Error::InvalidInput(hint))
-                    }
-                };
-                true
-            });
-            wipe_submission_values(&mut values);
-            if changed {
-                shared.plugin_flows.bump();
-            }
-            let mut prepared_to_send = prepared?;
+            let (_, mut prepared_to_send) =
+                shared.prepare_flow_submission(&flow.state_tx, Some(rev), &action, values)?;
             let mut session_guard = flow.session.lock().await;
             if flow.cancel.is_cancelled() {
                 wipe_submission_values(&mut prepared_to_send);

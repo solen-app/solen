@@ -3789,3 +3789,112 @@ plugin.run()
     });
     service.close().unwrap();
 }
+
+#[test]
+fn switching_login_during_a_qr_poll_uses_only_the_current_view() {
+    let dir = test_dir("switch-login");
+    let rt = Runtime::new().unwrap();
+    let pkg = dir.join("login");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "id": "signin", "name": "Sign in", "version": "1.0.0",
+            "protocol": 2, "min_solen_version": "0.7.0", "entry": "main.py",
+            "runtimes": ["python"], "ops": ["login","logout","resolve"],
+            "claims": [{"hosts":["signin.test"]}],
+            "session": {"mode": "stateless"}, "ui": {"version": 1}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(pkg.join("main.py"), r#"from pathlib import Path
+import time
+import solen_plugin
+plugin = solen_plugin.Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on("login")
+def login(ctx, req):
+    event = req["event"]
+    data = Path(ctx.data_dir)
+    if event == "cancel":
+        return {"cancelled": True}
+    if event == "open":
+        return {"view": {"rev": 1, "title": "Sign in",
+                "blocks": [{"type": "qr", "payload": "https://signin.test/qr", "expires_in": 60, "poll_ms": 1000}],
+                "actions": [{"id": "manual", "label": "Phone", "send": []}]}}
+    if event == "poll":
+        (data / "polling").touch()
+        while not (data / "release").exists():
+            time.sleep(0.01)
+        if not (data / "scanned").exists():
+            return {"pending": True}
+    else:
+        assert req["rev"] == 1 and req["action"] == "manual"
+    title = "Scanned" if event == "poll" else "Phone"
+    return {"view": {"rev": 2, "title": title, "blocks": [{"type": "note", "text": title}],
+            "actions": [{"id": "next", "label": "Next", "send": []}]}}
+
+@plugin.on("logout")
+def logout(ctx, req):
+    return {}
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    solen_plugin.fail("other", "No files")
+
+plugin.run()
+"#).unwrap();
+    let (service, _events) = open_service_and_install(
+        &rt,
+        &dir,
+        "http://127.0.0.1:1/index.json",
+        vec![("signin", pkg)],
+    );
+    let data = dir.join("plugins/installed/signin/data");
+    rt.block_on(async {
+        for scanned in [false, true] {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let mut rx = service.open_plugin_login("signin", true).unwrap();
+                let id = rx.borrow().flow_id.clone();
+                while !data.join("polling").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let submit = service.submit_plugin_login("signin", &id, "manual", BTreeMap::new());
+                rx.wait_for(|snap| {
+                    matches!(
+                        &snap.phase,
+                        PluginFlowPhase::Showing {
+                            busy_action: Some(_),
+                            ..
+                        }
+                    )
+                })
+                .await
+                .unwrap();
+                if scanned {
+                    std::fs::write(data.join("scanned"), []).unwrap();
+                }
+                std::fs::write(data.join("release"), []).unwrap();
+                assert_eq!(submit.await.unwrap().is_ok(), !scanned);
+                rx.wait_for(|snap| {
+                    matches!(&snap.phase,PluginFlowPhase::Showing{view,busy_action:None,..}
+                    if view.rev==2 && view.title==if scanned {"Scanned"}else{"Phone"})
+                })
+                .await
+                .unwrap();
+                service
+                    .cancel_plugin_login("signin", Some(&id))
+                    .await
+                    .unwrap();
+                if !scanned {
+                    std::fs::remove_file(data.join("polling")).unwrap();
+                    std::fs::remove_file(data.join("release")).unwrap();
+                }
+            })
+            .await
+            .expect("切换登录方式或扫码后更新视图超时");
+        }
+    });
+    service.close().unwrap();
+}
