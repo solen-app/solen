@@ -169,6 +169,7 @@ impl ActiveDetailFlow {
             value,
             action,
             tools,
+            ..
         } = &view.blocks[index]
         else {
             unreachable!("只为导航块创建导航栏")
@@ -193,7 +194,7 @@ impl ActiveDetailFlow {
             .pb(px(10.))
             .gap(px(3.));
         let mut visible = 0;
-        for (i, item) in items.iter().enumerate() {
+        for item in items {
             let title = i18n::plugin(&item.title, &item.title_i18n).to_owned();
             let detail = item
                 .detail
@@ -210,7 +211,7 @@ impl ActiveDetailFlow {
             visible += 1;
             let selected = value.as_ref() == Some(&item.id);
             let button = div()
-                .id(SharedString::from(format!("flow-nav-{key}-{i}")))
+                .id(SharedString::from(format!("flow-nav-{index}-{}", item.id)))
                 .flex_none()
                 .flex()
                 .items_center()

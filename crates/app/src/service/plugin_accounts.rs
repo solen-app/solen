@@ -82,7 +82,7 @@ impl PluginFlows {
         }
         lock(&self.browses)
             .values()
-            .any(|b| b.plugin_id == plugin_id && !b.closed.load(Ordering::Acquire))
+            .any(|b| b.plugin_id == plugin_id && !b.cancel.is_cancelled())
     }
 }
 
@@ -141,22 +141,7 @@ pub(super) struct ActiveBrowseFlow {
     account_id: Option<String>,
     state_tx: watch::Sender<PluginFlowSnapshot>,
     session: tokio::sync::Mutex<Option<FlowSession>>,
-    op_cancel: Mutex<Option<CancellationToken>>,
-    closed: AtomicBool,
-}
-
-impl ActiveBrowseFlow {
-    fn begin_op_token(&self) -> CancellationToken {
-        let token = CancellationToken::new();
-        if let Some(prev) = lock(&self.op_cancel).replace(token.clone()) {
-            prev.cancel();
-        }
-        token
-    }
-
-    fn clear_op_token(&self) {
-        lock(&self.op_cancel).take();
-    }
+    cancel: CancellationToken,
 }
 
 /// 从视图中提取唯一的 `qr` 块参数 `(expires_in_secs, poll_interval_ms)`。
@@ -1233,10 +1218,7 @@ impl Shared {
                 .collect()
         };
         for flow in removed {
-            flow.closed.store(true, Ordering::Release);
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
+            flow.cancel.cancel();
             flow.state_tx.send_modify(|snap| {
                 snap.phase = PluginFlowPhase::Cancelled { timed_out: false };
             });
@@ -1359,10 +1341,7 @@ impl Shared {
             .map(|(_, f)| f)
             .collect();
         for flow in browse_flows {
-            flow.closed.store(true, Ordering::Release);
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
+            flow.cancel.cancel();
             if let Some(sess) = flow.session.lock().await.take() {
                 let _ = sess.cancel().await;
             }
@@ -1452,8 +1431,7 @@ impl Shared {
             account_id: account_id.clone(),
             state_tx,
             session: tokio::sync::Mutex::new(None),
-            op_cancel: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
         });
         lock(&self.plugin_flows.browses).insert(flow_id.clone(), flow.clone());
         drop(store);
@@ -1463,25 +1441,23 @@ impl Shared {
         let entry_owned = entry_key.to_owned();
         self.runtime.spawn(async move {
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
                 return;
             }
             if let Err(err) = shared.plugins.ensure_runtimes().await {
                 shared.fail_browse_flow(&flow, &runner, err);
                 return;
             }
-            let op_cancel = flow.begin_op_token();
             let opened = runner
                 .open_browse(
                     &flow.flow_id,
                     &entry_owned,
                     account_id.as_deref(),
                     proxy_url.as_ref(),
-                    &op_cancel,
+                    &flow.cancel,
                 )
                 .await;
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
                 if let Ok((sess, _)) = opened {
                     let _ = sess.cancel().await;
                 }
@@ -1509,12 +1485,16 @@ impl Shared {
         runner: &Arc<Runner>,
         step: BrowseStep,
     ) {
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.cancel.is_cancelled() {
             return;
         }
         match step {
             BrowseStep::View(view) => {
+                let pending = view.navigation_pending().then_some(view.rev);
                 flow.state_tx.send_modify(|snap| {
+                    if flow.cancel.is_cancelled() {
+                        return;
+                    }
                     snap.phase = PluginFlowPhase::Showing {
                         view,
                         busy_action: None,
@@ -1524,6 +1504,9 @@ impl Shared {
                     };
                 });
                 self.plugin_flows.bump();
+                if let Some(rev) = pending {
+                    self.watch_navigation(flow.clone(), runner.clone(), rev);
+                }
             }
             BrowseStep::Entries(raw_entries) => {
                 let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
@@ -1568,6 +1551,63 @@ impl Shared {
                 }
             }
         }
+    }
+
+    // 只在当前页等待首栏。同步可能一直没有新增条目，逐步降低查询频率。
+    fn watch_navigation(
+        self: &Arc<Self>,
+        flow: Arc<ActiveBrowseFlow>,
+        runner: Arc<Runner>,
+        rev: u32,
+    ) {
+        let weak = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            let mut delay = Duration::from_millis(500);
+            loop {
+                tokio::select! {
+                    () = flow.cancel.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                let mut guard = flow.session.lock().await;
+                let Some(session) = guard.as_mut() else {
+                    return;
+                };
+                if flow.cancel.is_cancelled()
+                    || flow.state_tx.is_closed()
+                    || !matches!(&flow.state_tx.borrow().phase, PluginFlowPhase::Showing {
+                        view, busy_action: None, ..
+                    } if view.rev == rev && view.navigation_pending())
+                {
+                    return;
+                }
+                let Some(shared) = weak.upgrade() else { return };
+                match session.poll_navigation(&flow.cancel).await {
+                    Ok(None) => delay = (delay * 2).min(Duration::from_secs(5)),
+                    Ok(Some(updated)) => {
+                        // 保留同步期间用户刚提交的动作和输入校验错误。
+                        if flow.state_tx.send_if_modified(|snap| {
+                            if let PluginFlowPhase::Showing { view, .. } = &mut snap.phase
+                                && view.rev == rev
+                                && !flow.cancel.is_cancelled()
+                            {
+                                *view = updated;
+                                return true;
+                            }
+                            false
+                        }) {
+                            shared.plugin_flows.bump();
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        *guard = None;
+                        drop(guard);
+                        shared.fail_browse_flow(&flow, &runner, err);
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     async fn verify_browse_entries(
@@ -1647,7 +1687,7 @@ impl Shared {
         err: PluginError,
     ) {
         lock(&self.plugin_flows.browses).remove(&flow.flow_id);
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.cancel.is_cancelled() {
             return;
         }
         if let PluginError::Broken(reason) = &err {
@@ -1701,72 +1741,59 @@ impl Shared {
                     shared.plugins.unavailable_reason(&flow.plugin_id),
                 ));
             };
-            // 提交前先独占会话。排队等待会把同一页的第二次点击应用到下一页。
-            let Ok(mut session_guard) = flow.session.try_lock() else {
-                wipe_submission_values(&mut values);
-                return Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
-            };
-            let prepared = {
-                let current = flow.state_tx.borrow().clone();
+            // 在同一个写锁内校验并登记动作。提交可等待首栏同步，但同一页不能重复提交。
+            let mut prepared = Err(Error::InvalidInput("浏览视图尚未就绪".to_owned()));
+            let changed = flow.state_tx.send_if_modified(|snap| {
                 let PluginFlowPhase::Showing {
-                    view, busy_action, ..
-                } = current.phase
-                else {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("浏览视图尚未就绪".to_owned()));
-                };
-                if view.rev != rev {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("浏览页面已更新，请重新选择".to_owned()));
-                }
-                if busy_action.is_some() {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
-                }
-                match view.prepare_submission(&action, &values) {
-                    Ok(prepared) => prepared,
-                    Err(err) => {
-                        wipe_submission_values(&mut values);
-                        let hint = format_submit_validation_error(&err);
-                        flow.state_tx.send_modify(|snap| {
-                            if let PluginFlowPhase::Showing { inline_error, .. } = &mut snap.phase {
-                                *inline_error = Some(hint.clone());
-                            }
-                        });
-                        shared.plugin_flows.bump();
-                        return Err(Error::InvalidInput(hint));
-                    }
-                }
-            };
-            wipe_submission_values(&mut values);
-
-            flow.state_tx.send_modify(|snap| {
-                if let PluginFlowPhase::Showing {
+                    view,
                     busy_action,
                     inline_error,
                     ..
                 } = &mut snap.phase
-                {
-                    *busy_action = Some(action.clone());
-                    *inline_error = None;
+                else {
+                    return false;
+                };
+                if view.rev != rev {
+                    prepared = Err(Error::InvalidInput("浏览页面已更新，请重新选择".to_owned()));
+                    return false;
                 }
+                if busy_action.is_some() {
+                    prepared = Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
+                    return false;
+                }
+                prepared = match view.prepare_submission(&action, &values) {
+                    Ok(values) => {
+                        *busy_action = Some(action.clone());
+                        *inline_error = None;
+                        Ok(values)
+                    }
+                    Err(err) => {
+                        let hint = format_submit_validation_error(&err);
+                        *inline_error = Some(hint.clone());
+                        Err(Error::InvalidInput(hint))
+                    }
+                };
+                true
             });
-            shared.plugin_flows.bump();
-
-            if flow.closed.load(Ordering::Acquire) {
+            wipe_submission_values(&mut values);
+            if changed {
+                shared.plugin_flows.bump();
+            }
+            let mut prepared_to_send = prepared?;
+            let mut session_guard = flow.session.lock().await;
+            if flow.cancel.is_cancelled() {
+                wipe_submission_values(&mut prepared_to_send);
                 return Ok(());
             }
             let Some(sess) = session_guard.as_mut() else {
+                wipe_submission_values(&mut prepared_to_send);
                 return Err(Error::InvalidInput("浏览会话已关闭".to_owned()));
             };
-            let op_cancel = flow.begin_op_token();
-            let mut prepared_to_send = prepared;
             let submitted = sess
-                .submit_browse(&action, &prepared_to_send, &op_cancel)
+                .submit_browse(&action, &prepared_to_send, &flow.cancel)
                 .await;
             wipe_submission_values(&mut prepared_to_send);
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
                 return Ok(());
             }
             match submitted {
@@ -1796,10 +1823,7 @@ impl Shared {
             let Some(flow) = flow else {
                 return;
             };
-            flow.closed.store(true, Ordering::Release);
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
+            flow.cancel.cancel();
             flow.state_tx.send_modify(|snap| {
                 snap.phase = PluginFlowPhase::Cancelled { timed_out: false };
             });

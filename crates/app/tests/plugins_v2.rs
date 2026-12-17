@@ -3662,3 +3662,111 @@ if __name__ == "__main__":
 
     service.close().unwrap();
 }
+
+#[test]
+fn browse_late_navigation_updates_idle_page_and_accepts_click_during_poll() {
+    let dir = test_dir("late-navigation");
+    let rt = Runtime::new().unwrap();
+    let pkg = dir.join("library");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "id": "library", "name": "Library", "version": "1.0.0",
+            "protocol": 2, "min_solen_version": "0.7.0", "entry": "main.py",
+            "runtimes": ["python"], "ops": ["browse"], "claims": [],
+            "session": {"mode": "multiplex", "scope": "plugin"},
+            "ui": {"version": 2, "entries": [{"key": "photos", "op": "browse", "label": "Photos"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"from pathlib import Path
+import time
+import solen_plugin
+
+plugin = solen_plugin.Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+items = [{"id": "all", "title": "All"}, {"id": "new", "title": "New"}]
+
+@plugin.on("browse")
+def browse(ctx, req):
+    event = req["event"]
+    if event == "cancel":
+        return {"cancelled": True}
+    if event == "poll":
+        data = Path(ctx.data_dir)
+        if req["rev"] == 1 and not (data / "ready").exists():
+            (data / "ready").touch()
+            return {"pending": True}
+        if req["rev"] == 2:
+            (data / "polling").touch()
+            while not (data / "release").exists():
+                time.sleep(0.01)
+        return {"items": items}
+    rev = 1 if event == "open" else req["rev"] + 1
+    selected = "all" if rev == 1 else req["values"]["folder"]
+    nav = {"type": "navigation", "key": "folder", "action": "pick", "label": "Folders",
+           "items": items[:1] if rev == 1 else items, "value": selected, "pending": rev < 3}
+    return {"view": {"title": selected, "rev": rev, "blocks": [nav], "actions": []}}
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let (service, _events) = open_service_and_install(
+        &rt,
+        &dir,
+        "http://127.0.0.1:1/index.json",
+        vec![("library", pkg)],
+    );
+    let data = dir.join("plugins/installed/library/data");
+    let mut rx = service.open_plugin_browse("library", "photos").unwrap();
+    let flow = rx.borrow().flow_id.clone();
+    let pick = |rev, id: &str| {
+        service.submit_plugin_browse(
+            &flow,
+            rev,
+            "pick",
+            BTreeMap::from([("folder".to_owned(), serde_json::json!(id))]),
+        )
+    };
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            rx.wait_for(|s| {
+                matches!(&s.phase, PluginFlowPhase::Showing {view, ..}
+                if view.rev == 1 && !view.navigation_pending())
+            })
+            .await
+            .unwrap();
+            pick(1, "new").await.unwrap().unwrap();
+            while !data.join("polling").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let click = pick(2, "all");
+            rx.wait_for(|s| {
+                matches!(
+                    &s.phase,
+                    PluginFlowPhase::Showing {
+                        busy_action: Some(_),
+                        ..
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            assert!(pick(2, "new").await.unwrap().is_err());
+            std::fs::write(data.join("release"), []).unwrap();
+            click.await.unwrap().unwrap();
+            assert!(
+                matches!(&rx.borrow().phase, PluginFlowPhase::Showing {view, busy_action: None, ..}
+                if view.rev == 3 && view.title == "all")
+            );
+            service.cancel_plugin_browse(&flow).await.unwrap();
+        })
+        .await
+        .expect("首栏自动同步或同步期间提交超时");
+    });
+    service.close().unwrap();
+}

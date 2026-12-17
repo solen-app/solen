@@ -1439,7 +1439,7 @@ impl PluginsView {
     fn on_detail_flow_updated(
         &mut self,
         flow_id: &str,
-        next: PluginFlowSnapshot,
+        mut next: PluginFlowSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1508,6 +1508,24 @@ impl PluginsView {
             | PluginFlowPhase::Showing { .. }
             | PluginFlowPhase::Failed { .. } => {
                 if let Some(active) = self.active_flow.as_mut() {
+                    // 首栏更新可能在本地点击后、服务登记动作前送达。同一版视图仍须禁止重复点击。
+                    if active.kind == FlowKind::Browse
+                        && let PluginFlowPhase::Showing {
+                            view: previous,
+                            busy_action: Some(action),
+                            ..
+                        } = &active.snapshot.phase
+                        && let PluginFlowPhase::Showing {
+                            view,
+                            busy_action,
+                            inline_error: None,
+                            ..
+                        } = &mut next.phase
+                        && previous.rev == view.rev
+                        && busy_action.is_none()
+                    {
+                        *busy_action = Some(action.clone());
+                    }
                     active
                         .navigation
                         .advance(&active.snapshot.phase, &next.phase);
