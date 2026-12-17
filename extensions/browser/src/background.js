@@ -496,19 +496,15 @@ async function resolveTabContext(tabId, fallbackIncognito = false) {
  * 将单条下载提交给 Solen 桌面端（自动接管 / 右键 / 弹窗 / 悬浮条共用）。
  * 返回主程序原始应答；调用方仅在 `reply.ok && reply.accepted` 时才可取消浏览器下载。
  */
-async function submitSingleDownload({
-  mode,
-  url,
-  pageUrl,
-  filename,
-  incognito,
-  cookieStoreId,
-  method = "GET",
-  strictSameSiteCookies = false,
-}) {
+async function submitSingleDownload({ cookieStoreId, strictSameSiteCookies = false, ...download }) {
+  const { url, pageUrl, incognito } = download;
   const headers = await collectHeaders(url, pageUrl, cookieStoreId, Boolean(incognito), {
     strictSameSiteCookies,
   });
+  return sendSingleDownload(download, headers);
+}
+
+async function sendSingleDownload({ mode, url, pageUrl, filename, incognito, method = "GET" }, headers) {
   const reply = await bridge.request(
     "download",
     {
@@ -713,6 +709,10 @@ async function evaluateAndTakeoverDownload(item) {
 
     if (!verdict.takeover) return;
 
+    // 下载通知可能先于同址 POST。握手、读取 Cookie 和暂停期间到达的新请求会使原匹配失效。
+    const headers = await collectHeaders(downloadUrl, referrer, ctx.cookieStoreId, ctx.incognito);
+    if (requests.candidate(item) !== request) return;
+
     // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
     const pause = !api.downloads.onDeterminingFilename;
     if (pause) {
@@ -720,15 +720,15 @@ async function evaluateAndTakeoverDownload(item) {
     }
     let accepted = false;
     try {
-      const reply = await submitSingleDownload({
+      if (pause && requests.candidate(item) !== request) return;
+      const reply = await sendSingleDownload({
         mode: "auto",
         url: downloadUrl,
         pageUrl: referrer,
         filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
         incognito: ctx.incognito,
-        cookieStoreId: ctx.cookieStoreId,
         method: "GET",
-      });
+      }, headers);
       accepted = reply?.ok === true && reply.accepted === true;
       if (!accepted) {
         recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
