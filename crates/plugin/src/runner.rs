@@ -2366,6 +2366,8 @@ fn prepare_dirs_and_sdk_at(
 enum FlowBackend {
     Multiplex(Option<MultiplexFlowLease>),
     Stateless(Option<Box<Worker>>),
+    // 后台请求已结束且已释放租约，稍后的显式取消须报告此次会话清理的结果。
+    CleanupFailed(PluginError),
 }
 
 #[derive(serde::Serialize)]
@@ -2426,7 +2428,9 @@ impl FlowSession {
     pub fn is_finished(&self) -> bool {
         matches!(
             self.backend,
-            FlowBackend::Multiplex(None) | FlowBackend::Stateless(None)
+            FlowBackend::Multiplex(None)
+                | FlowBackend::Stateless(None)
+                | FlowBackend::CleanupFailed(_)
         )
     }
 
@@ -2661,12 +2665,11 @@ impl FlowSession {
     }
 
     /// 幂等取消交互会话：发送 `event: "cancel"`（5 秒确认限时），若为 `login` 临时槽则随即优雅关停临时子进程。
+    /// 若在途请求已触发会话清理，直接返回清理结果，不重复发送。
     pub async fn cancel(mut self) -> Result<(), PluginError> {
-        if self.is_finished() {
-            return Ok(());
-        }
         self.current_view = None;
         match &mut self.backend {
+            FlowBackend::CleanupFailed(error) => Err(error.clone()),
             FlowBackend::Multiplex(lease_opt) => {
                 let Some(lease) = lease_opt.take() else {
                     return Ok(());
@@ -2751,7 +2754,11 @@ impl FlowSession {
                 let mut opts = CallOptions::standard(CallTimeout::Fixed(timeout), suppress_stderr);
                 opts.allow_when_draining = true;
                 match self.runner.current_control().await {
-                    Ok(state) => lease.proc().call((req, state), opts, |_| {}, cancel).await,
+                    Ok(state) => {
+                        // 后续请求不携带代理参数，插件使用已确认的进程代理。
+                        self.direct = state.proxy.is_empty();
+                        lease.proc().call((req, state), opts, |_| {}, cancel).await
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -2767,7 +2774,9 @@ impl FlowSession {
                 self.current_view = view;
                 result
             }
-            FlowBackend::Multiplex(None) => unreachable!("未结束的会话必须持有进程"),
+            FlowBackend::Multiplex(None) | FlowBackend::CleanupFailed(_) => {
+                unreachable!("未结束的会话必须持有进程")
+            }
         };
         match result {
             Ok(reply) => self.accept_reply(reply, background).await,
@@ -2829,6 +2838,7 @@ impl FlowSession {
 
     async fn finish_backend_cleanly(&mut self) {
         match &mut self.backend {
+            FlowBackend::CleanupFailed(_) => unreachable!("清理失败的会话不能继续请求"),
             FlowBackend::Multiplex(lease_opt) => {
                 if let Some(lease) = lease_opt.take() {
                     let proc = lease.proc().clone();
@@ -2860,6 +2870,7 @@ impl FlowSession {
     async fn terminate_on_error(&mut self, mut error: PluginError) -> PluginError {
         self.current_view = None;
         match &mut self.backend {
+            FlowBackend::CleanupFailed(_) => unreachable!("清理失败的会话不能继续请求"),
             FlowBackend::Multiplex(lease_opt) => {
                 if let Some(lease) = lease_opt.take() {
                     let proc = lease.proc();
@@ -2877,8 +2888,12 @@ impl FlowSession {
                             )
                             .await
                     {
-                        // 账号失效仍需由服务层更新本地登录状态。
                         let message = format!("{error}。清理插件会话失败：{cleanup}");
+                        self.backend = FlowBackend::CleanupFailed(cleanup);
+                        if matches!(error, PluginError::Cancelled) {
+                            return error;
+                        }
+                        // 账号失效仍需由服务层更新本地登录状态。
                         if let PluginError::AccountRequired {
                             message: detail, ..
                         } = &mut error

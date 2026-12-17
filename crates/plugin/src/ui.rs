@@ -48,7 +48,7 @@ const MAX_LIST_ITEM_ID_LEN: usize = 128;
 const MAX_LABEL_LEN: usize = 256;
 /// 提示和多行附文的最大字节长度。
 const MAX_MULTILINE_LEN: usize = 4096;
-/// 普通文本输入初值的最大字节长度。
+/// 普通文本输入初值和提交值的最大 UTF-8 字节长度。
 const MAX_TEXT_VALUE_LEN: usize = 4096;
 /// 单次 `browse` 返回的最大候选条目数。
 const MAX_BROWSE_ENTRIES: usize = 5000;
@@ -411,6 +411,7 @@ pub enum UiBlock {
         label: String,
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
+        #[serde(deserialize_with = "object_items")]
         items: Vec<Arc<UiListItem>>,
         value: String,
     },
@@ -419,6 +420,7 @@ pub enum UiBlock {
         label: String,
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
+        #[serde(deserialize_with = "object_items")]
         items: Vec<Arc<UiListItem>>,
         #[serde(
             default,
@@ -459,6 +461,7 @@ pub enum UiBlock {
         label: String,
         #[serde(default, skip_serializing_if = "Translations::is_empty")]
         label_i18n: Translations,
+        #[serde(deserialize_with = "object_items")]
         items: Vec<Arc<UiListItem>>,
         value: Vec<String>,
         /// 提供此字段即表示连续列表，false 表示已加载完毕。
@@ -606,12 +609,13 @@ fn valid_selection<'a>(
 #[serde(rename_all = "snake_case")]
 enum NavigationPoll {
     Pending(bool),
-    Items(Vec<Arc<UiListItem>>),
+    Items(#[serde(deserialize_with = "object_items")] Vec<Arc<UiListItem>>),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListBatch {
+    #[serde(deserialize_with = "object_items")]
     items: Vec<Arc<UiListItem>>,
     more: bool,
 }
@@ -619,6 +623,7 @@ struct ListBatch {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AvatarBatch {
+    #[serde(deserialize_with = "object_items")]
     items: Vec<AvatarUpdate>,
 }
 
@@ -634,16 +639,31 @@ struct AvatarUpdate {
     error: Option<String>,
 }
 
-// serde 也接受按字段顺序排列的数组，线上协议只接受对象。
-fn check_batch_items(ok: &serde_json::Value, event: &str) -> Result<(), String> {
-    if !ok
-        .get("items")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| items.iter().all(serde_json::Value::is_object))
-    {
-        return Err(format!("{event} 的 ok.items 必须为对象数组"));
+// serde 默认也接受按字段顺序排列的数组，所有列表入口均只接受对象条目。
+fn object_items<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    de: D,
+) -> Result<Vec<T>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(de)?
+        .into_iter()
+        .map(|value| {
+            if !value.is_object() {
+                return Err(serde::de::Error::custom("items 中每个条目必须为对象"));
+            }
+            serde_json::from_value(value).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+fn parse_batch<T: serde::de::DeserializeOwned>(
+    raw_len: usize,
+    ok: serde_json::Value,
+    event: &str,
+) -> Result<T, String> {
+    check_view_size(raw_len, &format!("{event} 响应"))?;
+    if !ok.is_object() {
+        return Err(format!("{event} 的 ok 必须为对象"));
     }
-    Ok(())
+    serde_json::from_value(ok).map_err(|err| format!("{event} 的 ok 载荷结构不符合白名单：{err}"))
 }
 
 fn items_size(items: &[Arc<UiListItem>]) -> Result<usize, String> {
@@ -793,10 +813,7 @@ impl UiView {
         raw_len: usize,
         ok: serde_json::Value,
     ) -> Result<Self, String> {
-        check_view_size(raw_len, "browse.extend 响应")?;
-        check_batch_items(&ok, "browse.extend")?;
-        let batch: ListBatch = serde_json::from_value(ok)
-            .map_err(|err| format!("browse.extend 的 ok 载荷结构不符合白名单：{err}"))?;
+        let batch: ListBatch = parse_batch(raw_len, ok, "browse.extend")?;
         let mut view = self.clone();
         let (kind, key, items, more, loaded_bytes) = match &mut view.blocks[idx] {
             UiBlock::Navigation {
@@ -861,10 +878,7 @@ impl UiView {
         raw_len: usize,
         ok: serde_json::Value,
     ) -> Result<Option<Self>, String> {
-        check_view_size(raw_len, "browse.poll 响应")?;
-        let next = match serde_json::from_value(ok)
-            .map_err(|err| format!("browse.poll 的 ok 载荷结构不符合白名单：{err}"))?
-        {
+        let next = match parse_batch(raw_len, ok, "browse.poll")? {
             NavigationPoll::Pending(true) => return Ok(None),
             NavigationPoll::Pending(false) => {
                 return Err("browse.poll 的 pending 只能为 true".to_owned());
@@ -948,10 +962,7 @@ impl UiView {
         raw_len: usize,
         ok: serde_json::Value,
     ) -> Result<Self, String> {
-        check_view_size(raw_len, "browse.avatars 响应")?;
-        check_batch_items(&ok, "browse.avatars")?;
-        let batch: AvatarBatch = serde_json::from_value(ok)
-            .map_err(|err| format!("browse.avatars 的 ok 载荷结构不符合白名单：{err}"))?;
+        let batch: AvatarBatch = parse_batch(raw_len, ok, "browse.avatars")?;
         if batch.items.len() != ids.len()
             || !ids
                 .iter()
@@ -1477,12 +1488,11 @@ impl UiView {
                             });
                         }
                     };
-                    if text.chars().any(char::is_control) {
-                        return Err(UiSubmitError {
-                            field_key: Some(key.to_owned()),
-                            message: format!("字段 {key} 不能包含控制字符"),
-                        });
-                    }
+                    validate_single_line(&text, &format!("字段 {key}"), true, MAX_TEXT_VALUE_LEN)
+                        .map_err(|message| UiSubmitError {
+                        field_key: Some(key.to_owned()),
+                        message,
+                    })?;
                     if *required && text.trim().is_empty() {
                         return Err(UiSubmitError {
                             field_key: Some(key.to_owned()),
@@ -1950,6 +1960,8 @@ mod tests {
             ("/view/blocks/3/value", json!(["a", "a"])),
             ("/view/blocks/3/value", json!(["absent"])),
             ("/view/blocks/3/items", json!([])),
+            ("/view/blocks/3/items", json!([["a", "A"]])),
+            ("/view/blocks/1/items", json!([["a", "A"]])),
             ("/view/blocks/3/key", json!("one")),
             ("/view/blocks/3", nav("four")),
             ("/view/blocks", json!([multi, nav("one")])),
@@ -2017,6 +2029,7 @@ mod tests {
         for (field, value) in [
             ("more", json!(null)),
             ("progress", json!(1)),
+            ("items", json!([["a", "A"]])),
             ("loaded_bytes", json!(0)),
         ] {
             let mut bad = data.clone();
@@ -2186,6 +2199,7 @@ mod tests {
             json!({"items":[item],"rev":1}),
             json!({"items":[]}),
             json!({"items":[item,item]}),
+            json!({"items":[item,["b","B"]]}),
             json!({"view":payload["view"]}),
         ] {
             assert!(check(invalid.clone()).is_err(), "{invalid}");
