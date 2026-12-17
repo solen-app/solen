@@ -5,6 +5,7 @@ mod confirm;
 mod detail;
 mod external;
 mod list;
+mod navigation;
 mod readme;
 mod repos;
 pub(crate) mod text;
@@ -52,6 +53,7 @@ pub(super) struct ActiveDetailFlow {
     pub fallback_title: String,
     pub snapshot: PluginFlowSnapshot,
     pub inputs: Option<FlowViewInputs>,
+    navigation: navigation::Navigation,
     _watcher: Task<()>,
     _qr_ticker: Task<()>,
 }
@@ -191,7 +193,6 @@ pub struct PluginsView {
     _search_sub: Subscription,
     _index_task: Task<()>,
     _readme_task: Task<()>,
-    _account_task: Task<()>,
     _flow_submit_task: Task<()>,
     _release_sub: Subscription,
     _choice_tasks: HashMap<(String, String), Task<()>>,
@@ -318,7 +319,6 @@ impl PluginsView {
             _search_sub: search_sub,
             _index_task: Task::ready(()),
             _readme_task: Task::ready(()),
-            _account_task: Task::ready(()),
             _flow_submit_task: Task::ready(()),
             _release_sub: release_sub,
             _choice_tasks: HashMap::new(),
@@ -352,6 +352,15 @@ impl PluginsView {
     pub fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.modal.take().is_some() {
             self.inspecting = None;
+            cx.notify();
+            return true;
+        }
+        if crate::shell::single_column(window)
+            && self
+                .active_flow
+                .as_mut()
+                .is_some_and(ActiveDetailFlow::back_to_list)
+        {
             cx.notify();
             return true;
         }
@@ -1314,6 +1323,21 @@ impl PluginsView {
         self.detail_error = None;
         self.detail_notice = None;
         self.confirm_logout = None;
+        if self
+            .installed
+            .iter()
+            .find(|info| info.id == plugin_id)
+            .and_then(|info| solen_app::PluginAccountInfo::for_browse(&info.accounts))
+            .is_some_and(|account| {
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .plugin_account_signing_out(&plugin_id, &account.account_id)
+            })
+        {
+            cx.notify();
+            return;
+        }
         let rx = match self
             .tasks
             .read(cx)
@@ -1348,6 +1372,8 @@ impl PluginsView {
         cx: &mut Context<Self>,
     ) {
         self.detach_or_cancel_flow_on_switch(window, cx);
+        // 交互流程及其错误页属于插件详情，窗口切换为单栏时保持在该页面。
+        self.single_viewing = true;
         let initial = rx.borrow_and_update().clone();
         let flow_id = initial.flow_id.clone();
         let mut inputs = None;
@@ -1356,9 +1382,7 @@ impl PluginsView {
             Some(&initial),
             window,
             cx,
-            |this: &mut Self, act_id, window, cx| {
-                this.submit_active_flow(act_id, window, cx);
-            },
+            Self::submit_active_flow,
         );
         let watcher = cx.spawn_in(window, async move |this, cx| {
             while rx.changed().await.is_ok() {
@@ -1394,7 +1418,8 @@ impl PluginsView {
                 }
             }
         });
-        self.active_flow = Some(ActiveDetailFlow {
+        let mut active = ActiveDetailFlow {
+            navigation: navigation::Navigation::default(),
             plugin_id: meta.plugin_id,
             kind: meta.kind,
             entry_key: meta.entry_key,
@@ -1403,14 +1428,16 @@ impl PluginsView {
             inputs,
             _watcher: watcher,
             _qr_ticker: qr_ticker,
-        });
+        };
+        active.sync_navigation(window, cx);
+        self.active_flow = Some(active);
         cx.notify();
     }
 
     fn on_detail_flow_updated(
         &mut self,
         flow_id: &str,
-        next: PluginFlowSnapshot,
+        mut next: PluginFlowSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1479,21 +1506,36 @@ impl PluginsView {
             | PluginFlowPhase::Showing { .. }
             | PluginFlowPhase::Failed { .. } => {
                 if let Some(active) = self.active_flow.as_mut() {
+                    // 首栏更新可能在本地点击后、服务登记动作前送达。同一版视图仍须禁止重复点击。
+                    if active.kind == FlowKind::Browse
+                        && let PluginFlowPhase::Showing {
+                            view: previous,
+                            busy_action: Some(action),
+                            ..
+                        } = &active.snapshot.phase
+                        && let PluginFlowPhase::Showing {
+                            view,
+                            busy_action,
+                            inline_error: None,
+                            ..
+                        } = &mut next.phase
+                        && previous.rev == view.rev
+                        && busy_action.is_none()
+                    {
+                        *busy_action = Some(action.clone());
+                    }
+                    active
+                        .navigation
+                        .advance(&active.snapshot.phase, &next.phase);
                     active.snapshot = next;
-                    let snap_clone = active.snapshot.clone();
-                    let mut slot = active.inputs.take();
+                    active.sync_navigation(window, cx);
                     FlowViewInputs::sync(
-                        &mut slot,
-                        Some(&snap_clone),
+                        &mut active.inputs,
+                        Some(&active.snapshot),
                         window,
                         cx,
-                        |this: &mut Self, act_id, window, cx| {
-                            this.submit_active_flow(act_id, window, cx);
-                        },
+                        Self::submit_active_flow,
                     );
-                    if let Some(active_after) = self.active_flow.as_mut() {
-                        active_after.inputs = slot;
-                    }
                 }
                 cx.notify();
                 true
@@ -1517,7 +1559,7 @@ impl PluginsView {
 
     pub(super) fn submit_active_flow(
         &mut self,
-        action_id: String,
+        action: &plugin_ui::FlowAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1526,31 +1568,58 @@ impl PluginsView {
         };
         let PluginFlowPhase::Showing {
             view, busy_action, ..
-        } = &active.snapshot.phase
+        } = &mut active.snapshot.phase
         else {
             return;
         };
-        if busy_action.is_some() {
+        if busy_action.is_some() || !action.matches(&active.snapshot.flow_id, view.rev) {
             return;
         }
         let values = active
             .inputs
             .as_mut()
-            .map(|inp| inp.collect_for_action(view, &action_id, window, cx))
+            .map(|inp| inp.collect_for_action(view, &action.id, window, cx))
             .unwrap_or_default();
-        let plugin_id = active.plugin_id.clone();
-        let flow_id = active.snapshot.flow_id.clone();
+        let rev = action.rev;
+        let plugin_id = &active.plugin_id;
+        let flow_id = action.flow_id.clone();
+        // 同一点击周期内就禁止重复提交，不等插件进程收到请求。
+        if active.kind == FlowKind::Browse {
+            *busy_action = Some(action.id.clone());
+        }
         let kind = active.kind;
         let service = self.tasks.read(cx).service().clone();
         let handle = match kind {
             FlowKind::Login => {
-                service.submit_plugin_login(&plugin_id, &flow_id, &action_id, values)
+                service.submit_plugin_login(plugin_id, &flow_id, rev, &action.id, values)
             }
-            FlowKind::Browse => service.submit_plugin_browse(&flow_id, &action_id, values),
+            FlowKind::Browse => service.submit_plugin_browse(&flow_id, rev, &action.id, values),
         };
         self._flow_submit_task = cx.spawn(async move |this, cx| {
-            let _ = handle.await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let result = handle.await;
+            let _closed = this.update(cx, |this, cx| {
+                if let Some(active) = this.active_flow.as_mut()
+                    && active.snapshot.flow_id == flow_id
+                    && let PluginFlowPhase::Showing {
+                        view,
+                        busy_action,
+                        inline_error,
+                        ..
+                    } = &mut active.snapshot.phase
+                    && view.rev == rev
+                {
+                    let failure = match result {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(crate::i18n::error(&err)),
+                        Err(join) => Some(join.to_string()),
+                    };
+                    if let Some(error) = failure {
+                        *busy_action = None;
+                        *inline_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
         });
         cx.notify();
     }
@@ -1666,12 +1735,19 @@ impl PluginsView {
     ) {
         self.detail_error = None;
         self.detail_notice = None;
-        let active_count = self
+        let result = self
             .tasks
             .read(cx)
             .service()
-            .active_tasks_using_account(&plugin_id, &account_id)
-            .unwrap_or(0);
+            .active_tasks_using_account(&plugin_id, &account_id);
+        let active_count = match result {
+            Ok(count) => count,
+            Err(err) => {
+                self.detail_error = Some(crate::i18n::error(&err));
+                cx.notify();
+                return;
+            }
+        };
         if active_count > 0 {
             self.confirm_logout = Some((plugin_id, account_id, active_count));
             cx.notify();
@@ -1688,30 +1764,28 @@ impl PluginsView {
     ) {
         self.confirm_logout = None;
         self.detail_error = None;
-        let handle = self
-            .tasks
-            .read(cx)
-            .service()
-            .logout_plugin_account(&plugin_id, &account_id);
-        self._account_task = cx.spawn(async move |this, cx| {
-            let res = handle.await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        this.detail_error = Some(crate::i18n::error(&err));
-                    }
-                    Err(join) => {
-                        this.detail_error = Some(tr_format!(
-                            "退出登录时出错：{join}",
-                            "登出時出錯：{join}",
-                            "Sign-out failed. {join}"
-                        ));
-                    }
-                }
-                cx.notify();
-            });
-        });
+        let service = self.tasks.read(cx).service();
+        if service.plugin_account_signing_out(&plugin_id, &account_id) {
+            cx.notify();
+            return;
+        }
+        let handle = service.logout_plugin_account(&plugin_id, &account_id);
+        // 退出可能晚于详情页关闭，失败提示由主窗口接收。
+        let tasks = self.tasks.clone();
+        cx.spawn(async move |_, cx| {
+            let reason = match handle.await {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) => crate::i18n::error(&err),
+                Err(join) => join.to_string(),
+            };
+            let message = tr_format!(
+                "{plugin_id} 退出登录失败。{reason}",
+                "{plugin_id} 登出失敗。{reason}",
+                "Could not sign out of {plugin_id}. {reason}"
+            );
+            tasks.update(cx, |tasks, cx| tasks.tell(message, cx));
+        })
+        .detach();
         cx.notify();
     }
 }
@@ -1729,7 +1803,18 @@ impl Render for PluginsView {
         let width = f32::from(window.viewport_size().width);
         let list_w = (width * 0.34).clamp(LIST_MIN, LIST_WIDTH);
 
-        let content = if single {
+        let browser = self
+            .active_flow
+            .as_ref()
+            .and_then(ActiveDetailFlow::browser)
+            .is_some();
+        let content = if browser {
+            self.active_flow
+                .as_mut()
+                .expect("导航视图已打开")
+                .begin_avatars(single, cx);
+            self.render_detail(single, cx)
+        } else if single {
             if self.single_viewing && self.selected.is_some() {
                 self.render_detail(true, cx)
             } else {

@@ -190,6 +190,17 @@ impl CategoryRules {
         Ok(())
     }
 
+    /// 插件声明无音视频轨的文件按扩展名归类，音视频按所选轨道归类。
+    pub fn classify_web(&self, choice: &crate::web::Choice) -> Category {
+        if choice.is_generic_asset() {
+            self.classify_file(&format!("asset.{}", choice.ext))
+        } else if choice.video.is_none() && choice.audio.is_some() {
+            Category::Audio
+        } else {
+            Category::Video
+        }
+    }
+
     /// 按文件名推导所属类型（匹配不到时归入 [`Category::Other`]）。
     pub fn classify_file(&self, file_name: &str) -> Category {
         let Some(ext) = naming::split_extension(file_name.trim()).1 else {

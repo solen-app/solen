@@ -28,7 +28,8 @@ pub use crate::manifest::{
     ChannelSpec, ClaimRule, ClaimsSource, EnumOption, HostPattern, Isolation, LoadError,
     LoadedPlugin, Manifest, ManifestError, Op, PROTOCOL_V2, PROTOCOL_VERSION, Permission, Refuse,
     RuntimeKind, SessionMode, SessionScope, SessionSpec, SettingDef, SettingKind, Translations,
-    UI_PROTOCOL_V1, UiEntry, UiEntryOp, UiSpec, UnisolatedReason, validate_rel_path,
+    UI_PROTOCOL_V1, UI_PROTOCOL_V2, UiEntry, UiEntryOp, UiSpec, UnisolatedReason,
+    validate_rel_path,
 };
 pub use crate::multiplex::{SessionRole, SlotGateRegistry, SlotKey};
 pub use crate::protocol::{
@@ -46,10 +47,11 @@ pub use crate::runner::{
 };
 pub use crate::runtime::{Bundle, Bundled};
 pub use crate::ui::{
-    AccountMeta, AccountReason, BrowseStep, LoginStep, MAX_QR_EXPIRES_SECS, MAX_QR_PAYLOAD_BYTES,
-    MAX_VIEW_JSON_BYTES, MIN_QR_EXPIRES_SECS, MIN_QR_POLL_MS, NoteTone, UiAction, UiBlock,
-    UiEnumOption, UiField, UiListItem, UiSubmitError, UiView, account_dir_key, parse_browse_step,
-    parse_login_step, validate_account_id, validate_ui_key,
+    AccountMeta, AccountReason, BrowseStep, LoginStep, MAX_MULTI_SELECTION, MAX_QR_EXPIRES_SECS,
+    MAX_QR_PAYLOAD_BYTES, MAX_VIEW_JSON_BYTES, MIN_QR_EXPIRES_SECS, MIN_QR_POLL_MS, NoteTone,
+    UiAction, UiBlock, UiEnumOption, UiField, UiListItem, UiSubmitError, UiView, account_dir_key,
+    parse_browse_step, parse_browse_step_for_ui, parse_login_step, validate_account_id,
+    validate_ui_key,
 };
 pub use solen_sandbox::{
     Backend as SandboxBackend, Support as SandboxSupport,

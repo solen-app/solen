@@ -468,6 +468,7 @@ mod tests {
             plugin_account: None,
             account_wait: None,
             web_saved_bytes: 0,
+            recording: Default::default(),
         }
     }
 

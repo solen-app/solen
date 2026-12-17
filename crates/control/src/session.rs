@@ -331,9 +331,21 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             Done::Snapshot(json!({ "task": wire::snapshot(task, lang) }), before)
         }
         Call::Paste(call::Paste { text, folder }) => paste(context, &text, folder)?,
-        Call::Choose(call::Choose { id, answer }) => {
+        Call::Choose(call::Choose { id, mut answer }) => {
             let id = TaskId(id);
-            handle.choose(id, chosen(handle, id, answer)?)?;
+            let name = match &mut answer {
+                call::Answer::Hls { name, .. }
+                | call::Answer::Web { name, .. }
+                | call::Answer::Files { name, .. }
+                | call::Answer::File { name, .. } => name.take(),
+                _ => None,
+            };
+            let answer = chosen(handle, id, answer)?;
+            if let Some(name) = name {
+                handle.choose_named(id, answer, name)?;
+            } else {
+                handle.choose(id, answer)?;
+            }
             Done::Now(json!({}))
         }
         Call::Act(call::Act { id, action }) => act(handle, TaskId(id), action)?,
@@ -570,12 +582,14 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
             text,
             title,
             folder,
-        }) => batch_paste(context, &text, title, folder)?,
+            preview_mixed,
+        }) => batch_paste(context, &text, title, folder, preview_mixed)?,
         Call::BatchImportPaths(call::BatchImportPaths {
             paths,
             title,
             folder,
-        }) => batch_import_paths(context, paths, title, folder)?,
+            preview_mixed,
+        }) => batch_import_paths(context, paths, title, folder, preview_mixed)?,
         Call::RenameBatch(call::RenameBatch { id, title }) => {
             let batch = handle.rename_batch(BatchId(id), &title)?;
             Done::Now(json!({ "batch": wire::batch(&batch) }))
@@ -768,18 +782,25 @@ fn batch_paste(
     text: &str,
     title: Option<String>,
     folder: Option<PathBuf>,
+    preview_mixed: bool,
 ) -> Result<Done, Fault> {
     let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let job = context.handle.submit_text(
-        text,
-        title,
-        BatchSource::Paste,
-        &folder,
-        auto_categorize,
-        at,
-    );
+    let job = if preview_mixed {
+        context
+            .handle
+            .preview_text(text, title, &folder, auto_categorize, at)
+    } else {
+        context.handle.submit_text(
+            text,
+            title,
+            BatchSource::Paste,
+            &folder,
+            auto_categorize,
+            at,
+        )
+    };
     Ok(later(job, format_submit_outcome))
 }
 
@@ -788,13 +809,20 @@ fn batch_import_paths(
     paths: Vec<PathBuf>,
     title: Option<String>,
     folder: Option<PathBuf>,
+    preview_mixed: bool,
 ) -> Result<Done, Fault> {
     let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let job = context
-        .handle
-        .submit_paths(paths, title, folder, auto_categorize, at);
+    let job = if preview_mixed {
+        context
+            .handle
+            .preview_paths(paths, title, folder, auto_categorize, at)
+    } else {
+        context
+            .handle
+            .submit_paths(paths, title, folder, auto_categorize, at)
+    };
     Ok(later(job, format_submit_outcome))
 }
 
@@ -968,6 +996,7 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
             output,
             audio_only,
             folder,
+            ..
         } => Answer::Hls {
             preference: tracks(handle, id, variant, audio)?,
             output: output.into(),
@@ -981,40 +1010,28 @@ fn chosen(handle: &Handle, id: TaskId, answer: call::Answer) -> Result<Answer, F
                 }),
             )?,
         },
-        call::Answer::Web { choice, folder } => {
+        call::Answer::Web { choice, folder, .. } => {
             let cat = match handle.stage(id)? {
                 Some(Stage::Asking(Offer::WebQuality(resolved))) => {
-                    match resolved.choices.get(choice) {
-                        Some(c) if c.is_generic_asset() => Some(
-                            handle
-                                .settings()?
-                                .categories
-                                .classify_file(&format!("asset.{}", c.ext)),
-                        ),
-                        Some(c) if c.video.is_none() => Some(solen_app::Category::Audio),
-                        _ => Some(solen_app::Category::Video),
-                    }
+                    let settings = handle.settings()?;
+                    resolved
+                        .choices
+                        .get(choice)
+                        .map(|option| settings.categories.classify_web(option))
                 }
-                _ => Some(solen_app::Category::Video),
+                _ => None,
             };
             Answer::Web {
                 choice,
                 folder: place(folder, cat)?,
             }
         }
-        call::Answer::Files { wanted, folder } => Answer::Files {
+        call::Answer::Files { wanted, folder, .. } => Answer::Files {
             wanted,
             folder: place(folder, Some(solen_app::Category::Torrent))?,
         },
-        call::Answer::File { folder } => {
-            let name = match handle.stage(id)? {
-                Some(Stage::Asking(Offer::Confirm(Recognized::File(file)))) => file.file_name,
-                _ => None,
-            };
-            let name = match name {
-                Some(name) => name,
-                None => handle.task(id)?.spec.title,
-            };
+        call::Answer::File { folder, .. } => {
+            let name = handle.task(id)?.spec.title;
             let cat = Some(handle.settings()?.categories.classify_file(&name));
             Answer::File {
                 folder: place(folder, cat)?,

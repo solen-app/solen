@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::Context;
 use hs_m3u8_core::Saved;
 use solen_app::{
-    BatchId, BatchItemId, BatchItemOverride, BatchPreferences, BatchSource, Error, FailureKind,
-    Kind, Rejected, Status, SubmitOutcome, Task, TaskId,
+    BatchId, BatchItemId, BatchItemOverride, BatchPreferences, Error, FailureKind, Kind, Rejected,
+    Status, SubmitOutcome, Task, TaskId,
 };
 use tokio::sync::oneshot;
 
@@ -24,7 +24,7 @@ pub struct Pasted {
     pub refused: Vec<Refusal>,
 }
 
-/// 智能提交（多行文字或文件列表）的结果：1 条及以下走单任务流程，2 条及以上有效项建出预览批次。
+/// 提交多条输入时，无法识别的条目也保留在预览中。
 pub enum Submitted {
     Single(Pasted),
     Batch(BatchId),
@@ -120,7 +120,7 @@ impl Tasks {
             .map_err(refusal)
     }
 
-    /// 智能提交粘贴文本：2 条及以上有效链接进入批量预览，否则走单任务新建流程。
+    /// 提交粘贴的文本，整条多行 cURL 按一项处理。
     pub fn submit_text(
         &mut self,
         text: &str,
@@ -138,14 +138,9 @@ impl Tasks {
         let stamp = crate::clock::now("%m-%d %H:%M");
         let default_title = tr_format!("粘贴 · {stamp}", "貼上 · {stamp}", "Pasted · {stamp}");
         let (reply, submitted) = oneshot::channel();
-        let handle = self.service.submit_text(
-            text,
-            Some(default_title),
-            BatchSource::Paste,
-            &self.folder,
-            true,
-            at,
-        );
+        let handle = self
+            .service
+            .preview_text(text, Some(default_title), &self.folder, true, at);
         let whole = text.trim().to_owned();
         cx.background_executor()
             .spawn(async move {
@@ -181,7 +176,7 @@ impl Tasks {
         Ok(submitted)
     }
 
-    /// 智能提交选定或拖入的文件路径（支持 `.torrent` 与 `.txt`）：2 条及以上有效项进入批量预览。
+    /// 提交选定或拖入的文件路径，文本文件按非空行计数。
     pub fn submit_paths(
         &mut self,
         paths: Vec<PathBuf>,
@@ -209,9 +204,9 @@ impl Tasks {
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let (reply, submitted) = oneshot::channel();
-        let handle = self
-            .service
-            .submit_paths(paths, default_title, self.folder.clone(), true, at);
+        let handle =
+            self.service
+                .preview_paths(paths, default_title, self.folder.clone(), true, at);
         cx.background_executor()
             .spawn(async move {
                 let outcome = match handle.await {
@@ -422,12 +417,13 @@ impl Tasks {
         &mut self,
         id: BatchId,
         only_kind: Option<FailureKind>,
+        ids: &[TaskId],
         cx: &mut Context<Self>,
     ) {
         if self.quitting() {
             return;
         }
-        if let Err(error) = self.service.retry_batch_failed(id, only_kind) {
+        if let Err(error) = self.service.retry_selected_failures(id, only_kind, ids) {
             self.add_notice(tr_format!(
                 "重试失败项时出错：{}",
                 "重試失敗項時出錯：{}",
@@ -438,11 +434,16 @@ impl Tasks {
         cx.notify();
     }
 
-    pub fn reinstall_batch_failed_plugins(&mut self, id: BatchId, cx: &mut Context<Self>) {
+    pub fn reinstall_batch_failed_plugins(
+        &mut self,
+        id: BatchId,
+        ids: &[TaskId],
+        cx: &mut Context<Self>,
+    ) {
         if self.quitting() {
             return;
         }
-        if let Err(error) = self.service.reinstall_batch_failed_plugins(id) {
+        if let Err(error) = self.service.reinstall_selected_plugins(id, ids) {
             self.add_notice(tr_format!(
                 "安装插件并重试失败：{}",
                 "安裝外掛並重試失敗：{}",
@@ -456,13 +457,18 @@ impl Tasks {
     pub fn apply_curl_to_batch_failed(
         &mut self,
         id: BatchId,
+        kind: FailureKind,
+        ids: &[TaskId],
         curl_text: &str,
         cx: &mut Context<Self>,
     ) {
         if self.quitting() {
             return;
         }
-        if let Err(error) = self.service.apply_curl_to_batch_failed(id, curl_text) {
+        if let Err(error) = self
+            .service
+            .apply_curl_to_selected_failures(id, kind, ids, curl_text)
+        {
             self.add_notice(tr_format!(
                 "粘贴 cURL 并重试失败：{}",
                 "貼上 cURL 並重試失敗：{}",
@@ -477,20 +483,25 @@ impl Tasks {
         &mut self,
         id: BatchId,
         kind: FailureKind,
+        ids: Vec<TaskId>,
         cx: &mut Context<Self>,
     ) {
-        let handle = self.service.discard_batch_failed_group(id, kind);
+        if self.quitting() {
+            return;
+        }
+        let handle = self.service.discard_selected_failures(id, kind, ids);
         cx.spawn(async move |this, cx| {
-            let result = handle.await;
+            let error = match handle.await {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => crate::i18n::error(&error),
+                Err(join) => join.to_string(),
+            };
             let _gone = this.update(cx, |this, cx| {
-                if let Ok(Err(error)) = result {
-                    this.add_notice(tr_format!(
-                        "放弃失败项时出错：{}",
-                        "放棄失敗項時出錯：{}",
-                        "Could not discard failed items. {}",
-                        crate::i18n::error(&error)
-                    ));
-                }
+                this.add_notice(tr_format!(
+                    "放弃失败项时出错：{error}",
+                    "放棄失敗項時出錯：{error}",
+                    "Could not discard failed items. {error}"
+                ));
                 cx.notify();
             });
         })
@@ -650,36 +661,11 @@ impl Tasks {
                 if row.task.spec.pending().is_some() => {}
             Status::Paused | Status::Failed(_) | Status::Queued => self.inspect(id, false, cx),
             Status::Done => {
-                let spec = &row.task.spec;
-                // HLS 为 MP4 与本地 HLS 目录，文件任务为文件，BT 与云离线为内容的根
-                let outputs: Vec<PathBuf> = spec.outputs().into_iter().map(PathBuf::from).collect();
-                let video = match &spec.kind {
-                    Kind::Hls(hls) => hls.output.options().target.file().is_some(),
-                    Kind::Web(_) => true,
-                    Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
-                };
-                let cloud = spec.cloud().is_some();
-                let checking = cx.background_executor().spawn(async move {
-                    Present {
-                        // 主要输出在先
-                        playable: video && outputs.first().is_some_and(|path| path.is_file()),
-                        shown: outputs.into_iter().find(|path| path.exists()),
-                    }
-                });
+                let cloud = row.task.spec.cloud().is_some();
+                self.check_output(id, None, cx);
                 if cloud {
                     self.read_cloud_files(id);
                 }
-                cx.spawn(async move |this, cx| {
-                    let present = checking.await;
-                    // 查的期间应用退出时不再需要结果
-                    let _gone = this.update(cx, |this, cx| {
-                        if let Some(row) = this.row_mut(id) {
-                            row.present = Some(present);
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
             }
             // 放弃没做完的任务目录可能已删了一部分，读出来的不说明什么
             Status::Preparing
@@ -687,6 +673,59 @@ impl Tasks {
             | Status::Running
             | Status::DiscardUnfinished => {}
         }
+    }
+
+    /// 不改任务记录和做种路径。手工定位只用于本次会话中的打开和显示。
+    pub fn check_output(&mut self, id: TaskId, located: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .row_mut(id)
+            .filter(|r| r.task.status == Status::Done && !r.discarding)
+        else {
+            return;
+        };
+        let spec = &row.task.spec;
+        let paths: Vec<_> = spec.outputs().into_iter().map(PathBuf::from).collect();
+        let video = match &spec.kind {
+            Kind::Hls(hls) => hls.output.options().target.file().is_some(),
+            Kind::Web(_) => true,
+            Kind::Pending(_) | Kind::File(_) | Kind::Torrent(_) | Kind::Cloud(_) => false,
+        };
+        let expected = row.task.checksums.sha256.clone();
+        // BT、云离线与本地 HLS 的字节数是文件总和，不能与根目录的大小比较。
+        let size = row
+            .task
+            .result
+            .as_ref()
+            .filter(|res| !res.segment_bytes && (video || spec.file().is_some()))
+            .map(|res| res.bytes);
+        row.reading += 1;
+        let reading = row.reading;
+        row.present = None;
+        let checking = cx
+            .background_executor()
+            .spawn(async move { check_paths(&paths, video, located, expected.as_deref(), size) });
+        cx.spawn(async move |this, cx| {
+            let result = checking.await;
+            let _closed = this.update(cx, |this, cx| {
+                let Some(row) = this
+                    .row_mut(id)
+                    .filter(|r| r.task.status == Status::Done && r.reading == reading)
+                else {
+                    return;
+                };
+                row.present = Some(match result {
+                    Ok(present) => present,
+                    Err(reason) => Present {
+                        playable: false,
+                        shown: None,
+                        issue: Some(reason),
+                    },
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// 读云离线任务的文件各自取回到哪了；读不出时为原因。
@@ -1043,7 +1082,21 @@ impl Tasks {
         answer: solen_app::Answer,
         cx: &mut Context<Self>,
     ) -> bool {
-        let chosen = match self.service.choose(id, answer) {
+        self.choose_output(id, answer, None, cx)
+    }
+
+    pub fn choose_output(
+        &mut self,
+        id: TaskId,
+        answer: solen_app::Answer,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = match name {
+            Some(name) => self.service.choose_named(id, answer, name),
+            None => self.service.choose(id, answer),
+        };
+        let chosen = match result {
             Ok(_) => true,
             Err(error) => {
                 let title = self.title(id);
@@ -1316,5 +1369,177 @@ impl Tasks {
             }
         }
         cx.notify();
+    }
+}
+
+fn check_paths(
+    outputs: &[PathBuf],
+    video: bool,
+    located: Option<PathBuf>,
+    digest: Option<&str>,
+    size: Option<u64>,
+) -> Result<Present, String> {
+    let unavailable = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => tr_format!(
+            "没有访问权限 · {error}",
+            "沒有存取權限 · {error}",
+            "Permission denied · {error}"
+        ),
+        _ => tr_format!(
+            "无法读取文件 · {error}",
+            "無法讀取檔案 · {error}",
+            "Cannot read file · {error}"
+        ),
+    };
+    let main = outputs
+        .first()
+        .ok_or_else(|| tr!("找不到输出位置", "找不到輸出位置", "No output location").to_owned())?;
+    if let Some(path) = located {
+        let meta = path.metadata().map_err(unavailable)?;
+        if !meta.is_file() || path.extension() != main.extension() {
+            return Err(tr!(
+                "请选择与原文件类型相同的文件",
+                "請選擇與原檔案類型相同的檔案",
+                "Choose a file with the original extension"
+            )
+            .to_owned());
+        }
+        let matches = if let Some(expected) = digest {
+            let sum = solen_app::compute_checksum(
+                &path,
+                solen_app::ChecksumMode::Sha256,
+                &hs_m3u8_core::CancellationToken::new(),
+                |_, _| {},
+            )
+            .map_err(unavailable)?;
+            sum.sha256.as_deref() == Some(expected)
+        } else if let Some(size) = size {
+            path.file_name() == main.file_name() && size == meta.len()
+        } else {
+            return Err(tr!(
+                "记录中没有成片大小或 SHA-256，无法核对新位置。请把文件放回原目录。",
+                "紀錄中沒有成片大小或 SHA-256，無法核對新位置。請把檔案放回原目錄。",
+                "No saved file size or SHA-256 to verify this file. Return it to its original folder."
+            ).to_owned());
+        };
+        if !matches {
+            return Err(tr!(
+                "文件与下载记录不符，请重新选择",
+                "檔案與下載紀錄不符，請重新選擇",
+                "The file does not match this download. Choose another file."
+            )
+            .to_owned());
+        }
+        let issue = if digest.is_some() {
+            tr!(
+                "SHA-256 一致 · 本次打开期间使用新位置",
+                "SHA-256 一致 · 本次開啟期間使用新位置",
+                "SHA-256 matched · Using this location for this session"
+            )
+        } else {
+            tr!(
+                "仅核对了名称和大小 · 本次打开期间使用新位置",
+                "僅核對名稱和大小 · 本次開啟期間使用新位置",
+                "Only the name and size match · Using this location for this session"
+            )
+        };
+        return Ok(Present {
+            playable: video,
+            shown: Some(path),
+            issue: Some(issue.to_owned()),
+        });
+    }
+    let mut mismatch = false;
+    for (index, path) in outputs.iter().enumerate() {
+        match path.metadata() {
+            Ok(meta)
+                if index == 0
+                    && ((video || size.is_some()) && !meta.is_file()
+                        || size.is_some_and(|n| n != meta.len())) =>
+            {
+                mismatch = true;
+            }
+            Ok(meta) if index > 0 && !meta.is_dir() => continue,
+            Ok(meta) => {
+                return Ok(Present {
+                    playable: video && index == 0 && meta.is_file(),
+                    shown: Some(path.clone()),
+                    issue: (index > 0).then(|| {
+                        tr!(
+                            "找不到主文件，已定位到本地 HLS",
+                            "找不到主檔案，已定位到本地 HLS",
+                            "Main file unavailable. Showing local HLS."
+                        )
+                        .to_owned()
+                    }),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unavailable(e)),
+        }
+    }
+    if mismatch {
+        return Err(tr!(
+            "原位置的文件类型或大小与下载记录不符",
+            "原位置的檔案類型或大小與下載紀錄不符",
+            "File type or size at the original location does not match this download."
+        )
+        .to_owned());
+    }
+    if let Some(parent) = main.parent()
+        && !parent.try_exists().map_err(unavailable)?
+    {
+        return Err(tr!(
+            "原目录不可用，请检查磁盘连接或目录位置",
+            "原目錄無法使用，請檢查磁碟連線或目錄位置",
+            "Folder unavailable. Check the drive or folder location."
+        )
+        .to_owned());
+    }
+    Err(tr!(
+        "原目录中没有此文件，可能已移动或删除",
+        "原目錄中沒有此檔案，可能已移動或刪除",
+        "File missing from its original folder. It may have been moved or deleted."
+    )
+    .to_owned())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::check_paths;
+    #[test]
+    fn a_relocated_file_must_match_the_saved_checksum() {
+        let root = std::env::temp_dir().join(format!("solen-relocate-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("source.mp4");
+        let dst = root.join("moved.mp4");
+        std::fs::write(&src, b"original").unwrap();
+        let expected = solen_app::sha256_hex(b"original");
+        let paths = std::slice::from_ref(&src);
+        let check = |path| check_paths(paths, true, path, Some(&expected), Some(8));
+        assert!(check(None).unwrap().playable);
+        std::fs::rename(&src, &dst).unwrap();
+        assert!(check(None).is_err());
+        assert_eq!(check(Some(dst.clone())).unwrap().shown.as_ref(), Some(&dst));
+        assert!(
+            check_paths(paths, true, Some(dst.clone()), Some(&expected), None)
+                .unwrap()
+                .playable
+        );
+        assert!(check_paths(paths, true, Some(dst.clone()), None, None).is_err());
+        std::fs::write(&dst, b"mismatch").unwrap();
+        assert!(check(Some(dst)).is_err());
+        std::fs::write(&src, b"short").unwrap();
+        assert!(check(None).is_err());
+        std::fs::remove_file(&src).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        assert!(check(None).is_err());
+        assert!(check_paths(paths, true, None, None, None).is_err());
+        let secondary = root.join("hls");
+        std::fs::create_dir(&secondary).unwrap();
+        let fallback = check_paths(&[src, secondary.clone()], true, None, None, Some(8)).unwrap();
+        assert_eq!(fallback.shown, Some(secondary));
+        assert!(!fallback.playable);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

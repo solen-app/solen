@@ -450,7 +450,7 @@ pub(crate) fn save_reconciled_preview(
         "UPDATE batch_item SET
             ordinal = ?3, merged_lines = ?4, merged_basis = ?5, url = ?6, checked = ?7,
             user_toggled = ?8, media_kind = ?9, probe_state = ?10, meta = ?11,
-            duplicate = ?12, overrides = ?13
+            duplicate = ?12, overrides = ?13, raw_text = ?14
          WHERE id = ?1 AND batch_id = ?2",
     )?;
     for item in &batch.items {
@@ -470,6 +470,7 @@ pub(crate) fn save_reconciled_preview(
             to_json(&item.meta),
             to_json(&item.duplicate),
             to_json(&item.overrides),
+            item.raw_text,
         ])?;
     }
     Ok(())

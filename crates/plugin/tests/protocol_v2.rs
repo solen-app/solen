@@ -666,6 +666,233 @@ if __name__ == "__main__":
     rt.block_on(runner.stop_workers());
 }
 
+#[tokio::test]
+async fn multiplex_syncs_control_before_first_request_and_retires_rejected_sessions() {
+    let dir = test_dir("mux-control");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        serde_json::json!({
+            "protocol": 2, "min_solen_version": "0.7.0", "id": "mux-control",
+            "name": "控制消息测试", "version": "1.0.0", "entry": "main.py",
+            "ops": ["resolve", "download"], "runtimes": ["python"], "claims": [{"hosts": ["control.test"]}],
+            "session": {"mode": "multiplex", "scope": "plugin"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import time
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+
+@plugin.on_hello
+def hello(ctx):
+    Path("entered").touch()
+    while not Path("release").exists():
+        time.sleep(0.01)
+
+@plugin.on_control
+def control(update):
+    if update.proxy.startswith("socks4:"):
+        fail("proxy", "proxy rejected")
+
+@plugin.on("resolve")
+def resolve(ctx, req):
+    with Path("requests").open("a", encoding="utf8") as f:
+        print(ctx.proxy, req["proxy"], sep="|", file=f)
+    if req["url"].endswith("/pending"):
+        pending = Path("pending")
+        pending.touch()
+        while pending.exists():
+            time.sleep(0.01)
+    return {"redirect": {"url": req["url"], "headers": {}}}
+
+@plugin.on("download")
+def download(ctx, req):
+    (Path(req["dir"]) / req["name"]).write_text(ctx.proxy + "|" + req["proxy"], encoding="utf8")
+    return {}
+
+@plugin.on_shutdown
+def shutdown():
+    Path("stopped").touch()
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(5),
+    );
+    let data = dir.join("data");
+    let request = ResolveRequest::new(Url::parse("https://control.test/file").unwrap());
+    let cancel = CancellationToken::new();
+    let proxy = Url::parse("socks5://127.0.0.1:1080").unwrap();
+    let rejected = Url::parse("socks4://127.0.0.1:1080").unwrap();
+    let during_hello = async |target: &Url| {
+        let change = async {
+            while !data.join("entered").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            runner.update_control(Some(Some(target)), None, None).await;
+            std::fs::write(data.join("release"), []).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(runner.resolve(&request, None, &cancel), change).0
+        })
+        .await
+        .unwrap()
+    };
+    during_hello(&proxy).await.unwrap();
+    // 未改代理时，每次请求仍保留系统代理按站点决定的直连结果。
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    let expected = format!("{proxy}|{proxy}\n{proxy}|\n");
+    let requests = || {
+        std::fs::read_to_string(data.join("requests"))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(requests(), expected);
+
+    runner
+        .update_control(Some(Some(&rejected)), None, None)
+        .await;
+    assert!(data.join("stopped").exists());
+    let error = runner
+        .resolve(&request, Some(&rejected), &cancel)
+        .await
+        .unwrap_err();
+    let rejected_error = PluginError::Connection {
+        fault: solen_plugin::ConnectionFault::Proxy,
+        direct: false,
+        detail: "proxy rejected".to_owned(),
+    };
+    assert_eq!(error, rejected_error);
+    runner.update_control(Some(None), None, None).await;
+    for name in ["entered", "release", "stopped"] {
+        std::fs::remove_file(data.join(name)).unwrap();
+    }
+    let error = during_hello(&rejected).await.unwrap_err();
+    assert_eq!(error, rejected_error);
+    assert!(data.join("stopped").exists());
+    assert_eq!(requests(), expected);
+    runner.update_control(Some(None), None, None).await;
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    assert_eq!(requests(), format!("{expected}|\n"));
+    // 错误配置已经改正时，首次重试应直接拉起新进程。
+    runner
+        .update_control(Some(Some(&rejected)), None, None)
+        .await;
+    runner.update_control(Some(None), None, None).await;
+    runner.resolve(&request, None, &cancel).await.unwrap();
+    assert_eq!(requests(), format!("{expected}|\n|\n"));
+
+    // 模拟保存设置后广播延迟、乱序，以及下载携带任务启动时的旧代理。
+    let mut broadcasts = Vec::new();
+    for port in 8081..=8085 {
+        let latest = Url::parse(&format!("socks5://127.0.0.1:{port}")).unwrap();
+        runner.set_proxy_resolver(move |url| {
+            Ok((url.and_then(Url::host_str) != Some("local.test")).then(|| latest.clone()))
+        });
+        broadcasts.push(runner.refresh_proxy());
+    }
+    let (_, selected) = runner
+        .resolve_with_proxy(&request, None, &cancel)
+        .await
+        .unwrap();
+    for broadcast in broadcasts.into_iter().rev() {
+        broadcast.await;
+    }
+    runner.update_control(None, Some(Some(7777)), None).await;
+    let latest = "socks5://127.0.0.1:8085";
+    assert_eq!(selected.as_ref().map(Url::as_str), Some(latest));
+    let output = runner.slot_staging_task_dir(None, 17).join("media.bin");
+    let format = solen_plugin::FormatKey {
+        id: "one".to_owned(),
+        ext: None,
+        video: solen_plugin::Track::Unknown,
+        audio: solen_plugin::Track::Unknown,
+        height: None,
+        language: None,
+        size: None,
+    };
+    let download = DownloadRequest::new(request.url.clone());
+    runner
+        .download(&download, &format, &output, None, &|_, _| {}, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        format!("{latest}|{latest}")
+    );
+    let bypass = ResolveRequest::new(Url::parse("https://local.test/file").unwrap());
+    let (_, selected) = runner
+        .resolve_with_proxy(&bypass, Some(&proxy), &cancel)
+        .await
+        .unwrap();
+    assert!(selected.is_none());
+    assert!(requests().ends_with(&format!("{latest}|{latest}\n{latest}|\n")));
+
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    runner.set_proxy_resolver(move |_| {
+        if failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            Ok(None)
+        } else {
+            Err(PluginError::Proxy("系统代理不可用".to_owned()))
+        }
+    });
+    let before = requests();
+    assert!(matches!(
+        runner.resolve(&request, None, &cancel).await,
+        Err(PluginError::Proxy(_))
+    ));
+    assert_eq!(requests(), before);
+    runner
+        .resolve(&request, Some(&proxy), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(requests(), format!("{before}|\n"));
+
+    // 在插件收到请求后切换代理，第一次结果失效。仅调速不影响第二次解析签发的地址。
+    let pending = data.join("pending");
+    let slow = ResolveRequest::new(Url::parse("https://control.test/pending").unwrap());
+    let wait_pending = async || {
+        while !pending.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let change = async |target: Option<Url>| {
+        wait_pending().await;
+        runner.set_proxy_resolver(move |_| Ok(target.clone()));
+        runner.refresh_proxy().await;
+        std::fs::remove_file(&pending).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(runner.resolve_with_proxy(&slow, None, &cancel), async {
+            change(Some(proxy.clone())).await;
+            wait_pending().await;
+            runner.update_control(None, Some(Some(1234)), None).await;
+            std::fs::remove_file(&pending).unwrap();
+        });
+        assert_eq!(result.unwrap().1.as_ref(), Some(&proxy));
+        let (result, ()) = tokio::join!(runner.resolve_with_proxy(&slow, None, &cancel), async {
+            change(None).await;
+            change(Some(proxy.clone())).await;
+        });
+        assert!(matches!(result, Err(PluginError::Network(_))));
+    })
+    .await
+    .unwrap();
+    runner.stop_workers().await;
+}
+
 #[test]
 fn multiplex_plugin_scope_timeout_escalation_protocol_violations_and_collateral_reset() {
     let dir = test_dir("plug-mux-faults");
@@ -792,6 +1019,919 @@ if __name__ == "__main__":
     rt.block_on(runner.stop_workers());
 }
 
+#[tokio::test]
+async fn browse_navigation_handles_split_replies_and_imports_only_explicit_selection() {
+    use base64::Engine as _;
+    use serde_json::json;
+    let dir = test_dir("navigation");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        json!({
+            "protocol": 2, "min_solen_version": "0.7.0",
+            "id": "navigation", "name": "浏览测试", "version": "1.0.0",
+            "entry": "main.py", "ops": ["browse"], "runtimes": ["python"], "claims": [],
+            "session": {"mode": "multiplex", "scope": "plugin"},
+            "ui": {"version": 2, "entries": [{"key": "media", "op": "browse", "label": "媒体"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(128, 128))
+        .unwrap();
+    std::fs::write(
+        pkg.join("avatar"),
+        base64::engine::general_purpose::STANDARD.encode(jpeg),
+    )
+    .unwrap();
+    // 视图超过管道容量。插件在转义序列中间暂停，等待宿主调速唤醒响应读取循环。
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import json, sys
+from pathlib import Path
+
+def reply(req, ok):
+    print(json.dumps({"id": req["id"], "ok": ok}), flush=True)
+
+def receive():
+    return json.loads(sys.stdin.buffer.readline())
+
+hello = receive()
+assert 2 in hello["ui_versions"]
+reply(hello, {"id": "navigation", "version": "1.0.0", "ops": ["browse"],
+              "protocol": 2, "ui_version": 2, "session": "multiplex"})
+avatar = Path(__file__).with_name("avatar").read_text(encoding="ascii")
+nav = {"type": "navigation", "key": "folder", "label": "目录", "action": "open",
+       "items": [{"id": str(i), "title": "目录", "avatar_jpeg": avatar} for i in range(90)],
+       "tools": [{"id": "refresh", "label": "刷新", "send": []}]}
+first = {"rev": 1, "title": "目录", "blocks": [nav], "actions": []}
+req = receive()
+data = json.dumps({"id": req["id"], "ok": {"view": first}}).encode("ascii") + b"\n"
+split = data.rindex(b"\\u") + 2
+sys.stdout.buffer.write(data[:split])
+sys.stdout.buffer.flush()
+(Path(hello["data_dir"]) / "partial").touch()
+control = receive()
+assert control["op"] == "control"
+sys.stdout.buffer.write(data[split:])
+sys.stdout.buffer.flush()
+reply(control, {})
+nav["items"] = nav["items"][:3]
+
+req = receive()
+assert req["action"] == "refresh" and req["values"] == {} and req["rev"] == 1
+reply(req, {"view": dict(first, rev=2)})
+req = receive()
+assert req["action"] == "open" and req["values"] == {"folder": "2"} and req["rev"] == 2
+files = {"type": "multi_list", "label": "媒体", "key": "files", "value": [],
+         "items": [{"id": i, "title": i} for i in ("a", "b", "c")]}
+reply(req, {"view": {"rev": 3, "title": "媒体", "blocks": [dict(nav, value="2"), files],
+                     "actions": [{"id": "import", "label": "导入", "send": ["files"]}]}})
+req = receive()
+assert req["action"] == "import" and req["values"] == {"files": ["c", "a"]} and req["rev"] == 3
+results = {"entries": [{"url": "https://example.test/" + i} for i in req["values"]["files"]]}
+reply(req, results)
+reply(receive(), {"view": first})
+reply(receive(), results)
+reply(receive(), {})
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(10),
+    );
+    let cancel = CancellationToken::new();
+    let change_speed = async {
+        while !dir.join("data/partial").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        runner.update_control(None, Some(Some(7777)), None).await;
+    };
+    let (mut flow, first) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            runner.open_browse("main", "media", None, None, &cancel),
+            change_speed
+        )
+        .0
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let BrowseStep::View(view) = first else {
+        panic!("应先返回目录")
+    };
+    let solen_plugin::UiBlock::Navigation { items, .. } = &view.blocks[0] else {
+        panic!("应返回导航列表")
+    };
+    assert_eq!(
+        items[89].avatar_rgba().unwrap().unwrap().dimensions(),
+        (128, 128)
+    );
+    let mut values = BTreeMap::from([
+        ("folder".to_owned(), json!("missing")),
+        ("files".to_owned(), json!(["other"])),
+    ]);
+    flow.submit_browse("refresh", &values, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        flow.submit_browse("open", &values, &cancel).await,
+        Err(PluginError::Other(_))
+    ));
+    values.insert("folder".to_owned(), json!("2"));
+    flow.submit_browse("open", &values, &cancel).await.unwrap();
+    for invalid in [
+        json!([]),
+        json!(["a", "a"]),
+        json!(["missing"]),
+        json!("a"),
+        json!([3]),
+    ] {
+        values.insert("files".to_owned(), invalid);
+        assert!(matches!(
+            flow.submit_browse("import", &values, &cancel).await,
+            Err(PluginError::Other(_))
+        ));
+    }
+    values.insert("files".to_owned(), json!(["c", "a"]));
+    let BrowseStep::Entries(entries) = flow
+        .submit_browse("import", &values, &cancel)
+        .await
+        .unwrap()
+    else {
+        panic!("应返回选中条目")
+    };
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].url.as_deref(), Some("https://example.test/c"));
+    let (mut flow, _) = runner
+        .open_browse("guard", "media", None, None, &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        flow.submit_browse("open", &values, &cancel).await,
+        Err(PluginError::Crashed(msg)) if msg.contains("导航")
+    ));
+    runner.stop_workers().await;
+}
+
+#[tokio::test]
+async fn sdk_browse_poll_completes_first_column_without_advancing_revision() {
+    use serde_json::json;
+    for session in [
+        json!({"mode":"stateless"}),
+        json!({"mode":"multiplex","scope":"plugin"}),
+    ] {
+        let dir = test_dir("navigation-poll");
+        let pkg = dir.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            json!({
+                "protocol":2,"min_solen_version":"0.7.0","id":"navigation","version":"1.0.0",
+                "name":"浏览测试","entry":"main.py","ops":["browse"],"session":session,
+                "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("main.py"),
+            r#"from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+first = {"id": "a", "title": "相册"}
+items = [{"id": "b", "title": "相册", "detail": "2"}, dict(first, detail="1")]
+nav = {"type": "navigation", "key": "album", "label": "目录", "action": "open"}
+files = {"type": "multi_list", "key": "files", "label": "照片", "value": ["x"],
+         "items": [{"id": "x", "title": "春游"}]}
+waiting = True
+
+@plugin.on("browse")
+def browse(ctx, req):
+    global waiting
+    if req["event"] == "open":
+        return {"view": {"rev": 1, "title": "媒体", "actions": [],
+                         "blocks": [dict(nav, items=[first], value="a", pending=True), files]}}
+    if req["event"] == "cancel":
+        return {"cancelled": True}
+    assert req["rev"] == 1
+    if req["event"] == "poll":
+        assert set(req) == {"id", "op", "event", "flow", "rev"}
+        if req["flow"] == "invalid":
+            return {"entries": [{"url": "https://example.test/x"}]}
+        if waiting:
+            waiting = False
+            return {"pending": True}
+        return {"items": items}
+    assert req["event"] == "submit" and req["action"] == "open" and req["values"] == {"album": "b"}
+    return {"view": {"rev": 2, "title": "相册", "actions": [],
+                     "blocks": [dict(nav, items=items, value="b")]}}
+
+plugin.run()
+"#,
+        )
+        .unwrap();
+        let runner = make_arc_runner(
+            &pkg,
+            &dir,
+            Arc::new(SlotGateRegistry::new()),
+            Duration::from_secs(10),
+        );
+        let cancel = CancellationToken::new();
+        let (mut flow, BrowseStep::View(initial)) = runner
+            .open_browse("media", "library", None, None, &cancel)
+            .await
+            .unwrap()
+        else {
+            panic!("应打开目录")
+        };
+        assert!(initial.navigation_pending());
+        assert!(flow.poll_navigation(&cancel).await.unwrap().is_none());
+        assert_eq!(flow.current_view(), Some(&initial));
+        let updated = flow.poll_navigation(&cancel).await.unwrap().unwrap();
+        assert!(!updated.navigation_pending());
+        assert_eq!(updated.rev, initial.rev);
+        assert_eq!(updated.blocks[1..], initial.blocks[1..]);
+        assert_eq!(flow.current_view(), Some(&updated));
+        let solen_plugin::UiBlock::Navigation { items, value, .. } = &updated.blocks[0] else {
+            panic!("应保留首栏")
+        };
+        assert_eq!(value.as_deref(), Some("a"));
+        assert_eq!(items[0].id, "b");
+        assert_eq!(items[1].detail.as_deref(), Some("1"));
+        assert!(matches!(
+            flow.poll_navigation(&cancel).await,
+            Err(PluginError::Other(_))
+        ));
+        let values = BTreeMap::from([("album".to_owned(), json!("b"))]);
+        flow.submit_browse("open", &values, &cancel).await.unwrap();
+        assert_eq!(flow.current_rev(), 2);
+        flow.cancel().await.unwrap();
+
+        let (mut invalid, _) = runner
+            .open_browse("invalid", "library", None, None, &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            invalid.poll_navigation(&cancel).await,
+            Err(PluginError::Crashed(_))
+        ));
+        assert!(invalid.is_finished());
+        assert!(invalid.current_view().is_none());
+        runner.stop_workers().await;
+    }
+}
+
+#[tokio::test]
+async fn sdk_navigation_read_errors_preserve_offsets_and_selection_until_a_terminal_error() {
+    use serde_json::json;
+    for session in [
+        json!({"mode":"stateless"}),
+        json!({"mode":"multiplex","scope":"plugin"}),
+    ] {
+        let dir = test_dir("navigation-retry");
+        let pkg = dir.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            json!({
+                "protocol":2, "min_solen_version":"0.7.0", "id":"navigation", "version":"1.0.0",
+                "name":"浏览测试", "entry":"main.py", "ops":["browse", "login", "logout"], "session":session,
+                "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("main.py"),
+            r#"from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+folders = {"type":"navigation", "key":"folder", "action":"pick", "label":"目录",
+           "value":"a", "items":[{"id":"a", "title":"收藏"}], "pending":True}
+albums = {"type":"navigation", "key":"album", "action":"open", "label":"相册",
+          "value":"x", "items":[{"id":"x", "title":"春游"}], "more":True}
+active = {}
+
+@plugin.on("login")
+def login(ctx, req):
+    fail("unsupported", "未打开登录")
+
+@plugin.on("logout")
+def logout(ctx, req):
+    return {}
+
+@plugin.on("browse")
+def browse(ctx, req):
+    flow, event = req["flow"], req["event"]
+    if event == "open":
+        active[flow] = iter(["network", "retry_poll", "changed", "proxy", "ok", "rate_limited"])
+        if flow == "opening":
+            fail("network", "打开失败")
+        return {"view":{"rev":1,"title":"媒体","actions":[],"blocks":[folders, albums]}}
+    if event == "cancel":
+        assert req["rev"] == {"opening":0, "reading":2}.get(flow, 1)
+        del active[flow]
+        with (Path(ctx.data_dir) / "released").open("a", encoding="ascii") as out:
+            print(flow, file=out)
+        return {"cancelled":True}
+    assert req["rev"] == 1 and flow in active
+    if flow == "expired":
+        fail("account_required", "请重新登录", reason="expired")
+    if event == "submit":
+        if flow == "submit":
+            fail("network", "提交失败")
+        assert req["values"] == {"album":"y"}
+        return {"view":{"rev":2,"title":"相册","actions":[],"blocks":[
+            dict(folders, pending=False), dict(albums, items=[], reuse=True, value="y")]}}
+    status = next(active[flow])
+    if status in ("network", "retry_poll"):
+        assert event == "poll"
+        if status == "retry_poll":
+            return {"items": folders["items"]}
+    else:
+        assert event == "extend" and req["key"] == "album"
+        assert req["offset"] == (2 if status == "rate_limited" else 1)
+    if status != "ok":
+        fail(status, status)
+    return {"items":[{"id":"y","title":"初雪"}],"more":True}
+
+plugin.run()
+"#,
+        )
+        .unwrap();
+        let runner = make_arc_runner(
+            &pkg,
+            &dir,
+            Arc::new(SlotGateRegistry::new()),
+            Duration::from_secs(10),
+        );
+        let cancel = CancellationToken::new();
+        let open = |flow| runner.open_browse(flow, "library", None, None, &cancel);
+        let (mut reading, BrowseStep::View(initial)) = open("reading").await.unwrap() else {
+            panic!("应打开目录")
+        };
+        assert!(matches!(
+            reading.poll_navigation(&cancel).await,
+            Err(PluginError::Network(_))
+        ));
+        assert!(!reading.is_finished());
+        assert_eq!(reading.current_view(), Some(&initial));
+        let synced = reading.poll_navigation(&cancel).await.unwrap().unwrap();
+        assert!(!synced.navigation_pending());
+        assert!(matches!(
+            reading.extend_navigation(&cancel).await,
+            Err(PluginError::Changed(_))
+        ));
+        assert!(matches!(
+            reading.extend_navigation(&cancel).await,
+            Err(PluginError::Connection {
+                fault: solen_plugin::ConnectionFault::Proxy,
+                ..
+            })
+        ));
+        assert_eq!(reading.current_view(), Some(&synced));
+        let appended = reading.extend_navigation(&cancel).await.unwrap();
+        assert!(matches!(
+            reading.extend_navigation(&cancel).await,
+            Err(PluginError::RateLimited(_))
+        ));
+        assert_eq!(reading.current_view(), Some(&appended));
+
+        assert!(matches!(
+            open("opening").await,
+            Err(PluginError::Network(_))
+        ));
+        let (mut expired, _) = open("expired").await.unwrap();
+        assert!(matches!(
+            expired.poll_navigation(&cancel).await,
+            Err(PluginError::AccountRequired {
+                reason: AccountReason::Expired,
+                ..
+            })
+        ));
+        assert!(expired.is_finished());
+        assert!(expired.current_view().is_none());
+        expired.cancel().await.unwrap();
+
+        let (mut submit, _) = open("submit").await.unwrap();
+        let mut values = BTreeMap::from([("album".to_owned(), json!("x"))]);
+        assert!(matches!(
+            submit.submit_browse("open", &values, &cancel).await,
+            Err(PluginError::Network(_))
+        ));
+        assert!(submit.is_finished());
+        submit.cancel().await.unwrap();
+        if runner.is_multiplex() {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("data/released"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["opening", "expired", "submit"]
+            );
+        }
+        values.insert("album".to_owned(), json!("y"));
+        reading
+            .submit_browse("open", &values, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(reading.current_rev(), 2);
+        reading.cancel().await.unwrap();
+        runner.stop_workers().await;
+    }
+}
+
+#[tokio::test]
+async fn sdk_browse_loads_visible_avatars_and_streams_media_across_empty_batches() {
+    use base64::Engine as _;
+    use serde_json::json;
+    use solen_plugin::UiBlock;
+    for session in [
+        json!({"mode":"stateless"}),
+        json!({"mode":"multiplex","scope":"plugin"}),
+    ] {
+        let dir = test_dir("browse-media");
+        let pkg = dir.join("pkg");
+        std::fs::create_dir(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            json!({
+                "protocol":2,"min_solen_version":"0.7.0","id":"library","version":"1.0.0",
+                "name":"浏览测试","entry":"main.py","ops":["browse"],"session":session,
+                "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for size in [8, 64] {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&image::RgbImage::new(size, size))
+                .unwrap();
+            std::fs::write(
+                pkg.join(size.to_string()),
+                base64::engine::general_purpose::STANDARD.encode(jpeg),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            pkg.join("main.py"),
+            r#"from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+thumb = Path(__file__).with_name("8").read_text(encoding="ascii")
+image = Path(__file__).with_name("64").read_text(encoding="ascii")
+group = {"type":"navigation","key":"group","label":"分组","action":"pick","pending":True,
+         "items":[{"id":"all","title":"全部"}],"value":"all"}
+album = {"type":"navigation","key":"album","label":"相册","action":"open","value":"a","more":True}
+kind = {"type":"enum","key":"kind","label":"类型","on_change":"filter",
+        "options":[{"value":i,"label":i} for i in ("all","photo")]}
+actions = [{"id":"filter","label":"筛选","send":["kind","query"]},{"id":"import","label":"导入","send":["files"]}]
+files = {"type":"multi_list","label":"媒体","key":"files","value":[],"items":[],"more":True}
+entries = {"entries":[{"url":"https://example.test/file"}]}
+avatar_calls = 0
+steps = iter([(0,0), (1,0), (1,0), (2,100)])
+retry = True
+
+@plugin.on("browse")
+def browse(ctx, req):
+    global avatar_calls, retry
+    event = req["event"]
+    if event == "cancel":
+        return {"cancelled":True}
+    if event == "open" or (event == "submit" and req["action"] == "filter"):
+        if event == "open":
+            nav = dict(album,items=[{"id":i,"title":i,"avatar_jpeg":thumb,"avatar_pending":True} for i in "abcd"])
+            rev, value = 1, "all"
+        else:
+            assert req["rev"] == 1 and req["values"] == {"kind":"photo","query":"中"*1365+"a"}
+            if req["flow"] == "guard":
+                return entries
+            nav = dict(album,items=[],reuse=True)
+            rev, value = 2, "photo"
+        form = {"type":"form","fields":[dict(kind,value=value),
+                {"type":"text","key":"query","label":"关键词","value":""}]}
+        return {"view":{"rev":rev,"title":"媒体","blocks":[group,nav,form,files],"actions":actions}}
+    if event == "avatars":
+        assert req["rev"] == 1 and req["key"] == "album"
+        avatar_calls += 1
+        if avatar_calls == 3:
+            assert req["ids"] == ["b","c"]
+            return {"items":[{"id":"b","error":"资源不可用"},{"id":"c","avatar_jpeg":image}]}
+        if avatar_calls == 4:
+            assert req["ids"] == ["d"]
+            return {"items":[{"id":"d","avatar_jpeg":"/9j/2Q=="}]}
+        assert req["ids"] == ["a","b"]
+        if avatar_calls == 1:
+            fail("network","读取失败")
+        return {"items":[{"id":"b","pending":True},{"id":"a","avatar_jpeg":image}]}
+    assert req["rev"] == 2
+    if event == "extend":
+        p, offset = next(steps)
+        assert req["key"] == "files" and (req["progress"],req["offset"]) == (p,offset)
+        if p == 0:
+            return {"items":[],"more":True}
+        if retry:
+            retry = False
+            fail("rate_limited","稍后再试")
+        return {"items":[{"id":str(i),"title":str(i),"caption":"第一行\n" + "x"*1400}
+                         for i in range(offset,offset+100)],"more":p == 1}
+    if event == "poll":
+        return {"items":group["items"]}
+    assert event == "submit" and req["action"] == "import" and req["values"] == {"files":["0","199"]}
+    return entries
+
+plugin.run()
+"#,
+        ).unwrap();
+        let runner = make_arc_runner(
+            &pkg,
+            &dir,
+            Arc::new(SlotGateRegistry::new()),
+            Duration::from_secs(10),
+        );
+        let cancel = CancellationToken::new();
+        let open = |flow| runner.open_browse(flow, "library", None, None, &cancel);
+        let (mut flow, BrowseStep::View(initial)) = open("media").await.unwrap() else {
+            panic!("应打开媒体视图")
+        };
+        let ids = ["a".to_owned(), "b".to_owned()];
+        assert!(matches!(
+            flow.load_avatars("album", &ids, &cancel).await,
+            Err(PluginError::Network(_))
+        ));
+        assert_eq!(flow.current_view(), Some(&initial));
+        let pending = flow.load_avatars("album", &ids, &cancel).await.unwrap();
+        assert!(pending.avatar_target("album", &ids[1..]).is_ok());
+        assert!(matches!(
+            flow.load_avatars("album", &ids, &cancel).await,
+            Err(PluginError::Other(_))
+        ));
+        flow.load_avatars("album", &["b".to_owned(), "c".to_owned()], &cancel)
+            .await
+            .unwrap();
+        let complete = flow
+            .load_avatars("album", &["d".to_owned()], &cancel)
+            .await
+            .unwrap();
+        let mut values = BTreeMap::from([
+            ("kind".to_owned(), json!("photo")),
+            ("query".to_owned(), json!("中".repeat(1365) + "a")),
+        ]);
+        let BrowseStep::View(filtered) = flow
+            .submit_browse("filter", &values, &cancel)
+            .await
+            .unwrap()
+        else {
+            panic!("筛选应仅更新视图")
+        };
+        assert_eq!(filtered.blocks[1], complete.blocks[1]);
+        let UiBlock::Navigation {
+            items,
+            loaded_bytes,
+            ..
+        } = &filtered.blocks[1]
+        else {
+            panic!("应保留导航栏")
+        };
+        assert_eq!(*loaded_bytes, serde_json::to_vec(items).unwrap().len());
+        assert!(items.iter().all(|item| item.avatar_pending.is_none()));
+        assert_eq!(items[0].avatar_rgba().unwrap().unwrap().width(), 64);
+        assert_eq!(items[1].avatar_rgba().unwrap().unwrap().width(), 8);
+        assert_eq!(items[1].avatar_error.as_deref(), Some("资源不可用"));
+        assert!(
+            serde_json::to_value(&items[1])
+                .unwrap()
+                .get("avatar_error")
+                .is_none()
+        );
+        assert_eq!(items[2].avatar_rgba().unwrap().unwrap().width(), 64);
+        assert!(items[2].avatar_error.is_none());
+        assert_eq!(items[3].avatar_rgba().unwrap().unwrap().width(), 8);
+        assert!(items[3].avatar_error.is_some());
+        let empty = flow.extend_media(&cancel).await.unwrap();
+        assert!(empty.media_more());
+        assert!(matches!(
+            flow.extend_media(&cancel).await,
+            Err(PluginError::RateLimited(_))
+        ));
+        assert_eq!(flow.current_view(), Some(&empty));
+        flow.extend_media(&cancel).await.unwrap();
+        let all = flow.extend_media(&cancel).await.unwrap();
+        assert!(!all.media_more() && all.navigation_more());
+        assert_eq!(all.rev, 2);
+        assert!(serde_json::to_vec(&all).unwrap().len() > solen_plugin::MAX_VIEW_JSON_BYTES);
+        let synced = flow.poll_navigation(&cancel).await.unwrap().unwrap();
+        assert_eq!(synced.blocks[1..], all.blocks[1..]);
+        let UiBlock::MultiList {
+            items,
+            loaded_bytes,
+            ..
+        } = &synced.blocks[3]
+        else {
+            panic!("应保留所有批次的媒体")
+        };
+        assert_eq!(*loaded_bytes, serde_json::to_vec(items).unwrap().len());
+        assert!(items[199].caption.as_ref().unwrap().starts_with("第一行\n"));
+        values.insert(
+            "files".to_owned(),
+            json!((0..101).map(|i| i.to_string()).collect::<Vec<_>>()),
+        );
+        assert!(matches!(
+            flow.submit_browse("import", &values, &cancel).await,
+            Err(PluginError::Other(_))
+        ));
+        values.insert("files".to_owned(), json!(["0", "199"]));
+        let mut oversized = values.clone();
+        oversized.insert("query".to_owned(), json!("中".repeat(1366)));
+        let invalid = synced.prepare_submission("filter", &oversized).unwrap_err();
+        assert_eq!(invalid.field_key.as_deref(), Some("query"));
+        assert!(matches!(
+            flow.submit_browse("filter", &oversized, &cancel).await,
+            Err(PluginError::Other(_))
+        ));
+        assert_eq!(flow.current_view(), Some(&synced));
+        assert!(matches!(
+            flow.submit_browse("import", &values, &cancel)
+                .await
+                .unwrap(),
+            BrowseStep::Entries(_)
+        ));
+        let (mut guard, _) = open("guard").await.unwrap();
+        assert!(matches!(
+            guard.submit_browse("filter", &values, &cancel).await,
+            Err(PluginError::Crashed(_))
+        ));
+        assert!(guard.is_finished());
+        runner.stop_workers().await;
+    }
+}
+
+#[tokio::test]
+async fn multiplex_browse_tracks_proxy_changes_and_reports_cleanup_timeout_after_cancellation() {
+    use serde_json::json;
+    use solen_plugin::multiplex::FLOW_CANCEL_TIMEOUT;
+
+    let dir = test_dir("browse-cancel-timeout");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        json!({
+            "protocol":2,"min_solen_version":"0.7.0","id":"library","version":"1.0.0",
+            "name":"浏览测试","entry":"main.py","ops":["browse"],
+            "session":{"mode":"multiplex","scope":"plugin"},
+            "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import time
+from pathlib import Path
+from solen_plugin import Plugin, fail
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+first_read = True
+
+@plugin.on("browse")
+def browse(ctx, req):
+    global first_read
+    state = Path(ctx.data_dir)
+    event = req["event"]
+    if event == "open":
+        assert req["proxy"] == ctx.proxy == ""
+        return {"view":{"rev":1,"title":"相册","actions":[],"blocks":[
+            {"type":"navigation","key":"group","label":"分组","action":"pick",
+             "items":[{"id":"all","title":"全部"}]},
+            {"type":"navigation","key":"album","label":"相册","action":"open",
+             "items":[{"id":"a","title":"收藏","avatar_pending":True}]},
+            {"type":"multi_list","key":"files","label":"照片","items":[],"value":[],"more":True}]}}
+    if event == "avatars":
+        assert ctx.proxy
+        fail("proxy","代理异常")
+    if event == "cancel":
+        with (state/"released").open("a",encoding="ascii") as f:
+            print(req["flow"],req["rev"],file=f)
+        time.sleep(30)
+        return {"cancelled":True}
+    assert event == "extend" and not ctx.proxy
+    if first_read:
+        first_read = False
+        fail("reset","连接已断开")
+    ctx.on_cancel(lambda: (state/"stopped").touch())
+    (state/"reading").touch()
+    while True:
+        ctx.check_cancelled()
+        time.sleep(0.01)
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(10),
+    );
+    runner.update_control(Some(None), None, None).await;
+    let cancel = CancellationToken::new();
+    let (mut flow, _) = runner
+        .open_browse("media", "library", None, None, &cancel)
+        .await
+        .unwrap();
+    let proxy = Url::parse("http://127.0.0.1:1234").unwrap();
+    runner.update_control(Some(Some(&proxy)), None, None).await;
+    assert!(matches!(
+        flow.load_avatars("album", &["a".to_owned()], &cancel).await,
+        Err(PluginError::Connection {
+            direct: false,
+            fault: solen_plugin::ConnectionFault::Proxy,
+            ..
+        })
+    ));
+    runner.update_control(Some(None), None, None).await;
+    assert!(matches!(
+        flow.extend_media(&cancel).await,
+        Err(PluginError::Connection {
+            direct: true,
+            fault: solen_plugin::ConnectionFault::Reset,
+            ..
+        })
+    ));
+    let stop = async {
+        while !dir.join("data/reading").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(flow.extend_media(&cancel), stop).0
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(PluginError::Cancelled));
+    assert!(flow.is_finished());
+    assert!(dir.join("data/stopped").is_file());
+    assert_eq!(
+        flow.cancel().await,
+        Err(PluginError::TimedOut(FLOW_CANCEL_TIMEOUT.as_secs()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("data/released"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["media 1"]
+    );
+    runner.stop_workers().await;
+}
+
+#[tokio::test]
+async fn multiplex_extends_and_reuses_navigation_while_another_flow_is_cancelled() {
+    use serde_json::json;
+    use solen_plugin::UiBlock;
+    let dir = test_dir("navigation-extend");
+    let pkg = dir.join("pkg");
+    std::fs::create_dir(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.json"),
+        json!({
+            "protocol":2, "min_solen_version":"0.7.0", "id":"navigation", "version":"1.0.0",
+            "name":"浏览测试", "entry":"main.py", "ops":["browse"],
+            "session":{"mode":"multiplex","scope":"plugin"},
+            "ui":{"version":2,"entries":[{"key":"library","op":"browse","label":"媒体"}]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("main.py"),
+        r#"import time
+from pathlib import Path
+from solen_plugin import Plugin
+
+plugin = Plugin.from_manifest(Path(__file__).with_name("plugin.json"))
+first = {"id":"a", "title":"收藏"}
+folders = {"type":"navigation", "key":"folder", "action":"pick", "label":"目录",
+           "value":"a", "items":[first]}
+albums = {"type":"navigation", "key":"album", "action":"open", "label":"相册"}
+files = {"type":"navigation", "key":"file", "action":"choose", "label":"文件"}
+
+@plugin.on("browse")
+def browse(ctx, req):
+    state = Path(ctx.data_dir)
+    event, flow = req["event"], req["flow"]
+    if event == "open":
+        return {"view":{"rev":1,"title":"媒体","actions":[],"blocks":[
+            dict(folders, pending=True),
+            dict(albums, value="0", items=[{"id":"0","title":"首页"}], more=True),
+            dict(files, items=[{"id":"x","title":"原片"}], more=True)]}}
+    if event == "cancel":
+        with (state / "released").open("a", encoding="ascii") as out:
+            print(flow, req["rev"], file=out)
+        return {"cancelled":True}
+    if event == "poll" and flow == "wait":
+        (state / "polling").touch()
+        while True:
+            ctx.check_cancelled()
+            time.sleep(0.01)
+    assert flow == "media"
+    if event == "poll":
+        return {"items":[first, {"id":"b","title":"共享"}]}
+    if event == "extend":
+        assert set(req) == {"id","op","flow","rev","event","key","offset"}
+        if req["key"] == "file":
+            assert req["offset"] == 1 and req["rev"] == 1
+            return {"items":[{"id":"y","title":"剪辑"}],"more":False}
+        assert req["key"] == "album"
+        offset = req["offset"]
+        assert (offset, req["rev"]) in ((1,1), (101,1), (201,2))
+        if offset == 201:
+            return {"items":[],"more":False}
+        return {"items":[{"id":str(i),"title":str(i),"detail_i18n":{"en":"x"*1400}}
+                         for i in range(offset,offset+100)],"more":True}
+    assert event == "submit" and req["action"] == "open" and req["values"] == {"album":"200"}
+    return {"view":{"rev":2,"title":"相册","actions":[],"blocks":[
+        folders, dict(albums, items=[], reuse=True, more=True, value="200")]}}
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+    let runner = make_arc_runner(
+        &pkg,
+        &dir,
+        Arc::new(SlotGateRegistry::new()),
+        Duration::from_secs(10),
+    );
+    let cancel = CancellationToken::new();
+    let (mut flow, _) = runner
+        .open_browse("media", "library", None, None, &cancel)
+        .await
+        .unwrap();
+    let (mut waiting, _) = runner
+        .open_browse("wait", "library", None, None, &cancel)
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let release = async {
+        while !dir.join("data/polling").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.cancel();
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(waiting.poll_navigation(&stop), release).0
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(PluginError::Cancelled)));
+    waiting.cancel().await.unwrap();
+    let released = || {
+        std::fs::read_to_string(dir.join("data/released"))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    assert_eq!(released(), "wait 1\n");
+
+    let added = flow.extend_navigation(&cancel).await.unwrap();
+    assert!(matches!(&added.blocks[2],UiBlock::Navigation{items,..} if items[1].id=="y"));
+    flow.extend_navigation(&cancel).await.unwrap();
+    let all = flow.extend_navigation(&cancel).await.unwrap();
+    assert!(serde_json::to_vec(&all).unwrap().len() > solen_plugin::MAX_VIEW_JSON_BYTES);
+    let synced = flow.poll_navigation(&cancel).await.unwrap().unwrap();
+    assert_eq!(all.blocks[1..], synced.blocks[1..]);
+    let values = BTreeMap::from([("album".to_owned(), json!("200"))]);
+    flow.submit_browse("open", &values, &cancel).await.unwrap();
+    let final_view = flow.extend_navigation(&cancel).await.unwrap();
+    assert!(!final_view.navigation_more());
+    assert_eq!(final_view.rev, 2);
+    assert!(
+        matches!(&final_view.blocks[1],UiBlock::Navigation{items,value,..}
+        if items.len()==201 && value.as_deref()==Some("200"))
+    );
+    assert!(matches!(
+        flow.extend_navigation(&cancel).await,
+        Err(PluginError::Other(_))
+    ));
+    flow.cancel().await.unwrap();
+    assert_eq!(released(), "wait 1\nmedia 2\n");
+    runner.stop_workers().await;
+}
+
 #[test]
 fn stateless_protocol_v2_exclusive_flows_and_graceful_shutdown() {
     let dir = test_dir("stateless-v2");
@@ -821,6 +1961,7 @@ fn stateless_protocol_v2_exclusive_flows_and_graceful_shutdown() {
     std::fs::write(
         pdir.join("main.py"),
         r#"from __future__ import annotations
+import time
 from pathlib import Path
 from solen_plugin import Plugin, fail
 
@@ -829,9 +1970,23 @@ _step_token: str | None = None
 
 
 @plugin.on("login")
-def on_login(_ctx, req):
+def on_login(ctx, req):
     global _step_token
     ev = str(req["event"])
+    if req["flow"] == "qr":
+        data = Path(ctx.data_dir)
+        if ev == "open":
+            return {"view":{"rev":1, "title":"扫码登录",
+                "blocks":[{"type":"qr", "payload":"https://slv2.test/qr", "expires_in":45, "poll_ms":1000}],
+                "actions":[{"id":"phone", "label":"手机号登录", "send":[]}]}}
+        if ev == "poll":
+            (data / "polling").touch()
+            while not (data / "release").exists():
+                time.sleep(0.01)
+            return {"pending":True}
+        if ev == "submit":
+            (data / "unexpected-submit").touch()
+            return {"account":{"id":"unexpected", "name":"unexpected"}}
     if ev == "cancel":
         return {"cancelled": True}
     if ev == "open":
@@ -907,6 +2062,27 @@ if __name__ == "__main__":
         Duration::from_secs(10),
     );
     assert!(!runner.is_multiplex());
+
+    rt.block_on(async {
+        let data = dir.join("work/data");
+        let (mut qr, _) = runner.open_login("qr", None, &cancel).await.unwrap();
+        // 条件成立时直接丢弃轮询 future，此时插件尚未写出对应的终态。
+        tokio::select! {
+            result = qr.poll_login(&cancel) => panic!("轮询提前结束：{result:?}"),
+            () = async {
+                while !data.join("polling").is_file() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        std::fs::write(data.join("release"), b"").unwrap();
+        let next = qr.submit_login("phone", &BTreeMap::new(), &cancel).await;
+        assert!(matches!(next, Err(PluginError::Other(_))), "{next:?}");
+        assert!(qr.is_finished());
+        assert!(qr.current_view().is_none());
+        qr.cancel().await.unwrap();
+        assert!(!data.join("unexpected-submit").exists());
+    });
 
     let (mut lsess, _) = rt
         .block_on(runner.open_login("sl-f1", None, &cancel))

@@ -1,4 +1,4 @@
-//! 下载地址过期识别、HTML 伪装成品拦截、三种换源方式、复用本地进度前的多重身份核对（含首段 64 KiB Range 逐字节比对）
+//! 下载地址过期识别、HTML 伪装成品拦截、三种换源方式、复用本地进度前的多重身份核对（含全部已下载区间逐字节比对）
 //! 与「重新下载 · 另存（不删原任务已下进度）」的端到端集成测试。
 
 use std::collections::{BTreeMap, HashMap};
@@ -167,7 +167,7 @@ fn deterministic_bytes(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-/// 标准 HTTP Range 响应构造器（无 ETag / Last-Modified，用于强制检验首段 Range 字节比对）。
+/// 标准 HTTP Range 响应构造器（无 ETag / Last-Modified，用于强制检验已下载区间比对）。
 fn serve_bytes_with_range(
     method: &Method,
     headers: &HeaderMap,
@@ -427,7 +427,7 @@ async fn handle_file_matrix(
             if headers
                 .get(header::RANGE)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|r| r == "bytes=0-65535")
+                .is_some_and(|r| r == "bytes=0-98303")
             {
                 st.prefix_range_probes.fetch_add(1, Ordering::Relaxed);
             }
@@ -446,9 +446,9 @@ async fn handle_file_matrix(
 /// 全面检验直链文件：
 /// 1. 续传遇 `200 OK` HTML 登录页、伪装 `application/octet-stream` HTML 错误页、`410 Gone` 均绝不写入成品或标完成，
 ///    任务进入 `is_expired_download == true` 且本地已下 96 KiB 分毫保留；
-/// 2. 换源核对拦截 HTML 网页、无 Range、同大小异首段（64 KiB Range 比对 `PrefixMismatch`）、异大小（`SizeChanged`）；
+/// 2. 换源核对拦截 HTML 网页、无 Range、同大小异首段（96 KiB Range 比对 `PrefixMismatch`）、异大小（`SizeChanged`）；
 /// 3. 「重新下载 · 另存」（`redownload_unconfirmed`）自动编号另存为 `release 2.bin` 下完，且原任务已下 96 KiB 数据丝毫无损；
-/// 4. 提交跨源多行 cURL 新签名地址，服务端确实收到 `Range: bytes=0-65535` 首段比对请求，核对一致后断点续传完成，
+/// 4. 提交跨源多行 cURL 新签名地址，服务端确实收到 `Range: bytes=0-98303` 首段比对请求，核对一致后断点续传完成，
 ///    最终 `release.bin` 200 KiB 与原始数据逐字节相等。
 #[test]
 fn direct_file_expiration_rejects_html_verifies_range_prefix_and_redownloads_save_as() {
@@ -458,7 +458,7 @@ fn direct_file_expiration_rejects_html_verifies_range_prefix_and_redownloads_sav
 
     let payload_a = deterministic_bytes(200 * 1024, 7);
     let mut payload_tampered = payload_a.clone();
-    payload_tampered[1024] ^= 0xFF;
+    payload_tampered[96 * 1024 - 1] ^= 0xFF;
     let payload_diff_size = deterministic_bytes(240 * 1024, 7);
 
     let rt = Runtime::new().unwrap();
@@ -575,7 +575,7 @@ fn direct_file_expiration_rejects_html_verifies_range_prefix_and_redownloads_sav
         other => panic!("应当拒绝无 Range：{other:?}"),
     }
 
-    // 2c. 换源为同大小（200 KiB）、无 ETag、支持 Range、但前 64 KiB 有 1 字节不同的新地址 → Unconfirmed(PrefixMismatch)
+    // 2c. 换源为同大小（200 KiB）、无 ETag、支持 Range、但前 64 KiB 相同、第 96 KiB 有 1 字节不同的新地址 → Unconfirmed(PrefixMismatch)
     let out_tampered = rt
         .block_on(service.replace_source(
             id,
@@ -638,7 +638,7 @@ fn direct_file_expiration_rejects_html_verifies_range_prefix_and_redownloads_sav
     assert_eq!(saved_still_intact, saved_before);
     assert!(!downloads.join("release.bin").exists());
 
-    // 4. 提交多行 cURL 新签名地址：通过 64 KiB 首段 Range 校验，无缝续传剩余字节直至完成
+    // 4. 提交多行 cURL 新签名地址：通过 96 KiB Range 校验，无缝续传剩余字节直至完成
     let curl_cmd = format!(
         "curl '{base}/v2/fresh-signed.bin?sig=renewed' \\\n  -H 'Cookie: cdn_token=fresh_ok'"
     );
@@ -649,7 +649,7 @@ fn direct_file_expiration_rejects_html_verifies_range_prefix_and_redownloads_sav
     assert!(matches!(out_resumed, ReplaceOutcome::Resumed(_)));
     assert!(
         state.prefix_range_probes.load(Ordering::Relaxed) >= 1,
-        "应当向新签名直链发起首段 64 KiB Range 校验请求"
+        "应当向新签名直链发起已下载的 96 KiB Range 校验请求"
     );
     assert_eq!(rt.block_on(wait_ended(&mut events, id)), Status::Done);
     assert_eq!(
@@ -1052,15 +1052,87 @@ fn hls_vod_replace_verifies_track_identity_live_mode_and_rolls_back_on_segment_m
         .unwrap();
     assert!(matches!(out_fresh, ReplaceOutcome::Resumed(_)));
     assert_eq!(rt.block_on(wait_ended(&mut events, id)), Status::Done);
-    let mp4_path = service.task(id).unwrap().spec.outputs()[0].to_path_buf();
-    assert!(std::fs::metadata(&mp4_path).unwrap().len() > 0);
+    let task = service.task(id).unwrap();
+    let bytes = std::fs::metadata(task.spec.outputs()[0]).unwrap().len();
+    assert!(bytes > 0);
+    assert_eq!(task.result.unwrap().bytes, bytes);
 
+    service.close().unwrap();
+}
+
+/// 预检和首个分段都正常，后续区间却换成另一版视频。另一个地址在预检后返回等长的登录页。
+#[test]
+fn web_lane_requires_consistent_validators_and_media_after_identification() {
+    let dir = CleanupDir(scratch_dir("web-identity"));
+    let rt = Runtime::new().unwrap();
+    let (service, mut events) = new_service_with_example_plugin(&rt, &dir);
+    let base = rt.block_on(async {
+        let page_requests = Arc::new(AtomicUsize::new(0));
+        let app =
+            axum::Router::new().fallback(move |method: Method, headers: HeaderMap, uri: Uri| {
+                let page_requests = page_requests.clone();
+                async move {
+                    if uri.path() == "/login.mp4" {
+                        const PAGE: &[u8] = b"<html>Session expired</html>";
+                        if page_requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                            return serve_bytes_with_range(
+                                &method,
+                                &headers,
+                                &[1; PAGE.len()],
+                                "video/mp4",
+                                true,
+                            );
+                        }
+                        return serve_bytes_with_range(&method, &headers, PAGE, "text/html", true);
+                    }
+                    let start = headers
+                        .get(header::RANGE)
+                        .is_none_or(|h| h.to_str().unwrap().starts_with("bytes=0-"));
+                    let body = [if start { 1 } else { 2 }; 8192];
+                    let mut response = if start {
+                        serve_expiring_at_offset(
+                            &method,
+                            &headers,
+                            &body,
+                            "video/mp4",
+                            4096,
+                            StatusCode::GONE,
+                        )
+                    } else {
+                        serve_bytes_with_range(&method, &headers, &body, "video/mp4", true)
+                    };
+                    let tag = if start { r#""a""# } else { r#""b""# };
+                    response
+                        .headers_mut()
+                        .insert(header::ETAG, tag.parse().unwrap());
+                    response
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    });
+    for (name, kind) in [
+        ("mix", FailureKind::SourceChanged),
+        ("login", FailureKind::WebDenied),
+    ] {
+        let url = format!("https://example.test/v/{name}?src={base}/{name}.mp4&title={name}");
+        let mut tasks = rt.block_on(service.paste(&url, &dir, 1)).unwrap();
+        let id = tasks.remove(0).unwrap().id;
+        let status = rt.block_on(wait_ended(&mut events, id));
+        assert!(
+            matches!(&status,Status::Failed(f) if f.kind == kind),
+            "{status:?}"
+        );
+        assert!(!dir.join(format!("{name}.mp4")).exists());
+    }
     service.close().unwrap();
 }
 
 /// 插件网页视频（`Kind::Web`）换源测试：
 /// 下载部分字节后旧分轨地址变 `410`，粘贴另一视频编号报 `VideoIdentityChanged`，
-/// 粘贴同视频但分轨首段异内容报 `PrefixMismatch`，粘贴同视频新签名地址通过首段 64 KiB 比对并断点续传完成。
+/// 粘贴同视频但分轨首段异内容报 `PrefixMismatch`，粘贴同视频新签名地址通过已下载的 80 KiB 比对并断点续传完成。
 #[test]
 fn web_plugin_replace_verifies_identity_and_partial_lane_prefix() {
     let dir = CleanupDir(scratch_dir("web-and-page"));
@@ -1069,7 +1141,7 @@ fn web_plugin_replace_verifies_identity_and_partial_lane_prefix() {
 
     let media_bytes = deterministic_bytes(160 * 1024, 99);
     let mut media_tampered = media_bytes.clone();
-    media_tampered[512] ^= 0xAA;
+    media_tampered[80 * 1024 - 1] ^= 0xAA;
 
     let rt = Runtime::new().unwrap();
     let (service, mut events) = new_service_with_example_plugin(&rt, &dir);
@@ -1152,7 +1224,7 @@ fn web_plugin_replace_verifies_identity_and_partial_lane_prefix() {
             if u.reasons.iter().any(|r| matches!(r, MismatchItem::VideoIdentityChanged { .. }))
     ));
 
-    // 同一集 ep1 但直链分轨前 64 KiB 内容不同 → PrefixMismatch
+    // 同一集 ep1 但直链分轨前 64 KiB 相同、其后内容不同 → PrefixMismatch
     let tampered_ep =
         format!("https://example.test/v/ep1?src={base}/tampered-lane.mp4&title=EpisodeOne");
     let out_tampered_ep = rt
@@ -1183,7 +1255,7 @@ fn web_plugin_replace_verifies_identity_and_partial_lane_prefix() {
 }
 
 /// 带 `source_page` 的直链文件任务调用 `ReplaceInput::FromSourcePage` 经内置网页宿主捕获新签名直链，
-/// 自动通过首段 64 KiB Range 比对后从断点续传完成。
+/// 自动通过已下载区间比对后从断点续传完成。
 #[test]
 fn source_page_refresh_captures_fresh_download_url_and_resumes() {
     let dir = CleanupDir(scratch_dir("source-page-refresh"));
@@ -1503,6 +1575,8 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
     let v1_srv = Arc::new(payload_v1.clone());
     let v2_srv = Arc::new(payload_v2.clone());
     let html_srv = big_spa_bytes.clone();
+    let old_cookies = Arc::new(AtomicUsize::new(0));
+    let sent_to_old = old_cookies.clone();
 
     let base = rt.block_on(async {
         let app =
@@ -1511,6 +1585,9 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
                 let v1 = v1_srv.clone();
                 let v2 = v2_srv.clone();
                 let big_html = html_srv.clone();
+                if uri.path() == "/app.pkg" && headers.contains_key(header::COOKIE) {
+                    sent_to_old.fetch_add(1, Ordering::Relaxed);
+                }
                 async move {
                     match uri.path() {
                         "/app.pkg" => match st {
@@ -1687,6 +1764,32 @@ fn large_chunked_html_sniff_source_changed_content_disposition_and_incognito_bou
     // 6. 初始无敏感头的私密任务粘贴带 Cookie 的 cURL 换源续传：成功下完且 SQLite 零 Cookie 持久化
     let curl_with_secret =
         format!("curl '{base}/authed-fresh.pkg' -H 'Cookie: incog_token=topsecret'");
+    // 事务失败时旧地址、下载记录和对应的内存请求头必须一起保持不变。
+    let db = rusqlite::Connection::open(dir.join("tasks.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_source BEFORE UPDATE OF url ON task
+                      BEGIN SELECT RAISE(ABORT, 'reject source'); END;",
+    )
+    .unwrap();
+    let job = service.task(id).unwrap().work_dir.unwrap().join("job.json");
+    let old_record = std::fs::read(&job).unwrap();
+    let rejected = rt
+        .block_on(service.replace_source(id, ReplaceInput::Pasted(curl_with_secret.clone())))
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("reject source"),
+        "{rejected:?}"
+    );
+    db.execute_batch("DROP TRIGGER reject_source").unwrap();
+    drop(db);
+    assert_eq!(std::fs::read(&job).unwrap(), old_record);
+    assert_eq!(service.task(id).unwrap().spec.url.path(), "/app.pkg");
+    service.resume(id).unwrap();
+    assert!(
+        matches!(rt.block_on(wait_ended(&mut events, id)), Status::Failed(ref f) if f.kind == FailureKind::SourceChanged)
+    );
+    assert_eq!(old_cookies.load(Ordering::Relaxed), 0);
     let resumed_incog = rt
         .block_on(service.replace_source(id, ReplaceInput::Pasted(curl_with_secret)))
         .unwrap()

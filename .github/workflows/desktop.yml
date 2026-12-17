@@ -180,6 +180,47 @@ jobs:
         if: runner.os == 'Windows'
         run: uv run --no-sync python -X utf8 scripts/windows_installer.py
 
+      - name: 验证安装目录隔离与静默升级（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'Solen installation test'
+          $setup = (Get-Item 'target/release/solen_*_x64-setup.exe').FullName
+          $zip = (Get-Item 'target/release/solen_*_x64.zip').FullName
+          $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          function Test-SolenInstall([string]$Dir, [int]$Expected) {
+            $options = $silent + @('/NS', ('/DIR="' + $Dir + '"'))
+            $process = Start-Process -FilePath $setup -ArgumentList $options -Wait -PassThru
+            if ($process.ExitCode -ne $Expected) {
+              throw "安装到 $Dir 的退出码为 $($process.ExitCode)，预期为 $Expected"
+            }
+          }
+
+          # Inno Setup 在 PrepareToInstall 拒绝目标时返回 7。
+          $portable = Join-Path $root 'portable'
+          Expand-Archive -LiteralPath $zip -DestinationPath $portable
+          Test-SolenInstall $portable 7
+          if ((Get-Content "$portable\.solen-managed-by") -ne 'portable') { throw '便携标记被改写' }
+          $shared = Join-Path $root 'shared'
+          New-Item -ItemType Directory -Path "$shared\data\update" -Force
+          Set-Content "$shared\data\update\backup.zip" 'unrelated'
+          Test-SolenInstall $shared 7
+          if ((Test-Path "$shared\solen.exe") -or (Get-Content "$shared\data\update\backup.zip") -ne 'unrelated') {
+            throw '共享目录被改写'
+          }
+
+          $app = Join-Path $root 'installed'
+          Test-SolenInstall $app 0
+          $inputFile = New-Item -ItemType File -Path "$root\empty.bin"
+          $hostProcess = Start-Process -FilePath "$app\solen.exe" -ArgumentList '--native-messaging' -RedirectStandardInput $inputFile.FullName -Wait -PassThru
+          if ($hostProcess.ExitCode -ne 0 -or !(Test-Path "$app\data\.solen-data")) { throw '数据目录初始化失败' }
+          Set-Content "$app\data\keep.txt" 'preserve'
+          Test-SolenInstall $app 0
+          $uninstall = Start-Process -FilePath "$app\unins000.exe" -ArgumentList $silent -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Get-Content "$app\data\keep.txt") -ne 'preserve') {
+            throw '静默升级或卸载未保留数据'
+          }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solen-${{ runner.os }}-${{ runner.arch }}

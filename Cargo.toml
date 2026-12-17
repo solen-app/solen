@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -47,7 +47,7 @@ gpui-kit = "=0.9.1"
 # Linux 上嵌网页用的 GTK 3 绑定，与 wry 0.57.2 用的同一版
 gtk = "0.18"
 # 下载与转封装。HLS、DASH 与 FFmpeg 绑定的配套版本由核心锁定。
-hs-m3u8-core = "0.3.2"
+hs-m3u8-core = "0.3.3"
 sys-locale = "0.3.2"
 icu_locale_core = { version = "2.4.0", features = ["alloc"] }
 # 比较路径时统一 Unicode 写法（NFC）
@@ -60,7 +60,7 @@ minisign-verify = "0.3.0"
 percent-encoding = "2.3.2"
 # 在网页里找流时判断网页与视频流是否同一站点（决定带哪些 Cookie）：公共后缀列表编进 crate，几乎每天随列表发布
 psl = "2.1.253"
-# 受控单段 Range 首段校验与流式 HTML 首部嗅探（与 hs-m3u8-core 共用同一版本与特性）
+# 换源时已下载区间的 Range 校验与流式 HTML 首部嗅探（与 hs-m3u8-core 共用同一版本与特性）
 reqwest = { version = "0.13.5", features = ["cookies", "socks"] }
 # bundled：随应用编译 SQLite，不依赖系统里的版本
 rusqlite = { version = "0.41.1", features = ["bundled"] }

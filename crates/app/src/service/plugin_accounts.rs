@@ -82,7 +82,7 @@ impl PluginFlows {
         }
         lock(&self.browses)
             .values()
-            .any(|b| b.plugin_id == plugin_id && !b.closed.load(Ordering::Acquire))
+            .any(|b| b.plugin_id == plugin_id && !b.cancel.is_cancelled())
     }
 }
 
@@ -133,7 +133,15 @@ impl ActiveLoginFlow {
     }
 }
 
+enum NavigationRequest {
+    Poll,
+    Extend,
+    Media,
+    Avatars { key: String, ids: Vec<String> },
+}
+
 pub(super) struct ActiveBrowseFlow {
+    runner: Arc<Runner>,
     plugin_id: String,
     source_name: String,
     entry_label: String,
@@ -141,22 +149,7 @@ pub(super) struct ActiveBrowseFlow {
     account_id: Option<String>,
     state_tx: watch::Sender<PluginFlowSnapshot>,
     session: tokio::sync::Mutex<Option<FlowSession>>,
-    op_cancel: Mutex<Option<CancellationToken>>,
-    closed: AtomicBool,
-}
-
-impl ActiveBrowseFlow {
-    fn begin_op_token(&self) -> CancellationToken {
-        let token = CancellationToken::new();
-        if let Some(prev) = lock(&self.op_cancel).replace(token.clone()) {
-            prev.cancel();
-        }
-        token
-    }
-
-    fn clear_op_token(&self) {
-        lock(&self.op_cancel).take();
-    }
+    cancel: CancellationToken,
 }
 
 /// 从视图中提取唯一的 `qr` 块参数 `(expires_in_secs, poll_interval_ms)`。
@@ -353,6 +346,12 @@ impl Shared {
                         qr_expires_at,
                         qr_expired: false,
                         inline_error: None,
+                        group_error: None,
+                        navigation_error: None,
+                        media_loading: false,
+                        media_error: None,
+                        avatar_loading: false,
+                        avatar_error: None,
                     };
                 });
                 self.plugin_flows.bump();
@@ -449,21 +448,10 @@ impl Shared {
                     return;
                 };
                 let op_cancel = flow.begin_op_token();
-                let polled = tokio::select! {
-                    res = sess.poll_login(&op_cancel) => Some(res),
-                    () = poll_token.cancelled() => {
-                        op_cancel.cancel();
-                        None
-                    }
-                    () = tokio::time::sleep_until(deadline) => {
-                        op_cancel.cancel();
-                        None
-                    }
-                };
+                // 切换登录方式和二维码到期只停止后续轮询。已写入的请求必须收完响应，
+                // 以便下一次提交使用同一连接。关闭整个会话时由 op_cancel 终止请求。
+                let polled = sess.poll_login(&op_cancel).await;
                 flow.clear_op_token();
-                let Some(polled) = polled else {
-                    break;
-                };
                 match polled {
                     Ok(LoginStep::Pending) => {
                         drop(session_guard);
@@ -545,11 +533,59 @@ impl Shared {
         }
     }
 
+    // 校验版本、输入并登记动作必须共用一次写锁，等待在途请求期间仍禁止重复提交。
+    fn prepare_flow_submission(
+        &self,
+        state: &watch::Sender<PluginFlowSnapshot>,
+        expected_rev: u32,
+        action: &str,
+        mut values: BTreeMap<String, serde_json::Value>,
+    ) -> Result<BTreeMap<String, serde_json::Value>, Error> {
+        let mut prepared = Err(Error::InvalidInput("插件页面尚未就绪".to_owned()));
+        if state.send_if_modified(|snap| {
+            let PluginFlowPhase::Showing {
+                view,
+                busy_action,
+                inline_error,
+                ..
+            } = &mut snap.phase
+            else {
+                return false;
+            };
+            if view.rev != expected_rev {
+                prepared = Err(Error::InvalidInput("插件页面已更新，请重新选择".to_owned()));
+                return false;
+            }
+            if busy_action.is_some() {
+                prepared = Err(Error::InvalidInput("正在提交上一步操作，请稍候".to_owned()));
+                return false;
+            }
+            prepared = match view.prepare_submission(action, &values) {
+                Ok(values) => {
+                    *busy_action = Some(action.to_owned());
+                    *inline_error = None;
+                    Ok(values)
+                }
+                Err(err) => {
+                    let hint = format_submit_validation_error(&err);
+                    *inline_error = Some(hint.clone());
+                    Err(Error::InvalidInput(hint))
+                }
+            };
+            true
+        }) {
+            self.plugin_flows.bump();
+        }
+        wipe_submission_values(&mut values);
+        prepared
+    }
+
     /// 提交插件 `login` 当前视图的一个动作（敏感字段在构造请求后立即擦除）。
     pub(super) fn submit_plugin_login(
         self: &Arc<Self>,
         plugin_id: &str,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         mut values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
@@ -564,59 +600,23 @@ impl Shared {
                 wipe_submission_values(&mut values);
                 return Err(Error::InvalidInput("登录会话已结束，请重新打开".to_owned()));
             };
-            let prepared = {
-                let current = flow.state_tx.borrow().clone();
-                let PluginFlowPhase::Showing {
-                    view, busy_action, ..
-                } = current.phase
-                else {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("登录视图尚未就绪".to_owned()));
-                };
-                if busy_action.is_some() {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("正在提交上一步操作，请稍候".to_owned()));
-                }
-                match view.prepare_submission(&action, &values) {
-                    Ok(prepared) => prepared,
-                    Err(err) => {
-                        wipe_submission_values(&mut values);
-                        let hint = format_submit_validation_error(&err);
-                        flow.state_tx.send_modify(|snap| {
-                            if let PluginFlowPhase::Showing { inline_error, .. } = &mut snap.phase {
-                                *inline_error = Some(hint.clone());
-                            }
-                        });
-                        shared.plugin_flows.bump();
-                        return Err(Error::InvalidInput(hint));
-                    }
-                }
-            };
-            wipe_submission_values(&mut values);
-
-            flow.stop_polling();
-            flow.state_tx.send_modify(|snap| {
-                if let PluginFlowPhase::Showing {
-                    busy_action,
-                    inline_error,
-                    ..
-                } = &mut snap.phase
-                {
-                    *busy_action = Some(action.clone());
-                    *inline_error = None;
-                }
-            });
-            shared.plugin_flows.bump();
-
+            let mut prepared_to_send =
+                shared.prepare_flow_submission(&flow.state_tx, rev, &action, values)?;
             let mut session_guard = flow.session.lock().await;
             if flow.closed.load(Ordering::Acquire) {
+                wipe_submission_values(&mut prepared_to_send);
                 return Ok(());
             }
             let Some(sess) = session_guard.as_mut() else {
+                wipe_submission_values(&mut prepared_to_send);
                 return Err(Error::InvalidInput("登录会话已关闭".to_owned()));
             };
+            if sess.current_rev() != rev {
+                wipe_submission_values(&mut prepared_to_send);
+                return Err(Error::InvalidInput("登录页面已更新，请重新选择".to_owned()));
+            }
+            flow.stop_polling();
             let op_cancel = flow.begin_op_token();
-            let mut prepared_to_send = prepared;
             let submitted = sess
                 .submit_login(&action, &prepared_to_send, &op_cancel)
                 .await;
@@ -1047,13 +1047,28 @@ impl Shared {
         Ok(count)
     }
 
+    fn account_signing_out(&self, plugin_id: &str, account_id: &str) -> bool {
+        lock(&self.logging_out_accounts)
+            .iter()
+            .any(|(plugin, account)| plugin == plugin_id && account == account_id)
+    }
+
+    fn account_signing_out_error(&self) -> Error {
+        let message = match (*self.language.borrow()).unwrap_or_else(crate::Language::system) {
+            crate::Language::Hans => "此账号正在退出登录，请稍候。",
+            crate::Language::Hant => "此帳號正在登出，請稍候。",
+            crate::Language::English => "This account is signing out. Please wait.",
+        };
+        Error::InvalidInput(message.to_owned())
+    }
+
     /// 严格按 5 步生命周期顺序执行账号退登（撤销）。
-    pub(super) async fn logout_plugin_account(
+    async fn logout_plugin_account(
         self: &Arc<Self>,
         plugin_id: &str,
         account_id: &str,
     ) -> Result<(), Error> {
-        // 核对账号存在
+        // 浏览在存储锁内核对退出标记并注册。拿到锁后，先前获准的会话已全部可见。
         let remaining_other_accounts = {
             let mut store = lock(&self.store);
             let tx = store.transaction()?;
@@ -1064,23 +1079,6 @@ impl Shared {
                 )));
             }
             accounts.len().saturating_sub(1)
-        };
-
-        // 登记退登中标记（RAII 守卫确保退出函数时清理），立即阻断任意新起或待执行的预览探测继续使用该账号
-        struct LogoutGuard {
-            shared: Arc<Shared>,
-            key: (String, String),
-        }
-        impl Drop for LogoutGuard {
-            fn drop(&mut self) {
-                lock(&self.shared.logging_out_accounts).remove(&self.key);
-            }
-        }
-        let logout_key = (plugin_id.to_owned(), account_id.to_owned());
-        lock(&self.logging_out_accounts).insert(logout_key.clone());
-        let logout_guard = LogoutGuard {
-            shared: self.clone(),
-            key: logout_key,
         };
 
         // 第 1 步：使绑定该账号的活跃 browse flow 立即失效、取消并等待所有在途预览探测退出（防止删目录与删表窗口复活孤儿账号目录），
@@ -1174,23 +1172,15 @@ impl Shared {
         let verified_bytes = self
             .verified_bytes_for_account_tasks(plugin_id, account_id)
             .await;
-        let updated_tasks = {
-            let mut store = lock(&self.store);
-            let updated = self.write_in(&mut store, |tx| {
-                store::logout_plugin_account(tx, plugin_id, account_id, &verified_bytes)
-            })?;
-            for task in &updated {
-                self.events.send(Event::Changed {
-                    task: Box::new(task.clone()),
-                });
-            }
-            updated
-        };
-        let _ = updated_tasks;
-        drop(logout_guard);
-        self.plugin_changed(plugin_id);
-        self.refresh_plugin_preview_batches(plugin_id, Some(account_id), false);
-        self.restore_batch_probers();
+        let mut store = lock(&self.store);
+        let updated = self.write_in(&mut store, |tx| {
+            store::logout_plugin_account(tx, plugin_id, account_id, &verified_bytes)
+        })?;
+        for task in updated {
+            self.events.send(Event::Changed {
+                task: Box::new(task),
+            });
+        }
         Ok(())
     }
 
@@ -1243,10 +1233,7 @@ impl Shared {
                 .collect()
         };
         for flow in removed {
-            flow.closed.store(true, Ordering::Release);
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
+            flow.cancel.cancel();
             flow.state_tx.send_modify(|snap| {
                 snap.phase = PluginFlowPhase::Cancelled { timed_out: false };
             });
@@ -1369,10 +1356,7 @@ impl Shared {
             .map(|(_, f)| f)
             .collect();
         for flow in browse_flows {
-            flow.closed.store(true, Ordering::Release);
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
+            flow.cancel.cancel();
             if let Some(sess) = flow.session.lock().await.take() {
                 let _ = sess.cancel().await;
             }
@@ -1407,34 +1391,33 @@ impl Shared {
             .as_ref()
             .and_then(|ui| ui.entries.iter().find(|e| e.key == entry_key));
         let requires_account = target_entry.is_some_and(|e| e.requires_account);
+        let proxy_url = self.plugin_proxy_url(plugin_id)?;
+        let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
+            self.plugins.source_summary(plugin_id);
+        let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+        // 读取默认账号与登记浏览会话之间不能插入退出登录操作。
+        let mut store = lock(&self.store);
         let (account_id, account_label, has_any_account) = {
-            let mut store = lock(&self.store);
             let tx = store.transaction()?;
             let accounts = store::plugin_accounts(&tx, plugin_id)?;
-            let active_default = accounts
-                .iter()
-                .find(|a| a.is_default && a.state == crate::PluginAccountState::Active)
-                .or_else(|| {
-                    accounts
-                        .iter()
-                        .find(|a| a.state == crate::PluginAccountState::Active)
-                });
+            let active_default = PluginAccountInfo::for_browse(&accounts);
             let id = active_default.map(|a| a.account_id.clone());
             let label = active_default.map(|a| a.name.clone());
             (id, label, !accounts.is_empty())
         };
         if requires_account && account_id.is_none() {
             let msg = if has_any_account {
-                "账号登录态已过期，请重新登录后再浏览"
+                "默认账号已过期，请重新登录或切换默认账号后再浏览"
             } else {
                 "此浏览入口需要登录账号后才能使用"
             };
             return Err(Error::InvalidInput(msg.to_owned()));
         }
-        let proxy_url = self.plugin_proxy_url(plugin_id)?;
-        let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
-            self.plugins.source_summary(plugin_id);
-        let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
+        if let Some(id) = &account_id
+            && self.account_signing_out(plugin_id, id)
+        {
+            return Err(self.account_signing_out_error());
+        }
         let source_name = plugin_name_i18n
             .get(lang.tag())
             .unwrap_or(&plugin_name)
@@ -1456,6 +1439,7 @@ impl Shared {
         };
         let (state_tx, rx) = watch::channel(initial);
         let flow = Arc::new(ActiveBrowseFlow {
+            runner: runner.clone(),
             plugin_id: plugin_id.to_owned(),
             source_name,
             entry_label,
@@ -1463,35 +1447,33 @@ impl Shared {
             account_id: account_id.clone(),
             state_tx,
             session: tokio::sync::Mutex::new(None),
-            op_cancel: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            cancel: CancellationToken::new(),
         });
         lock(&self.plugin_flows.browses).insert(flow_id.clone(), flow.clone());
+        drop(store);
         self.plugin_flows.bump();
 
         let shared = self.clone();
         let entry_owned = entry_key.to_owned();
         self.runtime.spawn(async move {
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
                 return;
             }
             if let Err(err) = shared.plugins.ensure_runtimes().await {
                 shared.fail_browse_flow(&flow, &runner, err);
                 return;
             }
-            let op_cancel = flow.begin_op_token();
             let opened = runner
                 .open_browse(
                     &flow.flow_id,
                     &entry_owned,
                     account_id.as_deref(),
                     proxy_url.as_ref(),
-                    &op_cancel,
+                    &flow.cancel,
                 )
                 .await;
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
                 if let Ok((sess, _)) = opened {
                     let _ = sess.cancel().await;
                 }
@@ -1519,21 +1501,39 @@ impl Shared {
         runner: &Arc<Runner>,
         step: BrowseStep,
     ) {
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.cancel.is_cancelled() {
             return;
         }
         match step {
             BrowseStep::View(view) => {
+                let rev = view.rev;
+                let pending = view.navigation_pending();
+                let more = view.navigation_more();
                 flow.state_tx.send_modify(|snap| {
+                    if flow.cancel.is_cancelled() {
+                        return;
+                    }
                     snap.phase = PluginFlowPhase::Showing {
                         view,
                         busy_action: None,
                         qr_expires_at: None,
                         qr_expired: false,
                         inline_error: None,
+                        group_error: None,
+                        navigation_error: None,
+                        media_loading: false,
+                        media_error: None,
+                        avatar_loading: false,
+                        avatar_error: None,
                     };
                 });
                 self.plugin_flows.bump();
+                if pending {
+                    self.watch_navigation(flow.clone(), rev, NavigationRequest::Poll);
+                }
+                if more {
+                    self.watch_navigation(flow.clone(), rev, NavigationRequest::Extend);
+                }
             }
             BrowseStep::Entries(raw_entries) => {
                 let lang = (*self.language.borrow()).unwrap_or_else(crate::Language::system);
@@ -1578,6 +1578,137 @@ impl Shared {
                 }
             }
         }
+    }
+
+    // 各栏分别等待和重试。同一会话的收发和快照更新串行执行，防止并发请求覆盖已追加的内容。
+    fn watch_navigation(
+        self: &Arc<Self>,
+        flow: Arc<ActiveBrowseFlow>,
+        rev: u32,
+        request: NavigationRequest,
+    ) {
+        let weak = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            let mut wait = match request {
+                NavigationRequest::Poll => Duration::from_millis(500),
+                NavigationRequest::Extend => Duration::from_millis(16),
+                NavigationRequest::Media | NavigationRequest::Avatars { .. } => Duration::ZERO,
+            };
+            loop {
+                tokio::select! {
+                    () = flow.cancel.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                let mut guard = flow.session.lock().await;
+                let Some(session) = guard.as_mut() else {
+                    return;
+                };
+                if flow.cancel.is_cancelled()
+                    || flow.state_tx.is_closed()
+                    || !matches!(&flow.state_tx.borrow().phase, PluginFlowPhase::Showing {
+                        view, busy_action: None, ..
+                    } if view.rev == rev)
+                {
+                    return;
+                }
+                let Some(shared) = weak.upgrade() else { return };
+                let update = match &request {
+                    NavigationRequest::Poll => session.poll_navigation(&flow.cancel).await,
+                    NavigationRequest::Extend => {
+                        session.extend_navigation(&flow.cancel).await.map(Some)
+                    }
+                    NavigationRequest::Media => session.extend_media(&flow.cancel).await.map(Some),
+                    NavigationRequest::Avatars { key, ids } => {
+                        session.load_avatars(key, ids, &flow.cancel).await.map(Some)
+                    }
+                };
+                // 取消方等待会话锁后统一读取清理结果，包括请求在途时的取消超时。
+                if flow.cancel.is_cancelled() {
+                    return;
+                }
+                match update {
+                    Ok(None) => {
+                        wait = (wait * 2).min(Duration::from_secs(5));
+                    }
+                    Ok(Some(updated)) => {
+                        let again = match request {
+                            NavigationRequest::Poll => updated.navigation_pending(),
+                            NavigationRequest::Extend => updated.navigation_more(),
+                            NavigationRequest::Media | NavigationRequest::Avatars { .. } => false,
+                        };
+                        // 保留同步期间用户刚提交的动作和输入校验错误。
+                        if flow.state_tx.send_if_modified(|snap| {
+                            if let PluginFlowPhase::Showing {
+                                view,
+                                media_loading,
+                                avatar_loading,
+                                ..
+                            } = &mut snap.phase
+                                && view.rev == rev
+                                && !flow.cancel.is_cancelled()
+                            {
+                                match request {
+                                    NavigationRequest::Media => *media_loading = false,
+                                    NavigationRequest::Avatars { .. } => *avatar_loading = false,
+                                    _ => {}
+                                }
+                                *view = updated;
+                                return true;
+                            }
+                            false
+                        }) {
+                            shared.plugin_flows.bump();
+                        }
+                        if !again {
+                            return;
+                        }
+                    }
+                    Err(err) if !session.is_finished() => {
+                        // 仅暂停本次自动加载。持锁期间登记的前台操作仍会使用这个会话。
+                        if flow.state_tx.send_if_modified(|snap| {
+                            if let PluginFlowPhase::Showing {
+                                view,
+                                group_error,
+                                navigation_error,
+                                media_loading,
+                                media_error,
+                                avatar_loading,
+                                avatar_error,
+                                ..
+                            } = &mut snap.phase
+                                && view.rev == rev
+                                && !flow.cancel.is_cancelled()
+                            {
+                                let error = match request {
+                                    NavigationRequest::Poll => group_error,
+                                    NavigationRequest::Extend => navigation_error,
+                                    NavigationRequest::Media => {
+                                        *media_loading = false;
+                                        media_error
+                                    }
+                                    NavigationRequest::Avatars { .. } => {
+                                        *avatar_loading = false;
+                                        avatar_error
+                                    }
+                                };
+                                *error = Some(err.to_string());
+                                return true;
+                            }
+                            false
+                        }) {
+                            shared.plugin_flows.bump();
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        *guard = None;
+                        drop(guard);
+                        shared.fail_browse_flow(&flow, &flow.runner, err);
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     async fn verify_browse_entries(
@@ -1657,7 +1788,7 @@ impl Shared {
         err: PluginError,
     ) {
         lock(&self.plugin_flows.browses).remove(&flow.flow_id);
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.cancel.is_cancelled() {
             return;
         }
         if let PluginError::Broken(reason) = &err {
@@ -1693,6 +1824,7 @@ impl Shared {
     pub(super) fn submit_plugin_browse(
         self: &Arc<Self>,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         mut values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
@@ -1710,64 +1842,22 @@ impl Shared {
                     shared.plugins.unavailable_reason(&flow.plugin_id),
                 ));
             };
-            let prepared = {
-                let current = flow.state_tx.borrow().clone();
-                let PluginFlowPhase::Showing {
-                    view, busy_action, ..
-                } = current.phase
-                else {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("浏览视图尚未就绪".to_owned()));
-                };
-                if busy_action.is_some() {
-                    wipe_submission_values(&mut values);
-                    return Err(Error::InvalidInput("正在查询上一步操作，请稍候".to_owned()));
-                }
-                match view.prepare_submission(&action, &values) {
-                    Ok(prepared) => prepared,
-                    Err(err) => {
-                        wipe_submission_values(&mut values);
-                        let hint = format_submit_validation_error(&err);
-                        flow.state_tx.send_modify(|snap| {
-                            if let PluginFlowPhase::Showing { inline_error, .. } = &mut snap.phase {
-                                *inline_error = Some(hint.clone());
-                            }
-                        });
-                        shared.plugin_flows.bump();
-                        return Err(Error::InvalidInput(hint));
-                    }
-                }
-            };
-            wipe_submission_values(&mut values);
-
-            flow.state_tx.send_modify(|snap| {
-                if let PluginFlowPhase::Showing {
-                    busy_action,
-                    inline_error,
-                    ..
-                } = &mut snap.phase
-                {
-                    *busy_action = Some(action.clone());
-                    *inline_error = None;
-                }
-            });
-            shared.plugin_flows.bump();
-
+            let mut prepared_to_send =
+                shared.prepare_flow_submission(&flow.state_tx, rev, &action, values)?;
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
+                wipe_submission_values(&mut prepared_to_send);
                 return Ok(());
             }
             let Some(sess) = session_guard.as_mut() else {
+                wipe_submission_values(&mut prepared_to_send);
                 return Err(Error::InvalidInput("浏览会话已关闭".to_owned()));
             };
-            let op_cancel = flow.begin_op_token();
-            let mut prepared_to_send = prepared;
             let submitted = sess
-                .submit_browse(&action, &prepared_to_send, &op_cancel)
+                .submit_browse(&action, &prepared_to_send, &flow.cancel)
                 .await;
             wipe_submission_values(&mut prepared_to_send);
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.cancel.is_cancelled() {
                 return Ok(());
             }
             match submitted {
@@ -1797,10 +1887,7 @@ impl Shared {
             let Some(flow) = flow else {
                 return;
             };
-            flow.closed.store(true, Ordering::Release);
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
+            flow.cancel.cancel();
             flow.state_tx.send_modify(|snap| {
                 snap.phase = PluginFlowPhase::Cancelled { timed_out: false };
             });
@@ -1856,7 +1943,7 @@ impl Shared {
 }
 
 impl Handle {
-    /// 订阅任意插件原生交互会话（`login` / `browse`）的变更计数。
+    /// 订阅插件登录、退出与浏览会话的变更计数。
     pub fn subscribe_plugin_flows(&self) -> watch::Receiver<u64> {
         self.shared.plugin_flows.subscribe()
     }
@@ -1882,21 +1969,27 @@ impl Handle {
         self.shared.open_plugin_login(plugin_id, from_plugin_detail)
     }
 
-    /// 提交插件 `login` 当前视图的一个动作（验证码与密码在构造请求后立即擦除）。
+    /// 只提交用户所见 `rev` 上的登录动作。验证码与密码在构造请求后立即擦除。
     pub fn submit_plugin_login(
         &self,
         plugin_id: &str,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
         self.shared
-            .submit_plugin_login(plugin_id, flow_id, action_id, values)
+            .submit_plugin_login(plugin_id, flow_id, rev, action_id, values)
     }
 
     /// 幂等取消插件 `login` 会话。
     pub fn cancel_plugin_login(&self, plugin_id: &str, flow_id: Option<&str>) -> JoinHandle<()> {
         self.shared.cancel_plugin_login(plugin_id, flow_id)
+    }
+
+    /// 退出期间账号仍可能在已登录列表里，但不再接受浏览请求。
+    pub fn plugin_account_signing_out(&self, plugin_id: &str, account_id: &str) -> bool {
+        self.shared.account_signing_out(plugin_id, account_id)
     }
 
     /// 读取插件 `plugin_id` 已登录的账号列表（只读非敏感元数据）。
@@ -1938,10 +2031,40 @@ impl Handle {
         plugin_id: &str,
         account_id: &str,
     ) -> JoinHandle<Result<(), Error>> {
+        // 在交给运行时之前占用账号，下一次点击无需等待后台调度或存储锁。
         let shared = self.shared.clone();
         let (plugin, account) = (plugin_id.to_owned(), account_id.to_owned());
-        self.runtime()
-            .spawn(async move { shared.logout_plugin_account(&plugin, &account).await })
+        let logout_key = (plugin.clone(), account.clone());
+        if !lock(&shared.logging_out_accounts).insert(logout_key.clone()) {
+            return self
+                .runtime()
+                .spawn(async move { Err(shared.account_signing_out_error()) });
+        }
+        // 退出过程中的提前返回也必须释放标记。
+        struct LogoutGuard {
+            shared: Arc<Shared>,
+            key: (String, String),
+        }
+        impl Drop for LogoutGuard {
+            fn drop(&mut self) {
+                lock(&self.shared.logging_out_accounts).remove(&self.key);
+                self.shared.plugin_flows.bump();
+            }
+        }
+        let logout_guard = LogoutGuard {
+            shared: shared.clone(),
+            key: logout_key,
+        };
+        shared.plugin_flows.bump();
+
+        self.runtime().spawn(async move {
+            shared.logout_plugin_account(&plugin, &account).await?;
+            drop(logout_guard);
+            shared.plugin_changed(&plugin);
+            shared.refresh_plugin_preview_batches(&plugin, Some(&account), false);
+            shared.restore_batch_probers();
+            Ok(())
+        })
     }
 
     /// 统计此刻因同一插件且相同等待目标停在 `Ask::AccountRequired` 的其他任务数量（即排除 `exclude_task` 后的 `K`）。
@@ -1978,14 +2101,131 @@ impl Handle {
         self.shared.open_plugin_browse(plugin_id, entry_key)
     }
 
-    /// 提交 `browse` 当前视图的一个动作。
+    /// 列表接近末尾时请求下一批。重复绘制、切换筛选或会话关闭后到达的旧请求不产生读操作。
+    pub fn extend_plugin_media(&self, flow_id: &str, rev: u32, key: &str, progress: usize) {
+        self.request_visible(flow_id, rev, NavigationRequest::Media, |view| {
+            matches!(view.blocks.last(), Some(UiBlock::MultiList {
+                key: current, more: Some(true), progress: seen, ..
+            }) if current == key && *seen == progress)
+        });
+    }
+
+    /// 请求同一导航栏内仍待更新的可见头像。返回是否登记成功，供界面安排下一次刷新。
+    pub fn load_plugin_avatars(&self, flow_id: &str, rev: u32, key: &str, ids: &[String]) -> bool {
+        self.request_visible(
+            flow_id,
+            rev,
+            NavigationRequest::Avatars {
+                key: key.to_owned(),
+                ids: ids.to_vec(),
+            },
+            |view| view.avatar_target(key, ids).is_ok(),
+        )
+    }
+
+    fn request_visible(
+        &self,
+        flow_id: &str,
+        rev: u32,
+        request: NavigationRequest,
+        current: impl FnOnce(&UiView) -> bool,
+    ) -> bool {
+        let Some(flow) = lock(&self.shared.plugin_flows.browses)
+            .get(flow_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if !flow.state_tx.send_if_modified(|snap| {
+            let PluginFlowPhase::Showing {
+                view,
+                busy_action: None,
+                media_loading,
+                media_error,
+                avatar_loading,
+                avatar_error,
+                ..
+            } = &mut snap.phase
+            else {
+                return false;
+            };
+            let (loading, error) = match request {
+                NavigationRequest::Media => (media_loading, media_error),
+                NavigationRequest::Avatars { .. } => (avatar_loading, avatar_error),
+                _ => unreachable!("只有按需加载的列表和头像会登记请求"),
+            };
+            if view.rev != rev
+                || *loading
+                || error.is_some()
+                || flow.cancel.is_cancelled()
+                || !current(view)
+            {
+                return false;
+            }
+            *loading = true;
+            true
+        }) {
+            return false;
+        }
+        self.shared.plugin_flows.bump();
+        self.shared.watch_navigation(flow, rev, request);
+        true
+    }
+
+    /// 从当前偏移继续补全列表。消费错误和确认版本在同一次写锁内完成，避免重复启动。
+    pub fn retry_plugin_navigation(&self, flow_id: &str, rev: u32) -> Result<(), Error> {
+        let flow = lock(&self.shared.plugin_flows.browses)
+            .get(flow_id)
+            .cloned()
+            .ok_or_else(|| Error::InvalidInput("浏览会话已结束，请重新打开".to_owned()))?;
+        let mut retry_groups = false;
+        let mut retry_items = false;
+        if !flow.state_tx.send_if_modified(|snap| {
+            if let PluginFlowPhase::Showing {
+                view,
+                busy_action: None,
+                group_error,
+                navigation_error,
+                media_error,
+                avatar_error,
+                ..
+            } = &mut snap.phase
+                && view.rev == rev
+                && !flow.cancel.is_cancelled()
+            {
+                retry_groups = group_error.take().is_some();
+                retry_items = navigation_error.take().is_some();
+                // 按需加载的内容由下一次绘制按当前可见范围重新请求。
+                let retry_media = media_error.take().is_some();
+                let retry_avatars = avatar_error.take().is_some();
+                return retry_groups || retry_items || retry_media || retry_avatars;
+            }
+            false
+        }) {
+            return Err(Error::InvalidInput("当前列表无法重试".to_owned()));
+        }
+        self.shared.plugin_flows.bump();
+        if retry_groups {
+            self.shared
+                .watch_navigation(flow.clone(), rev, NavigationRequest::Poll);
+        }
+        if retry_items {
+            self.shared
+                .watch_navigation(flow, rev, NavigationRequest::Extend);
+        }
+        Ok(())
+    }
+
+    /// 提交 `browse` 动作。只有用户看到的视图版本 `rev` 仍然有效时才发送。
     pub fn submit_plugin_browse(
         &self,
         flow_id: &str,
+        rev: u32,
         action_id: &str,
         values: BTreeMap<String, serde_json::Value>,
     ) -> JoinHandle<Result<(), Error>> {
-        self.shared.submit_plugin_browse(flow_id, action_id, values)
+        self.shared
+            .submit_plugin_browse(flow_id, rev, action_id, values)
     }
 
     /// 幂等取消 `browse` 会话。

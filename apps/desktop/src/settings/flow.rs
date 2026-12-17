@@ -90,9 +90,9 @@ impl SettingsView {
         row(
             tr!("开始下载", "開始下載", "Start download"),
             Some(tr!(
-                "适用于没有可选项的任务",
-                "適用於沒有可選項的任務",
-                "For tasks with no options to select"
+                "先确认可修改文件名和保存目录。直接开始会自动采用可用的画质偏好。",
+                "先確認可修改檔名和儲存目錄。直接開始會自動採用可用的畫質偏好。",
+                "Ask first to edit the file name and folder. Start immediately applies available quality preferences."
             )),
             self.flow_choices(Line::Confirm, chips.into()),
         )

@@ -69,6 +69,16 @@ impl SpeedLimit {
         self.transferred.load(Ordering::Relaxed)
     }
 
+    /// 对已经从网络读到的缓冲区同时执行全局与单任务限速，按当前限速切分大块以便及时响应调整。
+    pub async fn throttle(&self, task: &Self, mut bytes: usize) {
+        while bytes > 0 {
+            let n = bytes.min(self.chunk_size()).min(task.chunk_size());
+            self.admit(n).await;
+            task.admit(n).await;
+            bytes -= n;
+        }
+    }
+
     /// 建议的单次读取块大小（字节），避免极低限速下一次读大块造成突发尖刺。
     pub(crate) fn chunk_size(&self) -> usize {
         let rate = self.rate.load(Ordering::Relaxed);

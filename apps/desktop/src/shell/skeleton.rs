@@ -65,7 +65,7 @@ const ASIDE_TOP_SHARE: f32 = 300. / 900.;
 /// 文件列表到它上方。
 const ASIDE_LIST_GAP: f32 = 48.;
 const ASIDE_LIST_TOP: f32 = 72.;
-const ASIDE_BELOW: f32 = 200.;
+const ASIDE_BELOW: f32 = 302.;
 /// 各档的一列：宽、离圆盘（HLS 为最外一环）多远、一档的高。
 const TIER_WIDTH: f32 = 210.;
 const TIER_GAP: f32 = 24.;
@@ -183,8 +183,32 @@ impl Shell {
             duplicate,
             show_checksum,
             expired_recovery,
-            acts,
+            mut acts,
         } = scene;
+        let output = self.outputs.get(&row.task.id);
+        let editing = output.is_some_and(|d| !d.picks.cloud);
+        if editing && output.is_some_and(|d| !d.ready()) {
+            for act in &mut acts {
+                if let stage::Act::Start { ready, .. } = act {
+                    *ready = false;
+                }
+            }
+        }
+        let layout = if editing {
+            let radius = (layout.height * 0.118).clamp(78., 124.);
+            let top = if layout.single || self.return_to_batch.is_some() {
+                SINGLE_TITLE_BOTTOM + 12.
+            } else {
+                TITLE_HEIGHT + 104.
+            };
+            Layout {
+                radius,
+                center: (layout.center.0, (layout.height * 0.34).max(top + radius)),
+                ..layout
+            }
+        } else {
+            layout
+        };
         let id = row.task.id;
         // 各档列在圆盘（HLS 为最外一环）右边：舞台右边放不下时圆盘往左挪，至多挪到最外一环贴着舞台的左边
         let layout = match &choosing {
@@ -231,7 +255,11 @@ impl Shell {
         let mut content: Vec<AnyElement> = Vec::new();
         let mut placed: Vec<AnyElement> = Vec::new();
         let mut deferred_notes = notes;
-        if let Some(Choosing { options, groups }) = choosing {
+        if let Some(Choosing {
+            options,
+            mut groups,
+        }) = choosing
+        {
             match options {
                 Options::None => {}
                 Options::Tiers { items, rings } => {
@@ -298,9 +326,15 @@ impl Shell {
                         .into_any_element(),
                 );
             }
+            if output.is_some() {
+                groups.retain(|g| !matches!(g.body, GroupBody::Folder(_)));
+            }
             if !groups.is_empty() {
                 content.push(self.groups_row(id, groups, cx).into_any_element());
             }
+        }
+        if editing {
+            content.push(self.output_editor(id, cx).into_any_element());
         }
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
@@ -320,6 +354,47 @@ impl Shell {
                 )
                 .into_any_element(),
             );
+        }
+        if row.task.status == Status::Done
+            && let Some(at) = &row.present
+            && let Some(path) = at.shown.as_deref()
+        {
+            let fallback = !at.playable
+                && row
+                    .task
+                    .spec
+                    .hls()
+                    .is_some_and(|h| h.output.options().target.file().is_some())
+                && Some(path) != crate::tasks::main_output(&row.task.spec);
+            content.push(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(6.))
+                    .when(fallback, |d| {
+                        d.child(self.act(row, stage::Act::LocateOutput, cx))
+                    })
+                    .child(
+                        Button::new(
+                            "refresh-path",
+                            tr!(
+                                "重新检查原位置",
+                                "重新檢查原位置",
+                                "Check original location"
+                            ),
+                            Kind::Text,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tasks
+                                .update(cx, |tasks, cx| tasks.check_output(id, None, cx))
+                        })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(review) = stage::recording_review(row, &self.tasks) {
+            content.push(review.into_any_element());
         }
         if show_checksum {
             content.push(self.checksum_section(row, cx).into_any_element());
@@ -370,7 +445,7 @@ impl Shell {
         if diagnose && let Some(section) = self.diagnosis_section(row, cx) {
             content.push(section.into_any_element());
         }
-        if layout.single {
+        if layout.single && !editing {
             content.push(stage::record(row).into_any_element());
         }
         if let Some(gaps) = gaps {
@@ -397,8 +472,14 @@ impl Shell {
             .flex()
             .flex_col()
             .justify_end()
-            .gap(px(if compact_unconfirmed { 12. } else { 20. }))
-            .child(widgets::steps(steps, now).flex_none())
+            .gap(px(if editing || compact_unconfirmed {
+                12.
+            } else {
+                20.
+            }))
+            .when(!editing || layout.height >= 800., |col| {
+                col.child(widgets::steps(steps, now).flex_none())
+            })
             .when(!content.is_empty(), |below| {
                 below.child(
                     // 内容矮时按内容的高，高时在里面滚动，右边留出滚动条的位置
@@ -407,7 +488,7 @@ impl Shell {
                         .pr(px(14.))
                         .flex()
                         .flex_col()
-                        .gap(px(16.))
+                        .gap(px(if editing { 10. } else { 16. }))
                         .children(content)
                         .overflow_y_scrollbar()
                         .id(("stage-content", id.0 as u64)),

@@ -18,7 +18,6 @@ import {
   EXTENSION_VERSION,
   MAX_BATCH_ITEMS,
   MAX_MEDIA_PER_TAB,
-  METHOD_CACHE_TTL_MS,
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
 } from "./shared/constants.js";
 import {
@@ -46,7 +45,7 @@ import {
 import {
   extractHttpHost,
   isPrivateCookieStore,
-  resolveEffectiveDownloadMethod,
+  DownloadRequests,
   shouldAutoTakeover,
 } from "./shared/rules.js";
 
@@ -72,15 +71,10 @@ let sessionOverlayOverrides = {};
 /** @type {Map<number, { text: string, at: number }>} 纯内存记录标签页最近一次交接失败原因，供弹窗展示 */
 const tabLastFeedback = new Map();
 
-/** @type {Map<string, { method: string, at: number }>} 短期记录 URL 对应请求方法，识别 POST 下载并放行 */
-const recentRequestMethods = new Map();
-
-/** @type {Map<string, { method: string, at: number }>} 按 requestId 固定记录重定向链初始方法，防止 302/303 重定向后被 GET 覆盖 */
-const requestMethodById = new Map();
+const requests = new DownloadRequests();
 
 /** @type {Map<number, number>} 按 tabId 记录 Option/Alt 按下放行截止时间戳 */
 const altBypassByTab = new Map();
-let globalAltBypassUntil = 0;
 
 /** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
 const tabMedia = new Map();
@@ -307,19 +301,6 @@ function setupContextMenu() {
     });
   } catch {
     // 忽略重复创建或浏览器不支持的上下文错误
-  }
-}
-
-function pruneMethodCache(now) {
-  for (const [key, entry] of recentRequestMethods) {
-    if (now - entry.at > METHOD_CACHE_TTL_MS) {
-      recentRequestMethods.delete(key);
-    }
-  }
-  for (const [reqId, entry] of requestMethodById) {
-    if (now - entry.at > METHOD_CACHE_TTL_MS) {
-      requestMethodById.delete(reqId);
-    }
   }
 }
 
@@ -718,124 +699,89 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
   if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) {
     return;
   }
-  const downloadUrl = item.finalUrl || item.url;
-  if (!downloadUrl || !/^https?:\/\//i.test(downloadUrl)) {
+  const now = Date.now();
+  const request = requests.match(item, now);
+  if (!request || item.state !== "in_progress" || item.paused) {
     markDownloadHandled(item.id);
     return;
   }
 
-  let deferredMissingFilename = false;
+  const { tabId, url: downloadUrl, altBypass } = request;
   inFlightDownloads.add(item.id);
   try {
-    if (!hostState.appRunning || Date.now() - hostState.lastCheckedAt > 5000) {
+    if (!hostState.appRunning || now - hostState.lastCheckedAt > 5000) {
       await syncHostAndRules();
     }
-
-    const now = Date.now();
-    pruneMethodCache(now);
-    const method = resolveEffectiveDownloadMethod({
-      itemMethod: item.method,
-      initialUrlMethod: item.url ? recentRequestMethods.get(item.url)?.method : "",
-      finalUrlMethod: recentRequestMethods.get(downloadUrl)?.method || "",
-    });
-
-    const itemIncognito = Boolean(item.incognito);
-    const activeTab = await getActiveTabSafe(itemIncognito);
-    const tabAltUntil = activeTab ? altBypassByTab.get(activeTab.id) || 0 : 0;
-    const altBypass = now < Math.max(tabAltUntil, globalAltBypassUntil);
+    const ctx = await resolveTabContext(tabId, Boolean(item.incognito));
+    const pageUrl = item.referrer || ctx.pageUrl;
     const resolvedFilename =
       options.filename || pendingFilenames.get(item.id) || item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
-      referrer: item.referrer || activeTab?.url || "",
+      referrer: pageUrl,
       filename: resolvedFilename,
-      fileSize: typeof item.fileSize === "number" ? item.fileSize : item.totalBytes,
-      method,
+      fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes,
+      method: "GET",
       altBypass,
       appRunning: hostState.appRunning,
       rules: hostState.rules,
     });
 
-    if (!verdict.takeover) {
-      if (options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
-        deferredMissingFilename = true;
-        return;
-      }
-      markDownloadHandled(item.id);
-      pendingFilenames.delete(item.id);
+    if (!verdict.takeover && options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
       return;
     }
-
     markDownloadHandled(item.id);
-    pendingFilenames.delete(item.id);
-    const incognito = Boolean(itemIncognito || activeTab?.incognito);
-    const cookieStoreId = await resolveCookieStoreId(
-      activeTab?.id ?? -1,
-      incognito,
-      activeTab?.cookieStoreId,
-    );
-    const pageUrl = item.referrer || activeTab?.url || "";
+    if (!verdict.takeover) return;
 
-    const reply = await submitSingleDownload({
-      mode: "auto",
-      url: downloadUrl,
-      pageUrl,
-      filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
-      incognito,
-      cookieStoreId,
-      method,
-    });
-    // 严格零丢单红线：只有主程序明确接受建单后，才取消并移除浏览器自身下载
-    if (reply && reply.ok === true && reply.accepted === true) {
-      try {
-        await promisify(api.downloads.cancel.bind(api.downloads), item.id);
-      } catch {
-        // 下载可能已极快完成
+    // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
+    const pause = !api.downloads.onDeterminingFilename;
+    if (pause) {
+      await promisify(api.downloads.pause.bind(api.downloads), item.id);
+    }
+    let accepted = false;
+    try {
+      const reply = await submitSingleDownload({
+        mode: "auto",
+        url: downloadUrl,
+        pageUrl,
+        filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
+        incognito: ctx.incognito,
+        cookieStoreId: ctx.cookieStoreId,
+        method: "GET",
+      });
+      accepted = reply?.ok === true && reply.accepted === true;
+      if (!accepted) {
+        recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+        return;
       }
-      try {
-        await promisify(api.downloads.erase.bind(api.downloads), { id: item.id });
-      } catch {
-        // 清理下载历史失败不影响主程序下载
+      await promisify(api.downloads.cancel.bind(api.downloads), item.id);
+      // cancel 也可能在下载已完成时成功返回，绝不删除已完成的历史。
+      await promisify(api.downloads.erase.bind(api.downloads), { id: item.id, state: "interrupted", error: "USER_CANCELED" });
+    } finally {
+      if (pause && !accepted) {
+        await promisify(api.downloads.resume.bind(api.downloads), item.id);
       }
     }
-  } catch {
-    // 通信失败或超时：严禁取消浏览器下载，由浏览器继续完成
+  } catch (err) {
+    recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
   } finally {
     inFlightDownloads.delete(item.id);
-  }
-
-  if (deferredMissingFilename && !handledDownloads.has(item.id) && pendingFilenames.has(item.id)) {
-    const arrivedFilename = pendingFilenames.get(item.id);
+    const filename = pendingFilenames.get(item.id);
     pendingFilenames.delete(item.id);
-    if (arrivedFilename) {
-      await evaluateAndTakeoverDownload(item, { filename: arrivedFilename });
+    if (filename && !handledDownloads.has(item.id)) {
+      await evaluateAndTakeoverDownload(item, { filename });
     }
   }
 }
 
-async function getActiveTabSafe(preferIncognito = undefined) {
+async function getActiveTabSafe() {
   try {
     const tabs = await promisify(api.tabs.query.bind(api.tabs), {
       active: true,
       lastFocusedWindow: true,
     });
-    if (Array.isArray(tabs) && tabs.length > 0) {
-      if (preferIncognito === undefined || Boolean(tabs[0].incognito) === preferIncognito) {
-        return tabs[0];
-      }
-    }
-    if (preferIncognito !== undefined) {
-      const allActive = await promisify(api.tabs.query.bind(api.tabs), { active: true });
-      if (Array.isArray(allActive)) {
-        const matched = allActive.find((t) => Boolean(t.incognito) === preferIncognito);
-        if (matched) {
-          return matched;
-        }
-      }
-      return null;
-    }
-    return null;
+    return tabs?.[0] || null;
   } catch {
     return null;
   }
@@ -892,12 +838,8 @@ if (api.alarms) {
 
 if (api.downloads?.onDeterminingFilename) {
   api.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    try {
-      suggest();
-    } catch {
-      // 忽略浏览器已接管或重复调用
-    }
-    void evaluateAndTakeoverDownload(item, { filename: item?.filename || "" });
+    void evaluateAndTakeoverDownload(item).finally(() => suggest());
+    return true;
   });
 } else {
   if (api.downloads?.onCreated) {
@@ -971,55 +913,16 @@ if (api.contextMenus?.onClicked) {
 if (api.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
-      if (!details || !details.url) return;
       const now = Date.now();
-      const rawMethod = (details.method || "").toUpperCase();
-      const reqId = details.requestId != null ? String(details.requestId) : "";
-      const chainMethod = reqId ? requestMethodById.get(reqId)?.method : "";
-      const effectiveMethod =
-        chainMethod && chainMethod !== "GET" ? chainMethod : rawMethod || chainMethod;
-      if (reqId && effectiveMethod) {
-        requestMethodById.set(reqId, { method: effectiveMethod, at: now });
-      }
-      if (effectiveMethod) {
-        recentRequestMethods.set(details.url, { method: effectiveMethod, at: now });
-      }
-      if (recentRequestMethods.size > 512 || requestMethodById.size > 512) {
-        pruneMethodCache(now);
-      }
+      requests.observe(details, now, now < (altBypassByTab.get(details.tabId) ?? 0));
     },
     { urls: ["http://*/*", "https://*/*"] },
   );
 
-  if (api.webRequest.onBeforeRedirect) {
-    api.webRequest.onBeforeRedirect.addListener(
-      (details) => {
-        if (!details || !details.redirectUrl) return;
-        const now = Date.now();
-        const reqId = details.requestId != null ? String(details.requestId) : "";
-        const chainMethod = reqId ? requestMethodById.get(reqId)?.method : "";
-        const prior = details.url ? recentRequestMethods.get(details.url)?.method : "";
-        const rawMethod = (details.method || "").toUpperCase();
-        const effectiveMethod =
-          (chainMethod && chainMethod !== "GET" && chainMethod) ||
-          (prior && prior !== "GET" && prior) ||
-          rawMethod ||
-          chainMethod ||
-          prior;
-        if (effectiveMethod) {
-          if (reqId) {
-            requestMethodById.set(reqId, { method: effectiveMethod, at: now });
-          }
-          recentRequestMethods.set(details.redirectUrl, { method: effectiveMethod, at: now });
-        }
-      },
-      { urls: ["http://*/*", "https://*/*"] },
-    );
-  }
-
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
-      if (!details || details.tabId < 0 || !details.url) return;
+      requests.observe(details);
+      if (details.tabId < 0) return;
       if (details.statusCode < 200 || details.statusCode >= 400) return;
       const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
       let contentType = "";
@@ -1083,10 +986,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // 来自内容脚本：Option / Alt 临时放行按键
   if (msg.type === "alt_bypass") {
-    const until = Date.now() + ALT_BYPASS_WINDOW_MS;
-    globalAltBypassUntil = until;
     if (sender.tab && typeof sender.tab.id === "number") {
-      altBypassByTab.set(sender.tab.id, until);
+      altBypassByTab.set(sender.tab.id, Date.now() + ALT_BYPASS_WINDOW_MS);
     }
     sendResponse({ ok: true });
     return false;

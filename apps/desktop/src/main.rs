@@ -96,19 +96,17 @@ fn bundle() -> Option<solen_app::plugin::Bundle> {
 
 /// 解析应用数据根目录：macOS / Linux 为系统应用数据目录下的 `solen`（首次启动自动迁入同级 `0.5.x` 的 `hs-dlx` 数据），
 /// Windows 优先使用程序旁的 `data/` 目录（否则回退 `%LOCALAPPDATA%\solen`）并在首次启动时迁移旧版 Roaming 目录数据。
-fn resolve_data_dir() -> Option<DataDir> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+fn resolve_data_dir() -> std::io::Result<DataDir> {
+    let exe = std::env::current_exe()?;
     let local = dirs::data_local_dir();
     let roaming = dirs::data_dir();
-    DataDir::resolve(exe_dir.as_deref(), local.as_deref(), roaming.as_deref())
+    DataDir::resolve(exe.parent(), local.as_deref(), roaming.as_deref())
 }
 
-/// 设置里没有保存位置时，新建任务默认保存到哪：影片目录，没有时下载目录，再没有时主目录。
+/// 设置里没有保存位置时，新建任务默认保存到哪：下载目录，没有时影片目录，再没有时主目录。
 fn default_folder() -> Option<PathBuf> {
-    dirs::video_dir()
-        .or_else(dirs::download_dir)
+    dirs::download_dir()
+        .or_else(dirs::video_dir)
         .or_else(dirs::home_dir)
 }
 
@@ -221,14 +219,24 @@ fn main() {
             let started = arguments(std::env::args_os().skip(1))
                 .map_err(|reason| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), reason))
                 .and_then(|arguments| {
-                    let data_dir = resolve_data_dir()
-                        .ok_or_else(|| Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), tr!("找不到应用数据目录", "找不到應用程式資料目錄", "Cannot locate the app data folder")))?;
+                    let data_dir = resolve_data_dir().map_err(|error| {
+                        let detail = if error.kind() == std::io::ErrorKind::InvalidData {
+                            tr_format!(
+                                "无法确认以下目录属于 Solen。请将程序安装或解压到单独的空文件夹。{error}",
+                                "無法確認以下目錄屬於 Solen。請將程式安裝或解壓縮到獨立的空資料夾。{error}",
+                                "Solen could not identify this data folder. Install or extract Solen to a separate empty folder. {error}"
+                            )
+                        } else {
+                            tr_format!("无法打开应用数据目录：{error}", "無法開啟應用程式資料目錄：{error}", "Cannot open the app data folder. {error}")
+                        };
+                        Failure::new(tr!("启动失败", "啟動失敗", "Startup failed"), detail)
+                    })?;
                     solen_app::set_crash_dir(data_dir.crashes());
                     Ok((arguments, data_dir))
                 })
                 .and_then(|(Arguments { link, control_port }, data_dir)| {
                     let path = data_dir.store();
-                    let store = match Store::open(&path) {
+                    let store = match Store::open_for_desktop(&path) {
                         Ok(store) => store,
                         // 已经开着一个：把链接交给它（或请它到前台）就退出
                         Err(solen_app::Error::InUse(_)) if control_port.is_some() => {

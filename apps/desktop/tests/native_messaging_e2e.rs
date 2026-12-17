@@ -77,7 +77,9 @@ fn isolated_env(root: &Path) -> (PathBuf, Vec<(&'static str, OsString)>, PathBuf
                 envs.push(("PATH", joined));
             }
         }
-        let bridge = data_dir.join("browser-bridge.json");
+        let bridge = solen_app::DataDir::resolve(Some(&app_dir), None, None)
+            .unwrap()
+            .browser_bridge();
         (portable_exe, envs, bridge)
     }
 }

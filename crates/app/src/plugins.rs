@@ -217,6 +217,15 @@ pub struct PluginAccountInfo {
     pub logged_in_at: i64,
 }
 
+impl PluginAccountInfo {
+    /// 浏览只使用有效的默认账号，登录过期时由用户决定是否切换账号。
+    pub fn for_browse(accounts: &[Self]) -> Option<&Self> {
+        accounts
+            .iter()
+            .find(|account| account.is_default && account.state == PluginAccountState::Active)
+    }
+}
+
 /// 一个装上（或等着装）的插件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {
@@ -455,6 +464,14 @@ pub enum PluginFlowPhase {
         qr_expired: bool,
         /// 本地必填项校验未通过时的即时提示。
         inline_error: Option<String>,
+        /// 首栏同步和子栏追加彼此独立，暂时失败时保留当前选择。
+        group_error: Option<String>,
+        navigation_error: Option<String>,
+        /// 可见区域触发的请求与导航同步共用会话，各自最多有一个在途请求。
+        media_loading: bool,
+        media_error: Option<String>,
+        avatar_loading: bool,
+        avatar_error: Option<String>,
     },
     /// 会话因网络、插件报错、协议违例或请求超时中止。
     Failed {

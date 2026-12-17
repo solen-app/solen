@@ -24,7 +24,7 @@ pub const CHROMIUM_EXTENSION_ID: &str = "pmollacndcnpihhfnhlmakahlehhinhg";
 pub const FIREFOX_EXTENSION_ID: &str = "browser-extension@solenapp.org";
 
 /// 本版应用要求的最低浏览器扩展版本号（低于此版本时界面提示升级）。
-pub const MIN_EXTENSION_VERSION: &str = "0.7.0";
+pub const MIN_EXTENSION_VERSION: &str = "0.7.1";
 
 /// 默认自动接管的最小文件大小：2 MB（与设计稿 E2 一致，采用十进制 2_000_000 还是二进制 2 MiB？
 /// 界面统一使用 1000 进制显示，2 MB = 2_000_000 字节；允许 0 表示不限制最小大小）。

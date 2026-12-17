@@ -1622,8 +1622,9 @@ impl PluginsView {
     ) -> Div {
         let now = std::time::Instant::now();
         let snap = &active.snapshot;
+        let compact_list = active.compact_list(single);
         let title_text = match &snap.phase {
-            PluginFlowPhase::Showing { view, .. } => {
+            PluginFlowPhase::Showing { view, .. } if !compact_list => {
                 crate::i18n::plugin(&view.title, &view.title_i18n).to_owned()
             }
             _ => active.fallback_title.clone(),
@@ -1634,39 +1635,22 @@ impl PluginsView {
         let top_bar = div()
             .flex_none()
             .px(px(pad_x))
-            .pt(px(20.))
+            .pt(px(if active.browser().is_some() { 10. } else { 20. }))
             .pb(px(10.))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.))
+            .when(!compact_list, |row| row.children(active.current_avatar()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        Button::new(
-                            "flow-back-detail",
-                            tr!("‹ 详情", "‹ 詳情", "‹ Details"),
-                            Kind::Text,
-                        )
-                        .size(Size::Small)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_active_flow(window, cx);
-                        })),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::ink())
-                            .child(title_text),
-                    ),
+                    .truncate()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child(title_text),
             )
             .child(
                 div()
@@ -1677,6 +1661,8 @@ impl PluginsView {
                     .when_some(status_pill, |right, pill| {
                         right.child(
                             div()
+                                .max_w(px(160.))
+                                .truncate()
                                 .px(px(9.))
                                 .py(px(3.))
                                 .rounded(px(7.))
@@ -1698,7 +1684,9 @@ impl PluginsView {
                             this.cancel_active_flow(window, cx);
                         })),
                     )
-                    .child(widgets::kbd("Esc")),
+                    .when(!single || !active.navigation.show_content, |row| {
+                        row.child(widgets::kbd("Esc"))
+                    }),
             );
 
         let source_bar =
@@ -1735,6 +1723,18 @@ impl PluginsView {
             false,
             None,
             FlowCallbacks {
+                media: Some(plugin_ui::MediaCallbacks {
+                    current: |this: &mut Self| {
+                        let active = this.active_flow.as_mut()?;
+                        Some((&active.snapshot, active.inputs.as_mut()?))
+                    },
+                    more: |this, flow_id, rev, key, progress, cx| {
+                        this.tasks
+                            .read(cx)
+                            .service()
+                            .extend_plugin_media(flow_id, rev, key, progress);
+                    },
+                }),
                 toward: Toward::Right,
                 on_select_value: std::rc::Rc::new(|this: &mut Self, key, val, cx| {
                     this.select_flow_value(key, val, cx);
@@ -1753,7 +1753,7 @@ impl PluginsView {
             cx,
         );
 
-        div()
+        let page = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1762,35 +1762,144 @@ impl PluginsView {
             .flex_col()
             .child(top_bar)
             .child(source_bar)
-            .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(pad_x))
-                    .py(px(22.))
-                    .child(body)
-                    .overflow_y_scrollbar()
-                    .id(SharedString::from(format!(
-                        "detail-flow-scroll-{}",
-                        snap.flow_id
-                    ))),
-            )
-            .child(
+            .child(div().flex_none().mx(px(pad_x)).h(px(1.)).bg(theme::rule()));
+        let page = if let PluginFlowPhase::Showing {
+            view,
+            group_error,
+            navigation_error,
+            media_error,
+            avatar_error,
+            busy_action,
+            ..
+        } = &snap.phase
+            && [group_error, navigation_error, media_error, avatar_error]
+                .iter()
+                .any(|e| e.is_some())
+        {
+            let mut errors = Vec::new();
+            for error in [group_error, navigation_error, media_error]
+                .into_iter()
+                .flatten()
+            {
+                errors.push(tr_format!(
+                    "列表未完整加载。{error}",
+                    "清單未完整載入。{error}",
+                    "Could not load the full list. {error}"
+                ));
+            }
+            if let Some(error) = avatar_error {
+                errors.push(tr_format!(
+                    "头像加载失败。{error}",
+                    "頭像載入失敗。{error}",
+                    "Could not load avatars. {error}"
+                ));
+            }
+            let flow_id = snap.flow_id.clone();
+            let rev = view.rev;
+            page.child(
                 div()
                     .flex_none()
-                    .bg(theme::alpha(theme::bg(), 0.94))
                     .flex()
-                    .flex_col()
-                    .child(div().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(pad_x))
+                    .py(px(6.))
                     .child(
                         div()
-                            .px(px(pad_x))
-                            .pt(px(12.))
-                            .pb(px(20.))
-                            .child(actions_row),
+                            .min_w_0()
+                            .flex_1()
+                            .max_h(px(72.))
+                            .child(widgets::error_text(errors.join(" ")))
+                            .overflow_y_scrollbar()
+                            .id("flow-navigation-error"),
+                    )
+                    .child(
+                        Button::new(
+                            "flow-retry-navigation",
+                            tr!("重试", "重試", "Retry"),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .disabled(busy_action.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(active) = this.active_flow.as_mut() else {
+                                return;
+                            };
+                            if active.snapshot.flow_id == flow_id
+                                && let PluginFlowPhase::Showing {
+                                    view,
+                                    busy_action: None,
+                                    inline_error,
+                                    ..
+                                } = &mut active.snapshot.phase
+                                && view.rev == rev
+                                && let Err(err) = this
+                                    .tasks
+                                    .read(cx)
+                                    .service()
+                                    .retry_plugin_navigation(&flow_id, rev)
+                            {
+                                *inline_error = Some(crate::i18n::error(&err));
+                                cx.notify();
+                            }
+                        })),
                     ),
             )
+        } else {
+            page
+        };
+        if let Some(view) = active.browser() {
+            let page = if let PluginFlowPhase::Showing {
+                inline_error: Some(err),
+                ..
+            } = &snap.phase
+            {
+                page.child(
+                    div()
+                        .max_h(px(90.))
+                        .px(px(pad_x))
+                        .py(px(6.))
+                        .child(widgets::error_text(err.clone()))
+                        .overflow_y_scrollbar()
+                        .id("flow-notice-error"),
+                )
+            } else {
+                page
+            };
+            return page.child(active.render_browser(view, single, body, actions_row, cx));
+        }
+        let panel = div()
+            .flex_1()
+            .min_h_0()
+            .px(px(pad_x))
+            .py(px(22.))
+            .child(body);
+        let continuous = matches!(&snap.phase, PluginFlowPhase::Showing { view, .. }
+            if super::navigation::continuous(view));
+        let page = if continuous {
+            page.child(panel.flex().flex_col())
+        } else {
+            page.child(panel.overflow_y_scrollbar().id(SharedString::from(format!(
+                "detail-flow-scroll-{}-{}",
+                snap.flow_id,
+                active.inputs.as_ref().map_or(0, |inputs| inputs.rev)
+            ))))
+        };
+        page.child(
+            div()
+                .flex_none()
+                .bg(theme::alpha(theme::bg(), 0.94))
+                .flex()
+                .flex_col()
+                .child(div().mx(px(pad_x)).h(px(1.)).bg(theme::rule()))
+                .child(
+                    div()
+                        .px(px(pad_x))
+                        .pt(px(12.))
+                        .pb(px(20.))
+                        .child(actions_row),
+                ),
+        )
     }
 
     /// 详情页「账号」与「浏览」一节（稿 `L1`）。
@@ -1937,10 +2046,18 @@ impl PluginsView {
         }
 
         if has_browse {
-            let has_active_account = info
-                .accounts
-                .iter()
-                .any(|a| a.state == PluginAccountState::Active);
+            let browse_account = PluginAccountInfo::for_browse(&info.accounts);
+            let signing_out = browse_account.is_some_and(|acc| {
+                self.tasks
+                    .read(cx)
+                    .service()
+                    .plugin_account_signing_out(id, &acc.account_id)
+            });
+            let mut heading = tr!("浏览", "瀏覽", "Browse").to_owned();
+            if let Some(account) = browse_account.filter(|_| info.accounts.len() > 1) {
+                heading.push_str(" · ");
+                heading.push_str(account.handle.as_deref().unwrap_or(&account.account_id));
+            }
             let any_requires_account = info.ui_entries.iter().any(|e| e.requires_account);
             let entry_buttons: Vec<AnyElement> = info
                 .ui_entries
@@ -1950,7 +2067,8 @@ impl PluginsView {
                     let ekey = entry.key.clone();
                     let label = crate::i18n::plugin(&entry.label, &entry.label_i18n).to_owned();
                     let fallback = label.clone();
-                    let blocked = entry.requires_account && !has_active_account;
+                    let blocked =
+                        signing_out || (entry.requires_account && browse_account.is_none());
                     Button::new(
                         SharedString::from(format!("plugin-browse-{id}-{}", entry.key)),
                         label,
@@ -1970,9 +2088,15 @@ impl PluginsView {
                 })
                 .collect();
 
-            let blocked_hint = (any_requires_account && !has_active_account).then(|| {
+            let blocked_hint = (any_requires_account && browse_account.is_none()).then(|| {
                 let text = if info.accounts.is_empty() {
                     tr!("登录账号后可用", "登入帳號後可用", "Sign in to use")
+                } else if info.accounts.iter().any(|a| a.state == PluginAccountState::Active) {
+                    tr!(
+                        "默认账号已过期。请重新登录，或将其他账号设为默认。",
+                        "預設帳號已過期。請重新登入，或將其他帳號設為預設。",
+                        "Your default account has expired. Sign in again or set another account as default."
+                    )
                 } else {
                     tr!(
                         "重新登录账号后可用",
@@ -1993,7 +2117,7 @@ impl PluginsView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(widgets::caption(tr!("浏览", "瀏覽", "Browse")))
+                    .child(widgets::caption(heading).truncate())
                     .child(
                         div()
                             .flex()
@@ -2038,12 +2162,19 @@ impl PluginsView {
         let handle_or_id = acc.handle.as_deref().unwrap_or(&acc.account_id).to_owned();
         let day = crate::clock::local(acc.logged_in_at, "%m-%d").unwrap_or_else(|| "—".to_owned());
         let is_expired = acc.state == PluginAccountState::Expired;
+        let signing_out = self
+            .tasks
+            .read(cx)
+            .service()
+            .plugin_account_signing_out(plugin_id, &acc.account_id);
 
         let mut meta_parts: Vec<String> = Vec::new();
         if total_accounts >= 2 && acc.is_default {
             meta_parts.push(tr!("默认", "預設", "Default").to_owned());
         }
-        meta_parts.push(if is_expired {
+        meta_parts.push(if signing_out {
+            tr!("正在退出…", "正在登出…", "Signing out…").to_owned()
+        } else if is_expired {
             tr_format!("已过期 · {day}", "已過期 · {day}", "Expired · {day}")
         } else {
             tr_format!("已登录 · {day}", "已登入 · {day}", "Signed in · {day}")
@@ -2058,7 +2189,7 @@ impl PluginsView {
         let confirming_count = self
             .confirm_logout
             .as_ref()
-            .filter(|(pid, aid, _)| pid == plugin_id && aid == &acc.account_id)
+            .filter(|(pid, aid, _)| !signing_out && pid == plugin_id && aid == &acc.account_id)
             .map(|(_, _, n)| *n);
 
         let pid_def = plugin_id.to_owned();
@@ -2149,7 +2280,7 @@ impl PluginsView {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .when(total_accounts >= 2 && !acc.is_default, |ops| {
+                            .when(!signing_out && total_accounts >= 2 && !acc.is_default, |ops| {
                                 ops.child(
                                     Button::new(
                                         SharedString::from(format!("acct-default-{plugin_id}-{idx}")),
@@ -2169,7 +2300,7 @@ impl PluginsView {
                                     })),
                                 )
                             })
-                            .when(is_expired, |ops| {
+                            .when(!signing_out && is_expired, |ops| {
                                 let pid_re = plugin_id.to_owned();
                                 ops.child(
                                     Button::new(
@@ -2190,6 +2321,7 @@ impl PluginsView {
                                     Kind::Text,
                                 )
                                 .size(Size::Small)
+                                .disabled(signing_out)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.request_logout_account(
                                         pid_out.clone(),

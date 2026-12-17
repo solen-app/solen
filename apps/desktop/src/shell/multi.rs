@@ -2,13 +2,14 @@
 
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, Div, FontWeight, InteractiveElement as _, ParentElement as _, Stateful, Styled as _,
     div, point, px,
 };
-use solen_app::{Action, Kind, Situation, Status, TaskId, plan};
+use solen_app::{Action, BatchId, Kind, Situation, Status, TaskId, plan};
 use solen_scene::Mode;
 
 use super::skeleton::Layout;
@@ -37,13 +38,30 @@ pub(super) struct MultiSummary {
     pub failed_retryable: usize,
     pub limitable: usize,
     pub total_size: u64,
+    pub unknown: usize,
     pub downloaded: u64,
     pub speed: f64,
     pub remaining: Option<Duration>,
     pub overall_mode: Mode,
 }
 
-fn row_plan(row: &Row) -> solen_app::Plan {
+pub(super) fn loses_progress(row: &Row) -> bool {
+    row.task.status == Status::Running && row.task.spec.file().is_some() && !row.resumable()
+}
+
+pub(super) enum PendingBulk {
+    Tasks {
+        action: Action,
+        ids: Vec<TaskId>,
+    },
+    /// 仅列出可能丢失内容的任务。执行时仍由服务一次暂停整个批次，避免队列补位。
+    PauseBatch {
+        batch_id: BatchId,
+        ids: Vec<TaskId>,
+    },
+}
+
+pub(super) fn row_plan(row: &Row) -> solen_app::Plan {
     plan(
         &row.task,
         Situation {
@@ -56,10 +74,25 @@ fn row_plan(row: &Row) -> solen_app::Plan {
     )
 }
 
+/// 只对有实际下载速度和剩余字节数的传输估时。
+pub(super) fn row_eta(row: &Row, now: Instant) -> Option<Duration> {
+    if row.task.status != Status::Running || row.recording() || row.written_share().is_some() {
+        return None;
+    }
+    let amount = FileAmount::of(row)?;
+    let bytes = amount.total?.checked_sub(amount.bytes)?;
+    let rate = row.rate.bytes_per_second(now);
+    if bytes == 0 || rate <= 0. {
+        return None;
+    }
+    Duration::try_from_secs_f64(bytes as f64 / rate).ok()
+}
+
 impl Shell {
-    pub(super) fn multi_summary(&self, now: Instant, cx: &Context<Self>) -> MultiSummary {
+    pub(super) fn multi_summary(&self, cx: &Context<Self>) -> MultiSummary {
         let ids = self.list.read(cx).multi_selected();
         let tasks = self.tasks.read(cx);
+        let now = tasks.rate_at();
         let mut s = MultiSummary {
             ids: ids.clone(),
             downloading: 0,
@@ -75,9 +108,10 @@ impl Shell {
             failed_retryable: 0,
             limitable: 0,
             total_size: 0,
+            unknown: 0,
             downloaded: 0,
             speed: 0.0,
-            remaining: None,
+            remaining: Some(Duration::ZERO),
             overall_mode: Mode::Paused { progress: 0.0 },
         };
         let mut shares = Vec::new();
@@ -86,7 +120,7 @@ impl Shell {
                 continue;
             };
             let actions = row_plan(row).actions;
-            if actions.contains(&Action::Pause) {
+            if !row.task.spec.is_live() && !row.recording() && actions.contains(&Action::Pause) {
                 s.pausable += 1;
             }
             match row.task.status {
@@ -132,25 +166,31 @@ impl Shell {
             {
                 s.limitable += 1;
             }
-            if let Some(amount) = FileAmount::of(row) {
-                s.downloaded += amount.bytes;
-                s.total_size += amount.total.unwrap_or(amount.bytes);
-            } else if let Some(amount) = Amount::of(row) {
-                s.downloaded += amount.bytes;
-                s.total_size += amount.bytes;
-            } else if let Some(res) = &row.task.result {
+            if let Some(res) = &row.task.result {
                 s.downloaded += res.bytes;
                 s.total_size += res.bytes;
+                continue;
             }
+            let file = FileAmount::of(row);
+            let bytes = file
+                .as_ref()
+                .map(|a| a.bytes)
+                .or_else(|| Amount::of(row).map(|a| a.bytes))
+                .unwrap_or(0);
+            s.downloaded += bytes;
+            let Some(total) = file.and_then(|a| a.total) else {
+                s.unknown += 1;
+                s.remaining = None;
+                continue;
+            };
+            s.total_size += total;
+            let eta = row_eta(row, now);
+            s.remaining = s.remaining.zip(eta).map(|(a, b)| a.max(b));
         }
-        if s.speed > 0.0 && s.total_size > s.downloaded {
-            s.remaining = Some(Duration::from_secs_f64(
-                (s.total_size - s.downloaded) as f64 / s.speed,
-            ));
-        }
+        s.remaining = s.remaining.filter(|eta| !eta.is_zero());
         let avg = if !shares.is_empty() {
             shares.iter().sum::<f32>() / shares.len() as f32
-        } else if s.total_size > 0 {
+        } else if s.total_size > 0 && s.unknown == 0 {
             (s.downloaded as f64 / s.total_size as f64).min(1.0) as f32
         } else {
             0.0
@@ -182,7 +222,7 @@ impl Shell {
         now: Instant,
         cx: &Context<Self>,
     ) -> Div {
-        let summary = self.multi_summary(now, cx);
+        let summary = self.multi_summary(cx);
         let count = summary.ids.len();
         let subtitle = multi_subtitle(&summary);
 
@@ -193,13 +233,18 @@ impl Shell {
         );
         let disc = stage::disc(disc_center, mini_radius, summary.overall_mode, div(), cx);
 
+        let size_label = if summary.unknown > 0 {
+            tr!("已知大小", "已知大小", "Known size")
+        } else {
+            tr!("合计大小", "合計大小", "Total size")
+        };
         let stats_row = widgets::stats(
             vec![
                 if summary.total_size > 0 {
                     let (n, u) = stage_split_bytes(summary.total_size);
-                    Stat::new(tr!("合计大小", "合計大小", "Total size"), n).unit(u)
+                    Stat::new(size_label, n).unit(u)
                 } else {
-                    Stat::new(tr!("合计大小", "合計大小", "Total size"), "—")
+                    Stat::new(size_label, "—")
                 },
                 if summary.downloaded > 0 {
                     let (n, u) = stage_split_bytes(summary.downloaded);
@@ -263,26 +308,7 @@ impl Shell {
         }
         let hint_text = (!hints.is_empty()).then(|| hints.join(" · "));
 
-        let remove_btn = if self.confirm_multi_remove {
-            Button::new(
-                "multi-remove",
-                tr_format!(
-                    "再次点击移除 {count} 项",
-                    "再次按一下移除 {count} 項",
-                    "Click again to remove {count}"
-                ),
-                ButtonKind::Warn,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.multi_remove(true, cx)))
-        } else {
-            Button::new(
-                "multi-remove",
-                tr!("移除", "移除", "Remove"),
-                ButtonKind::Text,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.multi_remove(false, cx)))
-        };
-
+        let remove_btn = self.removal_buttons(cx);
         div()
             .absolute()
             .top_0()
@@ -390,7 +416,9 @@ impl Shell {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_none()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .justify_end()
                                     .items_center()
                                     .gap(px(8.))
                                     .child(remove_btn)
@@ -416,8 +444,8 @@ impl Shell {
                                                 ButtonKind::Secondary,
                                             )
                                             .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.multi_pause(cx);
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.multi_pause(window, cx);
                                                 }),
                                             ),
                                         )
@@ -477,7 +505,7 @@ impl Shell {
 
     /// 窄窗单栏底部多选操作栏（稿 N1，高 56，圆角 16）。
     pub(super) fn render_single_multi_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let summary = self.multi_summary(Instant::now(), cx);
+        let summary = self.multi_summary(cx);
         let count = summary.ids.len();
         let has_more = summary.queued > 0 || summary.failed_retryable > 0 || summary.limitable > 0;
         div()
@@ -516,7 +544,7 @@ impl Shell {
                         ButtonKind::Text,
                     )
                     .size(Size::Small)
-                    .on_click(cx.listener(|this, _, _, cx| this.multi_pause(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.multi_pause(window, cx))),
                 )
             })
             .when(summary.paused_resumable > 0, |bar| {
@@ -530,26 +558,7 @@ impl Shell {
                     .on_click(cx.listener(|this, _, _, cx| this.multi_resume(cx))),
                 )
             })
-            .child(
-                Button::new(
-                    "s-multi-remove",
-                    if self.confirm_multi_remove {
-                        tr!("确认移除", "確認移除", "Confirm")
-                    } else {
-                        tr!("移除", "移除", "Remove")
-                    },
-                    if self.confirm_multi_remove {
-                        ButtonKind::Warn
-                    } else {
-                        ButtonKind::Text
-                    },
-                )
-                .size(Size::Small)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let confirmed = this.confirm_multi_remove;
-                    this.multi_remove(confirmed, cx);
-                })),
-            )
+            .child(self.removal_buttons(cx))
             .when(has_more, |bar| {
                 bar.child(
                     Button::new(
@@ -565,26 +574,94 @@ impl Shell {
             })
     }
 
-    pub(super) fn multi_pause(&mut self, cx: &mut Context<Self>) {
-        let ids = self.list.read(cx).multi_selected();
+    fn multi_pause(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        let ids = self.targets(Action::Pause, cx);
+        self.pause_group(ids, window, cx);
+    }
+
+    pub(super) fn pause_group(
+        &mut self,
+        mut ids: Vec<TaskId>,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
         let tasks = self.tasks.read(cx);
-        // 先暂停排队中再暂停运行中
-        for &id in &ids {
-            if tasks
-                .row(id)
-                .is_some_and(|r| r.task.status == Status::Queued)
-            {
-                tasks.pause(id);
-            }
-        }
-        for &id in &ids {
-            if tasks.row(id).is_some_and(|r| {
-                r.task.status != Status::Queued && row_plan(r).actions.contains(&Action::Pause)
-            }) {
+        ids.sort_by_key(|id| {
+            tasks
+                .row(*id)
+                .is_none_or(|r| r.task.status != Status::Queued)
+        });
+        if ids
+            .iter()
+            .filter_map(|id| tasks.row(*id))
+            .any(loses_progress)
+        {
+            self.confirm_bulk = Some(PendingBulk::Tasks {
+                action: Action::Pause,
+                ids,
+            });
+            self.question_focus.focus(window, cx);
+        } else {
+            for id in ids {
                 tasks.pause(id);
             }
         }
         cx.notify();
+    }
+
+    fn batch_pause_risks(&self, batch_id: BatchId, cx: &Context<Self>) -> Vec<TaskId> {
+        self.tasks
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|row| {
+                row.task.batch_id == Some(batch_id)
+                    && (loses_progress(row)
+                        || (row.task.status == Status::Running && row.recording()))
+            })
+            .map(|row| row.task.id)
+            .collect()
+    }
+
+    pub(super) fn request_batch_pause(
+        &mut self,
+        batch_id: BatchId,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.batch_pause_risks(batch_id, cx);
+        if ids.is_empty() {
+            self.tasks
+                .update(cx, |tasks, cx| tasks.pause_batch(batch_id, cx));
+        } else {
+            self.confirm_bulk = Some(PendingBulk::PauseBatch { batch_id, ids });
+            self.question_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn still_valid(&self, request: &PendingBulk, cx: &Context<Self>) -> bool {
+        match request {
+            PendingBulk::PauseBatch { batch_id, ids } => {
+                self.list.read(cx).selected_batch() == Some(*batch_id)
+                    && self.batch_pause_risks(*batch_id, cx) == *ids
+            }
+            PendingBulk::Tasks {
+                action: Action::Pause,
+                ids,
+            } => {
+                let tasks = self.tasks.read(cx);
+                ids.iter().all(|id| {
+                    tasks.row(*id).is_some_and(|row| {
+                        row.idle()
+                            && row_plan(row).actions.contains(&Action::Pause)
+                            && !row.task.spec.is_live()
+                            && !row.recording()
+                    })
+                })
+            }
+            PendingBulk::Tasks { action, ids } => self.targets(*action, cx) == *ids,
+        }
     }
 
     pub(super) fn multi_resume(&mut self, cx: &mut Context<Self>) {
@@ -633,28 +710,265 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn multi_remove(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        if !confirmed {
-            self.confirm_multi_remove = true;
-            cx.notify();
-            return;
+    fn targets(&self, action: Action, cx: &Context<Self>) -> Vec<TaskId> {
+        let tasks = self.tasks.read(cx);
+        self.list
+            .read(cx)
+            .multi_selected()
+            .into_iter()
+            .filter(|id| {
+                tasks.row(*id).is_some_and(|row| {
+                    row.idle()
+                        && (action != Action::Pause
+                            || (!row.task.spec.is_live() && !row.recording()))
+                        && row_plan(row).actions.contains(&action)
+                })
+            })
+            .collect()
+    }
+
+    fn removal_buttons(&self, cx: &Context<Self>) -> Div {
+        let mut buttons = div().flex().items_center().gap(px(4.));
+        for (action, key) in [
+            (Action::Forget, "multi-forget"),
+            (Action::Discard, "multi-discard"),
+        ] {
+            let ids = self.targets(action, cx);
+            let n = ids.len();
+            if n == 0 {
+                continue;
+            }
+            let label = if action == Action::Forget {
+                tr_format!(
+                    "移除 {n} 条记录…",
+                    "移除 {n} 筆紀錄…",
+                    "Remove records ({n})…"
+                )
+            } else {
+                tr_format!("放弃 {n} 项…", "放棄 {n} 項…", "Discard ({n})…")
+            };
+            buttons = buttons.child(
+                Button::new(key, label, ButtonKind::Text)
+                    .size(Size::Small)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.targets(action, cx) == ids {
+                            this.confirm_bulk = Some(PendingBulk::Tasks {
+                                action,
+                                ids: ids.clone(),
+                            });
+                            this.question_focus.focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
         }
-        self.confirm_multi_remove = false;
-        let ids = self.list.read(cx).multi_selected();
-        self.tasks.update(cx, |tasks, cx| {
-            for id in ids {
-                let Some(row) = tasks.row(id) else {
-                    continue;
-                };
-                if row_plan(row).actions.contains(&Action::Forget) {
-                    tasks.forget(id, cx);
-                } else {
-                    tasks.discard(id);
+        buttons
+    }
+
+    pub(super) fn bulk_panel(&self, width: f32, height: f32, cx: &Context<Self>) -> Option<Div> {
+        let r = self.confirm_bulk.as_ref()?;
+        if self.question.is_some() {
+            return None;
+        }
+        let tasks = self.tasks.read(cx);
+        let (action, ids) = match r {
+            PendingBulk::Tasks { action, ids } => (*action, ids),
+            PendingBulk::PauseBatch { ids, .. } => (Action::Pause, ids),
+        };
+        let discard = action == Action::Discard;
+        let unchanged = self.still_valid(r, cx);
+        let n = ids.len();
+        let pausing = action == Action::Pause;
+        let batch = matches!(r, PendingBulk::PauseBatch { .. });
+        let title = if batch {
+            let live = ids
+                .iter()
+                .filter_map(|id| tasks.row(*id))
+                .any(Row::recording);
+            let files = ids
+                .iter()
+                .filter_map(|id| tasks.row(*id))
+                .any(loses_progress);
+            match (live, files) {
+                (true, true) => tr!(
+                    "暂停整批？直播可能缺片，以下文件需要从头下载",
+                    "暫停整批？直播可能缺片，以下檔案需要從頭下載",
+                    "Pause the entire batch? Recordings may have gaps and these files will restart."
+                ),
+                (true, false) => tr!(
+                    "暂停整批？暂停期间的直播内容可能无法补录",
+                    "暫停整批？暫停期間的直播內容可能無法補錄",
+                    "Pause the entire batch? Live footage missed during the pause may be lost."
+                ),
+                (false, true) => tr!(
+                    "暂停整批？以下文件不支持续传，将从头下载",
+                    "暫停整批？以下檔案不支援續傳，將從頭下載",
+                    "Pause the entire batch? These files will restart from the beginning."
+                ),
+                (false, false) => tr!("暂停整批？", "暫停整批？", "Pause the entire batch?"),
+            }
+            .to_owned()
+        } else if pausing && n == 1 {
+            tr!(
+                "暂停下载？此文件不支持续传，将从头下载",
+                "暫停下載？此檔案不支援續傳，將從頭下載",
+                "Pause download? This file will restart from the beginning."
+            )
+            .to_owned()
+        } else if pausing {
+            tr_format!(
+                "暂停 {n} 个任务？以下文件不支持续传，将从头下载",
+                "暫停 {n} 個任務？以下檔案不支援續傳，將從頭下載",
+                "Pause {n} tasks? These files will restart from the beginning."
+            )
+        } else if discard {
+            tr_format!(
+                "放弃 {n} 个任务并清除已下载内容？",
+                "放棄 {n} 個任務並清除已下載內容？",
+                "Discard {n} tasks and delete partial downloads?"
+            )
+        } else {
+            tr_format!(
+                "移除 {n} 条记录并保留文件？",
+                "移除 {n} 筆紀錄並保留檔案？",
+                "Remove {n} records and keep the files?"
+            )
+        };
+        let rows = ids
+            .iter()
+            .filter_map(|id| tasks.row(*id))
+            .filter(|row| !pausing || batch || loses_progress(row))
+            .map(|row| multi_table_row(row, tasks.queue_rank(row.task.id), tasks.rate_at()));
+        let action = if pausing {
+            tr!("仍然暂停", "仍然暫停", "Pause anyway")
+        } else if discard {
+            tr!("放弃并删除", "放棄並刪除", "Discard and delete")
+        } else {
+            tr!("仅移除记录", "僅移除紀錄", "Remove records")
+        };
+        let panel = div()
+            .w(px(680_f32.min(width - 32.)))
+            .max_h(px(height - TITLE_HEIGHT - 24.))
+            .p(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .rounded(px(CONTAINER_RADIUS))
+            .bg(theme::bg())
+            .border_1()
+            .border_color(theme::outline())
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("removal-items")
+                    .min_h_0()
+                    .max_h(px(height * 0.5))
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+            .when(!unchanged, |d| {
+                d.child(widgets::note(
+                    tr!(
+                        "任务已变化，请重新选择",
+                        "任務已變更，請重新選擇",
+                        "Tasks changed. Select them again."
+                    ),
+                    true,
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(
+                        Button::new(
+                            "remove-cancel",
+                            tr!("取消", "取消", "Cancel"),
+                            ButtonKind::Secondary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_bulk = None;
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        })),
+                    )
+                    .when(unchanged, |d| {
+                        d.child(
+                            Button::new("remove-yes", action, ButtonKind::Warn).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    if this.confirm_group(cx) {
+                                        this.focus.focus(window, cx);
+                                    }
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(theme::alpha(gpui_kit::black(), 0.62))
+                .child(
+                    div()
+                        .id("remove-panel")
+                        .occlude()
+                        .absolute()
+                        .top(px(TITLE_HEIGHT))
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(panel)
+                        .focus_trap("remove-trap", &self.question_focus),
+                ),
+        )
+    }
+
+    fn confirm_group(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.confirm_bulk.as_ref() else {
+            return false;
+        };
+        if !self.still_valid(r, cx) {
+            cx.notify();
+            return false;
+        }
+        let Some(r) = self.confirm_bulk.take() else {
+            return false;
+        };
+        match r {
+            PendingBulk::PauseBatch { batch_id, .. } => {
+                self.tasks
+                    .update(cx, |tasks, cx| tasks.pause_batch(batch_id, cx));
+            }
+            PendingBulk::Tasks { action, ids } => {
+                self.tasks.update(cx, |tasks, cx| {
+                    for id in ids {
+                        match action {
+                            Action::Forget => tasks.forget(id, cx),
+                            Action::Pause => tasks.pause(id),
+                            Action::Discard => tasks.discard(id),
+                            _ => unreachable!("批量确认只支持暂停、移除记录或放弃任务"),
+                        }
+                    }
+                });
+                if action != Action::Pause {
+                    self.list.update(cx, |list, cx| list.clear_multi(cx));
                 }
             }
-        });
-        self.list.update(cx, |list, cx| list.clear_multi(cx));
+        }
         cx.notify();
+        true
     }
 }
 
@@ -703,6 +1017,14 @@ fn multi_subtitle(s: &MultiSummary) -> String {
     }
     if s.done > 0 {
         parts.push(tr_format!("{} 已完成", "{} 已完成", "{} done", s.done));
+    }
+    if s.unknown > 0 {
+        parts.push(tr_format!(
+            "{} 项大小未知",
+            "{} 項大小未知",
+            "{} sizes unknown",
+            s.unknown
+        ));
     }
     parts.join(" · ")
 }
@@ -780,6 +1102,8 @@ fn multi_table_row(row: &Row, queue_rank: Option<u32>, now: Instant) -> Div {
         }
     } else if let Some(res) = &row.task.result {
         format::bytes(res.bytes)
+    } else if let Some(amount) = Amount::of(row) {
+        format::bytes(amount.bytes)
     } else if let Some(file) = row.task.spec.file()
         && let Some(len) = file.expected.length
     {

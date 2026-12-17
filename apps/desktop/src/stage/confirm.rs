@@ -5,7 +5,7 @@ use solen_app::{Ask, Recognized};
 
 use super::choose::{self, Choosing, Options};
 use super::choose_quality::outputs;
-use super::{Act, Around, Big, DISCARD, Note, Picks, Readout, Scene, steps, tone};
+use super::{Act, Around, Big, DISCARD, Picks, Readout, Scene, steps, tone};
 use crate::format;
 use crate::tasks::Row;
 
@@ -58,7 +58,7 @@ pub(super) fn scene(
         ),
     };
     groups.push(choose::folder(picks, around));
-    let mut scene = choose::waiting(
+    choose::waiting(
         Readout {
             state: state.into(),
             tone: tone(),
@@ -86,11 +86,5 @@ pub(super) fn scene(
                 },
             ])
             .collect(),
-    );
-    scene.notes.push(Note::plain(tr!(
-        "设置中已开启「开始前先停下确认」",
-        "設定中已開啟「開始前先停下確認」",
-        "Confirmation is enabled in Settings"
-    )));
-    scene
+    )
 }

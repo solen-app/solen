@@ -1,6 +1,6 @@
 // 接管与放行判定纯函数（可在浏览器与 Node.js 测试中共同运行）。
 
-import { DEFAULT_RULES } from "./constants.js";
+import { DEFAULT_RULES, METHOD_CACHE_TTL_MS } from "./constants.js";
 
 /**
  * 规范化主机名（小写、去掉尾点）。
@@ -110,21 +110,52 @@ export function isPrivateCookieStore(storeId) {
 }
 
 /**
- * 结合浏览器下载项方法、初始 URL 方法与最终 URL 方法解析用于接管判定的有效 HTTP 方法。
- * 只要任一环节记录了非 GET（例如 POST -> 303 -> GET 重定向链），一律返回该非 GET 方法以放行给浏览器；
- * 全部未知时返回空串，由 `shouldAutoTakeover` 判定为 `unknown-method` 放行。
- * @param {{ itemMethod?: string, initialUrlMethod?: string, finalUrlMethod?: string }} methods
- * @returns {string}
+ * webRequest 的 requestId 在重定向链内保持不变，DownloadItem 没有对应的 ID。
+ * 只接管可唯一匹配到成功响应、且全链路均为 GET 的下载。不能用当前标签或最后一次同址请求推断。
  */
-export function resolveEffectiveDownloadMethod({ itemMethod, initialUrlMethod, finalUrlMethod }) {
-  const candidates = [itemMethod, initialUrlMethod, finalUrlMethod]
-    .map((m) => String(m || "").trim().toUpperCase())
-    .filter(Boolean);
-  if (candidates.length === 0) {
-    return "";
+export class DownloadRequests {
+  byId = new Map();
+
+  observe({ requestId, method, url, tabId, type, statusCode }, now = Date.now(), altBypass = false) {
+    if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return;
+    const prior = this.byId.get(requestId);
+    this.byId.set(requestId, {
+      initial: prior?.initial ?? url,
+      url,
+      tabId: prior?.tabId ?? tabId,
+      // 仅请求发起时的按键有效，慢响应和后续重定向均沿用该决定。
+      altBypass: prior?.altBypass ?? altBypass,
+      get: method === "GET" && (prior ? prior.get : statusCode === undefined),
+      responded: statusCode >= 200 && statusCode < 300,
+      at: now,
+    });
+    if (this.byId.size > 512) this.prune(now);
   }
-  const nonGet = candidates.find((m) => m !== "GET");
-  return nonGet || "GET";
+
+  prune(now) {
+    for (const [key, request] of this.byId) {
+      if (now - request.at > METHOD_CACHE_TTL_MS) this.byId.delete(key);
+    }
+  }
+
+  match(item, now = Date.now()) {
+    this.prune(now);
+    if (item.method && item.method !== "GET") return null;
+    let match = null;
+    for (const request of this.byId.values()) {
+      if (item.finalUrl) {
+        if (request.initial !== item.url || request.url !== item.finalUrl) continue;
+      } else if (request.initial !== item.url && request.url !== item.url) {
+        continue;
+      }
+      if (match || !request.responded || !request.get || request.tabId < 0) return null;
+      if (request.downloadId !== undefined && request.downloadId !== item.id) return null;
+      match = request;
+    }
+    // 文件名可能稍后才确定，同一响应仅能交给原下载项重试。
+    if (match) match.downloadId = item.id;
+    return match;
+  }
 }
 
 /**

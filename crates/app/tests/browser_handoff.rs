@@ -274,8 +274,12 @@ fn browser_settings_and_connection_status_events_work() {
     assert_eq!(loaded.extensions, vec!["zip", "mp4"]);
     assert_eq!(loaded.excluded_sites, vec!["docs.google.com"]);
 
-    service.record_browser_connection(BrowserKind::Chrome, "0.7.0".to_owned(), 1_700_000_123);
-    service.record_browser_connection(BrowserKind::Edge, "0.6.5".to_owned(), 1_700_000_124);
+    service.record_browser_connection(
+        BrowserKind::Chrome,
+        solen_app::MIN_EXTENSION_VERSION.to_owned(),
+        1_700_000_123,
+    );
+    service.record_browser_connection(BrowserKind::Edge, "0.7.0".to_owned(), 1_700_000_124);
     let statuses = service.browser_statuses();
     let chrome = statuses
         .iter()

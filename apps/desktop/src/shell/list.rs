@@ -238,6 +238,9 @@ pub struct TaskList {
     search: String,
     /// 类型筛选
     kind_filter: KindFilter,
+    compact: bool,
+    /// 用户主动新建的对象允许在筛选结果外查看，直到下次切换任务或筛选。
+    reviewing: Option<SelectedItem>,
     /// 要选中、还没加进列表的对象（粘贴的结果可能比事件先到）：加进来时选中它
     wanted: Option<(SelectedItem, By)>,
     /// 有准备中的行时让小弧转动的定时器；没有时为 None
@@ -263,6 +266,8 @@ impl TaskList {
             anchor: None,
             search: String::new(),
             kind_filter: KindFilter::All,
+            compact: false,
+            reviewing: None,
             wanted: None,
             spinning: None,
             spin_since: Instant::now(),
@@ -340,12 +345,41 @@ impl TaskList {
         }
     }
 
+    pub fn compact(&self) -> bool {
+        self.compact
+    }
+
+    pub fn toggle_compact(&mut self, cx: &mut Context<Self>) {
+        self.compact = !self.compact;
+        self.state.splice(0..self.entries.len(), self.entries.len());
+        if let Some((i, _)) = self.selected.and_then(|item| self.index_of_item(item)) {
+            self.state.scroll_to_reveal_item(i);
+        }
+        cx.notify();
+    }
+
+    pub fn selectable_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Task { .. }))
+            .count()
+    }
+
+    fn exists(&self, item: SelectedItem, cx: &Context<Self>) -> bool {
+        let tasks = self.tasks.read(cx);
+        match item {
+            SelectedItem::Task(id) => tasks.row(id).is_some(),
+            SelectedItem::Batch(id) => tasks.batch(id).is_some(),
+        }
+    }
+
     pub fn kind_filter(&self) -> KindFilter {
         self.kind_filter
     }
 
     pub fn set_kind_filter(&mut self, filter: KindFilter, cx: &mut Context<Self>) {
         if self.kind_filter != filter {
+            self.reviewing = None;
             self.kind_filter = filter;
             self.sync(cx);
         }
@@ -353,6 +387,7 @@ impl TaskList {
 
     pub fn set_search(&mut self, query: String, cx: &mut Context<Self>) {
         if self.search != query {
+            self.reviewing = None;
             self.search = query;
             self.sync(cx);
         }
@@ -395,49 +430,26 @@ impl TaskList {
         by: By,
         cx: &mut Context<Self>,
     ) {
-        let index_and_batch = self.index_of_item(target);
-        if index_and_batch.is_none() {
-            // 若是已存在于 Tasks 中但此刻折叠在批次里的子任务，允许直接作为舞台当前选中项
-            if let SelectedItem::Task(tid) = target
-                && let Some(row) = self.tasks.read(cx).row(tid)
-            {
-                let from_batch = explicit_batch.or(row.task.batch_id);
-                let had_multi = !self.multi.is_empty();
-                self.multi.clear();
-                self.wanted = None;
-                self.selected = Some(target);
-                self.anchor = Some(tid);
-                if let Some(bid) = from_batch
-                    && let Some((b_idx, _)) = self.index_of_item(SelectedItem::Batch(bid))
-                {
-                    self.state.scroll_to_reveal_item(b_idx);
-                }
-                if had_multi {
-                    cx.emit(ListEvent::SelectionChanged);
-                }
-                cx.emit(ListEvent::Selected {
-                    item: Some(target),
-                    from_batch,
-                    by,
-                });
-                cx.notify();
-                return;
-            }
+        let entry = self.index_of_item(target);
+        if entry.is_none() && !self.exists(target, cx) {
             self.wanted = Some((target, by));
             return;
         }
-        let (index, entry_batch) = index_and_batch.expect("上方已判断存在");
-        let from_batch = explicit_batch.or(entry_batch);
-        let had_multi = !self.multi.is_empty();
-        self.multi.clear();
+        let from_batch = explicit_batch
+            .or_else(|| entry.and_then(|(_, b)| b))
+            .or_else(|| match target {
+                SelectedItem::Task(id) => self.tasks.read(cx).row(id).and_then(|r| r.task.batch_id),
+                SelectedItem::Batch(_) => None,
+            });
+        self.clear_multi(cx);
         self.wanted = None;
-        self.state.scroll_to_reveal_item(index);
+        self.reviewing = (by == By::Paste).then_some(target);
         self.selected = Some(target);
-        if let SelectedItem::Task(tid) = target {
-            self.anchor = Some(tid);
-        }
-        if had_multi {
-            cx.emit(ListEvent::SelectionChanged);
+        self.anchor = self.selected();
+        if let Some((index, _)) =
+            entry.or_else(|| from_batch.and_then(|id| self.index_of_item(SelectedItem::Batch(id))))
+        {
+            self.state.scroll_to_reveal_item(index);
         }
         cx.emit(ListEvent::Selected {
             item: Some(target),
@@ -461,6 +473,16 @@ impl TaskList {
         } else {
             mods.control
         };
+        if toggle
+            && self.multi.is_empty()
+            && self
+                .selected
+                .and_then(|s| self.index_of_item(s))
+                .is_none_or(|(idx, _)| !matches!(self.entries[idx], Entry::Task { .. }))
+        {
+            self.select_with_origin(SelectedItem::Task(id), from_batch, By::Click, cx);
+            return;
+        }
         if toggle {
             if self.multi.is_empty() && self.selected == Some(SelectedItem::Task(id)) {
                 return;
@@ -622,12 +644,13 @@ impl TaskList {
             );
         }
         if let Some((target, by)) = self.wanted
-            && self.index_of_item(target).is_some()
+            && self.exists(target, cx)
         {
             self.select_with_origin(target, None, by, cx);
         } else if let Some(current) = self.selected
             && self.index_of_item(current).is_none()
             && !keep_folded_task
+            && !(self.reviewing == Some(current) && self.exists(current, cx))
         {
             self.selected = successor_item(&old, &self.entries, current);
             let from_batch = self
@@ -695,7 +718,7 @@ impl TaskList {
                     .iter()
                     .filter(|r| r.task.batch_id == Some(batch_id))
                     .collect();
-                let now = Instant::now();
+                let now = tasks.rate_at();
                 let look = batch_look(batch, &members, now);
                 let selected =
                     !self.is_multi() && self.selected == Some(SelectedItem::Batch(batch_id));
@@ -716,7 +739,7 @@ impl TaskList {
                 let Some(row) = tasks.row(id) else {
                     unreachable!("各行随任务的变化重排，列表里的任务都在");
                 };
-                let now = Instant::now();
+                let now = tasks.rate_at();
                 let pages = pages_open(tasks.rows());
                 let rank = (group == Group::Queued).then(|| tasks.queue_rank(id).unwrap_or(1));
                 let mut look = look(
@@ -784,7 +807,7 @@ impl TaskList {
         };
         let item = div()
             .id(("batch", id.0 as u64))
-            .h(px(ROW_HEIGHT))
+            .h(px(if self.compact { 46. } else { ROW_HEIGHT }))
             .flex()
             .items_center()
             .gap(px(14.))
@@ -900,7 +923,7 @@ impl TaskList {
         };
         let item = div()
             .id(("task", id.0 as u64))
-            .h(px(ROW_HEIGHT))
+            .h(px(if self.compact { 46. } else { ROW_HEIGHT }))
             .flex()
             .items_center()
             .gap(px(14.))
@@ -1465,7 +1488,7 @@ fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
     let mut waiting_cnt = 0usize;
     let mut failed_cnt = 0usize;
     let mut total_rate = 0.0f64;
-    let mut total_bytes = 0u64;
+    let mut remaining = Some(Duration::ZERO);
     let mut done_bytes = 0u64;
     let mut shares = Vec::new();
 
@@ -1484,23 +1507,16 @@ fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
             Status::Failed(_) => failed_cnt += 1,
             Status::Paused => {}
         }
-        if row.task.status == Status::Done
-            && let Some(res) = &row.task.result
-        {
-            done_bytes += res.bytes;
-            total_bytes += res.bytes;
-        } else if let Some(a) = FileAmount::of(row) {
-            done_bytes += a.bytes;
-            total_bytes += a.total.unwrap_or(a.bytes);
-        } else if let Some(a) = Amount::of(row) {
-            done_bytes += a.bytes;
-            total_bytes += a.bytes;
-        } else if let Some(res) = &row.task.result {
-            done_bytes += res.bytes;
-            total_bytes += res.bytes;
+        if row.task.status == Status::Done {
+            if let Some(res) = &row.task.result {
+                done_bytes += res.bytes;
+            }
+        } else {
+            remaining = remaining
+                .zip(super::multi::row_eta(row, now))
+                .map(|(a, b)| a.max(b));
         }
     }
-
     let progress = if total == 0 {
         1.0
     } else {
@@ -1593,10 +1609,9 @@ fn batch_look(batch: &Batch, members: &[&Row], now: Instant) -> BatchLook {
             } else {
                 (parts.join(" · "), None)
             };
-            let eta = (total_rate > 0.0 && total_bytes > done_bytes).then(|| {
-                let left = Duration::from_secs_f64((total_bytes - done_bytes) as f64 / total_rate);
-                tr_format!("剩 {}", "剩 {}", "{} left", format::duration(left))
-            });
+            let eta = remaining
+                .filter(|left| !left.is_zero())
+                .map(|left| tr_format!("剩 {}", "剩 {}", "{} left", format::duration(left)));
             BatchLook {
                 mark: Mark::Batch(progress.max(0.05), theme::accent()),
                 detail,

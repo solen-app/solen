@@ -367,7 +367,7 @@ fn cmd_line(text: &str) -> Result<String, CurlError> {
                 // 续行：下一行的第一个字符照原样（值里的换行写成 `^` 加两个换行）
                 Some('\n') => line.extend(chars.next()),
                 Some(c) => line.push(c),
-                None => {}
+                None => return Err(CurlError::Unclosed),
             },
             '&' | '|' => return Err(CurlError::MultipleCommands),
             '<' | '>' => return Err(CurlError::Shell("重定向")),

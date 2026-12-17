@@ -530,11 +530,17 @@ fn quality_limit_and_audio_only_work_over_ws() {
                 .await,
             Err("invalid-input".to_owned())
         );
-        // 省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        // 非法名称不消耗确认，省略 output 默认 mp4，配合 audioOnly 输出 .m4a
+        assert_eq!(
+            client.call("tasks.choose", json!({
+                "id": id, "answer": { "kind": "hls", "name": "../audio" }
+            })).await,
+            Err("invalid-input".to_owned())
+        );
         client
             .call(
                 "tasks.choose",
-                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true } }),
+                json!({ "id": id, "answer": { "kind": "hls", "audioOnly": true, "name": "采访.M4A" } }),
             )
             .await
             .unwrap();
@@ -548,9 +554,44 @@ fn quality_limit_and_audio_only_work_over_ws() {
         let got = client.call("tasks.get", json!({ "id": id })).await.unwrap();
         assert_eq!(got["task"]["audioOnly"], true);
         let output = PathBuf::from(got["task"]["outputs"][0].as_str().unwrap());
-        assert_eq!(output.extension().and_then(|e| e.to_str()), Some("m4a"));
+        assert_eq!(output.file_name().and_then(|e| e.to_str()), Some("采访.m4a"));
         assert!(output.is_file());
     });
+}
+
+async fn install_local_plugin(client: &mut Client, id: &str, dir: &std::path::Path) -> Value {
+    // 首次安装要解包运行时，单次 hello 自检就允许 60 秒。总等待时间与服务层等待插件更新一致。
+    const INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+    let mut last_state = Value::Null;
+    tokio::time::timeout(INSTALL_TIMEOUT, async {
+        client
+            .call(
+                "plugins.install",
+                json!({ "id": id, "from": { "kind": "local", "dir": dir } }),
+            )
+            .await
+            .unwrap();
+        loop {
+            client
+                .until(|method, params| method == "plugin.changed" && params["id"] == id)
+                .await;
+            let listed = client.call("plugins.list", json!({})).await.unwrap();
+            let plugin = listed["plugins"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|plugin| plugin["id"] == id)
+                .unwrap_or_else(|| panic!("列表中缺少安装中的插件 {id}"));
+            last_state = plugin["state"].clone();
+            match last_state["kind"].as_str() {
+                Some("ready") => return plugin.clone(),
+                Some("installing" | "updating") => {}
+                _ => panic!("插件 {id} 安装失败：{last_state}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待插件 {id} 安装超时，最后状态：{last_state}"))
 }
 
 #[test]
@@ -636,32 +677,8 @@ fn plugins_are_inspected_installed_configured_and_uninstalled_over_ws() {
             solen_app::plugin::sandbox_support_for_path(&dir).is_supported()
         );
 
-        client
-            .call(
-                "plugins.install",
-                json!({
-                    "id": "example",
-                    "from": { "kind": "local", "dir": example_dir },
-                }),
-            )
-            .await
-            .unwrap();
-
-        loop {
-            client
-                .until(|method, params| method == "plugin.changed" && params["id"] == "example")
-                .await;
-            let listed = client.call("plugins.list", json!({})).await.unwrap();
-            let state = &listed["plugins"][0]["state"]["kind"];
-            if state == "ready" {
-                assert_eq!(listed["plugins"][0]["enabled"], true);
-                break;
-            }
-            assert!(
-                state == "installing" || state == "updating",
-                "安装失败：{listed}"
-            );
-        }
+        let example = install_local_plugin(&mut client, "example", &example_dir).await;
+        assert_eq!(example["enabled"], true);
 
         let opts = client
             .call("plugins.options", json!({ "id": "example", "key": "line" }))
@@ -1118,15 +1135,46 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let mut client = rig.client().await;
 
-        // 1 条有效链接走 single 分支
-        let single = client
-            .call(
+        let mixed = format!("http://{addr}/one.bin\n无效行\ncurl 'http://{addr}/two.bin' \\\n -H 'Cookie: demo=sample-secret'");
+        let input = rig.dir.join("links.txt");
+        std::fs::write(&input, &mixed).unwrap();
+        let folder = rig.dir.join("downloads");
+        for (method, params) in [
+            (
                 "batches.paste",
-                json!({ "text": format!("http://{addr}/one.bin") }),
-            )
+                json!({"text":mixed,"previewMixed":true,"folder":folder}),
+            ),
+            (
+                "batches.importPaths",
+                json!({"paths":[input],"previewMixed":true,"folder":folder}),
+            ),
+        ] {
+            let preview = client.call(method, params).await.unwrap();
+            assert_eq!(preview["kind"], "batch");
+            let batch = &preview["batch"];
+            assert_eq!(batch["phase"], "previewing");
+            assert_eq!(batch["preferences"]["autoCategorize"], false);
+            assert_eq!(batch["items"][1]["canCheck"], false);
+            assert_eq!(batch["items"][3]["rawText"], "#4");
+            assert!(!preview.to_string().contains("sample-secret"));
+            assert_eq!(
+                client.call("tasks.list", json!({})).await.unwrap()["tasks"],
+                json!([])
+            );
+            client
+                .call("batches.act", json!({"id":batch["id"],"action":"discard"}))
+                .await
+                .unwrap();
+        }
+
+        // 省略 previewMixed 的既有客户端仍逐行取得成功与拒收结果。
+        let single = client
+            .call("batches.paste", json!({ "text": mixed }))
             .await
             .unwrap();
         assert_eq!(single["kind"], "single");
+        assert_eq!(single["lines"][1]["error"]["message"], "invalid-input");
+        assert!(!single.to_string().contains("sample-secret"));
         let first_id = single["lines"][0]["id"].as_i64().unwrap();
         client
             .until(|method, params| {
@@ -1199,7 +1247,7 @@ fn batches_preview_preferences_and_retry_work_over_ws() {
 
         let bad_item = probed_items
             .iter()
-            .find(|i| i["rawText"] == "无效行")
+            .find(|i| i["rawText"] == "#4")
             .unwrap();
         assert_eq!(bad_item["probeState"]["state"], "unusable");
         assert_eq!(bad_item["probeState"]["reason"]["kind"], "invalid-link");
@@ -1568,40 +1616,11 @@ if __name__ == "__main__":
             .await
             .unwrap();
 
-        client
-            .call(
-                "plugins.install",
-                json!({
-                    "id": "ctrl-v2",
-                    "from": { "kind": "local", "dir": pdir },
-                }),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let listed = client.call("plugins.list", json!({})).await.unwrap();
-                if !listed["plugins"].as_array().unwrap().is_empty() {
-                    let st = &listed["plugins"][0]["state"];
-                    if st["kind"] == "ready" {
-                        assert_eq!(listed["plugins"][0]["protocol"], 2);
-                        assert_eq!(listed["plugins"][0]["uiEntries"][0]["key"], "releases");
-                        assert_eq!(listed["plugins"][0]["uiEntries"][0]["requires_account"], false);
-                        assert_eq!(listed["plugins"][0]["accounts"], json!([]));
-                        break;
-                    }
-                    assert!(
-                        st["kind"] == "installing" || st["kind"] == "updating",
-                        "插件安装失败：{listed}"
-                    );
-                }
-                client
-                    .until(|method, params| method == "plugin.changed" && params["id"] == "ctrl-v2")
-                    .await;
-            }
-        })
-        .await
-        .expect("等待插件安装超时");
+        let plugin = install_local_plugin(&mut client, "ctrl-v2", &pdir).await;
+        assert_eq!(plugin["protocol"], 2);
+        assert_eq!(plugin["uiEntries"][0]["key"], "releases");
+        assert_eq!(plugin["uiEntries"][0]["requires_account"], false);
+        assert_eq!(plugin["accounts"], json!([]));
 
         let pasted = client
             .call(
@@ -1664,7 +1683,7 @@ if __name__ == "__main__":
             );
             tokio::time::timeout(
                 Duration::from_secs(10),
-                service.submit_plugin_login("ctrl-v2", &flow_id, "go", values),
+                service.submit_plugin_login("ctrl-v2", &flow_id, 1, "go", values),
             )
             .await
             .expect("等待 submit_plugin_login 超时")

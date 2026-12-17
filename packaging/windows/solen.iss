@@ -80,6 +80,10 @@ chinesesimplified.DirNotWritable=当前用户对该目录没有写入权限。So
 chinesesimplified.DiskSpaceLow=所选磁盘可用空间不足（至少需要 256 MB），请清理空间或选择其他磁盘。
 chinesesimplified.UninstallRemoveData=是否同时删除 Solen 的应用数据（任务库、插件、内置网页数据与缓存）？%n%n选择「否」将保留安装目录中的 data 文件夹，重新安装后可继续使用。
 chinesesimplified.LaunchSolen=运行 Solen
+chinesesimplified.ManagedDirectory=此目录已用于便携版或包管理器安装的 Solen。请选择其他目录，原有任务库会保留。
+chinesesimplified.SharedDirectory=此目录下的 data 文件夹已有其他数据。请将 Solen 安装到单独的空文件夹。
+chinesesimplified.DataPreserved=无法确认 data 文件夹中的所有数据都属于 Solen。卸载后将保留此文件夹。
+chinesesimplified.CleanupFailed=无法清理以下项目，请检查权限或文件占用情况。%n%1
 
 chinesetraditional.SelectDirSubtitle=任務庫、外掛與內建網頁資料將儲存在安裝目錄的 data 資料夾中。
 chinesetraditional.CreateDesktopIcon=建立桌面捷徑
@@ -89,6 +93,10 @@ chinesetraditional.DirNotWritable=目前使用者對該目錄沒有寫入權限�
 chinesetraditional.DiskSpaceLow=所選磁碟可用空間不足（至少需要 256 MB），請清理空間或選擇其他磁碟。
 chinesetraditional.UninstallRemoveData=是否同時刪除 Solen 的應用程式資料（任務庫、外掛、內建網頁資料與快取）？%n%n選擇「否」將保留安裝目錄中的 data 資料夾，重新安裝後可繼續使用。
 chinesetraditional.LaunchSolen=執行 Solen
+chinesetraditional.ManagedDirectory=此目錄已用於可攜版或套件管理員安裝的 Solen。請選擇其他目錄，原有任務庫會保留。
+chinesetraditional.SharedDirectory=此目錄下的 data 資料夾已有其他資料。請將 Solen 安裝到獨立的空資料夾。
+chinesetraditional.DataPreserved=無法確認 data 資料夾中的所有資料都屬於 Solen。解除安裝後將保留此資料夾。
+chinesetraditional.CleanupFailed=無法清理下列項目，請檢查權限或檔案是否正在使用。%n%1
 
 english.SelectDirSubtitle=Task database, plugins, and web data are stored in the data folder inside the install directory.
 english.CreateDesktopIcon=Create a desktop shortcut
@@ -98,6 +106,10 @@ english.DirNotWritable=You do not have write permission for this folder. Solen i
 english.DiskSpaceLow=The selected drive does not have enough free space (at least 256 MB required). Please free up space or choose another drive.
 english.UninstallRemoveData=Do you also want to delete Solen application data (tasks, plugins, web data, and cache)?%n%nChoose "No" to keep the data folder for future reinstallations.
 english.LaunchSolen=Launch Solen
+english.ManagedDirectory=This folder contains a portable or package-managed copy of Solen. Choose a different folder to keep its task database intact.
+english.SharedDirectory=The data folder here already contains other files. Install Solen in a separate empty folder.
+english.DataPreserved=Solen cannot verify that all files in the data folder belong to this installation. The folder will be kept.
+english.CleanupFailed=Could not remove the following item. Check permissions and close any application using it.%n%1
 
 [Dirs]
 ; 预先创建 data 目录，使应用按「数据跟着安装目录走」模式写入此处
@@ -329,6 +341,82 @@ begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
+function PlainDirectory(const Path: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Entry) then
+  begin
+    Result := ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+      ((Entry.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0);
+    FindClose(Entry);
+  end;
+end;
+
+function DirectoryEmpty(const Path: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := False;
+  if FindFirst(AddBackslash(Path) + '*', Entry) then
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
+        Exit;
+    until not FindNext(Entry);
+    Result := True;
+  finally
+    FindClose(Entry);
+  end;
+end;
+
+{ 只有 Solen 首次启动时在空目录中创建的普通空文件才允许卸载时清理。 }
+function OwnsData(const Dir: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := False;
+  if not PlainDirectory(Dir) then
+    Exit;
+  if FindFirst(AddBackslash(Dir) + '.solen-data', Entry) then
+  begin
+    Result := ((Entry.Attributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT)) = 0)
+      and (Entry.SizeHigh = 0) and (Entry.SizeLow = 0);
+    FindClose(Entry);
+  end;
+end;
+
+function CanUseDataDirectory(const Dir: String): Boolean;
+begin
+  if not DirExists(Dir) then
+  begin
+    Result := not FileExists(Dir);
+    Exit;
+  end;
+  Result := False;
+  if not PlainDirectory(Dir) then
+    Exit;
+  { 旧库还没有归属标记。启动时，应用在写入前以只读方式确认任务库的表结构。 }
+  Result := OwnsData(Dir) or DirectoryEmpty(Dir) or
+    (FileExists(AddBackslash(Dir) + 'tasks.sqlite') and
+      (FileExists(AddBackslash(Dir) + 'tasks.sqlite.lock') or
+       FileExists(ExpandConstant('{app}\solen.exe'))));
+end;
+
+{ 安装向导、静默安装与应用内升级共用此检查。 }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Managed: String;
+begin
+  Result := '';
+  Managed := ExpandConstant('{app}\.solen-managed-by');
+  if FileExists(Managed) or DirExists(Managed) then
+    Result := CustomMessage('ManagedDirectory')
+  else if not CanUseDataDirectory(ExpandConstant('{app}\data')) then
+    Result := CustomMessage('SharedDirectory');
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 var
   TargetDir: String;
@@ -459,6 +547,12 @@ begin
   DataDir := ExpandConstant('{app}\data');
   if (not UninstallSilent) and DirExists(DataDir) then
   begin
+    if not OwnsData(DataDir) then
+    begin
+      if not DirectoryEmpty(DataDir) then
+        MsgBox(CustomMessage('DataPreserved'), mbInformation, MB_OK);
+      Exit;
+    end;
     RemoveUserData :=
       MsgBox(
         ExpandConstant('{cm:UninstallRemoveData}'),
@@ -468,15 +562,70 @@ begin
   end;
 end;
 
+procedure RemoveBrowserRegistration(const Browser, Manifest: String);
+var
+  Key: String;
+  Current: String;
+  Expected: String;
+begin
+  Key := 'Software\' + Browser + '\NativeMessagingHosts\org.solenapp.solen';
+  Expected := ExpandConstant('{app}\data\native-messaging\org.solenapp.solen.') + Manifest + '.json';
+  if RegQueryStringValue(HKCU, Key, '', Current) and (CompareText(Current, Expected) = 0) then
+    if not RegDeleteValue(HKCU, Key, '') then
+      RaiseException(FmtMessage(CustomMessage('CleanupFailed'), [Key]));
+end;
+
+procedure RemoveDataFile(const Path: String);
+begin
+  if FileExists(Path) and (not DeleteFile(Path)) then
+    RaiseException(FmtMessage(CustomMessage('CleanupFailed'), [Path]));
+end;
+
+procedure RemoveDataFolder(const Path: String);
+begin
+  if not DirExists(Path) then
+    Exit;
+  if not PlainDirectory(Path) then
+    RaiseException(FmtMessage(CustomMessage('CleanupFailed'), [Path]));
+  if not DelTree(Path, True, True, True) then
+    RaiseException(FmtMessage(CustomMessage('CleanupFailed'), [Path]));
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
+  Prefix: String;
 begin
-  if (CurUninstallStep = usPostUninstall) and RemoveUserData then
-  begin
-    DataDir := ExpandConstant('{app}\data');
-    if DirExists(DataDir) then
-      DelTree(DataDir, True, True, True);
-    RemoveDir(ExpandConstant('{app}'));
-  end;
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+  RemoveBrowserRegistration('Google\Chrome', 'chromium');
+  RemoveBrowserRegistration('Microsoft\Edge', 'chromium');
+  RemoveBrowserRegistration('Mozilla', 'firefox');
+
+  DataDir := ExpandConstant('{app}\data');
+  if (not RemoveUserData) or (not OwnsData(DataDir)) then
+    Exit;
+  Prefix := AddBackslash(DataDir);
+  { 保留用户自行放入 data 的文件和旧版通用的 update 目录。 }
+  RemoveDataFolder(Prefix + 'plugins');
+  RemoveDataFolder(Prefix + 'webview');
+  RemoveDataFolder(Prefix + 'crashes');
+  RemoveDataFolder(Prefix + 'logs');
+  RemoveDataFolder(Prefix + 'native-messaging');
+  RemoveDataFolder(Prefix + '.solen-update');
+  RemoveDataFile(Prefix + '.solen-update.failed');
+  RemoveDataFile(Prefix + 'browser-bridge.json');
+  RemoveDataFile(Prefix + 'control.json');
+  RemoveDataFile(Prefix + 'relaunch-retry.json');
+  RemoveDataFile(Prefix + 'public_trackers.txt');
+  RemoveDataFile(Prefix + '.migrating.lock');
+  RemoveDataFile(Prefix + 'tasks.sqlite.instance');
+  RemoveDataFile(Prefix + 'tasks.sqlite.lock');
+  RemoveDataFile(Prefix + 'tasks.sqlite-journal');
+  RemoveDataFile(Prefix + 'tasks.sqlite-wal');
+  RemoveDataFile(Prefix + 'tasks.sqlite-shm');
+  RemoveDataFile(Prefix + 'tasks.sqlite');
+  RemoveDataFile(Prefix + '.solen-data');
+  if DirectoryEmpty(DataDir) and (not RemoveDir(DataDir)) then
+    RaiseException(FmtMessage(CustomMessage('CleanupFailed'), [DataDir]));
 end;

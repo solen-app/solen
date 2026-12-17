@@ -1159,14 +1159,7 @@ pub(super) fn draft_spec(spec: CloudSpec, url: hs_m3u8_core::Url) -> TaskSpec {
 /// 云离线任务的结束状态。
 pub(super) fn ending(outcome: Outcome) -> (Status, Option<crate::Finished>) {
     match outcome {
-        Outcome::Finished(bytes) => (
-            Status::Done,
-            Some(crate::Finished {
-                duration: None,
-                bytes,
-                resolution: None,
-            }),
-        ),
+        Outcome::Finished(bytes) => (Status::Done, Some(crate::Finished::files(bytes))),
         Outcome::Queued => {
             unreachable!("Outcome::Queued 在 track_cloud 单独入队处理，不走结束事件")
         }

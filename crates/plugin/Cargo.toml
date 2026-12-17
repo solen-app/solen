@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 base64.workspace = true
 fancy-regex.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 solen-sandbox = { path = "../sandbox" }
 psl.workspace = true
 # 解开随应用带的 Python（tar 经 zstd 压缩）：纯 Rust 的解码器，不用编译 C 的 zstd

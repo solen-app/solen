@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::manifest::{
     LoadedPlugin, Manifest, Op, PROTOCOL_V2, Permission, RuntimeKind, SessionMode, SessionScope,
+    UI_VERSIONS,
 };
 use crate::protocol::{CookieReason, HelloAck, PluginError, WireError};
 use crate::runner::{
@@ -27,7 +28,7 @@ use crate::runner::{
 pub const FLOW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// `login` / `browse` 提交动作（`event: "submit"`）的单次请求终态限时（60 秒）。
 pub const FLOW_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
-/// `login` 二维码轮询（`event: "poll"`）的单次请求终态限时（15 秒）。
+/// `login` 二维码或 `browse` 首栏轮询（`event: "poll"`）的单次请求终态限时（15 秒）。
 pub const FLOW_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 /// `login` / `browse` 会话释放（`event: "cancel"`）的确认限时（5 秒）。
 pub const FLOW_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -289,7 +290,7 @@ pub(crate) fn build_v2_hello(params: &V2HelloParams<'_>) -> serde_json::Value {
         "id": 0,
         "op": "hello",
         "protocol": PROTOCOL_V2,
-        "ui_versions": [1],
+        "ui_versions": UI_VERSIONS,
         "session": {
             "mode": params.session_mode.as_str(),
             "scope": params.session_scope.as_str(),
@@ -362,6 +363,7 @@ pub(crate) async fn shutdown_single_process(
     mut stdout: BufReader<ChildStdout>,
     child: &mut Child,
     shutdown_id: u64,
+    mut partial: Vec<u8>,
 ) -> Result<(), String> {
     let req = serde_json::json!({
         "id": shutdown_id,
@@ -379,13 +381,10 @@ pub(crate) async fn shutdown_single_process(
 
         let mut got_ok = false;
         loop {
-            let mut line = String::new();
-            let read = (&mut stdout)
-                .take(REPLY_LIMIT as u64)
-                .read_line(&mut line)
+            let line = read_bounded_line(&mut stdout, &mut partial)
                 .await
                 .map_err(|err| format!("读取 shutdown 响应失败：{err}"))?;
-            if read == 0 {
+            if line.is_empty() {
                 break;
             }
             if !line.ends_with('\n') {
@@ -444,7 +443,7 @@ pub enum IntermediateEvent {
 /// 在途请求的唯一终态响应。
 #[derive(Debug)]
 pub(crate) struct TerminalReply {
-    pub raw_line: String,
+    pub raw_len: usize,
     pub ok: Option<serde_json::Value>,
     pub error: Option<WireError>,
 }
@@ -573,6 +572,9 @@ pub struct MultiplexProc {
     flow_tokens: Mutex<Vec<CancellationToken>>,
     draining: AtomicBool,
     closed: AtomicBool,
+    // 仅调速的控制帧省略 proxy，连接故障仍按上次确认的进程代理归类。
+    control_direct: AtomicBool,
+    control_error: Mutex<Option<PluginError>>,
     force_kill_cause: Mutex<Option<(Option<u64>, String)>>,
     force_kill_notify: Notify,
     shutdown_now_flag: AtomicBool,
@@ -805,6 +807,8 @@ impl MultiplexProc {
             flow_tokens: Mutex::new(Vec::new()),
             draining: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            control_direct: AtomicBool::new(spec.initial_proxy.is_empty()),
+            control_error: Mutex::new(None),
             force_kill_cause: Mutex::new(None),
             force_kill_notify: Notify::new(),
             shutdown_now_flag: AtomicBool::new(false),
@@ -933,6 +937,23 @@ impl MultiplexProc {
         }
     }
 
+    // 控制帧可能只应用了一部分。终止进程，并将失败原因交给在途请求和当前槽的下一次调用。
+    pub(crate) async fn reject_control(&self, error: PluginError) {
+        *self.control_error.lock().expect("control_error 锁不会中毒") = Some(error);
+        self.shutdown_now().await;
+    }
+
+    pub(crate) fn clear_control_error(&self) {
+        *self.control_error.lock().expect("control_error 锁不会中毒") = None;
+    }
+
+    pub(crate) fn control_error(&self) -> Option<PluginError> {
+        self.control_error
+            .lock()
+            .expect("control_error 锁不会中毒")
+            .clone()
+    }
+
     /// 向运行中的 `multiplex` 进程推送 `op: "control"` 动态代理与限速快照（5 秒控制确认限时）。
     pub async fn push_control(
         &self,
@@ -994,8 +1015,20 @@ impl MultiplexProc {
 
         match tokio::time::timeout(CONTROL_TIMEOUT, done_rx).await {
             Ok(Ok(Ok(reply))) => match (reply.ok, reply.error) {
-                (Some(_), None) => Ok(()),
-                (None, Some(err)) => Err(err.into_plugin_error(true)),
+                (Some(_), None) => {
+                    if let Some(proxy) = proxy {
+                        self.control_direct
+                            .store(proxy.is_empty(), Ordering::Release);
+                    }
+                    Ok(())
+                }
+                (None, Some(err)) => {
+                    let direct = proxy.map_or_else(
+                        || self.control_direct.load(Ordering::Acquire),
+                        str::is_empty,
+                    );
+                    Err(err.into_plugin_error(direct))
+                }
                 _ => {
                     self.force_kill_due_to(Some(ctrl_id), "control 响应格式违例")
                         .await;
@@ -1017,15 +1050,29 @@ impl MultiplexProc {
     /// 在此常驻进程上发送一条协议请求，按 `options` 与 `cancel` 执行全双工等待与两阶段取消/超时处置。
     pub(crate) async fn call(
         &self,
-        payload: serde_json::Value,
-        options: CallOptions,
+        (mut payload, state): (
+            serde_json::Value,
+            tokio::sync::RwLockReadGuard<'_, crate::runner::RunnerControlState>,
+        ),
+        mut options: CallOptions,
         mut on_intermediate: impl FnMut(IntermediateEvent),
         cancel: &CancellationToken,
     ) -> Result<TerminalReply, PluginError> {
         let timeout_policy = options.timeout_policy;
         let suppress_stderr = options.suppress_stderr;
+        // 只在入队期间阻止配置切换，等待响应时仍允许并发控制与业务请求。
+        if let Some(error) = self.control_error() {
+            return Err(error);
+        }
+        if let Some(task_id) = options.task_id
+            && let Some(&limit) = state.task_limits.get(&task_id)
+        {
+            options.download_speed_limit = limit;
+            payload["speed_limit"] = serde_json::Value::from(limit);
+        }
         let (req_id, mut inter_rx, mut done_rx) =
             self.enqueue_request_with_stream(payload, options).await?;
+        drop(state);
 
         let mut waiting_cookies = false;
         let mut deadline = initial_deadline(timeout_policy);
@@ -1320,11 +1367,17 @@ impl MultiplexProc {
     }
 }
 
+// 并发请求或调速通知会在 select! 里打断读取。保留未完成的行，整行收齐后再校验 UTF-8。
 async fn read_bounded_line(
     stdout: &mut BufReader<ChildStdout>,
-    line: &mut String,
-) -> std::io::Result<usize> {
-    stdout.take(REPLY_LIMIT as u64).read_line(line).await
+    partial: &mut Vec<u8>,
+) -> std::io::Result<String> {
+    stdout
+        .take((REPLY_LIMIT - partial.len()) as u64)
+        .read_until(b'\n', partial)
+        .await?;
+    String::from_utf8(std::mem::take(partial))
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 enum GreetFailure {
@@ -1351,13 +1404,13 @@ async fn greet_multiplex(
     let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let mut line = String::new();
+        let mut partial = Vec::new();
         let read_res = tokio::select! {
-            res = tokio::time::timeout(remaining, read_bounded_line(stdout, &mut line)) => res,
+            res = tokio::time::timeout(remaining, read_bounded_line(stdout, &mut partial)) => res,
             () = cancel.cancelled() => return Err(GreetFailure::Cancelled),
         };
-        let read = match read_res {
-            Ok(Ok(n)) => n,
+        let line = match read_res {
+            Ok(Ok(line)) => line,
             Ok(Err(err)) => return Err(GreetFailure::Broken(format!("读取 hello 失败：{err}"))),
             Err(_) => {
                 return Err(GreetFailure::Broken(format!(
@@ -1366,7 +1419,7 @@ async fn greet_multiplex(
                 )));
             }
         };
-        if read == 0 {
+        if line.is_empty() {
             return Err(GreetFailure::Broken("进程在 hello 阶段意外退出".to_owned()));
         }
         if !line.ends_with('\n') {
@@ -1425,6 +1478,7 @@ async fn run_multiplex_lifecycle(
 ) {
     let mut idle_since: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
 
+    let mut partial = Vec::new();
     let decision = loop {
         if !proc.is_idle_now() {
             idle_since = None;
@@ -1456,25 +1510,24 @@ async fn run_multiplex_lifecycle(
         let state_notified = proc.state_notify.notified();
         let kill_notified = proc.force_kill_notify.notified();
 
-        let mut line = String::new();
         tokio::select! {
             biased;
             () = kill_notified => {
                 continue;
             }
-            read_res = read_bounded_line(&mut stdout, &mut line) => {
+            read_res = read_bounded_line(&mut stdout, &mut partial) => {
                 match read_res {
-                    Ok(0) => {
+                    Ok(line) if line.is_empty() => {
                         break StopDecision::UnexpectedExit("进程意外退出".to_owned());
                     }
-                    Ok(_) if !line.ends_with('\n') => {
+                    Ok(line) if !line.ends_with('\n') => {
                         break StopDecision::ForceKill {
                             cause_id: None,
                             reason: format!("单行响应超过 {REPLY_LIMIT} 字节"),
                         };
                     }
-                    Ok(_) => {
-                        if let Err(violation) = dispatch_multiplex_line(&proc, line) {
+                    Ok(line) => {
+                        if let Err(violation) = dispatch_multiplex_line(&proc, &line) {
                             break StopDecision::ForceKill {
                                 cause_id: None,
                                 reason: violation,
@@ -1512,7 +1565,8 @@ async fn run_multiplex_lifecycle(
         StopDecision::GracefulShutdown => {
             if let Some(stdin) = taken_stdin {
                 let shutdown_id = proc.next_id.fetch_add(1, Ordering::AcqRel);
-                let _ = shutdown_single_process(stdin, stdout, &mut child, shutdown_id).await;
+                let _ =
+                    shutdown_single_process(stdin, stdout, &mut child, shutdown_id, partial).await;
             } else {
                 force_kill_child(&mut child).await;
             }
@@ -1541,9 +1595,9 @@ async fn run_multiplex_lifecycle(
     }
 }
 
-fn dispatch_multiplex_line(proc: &MultiplexProc, raw_line: String) -> Result<(), String> {
+fn dispatch_multiplex_line(proc: &MultiplexProc, raw_line: &str) -> Result<(), String> {
     let frame: RawFrame =
-        serde_json::from_str(&raw_line).map_err(|err| format!("响应不是合法的协议 JSON：{err}"))?;
+        serde_json::from_str(raw_line).map_err(|err| format!("响应不是合法的协议 JSON：{err}"))?;
     let max_allocated = proc.next_id.load(Ordering::Acquire);
     if frame.id == 0 || frame.id >= max_allocated {
         return Err(format!("收到未分配请求编号 {} 的响应", frame.id));
@@ -1591,7 +1645,7 @@ fn dispatch_multiplex_line(proc: &MultiplexProc, raw_line: String) -> Result<(),
     };
 
     let _ = entry.done_tx.send(Ok(TerminalReply {
-        raw_line,
+        raw_len: raw_line.len(),
         ok: frame.ok,
         error: frame.error,
     }));
@@ -1627,7 +1681,9 @@ fn fail_all_remaining(
 
     for (req_id, entry) in drained {
         let decorated = proc.decorate_reason(reason, entry.suppress_stderr);
-        let err = if collateral_for_peers && Some(req_id) != cause_id {
+        let err = if let Some(error) = proc.control_error() {
+            error
+        } else if collateral_for_peers && Some(req_id) != cause_id {
             PluginError::CollateralReset(decorated)
         } else {
             PluginError::Crashed(decorated)
