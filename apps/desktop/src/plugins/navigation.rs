@@ -90,13 +90,15 @@ impl AvatarRequests {
         view: &UiView,
         flow_id: &str,
         service: &solen_app::Service,
+        show_title: bool,
     ) -> Option<Duration> {
-        // 窄窗口隐藏会话栏、或选中项滚出屏幕时，标题仍显示当前头像。
-        if let Some(UiBlock::Navigation {
-            value: Some(id),
-            items,
-            ..
-        }) = view.blocks.get(1)
+        // 标题可见时，即便选中项已经滚出列表，仍需更新标题头像。
+        if show_title
+            && let Some(UiBlock::Navigation {
+                value: Some(id),
+                items,
+                ..
+            }) = view.blocks.get(1)
             && items
                 .iter()
                 .any(|item| item.id == *id && item.avatar_pending == Some(true))
@@ -264,7 +266,11 @@ fn matches_query(item: &solen_app::plugin::UiListItem, query: &str) -> bool {
 }
 
 impl ActiveDetailFlow {
-    pub(super) fn begin_avatars(&mut self, cx: &mut Context<PluginsView>) {
+    pub(super) fn compact_list(&self, single: bool) -> bool {
+        single && self.has_secondary_navigation() && !self.navigation.show_content
+    }
+
+    pub(super) fn begin_avatars(&mut self, single: bool, cx: &mut Context<PluginsView>) {
         let avatars = &mut self.navigation.avatars;
         avatars.visible.clear();
         if avatars.wake.is_some()
@@ -291,6 +297,7 @@ impl ActiveDetailFlow {
                     view,
                     &active.snapshot.flow_id,
                     this.tasks.read(cx).service(),
+                    !active.compact_list(single),
                 )
             });
             let retry = matches!(delay, Ok(Some(_)));

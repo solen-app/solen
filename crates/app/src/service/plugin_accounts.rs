@@ -1622,6 +1622,10 @@ impl Shared {
                         session.load_avatars(key, ids, &flow.cancel).await.map(Some)
                     }
                 };
+                // 取消方等待会话锁后统一读取清理结果，包括请求在途时的取消超时。
+                if flow.cancel.is_cancelled() {
+                    return;
+                }
                 match update {
                     Ok(None) => {
                         wait = (wait * 2).min(Duration::from_secs(5));

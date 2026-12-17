@@ -1812,7 +1812,7 @@ impl Render for PluginsView {
             self.active_flow
                 .as_mut()
                 .expect("导航视图已打开")
-                .begin_avatars(cx);
+                .begin_avatars(single, cx);
             self.render_detail(single, cx)
         } else if single {
             if self.single_viewing && self.selected.is_some() {

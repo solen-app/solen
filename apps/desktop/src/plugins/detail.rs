@@ -1622,8 +1622,7 @@ impl PluginsView {
     ) -> Div {
         let now = std::time::Instant::now();
         let snap = &active.snapshot;
-        let compact_list =
-            single && active.has_secondary_navigation() && !active.navigation.show_content;
+        let compact_list = active.compact_list(single);
         let title_text = match &snap.phase {
             PluginFlowPhase::Showing { view, .. } if !compact_list => {
                 crate::i18n::plugin(&view.title, &view.title_i18n).to_owned()
