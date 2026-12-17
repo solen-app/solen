@@ -14,11 +14,9 @@ use crate::{i18n, theme};
 
 impl FlowViewInputs {
     fn cached_avatar(&self, item: &UiListItem) -> Option<&super::Avatar> {
-        item.avatar_jpeg.as_ref().map(|data| {
-            self.avatars
-                .get(data)
-                .expect("视图中的头像已在同步输入状态时解码")
-        })
+        item.avatar_jpeg
+            .as_ref()
+            .map(|data| self.avatars.get(data).expect("绘制头像前已解码"))
     }
 
     pub fn avatar_error(&self, item: &UiListItem) -> Option<Div> {

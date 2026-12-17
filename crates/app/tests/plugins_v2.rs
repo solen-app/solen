@@ -3695,6 +3695,9 @@ def browse(ctx, req):
     event = req["event"]
     if event == "cancel":
         return {"cancelled": True}
+    if event == "extend":
+        assert req["key"] == "photo" and req["offset"] == 1 and req["rev"] == 1
+        return {"items": [{"id": "y", "title": "Autumn"}], "more": False}
     if event == "poll":
         data = Path(ctx.data_dir)
         if req["rev"] == 1 and not (data / "ready").exists():
@@ -3709,7 +3712,9 @@ def browse(ctx, req):
     selected = "all" if rev == 1 else req["values"]["folder"]
     nav = {"type": "navigation", "key": "folder", "action": "pick", "label": "Folders",
            "items": items[:1] if rev == 1 else items, "value": selected, "pending": rev < 3}
-    return {"view": {"title": selected, "rev": rev, "blocks": [nav], "actions": []}}
+    photos = {"type": "navigation", "key": "photo", "action": "view", "label": "Photos",
+              "items": [{"id": "x", "title": "Spring"}], "more": True}
+    return {"view": {"title": selected, "rev": rev, "blocks": [nav, photos] if rev == 1 else [nav], "actions": []}}
 
 plugin.run()
 "#,
@@ -3736,7 +3741,7 @@ plugin.run()
         tokio::time::timeout(Duration::from_secs(12), async {
             rx.wait_for(|s| {
                 matches!(&s.phase, PluginFlowPhase::Showing {view, ..}
-                if view.rev == 1 && !view.navigation_pending())
+                if view.rev == 1 && !view.navigation_pending() && !view.navigation_more())
             })
             .await
             .unwrap();

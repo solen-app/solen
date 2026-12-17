@@ -1490,7 +1490,8 @@ impl Shared {
         }
         match step {
             BrowseStep::View(view) => {
-                let pending = view.navigation_pending().then_some(view.rev);
+                let pending =
+                    (view.navigation_pending() || view.navigation_more()).then_some(view.rev);
                 flow.state_tx.send_modify(|snap| {
                     if flow.cancel.is_cancelled() {
                         return;
@@ -1553,7 +1554,7 @@ impl Shared {
         }
     }
 
-    // 只在当前页等待首栏。同步可能一直没有新增条目，逐步降低查询频率。
+    // 首栏等待同步时逐渐降低查询频率。其他栏连续追加，用户操作在两次请求之间优先执行。
     fn watch_navigation(
         self: &Arc<Self>,
         flow: Arc<ActiveBrowseFlow>,
@@ -1562,11 +1563,28 @@ impl Shared {
     ) {
         let weak = Arc::downgrade(self);
         self.runtime.spawn(async move {
-            let mut delay = Duration::from_millis(500);
+            let mut interval = Duration::from_millis(500);
+            let mut poll_at = Instant::now() + interval;
             loop {
+                let (pending, more) = match &flow.state_tx.borrow().phase {
+                    PluginFlowPhase::Showing {
+                        view,
+                        busy_action: None,
+                        ..
+                    } if view.rev == rev => (view.navigation_pending(), view.navigation_more()),
+                    _ => return,
+                };
+                if !pending && !more {
+                    return;
+                }
+                let wait = if more {
+                    Duration::from_millis(16)
+                } else {
+                    poll_at.saturating_duration_since(Instant::now())
+                };
                 tokio::select! {
                     () = flow.cancel.cancelled() => return,
-                    () = tokio::time::sleep(delay) => {}
+                    () = tokio::time::sleep(wait) => {}
                 }
                 let mut guard = flow.session.lock().await;
                 let Some(session) = guard.as_mut() else {
@@ -1576,13 +1594,21 @@ impl Shared {
                     || flow.state_tx.is_closed()
                     || !matches!(&flow.state_tx.borrow().phase, PluginFlowPhase::Showing {
                         view, busy_action: None, ..
-                    } if view.rev == rev && view.navigation_pending())
+                    } if view.rev == rev)
                 {
                     return;
                 }
                 let Some(shared) = weak.upgrade() else { return };
-                match session.poll_navigation(&flow.cancel).await {
-                    Ok(None) => delay = (delay * 2).min(Duration::from_secs(5)),
+                let update = if !more || (pending && Instant::now() >= poll_at) {
+                    session.poll_navigation(&flow.cancel).await
+                } else {
+                    session.extend_navigation(&flow.cancel).await.map(Some)
+                };
+                match update {
+                    Ok(None) => {
+                        interval = (interval * 2).min(Duration::from_secs(5));
+                        poll_at = Instant::now() + interval;
+                    }
                     Ok(Some(updated)) => {
                         // 保留同步期间用户刚提交的动作和输入校验错误。
                         if flow.state_tx.send_if_modified(|snap| {
@@ -1597,7 +1623,6 @@ impl Shared {
                         }) {
                             shared.plugin_flows.bump();
                         }
-                        return;
                     }
                     Err(err) => {
                         *guard = None;

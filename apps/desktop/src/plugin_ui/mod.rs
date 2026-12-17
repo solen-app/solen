@@ -6,7 +6,7 @@
 mod choices;
 pub mod qr;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -15,7 +15,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Div, Entity, FontWeight, IntoElement,
     ParentElement as _, SharedString, Styled as _, Subscription, Window, div, px,
 };
-use solen_app::plugin::{NoteTone, Translations, UiAction, UiBlock, UiField, UiView};
+use solen_app::plugin::{NoteTone, Translations, UiAction, UiBlock, UiField, UiListItem, UiView};
 use solen_app::{PluginFlowPhase, PluginFlowSnapshot, PluginSource};
 
 use self::qr::QrMatrix;
@@ -43,6 +43,7 @@ pub struct FlowViewInputs {
     values: BTreeMap<String, serde_json::Value>,
     qr_cache: Option<(String, Result<QrMatrix, &'static str>)>,
     avatars: HashMap<String, Avatar>,
+    visible_avatars: VecDeque<String>,
 }
 
 /// 回车只能提交当前输入框参与的主操作。次要操作需要用户明确点击。
@@ -95,6 +96,12 @@ impl FlowViewInputs {
             | UiBlock::Navigation { items, .. } = block
             {
                 for item in items {
+                    // 导航的选中项也用于内容区标题，其余头像仅在行进入视口时解码。
+                    if let UiBlock::Navigation { value, .. } = block
+                        && value.as_ref() != Some(&item.id)
+                    {
+                        continue;
+                    }
                     if let Some(data) = &item.avatar_jpeg {
                         avatars.entry(data.clone()).or_insert_with(|| {
                             if let Some(image) = previous
@@ -104,13 +111,7 @@ impl FlowViewInputs {
                             {
                                 return image;
                             }
-                            let mut pixels = item.avatar_rgba()?.expect("存在头像数据");
-                            for pixel in pixels.pixels_mut() {
-                                pixel.0.swap(0, 2);
-                            }
-                            Ok(std::sync::Arc::new(gpui_kit::RenderImage::new([
-                                image::Frame::new(pixels),
-                            ])))
+                            Self::decode_avatar(item)
                         });
                     }
                 }
@@ -250,7 +251,37 @@ impl FlowViewInputs {
             values,
             qr_cache,
             avatars,
+            visible_avatars: VecDeque::new(),
         });
+    }
+
+    fn decode_avatar(item: &UiListItem) -> Avatar {
+        let mut pixels = item.avatar_rgba()?.expect("存在头像数据");
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Ok(std::sync::Arc::new(gpui_kit::RenderImage::new([
+            image::Frame::new(pixels),
+        ])))
+    }
+
+    /// 固定容量只约束可滚动的导航，选中项和普通列表的头像随视图释放。
+    pub(crate) fn prepare_visible_avatar(&mut self, item: &UiListItem, window: &mut Window) {
+        let Some(data) = &item.avatar_jpeg else {
+            return;
+        };
+        if self.avatars.contains_key(data) {
+            return;
+        }
+        // 每张最大 256 × 256 RGBA，共用的 128 张缓存最多占用 32 MiB 像素数据。
+        if self.visible_avatars.len() == 128 {
+            let first = self.visible_avatars.pop_front().expect("头像缓存已满");
+            if let Ok(image) = self.avatars.remove(&first).expect("队列与缓存同步增删") {
+                window.drop_image(image).expect("释放已离开视口的头像");
+            }
+        }
+        self.avatars.insert(data.clone(), Self::decode_avatar(item));
+        self.visible_avatars.push_back(data.clone());
     }
 
     /// 修改非文本型的选择值（`bool` / `enum` / `list`）。
@@ -317,6 +348,7 @@ impl FlowViewInputs {
                 .drop_image(image)
                 .expect("从当前窗口的图集中移除已释放的头像");
         }
+        self.visible_avatars.clear();
         self.values.clear();
         self.qr_cache = None;
         self.input_subs.clear();
