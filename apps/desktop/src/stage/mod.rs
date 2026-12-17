@@ -36,7 +36,7 @@ use solen_app::{Kind, Offer, Seeding, Stage, Status};
 use solen_scene::Mode;
 
 pub use self::acts::{Act, Rank};
-use self::acts::{DISCARD, disk_access_acts, expired_acts, planned};
+use self::acts::{DISCARD, disk_access_acts, planned, source_acts};
 pub use self::choose::{Choosing, FileItem, Group, GroupBody, Item, Options};
 pub use self::disc::{Big, Readout, corner_disc, disc, readout};
 pub use self::done::recording_review;
@@ -46,6 +46,14 @@ pub use self::picks::{FolderSource, Pick, Picks, has_excludable_junk, has_video_
 pub use self::record::record;
 use crate::tasks::Row;
 use crate::widgets::{Stat, Step};
+
+/// 地址过期或文件内容不符时允许在原任务核对新地址。两者的失败原因保持独立。
+pub fn can_replace_source(row: &Row) -> bool {
+    solen_app::is_expired_download(&row.task)
+        || (row.task.work_dir.is_some()
+            && matches!(row.task.spec.kind, Kind::File(_))
+            && matches!(&row.task.status, Status::Failed(f) if f.kind == solen_app::FailureKind::SourceChanged))
+}
 
 /// 一个状态的舞台要填的东西。
 pub struct Scene {
@@ -74,8 +82,8 @@ pub struct Scene {
     pub duplicate: Option<solen_app::DuplicateOffer>,
     /// 完成页是否显示单文件哈希与核对区域
     pub show_checksum: bool,
-    /// 是否处于下载地址过期恢复态（稿 R2：渲染换源输入框与未确认差异警告框）
-    pub expired_recovery: bool,
+    /// 显示换源输入框与核对结果。
+    pub source_recovery: bool,
     /// 操作一行，从左到右；主操作在最右
     pub acts: Vec<Act>,
 }
@@ -143,7 +151,7 @@ impl Scene {
             choosing: None,
             duplicate: None,
             show_checksum: false,
-            expired_recovery: false,
+            source_recovery: false,
             acts: Vec::new(),
         }
     }
@@ -230,8 +238,8 @@ pub fn scene(row: &Row, around: &Around<'_>, picks: Option<&Picks>) -> Scene {
                 &row.task.status,
                 Status::Failed(failure) if failure.kind == solen_app::FailureKind::WebCookiesDenied
             );
-        scene.acts = if scene.expired_recovery {
-            expired_acts(row, around.replaceable_plugin.as_deref())
+        scene.acts = if scene.source_recovery {
+            source_acts(row, around.replaceable_plugin.as_deref())
         } else if macos_cookies_denied {
             disk_access_acts(&around.disk_access, around.cookies_denied_plugin.clone())
         } else {

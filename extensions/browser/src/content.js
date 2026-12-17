@@ -15,8 +15,6 @@
   const VIDEO_MIN_HEIGHT = 120;
   const OVERLAY_HOST_TAG = "solen-video-overlay-root";
 
-  let lastAltNotifyAt = 0;
-
   function msg(key, substitutions, fallback) {
     try {
       const text = api.i18n?.getMessage?.(key, substitutions);
@@ -48,40 +46,20 @@
 
   // ---------- 1. Option / Alt 临时放行 ----------
 
-  function notifyAltBypass() {
-    const now = Date.now();
-    if (now - lastAltNotifyAt < 250) {
-      return;
-    }
-    lastAltNotifyAt = now;
-    try {
-      api.runtime.sendMessage({ type: "alt_bypass" });
-    } catch {
-      // 扩展重载期间忽略
-    }
+  // 点击前通知后台，避免同一标签页紧接着的普通下载也被放行。
+  function notifyAltBypass(event) {
+    if (!event.isTrusted) return;
+    const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
+    const href = link?.href?.split("#")[0] || "";
+    // 按钮与页内锚点可能由点击事件生成下载地址，下一次普通点击会清除这次放行。
+    const target = /^https?:\/\//i.test(href) && href !== location.href.split("#")[0] ? href : "";
+    void sendBg({ type: "alt_bypass", enabled: event.altKey, url: target }).catch((err) => {
+      window.reportError(err);
+    });
   }
 
-  window.addEventListener(
-    "mousedown",
-    (event) => {
-      if (event.altKey) notifyAltBypass();
-    },
-    true,
-  );
-  window.addEventListener(
-    "click",
-    (event) => {
-      if (event.altKey) notifyAltBypass();
-    },
-    true,
-  );
-  window.addEventListener(
-    "keydown",
-    (event) => {
-      if (event.key === "Alt" || event.altKey) notifyAltBypass();
-    },
-    true,
-  );
+  window.addEventListener("mousedown", notifyAltBypass, true);
+  window.addEventListener("click", notifyAltBypass, true);
 
   // ---------- 2. EME DRM 与 DOM 媒体扫描 ----------
 

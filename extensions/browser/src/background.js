@@ -14,10 +14,10 @@ import {
   ALT_BYPASS_WINDOW_MS,
   CONTEXT_MENU_DOWNLOAD_ALL_ID,
   CONTEXT_MENU_DOWNLOAD_ID,
-  DEFAULT_RULES,
   EXTENSION_VERSION,
   MAX_BATCH_ITEMS,
   MAX_MEDIA_PER_TAB,
+  METHOD_CACHE_TTL_MS,
   STORAGE_KEY_OVERLAY_DISABLED_HOSTS,
 } from "./shared/constants.js";
 import {
@@ -47,19 +47,12 @@ import {
   isPrivateCookieStore,
   DownloadRequests,
   shouldAutoTakeover,
+  validRules,
 } from "./shared/rules.js";
 
 const bridge = new NativeBridgeClient();
 
-/** 运行态宿主连接状态（仅内存，不持久化任何私密信息） */
-const hostState = {
-  reachable: false,
-  appRunning: false,
-  hostVersion: null,
-  rules: { ...DEFAULT_RULES },
-  lastCheckedAt: 0,
-  lastError: null,
-};
+let appRunning = false;
 
 /** 普通窗口持久化的禁用视频悬浮按钮站点列表 */
 let persistedDisabledOverlayHosts = [];
@@ -73,7 +66,7 @@ const tabLastFeedback = new Map();
 
 const requests = new DownloadRequests();
 
-/** @type {Map<number, number>} 按 tabId 记录 Option/Alt 按下放行截止时间戳 */
+/** @type {Map<number, Map<string, number>>} Option/Alt 点击的目标和有效期 */
 const altBypassByTab = new Map();
 
 /** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
@@ -85,11 +78,25 @@ const overlayPushTimers = new Map();
 /** @type {Set<number>} 已完成最终判定的浏览器下载 ID，避免重复接管 */
 const handledDownloads = new Set();
 
-/** @type {Set<number>} 正在异步评估/交接中的浏览器下载 ID，防重入 */
-const inFlightDownloads = new Set();
+// Firefox 的下载创建、文件名确定与响应头通知没有固定顺序。仅保留仍在下载、尚未交接的条目。
+const pendingDownloads = new Map();
 
-/** @type {Map<number, string>} Firefox 异步评估窗口期收到的新文件名，评估结束后补评一次 */
-const pendingFilenames = new Map();
+function matchDownload(item, requestId) {
+  const request = requests.candidate(item);
+  if (request === null || request?.altBypass || (requestId !== undefined && request?.requestId !== requestId)) {
+    pendingDownloads.delete(item.id);
+    return;
+  }
+  if (request?.responded && item.filename) {
+    pendingDownloads.delete(item.id);
+    void evaluateAndTakeoverDownload(item);
+    return;
+  }
+  if (!pendingDownloads.has(item.id)) {
+    setTimeout(() => pendingDownloads.delete(item.id), METHOD_CACHE_TTL_MS);
+  }
+  pendingDownloads.set(item.id, { item, requestId: request?.requestId });
+}
 
 function i18nMsg(key, fallback) {
   try {
@@ -263,26 +270,16 @@ function consumeTabFeedback(tabId) {
 async function syncHostAndRules() {
   try {
     const reply = await bridge.request("hello", {}, 3000);
-    hostState.reachable = true;
-    hostState.appRunning = Boolean(reply.appRunning);
-    hostState.hostVersion = typeof reply.hostVersion === "string" ? reply.hostVersion : null;
-    hostState.lastError = null;
-    if (reply.rules && typeof reply.rules === "object") {
-      hostState.rules = {
-        autoTakeover: Boolean(reply.rules.autoTakeover),
-        minSizeBytes: Number(reply.rules.minSizeBytes ?? DEFAULT_RULES.minSizeBytes),
-        extensions: Array.isArray(reply.rules.extensions) ? reply.rules.extensions : DEFAULT_RULES.extensions,
-        excludedSites: Array.isArray(reply.rules.excludedSites) ? reply.rules.excludedSites : [],
-      };
+    if (reply.ok !== true || (reply.appRunning !== false &&
+        (reply.appRunning !== true || reply.connected !== true || !validRules(reply.rules)))) {
+      throw new Error(reply.message || i18nMsg("errRequestFailed", "Invalid host reply"));
     }
+    appRunning = reply.appRunning;
+    return { reachable: true, appRunning, hostVersion: reply.hostVersion, rules: reply.rules };
   } catch (err) {
-    hostState.reachable = false;
-    hostState.appRunning = false;
-    hostState.lastError = err instanceof Error ? err.message : String(err);
-  } finally {
-    hostState.lastCheckedAt = Date.now();
+    appRunning = false;
+    return { reachable: false, appRunning, lastError: err instanceof Error ? err.message : String(err) };
   }
-  return { ...hostState };
 }
 
 function setupContextMenu() {
@@ -453,18 +450,10 @@ async function collectHeaders(
     (!incognito || isPrivateCookieStore(cookieStoreId)) &&
     (!strictSameSiteCookies || isSameSiteForCookies(pageUrl, downloadUrl));
   if (allowCookies) {
-    try {
-      const query = { url: downloadUrl };
-      if (cookieStoreId) {
-        query.storeId = cookieStoreId;
-      }
-      const cookies = await promisify(api.cookies.getAll.bind(api.cookies), query);
-      if (Array.isArray(cookies) && cookies.length > 0) {
-        cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-      }
-    } catch {
-      // 无权读取 Cookie 时照常提交，不阻断交接
-    }
+    const query = { url: downloadUrl };
+    if (cookieStoreId) query.storeId = cookieStoreId;
+    const cookies = await promisify(api.cookies.getAll.bind(api.cookies), query);
+    cookieHeader = cookies.map((c) => c.name + "=" + c.value).join("; ");
   }
   return buildTargetHeaders({
     targetUrl: downloadUrl,
@@ -507,23 +496,21 @@ async function resolveTabContext(tabId, fallbackIncognito = false) {
  * 将单条下载提交给 Solen 桌面端（自动接管 / 右键 / 弹窗 / 悬浮条共用）。
  * 返回主程序原始应答；调用方仅在 `reply.ok && reply.accepted` 时才可取消浏览器下载。
  */
-async function submitSingleDownload({
-  mode,
-  url,
-  pageUrl,
-  filename,
-  incognito,
-  cookieStoreId,
-  method = "GET",
-  strictSameSiteCookies = false,
-}) {
+async function submitSingleDownload({ cookieStoreId, strictSameSiteCookies = false, ...download }) {
+  const { url, pageUrl, incognito } = download;
   const headers = await collectHeaders(url, pageUrl, cookieStoreId, Boolean(incognito), {
     strictSameSiteCookies,
   });
+  return sendSingleDownload(download, headers);
+}
+
+async function sendSingleDownload({ mode, url, pageUrl, filename, incognito, method = "GET" }, headers) {
   const reply = await bridge.request(
     "download",
     {
       mode,
+      // 为主程序建单和返回确认预留两秒，避免它在浏览器已放行后才收到排队的请求。
+      expiresAtMs: mode === "auto" ? Date.now() + 4000 : undefined,
       url,
       pageUrl: pageUrl || null,
       filename: filename || null,
@@ -534,8 +521,7 @@ async function submitSingleDownload({
     6000,
   );
   if (typeof reply.appRunning === "boolean") {
-    hostState.appRunning = reply.appRunning;
-    hostState.reachable = true;
+    appRunning = reply.appRunning;
   }
   return reply;
 }
@@ -556,7 +542,7 @@ async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
     return {
       ok: false,
       accepted: false,
-      appRunning: hostState.appRunning,
+      appRunning,
       code: "frame-too-large",
       message: i18nMsg(
         "errBatchTooLarge",
@@ -566,8 +552,7 @@ async function submitBatchDownload({ pageUrl, pageTitle, incognito, items }) {
   }
   const reply = await bridge.request("download_batch", payload, 10_000);
   if (typeof reply.appRunning === "boolean") {
-    hostState.appRunning = reply.appRunning;
-    hostState.reachable = true;
+    appRunning = reply.appRunning;
   }
   return reply;
 }
@@ -692,47 +677,41 @@ function markDownloadHandled(id) {
   setTimeout(() => handledDownloads.delete(id), 60_000);
 }
 
-async function evaluateAndTakeoverDownload(item, options = {}) {
-  if (!item || typeof item.id !== "number") {
+async function evaluateAndTakeoverDownload(item) {
+  const request = requests.match(item);
+  if (!request || request.altBypass || item.state !== "in_progress" || item.paused || handledDownloads.has(item.id)) {
     return;
   }
-  if (handledDownloads.has(item.id) || inFlightDownloads.has(item.id)) {
-    return;
-  }
-  const now = Date.now();
-  const request = requests.match(item, now);
-  if (!request || item.state !== "in_progress" || item.paused) {
-    markDownloadHandled(item.id);
-    return;
-  }
-
-  const { tabId, url: downloadUrl, altBypass } = request;
-  inFlightDownloads.add(item.id);
+  markDownloadHandled(item.id);
+  const { tabId, url: downloadUrl, hosts } = request;
   try {
-    if (!hostState.appRunning || now - hostState.lastCheckedAt > 5000) {
-      await syncHostAndRules();
+    const [host, ctx] = await Promise.all([
+      syncHostAndRules(),
+      resolveTabContext(tabId, Boolean(item.incognito)),
+    ]);
+    // 站点规则需要知道来源，但不能用当前标签页重建被浏览器隐藏的 Referer。
+    const referrer = item.referrer || "";
+    if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl)) {
+      return;
     }
-    const ctx = await resolveTabContext(tabId, Boolean(item.incognito));
-    const pageUrl = item.referrer || ctx.pageUrl;
-    const resolvedFilename =
-      options.filename || pendingFilenames.get(item.id) || item.filename || "";
+    const resolvedFilename = item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
-      referrer: pageUrl,
+      referrer: referrer || ctx.pageUrl,
       filename: resolvedFilename,
-      fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes,
+      fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
-      altBypass,
-      appRunning: hostState.appRunning,
-      rules: hostState.rules,
+      hosts,
+      appRunning: host.appRunning,
+      rules: host.rules,
     });
 
-    if (!verdict.takeover && options.deferIfFilenameMissing && verdict.reason === "extension-filtered" && !resolvedFilename) {
-      return;
-    }
-    markDownloadHandled(item.id);
     if (!verdict.takeover) return;
+
+    // 下载通知可能先于同址 POST。握手、读取 Cookie 和暂停期间到达的新请求会使原匹配失效。
+    const headers = await collectHeaders(downloadUrl, referrer, ctx.cookieStoreId, ctx.incognito);
+    if (requests.candidate(item) !== request) return;
 
     // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
     const pause = !api.downloads.onDeterminingFilename;
@@ -741,15 +720,15 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     }
     let accepted = false;
     try {
-      const reply = await submitSingleDownload({
+      if (pause && requests.candidate(item) !== request) return;
+      const reply = await sendSingleDownload({
         mode: "auto",
         url: downloadUrl,
-        pageUrl,
+        pageUrl: referrer,
         filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
         incognito: ctx.incognito,
-        cookieStoreId: ctx.cookieStoreId,
         method: "GET",
-      });
+      }, headers);
       accepted = reply?.ok === true && reply.accepted === true;
       if (!accepted) {
         recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
@@ -765,13 +744,6 @@ async function evaluateAndTakeoverDownload(item, options = {}) {
     }
   } catch (err) {
     recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
-  } finally {
-    inFlightDownloads.delete(item.id);
-    const filename = pendingFilenames.get(item.id);
-    pendingFilenames.delete(item.id);
-    if (filename && !handledDownloads.has(item.id)) {
-      await evaluateAndTakeoverDownload(item, { filename });
-    }
   }
 }
 
@@ -844,32 +816,19 @@ if (api.downloads?.onDeterminingFilename) {
 } else {
   if (api.downloads?.onCreated) {
     api.downloads.onCreated.addListener((item) => {
-      void evaluateAndTakeoverDownload(item, { deferIfFilenameMissing: true });
+      if (item.state !== "in_progress" || item.paused) return;
+      matchDownload(item);
     });
   }
   if (api.downloads?.onChanged) {
     api.downloads.onChanged.addListener((delta) => {
-      if (!delta || typeof delta.id !== "number" || !delta.filename?.current) {
-        return;
+      const pending = pendingDownloads.get(delta.id);
+      if (!pending) return;
+      if (delta.paused?.current || (delta.state && delta.state.current !== "in_progress")) {
+        pendingDownloads.delete(delta.id);
+      } else if (delta.filename?.current) {
+        matchDownload({ ...pending.item, filename: delta.filename.current }, pending.requestId);
       }
-      if (handledDownloads.has(delta.id)) {
-        return;
-      }
-      if (inFlightDownloads.has(delta.id)) {
-        pendingFilenames.set(delta.id, delta.filename.current);
-        setTimeout(() => pendingFilenames.delete(delta.id), 60_000);
-        return;
-      }
-      void (async () => {
-        try {
-          const found = await promisify(api.downloads.search.bind(api.downloads), { id: delta.id });
-          if (Array.isArray(found) && found.length > 0) {
-            await evaluateAndTakeoverDownload(found[0], { filename: delta.filename.current });
-          }
-        } catch {
-          // 忽略已移除的下载条目
-        }
-      })();
     });
   }
 }
@@ -914,16 +873,20 @@ if (api.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
       const now = Date.now();
-      requests.observe(details, now, now < (altBypassByTab.get(details.tabId) ?? 0));
+      const targets = altBypassByTab.get(details.tabId);
+      const key = targets?.has(details.url) ? details.url : "";
+      const bypass = now < (targets?.get(key) ?? 0);
+      if (requests.observe(details, now, bypass) && bypass) targets.delete(key);
+      // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
+      for (const { item, requestId } of pendingDownloads.values()) {
+        if (requestId === undefined && item.url === details.url) matchDownload(item);
+      }
     },
     { urls: ["http://*/*", "https://*/*"] },
   );
 
   api.webRequest.onHeadersReceived.addListener(
     (details) => {
-      requests.observe(details);
-      if (details.tabId < 0) return;
-      if (details.statusCode < 200 || details.statusCode >= 400) return;
       const headers = Array.isArray(details.responseHeaders) ? details.responseHeaders : [];
       let contentType = "";
       let sizeBytes = null;
@@ -935,6 +898,11 @@ if (api.webRequest) {
           if (Number.isFinite(parsed) && parsed > 0) sizeBytes = parsed;
         }
       }
+      requests.observe({ ...details, sizeBytes });
+      for (const { item, requestId } of pendingDownloads.values()) {
+        if (requestId === details.requestId) matchDownload(item, requestId);
+      }
+      if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
       const classified = classifyMediaResource(details.url, contentType);
       if (!classified) return;
       void (async () => {
@@ -987,7 +955,21 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 来自内容脚本：Option / Alt 临时放行按键
   if (msg.type === "alt_bypass") {
     if (sender.tab && typeof sender.tab.id === "number") {
-      altBypassByTab.set(sender.tab.id, Date.now() + ALT_BYPASS_WINDOW_MS);
+      const tabId = sender.tab.id;
+      const targets = altBypassByTab.get(tabId) ?? new Map();
+      if (!msg.enabled) {
+        targets.delete("");
+        targets.delete(msg.url);
+        sendResponse({ ok: true });
+        return false;
+      }
+      const until = Date.now() + ALT_BYPASS_WINDOW_MS;
+      targets.set(msg.url, until);
+      altBypassByTab.set(tabId, targets);
+      setTimeout(() => {
+        if (targets.get(msg.url) === until) targets.delete(msg.url);
+        if (!targets.size && altBypassByTab.get(tabId) === targets) altBypassByTab.delete(tabId);
+      }, ALT_BYPASS_WINDOW_MS);
     }
     sendResponse({ ok: true });
     return false;
@@ -1058,7 +1040,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         enabled,
         host,
         incognito,
-        appRunning: hostState.appRunning,
+        appRunning,
         drmDetected: Boolean(bucket?.drmDetected),
         drmSystem: bucket?.drmSystem || null,
         media: bucket ? Array.from(bucket.items.values()) : [],

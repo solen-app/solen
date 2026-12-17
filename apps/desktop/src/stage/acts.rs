@@ -46,20 +46,20 @@ pub enum Act {
     },
     /// 重名询问：用输入框里的新文件名保存
     DuplicateRename,
-    /// 过期恢复：从来源页重新取址
+    /// 换源：从来源页重新取址
     ReplaceFromSourcePage {
         primary: bool,
     },
-    /// 过期恢复：交给认领插件重新解析
+    /// 换源：交给认领插件重新解析
     ReplaceViaPlugin {
         name: String,
         primary: bool,
     },
-    /// 过期恢复：核对换源输入框中的新链接或 cURL 命令
+    /// 换源：核对换源输入框中的新链接或 cURL 命令
     ReplaceSubmitInput,
-    /// 过期恢复核对未通过：另存为新文件重新下载（警告样式，保留原任务已下部分）
+    /// 核对未通过：另存为新文件重新下载（警告样式，保留原任务已下部分）
     ReplaceRedownload,
-    /// 过期恢复核对未通过：清除未确认记录，换一个地址重试
+    /// 核对未通过：清除未确认记录，换一个地址重试
     ReplaceTryAnother,
     /// macOS 完全磁盘访问权限失败页（稿 D3）：打开系统设置并显示原生悬浮窗
     OpenDiskAccessSettings {
@@ -196,13 +196,13 @@ pub(super) fn disk_access_acts(
     acts
 }
 
-/// 过期恢复态（稿 R2）的操作排布：
+/// 换源操作排布：
 /// - 存在未确认差异时：`[放弃任务, 换一个地址, 重新下载 · 另存]`；
 /// - 待换源时保留直接「重试」（及有来源页时的系统浏览器「打开来源页」）在操作栏左侧次要/更多槽位，
 ///   右侧按实际具备的来源依次展示：① 有 `source_page` 时「从来源页重新取址」为主操作；
 ///   ② 有认领插件时展示「交给〈插件名〉重新解析」（与 ① 并列时为次操作，单独存在时为主操作）；
 ///   ③ 两者皆无时以提交换源输入框的「核对并继续」为主操作。
-pub(super) fn expired_acts(row: &Row, replaceable_plugin: Option<&str>) -> Vec<Act> {
+pub(super) fn source_acts(row: &Row, replaceable_plugin: Option<&str>) -> Vec<Act> {
     let mut acts = vec![DISCARD];
     if row.unconfirmed_source.is_some() {
         acts.push(Act::ReplaceTryAnother);
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_acts_preserve_retry_and_open_source_page_alongside_replace_entries() {
+    fn source_acts_preserve_retry_and_open_source_page_alongside_replace_entries() {
         let mut expired = row(
             Status::Failed(Failure {
                 kind: FailureKind::Status(403),
@@ -307,7 +307,7 @@ mod tests {
         );
         // 无来源页、无插件：保留低调「重试」与主操作「核对并继续」
         assert_eq!(
-            expired_acts(&expired, None),
+            source_acts(&expired, None),
             [
                 DISCARD,
                 Act::Do(Action::Resume, Rank::Minor),
@@ -318,7 +318,7 @@ mod tests {
         expired.task.spec.source_page =
             Some(hs_m3u8_core::Url::parse("https://portal.example/dl").unwrap());
         assert_eq!(
-            expired_acts(&expired, Some("示例插件")),
+            source_acts(&expired, Some("示例插件")),
             [
                 DISCARD,
                 Act::More(vec![Action::Resume, Action::OpenSourcePage]),

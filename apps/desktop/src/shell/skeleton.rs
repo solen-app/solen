@@ -182,7 +182,7 @@ impl Shell {
             choosing,
             duplicate,
             show_checksum,
-            expired_recovery,
+            source_recovery,
             mut acts,
         } = scene;
         let output = self.outputs.get(&row.task.id);
@@ -339,8 +339,8 @@ impl Shell {
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
-        if expired_recovery {
-            content.push(self.expired_recovery_section(row, cx).into_any_element());
+        if source_recovery {
+            content.push(self.source_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
             let columns = if layout.single { 2 } else { stats.len() };
@@ -457,7 +457,7 @@ impl Shell {
             Mode::Seeding { .. } => theme::deep(),
             _ => theme::accent(),
         };
-        let compact_unconfirmed = expired_recovery && row.unconfirmed_source.is_some();
+        let compact_unconfirmed = source_recovery && row.unconfirmed_source.is_some();
         let below_disc_gap = if compact_unconfirmed { 16. } else { BELOW_DISC };
         let below_top = match at {
             DiscAt::Aside => layout.height - BOTTOM - ASIDE_BELOW,
@@ -1028,8 +1028,8 @@ impl Shell {
             })
     }
 
-    /// 过期恢复态（稿 R2）的未确认差异警告面板与换源输入框。
-    fn expired_recovery_section(&self, row: &Row, cx: &Context<Self>) -> Div {
+    /// 换源输入框与核对结果。
+    fn source_recovery_section(&self, row: &Row, cx: &Context<Self>) -> Div {
         let id = row.task.id;
         let mut section = div().flex().flex_col().gap(px(8.));
         if let Some(unconfirmed) = &row.unconfirmed_source {
@@ -1065,36 +1065,18 @@ impl Shell {
             };
             section = section
                 .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(16.))
-                                .line_height(px(22.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(tr!(
-                                    "下载地址已过期",
-                                    "下載位址已過期",
-                                    "Download link expired"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .line_height(px(18.))
-                                .text_color(theme::ink_2())
-                                .child(tr!(
-                                    "新地址核对结果：",
-                                    "新位址核對結果：",
-                                    "Verification of new link:"
-                                )),
-                        ),
+                    div().flex().items_baseline().gap(px(10.)).child(
+                        div()
+                            .flex_none()
+                            .text_size(px(16.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr!(
+                                "新地址核对结果",
+                                "新位址核對結果",
+                                "New link verification"
+                            )),
+                    ),
                 )
                 .child(
                     div()

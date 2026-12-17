@@ -88,7 +88,7 @@ impl From<Error> for Fault {
             Error::NotHls(id) => (9, "not-hls", Some(*id)),
             Error::NoWorkDir(id) => (10, "no-work-dir", Some(*id)),
             Error::WorkDirLeft { id, .. } => (11, "work-dir-left", Some(*id)),
-            Error::TimedOut { .. } => (12, "timed-out", None),
+            Error::TimedOut { .. } | Error::HandoffExpired => (12, "timed-out", None),
             Error::RecordNotDeleted { id, .. } => (13, "record-not-deleted", Some(*id)),
             Error::Closed => (14, "closed", None),
             Error::PathTaken(_) => (15, "path-taken", None),

@@ -25,7 +25,7 @@ pub struct Heading {
 /// 停在网页上的任务 `row` 的标题一行；`offer` 不是要用户在网页里动手的为 None。
 pub fn heading(row: &Row, offer: &Offer) -> Option<Heading> {
     let title = &row.task.spec.title;
-    let separate_source_refresh = solen_app::is_expired_download(&row.task)
+    let separate_source_refresh = super::can_replace_source(row)
         && !matches!(row.task.spec.kind, solen_app::Kind::Web(_))
         && row
             .task

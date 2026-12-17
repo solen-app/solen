@@ -776,22 +776,26 @@ mod platform {
     use super::Restart;
     use crate::Error;
 
-    /// 不弹控制台窗口、不随本进程的控制台结束（CREATE_NO_WINDOW | DETACHED_PROCESS）。
-    const DETACHED: u32 = 0x0800_0000 | 0x0000_0008;
+    /// Windows PowerShell 5.1 在 DETACHED_PROCESS 下可能成功退出却不执行脚本。
+    /// CREATE_NO_WINDOW 单独使用即可让它在后台运行，等待主进程退出。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// 等本进程退出再装（安装程序见到应用还在运行会尝试关闭它）；装完（或没装上）再打开应用（不用安装程序自动启动：
-    /// 新版本启动时清理可能会撞上尚未退出的安装程序）。退出码不是 0（或拿不到）时把它写进结果文件。路径都经环境变量传入，
-    /// 脚本里没有要转义的文字。
+    /// 新版本启动时清理可能会撞上尚未退出的安装程序）。重开前先写入安装错误，供应用启动时读取；
+    /// 重开本身失败时追加原因，保留两步的错误。路径通过环境变量传入。
     ///
     /// 新版本的安装包由 Inno Setup 生成：`/VERYSILENT`（不显示界面）、`/SUPPRESSMSGBOXES`（不弹消息框）、`/NORESTART`
     /// （不自动重启系统）、`/CLOSEAPPLICATIONS`（必要时关闭占用进程）、`/NS`（脚本自识别参数，不重建桌面快捷方式）、
     /// `/DIR="..."`（原地升级到当前安装目录，含自定义目录与挪动过的目录）。
     const SCRIPT: &str = "Wait-Process -Id $env:SOLEN_PID -ErrorAction SilentlyContinue; \
         try { $code = (Start-Process -FilePath $env:SOLEN_SETUP \
-        -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/NS',(\"/DIR=`\"$env:SOLEN_DIR`\"\") -Wait -PassThru).ExitCode } \
+        -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/NS',(\"/DIR=`\"$env:SOLEN_DIR`\"\") -Wait -PassThru -ErrorAction Stop).ExitCode } \
         catch { $code = $_.Exception.Message }; \
-        if (-not ($code -is [int] -and $code -eq 0)) { [IO.File]::WriteAllText($env:SOLEN_FAILED, \"installer: $code\") }; \
-        Start-Process -FilePath $env:SOLEN_EXE";
+        if (-not ($code -is [int] -and $code -eq 0)) { \
+            [IO.File]::WriteAllText($env:SOLEN_FAILED, (\"installer: $code\" + [Environment]::NewLine)) \
+        }; \
+        try { Start-Process -FilePath $env:SOLEN_EXE -ErrorAction Stop } \
+        catch { [IO.File]::AppendAllText($env:SOLEN_FAILED, \"relaunch: $($_.Exception.Message)\") }";
 
     pub(super) fn leftovers() -> Vec<PathBuf> {
         Vec::new()
@@ -810,20 +814,13 @@ mod platform {
         let install_dir = super::windows_dir_param(install_dir);
         let mut command = Command::new("powershell.exe");
         command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                SCRIPT,
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
             .env("SOLEN_PID", std::process::id().to_string())
             .env("SOLEN_SETUP", package)
             .env("SOLEN_EXE", exe)
             .env("SOLEN_DIR", install_dir)
             .env("SOLEN_FAILED", super::failure_file(dir))
-            .creation_flags(DETACHED);
+            .creation_flags(CREATE_NO_WINDOW);
         Ok(Restart(command))
     }
 
@@ -1004,6 +1001,41 @@ mod tests {
             r"C:\Users\Alice\Solen"
         );
         assert_eq!(windows_dir_param(Path::new(r"D:\")), r"D:\");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_restart_runs_the_installer_and_reopens_after_failure() {
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Solen 更新");
+        std::fs::create_dir(&dir).unwrap();
+        let setup = dir.join("setup.cmd");
+        let app = dir.join("app.cmd");
+        std::fs::write(&setup, "@exit /b 7\r\n").unwrap();
+        std::fs::write(&app, "@echo ok>\"%~dp0reopened\"\r\n").unwrap();
+
+        // 用短命子进程代替正在运行的测试进程，避免更新脚本一直等本测试退出。
+        let mut parent = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let mut restart = install(&setup, &dir).unwrap();
+        restart
+            .0
+            .env("SOLEN_PID", parent.id().to_string())
+            .env("SOLEN_EXE", app);
+        restart.spawn().unwrap();
+        assert!(parent.wait().unwrap().success());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let reopened = dir.join("reopened");
+        while !reopened.try_exists().unwrap() {
+            assert!(Instant::now() < deadline, "安装后没有重开应用");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(take_failure(&dir).as_deref(), Some("installer: 7"));
     }
 
     #[test]

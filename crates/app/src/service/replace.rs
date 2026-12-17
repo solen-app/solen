@@ -484,6 +484,7 @@ impl Shared {
             intake,
             at,
             AddMeta {
+                expires_at: None,
                 auto_categorize: false,
                 source_page: task.spec.openable_source_page().cloned(),
                 source_browser: task.spec.source_browser,
@@ -2319,7 +2320,7 @@ impl Shared {
 }
 
 /// 当文件续传在核心报 `WorkDirProblem::FileChanged` 时，复检旧地址是否实际上已过期变成了拒绝状态码或 HTML 登录页/无 Range 页，
-/// 避免将地址过期误判为不可换源的 `SourceChanged`。
+/// 区分地址过期和文件内容变化。
 pub(super) async fn reclassify_expired_file_change(
     engine: &hs_m3u8_core::Engine,
     mut source: Source,

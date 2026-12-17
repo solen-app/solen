@@ -149,6 +149,8 @@ pub enum Error {
     /// 服务已关闭（[`crate::Service::close`]），不再开始任务
     #[error("正在退出，不再开始任务")]
     Closed,
+    #[error("交接超时，下载由浏览器继续")]
+    HandoffExpired,
     /// 新任务的输出或任务目录与存储里已有任务的输出或任务目录相同
     #[error("路径已被另一个任务使用：{}", .0.display())]
     PathTaken(std::path::PathBuf),
