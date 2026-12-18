@@ -1,4 +1,4 @@
-import { formatBytes, formatDuration } from "../shared/media.js";
+import { canChooseVideo, formatBytes, formatDuration } from "../shared/media.js";
 import { api } from "../shared/native.js";
 
 function msg(key, substitutions) {
@@ -37,6 +37,7 @@ const elMediaBatchBar = document.getElementById("media-batch-bar");
 const elChkSelectAll = document.getElementById("chk-select-all");
 const elSelectAllText = document.getElementById("select-all-text");
 const elSelectedCount = document.getElementById("selected-count");
+const elBtnChooseVideo = document.getElementById("btn-choose-video");
 const elBtnDownloadSelected = document.getElementById("btn-download-selected");
 const elMediaList = document.getElementById("media-list");
 const elMediaEmpty = document.getElementById("media-empty");
@@ -44,11 +45,12 @@ const elFeedback = document.getElementById("feedback");
 const elShortcut = document.getElementById("shortcut-hint");
 
 /** @type {Set<string>} 当前弹窗勾选的可下载媒体 URL 集合 */
-const selectedUrls = new Set();
+const selectedKeys = new Set();
 /** @type {Record<string, any> | null} */
 let currentState = null;
 
 function initStaticText() {
+  elBtnChooseVideo.textContent = msg("btnChooseVideo");
   elRefresh.textContent = msg("btnRefresh");
   elSettings.textContent = msg("btnOpenApp");
   elMediaHeading.textContent = msg("sectionMedia");
@@ -91,14 +93,19 @@ function syncBatchBar() {
   }
   let count = 0;
   for (const item of downloadable) {
-    if (selectedUrls.has(item.url)) {
+    if (selectedKeys.has(item.key)) {
       count += 1;
     }
   }
+  elBtnChooseVideo.classList.toggle("hidden", !currentState.host?.chooseVideo ||
+    currentState.drmDetected || !downloadable.some(canChooseVideo));
+  elBtnChooseVideo.disabled = !count || !currentState.host?.appRunning ||
+    downloadable.some((item) => selectedKeys.has(item.key) && !canChooseVideo(item));
   elChkSelectAll.checked = count > 0 && count === totalDownloadable;
   elChkSelectAll.indeterminate = count > 0 && count < totalDownloadable;
   elSelectedCount.textContent = msg("selectedCount", [String(count)]);
-  elBtnDownloadSelected.textContent = msg("btnDownloadSelected", [String(count)]);
+  const urlCount = new Set(downloadable.filter((item) => selectedKeys.has(item.key)).map((item) => item.url)).size;
+  elBtnDownloadSelected.textContent = msg("btnDownloadSelected", [String(urlCount)]);
   elBtnDownloadSelected.disabled = count === 0 || !currentState?.host?.appRunning;
 }
 
@@ -139,10 +146,10 @@ function renderStatus(state) {
 function renderMedia(state) {
   const items = Array.isArray(state.media) ? state.media : [];
   const downloadable = items.filter(isItemSelectable);
-  const validUrls = new Set(downloadable.map((i) => i.url));
-  for (const existing of Array.from(selectedUrls)) {
-    if (!validUrls.has(existing)) {
-      selectedUrls.delete(existing);
+  const validKeys = new Set(downloadable.map((i) => i.key));
+  for (const existing of Array.from(selectedKeys)) {
+    if (!validKeys.has(existing)) {
+      selectedKeys.delete(existing);
     }
   }
 
@@ -150,7 +157,7 @@ function renderMedia(state) {
   elMediaList.replaceChildren();
   elMediaEmpty.classList.toggle("hidden", items.length > 0);
   if (state.lastFeedback) {
-    showFeedback(state.lastFeedback, false);
+    showFeedback(state.lastFeedback.text, state.lastFeedback.ok);
   } else {
     showFeedback("");
   }
@@ -161,14 +168,14 @@ function renderMedia(state) {
     row.className = "media-item";
     if (!selectable) {
       row.classList.add("unselectable");
-    } else if (selectedUrls.has(item.url)) {
+    } else if (selectedKeys.has(item.key)) {
       row.classList.add("selected");
     }
 
     const chk = document.createElement("input");
     chk.type = "checkbox";
     chk.className = "media-checkbox";
-    chk.checked = selectable && selectedUrls.has(item.url);
+    chk.checked = selectable && selectedKeys.has(item.key);
     // DRM 与仅识别不可下载条目严禁勾选
     chk.disabled = !selectable;
     if (item.status === "drm" || item.drm) {
@@ -180,10 +187,10 @@ function renderMedia(state) {
         return;
       }
       if (chk.checked) {
-        selectedUrls.add(item.url);
+        selectedKeys.add(item.key);
         row.classList.add("selected");
       } else {
-        selectedUrls.delete(item.url);
+        selectedKeys.delete(item.key);
         row.classList.remove("selected");
       }
       syncBatchBar();
@@ -195,7 +202,7 @@ function renderMedia(state) {
 
     const name = document.createElement("div");
     name.className = "media-name";
-    name.textContent = item.filename || item.url;
+    name.textContent = item.title || item.filename || item.url;
     name.title = item.url;
     info.appendChild(name);
 
@@ -249,7 +256,7 @@ function renderMedia(state) {
       btn.disabled = true;
       showFeedback("");
       try {
-        const res = await sendBg({ type: "popup_download_media", url: item.url });
+        const res = await sendBg({ type: "popup_download_media", key: item.key, tabId: state.tab.id, pageUrl: state.tab.url });
         if (res && res.ok && res.accepted) {
           btn.textContent = msg("btnSent");
         } else {
@@ -289,10 +296,10 @@ async function refresh() {
 
 elChkSelectAll.addEventListener("change", () => {
   const downloadable = getDownloadableItems(currentState);
-  selectedUrls.clear();
+  selectedKeys.clear();
   if (elChkSelectAll.checked) {
     for (const item of downloadable) {
-      selectedUrls.add(item.url);
+      selectedKeys.add(item.key);
     }
   }
   if (currentState) {
@@ -300,22 +307,43 @@ elChkSelectAll.addEventListener("change", () => {
   }
 });
 
+elBtnChooseVideo.addEventListener("click", async () => {
+  elBtnChooseVideo.disabled = true;
+  try {
+    const res = await sendBg({
+      type: "popup_choose_video",
+      keys: [...selectedKeys],
+      tabId: currentState.tab.id,
+      pageUrl: currentState.tab.url,
+    });
+    if (!res?.ok || !res.accepted) throw new Error(res?.message || msg("errRequestFailed"));
+    selectedKeys.clear();
+    renderMedia(currentState);
+    showFeedback(msg("overlaySent"), true);
+  } catch (err) {
+    showFeedback(msg("sendFailed", [err instanceof Error ? err.message : String(err)]));
+    syncBatchBar();
+  }
+});
+
 elBtnDownloadSelected.addEventListener("click", async () => {
   const downloadable = getDownloadableItems(currentState);
-  const chosen = downloadable.filter((item) => selectedUrls.has(item.url)).map((item) => item.url);
+  // 普通下载按地址去重，保留用户实际选中的框架。选片则保留每个框架。
+  const chosen = [...new Map(downloadable.filter((item) => selectedKeys.has(item.key))
+    .map((item) => [item.url, item.key])).values()];
   if (chosen.length === 0) {
     return;
   }
   elBtnDownloadSelected.disabled = true;
   showFeedback("");
   try {
-    const res = await sendBg({ type: "popup_download_media_batch", urls: chosen });
+    const res = await sendBg({ type: "popup_download_media_batch", keys: chosen, tabId: currentState.tab.id, pageUrl: currentState.tab.url });
     if (res && res.ok && res.accepted) {
       showFeedback(
         res.kind === "batch" || chosen.length >= 2 ? msg("btnBatchSent") : msg("btnSent"),
         true,
       );
-      selectedUrls.clear();
+      selectedKeys.clear();
       if (currentState) {
         renderMedia(currentState);
       }

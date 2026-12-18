@@ -1808,7 +1808,8 @@ fn look(row: &Row, now: Instant, unix: i64, pages: (usize, u8), queue_rank: Opti
             }
         }
         Status::Failed(failure) => {
-            let expired = solen_app::is_expired_download(&row.task);
+            let expired = failure.kind != solen_app::FailureKind::Status(403)
+                && solen_app::is_expired_download(&row.task);
             let text = format::failure(failure.kind);
             let reason = if expired {
                 tr!("地址过期", "位址過期", "Link expired").to_owned()
@@ -2413,8 +2414,8 @@ mod tests {
             0,
         );
         let seen = look(&forbidden, now, 0, (0, 2), None);
-        assert_eq!(seen.detail, "a.example · 地址过期");
-        assert!(matches!(seen.right, Right::Text { main, .. } if main == "过期"));
+        assert_eq!(seen.detail, "a.example · 服务器拒绝了请求");
+        assert!(matches!(seen.right, Right::Text { main, .. } if main == "403"));
 
         let server_error = row(
             4,

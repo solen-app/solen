@@ -37,8 +37,11 @@ pub const SCRIPT: &str = r#"
   var channel = webkit || webview2 || window.ipc;
   var post = channel.postMessage.bind(channel);
   var stringify = JSON.stringify;
+  var setPrototype = Object.setPrototypeOf;
+  var prefix = "@channel@";
   var send = function (message) {
-    try { post(stringify(message)); } catch (e) {}
+    // 页面定义的 Object.prototype.toJSON 不能改写上报的消息类型与关联地址。
+    try { post(prefix + stringify(setPrototype(message, null))); } catch (e) {}
   };
   if (window === window.top) {
     var status = null;
@@ -62,8 +65,8 @@ pub const SCRIPT: &str = r#"
   var Request0 = window.Request;
   var create0 = Object.create;
   var playlist = /^\s*(application\/(vnd\.apple\.mpegurl|x-mpegurl)|audio\/(x-)?mpegurl)\s*(;|$)/i;
-  var videoType = /^\s*(video\/(?!mp2t\b|iso\.segment\b)[a-z0-9.+-]+|application\/mp4)\s*(;|$)/i;
-  var namedExt = /\.(m3u8|mp4|webm|mov|m4v|flv|mkv|ogv|3gp)$/i;
+  var videoType = /^\s*(video\/(?!mp2t\b|iso\.segment\b)[a-z0-9.+-]+|(application|audio)\/mp4|audio\/x-m4a)\s*(;|$)/i;
+  var namedExt = /\.(m3u8|mpd|mp4|m4a|webm|mov|m4v|flv|mkv|ogv|3gp)$/i;
   var ignoredExt = /\.(ts|m4s|m4f|m4i|cmfv|cmfa|vtt|srt|ass|jpe?g|png|gif|webp|svg|ico|css|js|json|woff2?|ttf|otf)$/i;
   var normalizeUrl = function (raw) {
     var url;
@@ -76,7 +79,12 @@ pub const SCRIPT: &str = r#"
     return url !== null && namedExt.test(url.pathname);
   };
   var labelOf = function (el, allowHeight) {
-    var attrs = ['label', 'data-label', 'data-quality', 'data-res', 'res', 'size', 'title'];
+    var heading = el.previousElementSibling;
+    if (heading && /^H[1-6]$/.test(heading.tagName)) {
+      var title = heading.textContent.trim();
+      if (title) return title.slice(0, 64);
+    }
+    var attrs = ['aria-label', 'label', 'data-label', 'data-quality', 'data-res', 'res', 'size', 'title'];
     for (var i = 0; i < attrs.length; i++) {
       var val = el.getAttribute && el.getAttribute(attrs[i]);
       if (val) {
@@ -121,6 +129,70 @@ pub const SCRIPT: &str = r#"
       found(parsed.href, label);
     } catch (e) {}
   };
+  // 只关联可追溯到原始响应的缓冲区。播放器自己拼接、转码或切换地址后无法证明来源。
+  if (window.MediaSource && window.SourceBuffer && window.Response) {
+    var origins = new WeakMap();
+    var sources = new WeakMap();
+    var buffers = new WeakMap();
+    var read = Response.prototype.arrayBuffer;
+    Response.prototype.arrayBuffer = function () {
+      var pending = read.apply(this, arguments);
+      var url = this.url;
+      pending.then(function (bytes) { origins.set(bytes, url); }, function () { /* 原 Promise 向调用方报告读取失败 */ });
+      return pending;
+    };
+    var response = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "response");
+    if (response && response.get && response.configurable) {
+      var get = response.get;
+      response.get = function () {
+        var bytes = get.call(this);
+        if (bytes instanceof ArrayBuffer) origins.set(bytes, this.responseURL);
+        return bytes;
+      };
+      Object.defineProperty(XMLHttpRequest.prototype, "response", response);
+    }
+    var add = MediaSource.prototype.addSourceBuffer;
+    MediaSource.prototype.addSourceBuffer = function (type) {
+      var buffer = add.apply(this, arguments);
+      var group = sources.get(this);
+      if (!group) {
+        group = [];
+        sources.set(this, group);
+        this.addEventListener("sourceended", function (event) {
+          if (!event.isTrusted || this.readyState !== "ended" || group.length !== 2 || this.activeSourceBuffers.length !== 2) return;
+          var v = group.find(function (x) { return x.kind === "video"; });
+          var a = group.find(function (x) { return x.kind === "audio"; });
+          if (!v || !a || typeof v.url !== "string" || typeof a.url !== "string" || !v.url || !a.url || v.url === a.url) return;
+          var span = function (track) {
+            var ranges = track.buffer.buffered;
+            if (ranges.length !== 1 || ranges.start(0) > 0.1) return 0;
+            return ranges.end(0);
+          };
+          var width = span(v), sound = span(a);
+          if (!width || !sound || Math.abs(width - sound) > Math.min(0.5, width * 0.05)) return;
+          found(v.url); found(a.url);
+          send({kind:"pair", video:v.url, audio:a.url});
+        }, { once:true });
+      }
+      var track = { buffer:buffer, kind:String(type).split("/")[0].toLowerCase(), url:undefined };
+      group.push(track);
+      buffers.set(buffer, track);
+      return buffer;
+    };
+    var append = SourceBuffer.prototype.appendBuffer;
+    SourceBuffer.prototype.appendBuffer = function (input) {
+      var track = buffers.get(this);
+      if (track) {
+        var view = ArrayBuffer.isView(input);
+        var complete = !view || (input.byteOffset === 0 && input.byteLength === input.buffer.byteLength);
+        var url = complete && origins.get(view ? input.buffer : input);
+        if (!url || this.timestampOffset !== 0 || this.mode !== "segments" ||
+          (track.url !== undefined && track.url !== url)) track.url = null;
+        else track.url = url;
+      }
+      return append.apply(this, arguments);
+    };
+  }
   var fetch0 = window.fetch;
   if (fetch0) {
     window.fetch = function (input) {
@@ -165,7 +237,7 @@ pub const SCRIPT: &str = r#"
   } catch (e) {}
   var scan = function () {
     try {
-      document.querySelectorAll('video').forEach(function (video) {
+      document.querySelectorAll('video,audio').forEach(function (video) {
         if (video.currentSrc) foundDom(video.currentSrc, labelOf(video, true));
         var direct = video.getAttribute('src');
         if (direct) foundDom(direct, labelOf(video, false));
@@ -194,6 +266,10 @@ const MAX_LABEL: usize = 64;
 /// 脚本发回、校验过的一条消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
+    Pair {
+        video: Url,
+        audio: Url,
+    },
     /// 找到一条视频流或直链视频的地址；`agent` 为网页的 User-Agent，`label` 为可选清晰度线索
     Stream {
         url: Url,
@@ -206,7 +282,10 @@ pub enum Report {
         status: Option<u16>,
     },
     /// 顶层文档的正文就绪：`playlist` 为正文以 `#EXTM3U` 开头，`challenge` 为这一页是整页的人机验证
-    Content { playlist: bool, challenge: bool },
+    Content {
+        playlist: bool,
+        challenge: bool,
+    },
 }
 
 /// 消息 `body` 是报顶层文档的类型或正文的（定论要用，见 [`Report::Document`]、[`Report::Content`]）。
@@ -221,6 +300,10 @@ pub fn reports_page(body: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum Raw {
+    Pair {
+        video: String,
+        audio: String,
+    },
     Stream {
         url: String,
         agent: String,
@@ -244,6 +327,10 @@ pub fn parse(message: &str) -> Option<Report> {
         return None;
     }
     Some(match serde_json::from_str(message).ok()? {
+        Raw::Pair { video, audio } => Report::Pair {
+            video: http_url(&video)?,
+            audio: http_url(&audio)?,
+        },
         Raw::Stream { url, agent, label } => Report::Stream {
             url: http_url(&url)?,
             agent: clip(&agent),

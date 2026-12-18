@@ -4,6 +4,12 @@
 // - "detected-only": 已识别到媒体但暂不支持直接下载（如 HTTP-FLV 或无源地址的 MSE blob）
 // - "drm": 检测到 DRM 版权保护（EME / SAMPLE-AES / MPD ContentProtection），明确标记并禁止下载
 
+export function canChooseVideo(item) {
+  return item.status === "supported" && item.downloadable && !item.drm && !item.nonGet &&
+    ["HLS", "DASH", "MP4", "M4A", "MKV", "MOV", "WEBM"].includes(item.format) &&
+    !item.contentType?.startsWith("audio/webm");
+}
+
 const FORMAT_RULES = [
   { format: "HLS", ext: ["m3u8"], mimes: ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl"], downloadable: true },
   { format: "DASH", ext: ["mpd"], mimes: ["application/dash+xml"], downloadable: true },

@@ -122,9 +122,10 @@ async fn save_into(client: &mut Client, home: &Home) {
     client.until(|method, _| method == "settings.changed").await;
 }
 
+/// 联网样本沿用测试机的系统代理，应用默认设置保持直连。
 async fn paste(client: &mut Client, text: &str) -> i64 {
     let pasted = client
-        .call("tasks.paste", json!({ "text": text }))
+        .call("tasks.paste", json!({ "text": text, "proxy": "system" }))
         .await
         .unwrap();
     pasted["lines"][0]["id"]
@@ -272,6 +273,11 @@ fn the_packaged_app_downloads_and_keeps_tasks_across_restarts() {
         let tasks = listed["tasks"].as_array().unwrap();
         assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[2]["status"]["kind"], "paused");
+        assert_eq!(tasks[2]["proxy"], "system");
+        assert_eq!(
+            client.call("settings.get", json!({})).await.unwrap()["proxy"],
+            "direct"
+        );
         act(&mut client, id, "resume").await;
         downloading(&mut client, id).await;
         act(&mut client, id, "discard").await;
@@ -452,7 +458,16 @@ fn a_web_video_is_downloaded_with_a_matching_plugin() {
         let mut app = App::start(&home.0);
         let mut client = app.client().await;
         save_into(&mut client, &home).await;
+        // 安装包请求属于应用。安装完成后恢复直连，单独指定视频任务的连接方式。
+        client
+            .call("settings.set", json!({"proxy":"system"}))
+            .await
+            .unwrap();
         install_for(&mut client, &home, VIDEO).await;
+        client
+            .call("settings.set", json!({"proxy":"direct"}))
+            .await
+            .unwrap();
         let id = paste(&mut client, VIDEO).await;
         let asked = offer(&mut client, id).await;
         assert_eq!(asked["kind"], "web-quality", "{asked}");

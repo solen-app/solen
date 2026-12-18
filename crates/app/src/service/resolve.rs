@@ -48,6 +48,16 @@ pub(super) fn proxy_url_for(proxy: &Proxy, url: &Url) -> Result<Option<Url>, Plu
     }
 }
 
+/// 常驻进程会把全局代理广播到所有在途请求，不能让它覆盖用户为单个任务指定的出口。
+pub(super) fn check_route(runner: &Runner, pinned: bool) -> Result<(), PluginError> {
+    if pinned && runner.is_multiplex() {
+        return Err(PluginError::Proxy(
+            "该插件共享连接，请将任务代理改为跟随全局后重试".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// 以多为插件过时的种类失败：解析失败（`other`）、进程异常退出或回应不合协议。
 pub(super) fn outdated(error: &PluginError) -> bool {
     matches!(error, PluginError::Other(_) | PluginError::Crashed(_))
@@ -63,7 +73,7 @@ impl Shared {
         headers: &[(String, String)],
         account_id: Option<String>,
         cancel: CancellationToken,
-        (preference, max_height): (Preference, Option<NonZeroU32>),
+        (preference, max_height, route): (Preference, Option<NonZeroU32>, crate::TaskProxy),
     ) -> Result<impl Future<Output = Result<PluginResolved, PluginError>> + Send + use<>, Error>
     {
         let cookies: Vec<(String, String)> = headers
@@ -75,7 +85,8 @@ impl Shared {
             hs_m3u8_core::check_option_header(name, value).map_err(Error::InvalidInput)?;
         }
         super::web_task::check_headers(&cookies)?;
-        let proxy = self.settings()?.proxy;
+        let pinned = route.0.is_some();
+        let proxy = route.effective(self.settings()?.proxy);
         let request = ResolveRequest {
             cookies: super::web_task::cookies(&url, &cookies),
             url,
@@ -94,6 +105,7 @@ impl Shared {
                     cancel.clone(),
                 );
                 async move {
+                    check_route(&runner, pinned)?;
                     shared.plugins.ensure_runtimes().await?;
                     let first = runner.resolve(&request, proxy_url.as_ref(), &cancel).await;
                     let retried = match first {

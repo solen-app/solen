@@ -23,7 +23,7 @@ pub struct Picks {
     pub since: u64,
     /// HLS：选中的变体在 `MasterInfo::variants` 里的下标；网页视频：选中的画质在可选项里的下标；网页里找到的流：第几条
     pub tier: usize,
-    /// HLS：选中的音频在 `MasterInfo::audio` 里的下标；None 为来源的默认
+    /// 选片时为独立音轨的下标，None 表示不合并。HLS：选中的音频在 `MasterInfo::audio` 里的下标；None 为来源的默认
     pub audio: Option<usize>,
     pub output: OutputKind,
     /// HLS / DASH：仅提取原音轨（`.m4a`）；为真时 `output` 恒为 [`OutputKind::Mp4`]
@@ -42,6 +42,7 @@ pub struct Picks {
 pub enum Pick {
     Tier(usize),
     Audio(usize),
+    Sound(Option<usize>),
     Output(OutputKind),
     AudioOnly,
     /// 勾上或去掉种子里第几个文件（在 `TorrentInfo::files` 里的位置）
@@ -62,21 +63,16 @@ impl Picks {
     /// 网页视频为排在第一的画质，流为第一条探测成功的，种子为全部文件。
     pub fn new(offer: &Offer, since: u64, folder: PathBuf) -> Picks {
         let tier = match offer {
-            Offer::Quality(probe) => probe
+            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) => probe
                 .master
                 .as_ref()
                 .map_or(0, |master| master.selected.variant.index),
             Offer::WebQuality(resolved) => resolved.preferred,
             Offer::Streams(streams) => streams
                 .iter()
-                .position(|stream| {
-                    stream
-                        .probed
-                        .as_ref()
-                        .is_ok_and(solen_app::StreamMedia::auto_adoptable)
-                })
-                .or_else(|| streams.iter().position(|stream| stream.probed.is_ok()))
-                .unwrap_or(0),
+                .enumerate()
+                .min_by_key(|(_, s)| super::choose_stream::rank(s))
+                .map_or(0, |(i, _)| i),
             Offer::Files { .. }
             | Offer::Confirm(_)
             | Offer::Components(_)
@@ -94,7 +90,10 @@ impl Picks {
         Picks {
             since,
             tier,
-            audio: None,
+            audio: match offer {
+                Offer::Streams(s) => s.get(tier).and_then(|v| v.paired_audio),
+                _ => None,
+            },
             output: OutputKind::Mp4,
             audio_only: false,
             wanted,
@@ -108,6 +107,11 @@ impl Picks {
     pub fn apply(&mut self, pick: Pick, offer: &Offer) {
         match pick {
             Pick::Tier(tier) if tier < tiers(offer) => {
+                if let Offer::Streams(streams) = offer
+                    && self.tier != tier
+                {
+                    self.audio = streams[tier].paired_audio;
+                }
                 self.tier = tier;
                 // 换了变体、音频组跟着换了时回到来源默认的音频
                 if let Offer::Quality(probe) = offer
@@ -117,6 +121,20 @@ impl Picks {
                         != master.variants[tier].audio_group.as_ref()
                 {
                     self.audio = None;
+                }
+            }
+            Pick::Sound(audio) => {
+                if let Offer::Streams(s) = offer
+                    && s.get(self.tier)
+                        .and_then(StreamOption::tracks)
+                        .is_some_and(|t| t.video_only())
+                    && audio.is_none_or(|i| {
+                        s.get(i)
+                            .and_then(StreamOption::tracks)
+                            .is_some_and(|t| t.audio_only())
+                    })
+                {
+                    self.audio = audio;
                 }
             }
             Pick::Audio(audio) => {
@@ -206,14 +224,21 @@ impl Picks {
                 }
                 Answer::Files { wanted, folder }
             }
-            Offer::Confirm(Recognized::File(_)) => Answer::File { folder },
+            Offer::Confirm(Recognized::File(_) | Recognized::Paired { .. }) => {
+                Answer::File { folder }
+            }
             Offer::Confirm(Recognized::Hls(probe)) => Answer::Hls {
                 preference: self.preference(probe)?,
                 output: self.output,
                 audio_only: self.audio_only,
                 folder,
             },
-            Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Stream(self.tier),
+            Offer::Streams(streams) if self.stream_usable_in(streams) => Answer::Tracks {
+                index: self.tier,
+                audio: self.audio,
+                folder: None,
+                name: None,
+            },
             Offer::Streams(_) => {
                 return Err(tr!(
                     "这条视频流无法使用",

@@ -18,6 +18,11 @@ pub(super) fn scene(
     let mut groups = Vec::new();
     let mut live = false;
     let (state, big, line) = match recognized {
+        Recognized::Paired { bytes } => (
+            tr!("合并视频与音频", "合併影片與音訊", "Merge video and audio"),
+            bytes.map_or_else(Big::none, Big::bytes),
+            tr!("分轨合计 · MP4", "分軌合計 · MP4", "Track total · MP4").into(),
+        ),
         Recognized::File(info) => {
             let name = row.task.spec.title.as_str();
             let resume = if info.accepts_ranges {

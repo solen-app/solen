@@ -651,12 +651,17 @@ impl Shared {
                     Ok(one) => {
                         let raw = one.url.to_string();
                         out.push(
-                            self.add_with_categorize(one, created_at, auto_categorize)
-                                .await
-                                .map_err(|reason| Rejected {
-                                    text: raw,
-                                    reason: Box::new(reason),
-                                }),
+                            self.add_with_categorize(
+                                one,
+                                created_at,
+                                auto_categorize,
+                                Default::default(),
+                            )
+                            .await
+                            .map_err(|reason| Rejected {
+                                text: raw,
+                                reason: Box::new(reason),
+                            }),
                         );
                     }
                     Err(rejected) => out.push(Err(rejected)),
@@ -1519,7 +1524,7 @@ impl Shared {
                     headers,
                     probe_account,
                     cancel.clone(),
-                    (prefs.web_preference, effective_cap),
+                    (prefs.web_preference, effective_cap, Default::default()),
                 ) else {
                     return Some((
                         BatchMediaKind::WebVideo,
@@ -2610,6 +2615,7 @@ impl Shared {
                 .cloned()
                 .unwrap_or_default();
             if is_incognito_batch || !item_secret.is_empty() {
+                store::mark_private(&tx, tid)?;
                 pending_task_secrets.push((tid, item_secret));
             }
             let task = store::get(&tx, tid)?.expect("刚插入的批次子任务一定存在");
@@ -2854,6 +2860,7 @@ impl Shared {
             let discarding = lock(&self.discarding);
             for task in members {
                 if !matches!(&task.status, Status::Failed(f) if f.kind.headers_likely_missing())
+                    || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
                     || request.check_target(&task.spec.url).is_err()
                     || running.contains_key(&task.id)
                     || discarding.contains(&task.id)

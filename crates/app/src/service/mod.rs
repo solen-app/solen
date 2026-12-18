@@ -48,7 +48,8 @@ pub use cloud::{CloudPhase, CloudProgress};
 pub use output::OutputPreview;
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
-    Answer, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step, StreamOption,
+    Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step,
+    StreamOption, StreamSource,
 };
 pub use replace::{MismatchItem, ReplaceInput, ReplaceOutcome, UnconfirmedSource};
 pub use resolve::Resolved;
@@ -670,6 +671,12 @@ struct Shared {
     /// 停下等用户的任务的可选项；只在内存里，重开应用后没有（磁力任务选文件的除外，见 `Shared::restore_offers`）。
     /// 增删都在 `store` 锁内，与任务状态的改动不交错
     offers: Mutex<HashMap<TaskId, prepare::Asked>>,
+    /// 正在补充来源的任务保留原候选与各自的请求头，安装和登录期间不换源。
+    video_choices: Mutex<HashMap<TaskId, prepare::Asked>>,
+    /// 最近选过的非私密候选仅保留在本次运行，移除原任务时清除。
+    video_history: Mutex<std::collections::VecDeque<(TaskId, prepare::Asked)>>,
+    private_pairs: Mutex<HashMap<TaskId, [store::PageTrack; 2]>>,
+    private_videos: Mutex<HashMap<TaskId, Vec<BrowserVideo>>>,
     /// 内置网页的宿主与名额
     pages: pages::Pages,
     /// 被顶掉的准备的一轮（按 [`Running::serial`]）占着的网页名额：它的网页要等它停下才关，名额留到那时
@@ -788,6 +795,7 @@ impl Service {
     ) -> Result<(Service, Events), Error> {
         let tx = store.transaction()?;
         store::pause_interrupted(&tx)?;
+        let private_tasks = store::restore_video_selection(&tx)?;
         let clean_legacy = crate::legacy::settle(&tx, plugins.legacy.as_deref())?;
         let settings = store::settings(&tx)?;
         let plugin_rows = store::plugins(&tx)?;
@@ -894,7 +902,12 @@ impl Service {
             speed: Arc::new(speed::SpeedManager::new()),
             speed_task: Mutex::new(None),
             checksums: Mutex::new(HashMap::new()),
-            ephemeral_headers: Mutex::new(HashMap::new()),
+            ephemeral_headers: Mutex::new(
+                private_tasks
+                    .into_iter()
+                    .map(|id| (id, Vec::new()))
+                    .collect(),
+            ),
             incognito_batches: Mutex::new(HashSet::new()),
             ephemeral_batch_headers: Mutex::new(HashMap::new()),
             ephemeral_filenames: Mutex::new(HashMap::new()),
@@ -906,6 +919,10 @@ impl Service {
                 batches::BATCH_PROBE_CONCURRENCY,
             )),
             prepare_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            video_choices: Mutex::new(HashMap::new()),
+            video_history: Mutex::default(),
+            private_pairs: Mutex::default(),
+            private_videos: Mutex::new(HashMap::new()),
             browsing_pages: Mutex::new(HashSet::new()),
             unconfirmed_sources: Mutex::new(HashMap::new()),
             force_auto_number: Mutex::new(HashSet::new()),
@@ -1032,6 +1049,10 @@ impl Service {
             runtime.block_on(session.settle());
         }
         let flushed = self.flush();
+        lock(&self.shared.video_choices).clear();
+        lock(&self.shared.private_videos).clear();
+        lock(&self.shared.video_history).clear();
+        lock(&self.shared.private_pairs).clear();
         lock(&self.shared.ephemeral_headers).clear();
         lock(&self.shared.incognito_batches).clear();
         lock(&self.shared.ephemeral_batch_headers).clear();
@@ -1080,6 +1101,18 @@ impl Handle {
         at: i64,
         auto_categorize: bool,
     ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
+        self.paste_with_proxy(text, folder, at, auto_categorize, Default::default())
+    }
+
+    /// 在首次识别链接之前为本次粘贴的任务指定连接方式。
+    pub fn paste_with_proxy(
+        &self,
+        text: &str,
+        folder: &Path,
+        at: i64,
+        auto_categorize: bool,
+        proxy: crate::TaskProxy,
+    ) -> JoinHandle<Vec<Result<Task, Rejected>>> {
         let (shared, text, folder) = (self.shared.clone(), text.to_owned(), folder.to_path_buf());
         self.runtime().spawn(async move {
             let lines = match intake::split(&text, &folder) {
@@ -1097,7 +1130,7 @@ impl Handle {
                     Ok(intake) => {
                         let text = intake.url.to_string();
                         shared
-                            .add_with_categorize(intake, at, auto_categorize)
+                            .add_with_categorize(intake, at, auto_categorize, proxy.clone())
                             .await
                             .map_err(|reason| Rejected {
                                 text,
@@ -1848,6 +1881,39 @@ impl Handle {
         })
     }
 
+    /// 仅修改当前任务，None 恢复跟随全局。提交前检查任务仍处于可改状态。
+    pub fn set_task_proxy(&self, id: TaskId, proxy: Option<Proxy>) -> Result<Task, Error> {
+        if let Some(value) = &proxy {
+            Setting::Proxy(value.clone()).check()?;
+        }
+        let mut store = lock(&self.shared.store);
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let tx = store.transaction()?;
+        let applied = self.shared.apply_unsaved(&tx)?;
+        let mut task = self.shared.stopped(&tx, id)?;
+        if !task.can_set_proxy() {
+            return Err(Error::InvalidInput(format!("{id}当前无法单独设置代理")));
+        }
+        store::set_task_proxy(&tx, id, proxy.as_ref())?;
+        task.proxy = crate::TaskProxy(proxy);
+        // 全部探测失败时按原始输入重新探测。已有可选视频时保留选择，不重新发请求。
+        if task.status == Status::Waiting(crate::Ask::Stream)
+            && lock(&self.shared.offers).get(&id).is_some_and(|asked| {
+                matches!(&asked.offer, Offer::Streams(options) if options.iter().all(|item| item.probed.is_err()))
+            })
+        {
+            let _entered = self.runtime().enter();
+            return self.shared.begin_flow(tx, applied, task, prepare::Entry::Headers, false);
+        }
+        self.shared.commit(tx, applied)?;
+        self.shared.events.send(Event::Changed {
+            task: Box::new(task.clone()),
+        });
+        Ok(task)
+    }
+
     /// 换掉停着的任务（暂停、失败，或还没定下、在等用户）的请求头，之后继续时照它请求。名与值不合要求（见
     /// [`check_option_header`]）、或任务没有请求头（BT、云离线，来源是磁力链接或种子文件的）的报
     /// [`Error::InvalidInput`]；任务在运行（含准备中、停在网页上等用户：后者换请求头经 [`Answer::Headers`]）或正在放弃时报 [`Error::Running`]、[`Error::Discarding`]，已完成、
@@ -1859,6 +1925,7 @@ impl Handle {
         self.shared.change(|tx| {
             let mut task = self.shared.stopped(tx, id)?;
             let headerless = task.spec.torrent().is_some()
+                || task.spec.web().is_some_and(crate::WebSpec::page_tracks)
                 || task.spec.cloud().is_some()
                 || intake::torrent_source(&task.spec.url);
             if headerless {
@@ -2435,8 +2502,13 @@ impl Shared {
         Ok(())
     }
 
+    fn forget_video_history(&self, id: TaskId) {
+        lock(&self.video_history).retain(|(key, _)| *key != id);
+    }
+
     fn emit_task_deleted(&self, id: TaskId, effects: store::TaskDeleteBatchEffects) {
         self.clear_ephemeral(id);
+        self.forget_video_history(id);
         lock(&self.browsing_pages).remove(&id);
         lock(&self.offers).remove(&id);
         self.events.send(Event::Removed { id });
@@ -2556,6 +2628,9 @@ impl Shared {
 
     /// 清理该任务仅存内存的私密请求头、建议文件名与换源临时状态。
     pub(super) fn clear_ephemeral(&self, id: TaskId) {
+        lock(&self.video_choices).remove(&id);
+        lock(&self.private_videos).remove(&id);
+        lock(&self.private_pairs).remove(&id);
         lock(&self.ephemeral_headers).remove(&id);
         lock(&self.ephemeral_filenames).remove(&id);
         lock(&self.unconfirmed_sources).remove(&id);
@@ -2578,28 +2653,10 @@ impl Shared {
             Ok(safe)
         } else {
             store::set_headers(tx, id, &headers)?;
+            // 候选持有独立的 Cookie。即使事务随后回滚，也不能在重新授权后复用旧凭据。
+            self.forget_video_history(id);
             Ok(headers)
         }
-    }
-
-    /// 定稿落库前按私密窗口边界脱敏 `TaskSpec`：若该任务是私密任务，从 `spec.headers` 剥离敏感头
-    /// 合并写回纯内存 `ephemeral_headers`，确保 `tasks.sqlite` 与 `Event::Changed` 零敏感头持久化。
-    pub(super) fn sanitize_spec_for_storage(&self, id: TaskId, spec: &TaskSpec) -> TaskSpec {
-        if !self.is_ephemeral(id) {
-            return spec.clone();
-        }
-        let (safe, secret) = crate::browser::split_sensitive_headers(&spec.headers);
-        if !secret.is_empty() {
-            let mut map = lock(&self.ephemeral_headers);
-            let merged = match map.get(&id) {
-                Some(existing) => crate::browser::merge_ephemeral_headers(existing, &secret),
-                None => secret,
-            };
-            map.insert(id, merged);
-        }
-        let mut sanitized = spec.clone();
-        sanitized.headers = safe;
-        sanitized
     }
 
     /// 汇总已安装浏览器的注册状态与扩展连接状态。
@@ -3807,25 +3864,29 @@ impl Shared {
         store::settings(&tx)
     }
 
-    /// 照任务 `task` 备好下载或录制，经设置里的代理（BT 不经代理），设置与 BT 任务的续传数据从 `tx` 读；调用方须在
+    /// 照任务 `task` 备好下载或录制，任务代理优先于全局设置，BT 使用独立会话。设置与 BT 任务的续传数据从 `tx` 读；调用方须在
     /// 运行时里。
     fn launch(
         self: &Arc<Self>,
         tx: &Transaction<'_>,
         task: &Task,
         install_first: bool,
+        private: Option<&[(String, String)]>,
     ) -> Result<Launched, Error> {
+        let proxy = || store::settings(tx).map(|s| task.proxy.effective(s.proxy));
+        let headers = || {
+            private.map_or_else(
+                || self.effective_headers(task.id, &task.spec.headers),
+                |secret| crate::browser::merge_ephemeral_headers(&task.spec.headers, secret),
+            )
+        };
         Ok(match &task.spec.kind {
             Kind::Pending(_) => unreachable!("还没定下的任务不下载：继续时重新准备"),
             Kind::Hls(_) => {
-                let proxy = store::settings(tx)?.proxy;
-                let headers = self.effective_headers(task.id, &task.spec.headers);
-                Launched::Hls(self.engine.start(request(task, proxy, &headers)?)?)
+                Launched::Hls(self.engine.start(request(task, proxy()?, &headers())?)?)
             }
             Kind::File(file) => {
-                let proxy = store::settings(tx)?.proxy;
-                let headers = self.effective_headers(task.id, &task.spec.headers);
-                Launched::File(self.launch_file(task, file, proxy, &headers)?)
+                Launched::File(self.launch_file(task, file, proxy()?, &headers())?)
             }
             Kind::Torrent(spec) => {
                 Launched::Torrent(self.launch_torrent(tx, task.id, spec, task.speed_limit)?)
@@ -3834,10 +3895,7 @@ impl Shared {
                 let proxy = store::settings(tx)?.proxy;
                 Launched::Cloud(self.launch_cloud(tx, task, proxy)?)
             }
-            Kind::Web(_) => {
-                let settings = store::settings(tx)?;
-                Launched::Web(self.launch_web(task, settings.proxy, install_first))
-            }
+            Kind::Web(_) => Launched::Web(self.launch_web(task, proxy()?, install_first)),
         })
     }
 
@@ -4115,6 +4173,14 @@ impl Shared {
                 "只有排队中的任务可以立即开始".to_owned(),
             ));
         }
+        if run == Run::InstallPlugin {
+            if task.spec.web().is_none_or(crate::WebSpec::page_tracks) {
+                return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
+            }
+            if !self.plugins.available() {
+                return Err(Error::PluginUnavailable);
+            }
+        }
         let needs_slot = spec_occupies_slot(&task.spec, run);
         let max_concurrent = usize::from(store::settings(&tx)?.max_concurrent);
         let active = self.active_slots();
@@ -4150,19 +4216,11 @@ impl Shared {
             return Ok(task);
         }
         let job = match run {
-            Run::Resume => self.launch(&tx, &task, false)?,
+            Run::Resume => self.launch(&tx, &task, false, None)?,
             Run::WriteRecorded => {
                 Launched::Hls(self.engine.merge_recorded(output_options(&task)?)?)
             }
-            Run::InstallPlugin => {
-                if task.spec.web().is_none() {
-                    return Err(Error::InvalidInput(format!("{id}不是网页视频任务")));
-                }
-                if !self.plugins.available() {
-                    return Err(Error::PluginUnavailable);
-                }
-                self.launch(&tx, &task, true)?
-            }
+            Run::InstallPlugin => self.launch(&tx, &task, true, None)?,
         };
         task.status = Status::Running;
         task.write_only = run == Run::WriteRecorded;
@@ -5209,6 +5267,9 @@ fn clear_mp4_failure(tx: &Transaction<'_>, mut task: Task) -> Result<Task, Error
 
 fn save_ending(tx: &Transaction<'_>, id: TaskId, ending: &Ending) -> Result<(), Error> {
     store::set_status_with_wait(tx, id, &ending.status, ending.account_wait.as_ref())?;
+    if ending.status == Status::Done {
+        store::clear_page_tracks(tx, id)?;
+    }
     store::add_run(tx, id, ending.ran, ending.finished_at)?;
     if let Some(recording) = &ending.recording {
         store::set_recording(tx, id, recording)?;

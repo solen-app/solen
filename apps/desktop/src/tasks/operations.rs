@@ -1291,9 +1291,10 @@ impl Tasks {
     }
 
     /// 换源核对未通过时选择「重新下载 · 另存」：保留原任务全部已下载数据，自动编号另存为新任务。
-    pub fn redownload_unconfirmed(
+    pub fn download_copy(
         &mut self,
         id: TaskId,
+        reselect: bool,
         cx: &mut Context<Self>,
     ) -> Result<oneshot::Receiver<Result<TaskId, String>>, String> {
         if self.quitting() {
@@ -1318,7 +1319,11 @@ impl Tasks {
         }
         row.replacing_source = true;
         let title = self.title(id);
-        let handle = self.service.redownload_unconfirmed(id, at);
+        let handle = if reselect {
+            self.service.reselect_video(id, at)
+        } else {
+            self.service.redownload_unconfirmed(id, at)
+        };
         let (reply, rx) = oneshot::channel();
         cx.spawn(async move |this, cx| {
             let result = match handle.await {

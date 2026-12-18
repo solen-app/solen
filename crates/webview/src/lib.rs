@@ -38,6 +38,23 @@ use gpui_kit::{
 };
 use wry::Rect;
 
+/// 保留 GPUI 窗口和它的子视图。Windows 的 GPUI 应用级 hide 不改变窗口可见性。
+#[cfg(target_os = "windows")]
+pub fn set_window_visible(window: &Window, visible: bool) -> gpui_kit::Result<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
+        unreachable!("Windows 上 GPUI 必须提供 Win32 窗口句柄");
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    let command = if visible { SW_SHOW } else { SW_HIDE };
+    // SAFETY: 调用时 GPUI 窗口仍被借用，句柄属于本窗口；不缓存句柄，显示消息由系统投递。
+    unsafe { ShowWindowAsync(hwnd, command) }.ok()?;
+    Ok(())
+}
+
 /// 摆放网页时几件事各自最近一次没做成的原因，做成后清掉；各记各的，一件做成了不清掉另一件的原因。
 #[derive(Default)]
 struct Troubles {

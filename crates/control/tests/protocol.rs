@@ -405,6 +405,80 @@ fn a_task_is_pasted_chosen_and_downloaded() {
     });
 }
 
+/// 代理返回 403 时不会在用户确认前请求源站，直连只影响选中的任务。
+#[test]
+fn a_blocked_task_can_retry_directly_without_switching_other_tasks() {
+    let rig = Rig::new();
+    rig.rt.block_on(async {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}/data.zip", origin.local_addr().unwrap());
+        let proxy_url = format!("http://{}/", proxy.local_addr().unwrap());
+        let requests = Arc::new(AtomicU32::new(0));
+        let hits = requests.clone();
+        let files = axum::Router::new().route(
+            "/data.zip",
+            axum::routing::get(move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                ([(header::CONTENT_TYPE, "application/zip")], "PK-content")
+            }),
+        );
+        let blocked = axum::Router::new().fallback(async || axum::http::StatusCode::FORBIDDEN);
+        tokio::spawn(async move { axum::serve(proxy, blocked).await });
+        tokio::spawn(async move { axum::serve(origin, files).await });
+        let mut client = rig.client().await;
+        client
+            .call("settings.set", json!({"proxy":proxy_url}))
+            .await
+            .unwrap();
+        let pasted = client
+            .call("tasks.paste", json!({"text":origin_url}))
+            .await
+            .unwrap();
+        let id = pasted["lines"][0]["id"].as_i64().unwrap();
+        let blocked = client.until(|method, _| method == "task.ended").await;
+        assert_eq!(blocked["status"]["reason"], "status:403");
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        client
+            .call(
+                "tasks.setProxy",
+                json!({"id":id,"proxy":"ftp://invalid.example"}),
+            )
+            .await
+            .unwrap_err();
+        let original = client.call("tasks.get", json!({"id":id})).await.unwrap();
+        assert_eq!(original["task"]["proxy"], "inherit");
+        client
+            .call("tasks.setProxy", json!({"id":id,"proxy":"direct"}))
+            .await
+            .unwrap();
+        client
+            .call("tasks.act", json!({"id":id,"action":"resume"}))
+            .await
+            .unwrap();
+        let ended = client.until(|method, _| method == "task.ended").await;
+        assert_eq!(ended["status"]["kind"], "done", "{ended}");
+        let done = client.call("tasks.get", json!({"id":id})).await.unwrap();
+        assert_eq!(done["task"]["proxy"], "direct");
+        assert_eq!(
+            std::fs::read(done["task"]["outputs"][0].as_str().unwrap()).unwrap(),
+            b"PK-content"
+        );
+        assert_eq!(
+            client.call("settings.get", json!({})).await.unwrap()["proxy"],
+            proxy_url
+        );
+        let before = requests.load(Ordering::SeqCst);
+        client
+            .call("tasks.paste", json!({"text":origin_url}))
+            .await
+            .unwrap();
+        let blocked = client.until(|method, _| method == "task.ended").await;
+        assert_eq!(blocked["status"]["reason"], "status:403");
+        assert_eq!(requests.load(Ordering::SeqCst), before);
+    });
+}
+
 #[test]
 fn settings_change_together_or_not_at_all() {
     let rig = Rig::new();

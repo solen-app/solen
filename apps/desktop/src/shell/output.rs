@@ -28,6 +28,12 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    /// 切换来源后扩展名可能变化，只保留预览已核对的自定义主名。
+    pub fn custom_stem(&self) -> Option<String> {
+        self.name.as_ref()?;
+        Some(self.result.as_ref()?.as_ref().ok()?.stem.clone())
+    }
+
     pub fn ready(&self) -> bool {
         matches!(&self.result, Some(Ok(_))) && matches!(self.free, Some(Ok(_)))
     }
@@ -71,6 +77,13 @@ impl Shell {
             let input = cx.new(|cx| {
                 crate::i18n::input(window, cx, || tr!("文件名", "檔案名稱", "File name"))
             });
+            let name = self
+                .video_picks
+                .get(&id)
+                .and_then(|saved| saved.name.clone());
+            if let Some(name) = &name {
+                input.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+            }
             let events = cx.subscribe_in(
                 &input,
                 window,
@@ -94,7 +107,7 @@ impl Shell {
                 Draft {
                     input,
                     picks,
-                    name: None,
+                    name,
                     initial: None,
                     suffix: String::new(),
                     result: None,
@@ -153,6 +166,7 @@ impl Shell {
             }
         };
         let required = match offer {
+            Offer::Confirm(Recognized::Paired { bytes }) => *bytes,
             Offer::Confirm(Recognized::File(file)) => file.length,
             Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => Some(
                 info.files

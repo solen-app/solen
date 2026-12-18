@@ -17,6 +17,10 @@ actions!(
         Dismiss,
         Previous,
         Next,
+        FindVideoPlugin,
+        OpenVideoPage,
+        NextSound,
+        ReselectVideo,
         Primary,
         TogglePause
     ]
@@ -27,10 +31,10 @@ pub(super) const SHELL: &str = "Shell";
 pub(super) const SHELL_AND_TASKS: &str = "Shell Tasks";
 pub(super) const LEAVING: &str = "Leaving";
 /// 能对选中的任务操作，且焦点不在输入框里。
-const TASKS: &str = "Tasks && !Input";
+const TASKS: &str = "Tasks && !Input && !TaskProxy";
 
 /// 主窗口的按键。
-pub fn key_bindings() -> [KeyBinding; 11] {
+pub fn key_bindings() -> [KeyBinding; 15] {
     let (paste, settings, find, select_all) = if cfg!(target_os = "macos") {
         ("cmd-v", "cmd-,", "cmd-f", "cmd-a")
     } else {
@@ -46,6 +50,10 @@ pub fn key_bindings() -> [KeyBinding; 11] {
         KeyBinding::new("enter", Primary, Some(LEAVING)),
         KeyBinding::new("enter", Primary, Some(TASKS)),
         KeyBinding::new("up", Previous, Some(TASKS)),
+        KeyBinding::new("p", FindVideoPlugin, Some(TASKS)),
+        KeyBinding::new("a", NextSound, Some(TASKS)),
+        KeyBinding::new("r", ReselectVideo, Some(TASKS)),
+        KeyBinding::new("o", OpenVideoPage, Some(TASKS)),
         KeyBinding::new("down", Next, Some(TASKS)),
         KeyBinding::new("space", TogglePause, Some(TASKS)),
     ]
@@ -59,6 +67,7 @@ impl Shell {
         } else if self.overlay.is_some()
             || self.popover.is_some()
             || self.editing_headers.is_some()
+            || self.task_proxy.is_some()
             || self.has_open_batch_popup()
         {
             SHELL
@@ -132,8 +141,10 @@ impl Shell {
             self.cancel_stage_login(window, cx);
         } else if self.list.read(cx).is_multi() {
             self.list.update(cx, |list, cx| list.clear_multi(cx));
-        } else if self.editing_headers.take().is_some() {
+        } else if self.task_proxy.take().is_some() || self.editing_headers.take().is_some() {
             self.sync_clipboard_baseline_if_enabled(cx);
+        } else if self.video_key(Act::BackToStreams, window, cx) {
+            self.stage_focus.focus(window, cx);
         } else if let Some(tid) = self.selected(cx)
             && let Some((bid, _)) = self.active_parent_batch(tid, cx)
         {
@@ -147,6 +158,97 @@ impl Shell {
             self.viewing = false;
         }
         cx.notify();
+    }
+
+    fn video_key(&mut self, action: Act, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.list.read(cx).is_multi() || (super::single_column(window) && !self.viewing) {
+            return false;
+        }
+        let Some(id) = self.selected(cx) else {
+            return false;
+        };
+        let Some(scene) = self.scene(std::time::Instant::now(), cx) else {
+            return false;
+        };
+        if !scene
+            .acts
+            .iter()
+            .any(|a| std::mem::discriminant(a) == std::mem::discriminant(&action))
+        {
+            return false;
+        }
+        self.run(id, action, window, cx);
+        true
+    }
+
+    pub(super) fn find_video_plugin(
+        &mut self,
+        _: &FindVideoPlugin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_key(Act::FindPlugin, window, cx);
+    }
+
+    pub(super) fn open_video_page(
+        &mut self,
+        _: &OpenVideoPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_key(Act::OpenPage, window, cx);
+    }
+
+    pub(super) fn next_sound(
+        &mut self,
+        _: &NextSound,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.stage_focus.is_focused(window) {
+            return;
+        }
+        let Some(id) = self.selected(cx) else { return };
+        let Some(Choosing {
+            options: Options::Streams(_),
+            groups,
+        }) = self
+            .scene(std::time::Instant::now(), cx)
+            .and_then(|scene| scene.choosing)
+        else {
+            return;
+        };
+        for group in groups {
+            if let crate::stage::GroupBody::Chips(chips) = group.body
+                && let Some(at) = chips
+                    .iter()
+                    .position(|c| c.selected && matches!(c.pick, Pick::Sound(_)))
+            {
+                self.pick(id, chips[(at + 1) % chips.len()].pick.clone(), cx);
+                break;
+            }
+        }
+    }
+
+    pub(super) fn reselect_key(
+        &mut self,
+        _: &ReselectVideo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.task_proxy.is_none()
+            && self.editing_headers.is_none()
+            && !self.list.read(cx).is_multi()
+            && (!super::single_column(window) || self.viewing)
+            && let Some(id) = self.selected(cx)
+            && self
+                .tasks
+                .read(cx)
+                .row(id)
+                .is_some_and(|r| r.idle() && r.task.can_reselect_video())
+        {
+            self.reselect_video(id, cx);
+        }
     }
 
     pub(super) fn previous(&mut self, _: &Previous, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,6 +311,16 @@ impl Shell {
         if super::single_column(window) && !self.viewing {
             self.viewing = self.list.read(cx).selected_item().is_some();
             return cx.notify();
+        }
+        if let Some((id, heading)) = self.web_page(cx)
+            && let Some(usable) = heading.usable
+        {
+            if usable > 0 {
+                self.tasks.update(cx, |tasks, cx| {
+                    let _chosen = tasks.choose(id, solen_app::Answer::Found, cx);
+                });
+            }
+            return;
         }
         if self.batch_primary_action(window, cx) {
             return;

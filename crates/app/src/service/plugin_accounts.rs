@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -91,17 +91,17 @@ pub(super) struct ActiveLoginFlow {
     flow_id: String,
     /// 固定记录创建该 `flow` 的最初发起入口（`true` 为插件详情页，`false` 为任务舞台）。
     from_plugin_detail: bool,
+    route: crate::TaskProxy,
     runner: Arc<Runner>,
     state_tx: watch::Sender<PluginFlowSnapshot>,
     session: tokio::sync::Mutex<Option<FlowSession>>,
-    op_cancel: Mutex<Option<CancellationToken>>,
     poll_cancel: Mutex<Option<CancellationToken>>,
-    closed: AtomicBool,
+    closed: CancellationToken,
 }
 
 impl ActiveLoginFlow {
     fn is_terminal(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.is_cancelled()
             || matches!(
                 self.state_tx.borrow().phase,
                 PluginFlowPhase::Failed { .. }
@@ -118,18 +118,6 @@ impl ActiveLoginFlow {
         if let Some(token) = lock(&self.poll_cancel).take() {
             token.cancel();
         }
-    }
-
-    fn begin_op_token(&self) -> CancellationToken {
-        let token = CancellationToken::new();
-        if let Some(prev) = lock(&self.op_cancel).replace(token.clone()) {
-            prev.cancel();
-        }
-        token
-    }
-
-    fn clear_op_token(&self) {
-        lock(&self.op_cancel).take();
     }
 }
 
@@ -229,12 +217,10 @@ impl Shared {
         self: &Arc<Self>,
         plugin_id: &str,
         from_plugin_detail: bool,
+        route: crate::TaskProxy,
     ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
-        }
-        if let Some(existing) = self.plugin_flows.active_login(plugin_id) {
-            return Ok(existing.subscribe());
         }
         let runner = self
             .plugins
@@ -245,15 +231,30 @@ impl Shared {
                 "插件 {plugin_id} 未声明原生登录能力"
             )));
         }
-        let proxy_url = self.plugin_proxy_url(plugin_id)?;
+        super::resolve::check_route(&runner, route.0.is_some())
+            .map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let setting = route.effective(self.settings()?.proxy);
+        let proxy_url =
+            super::resolve::proxy_url_for(&setting, &self.plugins.probe_url_for_proxy(plugin_id))
+                .map_err(|e| Error::InvalidInput(e.to_string()))?;
         let (plugin_name, plugin_name_i18n, plugin_version, plugin_source, plugin_commit) =
             self.plugins.source_summary(plugin_id);
 
         let flow = {
+            // 代理读取可能阻塞。解析后再持存储锁核对，保证会话注册与切换代理串行。
+            let mut store = lock(&self.store);
+            if route.0.is_none() && store::settings(&store.transaction()?)?.proxy != setting {
+                return Err(Error::InvalidInput("代理设置已更改，请重新登录".to_owned()));
+            }
             let mut logins = lock(&self.plugin_flows.logins);
             if let Some(existing) = logins.get(plugin_id)
                 && !existing.is_terminal()
             {
+                if existing.route != route {
+                    return Err(Error::InvalidInput(
+                        "该插件正通过其他代理登录，请先完成或取消登录".to_owned(),
+                    ));
+                }
                 return Ok(existing.subscribe());
             }
             let flow_id = self.plugin_flows.next_flow_id('l');
@@ -273,12 +274,12 @@ impl Shared {
                 plugin_id: plugin_id.to_owned(),
                 flow_id,
                 from_plugin_detail,
+                route,
                 runner: runner.clone(),
                 state_tx,
                 session: tokio::sync::Mutex::new(None),
-                op_cancel: Mutex::new(None),
                 poll_cancel: Mutex::new(None),
-                closed: AtomicBool::new(false),
+                closed: CancellationToken::new(),
             });
             logins.insert(plugin_id.to_owned(), flow.clone());
             flow
@@ -289,20 +290,21 @@ impl Shared {
         let shared = self.clone();
         self.runtime.spawn(async move {
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 return;
             }
             if let Err(err) = shared.plugins.ensure_runtimes().await {
                 shared.fail_login_flow(&flow, err).await;
                 return;
             }
-            let op_cancel = flow.begin_op_token();
+            if flow.closed.is_cancelled() {
+                return;
+            }
             let opened = flow
                 .runner
-                .open_login(&flow.flow_id, proxy_url.as_ref(), &op_cancel)
+                .open_login(&flow.flow_id, proxy_url.as_ref(), &flow.closed)
                 .await;
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 if let Ok((sess, _)) = opened {
                     let _ = sess.cancel().await;
                 }
@@ -330,7 +332,7 @@ impl Shared {
     }
 
     async fn apply_login_step(self: &Arc<Self>, flow: &Arc<ActiveLoginFlow>, step: LoginStep) {
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.closed.is_cancelled() {
             return;
         }
         match step {
@@ -429,7 +431,7 @@ impl Shared {
                     break;
                 }
                 let mut session_guard = flow.session.lock().await;
-                if poll_token.is_cancelled() || flow.closed.load(Ordering::Acquire) {
+                if poll_token.is_cancelled() || flow.closed.is_cancelled() {
                     return;
                 }
                 let still_same_rev = match &flow.state_tx.borrow().phase {
@@ -447,11 +449,9 @@ impl Shared {
                 let Some(sess) = session_guard.as_mut() else {
                     return;
                 };
-                let op_cancel = flow.begin_op_token();
                 // 切换登录方式和二维码到期只停止后续轮询。已写入的请求必须收完响应，
-                // 以便下一次提交使用同一连接。关闭整个会话时由 op_cancel 终止请求。
-                let polled = sess.poll_login(&op_cancel).await;
-                flow.clear_op_token();
+                // 以便下一次提交使用同一连接。只有关闭整个会话才终止请求。
+                let polled = sess.poll_login(&flow.closed).await;
                 match polled {
                     Ok(LoginStep::Pending) => {
                         drop(session_guard);
@@ -474,7 +474,7 @@ impl Shared {
                 }
             }
 
-            if poll_token.is_cancelled() || flow.closed.load(Ordering::Acquire) {
+            if poll_token.is_cancelled() || flow.closed.is_cancelled() {
                 return;
             }
             let mut marked = false;
@@ -505,7 +505,7 @@ impl Shared {
             .home()
             .discard_ephemeral_login(&flow.plugin_id, &flow.flow_id)
             .await;
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.closed.is_cancelled() {
             return;
         }
         if let PluginError::Broken(reason) = &err {
@@ -603,7 +603,7 @@ impl Shared {
             let mut prepared_to_send =
                 shared.prepare_flow_submission(&flow.state_tx, rev, &action, values)?;
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 wipe_submission_values(&mut prepared_to_send);
                 return Ok(());
             }
@@ -616,13 +616,11 @@ impl Shared {
                 return Err(Error::InvalidInput("登录页面已更新，请重新选择".to_owned()));
             }
             flow.stop_polling();
-            let op_cancel = flow.begin_op_token();
             let submitted = sess
-                .submit_login(&action, &prepared_to_send, &op_cancel)
+                .submit_login(&action, &prepared_to_send, &flow.closed)
                 .await;
             wipe_submission_values(&mut prepared_to_send);
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 return Ok(());
             }
             match submitted {
@@ -645,6 +643,18 @@ impl Shared {
         })
     }
 
+    /// 持存储锁调用。无状态登录的出口在握手时确定，不能交给切换代理后新打开的任务。
+    pub(super) fn cancel_inherited_logins(self: &Arc<Self>) {
+        let inherited: Vec<_> = lock(&self.plugin_flows.logins)
+            .values()
+            .filter(|flow| flow.route.0.is_none() && !flow.runner.is_multiplex())
+            .map(|flow| (flow.plugin_id.clone(), flow.flow_id.clone()))
+            .collect();
+        for (plugin, flow) in inherited {
+            drop(self.cancel_plugin_login(&plugin, Some(&flow)));
+        }
+    }
+
     /// 幂等取消插件 `login` 会话：立即关闭本地视图、擦除二维码与轮询并异步释放子进程会话与临时目录。
     pub(super) fn cancel_plugin_login(
         self: &Arc<Self>,
@@ -662,16 +672,15 @@ impl Shared {
                 None
             }
         };
+        if let Some(flow) = &flow {
+            flow.closed.cancel();
+            flow.stop_polling();
+        }
         let shared = self.clone();
         self.runtime.spawn(async move {
             let Some(flow) = flow else {
                 return;
             };
-            flow.closed.store(true, Ordering::Release);
-            flow.stop_polling();
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
             flow.state_tx.send_modify(|snap| {
                 snap.phase = PluginFlowPhase::Cancelled { timed_out: false };
             });
@@ -1953,10 +1962,38 @@ impl Handle {
         &self,
         plugin_id: &str,
     ) -> Option<watch::Receiver<PluginFlowSnapshot>> {
+        self.active_plugin_login_for(plugin_id, &crate::TaskProxy::default())
+    }
+
+    /// 只挂载使用相同代理设置的会话，防止跨任务提交登录凭据。
+    pub fn active_plugin_login_for(
+        &self,
+        plugin_id: &str,
+        route: &crate::TaskProxy,
+    ) -> Option<watch::Receiver<PluginFlowSnapshot>> {
         self.shared
             .plugin_flows
             .active_login(plugin_id)
-            .map(|f| f.subscribe())
+            .filter(|flow| &flow.route == route)
+            .map(|flow| flow.subscribe())
+    }
+
+    /// 任务舞台的原生登录沿用发起任务的连接方式。
+    pub fn open_task_plugin_login(
+        &self,
+        id: TaskId,
+        plugin_id: &str,
+    ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
+        let _entered = self.runtime().enter();
+        let task = self.shared.get(id)?;
+        if task
+            .account_wait
+            .as_ref()
+            .is_none_or(|wait| wait.plugin != plugin_id)
+        {
+            return Err(Error::InvalidInput("当前任务未等待此插件登录".to_owned()));
+        }
+        self.shared.open_plugin_login(plugin_id, false, task.proxy)
     }
 
     /// 打开或挂载插件 `plugin_id` 的单飞 `login` 会话（`from_plugin_detail` 仅在新建会话时决定默认账号规则）。
@@ -1966,7 +2003,8 @@ impl Handle {
         from_plugin_detail: bool,
     ) -> Result<watch::Receiver<PluginFlowSnapshot>, Error> {
         let _entered = self.runtime().enter();
-        self.shared.open_plugin_login(plugin_id, from_plugin_detail)
+        self.shared
+            .open_plugin_login(plugin_id, from_plugin_detail, Default::default())
     }
 
     /// 只提交用户所见 `rev` 上的登录动作。验证码与密码在构造请求后立即擦除。

@@ -124,6 +124,9 @@
       "count": { "content": "$1" }
     }
   },
+  "btnChooseVideo": {
+    "message": "Choose in Solen"
+  },
   "btnDownloadSelected": {
     "message": "Download selected ($COUNT$)",
     "placeholders": {
@@ -165,6 +168,21 @@
   "overlayDrmLabel": {
     "message": "DRM · Unavailable",
     "description": "DRM badge inside floating video overlay"
+  },
+  "handoffAdded": {
+    "message": "Added to Solen"
+  },
+  "handoffRejected": {
+    "message": "Solen did not take over. Check browser downloads."
+  },
+  "handoffBoth": {
+    "message": "Added to Solen. Check the browser for a duplicate download."
+  },
+  "handoffHistory": {
+    "message": "Added to Solen. Could not clear browser download history."
+  },
+  "handoffUnknown": {
+    "message": "Check Solen and browser downloads before trying again."
   },
   "overlaySent": {
     "message": "Sent to Solen",

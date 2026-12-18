@@ -84,10 +84,10 @@ pub use preference::{StoredPreference, track_preference};
 pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use recording::{RecordingLog, RecordingMark, RecordingRun};
 pub use service::{
-    Answer, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer, Event, Events,
-    GitHub, Handle, MismatchItem, Offer, OutputPreview, PikPakLogin, PluginConfig, Recognized,
-    ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step, StreamOption,
-    SubmitOutcome, UnconfirmedSource, UpdateDownload, WebProgress,
+    Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer,
+    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputPreview, PikPakLogin, PluginConfig,
+    Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step,
+    StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload, WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,
@@ -100,7 +100,7 @@ pub use store::Store;
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, OutputKind, OutputSpec, PageAsk, PendingSpec,
-    Status, Task, TaskId, TaskSpec, TorrentSpec, WebSpec,
+    Status, Task, TaskId, TaskProxy, TaskSpec, TorrentSpec, WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

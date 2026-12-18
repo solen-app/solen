@@ -1,7 +1,7 @@
 // Solen 浏览器扩展共享常量（与主程序 crates/app/src/browser.rs 保持一致）。
 
 export const NATIVE_HOST_NAME = "org.solenapp.solen";
-export const EXTENSION_VERSION = "0.7.4";
+export const EXTENSION_VERSION = "0.7.5";
 export const MIN_EXTENSION_VERSION = "0.7.1";
 
 export const CONTEXT_MENU_DOWNLOAD_ID = "solen-download-single";

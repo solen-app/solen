@@ -144,7 +144,11 @@
       }
       const urls = extractMediaElementUrls(el);
       for (const url of urls) {
-        items.push({ url, quality, width, height, durationSec });
+        const heading = el.previousElementSibling;
+        const title = (el.getAttribute("aria-label") || el.title ||
+          (heading?.matches("h1,h2,h3,h4,h5,h6") ? heading.textContent : "")).replace(/\s+/g, " ").trim().slice(0, 64);
+        const current = url === el.currentSrc;
+        items.push({ url, title, ...(current ? { quality, width, height, durationSec } : {}) });
       }
     }
     if (items.length > 0) {
@@ -569,6 +573,7 @@
 
     const downloadable = known
       .filter((item) => item && item.status === "supported" && !item.drm && item.downloadable !== false)
+      .filter((item) => directSet.has(item.url) || (!directSet.size && document.querySelectorAll("video").length === 1))
       .slice();
 
     // 仅对后台尚未收录且命中可下载白名单（排除 FLV / 切片 / 未知格式）的直链补充候选；
@@ -870,10 +875,40 @@
     }
   }
 
+  // 交接结果独立于视频悬浮按钮。快速连续下载时只保留最新提示。
+  let notice = null;
+  let noticeTimer;
+  function showDownloadFeedback(message) {
+    if (window !== window.top || !document.documentElement || location.href !== message.pageUrl) return false;
+    clearTimeout(noticeTimer);
+    notice?.remove();
+    notice = document.createElement("div");
+    notice.style.cssText =
+      "all:initial!important;position:fixed!important;top:18px!important;right:18px!important;z-index:2147483647!important;pointer-events:none!important;";
+    const panel = document.createElement("div");
+    panel.setAttribute("role", message.ok ? "status" : "alert");
+    panel.style.cssText =
+      "box-sizing:border-box;max-width:min(420px,calc(100vw - 36px));padding:12px 16px;border-radius:12px;" +
+      "font:500 14px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;background:#192432;color:white;" +
+      "box-shadow:0 6px 24px #0003;border-left:4px solid " + (message.ok ? "#59dbbb" : "#ffbb65");
+    panel.textContent = message.text;
+    notice.attachShadow({ mode: "closed" }).appendChild(panel);
+    document.documentElement.appendChild(notice);
+    noticeTimer = window.setTimeout(() => {
+      notice.remove();
+      notice = null;
+    }, message.ok ? 4500 : 8000);
+    return true;
+  }
+
   // ---------- 5. 来自后台的消息响应 ----------
 
   api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message !== "object") {
+      return false;
+    }
+    if (message.type === "download_feedback") {
+      sendResponse({ ok: showDownloadFeedback(message) });
       return false;
     }
     if (message.type === "collect_page_links") {

@@ -185,16 +185,34 @@ impl Shell {
             source_recovery,
             mut acts,
         } = scene;
+        let editing_proxy = self
+            .task_proxy
+            .as_ref()
+            .is_some_and(|editor| editor.id == row.task.id);
+        if editing_proxy {
+            acts.clear();
+        }
         let output = self.outputs.get(&row.task.id);
         let editing = output.is_some_and(|d| !d.picks.cloud);
-        if editing && output.is_some_and(|d| !d.ready()) {
-            for act in &mut acts {
-                if let stage::Act::Start { ready, .. } = act {
+        let compact_actions = layout.right - layout.left < 700. && acts.len() >= 4;
+        for act in &mut acts {
+            if let stage::Act::Start { ready, detail, .. } = act {
+                if editing && output.is_some_and(|d| !d.ready()) {
                     *ready = false;
+                }
+                if compact_actions {
+                    *detail = None;
                 }
             }
         }
-        let layout = if editing {
+        let choosing_stream = matches!(
+            &choosing,
+            Some(Choosing {
+                options: Options::Streams(_),
+                ..
+            })
+        );
+        let layout = if editing || choosing_stream {
             let radius = (layout.height * 0.118).clamp(78., 124.);
             let top = if layout.single || self.return_to_batch.is_some() {
                 SINGLE_TITLE_BOTTOM + 12.
@@ -241,7 +259,7 @@ impl Shell {
             }
         };
         // 单栏里选文件时没有放圆盘的地方
-        let disc = (at != DiscAt::Aside || !layout.single).then(|| {
+        let disc = (self.preview.is_none() && (at != DiscAt::Aside || !layout.single)).then(|| {
             stage::disc(
                 point(px(center.0), px(center.1)),
                 radius,
@@ -254,6 +272,22 @@ impl Shell {
         let mut reach = radius;
         let mut content: Vec<AnyElement> = Vec::new();
         let mut placed: Vec<AnyElement> = Vec::new();
+        if let Some(preview) = &self.preview {
+            let width = (radius * 3.56).min(layout.right - layout.left);
+            placed.push(
+                div()
+                    .absolute()
+                    .top(px(center.1 - radius))
+                    .left(px(center.0 - width * 0.5))
+                    .w(px(width))
+                    .h(px(2. * radius))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(preview.element(cx))
+                    .into_any_element(),
+            );
+        }
         let mut deferred_notes = notes;
         if let Some(Choosing {
             options,
@@ -309,6 +343,12 @@ impl Shell {
                     );
                 }
                 Options::Streams(items) => {
+                    if !groups.is_empty() {
+                        content.push(
+                            self.groups_row(id, std::mem::take(&mut groups), cx)
+                                .into_any_element(),
+                        );
+                    }
                     content.push(self.options_list(id, items, cx).into_any_element());
                 }
             }
@@ -339,7 +379,35 @@ impl Shell {
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
-        if source_recovery {
+        if !editing_proxy
+            && self.editing_headers.is_none()
+            && row.idle()
+            && row.task.can_reselect_video()
+        {
+            content.push(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        Button::new(
+                            "reselect-video",
+                            tr!(
+                                "重新选片并另存 · R",
+                                "重新選片並另存 · R",
+                                "Choose again & save a copy · R"
+                            ),
+                            Kind::Secondary,
+                        )
+                        .size(Size::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| this.reselect_video(id, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if row.idle() && !row.logging_in() && row.task.can_set_proxy() {
+            content.push(self.task_proxy_section(row, cx).into_any_element());
+        }
+        if source_recovery && !editing_proxy {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }
         if !stats.is_empty() {
@@ -477,9 +545,10 @@ impl Shell {
             } else {
                 20.
             }))
-            .when(!editing || layout.height >= 800., |col| {
-                col.child(widgets::steps(steps, now).flex_none())
-            })
+            .when(
+                !(editing || choosing_stream) || layout.height >= 800.,
+                |col| col.child(widgets::steps(steps, now).flex_none()),
+            )
             .when(!content.is_empty(), |below| {
                 below.child(
                     // 内容矮时按内容的高，高时在里面滚动，右边留出滚动条的位置
@@ -502,7 +571,7 @@ impl Shell {
                     .items_end()
                     .justify_end()
                     .gap(px(24.))
-                    .when(!layout.single, |foot| {
+                    .when(!layout.single && !compact_actions, |foot| {
                         foot.child(stage::record(row).flex_1().min_w_0())
                     })
                     .child(
@@ -511,7 +580,26 @@ impl Shell {
                             .flex_none()
                             .items_center()
                             .gap(px(10.))
-                            .children(acts.into_iter().map(|act| self.act(row, act, cx))),
+                            .when(compact_actions, |bar| {
+                                bar.max_w_full().flex_wrap().justify_end()
+                            })
+                            .children(acts.into_iter().map(|act| self.act(row, act, cx)))
+                            .when(editing_proxy, |bar| {
+                                bar.child(
+                                    Button::new(
+                                        "cancel-task-proxy",
+                                        tr!("取消", "取消", "Cancel"),
+                                        Kind::Secondary,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.task_proxy = None;
+                                            this.sync_clipboard_baseline_if_enabled(cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
                     ),
             );
         let headers = self

@@ -68,8 +68,9 @@ impl Shell {
             Quit::Waiting => single,
             Quit::Staying | Quit::Leaving => single && !tasks.notices().is_empty(),
         };
-        let page =
-            page.filter(|_| !covered && self.popover.is_none() && self.confirm_bulk.is_none());
+        let page = page.filter(|_| {
+            !self.in_tray && !covered && self.popover.is_none() && self.confirm_bulk.is_none()
+        });
         self.pages
             .update(cx, |pages, cx| pages.put_on_screen(page, cx));
         page.is_some()
@@ -110,25 +111,33 @@ impl Shell {
             })
         };
         // 登录或换源取址用的网页不给放弃任务：定下的任务放弃即删掉已下载的内容，这里改为不登录/返回
-        let leave = if login {
-            Button::new(
-                "skip-login",
-                if can_continue_login {
-                    tr!("不登录", "不登入", "Skip sign-in")
-                } else {
-                    tr!("返回", "返回", "Back")
-                },
-                Kind::Text,
-            )
-            .on_click(answer(Answer::SkipLogin))
-        } else {
-            Button::new(
-                "discard",
-                tr!("放弃任务", "放棄任務", "Discard"),
-                Kind::Text,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
-        };
+        let leave =
+            if (login || usable.is_some()) && self.tasks.read(cx).service().has_video_choices(id) {
+                Button::new(
+                    "back-to-streams",
+                    tr!("返回选片", "返回選片", "Back to videos"),
+                    Kind::Text,
+                )
+                .on_click(answer(Answer::BackToStreams))
+            } else if login {
+                Button::new(
+                    "skip-login",
+                    if can_continue_login {
+                        tr!("不登录", "不登入", "Skip sign-in")
+                    } else {
+                        tr!("返回", "返回", "Back")
+                    },
+                    Kind::Text,
+                )
+                .on_click(answer(Answer::SkipLogin))
+            } else {
+                Button::new(
+                    "discard",
+                    tr!("放弃任务", "放棄任務", "Discard"),
+                    Kind::Text,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.discard(id, true, cx)))
+            };
         let disc = stage::disc(
             point(px(left + DISC_LEFT), px(DISC_TOP + down)),
             DISC_RADIUS,

@@ -85,6 +85,8 @@ pub struct RunnerConfig {
 /// 一个已通过 `hello` 握手的单请求插件子进程（无状态模式或 `hello_check` 使用）。
 struct Worker {
     protocol: u32,
+    /// 单请求进程当前收到的代理，用于在分发错误前移除插件回显的地址与凭据。
+    proxy: String,
     suppress_stderr: bool,
     child: Option<Child>,
     dying: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -97,6 +99,14 @@ struct Worker {
 }
 
 impl Worker {
+    fn reply(&self, line: &str) -> Result<Envelope, serde_json::Error> {
+        let mut reply: Envelope = serde_json::from_str(line)?;
+        if let Some(error) = &mut reply.error {
+            error.redact_proxy(&self.proxy);
+        }
+        Ok(reply)
+    }
+
     /// 停止进程（协议 >= 2 先发 3 秒 `op: "shutdown"`，逾时再强杀进程组并等待至多 [`STOP_WAIT`]）。
     async fn stop(mut self) {
         let dir_guard = self.shared_dir_guard.take();
@@ -734,7 +744,7 @@ impl Runner {
     /// 独立启动一次插件进程完成 `hello` 握手与自检后立即优雅关闭（协议 2 以 `role: "quick"` 启动并严格核对 `shutdown` 以退出码 0 结束）。
     pub async fn hello_check(&self, cancel: &CancellationToken) -> Result<HelloAck, PluginError> {
         let (worker, ack) = self
-            .spawn_and_greet_role(&[], SessionRole::Quick, false, &self.dying, cancel)
+            .spawn_and_greet_role(&[], SessionRole::Quick, false, None, &self.dying, cancel)
             .await?;
         if self.config.plugin.manifest.protocol >= PROTOCOL_V2 {
             worker.stop_strict().await.map_err(PluginError::Broken)?;
@@ -989,7 +999,14 @@ impl Runner {
             (sess, reply)
         } else {
             let (mut worker, _) = self
-                .spawn_and_greet_role(&[], SessionRole::Worker, true, &self.dying, cancel)
+                .spawn_and_greet_role(
+                    &[],
+                    SessionRole::Worker,
+                    true,
+                    Some(&proxy_url),
+                    &self.dying,
+                    cancel,
+                )
                 .await?;
             let reply = self
                 .call_stateless_flow_step(&mut worker, req, FLOW_OPEN_TIMEOUT, true, cancel)
@@ -1088,9 +1105,16 @@ impl Runner {
             let mut worker = match alive {
                 Some(w) => w,
                 None => {
-                    self.spawn_and_greet_role(&[], SessionRole::Worker, false, &self.dying, cancel)
-                        .await?
-                        .0
+                    self.spawn_and_greet_role(
+                        &[],
+                        SessionRole::Worker,
+                        false,
+                        None,
+                        &self.dying,
+                        cancel,
+                    )
+                    .await?
+                    .0
                 }
             };
             let reply = self
@@ -1242,7 +1266,7 @@ impl Runner {
         let mut deadline = tokio::time::Instant::now() + self.config.timeout;
         let mut waiting_cookies = false;
 
-        if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &payload).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -1516,7 +1540,7 @@ impl Runner {
             .expect("JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        if let Err(reason) = send_line(&mut worker, &payload.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &payload).await {
             await_worker_stderr(&mut worker).await;
             let err = PluginError::Crashed(with_stderr(&reason, &worker));
             worker.stop().await;
@@ -1534,7 +1558,7 @@ impl Runner {
                 Waited::TimedOut => break Err(PluginError::TimedOut(STALL.as_secs())),
                 Waited::Cancelled => break Err(PluginError::Cancelled),
             };
-            let env: Envelope = match serde_json::from_str(&line) {
+            let env = match worker.reply(&line) {
                 Ok(env) => env,
                 Err(error) => {
                     break Err(PluginError::Crashed(with_stderr(
@@ -1586,11 +1610,22 @@ impl Runner {
         work_dir: Option<&Path>,
         account_id: Option<&str>,
     ) -> HookSession {
+        self.hook_session_with_proxy(work_dir, account_id, None)
+    }
+
+    /// 无状态回调进程的握手使用本次解析所走的出口，空字符串代表直连。
+    pub fn hook_session_with_proxy(
+        self: &Arc<Self>,
+        work_dir: Option<&Path>,
+        account_id: Option<&str>,
+        proxy: Option<&str>,
+    ) -> HookSession {
         let work_dir =
             work_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
         let inner = Arc::new(HookSessionInner {
             runner: self.clone(),
             account_id: account_id.map(str::to_owned),
+            proxy: proxy.map(str::to_owned),
             work_dir,
             idle: Mutex::new(VecDeque::new()),
             slots: Semaphore::new(WORKERS),
@@ -1817,7 +1852,12 @@ impl Runner {
 
         match (reply.ok, reply.error) {
             (Some(ok), None) => Ok((ok, selected)),
-            (None, Some(err)) => Err(self.sanitize_wire_error(err, selected.url.is_none())),
+            (None, Some(mut err)) => {
+                if let Some(proxy) = &selected.url {
+                    err.redact_proxy(proxy.as_str());
+                }
+                Err(self.sanitize_wire_error(err, selected.url.is_none()))
+            }
             _ => Err(PluginError::Crashed(
                 "响应须恰好包含 ok 或 error 之一".to_owned(),
             )),
@@ -1864,7 +1904,7 @@ impl Runner {
             .as_object_mut()
             .expect("JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
-        if let Err(reason) = send_line(worker, &req_obj.to_string()).await {
+        if let Err(reason) = send_line(worker, &req_obj).await {
             await_worker_stderr(worker).await;
             let detail = if suppress_stderr {
                 reason
@@ -1893,7 +1933,7 @@ impl Runner {
                 Waited::Cancelled => return Err(PluginError::Cancelled),
             };
             let raw_len = line.len();
-            let env: Envelope = serde_json::from_str(&line).map_err(|err| {
+            let env = worker.reply(&line).map_err(|err| {
                 let msg = format!("响应不是合法的协议 JSON：{err}");
                 PluginError::Crashed(if suppress_stderr {
                     msg
@@ -1938,7 +1978,7 @@ impl Runner {
         let mut worker = match alive {
             Some(w) => w,
             None => {
-                self.spawn_and_greet_role(&[], SessionRole::Quick, false, &self.dying, cancel)
+                self.spawn_and_greet_role(&[], SessionRole::Quick, false, None, &self.dying, cancel)
                     .await?
                     .0
             }
@@ -1950,7 +1990,7 @@ impl Runner {
             .expect("内部构造为 JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &req_obj).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -2022,20 +2062,11 @@ impl Runner {
             extra_rw_dirs,
             SessionRole::Worker,
             false,
+            None,
             &self.dying,
             cancel,
         )
         .await
-    }
-
-    async fn spawn_and_greet_with_dying(
-        &self,
-        extra_rw_dirs: &[PathBuf],
-        dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
-        cancel: &CancellationToken,
-    ) -> Result<(Worker, HelloAck), PluginError> {
-        self.spawn_and_greet_role(extra_rw_dirs, SessionRole::Worker, false, dying, cancel)
-            .await
     }
 
     async fn spawn_and_greet_role(
@@ -2043,6 +2074,7 @@ impl Runner {
         extra_rw_dirs: &[PathBuf],
         role: SessionRole,
         suppress_stderr: bool,
+        route: Option<&str>,
         dying: &Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
         cancel: &CancellationToken,
     ) -> Result<(Worker, HelloAck), PluginError> {
@@ -2195,6 +2227,7 @@ impl Runner {
 
         let mut worker = Worker {
             protocol,
+            proxy: String::new(),
             suppress_stderr,
             child: Some(child),
             dying: dying.clone(),
@@ -2225,7 +2258,10 @@ impl Runner {
         let hello = if protocol >= PROTOCOL_V2 {
             let (proxy, speed_limit) = {
                 let st = self.control_state.read().await;
-                (st.proxy.clone(), st.process_speed_limit)
+                (
+                    route.unwrap_or(&st.proxy).to_owned(),
+                    st.process_speed_limit,
+                )
             };
             build_v2_hello(&V2HelloParams {
                 session_mode: mode,
@@ -2251,7 +2287,7 @@ impl Runner {
             })
         };
 
-        if let Err(reason) = send_line(&mut worker, &hello.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &hello).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -2955,6 +2991,7 @@ pub struct HookSession {
 }
 
 struct HookSessionInner {
+    proxy: Option<String>,
     runner: Arc<Runner>,
     account_id: Option<String>,
     work_dir: Option<PathBuf>,
@@ -3158,7 +3195,7 @@ impl HookSessionInner {
             None => {
                 let extra = self.work_dir.as_slice();
                 let spawned = tokio::select! {
-                    res = self.runner.spawn_and_greet_with_dying(extra, &self.dying, &merged) => res,
+                    res = self.runner.spawn_and_greet_role(extra, SessionRole::Worker, false, self.proxy.as_deref(), &self.dying, &merged) => res,
                     () = cancel.cancelled() => {
                         merged.cancel();
                         return Err(PluginError::Cancelled);
@@ -3180,7 +3217,7 @@ impl HookSessionInner {
             .expect("内部构造为 JSON 对象")
             .insert("id".to_owned(), serde_json::Value::from(id));
 
-        if let Err(reason) = send_line(&mut worker, &req_obj.to_string()).await {
+        if let Err(reason) = send_line(&mut worker, &req_obj).await {
             await_worker_stderr(&mut worker).await;
             let detail = with_stderr(&reason, &worker);
             worker.stop().await;
@@ -3391,13 +3428,21 @@ enum Waited {
     Cancelled,
 }
 
-async fn send_line(worker: &mut Worker, line: &str) -> Result<(), String> {
+async fn send_line(worker: &mut Worker, request: &serde_json::Value) -> Result<(), String> {
+    if let Some(proxy) = request.get("proxy").and_then(serde_json::Value::as_str) {
+        if worker.proxy != proxy {
+            worker.stderr.lock().expect("stderr 锁不会中毒").clear();
+            proxy.clone_into(&mut worker.proxy);
+        }
+        // 有凭据的请求不能拼接可能被截断的标准错误。
+        worker.suppress_stderr |= proxy.contains('@');
+    }
     let stdin = worker
         .stdin
         .as_mut()
         .ok_or_else(|| "子进程标准输入已关闭".to_owned())?;
     stdin
-        .write_all(format!("{line}\n").as_bytes())
+        .write_all(format!("{request}\n").as_bytes())
         .await
         .map_err(|error| format!("写入请求失败：{error}"))?;
     stdin
@@ -3488,7 +3533,7 @@ async fn parse_envelope(
             return Err(PluginError::Cancelled);
         }
     };
-    let parsed: Envelope = match serde_json::from_str(&line) {
+    let parsed = match worker.reply(&line) {
         Ok(env) => env,
         Err(error) => {
             let detail = with_stderr(&format!("响应不是合法的协议 JSON：{error}"), &worker);
@@ -3515,6 +3560,11 @@ fn with_stderr(reason: &str, worker: &Worker) -> String {
     if tail.is_empty() {
         reason.to_owned()
     } else {
-        format!("{reason}；{tail}")
+        let detail = format!("{reason}；{tail}");
+        if worker.proxy.is_empty() {
+            detail
+        } else {
+            detail.replace(&worker.proxy, "<redacted>")
+        }
     }
 }

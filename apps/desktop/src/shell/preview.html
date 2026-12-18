@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>
+body{margin:0;background:#040b10;color:#effcff;font:14px system-ui;display:grid;place-items:center;height:100vh}
+video{width:100%;height:100%;position:absolute;object-fit:contain}
+button{position:absolute;bottom:10px;left:10px;background:#041019db;border:1px solid #84e8f099;border-radius:20px;padding:6px 13px;color:#effcff;cursor:pointer}
+button:hover,button:focus-visible{color:#55e6f1;border-color:currentColor}
+audio+button{position:relative;bottom:auto;left:auto}
+</style>
+<@role@ playsinline preload="auto" id="main"></@role@><button disabled>▶ @play@</button>
+<script>
+const main=document.querySelector("#main"), button=document.querySelector("button");
+const sound="@sound@", tracks=[main];
+if(sound)tracks.push(new Audio());
+function stop(){
+    for(const track of tracks)track.pause();
+    button.textContent="▶ @play@";
+}
+function fail(){
+    stop();
+    document.body.textContent="@error@";
+}
+function reset(){
+    stop();
+    for(const track of tracks)track.currentTime=0;
+}
+function url(data,type){
+    return URL.createObjectURL(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],{type:type+"/mp4"}));
+}
+const timer=setTimeout(fail,8000);
+for(const track of tracks){
+    track.onerror=fail;
+    track.onended=reset;
+    track.oncanplay=()=>{
+        if(tracks.every(t=>t.readyState>=3)){
+            clearTimeout(timer);
+            button.disabled=false;
+        }
+    };
+    track.ontimeupdate=()=>{if(track.currentTime>=6)reset();};
+    // 对齐非零起点的音轨时，定位过程也可能触发 waiting。
+    track.onwaiting=()=>{if(!track.seeking&&!track.paused&&track.readyState<3)reset();};
+}
+button.onclick=async()=>{
+    if(!main.paused){stop();return;}
+    if(sound)tracks[1].currentTime=main.currentTime;
+    try{
+        await Promise.all(tracks.map(t=>t.play()));
+        button.textContent="Ⅱ @pause@";
+    }catch(error){
+        if(error.name!=="AbortError")fail();
+    }
+};
+main.src=url("@main@","@role@");
+if(sound)tracks[1].src=url(sound,"audio");
+</script>

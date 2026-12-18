@@ -21,7 +21,9 @@ pub enum Call {
     Choose(Choose),
     Act(Act),
     SetHeaders(SetHeaders),
+    SetProxy(SetProxy),
     ReplaceSource(ReplaceSource),
+    ReselectVideo(Id),
     RedownloadUnconfirmed(Id),
     DismissUnconfirmed(Id),
     Reorder(Reorder),
@@ -78,7 +80,9 @@ impl Call {
             "tasks.choose" => Call::Choose(read(params)?),
             "tasks.act" => Call::Act(read(params)?),
             "tasks.setHeaders" => Call::SetHeaders(read(params)?),
+            "tasks.setProxy" => Call::SetProxy(read(params)?),
             "tasks.replaceSource" => Call::ReplaceSource(read(params)?),
+            "tasks.reselectVideo" => Call::ReselectVideo(read(params)?),
             "tasks.redownloadUnconfirmed" => Call::RedownloadUnconfirmed(read(params)?),
             "tasks.dismissUnconfirmed" => Call::DismissUnconfirmed(read(params)?),
             "tasks.reorder" => Call::Reorder(read(params)?),
@@ -154,6 +158,7 @@ pub struct Id {
 #[serde(deny_unknown_fields)]
 pub struct Paste {
     pub text: String,
+    pub proxy: Option<String>,
     /// 绝对路径；不写时为设置里的保存目录
     pub folder: Option<PathBuf>,
 }
@@ -196,10 +201,16 @@ pub enum Answer {
         folder: Option<PathBuf>,
         name: Option<String>,
     },
+    Tracks {
+        index: usize,
+        audio: Option<usize>,
+    },
     Stream {
         index: usize,
     },
     OpenPage {},
+    FindPlugin {},
+    BackToStreams {},
     Found {},
     Install {},
     SkipInstall {},
@@ -289,6 +300,13 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<NonZeroU64>::deserialize(deserializer)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetProxy {
+    pub id: i64,
+    pub proxy: String,
 }
 
 #[derive(Debug, Deserialize)]

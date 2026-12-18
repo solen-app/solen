@@ -37,6 +37,9 @@ pub fn build(
             )
         })?;
     }
+    // 每个网页视图独立生成随机前缀，只接收本视图注入脚本发来的事件。
+    let prefix = solen_control::new_token()?;
+    let init = script::SCRIPT.replace("@channel@", &prefix);
     let (inbox, events) = Inbox::new();
     let on_event = {
         let inbox = inbox.clone();
@@ -61,13 +64,16 @@ pub fn build(
                     // 不放开自动播放（各引擎照默认）；视频与音频另由网页引擎暂停或静音（WebView::silence_media）
                     .with_autoplay(false)
                     // 播放器常在嵌入的框架里：每一层框架都注入，脚本自己决定在哪层跑（见 script::SCRIPT）
-                    .with_initialization_script_for_main_only(script::SCRIPT, false)
+                    .with_initialization_script_for_main_only(&init, false)
                     .with_ipc_handler({
                         let inbox = inbox.clone();
                         move |request| {
                             let frame = solen_webview::ipc_frame(&request);
-                            let body = request.into_body();
-                            inbox.offer(Engine::Message { body, frame });
+                            let mut body = request.into_body();
+                            if body.starts_with(&prefix) {
+                                body.drain(..prefix.len());
+                                inbox.offer(Engine::Message { body, frame });
+                            }
                         }
                     })
                     .with_document_title_changed_handler({

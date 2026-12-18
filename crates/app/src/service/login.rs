@@ -24,7 +24,7 @@ use crate::{Error, Failure, FailureKind, Kind, Settings, Status, Task, TaskId};
 
 impl Shared {
     /// 准备中插件 `plugin` 说要登录（`failure`）：开登录用的网页，停下等用户（[`crate::PageAsk::Login`]）。登录好了
-    /// 时把读出的 Cookie 并进任务的请求头，返回改后的任务，调用方带着它再解析；不登录了时以 `failure` 结束。
+    /// 时返回任务和本轮有效请求头，只有主来源的 Cookie 写入任务；不登录了时以 `failure` 结束。
     pub(super) async fn login(
         self: &Arc<Self>,
         flow: &Flow,
@@ -32,7 +32,7 @@ impl Shared {
         settings: &Settings,
         failure: Failure,
         plugin: &str,
-    ) -> Result<Task, Stop> {
+    ) -> Result<(Task, Vec<(String, String)>), Stop> {
         let step = Step::Resolving {
             plugin: plugin.to_owned(),
         };
@@ -51,6 +51,10 @@ impl Shared {
         self.leave_page(flow, step)?;
         let effective = self.effective_headers(id, &task.spec.headers);
         let headers = merge_cookies(&effective, &cookies);
+        // 补充来源的登录信息仅属于正在解析的候选。
+        if self.saved_videos(id).is_some() {
+            return Ok((task.clone(), headers));
+        }
         let mut store = lock(&self.store);
         self.live(flow)?;
         let task = self
@@ -62,7 +66,7 @@ impl Shared {
         self.events.send(Event::Changed {
             task: Box::new(task.clone()),
         });
-        Ok(task)
+        Ok((task, headers))
     }
 
     /// 经名额开登录用的网页（打开 `url`，出口照 `proxy`），显示给用户，等到用户说登录好了：返回网页引擎里发往 `url`
@@ -128,7 +132,7 @@ impl Shared {
                     Some(
                         PageEvent::Verdict(_)
                         | PageEvent::Challenge(_)
-                        | PageEvent::Stream(_)
+                        | PageEvent::Stream(_) | PageEvent::Pair(_)
                         | PageEvent::Download(_)
                         | PageEvent::Title(_)
                         | PageEvent::Navigated
@@ -221,7 +225,7 @@ impl Shared {
                 "这里没有内置网页，无法在网页中登录".to_owned(),
             ));
         }
-        let proxy = store::settings(&tx)?.proxy;
+        let proxy = task.proxy.effective(store::settings(&tx)?.proxy);
         self.commit(tx, applied)?;
         let cancel = CancellationToken::new();
         let step = Step::PageQueued {

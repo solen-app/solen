@@ -31,7 +31,9 @@ import {
   utf8JsonByteLength,
 } from "./shared/batch.js";
 import {
+  canChooseVideo,
   classifyMediaResource,
+  formatDuration,
   formatDrmSystem,
   inspectDashManifest,
   inspectHlsManifest,
@@ -61,16 +63,21 @@ let overlayPrefsLoaded = false;
 /** 无痕/私密会话内按站点覆盖视频悬浮按钮开关（仅存内存，绝不写入 storage.local） */
 let sessionOverlayOverrides = {};
 
-/** @type {Map<number, { text: string, at: number }>} 纯内存记录标签页最近一次交接失败原因，供弹窗展示 */
+/** @type {Map<number, { text: string, ok: boolean, at: number }>} 标签页最近一次交接结果，不写入浏览器存储。 */
 const tabLastFeedback = new Map();
 
 const requests = new DownloadRequests();
 
-/** @type {Map<number, Map<string, number>>} Option/Alt 点击的目标和有效期 */
+/** @type {Map<number, Map<string, { until: number, owner: Promise<string | null> }>>} Option/Alt 点击只放行首个匹配的请求 */
 const altBypassByTab = new Map();
 
-/** @type {Map<number, { pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
+let documentSequence = 0;
+/** @typedef {{tabId: number, origin: string, sequence: number}} SourceDocument */
+/** @type {Map<number, { document: SourceDocument, pageUrl: string, incognito: boolean, drmDetected: boolean, drmSystem: string | null, items: Map<string, object> }>} */
 const tabMedia = new Map();
+
+/** @type {Map<number, Promise<SourceDocument | null>>} 空白窗口的首次导航与打开关系可以乱序到达。 */
+const pendingOpeners = new Map();
 
 /** @type {Map<number, ReturnType<typeof setTimeout>>} 按 tabId 防抖推送媒体更新给视频悬浮条 */
 const overlayPushTimers = new Map();
@@ -83,7 +90,7 @@ const pendingDownloads = new Map();
 
 function matchDownload(item, requestId) {
   const request = requests.candidate(item);
-  if (request === null || request?.altBypass || (requestId !== undefined && request?.requestId !== requestId)) {
+  if (request === null || (requestId !== undefined && request?.requestId !== requestId)) {
     pendingDownloads.delete(item.id);
     return;
   }
@@ -248,11 +255,11 @@ async function maybeClearSessionOverlayOverrides(removedTabId = -1) {
   }
 }
 
-function recordTabFeedback(tabId, text) {
+function recordTabFeedback(tabId, text, ok = false) {
   if (typeof tabId !== "number" || tabId < 0 || !text) {
     return;
   }
-  tabLastFeedback.set(tabId, { text: String(text), at: Date.now() });
+  tabLastFeedback.set(tabId, { text: String(text), ok, at: Date.now() });
 }
 
 function consumeTabFeedback(tabId) {
@@ -264,7 +271,27 @@ function consumeTabFeedback(tabId) {
   if (Date.now() - entry.at > 120_000) {
     return null;
   }
-  return entry.text;
+  return { text: entry.text, ok: entry.ok };
+}
+
+// 只给来源页顶层框架发送用户可见的结果。私密窗口不发送文件名，错误不回显请求参数。
+function reportHandoff(request, ctx, filename, text, ok = false) {
+  const { source } = request;
+  const tabId = source?.tabId;
+  const owner = tabMedia.get(tabId);
+  if (!ctx || !owner || owner.document !== source) return;
+  const pageUrl = tabId === request.tabId ? ctx.pageUrl : owner.pageUrl;
+  if (!pageUrl) return;
+  const name = ctx.incognito || owner.incognito ? "" : filename.split(/[\\/]/).pop()
+    .split(/[?#]/)[0].replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/gu, "").slice(0, 120);
+  const summary = name ? text + " · " + name : text;
+  recordTabFeedback(tabId, summary, ok);
+  void sendTabMessage(tabId, {
+    type: "download_feedback", pageUrl, text: summary, ok,
+  }, { frameId: 0 }).catch(() => {
+    // 来源页关闭或不允许内容脚本时，结果仍可在扩展弹窗查看。
+    console.debug("Solen feedback page unavailable", tabId);
+  });
 }
 
 async function syncHostAndRules() {
@@ -275,7 +302,7 @@ async function syncHostAndRules() {
       throw new Error(reply.message || i18nMsg("errRequestFailed", "Invalid host reply"));
     }
     appRunning = reply.appRunning;
-    return { reachable: true, appRunning, hostVersion: reply.hostVersion, rules: reply.rules };
+    return { reachable: true, appRunning, hostVersion: reply.hostVersion, rules: reply.rules, chooseVideo: reply.chooseVideo === true };
   } catch (err) {
     appRunning = false;
     return { reachable: false, appRunning, lastError: err instanceof Error ? err.message : String(err) };
@@ -305,6 +332,7 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
   let bucket = tabMedia.get(tabId);
   if (!bucket) {
     bucket = {
+      document: { tabId, origin: "", sequence: ++documentSequence },
       pageUrl,
       incognito,
       drmDetected: false,
@@ -316,7 +344,46 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
     if (pageUrl) bucket.pageUrl = pageUrl;
     if (incognito) bucket.incognito = true;
   }
+  if (pageUrl && extractHttpHost(pageUrl)) bucket.document.origin = new URL(pageUrl).origin;
   return bucket;
+}
+
+async function downloadSource(details, now) {
+  const { tabId, requestId, type, url } = details;
+  if (tabId < 0) return null;
+  const opener = type === "main_frame" && pendingOpeners.get(tabId);
+  const document = opener ? tabMedia.get(tabId)?.document : getTabMediaBucket(tabId).document;
+  let origin = Promise.resolve(document);
+  if (opener) {
+    pendingOpeners.delete(tabId);
+    const initiator = details.initiator || details.originUrl;
+    const site = extractHttpHost(initiator) && new URL(initiator).origin;
+    origin = opener.then((parent) => site && parent?.origin === site ? parent : document);
+  }
+
+  // 先按请求到达顺序登记，再等待窗口来源。较晚的请求不能抢先或重复消费同一次点击。
+  const claims = new Map();
+  for (const [id, targets] of altBypassByTab) {
+    if (!opener && id !== tabId) continue;
+    const exact = targets.get(url);
+    const button = targets.get("");
+    const key = exact && (!button || exact.until >= button.until) ? url : "";
+    const click = targets.get(key);
+    if (!click || now >= click.until) continue;
+    click.owner = Promise.all([click.owner, origin]).then(([owner, source]) => {
+      if (owner !== null || source?.tabId !== id) return owner;
+      if (targets.get(key) === click) targets.delete(key);
+      return requestId;
+    });
+    claims.set(id, click.owner);
+  }
+  const source = await origin;
+  if (!source) return null;
+  return { source, altBypass: (await claims.get(source.tabId)) === requestId };
+}
+
+function frameMedia(bucket, frameId) {
+  return bucket ? [...bucket.items.values()].filter((item) => item.frameId === frameId) : [];
 }
 
 function scheduleOverlayMediaPush(tabId) {
@@ -330,14 +397,32 @@ function scheduleOverlayMediaPush(tabId) {
     overlayPushTimers.delete(tabId);
     const bucket = tabMedia.get(tabId);
     if (!bucket) return;
-    void sendTabMessage(tabId, {
-      type: "overlay_media_updated",
-      drmDetected: Boolean(bucket.drmDetected),
-      drmSystem: bucket.drmSystem || null,
-      media: Array.from(bucket.items.values()),
-    });
+    // 媒体地址可能携带签名。跨框架只广播限制状态。
+    const frames = bucket.drmDetected ? [null] :
+      new Set([...bucket.items.values()].map((item) => item.frameId).filter(Number.isInteger));
+    for (const frameId of frames) {
+      void sendTabMessage(tabId, {
+        type: "overlay_media_updated",
+        drmDetected: Boolean(bucket.drmDetected),
+        drmSystem: bucket.drmSystem || null,
+        media: frameId === null ? [] : frameMedia(bucket, frameId),
+      }, frameId === null ? undefined : { frameId }).catch(() => {
+        console.debug("Solen overlay frame unavailable", tabId, frameId);
+      });
+    }
   }, 150);
   overlayPushTimers.set(tabId, timer);
+}
+
+// 同一地址在不同框架中的登录上下文不同。低延迟 HLS 刷新只更新地址，不占用新名额。
+function mediaKey(rawItem) {
+  const url = new URL(rawItem.url);
+  url.hash = "";
+  if (rawItem.format === "HLS") {
+    url.search = url.search.slice(1).split("&")
+      .filter((part) => !/^_HLS_(msn|part|skip)(=|$)/.test(part)).join("&");
+  }
+  return JSON.stringify([rawItem.frameId ?? null, url.href]);
 }
 
 function recordMediaItem(tabId, rawItem) {
@@ -345,16 +430,23 @@ function recordMediaItem(tabId, rawItem) {
     return;
   }
   const bucket = getTabMediaBucket(tabId, rawItem.pageUrl || "", Boolean(rawItem.incognito));
-  const existing = bucket.items.get(rawItem.url);
+  const key = mediaKey(rawItem);
+  const existing = bucket.items.get(key);
   const drm = Boolean(rawItem.drm || existing?.drm || bucket.drmDetected);
   const drmSystem = rawItem.drmSystem || existing?.drmSystem || bucket.drmSystem || null;
-  const downloadable = rawItem.downloadable ?? existing?.downloadable ?? true;
+  // DOM 和清单元数据不表示请求方法。只有同一框架内实际成功的 GET 能解除方法限制。
+  const nonGet = existing?.nonGet === false ? false : rawItem.nonGet ?? existing?.nonGet;
+  const downloadable = !nonGet && (rawItem.downloadable ?? existing?.downloadable ?? true);
   const merged = {
-    url: rawItem.url,
+    url: existing?.nonGet === false && rawItem.nonGet !== false ? existing.url : rawItem.url,
+    key,
+    frameId: rawItem.frameId ?? null,
+    nonGet,
     format: rawItem.format || existing?.format || "MEDIA",
     filename: rawItem.filename || existing?.filename || deriveNameFromUrl(rawItem.url),
     sizeBytes: rawItem.sizeBytes ?? existing?.sizeBytes ?? null,
     durationSec: rawItem.durationSec ?? existing?.durationSec ?? null,
+    title: rawItem.title || existing?.title || null,
     quality: rawItem.quality || existing?.quality || null,
     width: rawItem.width ?? existing?.width ?? null,
     height: rawItem.height ?? existing?.height ?? null,
@@ -366,7 +458,7 @@ function recordMediaItem(tabId, rawItem) {
     status: resolveSupportStatus({ downloadable, drm }),
     seenAt: existing?.seenAt || Date.now(),
   };
-  bucket.items.set(rawItem.url, merged);
+  bucket.items.set(key, merged);
   if (bucket.items.size > MAX_MEDIA_PER_TAB) {
     const oldestKey = bucket.items.keys().next().value;
     if (oldestKey) bucket.items.delete(oldestKey);
@@ -594,14 +686,10 @@ async function buildBatchSubmissionItems(rawEntries, { pageUrl, cookieStoreId, i
   return out;
 }
 
-async function handleContextDownloadAllLinks(info, tab) {
-  const tabId = tab?.id ?? -1;
-  if (tabId < 0) {
-    return;
-  }
-  const ctx = await resolveTabContext(tabId, Boolean(tab?.incognito));
+async function submitContextLinks(info, tab, ctx, source) {
+  const tabId = tab.id;
   const pageUrl = ctx.pageUrl || info.pageUrl || "";
-  const pageTitle = ctx.pageTitle || tab?.title || "";
+  const pageTitle = ctx.pageTitle || tab.title || "";
 
   let rawLinks = [];
   // 若右键发生在子 frame，优先尝试采集该 frame 的选区链接
@@ -627,48 +715,76 @@ async function handleContextDownloadAllLinks(info, tab) {
   }
 
   const collected = collectDownloadableLinks(rawLinks, pageUrl, MAX_BATCH_ITEMS);
-  if (collected.length === 0) {
-    recordTabFeedback(
-      tabId,
-      api.i18n.getMessage("batchNoLinks") || "No downloadable links found on this page or selection",
-    );
-    return;
-  }
-
-  try {
-    if (collected.length === 1) {
-      const reply = await submitSingleDownload({
-        mode: "manual",
-        url: collected[0].url,
-        pageUrl,
-        filename: collected[0].filename || "",
-        incognito: ctx.incognito,
-        cookieStoreId: ctx.cookieStoreId,
-        method: "GET",
-        strictSameSiteCookies: true,
-      });
-      if (!reply || !reply.ok || !reply.accepted) {
-        recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
-      }
-      return;
-    }
-    const items = await buildBatchSubmissionItems(collected, {
+  if (tabMedia.get(tabId)?.document !== source) return;
+  if (collected.length === 0) return { code: "no-links" };
+  if (collected.length === 1) {
+    return submitSingleDownload({
+      mode: "manual",
+      url: collected[0].url,
       pageUrl,
-      cookieStoreId: ctx.cookieStoreId,
+      filename: collected[0].filename || "",
       incognito: ctx.incognito,
+      cookieStoreId: ctx.cookieStoreId,
       strictSameSiteCookies: true,
     });
-    const reply = await submitBatchDownload({
-      pageUrl,
-      pageTitle,
-      incognito: ctx.incognito,
-      items,
-    });
-    if (!reply || !reply.ok || !reply.accepted) {
-      recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+  }
+  const items = await buildBatchSubmissionItems(collected, {
+    pageUrl,
+    cookieStoreId: ctx.cookieStoreId,
+    incognito: ctx.incognito,
+    strictSameSiteCookies: true,
+  });
+  return submitBatchDownload({ pageUrl, pageTitle, incognito: ctx.incognito, items });
+}
+
+// 建单后回写失败时，宿主也可能返回 accepted: false，不能据此引导用户重复提交。
+function handoffOutcome(reply) {
+  if (reply?.ok === true && reply.accepted === true) return "accepted";
+  if (reply?.accepted === false && !["bridge-error", "create-failed"].includes(reply.code)) return "declined";
+  return "unknown";
+}
+
+function unknownHandoff() {
+  return i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again.");
+}
+
+async function handleContextDownload(info, tab) {
+  const tabId = tab?.id ?? -1;
+  const all = info.menuItemId === CONTEXT_MENU_DOWNLOAD_ALL_ID;
+  const url = info.linkUrl || info.srcUrl;
+  if (tabId < 0 || (!all && (info.menuItemId !== CONTEXT_MENU_DOWNLOAD_ID || !url))) return;
+  const source = getTabMediaBucket(tabId, tab.url, Boolean(tab.incognito)).document;
+  const ctx = await resolveTabContext(tabId, Boolean(tab.incognito));
+  if (tabMedia.get(tabId)?.document !== source) return;
+  const report = (text, ok) => reportHandoff({ tabId, source }, ctx, "", text, ok);
+  try {
+    const reply = all
+      ? await submitContextLinks(info, tab, ctx, source)
+      : await submitSingleDownload({
+          mode: "manual",
+          url,
+          pageUrl: info.pageUrl || ctx.pageUrl,
+          filename: "",
+          incognito: ctx.incognito,
+          cookieStoreId: ctx.cookieStoreId,
+        });
+    const outcome = handoffOutcome(reply);
+    if (outcome === "accepted") {
+      report(reply.kind === "batch" ? i18nMsg("btnBatchSent", "Sent to batch preview")
+        : i18nMsg("handoffAdded", "Added to Solen"), true);
+    } else if (reply?.code === "no-links") {
+      report(i18nMsg("batchNoLinks", "No downloadable links found on this page or selection"));
+    } else if (reply?.code === "frame-too-large") {
+      report(i18nMsg("errBatchTooLarge", "Select fewer links and retry."));
+    } else if (outcome === "unknown") {
+      report(unknownHandoff());
+    } else if (reply?.appRunning === false) {
+      report(i18nMsg("overlayErrorNotRunning", "Solen is not running"));
+    } else {
+      report(i18nMsg("errSolenRejected", "Solen rejected the download request"));
     }
-  } catch (err) {
-    recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
+  } catch {
+    report(unknownHandoff());
   }
 }
 
@@ -679,27 +795,44 @@ function markDownloadHandled(id) {
 
 async function evaluateAndTakeoverDownload(item) {
   const request = requests.match(item);
-  if (!request || request.altBypass || item.state !== "in_progress" || item.paused || handledDownloads.has(item.id)) {
+  if (!request || item.state !== "in_progress" || item.paused || handledDownloads.has(item.id)) {
     return;
   }
   markDownloadHandled(item.id);
+  const origin = await request.origin;
+  if (!origin || origin.altBypass || requests.candidate(item) !== request) return;
   const { tabId, url: downloadUrl, hosts } = request;
+  const { source } = origin;
+  const handoff = { tabId, source };
+  const filename = item.filename || "";
+  let accepted = false;
+  let canceled = false;
+  const declined = i18nMsg("handoffRejected", "Solen did not take over. Check browser downloads.");
+  let failure = declined;
+  let ctx;
   try {
-    const [host, ctx] = await Promise.all([
+    let host;
+    [host, ctx] = await Promise.all([
       syncHostAndRules(),
       resolveTabContext(tabId, Boolean(item.incognito)),
     ]);
+    // Firefox 容器标签可能先于下载通知关闭。只使用浏览器为这次请求确认的存储区。
+    const stores = new Set([request.cookieStoreId, item.cookieStoreId, ctx.cookieStoreId].filter(Boolean));
+    const [store] = stores;
+    if (stores.size > 1 || (!store && (ctx.incognito || bridge.browser === "firefox")) ||
+        (store && isPrivateCookieStore(store) !== ctx.incognito)) return;
     // 站点规则需要知道来源，但不能用当前标签页重建被浏览器隐藏的 Referer。
     const referrer = item.referrer || "";
-    if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl)) {
+    const sourceOrigin = source.origin;
+    if (isHttpsDowngrade(ctx.pageUrl, downloadUrl) || isHttpsDowngrade(referrer, downloadUrl) ||
+        isHttpsDowngrade(sourceOrigin, downloadUrl)) {
       return;
     }
-    const resolvedFilename = item.filename || "";
 
     const verdict = shouldAutoTakeover({
       url: downloadUrl,
-      referrer: referrer || ctx.pageUrl,
-      filename: resolvedFilename,
+      referrer: referrer || sourceOrigin || ctx.pageUrl,
+      filename,
       fileSize: item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : request.sizeBytes,
       method: "GET",
       hosts,
@@ -710,31 +843,42 @@ async function evaluateAndTakeoverDownload(item) {
     if (!verdict.takeover) return;
 
     // 下载通知可能先于同址 POST。握手、读取 Cookie 和暂停期间到达的新请求会使原匹配失效。
-    const headers = await collectHeaders(downloadUrl, referrer, ctx.cookieStoreId, ctx.incognito);
+    const headers = await collectHeaders(downloadUrl, referrer, store, ctx.incognito);
     if (requests.candidate(item) !== request) return;
 
     // Chromium 在 suggest 前不会完成下载。Firefox 不提供此事件，先暂停，拒绝或通信失败时恢复。
     const pause = !api.downloads.onDeterminingFilename;
     if (pause) {
-      await promisify(api.downloads.pause.bind(api.downloads), item.id);
+      try {
+        await promisify(api.downloads.pause.bind(api.downloads), item.id);
+      } catch (error) {
+        // 文件可能在读取规则和请求头期间已保存。此时未向宿主提交下载。
+        const [current] = await promisify(api.downloads.search.bind(api.downloads), { id: item.id });
+        if (current?.state === "complete") return;
+        throw error;
+      }
     }
-    let accepted = false;
     try {
       if (pause && requests.candidate(item) !== request) return;
+      failure = unknownHandoff();
       const reply = await sendSingleDownload({
         mode: "auto",
         url: downloadUrl,
         pageUrl: referrer,
-        filename: resolvedFilename ? resolvedFilename.split(/[\\/]/).pop() : "",
+        filename: filename.split(/[\\/]/).pop(),
         incognito: ctx.incognito,
         method: "GET",
       }, headers);
-      accepted = reply?.ok === true && reply.accepted === true;
+      const outcome = handoffOutcome(reply);
+      accepted = outcome === "accepted";
       if (!accepted) {
-        recordTabFeedback(tabId, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
+        if (outcome === "declined") failure = declined;
+        reportHandoff(handoff, ctx, filename, failure);
         return;
       }
       await promisify(api.downloads.cancel.bind(api.downloads), item.id);
+      canceled = true;
+      reportHandoff(handoff, ctx, filename, i18nMsg("handoffAdded", "Added to Solen"), true);
       // cancel 也可能在下载已完成时成功返回，绝不删除已完成的历史。
       await promisify(api.downloads.erase.bind(api.downloads), { id: item.id, state: "interrupted", error: "USER_CANCELED" });
     } finally {
@@ -742,8 +886,13 @@ async function evaluateAndTakeoverDownload(item) {
         await promisify(api.downloads.resume.bind(api.downloads), item.id);
       }
     }
-  } catch (err) {
-    recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
+  } catch {
+    if (canceled && source === tabMedia.get(source.tabId)?.document) {
+      recordTabFeedback(source.tabId, i18nMsg("handoffHistory", "Added to Solen. Could not clear browser download history."));
+    } else {
+      reportHandoff(handoff, ctx, filename, accepted
+        ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.") : failure);
+    }
   }
 }
 
@@ -759,19 +908,60 @@ async function getActiveTabSafe() {
   }
 }
 
-async function inspectManifestForTab(tabId, url, format, incognito) {
+async function chooseVideo(msg) {
+  const tab = await getActiveTabSafe();
+  const bucket = tabMedia.get(msg.tabId);
+  const invalid = () => new Error(i18nMsg("errNoDownloadableMedia", "No downloadable media items selected"));
+  if (!tab || tab.id !== msg.tabId || tab.url !== msg.pageUrl || !bucket ||
+      bucket.pageUrl !== tab.url || bucket.drmDetected || !Array.isArray(msg.keys) || !msg.keys.length) {
+    throw invalid();
+  }
+  const selected = [...new Set(msg.keys)].map((key) => bucket.items.get(key));
+  if (selected.length !== msg.keys.length || !selected.every((item) => item && canChooseVideo(item))) throw invalid();
+  const incognito = Boolean(tab.incognito || bucket.incognito);
+  const store = await resolveCookieStoreId(tab.id, incognito, tab.cookieStoreId);
+  const origin = new URL(tab.url).origin;
+  const items = await Promise.all(selected.map(async (item) => {
+    if (item.pageUrl !== tab.url) throw invalid();
+    const { url, frameId, drm, downloadable } = item;
+    const headers = new URL(url).origin === origin && frameId === 0
+      ? await collectHeaders(url, origin + "/", store, incognito, { strictSameSiteCookies: true })
+      : buildTargetHeaders({ targetUrl: url, userAgent: navigator.userAgent });
+    const label = item.title || (["HLS", "DASH"].includes(item.format) ? null :
+      [item.quality, formatDuration(item.durationSec)].filter(Boolean).join(" · ") || null);
+    return { url, frameId, headers, label, drm, downloadable };
+  }));
+  const current = await getActiveTabSafe();
+  if (current?.id !== tab.id || current.url !== tab.url || tabMedia.get(tab.id) !== bucket ||
+      bucket.drmDetected || !selected.every((item) => {
+        const current = bucket.items.get(item.key);
+        return current?.url === item.url && canChooseVideo(current);
+      })) {
+    throw invalid();
+  }
+  const payload = { pageUrl: tab.url, incognito, items };
+  if (utf8JsonByteLength(payload) > MAX_BATCH_FRAME_BYTES) {
+    throw new Error(i18nMsg("errBatchTooLarge", "Select fewer videos and retry."));
+  }
+  return bridge.request("choose_video", payload, 10_000);
+}
+
+async function inspectManifestForTab(tabId, url, format, incognito, frameId) {
   // 私密窗口不额外发起持久化侧探测，仅使用已有响应/EME 信号
   if (incognito || (format !== "HLS" && format !== "DASH")) {
     return;
   }
+  const bucket = tabMedia.get(tabId);
   try {
     const resp = await fetch(url, { method: "GET", credentials: "include" });
     if (!resp.ok) return;
     const text = await resp.text();
     if (text.length > 512 * 1024) return;
+    if (bucket !== tabMedia.get(tabId) || bucket?.items.get(mediaKey({url, format, frameId}))?.url !== url) return;
     const parsed = format === "HLS" ? inspectHlsManifest(text) : inspectDashManifest(text);
     recordMediaItem(tabId, {
       url,
+      frameId,
       format,
       quality: parsed.quality,
       width: parsed.width,
@@ -835,37 +1025,7 @@ if (api.downloads?.onDeterminingFilename) {
 
 if (api.contextMenus?.onClicked) {
   api.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId === CONTEXT_MENU_DOWNLOAD_ALL_ID) {
-      void handleContextDownloadAllLinks(info, tab);
-      return;
-    }
-    if (info.menuItemId !== CONTEXT_MENU_DOWNLOAD_ID) {
-      return;
-    }
-    const targetUrl = info.linkUrl || info.srcUrl;
-    if (!targetUrl) {
-      return;
-    }
-    void (async () => {
-      const ctx = await resolveTabContext(tab?.id ?? -1, Boolean(tab?.incognito));
-      const pageUrl = info.pageUrl || ctx.pageUrl;
-      try {
-        const reply = await submitSingleDownload({
-          mode: "manual",
-          url: targetUrl,
-          pageUrl,
-          filename: "",
-          incognito: ctx.incognito,
-          cookieStoreId: ctx.cookieStoreId,
-          method: "GET",
-        });
-        if (!reply || !reply.ok || !reply.accepted) {
-          recordTabFeedback(tab?.id ?? -1, reply?.message || i18nMsg("errSolenRejected", "Solen rejected the download request"));
-        }
-      } catch (err) {
-        recordTabFeedback(tab?.id ?? -1, err instanceof Error ? err.message : String(err));
-      }
-    })();
+    void handleContextDownload(info, tab);
   });
 }
 
@@ -873,10 +1033,7 @@ if (api.webRequest) {
   api.webRequest.onBeforeRequest.addListener(
     (details) => {
       const now = Date.now();
-      const targets = altBypassByTab.get(details.tabId);
-      const key = targets?.has(details.url) ? details.url : "";
-      const bypass = now < (targets?.get(key) ?? 0);
-      if (requests.observe(details, now, bypass) && bypass) targets.delete(key);
+      requests.observe(details, now, () => downloadSource(details, now));
       // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
       for (const { item, requestId } of pendingDownloads.values()) {
         if (requestId === undefined && item.url === details.url) matchDownload(item);
@@ -905,9 +1062,13 @@ if (api.webRequest) {
       if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 400) return;
       const classified = classifyMediaResource(details.url, contentType);
       if (!classified) return;
+      const bucket = getTabMediaBucket(details.tabId);
       void (async () => {
         const ctx = await resolveTabContext(details.tabId);
+        if (tabMedia.get(details.tabId) !== bucket || !ctx.pageUrl) return;
         recordMediaItem(details.tabId, {
+          frameId: details.frameId >= 0 ? details.frameId : null,
+          nonGet: details.method !== "GET",
           url: details.url,
           format: classified.format,
           downloadable: classified.downloadable,
@@ -916,8 +1077,8 @@ if (api.webRequest) {
           pageUrl: ctx.pageUrl,
           incognito: ctx.incognito,
         });
-        if (classified.format === "HLS" || classified.format === "DASH") {
-          void inspectManifestForTab(details.tabId, details.url, classified.format, ctx.incognito);
+        if (details.method === "GET" && (classified.format === "HLS" || classified.format === "DASH")) {
+          void inspectManifestForTab(details.tabId, details.url, classified.format, ctx.incognito, details.frameId >= 0 ? details.frameId : null);
         }
       })();
     },
@@ -927,6 +1088,24 @@ if (api.webRequest) {
 }
 
 if (api.tabs) {
+  api.tabs.onCreated.addListener((tab) => {
+    if (tab.id == null || (tab.url && tab.url !== "about:blank")) return;
+    const { id, incognito } = tab;
+    getTabMediaBucket(id, "", Boolean(incognito));
+    const created = documentSequence;
+    const parent = (current) => {
+      const entry = tabMedia.get(current?.openerTabId);
+      if (!entry || entry.document.sequence > created || entry.incognito !== Boolean(incognito)) return null;
+      return entry.document;
+    };
+    // 独立窗口创建时可能尚无 openerTabId。首次导航直接持有查询，避免在应答前丢失来源。
+    const opener = tab.openerTabId == null
+      ? promisify(api.tabs.get.bind(api.tabs), id).then(parent, () => null)
+      : Promise.resolve(parent(tab));
+    pendingOpeners.set(id, opener);
+    // Firefox 可能先关闭临时标签，再送达下载请求。
+    setTimeout(() => pendingOpeners.delete(id), METHOD_CACHE_TTL_MS);
+  });
   api.tabs.onRemoved.addListener((tabId) => {
     tabMedia.delete(tabId);
     altBypassByTab.delete(tabId);
@@ -939,10 +1118,13 @@ if (api.tabs) {
     void maybeClearSessionOverlayOverrides(tabId);
   });
   api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (changeInfo.status === "loading" && changeInfo.url) {
+    if (changeInfo.status === "loading" || changeInfo.url) {
+      const url = changeInfo.url || tab.url;
+      // 新标签的初始空白页可能先于目标地址加载。
+      if (url && url !== "about:blank") pendingOpeners.delete(tabId);
       tabMedia.delete(tabId);
       tabLastFeedback.delete(tabId);
-      getTabMediaBucket(tabId, changeInfo.url, Boolean(tab?.incognito));
+      getTabMediaBucket(tabId, url, Boolean(tab?.incognito));
     }
   });
 }
@@ -956,6 +1138,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "alt_bypass") {
     if (sender.tab && typeof sender.tab.id === "number") {
       const tabId = sender.tab.id;
+      getTabMediaBucket(tabId, sender.tab.url, Boolean(sender.tab.incognito));
       const targets = altBypassByTab.get(tabId) ?? new Map();
       if (!msg.enabled) {
         targets.delete("");
@@ -963,11 +1146,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true });
         return false;
       }
-      const until = Date.now() + ALT_BYPASS_WINDOW_MS;
-      targets.set(msg.url, until);
+      const click = { until: Date.now() + ALT_BYPASS_WINDOW_MS, owner: Promise.resolve(null) };
+      targets.set(msg.url, click);
       altBypassByTab.set(tabId, targets);
       setTimeout(() => {
-        if (targets.get(msg.url) === until) targets.delete(msg.url);
+        if (targets.get(msg.url) === click) targets.delete(msg.url);
         if (!targets.size && altBypassByTab.get(tabId) === targets) altBypassByTab.delete(tabId);
       }, ALT_BYPASS_WINDOW_MS);
     }
@@ -986,9 +1169,12 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (classified) {
         recordMediaItem(tabId, {
           url: entry.url,
+          frameId: sender.frameId,
+          drm: entry.drm,
           format: classified.format,
           downloadable: classified.downloadable,
-          quality: entry.quality || null,
+          title: entry.title,
+          quality: ["HLS", "DASH"].includes(classified.format) ? null : entry.quality,
           width: entry.width ?? null,
           height: entry.height ?? null,
           durationSec: entry.durationSec || null,
@@ -1043,7 +1229,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         appRunning,
         drmDetected: Boolean(bucket?.drmDetected),
         drmSystem: bucket?.drmSystem || null,
-        media: bucket ? Array.from(bucket.items.values()) : [],
+        media: frameMedia(bucket, sender.frameId),
       });
     })();
     return true;
@@ -1096,7 +1282,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const ctx = await resolveTabContext(tabId, Boolean(sender.tab.incognito));
       const bucket = tabMedia.get(tabId);
       const targetUrl = String(msg.url || "");
-      const item = bucket?.items.get(targetUrl);
+      const item = bucket && [...bucket.items.values()].find((entry) =>
+        entry.url === targetUrl && entry.frameId === (sender.frameId ?? null));
       if (bucket?.drmDetected || item?.drm || item?.status === "drm") {
         sendResponse({
           ok: false,
@@ -1106,7 +1293,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      if (item && item.status !== "supported") {
+      const differentFrame = !item && bucket && [...bucket.items.values()].some((entry) => entry.url === targetUrl);
+      if (differentFrame || (item && item.status !== "supported")) {
         sendResponse({
           ok: false,
           accepted: false,
@@ -1174,7 +1362,7 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
         return;
       }
-      const allItems = bucket ? Array.from(bucket.items.values()) : [];
+      const allItems = frameMedia(bucket, sender.frameId);
       const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
       if (selected.length === 0) {
         sendResponse({
@@ -1223,6 +1411,18 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (["popup_choose_video", "popup_download_media", "popup_download_media_batch", "popup_state"].includes(msg.type) &&
+      (sender.id !== api.runtime.id || sender.url !== api.runtime.getURL("popup/popup.html"))) {
+    sendResponse({ ok: false, accepted: false, code: "invalid-caller" });
+    return false;
+  }
+  if (msg.type === "popup_choose_video") {
+    chooseVideo(msg).then(sendResponse, (err) => sendResponse({
+      ok: false, accepted: false, message: err instanceof Error ? err.message : String(err),
+    }));
+    return true;
+  }
+
   // 来自弹窗：获取当前状态、本页嗅探到的媒体列表与当前站点视频悬浮按钮开关
   if (msg.type === "popup_state") {
     void (async () => {
@@ -1265,8 +1465,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = await getActiveTabSafe();
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
-      const item = bucket?.items.get(msg.url);
-      if (!item) {
+      const item = bucket?.items.get(msg.key);
+      if (!item || bucket.drmDetected || tabId !== msg.tabId || tab?.url !== msg.pageUrl || item.pageUrl !== tab.url) {
         sendResponse({ ok: false, message: i18nMsg("errNoDownloadableMedia", "No downloadable media items selected") });
         return;
       }
@@ -1315,9 +1515,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const tab = await getActiveTabSafe();
       const tabId = tab?.id ?? -1;
       const bucket = tabMedia.get(tabId);
-      const allItems = bucket ? Array.from(bucket.items.values()) : [];
-      const selected = filterSelectableMediaItems(allItems, Array.isArray(msg.urls) ? msg.urls : []);
-      if (selected.length === 0) {
+      const keys = Array.isArray(msg.keys) ? msg.keys : [];
+      const selected = keys.map((key) => bucket?.items.get(key));
+      if (!selected.length || bucket?.drmDetected || tabId !== msg.tabId || tab?.url !== msg.pageUrl ||
+          new Set(keys).size !== keys.length || selected.some((item) =>
+            !item || item.pageUrl !== tab.url || item.drm || !item.downloadable || item.status !== "supported")) {
         sendResponse({
           ok: false,
           accepted: false,

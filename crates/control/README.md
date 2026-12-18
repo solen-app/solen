@@ -30,14 +30,16 @@ solen --control-port 0    # 0 为由系统分配端口
 |---|---|---|
 | `tasks.list` | | `{ tasks }` |
 | `tasks.get` | `id` | `{ task }` |
-| `tasks.paste` | `text`，`folder?` | `{ lines }`：各行为 `{ id }` 或 `{ text, error }` |
+| `tasks.paste` | `text`，`folder?`，`proxy?` | `{ lines }`：各行为 `{ id }` 或 `{ text, error }` |
 | `tasks.choose` | `id`，`answer` | |
 | `tasks.act` | `id`，`action` | `discard` 为 `{ leftovers }`，其余为 `{}` |
 | `tasks.setHeaders` | `id`，`headers`：`[[名, 值], …]` | |
 | `tasks.replaceSource` | `id`，`source`：`{ kind: "source-page" }` \| `{ kind: "plugin" }` \| `{ kind: "paste", text }` | `{ outcome: "resumed" \| "opening-page" \| "unconfirmed", unconfirmedSource? }` |
+| `tasks.reselectVideo` | id | 返回新任务的编号 { id }。本次会话的非私密候选可直接重选，缓存已清除时打开来源页。另存时自动编号。 |
 | `tasks.redownloadUnconfirmed` | `id` | `{ id }`：保持原任务已下数据不动，自动编号另存新建的任务编号 |
 | `tasks.dismissUnconfirmed` | `id` | 清除未确认换源状态，返回 `{}` |
 | `tasks.reorder` | `id`，`before?`（任务编号，省略或 null 移到末尾） | |
+| `tasks.setProxy` | `id`，`proxy`（暂停、失败、排队或等待选片、画质、确认的 HTTP 任务） | |
 | `tasks.setSpeedLimit` | `id`，`limit`（字节每秒，null 为不限；必填，对直播或超过 `i64::MAX` 报 `invalid-input`） | |
 | `tasks.diagnose` | `id` | `{ checks }`：按 `bad → warn → ok` 排序的 BT 诊断项（`{ item, level, text }`） |
 | `bt.checkNetwork` | | `{ checks, verdict }`：BT 网络检测报告 |
@@ -83,6 +85,7 @@ solen --control-port 0    # 0 为由系统分配端口
 - `settings.get` 的 `language` 为 `system`（默认，跟随系统）、`zh-Hans`、`zh-Hant` 或 `en`，`effectiveLanguage` 为实际语言。用 `settings.set` 写入 `language`，省略时保留原值，其他值（包括 null）使整次请求失败。`webPreference`（`compatible` / `quality`）与 `maxHeight`（画质短边像素上限，`null` 为不限）同时作用于直链 HLS / DASH 与网页视频；设定 `maxHeight` 且未开启开始前确认时，自动选短边不高于上限的最优档，所有标明分辨率的候选均高于上限时自动回退选短边最小的最低档直接下载。
 - `settings.get` / `settings.set` 同时包含队列、文件、剪贴板监听、BT 与浏览器扩展设置：`maxConcurrent`（1–10，默认 3；越界报 `out-of-range`）、`downloadLimit`（全局下载限速，字节每秒或 `null`；超过 `i64::MAX` 报 `invalid-input`）、`categorize`（按类型分目录开关）、`categories`（`video` / `audio` / `archive` / `document` / `program` / `torrent` / `other` 各自的 `extensions` 与 `folder`）、`onDuplicate`（`auto-number` 或 `ask`）、`checksum`（`sha256`、`sha256-md5` 或 `off`）、`clipboardMonitor`（是否监听系统剪贴板可下载链接，默认 `false`）、`torrentPort`（BT 监听端口 1024–65535 或 `null` 随机；越界报 `out-of-range`，端口被占用报 `torrent` + `reason: "port-in-use"`）、`dhtBootstrapNodes`（自定义 DHT 引导节点字符串数组，空数组恢复内置多组引导节点）、`browser`（`{ autoTakeover, minSizeBytes, extensions, excludedSites }`）。
 - 任务的 `status.kind` 除已有取值外新增 `queued`（排队中）；任务对象包含 `expired`（是否因下载地址过期或上游返回网页而停在待换源恢复态）、`sourceBrowser`（来源浏览器 `chrome` / `edge` / `firefox` 或 `null`）、`queuePos`（队列顺序值）、`speedLimit`（单任务限速，字节每秒或 `null`）、`checksums`（`{ sha256, md5 }`，未算完或未开启时各键为 `null`）、`expectedChecksum`（期望校验值或 `null`）、`overwrite`（是否覆盖已有输出）与 `renamedFrom`（自动编号避开重名时的原文件名或 `null`）、`pluginAccount`（绑定的插件账号编号或 `null`）、`webSavedBytes`（网页任务低频持久化已下字节数）及 `batchId`（所属批次编号或 `null`）。`tasks.list` 与 `tasks.get` 返回的任务快照另含 `unconfirmedSource`（换源核对未通过时的 `{ reasons: [{ code, text }], downloadedBytes, suggestedSaveAs }` 或 `null`）与 `replaceablePlugin`（可重新解析该任务的插件 `{ id, name, name_i18n }` 或 `null`）。
+- 任务的 `proxy` 可指定 `inherit`（跟随应用，默认）、`direct`、`system` 或完整代理 URL。粘贴时指定，从首次识别起生效。`tasks.setProxy` 只修改该任务，下次开始时生效。选片时若全部探测失败，修改代理会重新探测。任务失败后用 `tasks.act` 的 `resume` 重试。任务快照和事件将代理 URL 表示为 `custom`，不返回地址与口令。共享进程的常驻插件仅支持跟随应用。
 - `tasks.paste` 与 `batches.paste` 的 `text` 每行一条链接（可混合单行 cURL 命令），一次最多 2000 行。`folder` 为绝对路径，不写时为设置里的保存目录（并遵循按类型分目录设置）。`tasks.paste` 逐行新建单任务。
 - `batches.paste` 和 `batches.importPaths` 默认在有效项达到 2 条时先预览。传入 `"previewMixed": true` 时与桌面端一致，至少有 2 项输入就先预览，无效项显示为「无法下载」，不参与下载。空行忽略，整段粘贴的一条多行 cURL 算 1 项。仅有 1 项输入时仍走单任务流程。批次预览中的无效输入只保留原因和位置，`rawText`、`mergedLines` 中的 `#3` 表示原文第 3 行，`#2:3` 表示第 2 个文件的第 3 行。
 - 批次对象 `batch` 包含 `id`、`title`、`source`（`kind: "paste" \| "text-file" \| "torrents" \| "plugin" \| "extension"`，其中 `plugin` 含 `pluginId`、`sourceName`、`accountId`［可为 `null`，仅为非敏感账号标识］，`extension` 含 `browser`、`pageTitle`、`pageUrl`）、`phase`（`"previewing"` 或 `"active"`）、`originalCount`、`mergedDuplicateCount`、`showsVideoPreferences`、`previewFirstFileName`、`createdAt`、`startedAt`、`preferences` 与 `items`。插件 `browse` 返回的非空 `entries`（含单条与多条）均经 `source.kind == "plugin"` 进入批量预览确认，确认开始时仅对仍由同一插件认领的条目继承 `accountId`。每个条目 `items[]` 包含 `id`、`ordinal`、`title`、`rawText`、`mergedLines`、`mergedBasis`、`url`、`headers`、`checked`、`canCheck`、`mediaKind`（`"unknown" \| "file" \| "hls" \| "dash" \| "web-video" \| "web-page" \| "torrent" \| "cloud"`）、`probeState`（`state` 为 `"probing"`、`"ready"`、`"needs-attention"` 或 `"unusable"`）、`meta`（含 `exactSize`、`duration` 毫秒、`selectedVideoKey`、`hasVideo`、`contentId` 等 camelCase 字段）、`duplicate`（`kind` 为 `"none"`、`"existing-task"` 或 `"suspected"`）、`overrides`（`maxHeight` 为 `"inherit"`、`null` 或正整数，另有 `audioOnly`、`customName`）、`hasOverrides` 与 `taskId`（开始下载后指向对应的子任务编号）。找不到批次时与找不到任务共用错误码 `4`（`"not-found"`，`parameters` 携带 `batch`）。
@@ -103,15 +106,19 @@ solen --control-port 0    # 0 为由系统分配端口
 | `web-quality` | `{ kind: "web", choice, folder?, name? }`：`choices` 的下标 |
 | `files`、`confirm`（有 `torrent`） | `{ kind: "files", wanted: [index, …], folder?, name? }` |
 | `confirm`（有 `file`） | `{ kind: "file", folder?, name? }` |
-| `streams` | `{ kind: "stream", index }`，或 `{ kind: "open-page" }` |
+| `streams` | `{ kind: "stream", index }`、`{ kind: "open-page" }` 或 `{ kind: "find-plugin" }` |
 | `browsing` | `{ kind: "found" }` |
-| `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，改为在应用的网页中找视频流 |
-| `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`：不登录，任务失败 |
+| `components` | `{ kind: "install" }`，或 `{ kind: "skip-install" }`：不安装，已有候选时返回选片，否则在应用的网页中找视频流 |
+| `page`（`for` 为 `page-login`） | 用户在应用的网页中登录后 `{ kind: "logged-in" }`，或 `{ kind: "skip-login" }`。已有视频候选时跳过登录会返回选片，否则任务失败 |
 | `page`（其余） | 在应用的网页中操作，不用回答 |
 | `duplicate` | `{ kind: "duplicate", mode: "auto-number" \| "overwrite" \| "rename", name? }`（`offer` 含 `folder`、`name`、`suggested`、`canOverwrite`；`mode: "rename"` 时 `name` 必填） |
 | `account-required` | 在桌面应用的插件原生登录界面完成授权，不经 `tasks.choose` 提交认证输入（`offer` 仅含非敏感插件与等待目标摘要 `{ plugin, name, name_i18n, version, reason, target, message, notice }`，不广播 `login` 交互视图或二维码原文） |
 
-`streams` 与 `browsing` 的每条流为 `{ url, label, kind, hls, file, reason }`：`kind` 为 `"hls"`（`hls` 非空）、`"file"`（`file` 为 `{ url, name, length, acceptsRanges, contentType }`）或 `null`（探测未成，`reason` 为原因）；`label` 为网页脚本采集到的清晰度线索（可为 `null`）。选择 `kind` 为 `"file"` 的流后按单文件下载（开启开始前确认时进入 `confirm`）。
+选片时 tracks 标明实测的 video（宽高或 null）、audio（是否含音轨）、duration（毫秒，可空）和 single（单轨）。无法识别时 tracks 为 null。previous 标记上次选择，pairedAudio 为播放器明确关联的默认音轨下标。stream 使用该默认值。用 `{ kind: "tracks", index, audio? }` 指定独立音轨，省略 audio 时只保存所选条目。合并确认以 file.paired 标明。
+
+每个视频候选包含 `source`（`browser`、`page`、`plugin`）、`plugin`（插件编号或 null）、`url`（仅源站和路径）、`label`（标题或画质线索）和 `kind`。详情位于同名字段 `hls`、`file`（url、name、length、acceptsRanges、contentType）或 `web`（title、choices、preferred）。探测失败时 kind 为 null，reason 为 unavailable，不能选用。
+
+`find-plugin` 查询来源页的插件，安装与登录仍需单独回答。`web-quality` 也可回答 `open-page`。补充来源时 `found` 将结果追加到原任务，按列表下标明确选用。在浏览、账号授权、画质或下载确认阶段有原候选时可回答 `back-to-streams`。普通窗口交接的待选任务重启后重新探测勾选的视频。私密窗口的候选仅在本次运行中有效，重启后返回不可选项，`reason` 为 `private-expired`。
 
 `variant` 与 `audio` 为可选项里的 `index`，不写时取按偏好选中的变体（`selectedVariant`）与默认音轨；`audioOnly` 为 `true` 时无损提取原音轨为 `.m4a`（不能与 `hls` / `both` 同用，`output` 可省略）。指定的音轨须属于所选画质的音频组。画质的 `frameRate` 以千分之一帧每秒计，音轨的 `bandwidth` 以 bit/s 计，均可为空。`alternate` 为同一音轨的较低码率版本，`separate` 表示有独立的媒体播放列表。`web-quality` 另有 `preferred` 为推荐下标，每档另有 `width`。`task` 另有 `audioOnly` 表示该播放列表任务是否只要音频。
 

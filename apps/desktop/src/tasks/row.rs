@@ -652,6 +652,7 @@ pub mod sample {
             batch_id: None,
             plugin_account: None,
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         };

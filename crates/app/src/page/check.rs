@@ -39,7 +39,21 @@ pub(crate) async fn check(
         }
     };
     let headers = overridden(made.headers, own);
-    let mut source = Source::new(stream.url.clone());
+    (
+        probe_video(engine, proxy, preference, &stream.url, headers).await,
+        made.skipped,
+    )
+}
+
+/// 每个候选只使用为该地址准备的请求头。
+pub(crate) async fn probe_video(
+    engine: &Engine,
+    proxy: Proxy,
+    preference: hs_m3u8_core::hls::Preference,
+    url: &Url,
+    headers: Vec<(String, String)>,
+) -> Check {
+    let mut source = Source::new(url.clone());
     source.preference = preference;
     source.http.headers.clone_from(&headers);
     source.http.proxy = proxy;
@@ -53,8 +67,20 @@ pub(crate) async fn check(
                 Ok((StreamMedia::Hls(probe), parts))
             }
             Resource::File(info) => {
-                check_video_file(&info, &stream.url)?;
-                Ok((StreamMedia::File(Box::new(info)), Vec::new()))
+                let format = check_video_file(&info, url)?;
+                let tracks = super::mp4::inspect(&source, &info).await;
+                if tracks == Err(super::Inspection::Protected) {
+                    return Err("不支持受保护的媒体".to_owned());
+                }
+                Ok((
+                    StreamMedia::File(Box::new(super::MediaFile {
+                        other_video: matches!(format, Some("webm" | "flv" | "mkv" | "ogv"))
+                            && !audio_hint(&info, url),
+                        info,
+                        tracks,
+                    })),
+                    Vec::new(),
+                ))
             }
             Resource::Page { content_type } => {
                 Err(format!("返回的是网页（{content_type}），不是视频流"))
@@ -62,7 +88,7 @@ pub(crate) async fn check(
         }
     };
     // 超时即丢弃探测，在途的请求随之取消
-    let check = match tokio::time::timeout(PROBE_TIMEOUT, probing).await {
+    match tokio::time::timeout(PROBE_TIMEOUT, probing).await {
         Ok(Ok((media, parts))) => Check::Ready {
             media,
             headers,
@@ -76,14 +102,30 @@ pub(crate) async fn check(
             reason: format!("检测超过 {} 秒没有结果，已停止", PROBE_TIMEOUT.as_secs()),
             headers: Some(headers),
         },
-    };
-    (check, made.skipped)
+    }
+}
+
+fn audio_hint(info: &FileInfo, original: &Url) -> bool {
+    let m4a = |ext: &str| ext.eq_ignore_ascii_case("m4a");
+    [original, &info.url]
+        .into_iter()
+        .any(|url| naming::url_extension(url).as_deref().is_some_and(m4a))
+        || info
+            .file_name
+            .as_deref()
+            .and_then(|n| naming::split_extension(n.trim()).1)
+            .is_some_and(m4a)
+        || info
+            .content_type
+            .as_deref()
+            .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("audio/"))
 }
 
 /// 判断 `Engine::identify` 认出的文件 `info`（请求地址为 `original`）是不是可作为视频流处理的直链视频文件：
-/// 拒绝空文件、媒体分片（`video/mp2t`、`video/iso.segment`）与图片/文本/音频等非视频响应；通用二进制流或未标类型时
+/// 拒绝空文件、媒体分片（`video/mp2t`、`video/iso.segment`）与图片/文本等非媒体响应；通用二进制流或未标类型时
 /// 要求文件名或地址路径带视频扩展名。
-fn check_video_file(info: &FileInfo, original: &Url) -> Result<(), String> {
+/// 返回 MIME 明确标识的容器。仅有文件扩展名时允许用户手动选择。
+fn check_video_file(info: &FileInfo, original: &Url) -> Result<Option<&'static str>, String> {
     if info.length == Some(0) {
         return Err("视频文件为空".to_owned());
     }
@@ -96,10 +138,15 @@ fn check_video_file(info: &FileInfo, original: &Url) -> Result<(), String> {
         Some("video/mp2t" | "video/iso.segment") => {
             Err("这是媒体分片，不是完整的视频文件".to_owned())
         }
-        Some(ct) if ct.starts_with("video/") || ct == "application/mp4" => Ok(()),
+        Some(ct)
+            if ct.starts_with("video/")
+                || matches!(ct, "application/mp4" | "audio/mp4" | "audio/x-m4a") =>
+        {
+            Ok(naming::video_extension_for_mime(ct))
+        }
         None | Some("application/octet-stream" | "binary/octet-stream") => {
-            if has_video_extension(info, original) {
-                Ok(())
+            if has_video_extension(info, original) || audio_hint(info, original) {
+                Ok(None)
             } else {
                 Err("返回的内容不是已知的视频格式".to_owned())
             }
@@ -172,7 +219,10 @@ pub(crate) fn document_headers(
 }
 
 /// `made` 里与 `own` 同名（不分大小写）的换成 `own` 的，`own` 里其余的接在后面。
-fn overridden(made: Vec<(String, String)>, own: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn overridden(
+    made: Vec<(String, String)>,
+    own: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = made
         .into_iter()
         .filter(|(name, _)| !own.iter().any(|(mine, _)| mine.eq_ignore_ascii_case(name)))

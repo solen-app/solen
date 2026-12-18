@@ -49,7 +49,12 @@ use crate::widgets::{Stat, Step};
 
 /// 地址过期或文件内容不符时允许在原任务核对新地址。两者的失败原因保持独立。
 pub fn can_replace_source(row: &Row) -> bool {
-    solen_app::is_expired_download(&row.task)
+    (solen_app::is_expired_download(&row.task)
+        && !row
+            .task
+            .spec
+            .web()
+            .is_some_and(solen_app::WebSpec::page_tracks))
         || (row.task.work_dir.is_some()
             && matches!(row.task.spec.kind, Kind::File(_))
             && matches!(&row.task.status, Status::Failed(f) if f.kind == solen_app::FailureKind::SourceChanged))
@@ -321,6 +326,7 @@ pub fn refresh_folder(
         Offer::Files { .. } | Offer::Confirm(solen_app::Recognized::Torrent(_)) => {
             solen_app::Category::Torrent
         }
+        Offer::Confirm(solen_app::Recognized::Paired { .. }) => solen_app::Category::Video,
         Offer::Confirm(solen_app::Recognized::File(_)) => {
             settings.categories.classify_file(&row.task.spec.title)
         }

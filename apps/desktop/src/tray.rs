@@ -142,9 +142,10 @@ fn actions() -> [(&'static str, &'static str); 4] {
 }
 
 impl Tray {
-    /// 托盘建起来了（Linux 上建得起也可能看不见，见模块说明）。
+    /// 托盘已建立且最近一次更新成功。Linux 上仍有可能看不见（见模块说明）。
     pub fn installed(cx: &App) -> bool {
-        cx.has_global::<Installed>()
+        cx.try_global::<Installed>()
+            .is_some_and(|installed| !installed.tray.read(cx).reported)
     }
 
     /// 语言与主题变动立即生效。
