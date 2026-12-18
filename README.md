@@ -151,7 +151,7 @@ Run `make check` before submitting a change. For offline builds, packaging and t
 
 [Ask a question](https://github.com/solen-app/solen/discussions/categories/q-a) or [suggest a feature](https://github.com/solen-app/solen/discussions/categories/ideas) in GitHub Discussions.
 
-If a download fails, include your OS, Solen version, steps to reproduce and a public example in [an issue](https://github.com/solen-app/solen/issues/new). Review any exported diagnostics before sharing. Omit cookies, private links and authorization headers.
+[Report a bug or documentation issue](https://github.com/solen-app/solen/issues/new/choose). For bugs, include your OS, Solen version, steps and the exact error. Screenshots and public examples are optional. Remove personal paths, private URLs and credentials. [Report security vulnerabilities privately](SECURITY.md).
 
 For the unofficial Telegram plugin or any other plugin in the default repository, [report the issue in the plugin repository](https://github.com/solen-app/plugins/issues/new). Include the plugin version and the step that failed. Leave out login codes and session data.
 
