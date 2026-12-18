@@ -30,7 +30,7 @@ use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 type Migration = fn(&Transaction<'_>) -> Result<(), Error>;
 
 /// 各版本的迁移：第 i 项把版本 i 升到 i + 1。已发布的迁移不再改动，新的表结构只追加一项。
-const MIGRATIONS: [Migration; 24] = [
+const MIGRATIONS: [Migration; 25] = [
     create_task_table,
     rebuild_with_work_dir_and_result,
     create_settings_table,
@@ -55,7 +55,33 @@ const MIGRATIONS: [Migration; 24] = [
     add_recording_log,
     add_segment_bytes,
     add_browser_videos,
+    add_task_proxy,
 ];
+
+/// 第 25 版：NULL 时任务每次开始都读取应用代理。保留升级用户的应用设置。
+fn add_task_proxy(tx: &Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "ALTER TABLE task ADD COLUMN proxy TEXT CHECK (
+            proxy IS NULL OR proxy IN ('system','direct') OR proxy GLOB 'url:?*'
+         );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_task_proxy(
+    tx: &Transaction<'_>,
+    id: TaskId,
+    proxy: Option<&Proxy>,
+) -> Result<(), Error> {
+    if tx.execute(
+        "UPDATE task SET proxy = ?2 WHERE id = ?1",
+        params![id.0, proxy.map(proxy_code)],
+    )? != 1
+    {
+        return Err(Error::NotFound(id));
+    }
+    Ok(())
+}
 
 /// 第 24 版：普通窗口在选片结束前保留勾选的输入，私密窗口只存空数组。NULL 表示普通任务。
 fn add_browser_videos(tx: &Transaction<'_>) -> Result<(), Error> {
@@ -1533,6 +1559,9 @@ impl Store {
         for migration in &MIGRATIONS[version..] {
             migration(&tx)?;
         }
+        if version == 0 {
+            set_proxy(&tx, &Settings::default().proxy)?;
+        }
         if version == 0 && confirm {
             set_confirm_before_start(&tx, true)?;
         }
@@ -1551,7 +1580,7 @@ const COLUMNS: &str = "id, kind, title, url, headers, preference, output_kind, m
                        web_video, web_audio, web_container, web_path, folder, ask, finished_at, active_ms, \
                        web_plugin, cookie_reason, source_page, auto_categorize, queue_pos, speed_limit, overwrite, \
                        renamed_from, sha256, md5, expected_checksum, audio_only, source_browser, batch_id, file_etag_origin, \
-                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes";
+                       plugin_account, account_wait, web_saved_bytes, recording, segment_bytes, proxy";
 
 /// 种子 `info_hash`（信息哈希的十六进制，小写）所在的任务：BT 任务，或来源是它、还没定下的任务；没有时为 None。
 pub fn task_with_torrent(tx: &Transaction<'_>, info_hash: &str) -> Result<Option<TaskId>, Error> {
@@ -3755,6 +3784,7 @@ struct Row {
     web_saved_bytes: i64,
     recording: Option<String>,
     segment_bytes: bool,
+    proxy: Option<String>,
 }
 
 impl Row {
@@ -3827,6 +3857,7 @@ impl Row {
             web_saved_bytes: row.get(64)?,
             recording: row.get(65)?,
             segment_bytes: row.get(66)?,
+            proxy: row.get(67)?,
         })
     }
 
@@ -4128,6 +4159,7 @@ impl Row {
             finished_at: self.finished_at,
             active,
             queue_pos: self.queue_pos,
+            proxy: crate::TaskProxy(self.proxy.as_deref().map(parse_proxy).transpose()?),
             speed_limit,
             overwrite: self.overwrite,
             renamed_from: self.renamed_from,
@@ -6033,8 +6065,14 @@ mod tests {
         delete(&tx, last).unwrap();
         let next = add(&tx, OutputSpec::Mp4(m("e.mp4")), 2).unwrap();
         assert_eq!(next.0, last.0 + 1);
-        // 迁移来的存储有一份没设过的设置
-        assert!(settings(&tx).unwrap() == Settings::default());
+        // 旧版的默认系统代理随库保留。
+        assert!(
+            settings(&tx).unwrap()
+                == Settings {
+                    proxy: Proxy::System,
+                    ..Settings::default()
+                }
+        );
         drop(tx);
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();

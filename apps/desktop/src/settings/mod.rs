@@ -29,7 +29,7 @@ use gpui_kit::{
 use hs_m3u8_core::Proxy;
 use solen_app::{Seeding, Settings};
 
-use self::proxy_editor::{ProxyEditor, ProxyEditorEvent};
+pub(crate) use self::proxy_editor::{ProxyEditor, ProxyEditorEvent};
 use crate::route::Route;
 use crate::tasks::{Tasks, TasksEvent};
 use crate::theme;

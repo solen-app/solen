@@ -350,6 +350,9 @@ impl Shell {
         if let Some(trouble) = trouble {
             content.push(self.trouble_section(trouble, cx).into_any_element());
         }
+        if row.idle() && !row.logging_in() && row.task.can_set_proxy() {
+            content.push(self.task_proxy_section(row, cx).into_any_element());
+        }
         if source_recovery {
             content.push(self.source_recovery_section(row, cx).into_any_element());
         }

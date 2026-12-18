@@ -175,8 +175,8 @@ impl SettingsView {
             .children(self.proxy_error.clone().map(widgets::error_text))
             .child(widgets::caption(
                 match solen_webview::custom_proxy_supported() {
-                    Ok(()) if solen_webview::PROXY_FIXED_FOR_PROCESS => tr!("下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需重启应用", "下載中的任務暫停再繼續後生效；已開啟的內建網頁在直接連線與指定代理之間切換立即生效，與跟隨系統之間切換需重新啟動應用程式", "Pause and resume downloads to apply. Switching between direct and custom applies to open pages immediately. Restart Solen when switching to or from the system proxy.").to_owned(),
-                    Ok(()) => tr!("下载中的任务暂停再继续后生效；已打开的内置网页在直连与指定代理之间切换立即生效，与跟随系统之间切换需全部关闭后重新打开", "下載中的任務暫停再繼續後生效；已開啟的內建網頁在直接連線與指定代理之間切換立即生效，與跟隨系統之間切換需全部關閉後重新開啟", "Pause and resume downloads to apply. Switching between direct and custom applies to open pages immediately. Close and reopen all pages when switching to or from the system proxy.").to_owned(),
+                    Ok(()) if solen_webview::PROXY_FIXED_FOR_PROCESS => tr!("下载暂停再继续后生效。内置网页切换系统代理需重启应用，其他更改需关闭所有网页后重新打开", "下載暫停再繼續後生效。內建網頁切換系統代理需重新啟動應用程式，其他變更需關閉所有網頁後重新開啟", "Pause and resume downloads to apply. Restart Solen to switch web pages to or from the system proxy. Otherwise close and reopen all pages.").to_owned(),
+                    Ok(()) => tr!("下载暂停再继续后生效。内置网页需全部关闭后重新打开", "下載暫停再繼續後生效。內建網頁需全部關閉後重新開啟", "Pause and resume downloads to apply. Close and reopen all pages.").to_owned(),
                     Err(reason) => tr_format!("下载中的任务暂停再继续后生效；{reason}，直连或指定代理时内置网页无法打开", "下載中的任務暫停再繼續後生效；{reason}，直接連線或指定代理時內建網頁無法開啟", "Pause and resume downloads to apply. {reason}. Web pages are unavailable with direct or custom connections."
                     ),
                 },

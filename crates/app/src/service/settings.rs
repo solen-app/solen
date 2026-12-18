@@ -44,7 +44,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    fn check(&self) -> Result<(), Error> {
+    pub(super) fn check(&self) -> Result<(), Error> {
         match self {
             Setting::Folder(folder) if !folder.is_absolute() => {
                 Err(Error::RelativeFolder(folder.clone()))

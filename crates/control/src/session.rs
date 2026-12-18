@@ -330,7 +330,15 @@ fn execute(call: Call, context: &Context, events: &Events) -> Result<Done, Fault
                 .ok_or(Error::NotFound(TaskId(id)))?;
             Done::Snapshot(json!({ "task": wire::snapshot(task, lang) }), before)
         }
-        Call::Paste(call::Paste { text, folder }) => paste(context, &text, folder)?,
+        Call::Paste(call::Paste {
+            text,
+            folder,
+            proxy,
+        }) => paste(context, &text, folder, proxy.as_deref())?,
+        Call::SetProxy(call::SetProxy { id, proxy }) => {
+            handle.set_task_proxy(TaskId(id), task_proxy(&proxy)?)?;
+            Done::Now(json!({}))
+        }
         Call::Choose(call::Choose { id, mut answer }) => {
             let id = TaskId(id);
             let name = match &mut answer {
@@ -764,13 +772,40 @@ fn format_submit_outcome(outcome: SubmitOutcome) -> Value {
     }
 }
 
-fn paste(context: &Context, text: &str, folder: Option<PathBuf>) -> Result<Done, Fault> {
+fn parse_proxy(value: &str) -> Result<Proxy, Fault> {
+    match value {
+        "system" => Ok(Proxy::System),
+        "direct" => Ok(Proxy::Direct),
+        address => Url::parse(address)
+            .map(Proxy::Url)
+            .map_err(|_| Fault::invalid_params("invalid proxy URL")),
+    }
+}
+
+fn task_proxy(value: &str) -> Result<Option<Proxy>, Fault> {
+    if value == "inherit" {
+        Ok(None)
+    } else {
+        parse_proxy(value).map(Some)
+    }
+}
+
+fn paste(
+    context: &Context,
+    text: &str,
+    folder: Option<PathBuf>,
+    proxy: Option<&str>,
+) -> Result<Done, Fault> {
     let auto_categorize = folder.is_none();
     let folder = default_or_folder(context, folder)?;
     let at = unix_seconds()?;
-    let pasting = context
-        .handle
-        .paste_with_categorize(text, &folder, at, auto_categorize);
+    let pasting = context.handle.paste_with_proxy(
+        text,
+        &folder,
+        at,
+        auto_categorize,
+        solen_app::TaskProxy(task_proxy(proxy.unwrap_or("inherit"))?),
+    );
     Ok(later(
         async move { pasting.await.map(Ok::<_, Error>) },
         |lines| json!({ "lines": format_pasted_lines(lines) }),
@@ -1113,12 +1148,7 @@ fn configure(handle: &Handle, patch: call::Patch) -> Result<(), Fault> {
         clipboard_monitor,
         browser,
     } = patch;
-    let proxy = match proxy.as_deref() {
-        None => None,
-        Some("system") => Some(Proxy::System),
-        Some("direct") => Some(Proxy::Direct),
-        Some(address) => Some(Proxy::Url(url(address)?)),
-    };
+    let proxy = proxy.as_deref().map(parse_proxy).transpose()?;
     let torrent_proxy = match torrent_proxy {
         None => None,
         Some(address) => Some(address.as_deref().map(url).transpose()?),

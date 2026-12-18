@@ -21,6 +21,7 @@ mod popovers;
 mod quit;
 mod skeleton;
 mod standby;
+mod task_proxy;
 mod title_bar;
 mod web_page;
 
@@ -195,6 +196,7 @@ pub struct Shell {
     more: Option<TaskId>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
+    task_proxy: Option<task_proxy::Editor>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
@@ -359,6 +361,7 @@ impl Shell {
             confirm_discard: None,
             more: None,
             editing_headers: None,
+            task_proxy: None,
             diagnosis: None,
             reannounce_at: HashMap::new(),
             reannounce_error: None,
@@ -1079,7 +1082,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_aux = self.editing_headers.is_some() || self.replace_input.is_some();
+        let had_aux = self.editing_headers.is_some()
+            || self.replace_input.is_some()
+            || self.task_proxy.take().is_some();
         self.focus_output = None;
         self.confirm_discard = None;
         self.more = None;
@@ -1246,6 +1251,7 @@ impl Shell {
             .any(|d| d.input.read(cx).focus_handle(cx).is_focused(window))
             || replace_stage_visible
             || self.editing_headers.is_some()
+            || self.task_proxy.is_some()
             || self.stage_login.is_some()
             || self.paste.read(cx).has_uncommitted_text(cx)
             || batch_input_active
@@ -1590,6 +1596,15 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.task_proxy.as_ref().is_some_and(|editor| {
+            !self
+                .tasks
+                .read(cx)
+                .row(editor.id)
+                .is_some_and(|row| row.idle() && row.task.can_set_proxy())
+        }) {
+            self.task_proxy = None;
+        }
         self.sync_stage_inputs(window, cx);
         self.sync_output(window, cx);
         self.sync_batch_stage(window, cx);

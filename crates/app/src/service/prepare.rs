@@ -864,6 +864,7 @@ pub(super) struct AddMeta {
     pub incognito: bool,
     pub force_auto_number: bool,
     pub plugin_account: Option<String>,
+    pub proxy: crate::TaskProxy,
     pub redownload_preset: Option<super::replace::RedownloadPreset>,
 }
 
@@ -961,7 +962,8 @@ impl Shared {
         intake: Intake,
         created_at: i64,
     ) -> Result<Task, Error> {
-        self.add_with_categorize(intake, created_at, true).await
+        self.add_with_categorize(intake, created_at, true, Default::default())
+            .await
     }
 
     pub(super) async fn add_with_categorize(
@@ -969,6 +971,7 @@ impl Shared {
         intake: Intake,
         created_at: i64,
         auto_categorize: bool,
+        proxy: crate::TaskProxy,
     ) -> Result<Task, Error> {
         self.add_internal(
             intake,
@@ -980,6 +983,7 @@ impl Shared {
                 source_browser: None,
                 suggested_filename: None,
                 incognito: false,
+                proxy,
                 force_auto_number: false,
                 plugin_account: None,
                 redownload_preset: None,
@@ -1016,6 +1020,7 @@ impl Shared {
                 source_browser: Some(submission.browser),
                 suggested_filename,
                 incognito: submission.incognito,
+                proxy: Default::default(),
                 force_auto_number: false,
                 plugin_account: None,
                 redownload_preset: None,
@@ -1056,6 +1061,7 @@ impl Shared {
             force_auto_number,
             plugin_account,
             redownload_preset,
+            proxy,
         } = meta;
         for (name, value) in &headers {
             check_option_header(name, value).map_err(Error::InvalidInput)?;
@@ -1147,6 +1153,13 @@ impl Shared {
             },
             created_at,
         )?;
+        if let Some(value) = &proxy.0 {
+            if torrent.is_some() {
+                return Err(Error::InvalidInput("BT 使用独立的代理设置".into()));
+            }
+            super::Setting::Proxy(value.clone()).check()?;
+            store::set_task_proxy(&tx, id, Some(value))?;
+        }
         let task = store::get(&tx, id)?.expect("同一事务里刚插入的行读得到");
         // 写事务可能等待其他写入。此时退出会回滚新行，也不会发布任务或保留私密请求头。
         if expires_at.is_some_and(|deadline| std::time::SystemTime::now() >= deadline) {
@@ -2165,6 +2178,7 @@ impl Shared {
             .folder
             .clone();
         let mut settings = self.settings().map_err(|error| Stop::of(&error))?;
+        settings.proxy = task.proxy.effective(settings.proxy);
         if task.batch_id.is_some()
             && let Some(rule) = self.batch_rule(flow.id).map_err(|error| Stop::of(&error))?
         {
@@ -2383,7 +2397,11 @@ impl Shared {
                     &effective,
                     attempt_account.clone(),
                     flow.cancel.clone(),
-                    (settings.web_preference, settings.max_height),
+                    (
+                        settings.web_preference,
+                        settings.max_height,
+                        task.proxy.clone(),
+                    ),
                 )
                 .map_err(|error| Stop::of(&error))?;
             let outcome = {

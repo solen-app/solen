@@ -193,6 +193,7 @@ struct WebExec<'a> {
 }
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
+    pinned: bool,
     id: TaskId,
     spec: &'a WebSpec,
     account_id: Option<&'a str>,
@@ -455,6 +456,7 @@ impl Shared {
             Some(merged) if exists(merged).await? => merged.clone(),
             Some(merged) => {
                 let initial = Ctx {
+                    pinned: current_task.proxy.0.is_some(),
                     id: current_task.id,
                     spec,
                     account_id: account_id.as_deref(),
@@ -478,6 +480,7 @@ impl Shared {
             }
             None => {
                 let initial = Ctx {
+                    pinned: current_task.proxy.0.is_some(),
                     id: current_task.id,
                     spec,
                     account_id: account_id.as_deref(),
@@ -592,6 +595,7 @@ impl Shared {
                 cancel.clone(),
             );
             async move {
+                super::resolve::check_route(&using, base.pinned)?;
                 shared.plugins.ensure_runtimes().await?;
                 let first = using
                     .resolve_with_proxy(&request, proxy_url.as_ref(), &cancel)

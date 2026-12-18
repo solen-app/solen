@@ -100,7 +100,7 @@ pub use store::Store;
 pub use task::{
     AccountWait, AccountWaitPrompt, AccountWaitTarget, Ask, CloudFile, CloudProvider, CloudSpec,
     Expected, FileSpec, Finished, HlsSpec, Kind, OutputKind, OutputSpec, PageAsk, PendingSpec,
-    Status, Task, TaskId, TaskSpec, TorrentSpec, WebSpec,
+    Status, Task, TaskId, TaskProxy, TaskSpec, TorrentSpec, WebSpec,
 };
 pub use torrent::{
     MetadataProgress, SavedTorrent, SeedEnd, TorrentFile, TorrentInfo, TorrentNetwork,

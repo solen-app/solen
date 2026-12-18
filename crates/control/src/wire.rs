@@ -133,6 +133,12 @@ pub fn task(task: &Task) -> Value {
         "seeding": task.seeding,
         "queuePos": task.queue_pos,
         "speedLimit": task.speed_limit,
+        "proxy": match task.proxy.0 {
+            None => "inherit",
+            Some(Proxy::Direct) => "direct",
+            Some(Proxy::System) => "system",
+            Some(Proxy::Url(_)) => "custom",
+        },
         "overwrite": task.overwrite,
         "renamedFrom": task.renamed_from,
         "pluginAccount": task.plugin_account,

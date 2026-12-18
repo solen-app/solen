@@ -225,7 +225,7 @@ impl Shared {
                 "这里没有内置网页，无法在网页中登录".to_owned(),
             ));
         }
-        let proxy = store::settings(&tx)?.proxy;
+        let proxy = task.proxy.effective(store::settings(&tx)?.proxy);
         self.commit(tx, applied)?;
         let cancel = CancellationToken::new();
         let step = Step::PageQueued {

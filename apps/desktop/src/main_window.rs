@@ -20,7 +20,6 @@ use crate::theme;
 use crate::tray::{Action, Tray};
 use crate::ui::TITLE_HEIGHT;
 use crate::updates::Updates;
-use crate::web_route::WebRoute;
 
 /// 任务状态、更新与开着的主窗口（同时最多一个；Shell 已释放即窗口已关）。
 struct MainWindow {
@@ -144,9 +143,6 @@ fn configured(settings: &Settings, cx: &mut App) {
         Tray::appearance_changed(&tasks, cx);
         crate::disk_access::DiskAccessGuide::appearance_changed(cx);
         cx.refresh_windows();
-    }
-    if let Some(route) = WebRoute::existing(cx) {
-        route.update(cx, |route, _| route.setting_changed(&settings.proxy));
     }
     updates.update(cx, |updates, cx| updates.follow(settings.check_updates, cx));
     monitor_clipboard(settings.clipboard_monitor, cx);

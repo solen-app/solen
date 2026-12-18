@@ -261,7 +261,7 @@ fn plugins_that_cannot_start_are_marked_broken() {
             &[],
             None,
             hs_m3u8_core::CancellationToken::new(),
-            (crate::web::Preference::Compatible, None),
+            (crate::web::Preference::Compatible, None, Default::default()),
         )
         .unwrap();
     let result = service.handle.shared.runtime.block_on(resolving);

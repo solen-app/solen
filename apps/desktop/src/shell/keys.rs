@@ -63,6 +63,7 @@ impl Shell {
         } else if self.overlay.is_some()
             || self.popover.is_some()
             || self.editing_headers.is_some()
+            || self.task_proxy.is_some()
             || self.has_open_batch_popup()
         {
             SHELL
@@ -136,7 +137,7 @@ impl Shell {
             self.cancel_stage_login(window, cx);
         } else if self.list.read(cx).is_multi() {
             self.list.update(cx, |list, cx| list.clear_multi(cx));
-        } else if self.editing_headers.take().is_some() {
+        } else if self.task_proxy.take().is_some() || self.editing_headers.take().is_some() {
             self.sync_clipboard_baseline_if_enabled(cx);
         } else if self.video_key(Act::BackToStreams, window, cx) {
             self.stage_focus.focus(window, cx);

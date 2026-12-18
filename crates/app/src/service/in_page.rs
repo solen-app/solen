@@ -117,6 +117,15 @@ impl Shared {
         if !browsing && self.saved_videos(flow.id).is_some() {
             return Err(Stop::Failed(failure));
         }
+        // 网页引擎可能自行绕过代理（例如回环地址）。代理出口被拒时保留原始状态，等用户决定是否改用直连。
+        if !browsing
+            && failure.kind == FailureKind::Status(403)
+            && super::resolve::proxy_url_for(&settings.proxy, &task.spec.url)
+                .map_err(|error| Stop::Failed(Failure::of_plugin(&error)))?
+                .is_some()
+        {
+            return Err(Stop::Failed(failure));
+        }
         let Some((host, pace)) = self.pages.host() else {
             return Err(Stop::Failed(Failure {
                 kind: failure.kind,

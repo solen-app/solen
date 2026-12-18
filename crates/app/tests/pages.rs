@@ -750,7 +750,12 @@ fn what_is_not_a_page_is_refetched_with_the_page_s_cookies() {
     assert!(rig.host.open().is_empty());
     assert_eq!(
         rig.service.actions(refused).unwrap().actions,
-        [Action::PasteCurl, Action::EditHeaders, Action::Discard]
+        [
+            Action::PasteCurl,
+            Action::EditHeaders,
+            Action::Resume,
+            Action::Discard
+        ]
     );
 
     // 网页引擎打开它是播放列表

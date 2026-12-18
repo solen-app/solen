@@ -651,12 +651,17 @@ impl Shared {
                     Ok(one) => {
                         let raw = one.url.to_string();
                         out.push(
-                            self.add_with_categorize(one, created_at, auto_categorize)
-                                .await
-                                .map_err(|reason| Rejected {
-                                    text: raw,
-                                    reason: Box::new(reason),
-                                }),
+                            self.add_with_categorize(
+                                one,
+                                created_at,
+                                auto_categorize,
+                                Default::default(),
+                            )
+                            .await
+                            .map_err(|reason| Rejected {
+                                text: raw,
+                                reason: Box::new(reason),
+                            }),
                         );
                     }
                     Err(rejected) => out.push(Err(rejected)),
@@ -1519,7 +1524,7 @@ impl Shared {
                     headers,
                     probe_account,
                     cancel.clone(),
-                    (prefs.web_preference, effective_cap),
+                    (prefs.web_preference, effective_cap, Default::default()),
                 ) else {
                     return Some((
                         BatchMediaKind::WebVideo,
