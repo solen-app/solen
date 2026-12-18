@@ -1,0 +1,27 @@
+name: 文档纠错 · Documentation issue
+description: 指南、示例或翻译有误，链接失效或缺少步骤。Report unclear instructions, translations or broken links.
+labels: [documentation]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容公开，请勿附带账号、密钥或私人链接。安全问题请[私密报告](https://github.com/solen-app/solen/security/advisories/new)。
+        Reports are public. Omit personal information, credentials and private URLs. [Report vulnerabilities privately](https://github.com/solen-app/solen/security/advisories/new).
+  - type: input
+    id: location
+    attributes:
+      label: 页面和段落 · Page and section
+      placeholder: README.zh-CN.md → 下载安装 / Guide → Live recording
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 有什么问题？ · What is incorrect or missing?
+      description: 若与特定版本或平台有关，请一并说明。Include the relevant version or platform if applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: 建议改法（可选） · Suggested correction (optional)
