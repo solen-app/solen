@@ -505,6 +505,7 @@ fn torrent_choices_are_checked() {
     assert_eq!(preview.stem, name);
     assert!(preview.suffix.is_empty());
     assert_eq!(preview.path, folder.join(name));
+    assert_eq!(preview.entries, solen_app::OutputEntries::Directory);
     service.choose_named(task, answer, name.to_owned()).unwrap();
     assert_eq!(
         rt.block_on(until(&mut events, task, |_| false)),
@@ -766,9 +767,19 @@ fn the_part_file_stays_for_seeding_until_the_task_is_forgotten() {
     let (service, mut events) = service(&store);
 
     let uri = magnet(&id, &seeder);
-    let (task, info) = start(&rt, &service, &uri, &folder, |info| {
-        vec![index_of(info, "a.bin")]
-    });
+    let (task_id, info) = paste(&rt, &service, &uri, &folder);
+    let files = |wanted| Answer::Files {
+        wanted,
+        folder: folder.clone(),
+    };
+    let full = service
+        .preview_output(task_id, &files(all(&info)), None)
+        .unwrap();
+    assert_eq!(full.entries, solen_app::OutputEntries::Directory);
+    let answer = files(vec![index_of(&info, "a.bin")]);
+    let partial = service.preview_output(task_id, &answer, None).unwrap();
+    assert_eq!(partial.entries, solen_app::OutputEntries::Both);
+    let task = service.choose(task_id, answer).unwrap();
     let status = rt.block_on(until(&mut events, task.id, |_| false));
     assert_eq!(status, Some(Status::Done));
     rt.block_on(seeding(&mut events, task.id));

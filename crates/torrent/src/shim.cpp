@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -812,6 +813,7 @@ Described describe(rust::Slice<std::uint8_t const> resume) {
 	out.private_torrent = params.ti->priv();
 	// 与 libtorrent 的存储起的名字相同（mmap_storage.cpp、pread_storage.cpp：按 info_hashes().get_best()）
 	out.part_file = rust::String("." + lt::aux::to_hex(params.ti->info_hashes().get_best()) + ".parts");
+	std::optional<lt::piece_index_t> previous_end;
 	for (lt::file_index_t const i : layout.file_range()) {
 		// 对齐用的填充文件不是内容，不下载、不列出
 		if (layout.pad_file_at(i)) continue;
@@ -821,6 +823,8 @@ Described describe(rust::Slice<std::uint8_t const> resume) {
 		entry.path = text_of(renamed == params.renamed_files.end() ? layout.file_path(i) : renamed->second);
 		entry.size = layout.file_size(i);
 		entry.wanted = wanted(i);
+		entry.shares_previous_piece = entry.size > 0 && previous_end == layout.piece_index_at_file(i);
+		if (entry.size > 0) previous_end = layout.last_piece_index_at_file(i);
 		out.files.push_back(std::move(entry));
 	}
 	out.done = 0;

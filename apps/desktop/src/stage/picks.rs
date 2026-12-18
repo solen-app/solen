@@ -394,6 +394,7 @@ mod tests {
             path: path.to_owned(),
             size: 10,
             wanted: true,
+            shares_previous_piece: false,
         };
         let offer = Offer::Files {
             info: Box::new(TorrentInfo {
@@ -466,6 +467,7 @@ mod tests {
             path: path.to_owned(),
             size,
             wanted: true,
+            shares_previous_piece: false,
         };
         let offer = Offer::Files {
             info: Box::new(TorrentInfo {

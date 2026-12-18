@@ -33,6 +33,12 @@ tray-icon = { version = "=0.26.1", default-features = false, features = ["ksni"]
 url.workspace = true
 wry.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
 # 把 Windows 的图标资源（app.rc）编进程序：资源号 1 的图标是程序文件、窗口与任务栏的图标（GPUI 按它载入）
 [build-dependencies]
 embed-resource = "=3.0.12"

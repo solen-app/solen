@@ -1,5 +1,8 @@
 //! 文件名只编辑主名。目录、格式或主名变化时重新预览，实际开始时由服务重新检查冲突。
 
+mod destination;
+
+use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -8,7 +11,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, ParentElement as _, Styled as _, Subscription,
     Task, Window, div, px,
 };
-use solen_app::{Handle, Offer, OutputPreview, Recognized, TaskId};
+use solen_app::{Handle, Offer, OutputEntries, OutputPreview, Recognized, TaskId};
 
 use super::Shell;
 use crate::stage::{self, Pick, Picks};
@@ -37,6 +40,50 @@ impl Draft {
     pub fn ready(&self) -> bool {
         matches!(&self.result, Some(Ok(_))) && matches!(self.free, Some(Ok(_)))
     }
+}
+
+fn destination_space(
+    folder: &Path,
+    category_subdir: bool,
+    entries: OutputEntries,
+    required: Option<u64>,
+) -> Result<u64, String> {
+    let target =
+        destination::check(folder, category_subdir, entries).map_err(|error| {
+            match error.kind() {
+                std::io::ErrorKind::NotFound => {
+                    tr!("保存目录不存在", "儲存目錄不存在", "Save folder missing").to_owned()
+                }
+                std::io::ErrorKind::NotADirectory => tr!(
+                    "保存位置不是文件夹，请重新选择",
+                    "儲存位置不是資料夾，請重新選擇",
+                    "The destination is not a folder. Choose another folder."
+                )
+                .to_owned(),
+                std::io::ErrorKind::PermissionDenied => tr!(
+                    "无权在此目录保存，请更换目录或检查权限",
+                    "無權在此目錄儲存，請更換目錄或檢查權限",
+                    "Permission denied. Choose another folder or check its permissions."
+                )
+                .to_owned(),
+                _ => tr_format!(
+                    "无法检查保存目录 · {error}",
+                    "無法檢查儲存目錄 · {error}",
+                    "Cannot check the save folder · {error}"
+                ),
+            }
+        })?;
+    let available = crate::tasks::free_space(target)?;
+    if let Some(bytes) = required.filter(|b| *b > available) {
+        let free = format::bytes(available);
+        let need = format::bytes(bytes);
+        return Err(tr_format!(
+            "可用 {free}，需要 {need}。请更改目录或释放空间",
+            "可用 {free}，需要 {need}。請更改目錄或釋放空間",
+            "{free} free, {need} required. Choose a folder or free up space."
+        ));
+    }
+    Ok(available)
 }
 
 impl Shell {
@@ -196,38 +243,8 @@ impl Shell {
             }
             let check = cx.background_executor().spawn(async move {
                 let result = handle.preview_output(id, &answer, name.as_deref());
-                let target = match folder.try_exists() {
-                    Ok(false) if category_subdir => {
-                        folder.parent().expect("自动分类子目录必有父目录")
-                    }
-                    _ => &folder,
-                };
-                let space = crate::tasks::free_space(target).and_then(|available| {
-                    let meta = target.metadata().map_err(|e| {
-                        tr_format!(
-                            "无法读取保存目录 · {e}",
-                            "無法讀取儲存目錄 · {e}",
-                            "Cannot read destination · {e}"
-                        )
-                    })?;
-                    if !meta.is_dir() || meta.permissions().readonly() {
-                        return Err(tr!(
-                            "保存位置不是可写目录",
-                            "儲存位置不是可寫入的目錄",
-                            "Choose a writable folder"
-                        )
-                        .to_owned());
-                    }
-                    if let Some(bytes) = required.filter(|b| *b > available) {
-                        let free = format::bytes(available);
-                        let need = format::bytes(bytes);
-                        return Err(tr_format!(
-                            "可用 {free}，需要 {need}。请更改目录或释放空间",
-                            "可用 {free}，需要 {need}。請更改目錄或釋放空間",
-                            "{free} free, {need} required. Choose a folder or free up space."
-                        ));
-                    }
-                    Ok(available)
+                let space = result.as_ref().ok().map(|preview| {
+                    destination_space(&folder, category_subdir, preview.entries, required)
                 });
                 (result.map_err(|e| crate::i18n::error(&e)), space)
             });
@@ -275,7 +292,7 @@ impl Shell {
                         this.focus_output = None;
                     }
                 }
-                draft.free = Some(space);
+                draft.free = space;
                 draft.result = Some(result);
                 if start && draft.ready() && this.selected(cx) == Some(id) {
                     this.start_chosen(id, cx);

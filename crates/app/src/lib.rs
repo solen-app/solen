@@ -85,9 +85,10 @@ pub use proxy_probe::{ProxyLogin, ProxyProbeError, ProxyProtocol, ProxyWanted};
 pub use recording::{RecordingLog, RecordingMark, RecordingRun};
 pub use service::{
     Answer, BrowserVideo, CloudPhase, CloudProgress, Downloaded, DuplicateChoice, DuplicateOffer,
-    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputPreview, PikPakLogin, PluginConfig,
-    Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot, Stage, Step,
-    StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload, WebProgress,
+    Event, Events, GitHub, Handle, MismatchItem, Offer, OutputEntries, OutputPreview, PikPakLogin,
+    PluginConfig, Recognized, ReplaceInput, ReplaceOutcome, Resolved, Service, Setting, Snapshot,
+    Stage, Step, StreamOption, StreamSource, SubmitOutcome, UnconfirmedSource, UpdateDownload,
+    WebProgress,
 };
 pub use settings::{
     DhtBootstrapError, DuplicatePolicy, Seeding, Settings, Theme, normalize_dht_bootstrap_nodes,

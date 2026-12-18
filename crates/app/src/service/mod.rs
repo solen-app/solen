@@ -45,7 +45,7 @@ mod web_tests;
 
 pub use batches::SubmitOutcome;
 pub use cloud::{CloudPhase, CloudProgress};
-pub use output::OutputPreview;
+pub use output::{OutputEntries, OutputPreview};
 pub use plugins::{GitHub, PluginConfig};
 pub use prepare::{
     Answer, BrowserVideo, DuplicateChoice, DuplicateOffer, Offer, Recognized, Stage, Step,
