@@ -280,7 +280,19 @@ pub fn failure(kind: FailureKind) -> FailureText {
     let (short, reason, advice) = match kind {
         FailureKind::Status(code) => {
             let (reason, advice) = match code {
-                401 | 403 => (
+                403 => (
+                    tr!(
+                        "服务器拒绝了请求",
+                        "伺服器拒絕了請求",
+                        "The server rejected the request"
+                    ),
+                    tr!(
+                        "请检查此任务的代理设置，或补充 Referer、Cookie 后重试",
+                        "請檢查此任務的代理設定，或補上 Referer、Cookie 後重試",
+                        "Check this task’s proxy or supply the Referer or Cookie header and retry."
+                    ),
+                ),
+                401 => (
                     tr!(
                         "服务器拒绝了请求",
                         "伺服器拒絕了請求",

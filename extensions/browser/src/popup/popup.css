@@ -216,6 +216,7 @@ body {
 
 .media-batch-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -223,6 +224,15 @@ body {
   border: 1px solid var(--rule);
   border-radius: var(--radius-control);
   background: rgba(255, 255, 255, 0.025);
+}
+
+#btn-choose-video:not(.hidden) {
+  margin-left: auto;
+}
+
+.media-batch-bar:has(#btn-choose-video:not(.hidden)) .selected-count {
+  flex: 1 0 40%;
+  text-align: right;
 }
 
 .select-all-label {

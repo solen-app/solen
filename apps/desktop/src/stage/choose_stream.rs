@@ -2,7 +2,7 @@
 //! 探测出的时长/清晰度或文件大小；可自动采用的排在最前，较小直链文件次之，没探测成的排在最后、写原因、不能选。
 
 use hs_m3u8_core::{FileInfo, Url};
-use solen_app::{Ask, StreamMedia, StreamOption};
+use solen_app::{Ask, StreamMedia, StreamOption, StreamSource};
 
 use super::choose::{self, Choosing, Item, Options};
 use super::{Act, Big, DISCARD, Picks, Readout, Scene, steps, tone};
@@ -21,7 +21,13 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             };
             let item = Item {
                 at: index,
-                title: short(&stream.url),
+                title: match &stream.probed {
+                    Ok(StreamMedia::Web(web)) => web.media.title.clone(),
+                    _ => match &stream.label {
+                        Some(label) => format!("{label} · {}", short(&stream.url)),
+                        None => short(&stream.url),
+                    },
+                },
                 detail: describe_stream(stream),
                 tag: stream_tag(stream),
                 selected: index == picks.tier,
@@ -35,13 +41,20 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
     let start_detail = streams.get(picks.tier).and_then(picked_detail);
     choose::waiting(
         Readout {
-            state: tr!("选择视频流", "選擇影音串流", "Choose stream").into(),
+            state: tr!("选择视频", "選擇影片", "Choose video").into(),
             tone: tone(),
             big: Big::Figure {
                 number: streams.len().to_string(),
-                unit: Some(tr!("条", "條", "streams").to_owned()),
+                unit: Some(
+                    if streams.len() == 1 {
+                        tr!("条", "條", "stream")
+                    } else {
+                        tr!("条", "條", "streams")
+                    }
+                    .to_owned(),
+                ),
             },
-            line: tr!("在网页中找到", "在網頁中找到", "Found on page").to_owned(),
+            line: tr!("视频来源", "影片來源", "Video sources").to_owned(),
         },
         steps::waiting(row, Ask::Stream, &[tr!("下载", "下載", "Download")]),
         Some(Choosing {
@@ -49,12 +62,14 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
             groups: Vec::new(),
         }),
         choose::headers(row)
+            .filter(|_| streams.iter().all(|s| s.probed.is_err()))
             .into_iter()
             .chain([
+                Act::FindPlugin,
                 Act::OpenPage,
                 DISCARD,
                 Act::Start {
-                    label: tr!("使用这条", "使用這條", "Use stream").to_owned(),
+                    label: tr!("选择此视频", "選擇此影片", "Use video").to_owned(),
                     detail: start_detail,
                     ready: picks.stream_usable_in(streams),
                 },
@@ -65,12 +80,24 @@ pub(super) fn scene(row: &Row, streams: &[StreamOption], picks: &Picks) -> Scene
 
 /// 一条流的详情说明：清晰度线索 + HLS 档数/时长 或 直链视频大小/续传能力，失败时写原因。
 fn describe_stream(stream: &StreamOption) -> String {
-    let mut parts = Vec::new();
-    if let Some(label) = &stream.label {
-        parts.push(label.clone());
-    }
+    let mut parts = vec![match &stream.source {
+        StreamSource::Page => tr!("内置网页", "內建網頁", "In-app browser").to_owned(),
+        StreamSource::Browser | StreamSource::PrivateExpired => {
+            tr!("浏览器", "瀏覽器", "Browser").to_owned()
+        }
+        StreamSource::Plugin(id) => id.clone(),
+        StreamSource::PluginSearch(_) => tr!("插件", "外掛", "Plugin").to_owned(),
+    }];
     match &stream.probed {
-        Ok(StreamMedia::Hls(probe)) => parts.extend(format::describe(probe)),
+        Ok(StreamMedia::Web(web)) => parts.extend(web_quality(web)),
+        Ok(StreamMedia::Hls(probe)) => {
+            if let Some(master) = &probe.master
+                && let [only] = master.variants.as_slice()
+            {
+                parts.push(format::variant(only));
+            }
+            parts.extend(format::describe(probe));
+        }
         Ok(StreamMedia::File(info)) => {
             parts.push(info.length.map_or_else(
                 || tr!("大小未知", "大小未知", "Unknown size").to_owned(),
@@ -80,7 +107,19 @@ fn describe_stream(stream: &StreamOption) -> String {
                 parts.push(tr!("不支持续传", "不支援續傳", "Cannot resume").to_owned());
             }
         }
-        Err(reason) => parts.push(reason.clone()),
+        Err(reason) => parts.push(match stream.source {
+            StreamSource::PrivateExpired => tr!(
+                "请从私密窗口重新选片",
+                "請從私密視窗重新選片",
+                "Select videos again in the private window"
+            )
+            .to_owned(),
+            StreamSource::PluginSearch(solen_app::FailureKind::Unsupported) => {
+                tr!("未找到可用视频", "未找到可用影片", "No video available").to_owned()
+            }
+            StreamSource::PluginSearch(kind) => format::failure(kind).reason.to_owned(),
+            _ => reason.clone(),
+        }),
     }
     parts.join(" · ")
 }
@@ -88,16 +127,13 @@ fn describe_stream(stream: &StreamOption) -> String {
 /// 选中流的按钮副标签：HLS 为清晰度档数，直链视频为清晰度线索与文件大小（或格式标签）。
 fn picked_detail(stream: &StreamOption) -> Option<String> {
     match stream.probed.as_ref().ok()? {
+        StreamMedia::Web(web) => web_quality(web),
         StreamMedia::Hls(probe) => {
             let tiers = probe
                 .master
                 .as_ref()
                 .map_or(1, |master| master.variants.len());
-            Some(tr_format!(
-                "{tiers} 档清晰度",
-                "{tiers} 檔解析度",
-                "Quality options · {tiers}"
-            ))
+            Some(quality_count(tiers))
         }
         StreamMedia::File(info) => {
             let mut parts = Vec::new();
@@ -116,9 +152,38 @@ fn picked_detail(stream: &StreamOption) -> Option<String> {
     }
 }
 
+fn web_quality(web: &solen_app::Resolved) -> Option<String> {
+    let mut videos = web
+        .choices
+        .iter()
+        .filter(|c| c.video.is_some() && !c.is_generic_asset());
+    let first = videos.next();
+    let more = videos.count();
+    if more != 0 {
+        Some(quality_count(more + 1))
+    } else {
+        first
+            .or_else(|| web.choices.get(web.preferred))
+            .map(super::choose_quality::web_tier)
+    }
+}
+
+fn quality_count(tiers: usize) -> String {
+    tr_format!(
+        "{tiers} 档清晰度",
+        "{tiers} 檔解析度",
+        "Quality options · {tiers}"
+    )
+}
+
 /// 一条流右侧的格式标签（如 `HLS`、`MP4`、`WebM`）。
 fn stream_tag(stream: &StreamOption) -> Option<String> {
     match &stream.probed {
+        Ok(StreamMedia::Web(web)) => web
+            .choices
+            .first()
+            .filter(|first| web.choices.iter().all(|c| c.ext == first.ext))
+            .map(|c| c.ext.to_uppercase()),
         Ok(StreamMedia::Hls(_)) => Some(format::stream_kind(&stream.url).label().to_owned()),
         Ok(StreamMedia::File(info)) => Some(file_format_tag(info)),
         Err(_) => guess_url_tag(&stream.url).map(str::to_owned),
@@ -222,12 +287,13 @@ mod tests {
             file_name: None,
         };
         let option = StreamOption {
+            source: StreamSource::Page,
             url: info.url.clone(),
             label: Some("1080p".to_owned()),
             probed: Ok(StreamMedia::File(Box::new(info))),
         };
         assert_eq!(stream_tag(&option).as_deref(), Some("WebM"));
-        assert_eq!(describe_stream(&option), "1080p · 12.5 MB");
+        assert_eq!(describe_stream(&option), "内置网页 · 12.5 MB");
         assert_eq!(picked_detail(&option).as_deref(), Some("1080p · 12.5 MB"));
     }
 }

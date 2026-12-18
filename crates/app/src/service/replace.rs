@@ -490,6 +490,7 @@ impl Shared {
                 source_browser: task.spec.source_browser,
                 suggested_filename,
                 incognito: record.is_ephemeral,
+                proxy: task.proxy,
                 force_auto_number: true,
                 plugin_account: inherited_account,
                 redownload_preset: Some(preset),
@@ -553,7 +554,7 @@ impl Shared {
                     "{id}不支持换源续传（仅支持已定下且带任务目录的文件、点播流媒体与网页视频任务）"
                 )));
             }
-            let proxy = store::settings(&tx)?.proxy;
+            let proxy = task.proxy.effective(store::settings(&tx)?.proxy);
             let effective = self.effective_headers(id, &task.spec.headers);
             let ephemeral = self.is_ephemeral(id);
             self.commit(tx, applied)?;
@@ -715,10 +716,16 @@ impl Shared {
             account_id: attempt_account.clone(),
         };
 
+        let check = |runner: &solen_plugin::Runner| {
+            super::resolve::check_route(runner, task.proxy.0.is_some())
+                .map_err(|e| Error::InvalidInput(e.to_string()))
+        };
+        check(&runner)?;
         let first = runner.resolve(&req, proxy_url.as_ref(), &flow.cancel).await;
         let resolved = match first {
             Err(PluginError::CollateralReset(_)) if !flow.cancel.is_cancelled() => {
                 if let Some(refreshed) = self.plugins.runner(plugin_id) {
+                    check(&refreshed)?;
                     runner = refreshed;
                 }
                 runner.resolve(&req, proxy_url.as_ref(), &flow.cancel).await
@@ -1753,6 +1760,7 @@ impl Shared {
                         let hook_guard =
                             super::hooks::HlsHookGuard::build(super::hooks::HookBuildContext {
                                 page_url: &candidate_page_url,
+                                proxy,
                                 format: fmt,
                                 runner,
                                 task_id: id,

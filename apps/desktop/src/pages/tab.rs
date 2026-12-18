@@ -45,8 +45,6 @@ pub struct Tab {
     blocked: Option<Blocked>,
     /// 最近一次操作没成的原因
     error: Option<String>,
-    /// 网页的出口没照此刻的设置的原因（见 [`crate::web_route::WebRoute::acquire`]）
-    proxy_note: Option<String>,
     /// 网页开着期间持有的出口
     _lease: Rc<Lease>,
     _engine: Task<()>,
@@ -59,7 +57,7 @@ impl Tab {
         task: TaskId,
         opened: Url,
         webview: Entity<WebView>,
-        (lease, proxy_note): (Rc<Lease>, Option<String>),
+        lease: Rc<Lease>,
         reports: Reports,
         engine: Task<()>,
     ) -> Tab {
@@ -76,7 +74,6 @@ impl Tab {
             failure: None,
             blocked: None,
             error: None,
-            proxy_note,
             _lease: lease,
             _engine: engine,
         }
@@ -102,13 +99,12 @@ impl Tab {
         self.blocked.as_ref()
     }
 
-    /// 网页下面要写给用户的：故障、没做成的操作、出口没照设置。
+    /// 网页下面要写给用户的：故障与没做成的操作。
     pub fn notes(&self, cx: &App) -> Vec<String> {
         [
             self.failure.clone(),
             self.error.clone(),
             self.webview.read(cx).trouble(),
-            self.proxy_note.clone(),
         ]
         .into_iter()
         .flatten()

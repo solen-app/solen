@@ -587,8 +587,7 @@ fn streams_that_all_failed_are_listed_with_their_reasons() {
     assert_eq!(rig.host.state.lock().unwrap().opened[&id], 2);
 }
 
-/// 选流时打开网页自己找：网页一开就显示，找到的流随时列出来，不自己往下走；说找好了即关掉网页，有几条能用的再选，
-/// 只有一条的直接用它。
+/// 选流时打开网页自己找：网页一开就显示，找到的流随时列出来，不自己往下走；说找好了即关掉网页，保留先前的选择。
 #[test]
 fn a_page_opened_from_the_stream_choice_waits_for_the_user() {
     let mut rig = Rig::new("browse", quick());
@@ -624,6 +623,8 @@ fn a_page_opened_from_the_stream_choice_waits_for_the_user() {
     std::thread::sleep(quick().adopt_after * 3);
     assert_eq!(rig.service.task(id).unwrap().status, playing);
     rig.service.choose(id, Answer::Found).unwrap();
+    rig.status(id, &Status::Waiting(Ask::Stream));
+    rig.service.choose(id, Answer::Stream(1)).unwrap();
     rig.status(id, &Status::Waiting(Ask::Quality));
     rig.wait("网页关掉", |rig| rig.host.open().is_empty());
 }
@@ -749,7 +750,12 @@ fn what_is_not_a_page_is_refetched_with_the_page_s_cookies() {
     assert!(rig.host.open().is_empty());
     assert_eq!(
         rig.service.actions(refused).unwrap().actions,
-        [Action::PasteCurl, Action::EditHeaders, Action::Discard]
+        [
+            Action::PasteCurl,
+            Action::EditHeaders,
+            Action::Resume,
+            Action::Discard
+        ]
     );
 
     // 网页引擎打开它是播放列表
@@ -1202,7 +1208,7 @@ fn a_small_direct_video_is_not_auto_adopted() {
 }
 
 /// `Browsing` 模式下找到单条直链视频（即使小于 5 MiB），即便网页标题在流探测完成之后才更新，用户点「选择视频流」后
-/// 仍保留最新网页标题并直接走 `file_next` 完成下载。
+/// 仍保留最新网页标题，明确选择新增候选后才下载。
 #[test]
 fn browsing_accepts_a_single_direct_video_stream() {
     let mut rig = Rig::new("browse-direct", quick());
@@ -1234,6 +1240,8 @@ fn browsing_accepts_a_single_direct_video_stream() {
     // 等 reoffer 落入 offers（紧跟 retitle 后的下一轮循环）
     std::thread::sleep(Duration::from_millis(50));
     rig.service.choose(id, Answer::Found).unwrap();
+    rig.status(id, &Status::Waiting(Ask::Stream));
+    rig.service.choose(id, Answer::Stream(2)).unwrap();
     rig.status(id, &Status::Done);
     assert_eq!(
         std::fs::metadata(rig.folder.join("浏览选中的 WebM.webm"))

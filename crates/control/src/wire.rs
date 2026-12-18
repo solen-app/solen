@@ -15,7 +15,7 @@ use solen_app::{
     Action, Available, CloudPhase, CloudProgress, Event, Inspection, Kind, Offer, OfferState,
     PluginInfo, PluginRepo, PluginSource, PluginState, Recognized, RepoIndex, SeedEnd, Seeding,
     SettingValue, Settings, SiteChoice, Snapshot, Stage, Status, Step, StreamMedia, StreamOption,
-    Task, TaskId, Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
+    StreamSource, Task, TaskId, Theme, TorrentInfo, TorrentPhase, TorrentProgress, WebProgress,
 };
 
 fn millis(duration: Duration) -> u64 {
@@ -133,6 +133,12 @@ pub fn task(task: &Task) -> Value {
         "seeding": task.seeding,
         "queuePos": task.queue_pos,
         "speedLimit": task.speed_limit,
+        "proxy": match task.proxy.0 {
+            None => "inherit",
+            Some(Proxy::Direct) => "direct",
+            Some(Proxy::System) => "system",
+            Some(Proxy::Url(_)) => "custom",
+        },
         "overwrite": task.overwrite,
         "renamedFrom": task.renamed_from,
         "pluginAccount": task.plugin_account,
@@ -340,13 +346,31 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
     options
         .iter()
         .map(|option| {
+            let (source, plugin) = match &option.source {
+                StreamSource::Browser | StreamSource::PrivateExpired => ("browser", None),
+                StreamSource::Page => ("page", None),
+                StreamSource::Plugin(id) => ("plugin", Some(id)),
+                StreamSource::PluginSearch(_) => ("plugin", None),
+            };
+            let display = |url: &hs_m3u8_core::Url| {
+                format!("{}{}", url.origin().ascii_serialization(), url.path())
+            };
+            let mut web = Value::Null;
             let (kind, hls, file, reason) = match &option.probed {
+                Ok(StreamMedia::Web(resolved)) => {
+                    web = json!({
+                        "title": resolved.media.title,
+                        "choices": resolved.choices.iter().map(choice).collect::<Vec<_>>(),
+                        "preferred": resolved.preferred,
+                    });
+                    (Some("web"), None, None, None)
+                }
                 Ok(StreamMedia::Hls(found)) => (Some("hls"), Some(probe(found)), None, None),
                 Ok(StreamMedia::File(info)) => (
                     Some("file"),
                     None,
                     Some(json!({
-                        "url": info.url.as_str(),
+                        "url": display(&info.url),
                         "name": info.file_name,
                         "length": info.length,
                         "acceptsRanges": info.accepts_ranges,
@@ -354,10 +378,16 @@ fn streams(options: &[StreamOption]) -> Vec<Value> {
                     })),
                     None,
                 ),
-                Err(reason) => (None, None, None, Some(reason)),
+                Err(_) if option.source == StreamSource::PrivateExpired => {
+                    (None, None, None, Some("private-expired"))
+                }
+                Err(_) => (None, None, None, Some("unavailable")),
             };
             json!({
-                "url": option.url.as_str(),
+                "url": display(&option.url),
+                "source": source,
+                "plugin": plugin,
+                "web": web,
                 "label": option.label,
                 "kind": kind,
                 "hls": hls,

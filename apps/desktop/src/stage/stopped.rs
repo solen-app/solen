@@ -34,7 +34,9 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
             Readout {
                 state: state(tr!("需要处理", "需要處理", "Needs attention")).into(),
                 tone: theme::warn(),
-                big: Big::Phrase(if failure.kind == FailureKind::SourceChanged {
+                big: Big::Phrase(if failure.kind == FailureKind::Status(403) {
+                    "403".to_owned()
+                } else if failure.kind == FailureKind::SourceChanged {
                     tr!("内容不符", "內容不符", "Mismatch").to_owned()
                 } else {
                     tr!("地址过期", "位址過期", "Link expired").to_owned()
@@ -45,9 +47,13 @@ pub(super) fn scene(row: &Row, around: &Around<'_>) -> Scene {
                 progress: kept.share.filter(|share| *share > 0.),
             },
             Step::Stopped,
-            row.unconfirmed_source
-                .is_none()
-                .then(|| source_trouble(row, around)),
+            row.unconfirmed_source.is_none().then(|| {
+                if failure.kind == FailureKind::Status(403) {
+                    trouble(row, failure, format::failure(failure.kind), around)
+                } else {
+                    source_trouble(row, around)
+                }
+            }),
         ),
         Status::Failed(failure) => {
             let text = format::failure(failure.kind);
@@ -571,9 +577,9 @@ mod tests {
                 progress: Some(0.25)
             }
         );
-        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "地址过期"));
+        assert!(matches!(&seen.readout.big, Big::Phrase(text) if text == "403"));
         assert_eq!(seen.readout.line, "已下 4.0 MB · 都保留着");
-        assert_eq!(seen.trouble.unwrap().reason, "下载地址已过期");
+        assert_eq!(seen.trouble.unwrap().reason, "服务器拒绝了请求");
 
         let server_err = Failure {
             kind: FailureKind::Status(500),

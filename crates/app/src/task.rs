@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use hs_m3u8_core::hls::Preference;
-use hs_m3u8_core::{MergedFile, OutputOptions, Target, Url, remux::Container};
+use hs_m3u8_core::{MergedFile, OutputOptions, Proxy, Target, Url, remux::Container};
 
 use crate::Failure;
 use crate::browser::BrowserKind;
@@ -556,6 +556,46 @@ pub struct AccountWait {
     pub prompt: Option<AccountWaitPrompt>,
 }
 
+/// None 表示跟随应用设置。代理地址可能带有密码，不参与调试输出。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TaskProxy(pub Option<Proxy>);
+
+impl std::fmt::Debug for TaskProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            None => "Inherit",
+            Some(Proxy::Direct) => "Direct",
+            Some(Proxy::System) => "System",
+            Some(Proxy::Url(_)) => "Custom",
+        })
+    }
+}
+
+impl TaskProxy {
+    pub fn effective(&self, global: Proxy) -> Proxy {
+        self.0.clone().unwrap_or(global)
+    }
+}
+
+impl Task {
+    /// 连接方式在下一次准备或传输开始时生效。BT 使用独立会话。
+    pub fn can_set_proxy(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Paused
+                | Status::Failed(_)
+                | Status::Queued
+                | Status::Waiting(Ask::Stream | Ask::Quality | Ask::Confirm)
+        ) && matches!(self.spec.url.scheme(), "http" | "https")
+            && self
+                .spec
+                .pending()
+                .is_none_or(|p| p.torrent_info_hash.is_none())
+            && !matches!(self.spec.kind, Kind::Torrent(_) | Kind::Cloud(_))
+            && (self.spec.pending().is_some() || self.work_dir.is_some())
+    }
+}
+
 /// 存储里的一个任务。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -585,6 +625,7 @@ pub struct Task {
     pub active: std::time::Duration,
     /// 队列顺序键（越小越先开始）；暂停后保留，继续时恢复到原位置
     pub queue_pos: i64,
+    pub proxy: TaskProxy,
     /// 单任务下载限速，字节每秒；None 为不限（直播录制不适用）
     pub speed_limit: Option<NonZeroU64>,
     /// 重名询问中用户明确选择了覆盖已有输出

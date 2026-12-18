@@ -62,12 +62,14 @@ impl Shell {
                     return None;
                 }
                 match stage::offer(row) {
-                    Some(Offer::AccountRequired(offer)) => Some(offer.plugin.clone()),
+                    Some(Offer::AccountRequired(offer)) => {
+                        Some((offer.plugin.clone(), &row.task.proxy))
+                    }
                     _ => None,
                 }
             })
         };
-        let Some(plugin_id) = wanted_plugin else {
+        let Some((plugin_id, route)) = wanted_plugin else {
             if let Some(mut prev) = self.stage_login.take()
                 && let Some(mut inp) = prev.inputs.take()
             {
@@ -80,7 +82,7 @@ impl Shell {
             .tasks
             .read(cx)
             .service()
-            .active_plugin_login(&plugin_id);
+            .active_plugin_login_for(&plugin_id, route);
         let Some(rx) = active_rx else {
             // 若会话刚刚进入 Failed 状态（已从服务单飞表移除），保留在舞台上供用户查看原因或点「重新打开」
             let keep_failed = self.stage_login.as_ref().is_some_and(|st| {
@@ -114,11 +116,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(id) = self.selected(cx) else { return };
         let rx = match self
             .tasks
             .read(cx)
             .service()
-            .open_plugin_login(&plugin_id, false)
+            .open_task_plugin_login(id, &plugin_id)
         {
             Ok(rx) => rx,
             Err(err) => {

@@ -1631,6 +1631,7 @@ mod tests {
             batch_id: None,
             plugin_account: None,
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         };
@@ -1673,6 +1674,7 @@ mod tests {
             batch_id: None,
             plugin_account: None,
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         };
@@ -1707,6 +1709,7 @@ mod tests {
             batch_id: None,
             plugin_account: None,
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         };
@@ -1946,6 +1949,7 @@ mod tests {
             batch_id: None,
             plugin_account: None,
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         };
@@ -2023,6 +2027,7 @@ mod tests {
             batch_id: None,
             plugin_account: Some("acc-1".to_owned()),
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         };

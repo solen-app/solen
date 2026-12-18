@@ -119,7 +119,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             folder: None,
-            proxy: Proxy::System,
+            proxy: Proxy::Direct,
             theme: Theme::Eclipse,
             language: None,
             seeding: Seeding::default(),

@@ -20,7 +20,6 @@ use crate::theme;
 use crate::tray::{Action, Tray};
 use crate::ui::TITLE_HEIGHT;
 use crate::updates::Updates;
-use crate::web_route::WebRoute;
 
 /// 任务状态、更新与开着的主窗口（同时最多一个；Shell 已释放即窗口已关）。
 struct MainWindow {
@@ -73,6 +72,11 @@ pub fn install(tasks: Entity<Tasks>, pages: Arc<Host>, updates: Entity<Updates>,
                             shell.update(cx, |shell, cx| {
                                 shell.open_browser_settings(window, cx);
                             });
+                        });
+                    }
+                    crate::native_messaging::BrowserUiAction::SelectTask(id) => {
+                        let _ = window.update(cx, |_, window, cx| {
+                            shell.update(cx, |shell, cx| shell.show_browser_task(id, window, cx));
                         });
                     }
                     crate::native_messaging::BrowserUiAction::SelectBatch(batch_id) => {
@@ -139,9 +143,6 @@ fn configured(settings: &Settings, cx: &mut App) {
         Tray::appearance_changed(&tasks, cx);
         crate::disk_access::DiskAccessGuide::appearance_changed(cx);
         cx.refresh_windows();
-    }
-    if let Some(route) = WebRoute::existing(cx) {
-        route.update(cx, |route, _| route.setting_changed(&settings.proxy));
     }
     updates.update(cx, |updates, cx| updates.follow(settings.check_updates, cx));
     monitor_clipboard(settings.clipboard_monitor, cx);
@@ -266,8 +267,13 @@ pub fn show(
     if let Some((handle, shell)) = find(cx) {
         return Some(
             handle
-                .update(cx, |_, window, _| window.activate_window())
-                .map(|()| (handle, shell)),
+                .update(cx, |_, window, _app| -> gpui_kit::Result<_> {
+                    #[cfg(target_os = "windows")]
+                    shell.update(_app, |shell, cx| shell.set_in_tray(false, window, cx))?;
+                    window.activate_window();
+                    Ok((handle, shell))
+                })
+                .and_then(std::convert::identity),
         );
     }
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
@@ -356,13 +362,29 @@ fn tell(text: String, cx: &mut App) {
     }
 }
 
-/// 用户要关主窗口：要问时问（有路回到窗口时可以在后台继续，见 [`back`]）；没有要等的照办，关窗即退出（等窗口关掉之后
-/// 再发出，不在关窗的回调里退出）。视图已不在时照常关。
+/// Windows 托盘可用时，关闭主窗口保留后台服务。显式退出与保存失败仍走退出流程。
 fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool {
     let (Some(shell), Some(tasks)) = (view.upgrade(), tasks(cx)) else {
         return true;
     };
     let departure = tasks.read(cx).departure();
+    #[cfg(target_os = "windows")]
+    if Tray::installed(cx)
+        && tasks.read(cx).quit() == Quit::Staying
+        && matches!(departure, Departure::Now | Departure::Busy { .. })
+    {
+        if let Err(error) = shell.update(cx, |shell, cx| shell.set_in_tray(true, window, cx)) {
+            tell(
+                tr_format!(
+                    "无法隐藏窗口：{error}",
+                    "無法隱藏視窗：{error}",
+                    "Could not hide the window. {error}"
+                ),
+                cx,
+            );
+        }
+        return false;
+    }
     let leave = Leave::Window;
     let close = shell.update(cx, |shell, cx| shell.leave(leave, departure, window, cx));
     if close {

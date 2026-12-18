@@ -62,7 +62,7 @@ impl Picks {
     /// 网页视频为排在第一的画质，流为第一条探测成功的，种子为全部文件。
     pub fn new(offer: &Offer, since: u64, folder: PathBuf) -> Picks {
         let tier = match offer {
-            Offer::Quality(probe) => probe
+            Offer::Quality(probe) | Offer::Confirm(Recognized::Hls(probe)) => probe
                 .master
                 .as_ref()
                 .map_or(0, |master| master.selected.variant.index),

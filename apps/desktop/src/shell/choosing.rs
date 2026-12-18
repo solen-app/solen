@@ -2,13 +2,44 @@
 //! 保存后任务从头准备。
 
 use gpui_kit::{Context, PathPromptOptions, Window};
-use solen_app::{Answer, Status, TaskId};
+use solen_app::{Answer, Offer, Status, TaskId};
 
 use super::Shell;
 use super::operations::resumes_after_headers;
 use crate::stage::{self, Pick, Picks};
 
+#[derive(Default)]
+pub(super) struct VideoPicks {
+    stream: Option<usize>,
+    output: Option<(Offer, Picks)>,
+    pub(super) name: Option<String>,
+}
+
 impl Shell {
+    pub(super) fn remember_video(&mut self, id: TaskId, cx: &Context<Self>) {
+        let tasks = self.tasks.read(cx);
+        let Some(row) = tasks.row(id) else { return };
+        let Some(offer) = stage::offer(row) else {
+            return;
+        };
+        let picks = self
+            .picks
+            .get(&id)
+            .filter(|p| p.since == row.since)
+            .cloned()
+            .unwrap_or_else(|| stage::default_picks(row, offer, Some(tasks.settings())));
+        let saved = self.video_picks.entry(id).or_default();
+        match offer {
+            Offer::Streams(_) => saved.stream = Some(picks.tier),
+            Offer::WebQuality(_) | Offer::Confirm(_) | Offer::Quality(_) => {
+                saved.stream.get_or_insert(0);
+                saved.name = self.outputs.get(&id).and_then(|d| d.custom_stem());
+                saved.output = Some((offer.clone(), picks));
+            }
+            _ => {}
+        }
+    }
+
     /// 任务 `id` 此刻的选择与可选项都在时，对选择做 `change`；改了即记下。
     fn with_picks(
         &mut self,
@@ -102,7 +133,23 @@ impl Shell {
         };
         match answer {
             None => self.tasks.update(cx, |tasks, cx| tasks.offload(id, cx)),
-            Some(Ok(answer)) => {
+            Some(Ok(mut answer)) => {
+                if let Answer::Stream(index) = answer {
+                    self.remember_video(id, cx);
+                    if let Some(saved) = self.video_picks.get(&id)
+                        && let Some((_, picks)) = &saved.output
+                    {
+                        let folder = (picks.folder_source == stage::FolderSource::Manual)
+                            .then(|| picks.folder.clone());
+                        if folder.is_some() || saved.name.is_some() {
+                            answer = Answer::StreamOutput {
+                                index,
+                                folder,
+                                name: saved.name.clone(),
+                            };
+                        }
+                    }
+                }
                 let draft = self.outputs.get(&id);
                 if draft.is_some_and(|d| !d.ready()) {
                     return;
@@ -149,6 +196,7 @@ impl Shell {
         if self.tasks.update(cx, |tasks, cx| {
             tasks.choose(id, Answer::Headers(headers), cx)
         }) {
+            self.video_picks.remove(&id);
             self.editing_headers = None;
             self.sync_clipboard_baseline_if_enabled(cx);
         }
@@ -187,6 +235,44 @@ impl Shell {
     /// 去掉已不适用的选择：任务没了、不在等用户、或可选项换了（[`Picks::since`]）。
     pub(super) fn drop_stale_picks(&mut self, cx: &mut Context<Self>) {
         let tasks = self.tasks.read(cx);
+        self.video_picks.retain(|id, saved| {
+            let Some(row) = tasks.row(*id) else {
+                return false;
+            };
+            if row.task.spec.pending().is_none() {
+                return false;
+            }
+            if self.picks.get(id).is_some_and(|p| p.since == row.since) {
+                return true;
+            }
+            let Some(offer) = stage::offer(row) else {
+                return true;
+            };
+            let mut picks = stage::default_picks(row, offer, Some(tasks.settings()));
+            match offer {
+                Offer::Streams(options) => {
+                    if let Some(index) = saved
+                        .stream
+                        .filter(|i| options.get(*i).is_some_and(|v| v.probed.is_ok()))
+                    {
+                        picks.tier = index;
+                    }
+                }
+                Offer::WebQuality(_) | Offer::Confirm(_) | Offer::Quality(_) => {
+                    if let Some((old, selected)) = &saved.output {
+                        if old == offer {
+                            picks = selected.clone();
+                            picks.since = row.since;
+                        } else if selected.folder_source == stage::FolderSource::Manual {
+                            picks.apply(Pick::Folder(selected.folder.clone()), offer);
+                        }
+                    }
+                }
+                _ => return true,
+            }
+            self.picks.insert(*id, picks);
+            true
+        });
         self.picks.retain(|id, picks| {
             tasks.row(*id).is_some_and(|row| {
                 matches!(row.task.status, Status::Waiting(_)) && row.since == picks.since

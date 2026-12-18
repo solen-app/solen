@@ -76,7 +76,12 @@ pub const SCRIPT: &str = r#"
     return url !== null && namedExt.test(url.pathname);
   };
   var labelOf = function (el, allowHeight) {
-    var attrs = ['label', 'data-label', 'data-quality', 'data-res', 'res', 'size', 'title'];
+    var heading = el.previousElementSibling;
+    if (heading && /^H[1-6]$/.test(heading.tagName)) {
+      var title = heading.textContent.trim();
+      if (title) return title.slice(0, 64);
+    }
+    var attrs = ['aria-label', 'label', 'data-label', 'data-quality', 'data-res', 'res', 'size', 'title'];
     for (var i = 0; i < attrs.length; i++) {
       var val = el.getAttribute && el.getAttribute(attrs[i]);
       if (val) {

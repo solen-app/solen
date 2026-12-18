@@ -109,6 +109,9 @@ pub fn plan(task: &Task, situation: Situation) -> Plan {
         Status::Preparing => only(&[Action::Pause, Action::Discard]),
         Status::Waiting(ask) => {
             let mut actions = Vec::new();
+            if situation.offered && matches!(ask, crate::Ask::Page(_)) {
+                actions.push(Action::Pause);
+            }
             if !situation.offered || *ask == crate::Ask::AccountRequired {
                 actions.push(Action::Resume);
             }
@@ -285,7 +288,14 @@ fn stopped_plan(
     }
     if !mp4
         && (failure.is_none_or(FailureKind::retry_helps)
-            || failure == Some(FailureKind::NothingToWrite))
+            || matches!(
+                failure,
+                Some(
+                    FailureKind::NothingToWrite
+                        | FailureKind::Status(403)
+                        | FailureKind::Certificate
+                )
+            ))
     {
         add(rerun);
     }
@@ -349,7 +359,7 @@ mod tests {
             true,
             Instead::Hls,
         );
-        assert_eq!(forbidden.actions, [PasteCurl, EditHeaders]);
+        assert_eq!(forbidden.actions, [PasteCurl, EditHeaders, Resume]);
         assert!(forbidden.resume_after_headers);
         // 放不进 MP4：先改存本地 HLS，此前写出、重试都会同样失败
         let mp4 = stopped_plan(
@@ -467,6 +477,7 @@ mod tests {
             batch_id: None,
             plugin_account: None,
             account_wait: None,
+            proxy: Default::default(),
             web_saved_bytes: 0,
             recording: Default::default(),
         }
@@ -578,7 +589,7 @@ mod tests {
         };
         assert_eq!(
             of(&failed(FailureKind::Status(403)), false, false),
-            [PasteCurl, EditHeaders, Discard]
+            [PasteCurl, EditHeaders, Resume, Discard]
         );
         assert_eq!(
             of(&failed(FailureKind::Unsupported), false, false),

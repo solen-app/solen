@@ -34,6 +34,8 @@ pub enum Act {
     },
     /// 从选流打开网页，由用户在里面找
     OpenPage,
+    FindPlugin,
+    BackToStreams,
     /// 再打开用户收起了的网页
     ShowPage,
     /// 不在登录用的网页里登录了：关掉网页

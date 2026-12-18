@@ -208,11 +208,11 @@ impl Pages {
         let data_dir = self.data_dir.clone();
         let built = WebRoute::get(cx)
             .update(cx, |route, _| route.acquire(&proxy))
-            .and_then(|(lease, note)| {
+            .and_then(|lease| {
                 let built = engine::build(data_dir, &url, &lease.proxy, window, cx)?;
-                Ok((lease, note, built))
+                Ok((lease, built))
             });
-        let (lease, note, built) = match built {
+        let (lease, built) = match built {
             Ok(built) => built,
             Err(reason) => {
                 reports.send(PageEvent::Unbuilt(reason));
@@ -245,7 +245,7 @@ impl Pages {
                 }
             }
         });
-        let mut tab = Tab::new(id, task, url, webview, (lease, note), reports, engine);
+        let mut tab = Tab::new(id, task, url, webview, lease, reports, engine);
         tab.put_on_screen(false, cx);
         self.tabs.push(tab);
     }

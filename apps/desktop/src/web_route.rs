@@ -1,15 +1,5 @@
-//! 内置网页经哪里出去。网页引擎的代理在进程里共用（macOS 设在共用的数据存储上，WebView2 同时开着的网页要用
-//! 同样的启动参数），所以按「此刻有没有网页开着」统一决定：没有网页开着时，下一个网页按设置定；有网页开着时，新建
-//! 的照用它们的。
-//!
-//! - 跟随系统：交给网页引擎自己照系统代理走（含自动代理配置 PAC 与自动发现）。
-//! - 直连、指定代理：网页指向本机的中转（solen-relay），由它直连或经上游代理（可带口令）出去。中转在第一个这样的
-//!   网页建出时开，之后开到应用退出、端口不变（WebView2 同时开着的网页要同样的启动参数，网页关掉后它的浏览器进程还会
-//!   留一会儿，换了端口的新网页就建不出来）；没有网页开着时中转没有上游，一律回 502。网页开着时设置在直连与指定代理
-//!   之间改了，之后的连接立即照新的走（见 [`WebRoute::setting_changed`]）；与跟随系统之间改的，网页都关掉后才换，
-//!   Windows 上要重启应用才换（见 [`solen_webview::PROXY_FIXED_FOR_PROCESS`]），之前建网页时报原因。
-//!
-//! 平台不能单独设代理而设置是直连或指定代理时，不建网页（照系统代理走就违背了设置）。
+//! 同一进程内的网页共用代理。租约存续期间不改出口，连接方式不同的网页须等现有页面全部关闭。
+//! 直连与指定代理使用本机中转。中转端口保持不变以兼容 WebView2，最后一个页面关闭时撤销上游。
 
 use std::net::Ipv4Addr;
 use std::rc::{Rc, Weak};
@@ -33,11 +23,10 @@ pub struct RelayFailure {
 /// 开着的网页共用的出口，网页开着期间持有；最后一个网页关掉即释放，中转随之没有上游。
 pub struct Lease {
     pub proxy: WebProxy,
+    setting: Proxy,
     /// 经中转时它此刻的上游（与 [`WebRoute`] 里中转用的是同一份）；跟随系统时为 None
     upstream: Option<Current>,
 }
-
-impl Lease {}
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -105,21 +94,19 @@ impl WebRoute {
             .map(|Installed(route)| route.clone())
     }
 
-    /// 给一个要建的网页：网页该设的代理，网页开着期间持有。`setting` 为此刻设置里的代理。有网页开着时照它们的；
-    /// 设置与它们照的在跟随系统与另两种之间不同时，附上说明。平台不能单独设代理而设置要求、开不了中转、Windows 上
-    /// 设置与进程里第一个网页照的在跟随系统与另两种之间不同（见 [`solen_webview::PROXY_FIXED_FOR_PROCESS`]）时为原因。
-    pub fn acquire(&mut self, setting: &Proxy) -> Result<(Rc<Lease>, Option<String>), String> {
+    /// 同时打开的网页必须使用相同的出口，避免任务请求或登录凭据经其他任务的代理发送。
+    pub fn acquire(&mut self, setting: &Proxy) -> Result<Rc<Lease>, String> {
         let system = *setting == Proxy::System;
         if let Some(open) = self.open.upgrade() {
-            let note = (open.upstream.is_none() != system).then(|| {
-                tr!(
-                    "代理设置已更改，内置网页全部关闭后再次打开时生效",
-                    "代理伺服器設定已更改，內建網頁全部關閉後再次開啟時生效",
-                    "Proxy changed. Close and reopen all pages to apply."
+            if open.setting != *setting {
+                return Err(tr!(
+                    "其他内置网页正在使用不同的代理，请关闭这些网页后重试",
+                    "其他內建網頁正在使用不同的代理，請關閉這些網頁後重試",
+                    "Close pages using a different proxy and try again."
                 )
-                .to_owned()
-            });
-            return Ok((open, note));
+                .to_owned());
+            }
+            return Ok(open);
         }
         if solen_webview::PROXY_FIXED_FOR_PROCESS
             && self.first_system.is_some_and(|first| first != system)
@@ -134,6 +121,7 @@ impl WebRoute {
         let lease = match upstream_of(setting) {
             None => Lease {
                 proxy: WebProxy::System,
+                setting: Proxy::System,
                 upstream: None,
             },
             Some(upstream) => {
@@ -147,6 +135,7 @@ impl WebRoute {
                 let (port, current) = self.relay()?;
                 *current.write().expect(POISON) = Some(upstream);
                 Lease {
+                    setting: setting.clone(),
                     proxy: WebProxy::Http {
                         host: Ipv4Addr::LOCALHOST.to_string(),
                         port,
@@ -158,18 +147,7 @@ impl WebRoute {
         let lease = Rc::new(lease);
         self.open = Rc::downgrade(&lease);
         self.first_system.get_or_insert(system);
-        Ok((lease, None))
-    }
-
-    /// 设置里的代理改成了 `setting`（已存进）：开着的网页经中转、新设置也是直连或指定代理时，之后的连接立即照新的
-    /// 走；否则开着的网页照旧，都关掉后再按新设置定。
-    pub fn setting_changed(&mut self, setting: &Proxy) {
-        if let Some(open) = self.open.upgrade()
-            && let Some(current) = &open.upstream
-            && let Some(upstream) = upstream_of(setting)
-        {
-            *current.write().expect(POISON) = Some(upstream);
-        }
+        Ok(lease)
     }
 
     /// 中转的端口与它的上游；还没开时开一个（没有上游，等租约填上）。

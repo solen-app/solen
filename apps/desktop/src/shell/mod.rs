@@ -21,6 +21,7 @@ mod popovers;
 mod quit;
 mod skeleton;
 mod standby;
+mod task_proxy;
 mod title_bar;
 mod web_page;
 
@@ -140,6 +141,7 @@ pub struct Shell {
     tasks: Entity<Tasks>,
     /// 为任务开着的内置网页
     pages: Entity<Pages>,
+    in_tray: bool,
     /// 更新：顶栏有新版本时提示，设置页里装
     updates: Entity<Updates>,
     /// 分组的任务列表，持有选中的任务
@@ -195,6 +197,7 @@ pub struct Shell {
     more: Option<TaskId>,
     /// 正在改请求头的停着的任务与编辑框
     editing_headers: Option<(TaskId, Entity<HeadersEditor>)>,
+    task_proxy: Option<task_proxy::Editor>,
     /// BT 任务的诊断（见 skeleton 的诊断一节）
     diagnosis: Option<skeleton::Diagnosis>,
     /// BT 任务手动「刷新节点」的冷却记录（上次触发时刻）与最近一次报错
@@ -203,6 +206,7 @@ pub struct Shell {
     _reannounce_tick: Option<gpui_kit::Task<()>>,
     /// 等用户的任务在舞台上的选择（见 [`crate::stage::Picks`]）；任务不再等用户或可选项换了时去掉
     picks: HashMap<TaskId, stage::Picks>,
+    video_picks: HashMap<TaskId, choosing::VideoPicks>,
     /// 选中的任务停在网页上、用户收起了网页：任务、那个网页实例的编号（[`crate::pages::Tab::id`]）与收起时的 [`Row::since`]
     folded: Option<(TaskId, u64, u64)>,
     /// 当前选中批次的舞台局部交互状态（筛选、排序、行内编辑与虚拟列表滚动句柄）
@@ -324,6 +328,7 @@ impl Shell {
         let mut shell = Shell {
             tasks,
             pages,
+            in_tray: false,
             updates,
             list,
             paste,
@@ -358,11 +363,13 @@ impl Shell {
             confirm_discard: None,
             more: None,
             editing_headers: None,
+            task_proxy: None,
             diagnosis: None,
             reannounce_at: HashMap::new(),
             reannounce_error: None,
             _reannounce_tick: None,
             picks: HashMap::new(),
+            video_picks: HashMap::new(),
             folded: None,
             batch_stage: None,
             return_to_batch: None,
@@ -690,21 +697,21 @@ impl Shell {
             )
     }
 
-    /// 浏览器提交与手动编辑同时发生时，保留当前草稿和键盘焦点。
-    pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy_editing(window, cx) {
-            self.tell(
-                tr!(
-                    "浏览器发送的批次已加入列表",
-                    "瀏覽器傳送的批次已加入清單",
-                    "Browser batch added to the list"
-                )
-                .to_owned(),
-                cx,
-            );
-            return;
+    /// 扩展在来源页反馈交接结果。已有编辑或登录时保留原任务和键盘焦点。
+    pub fn show_browser_task(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.input_suppression(window, cx),
+            crate::clipboard::ClipboardSuppression::None
+        ) {
+            self.select(id, By::Paste, cx);
+            self.stage_focus.focus(window, cx);
         }
-        self.select_batch(id, By::Paste, cx);
+    }
+
+    pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy_editing(window, cx) {
+            self.select_batch(id, By::Paste, cx);
+        }
     }
 
     /// 用户点的是提示中显示的链接，剪贴板变化后不能代为提交。
@@ -822,7 +829,36 @@ impl Shell {
             disk_access,
             cookies_denied_plugin,
         };
-        Some(stage::scene(row, &around, self.picks.get(&row.task.id)))
+        let mut scene = stage::scene(row, &around, self.picks.get(&row.task.id));
+        if tasks.service().has_video_choices(row.task.id) {
+            if let Some(skip) = scene
+                .acts
+                .iter_mut()
+                .find(|act| matches!(act, stage::Act::SkipInstall | stage::Act::SkipLogin))
+            {
+                *skip = stage::Act::BackToStreams;
+            } else if matches!(
+                stage::offer(row),
+                Some(
+                    Offer::WebQuality(_)
+                        | Offer::Quality(_)
+                        | Offer::Confirm(_)
+                        | Offer::AccountRequired(_)
+                        | Offer::Browsing(_)
+                )
+            ) {
+                scene.acts.insert(0, stage::Act::BackToStreams);
+            }
+        } else if let Some(Offer::WebQuality(web)) = stage::offer(row)
+            && row.task.batch_id.is_none()
+            && web
+                .choices
+                .iter()
+                .any(|option| option.video.is_some() && !option.is_generic_asset())
+        {
+            scene.acts.insert(0, stage::Act::OpenPage);
+        }
+        Some(scene)
     }
 
     /// 清空搜索框并恢复完整列表。
@@ -1034,7 +1070,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_aux = self.editing_headers.is_some() || self.replace_input.is_some();
+        let had_aux = self.editing_headers.is_some()
+            || self.replace_input.is_some()
+            || self.task_proxy.is_some();
+        self.task_proxy = None;
         self.focus_output = None;
         self.confirm_discard = None;
         self.more = None;
@@ -1129,6 +1168,33 @@ impl Shell {
         cx.notify();
     }
 
+    /// 收到托盘恢复请求前，窗口仍保留草稿，但不参与输入与网页显示。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_in_tray(
+        &mut self,
+        hidden: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Result<()> {
+        if self.in_tray != hidden {
+            solen_webview::set_window_visible(window, !hidden)?;
+            if hidden {
+                // 两次轮询之间复制的编辑内容也属于当前输入，不能在关窗后自动建单。
+                if self.clipboard_suppression(window, cx)
+                    == crate::clipboard::ClipboardSuppression::ConsumedByInput
+                {
+                    self.sync_clipboard_baseline_if_enabled(cx);
+                }
+                // 隐藏后可能没有下一帧，必须立即收起网页并静音。
+                self.pages
+                    .update(cx, |pages, cx| pages.put_on_screen(None, cx));
+            }
+            self.in_tray = hidden;
+            cx.notify();
+        }
+        Ok(())
+    }
+
     pub(crate) fn clipboard_state(
         &mut self,
         current: Option<&str>,
@@ -1142,6 +1208,9 @@ impl Shell {
         {
             self.clipboard = None;
             cx.notify();
+        }
+        if self.in_tray {
+            return crate::clipboard::ClipboardSuppression::None;
         }
         self.clipboard_suppression(window, cx)
     }
@@ -1173,6 +1242,20 @@ impl Shell {
             && self.replace_input.is_some()
             && !self.list.read(cx).is_multi()
             && (!single_column(window) || self.viewing);
+        if replace_stage_visible {
+            return ClipboardSuppression::ConsumedByInput;
+        }
+        self.input_suppression(window, cx)
+    }
+
+    /// 主动交接只保护实际编辑中的换源框。仅显示空框时仍可切到新任务。
+    fn input_suppression(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> crate::clipboard::ClipboardSuppression {
+        use crate::clipboard::ClipboardSuppression;
+
         let batch_input_active = self.has_open_batch_popup()
             || self.batch_stage.as_ref().is_some_and(|st| {
                 st.search_input.read(cx).focus_handle(cx).is_focused(window)
@@ -1199,8 +1282,12 @@ impl Shell {
             .outputs
             .values()
             .any(|d| d.input.read(cx).focus_handle(cx).is_focused(window))
-            || replace_stage_visible
+            || self.replace_input.as_ref().is_some_and(|(_, input)| {
+                let input = input.read(cx);
+                input.focus_handle(cx).is_focused(window) || !input.value().is_empty()
+            })
             || self.editing_headers.is_some()
+            || self.task_proxy.is_some()
             || self.stage_login.is_some()
             || self.paste.read(cx).has_uncommitted_text(cx)
             || batch_input_active
@@ -1545,6 +1632,16 @@ fn clipboard_link(text: &str, claimed: impl FnOnce(&Url) -> bool) -> Option<Url>
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.task_proxy.as_ref().is_some_and(|editor| {
+            self.selected(cx) != Some(editor.id)
+                || !self
+                    .tasks
+                    .read(cx)
+                    .row(editor.id)
+                    .is_some_and(|row| row.idle() && row.task.can_set_proxy())
+        }) {
+            self.task_proxy = None;
+        }
         self.sync_stage_inputs(window, cx);
         self.sync_output(window, cx);
         self.sync_batch_stage(window, cx);
@@ -1642,6 +1739,8 @@ impl Render for Shell {
             .on_action(cx.listener(Self::focus_search_key))
             .on_action(cx.listener(Self::select_all_key))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::find_video_plugin))
+            .on_action(cx.listener(Self::open_video_page))
             .on_action(cx.listener(Self::previous))
             .on_action(cx.listener(Self::next))
             .on_action(cx.listener(Self::primary))

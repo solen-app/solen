@@ -84,6 +84,16 @@ impl Shell {
                 Kind::Primary,
             )
             .size(Size::Large),
+            Act::FindPlugin => Button::new(
+                "find-plugin",
+                tr!("查找插件", "尋找外掛", "Find plugin"),
+                Kind::Text,
+            ),
+            Act::BackToStreams => Button::new(
+                "back-to-streams",
+                tr!("返回选片", "返回選片", "Back to videos"),
+                Kind::Text,
+            ),
             Act::OpenPage => Button::new(
                 "open-page",
                 tr!("打开网页", "開啟網頁", "Open page"),
@@ -240,10 +250,33 @@ impl Shell {
                 settings,
             } => self.open_plugins_at(plugin_id, settings, window, cx),
             Act::PluginLogin { plugin } => self.open_stage_plugin_login(plugin, window, cx),
-            Act::OpenPage => self.tasks.update(cx, |tasks, cx| {
-                // 没成时原因已提示
-                let _chosen = tasks.choose(id, Answer::OpenPage, cx);
-            }),
+            Act::OpenPage | Act::FindPlugin | Act::BackToStreams => {
+                if self
+                    .outputs
+                    .get(&id)
+                    .is_some_and(|d| d.name.is_some() && !d.ready())
+                {
+                    self.tell(
+                        tr!(
+                            "请先核对文件名和保存目录",
+                            "請先核對檔名和儲存目錄",
+                            "Check the file name and folder first."
+                        )
+                        .to_owned(),
+                        cx,
+                    );
+                    return;
+                }
+                self.remember_video(id, cx);
+                let answer = match act {
+                    Act::OpenPage => Answer::OpenPage,
+                    Act::FindPlugin => Answer::FindPlugin,
+                    _ => Answer::BackToStreams,
+                };
+                self.tasks.update(cx, |tasks, cx| {
+                    let _chosen = tasks.choose(id, answer, cx);
+                });
+            }
             Act::ShowPage => self.folded = None,
             Act::SkipLogin => self.tasks.update(cx, |tasks, cx| {
                 // 没成时原因已提示

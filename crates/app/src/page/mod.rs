@@ -17,7 +17,7 @@ use hs_m3u8_core::{Proxy, Url};
 use tokio::sync::mpsc;
 
 pub use self::check::COOKIE_TIMEOUT;
-pub(crate) use self::check::{check, document_headers};
+pub(crate) use self::check::{check, document_headers, overridden, probe_video};
 pub(crate) use self::found::drop_parts;
 pub use self::found::{Check, Found, MIN_AUTO_ADOPT_FILE_BYTES, StreamMedia};
 pub use self::request::{Cookie, Stream, cookie_header};

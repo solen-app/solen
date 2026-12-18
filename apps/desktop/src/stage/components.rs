@@ -34,7 +34,7 @@ pub(super) fn scene(row: &Row, offer: &PluginOffer) -> Scene {
                 tr_format!(
                     "插件仓库中的 {} 支持这个网站，尚未安装",
                     "外掛儲存庫中的 {} 支援這個網站，尚未安裝",
-                    "{} in the repository supports this site. Install it to continue.",
+                    "{} is available in the repository for this site.",
                     crate::i18n::plugin(&offer.name, &offer.name_i18n)
                 )
             } else {
@@ -108,7 +108,7 @@ pub(super) fn scene(row: &Row, offer: &PluginOffer) -> Scene {
     )));
     let mut scene = choose::waiting(
         Readout {
-            state: tr!("需要安装插件", "需要安裝外掛", "Plugin required").into(),
+            state: tr!("安装插件？", "安裝外掛？", "Install plugin?").into(),
             tone: tone(),
             big: Big::Phrase(crate::i18n::plugin(&offer.name, &offer.name_i18n).to_owned()),
             line,

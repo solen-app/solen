@@ -561,6 +561,18 @@ pub(crate) struct WireError {
 }
 
 impl WireError {
+    /// 账号授权错误会作为交互提示保存，须在错误分类之前移除代理信息。
+    pub(crate) fn redact_proxy(&mut self, proxy: &str) {
+        if !proxy.is_empty() {
+            self.message = self
+                .message
+                .replace(proxy.trim_end_matches('/'), "<redacted>");
+            if let Some(reason) = &mut self.reason {
+                *reason = reason.replace(proxy.trim_end_matches('/'), "<redacted>");
+            }
+        }
+    }
+
     pub(crate) fn into_plugin_error(self, direct: bool) -> PluginError {
         let message = self.message;
         match self.kind.as_str() {

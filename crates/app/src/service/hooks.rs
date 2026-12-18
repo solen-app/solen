@@ -58,6 +58,7 @@ pub(super) struct HlsHookGuard {
 
 pub(super) struct HookBuildContext<'a> {
     pub page_url: &'a Url,
+    pub proxy: &'a hs_m3u8_core::Proxy,
     pub format: &'a Format,
     pub runner: &'a Arc<Runner>,
     pub task_id: TaskId,
@@ -72,6 +73,7 @@ impl HlsHookGuard {
     pub(super) async fn build(ctx: HookBuildContext<'_>) -> Result<Option<Self>, PluginError> {
         let HookBuildContext {
             page_url,
+            proxy,
             format,
             runner,
             task_id,
@@ -110,7 +112,15 @@ impl HlsHookGuard {
 
         let session = if has_key || has_segment {
             Some(Arc::new(
-                runner.hook_session_for_account(hook_dir.as_deref(), account_id),
+                runner.hook_session_with_proxy(
+                    hook_dir.as_deref(),
+                    account_id,
+                    Some(
+                        super::resolve::proxy_url_for(proxy, page_url)?
+                            .as_ref()
+                            .map_or("", Url::as_str),
+                    ),
+                ),
             ))
         } else {
             None
