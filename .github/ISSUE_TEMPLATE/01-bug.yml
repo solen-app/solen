@@ -1,0 +1,48 @@
+name: 故障反馈 · Bug report
+description: 桌面应用、浏览器扩展或本机控制接口异常。Report a problem with Solen, its extension or local API.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先[搜索已有问题](https://github.com/solen-app/solen/issues?q=is%3Aissue)，相同问题可直接补充。标题写明操作和现象，例如「Windows 选择可写文件夹后无法开始下载」。
+        [Search existing issues](https://github.com/solen-app/solen/issues?q=is%3Aissue) first. Use one issue per problem. Chinese and English are both welcome.
+
+        **内容公开。** 请遮挡用户名和路径，不要粘贴私有链接、完整 cURL、Cookie、令牌或验证码。[安全漏洞请私密报告](https://github.com/solen-app/solen/security/advisories/new)。
+        **Reports are public.** Redact personal details. Omit private URLs, cURL commands and credentials. [Report vulnerabilities privately](https://github.com/solen-app/solen/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Solen 版本 · Solen version
+      description: 见「设置 → 更新与关于」。无法打开时可填安装包文件名。See Settings → Updates and about, or give the package filename if the app won't open.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 系统版本和安装方式 · OS version and installation method
+      placeholder: Windows 11 24H2 · Portable ZIP / macOS 15.4 · Homebrew / Ubuntu 24.04 · DEB
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 · Steps to reproduce
+      description: 从哪里开始？涉及扩展或插件时，请注明名称和版本。Where did you start? Include browser, extension or plugin versions if relevant.
+      placeholder: |
+        1. 粘贴一个文件直链，选择「先确认」。
+        2. 在任务详情里更改本次保存目录。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 实际结果和预期结果 · Actual and expected behavior
+      description: 请写出提示原文、预期结果和发生频率。Include the exact error, what you expected and how often this happens.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 补充材料（可选） · Additional details (optional)
+      description: 可附脱敏截图、公开样例或对照结果。保存问题可说明磁盘类型、能否手动新建文件、换目录后是否恢复。A redacted screenshot, public sample or the result of trying another folder can help.

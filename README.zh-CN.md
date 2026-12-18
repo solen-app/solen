@@ -149,7 +149,7 @@ cargo run --locked -p solen
 
 在 GitHub 讨论区[提问](https://github.com/solen-app/solen/discussions/categories/q-a)或[提出功能建议](https://github.com/solen-app/solen/discussions/categories/ideas)。
 
-[提交问题](https://github.com/solen-app/solen/issues/new)时，请附上操作系统、Solen 版本、复现步骤和可公开访问的示例。分享诊断包前请检查内容，移除 Cookie、私有链接和授权请求头。
+[报告故障或更正文档](https://github.com/solen-app/solen/issues/new/choose)。报告故障时请写明系统、Solen 版本、操作步骤和实际提示。截图和公开示例可选。请隐去个人路径、私有链接和凭据。[安全漏洞请私密报告](SECURITY.md)。
 
 遇到 Telegram（非官方）或默认仓库中其他插件的问题，请到[插件仓库反馈](https://github.com/solen-app/plugins/issues/new)，附上插件版本和出错步骤。请勿提供验证码或登录会话。
 
