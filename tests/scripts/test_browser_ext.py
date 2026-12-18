@@ -200,15 +200,16 @@ for (const first of [post, get]) {{
 for (const bypass of [true, false]) {{
   const slow = new DownloadRequests();
   const next = {{ ...get, url: "https://cdn.example.test/slow.zip" }};
-  slow.observe(get, 0, bypass);
+  slow.observe({{ ...get, cookieStoreId: "firefox-container-1" }}, 0, () => ({{ altBypass: bypass }}));
   slow.observe({{ ...get, statusCode: 302 }}, 3000);
   const via = {{ ...get, url: "https://docs.google.com/redirect" }};
   slow.observe(via, 3001);
   slow.observe({{ ...via, statusCode: 302 }}, 3002);
-  slow.observe(next, 3003, !bypass);
+  slow.observe(next, 3003, () => ({{ altBypass: !bypass }}));
   slow.observe({{ ...next, statusCode: 200 }}, 6000);
   const matched = slow.match({{ ...item, finalUrl: next.url }}, 6001);
-  assert.equal(matched.altBypass, bypass);
+  assert.equal(matched.origin.altBypass, bypass);
+  assert.equal(matched.cookieStoreId, "firefox-container-1");
   assert.equal(shouldAutoTakeover({{ ...download, rules: baseRules, hosts: matched.hosts }}).reason, "site-excluded");
 }}
 

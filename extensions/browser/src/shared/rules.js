@@ -117,7 +117,7 @@ export class DownloadRequests {
   byId = new Map();
 
   // 仅新请求可以消费一次临时放行，重定向沿用发起时的决定。
-  observe({ requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, source }, now = Date.now(), altBypass = false) {
+  observe({ requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, cookieStoreId }, now = Date.now(), identify) {
     if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return false;
     const prior = this.byId.get(requestId);
     const hosts = prior?.hosts ?? new Set();
@@ -125,20 +125,18 @@ export class DownloadRequests {
     this.byId.set(requestId, {
       hosts,
       requestId,
-      source: prior ? prior.source : source,
+      origin: prior ? prior.origin : identify?.(),
+      cookieStoreId: prior ? prior.cookieStoreId : cookieStoreId,
       initial: prior?.initial ?? url,
       started: prior?.started ?? Math.floor(timeStamp),
       sizeBytes,
       url,
       tabId: prior?.tabId ?? tabId,
-      // 仅请求发起时的按键有效，慢响应和后续重定向均沿用该决定。
-      altBypass: prior?.altBypass ?? altBypass,
       get: method === "GET" && (prior ? prior.get : statusCode === undefined),
       responded: statusCode >= 200 && statusCode < 300,
       at: now,
     });
     if (this.byId.size > 512) this.prune(now);
-    return !prior && statusCode === undefined;
   }
 
   prune(now) {

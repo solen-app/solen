@@ -697,41 +697,21 @@ impl Shell {
             )
     }
 
+    /// 扩展在来源页反馈交接结果。已有编辑或登录时保留原任务和键盘焦点。
     pub fn show_browser_task(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(
+        if matches!(
             self.input_suppression(window, cx),
             crate::clipboard::ClipboardSuppression::None
         ) {
-            self.tell(
-                tr!(
-                    "浏览器发送的下载已加入任务列表",
-                    "瀏覽器傳送的下載已加入工作清單",
-                    "Browser download added to the task list"
-                )
-                .to_owned(),
-                cx,
-            );
-            return;
+            self.select(id, By::Paste, cx);
+            self.stage_focus.focus(window, cx);
         }
-        self.select(id, By::Paste, cx);
-        self.stage_focus.focus(window, cx);
     }
 
-    /// 浏览器提交与手动编辑同时发生时，保留当前草稿和键盘焦点。
     pub fn show_browser_batch(&mut self, id: BatchId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy_editing(window, cx) {
-            self.tell(
-                tr!(
-                    "浏览器发送的批次已加入列表",
-                    "瀏覽器傳送的批次已加入清單",
-                    "Browser batch added to the list"
-                )
-                .to_owned(),
-                cx,
-            );
-            return;
+        if !self.busy_editing(window, cx) {
+            self.select_batch(id, By::Paste, cx);
         }
-        self.select_batch(id, By::Paste, cx);
     }
 
     /// 用户点的是提示中显示的链接，剪贴板变化后不能代为提交。
