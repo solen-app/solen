@@ -7,6 +7,33 @@ use super::{format_batch_base, strip_ascii_suffix_ignore_case};
 use crate::task::{Draft, DraftKind};
 use crate::{Error, OutputKind, OutputSpec, TorrentInfo, naming};
 
+/// 下载在保存目录下直接创建的项目，包含中间文件和任务目录。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputEntries {
+    File,
+    Directory,
+    Both,
+}
+
+impl OutputEntries {
+    pub(super) fn torrent(info: &TorrentInfo, wanted: &[i32]) -> Self {
+        if info.single_file() {
+            return Self::File;
+        }
+        // 选中和未选的内容共用分块时，libtorrent 在根目录旁写入 .parts 文件。
+        let wanted: HashSet<_> = wanted.iter().copied().collect();
+        let mut previous = None;
+        for file in info.files.iter().filter(|file| file.size > 0) {
+            let selected = wanted.contains(&file.index);
+            if file.shares_previous_piece && previous != Some(selected) {
+                return Self::Both;
+            }
+            previous = Some(selected);
+        }
+        Self::Directory
+    }
+}
+
 /// 确认时的输出预览。预览不占用路径，开始下载时会按重名设置重新检查。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutputPreview {
@@ -19,6 +46,7 @@ pub struct OutputPreview {
     /// 同时保存 MP4 和本地 HLS 时的 HLS 目录。
     pub secondary: Option<PathBuf>,
     pub conflict: bool,
+    pub entries: OutputEntries,
 }
 
 pub(super) fn normalized_folder(draft: &Draft) -> Result<PathBuf, Error> {
@@ -176,30 +204,31 @@ pub(super) fn set_name(
 pub(super) fn preview(
     draft: &Draft,
     base: &str,
-    torrent: Option<(bool, String)>,
+    torrent: Option<(OutputEntries, String)>,
     taken: &HashSet<String>,
 ) -> Result<OutputPreview, Error> {
     let folder = normalized_folder(draft)?;
-    let single = torrent.as_ref().is_some_and(|(single, _)| *single);
+    let single = matches!(torrent, Some((OutputEntries::File, _)));
     let (stem, suffix) = parts(&draft.kind, base, single);
-    let (numbered, path, secondary) = match &draft.kind {
+    let (numbered, path, secondary, entries) = match &draft.kind {
         DraftKind::Hls {
             output, audio_only, ..
         } => {
             let (title, spec) = naming::output_for(&folder, base, *output, *audio_only, taken)?;
             match spec {
-                OutputSpec::Mp4(path) | OutputSpec::Hls(path) => (title, path, None),
-                OutputSpec::Both { mp4, hls } => (title, mp4, Some(hls)),
+                OutputSpec::Mp4(path) => (title, path, None, OutputEntries::Both),
+                OutputSpec::Hls(path) => (title, path, None, OutputEntries::Directory),
+                OutputSpec::Both { mp4, hls } => (title, mp4, Some(hls), OutputEntries::Both),
             }
         }
         DraftKind::File { .. } | DraftKind::Web(_) => {
             let (name, path) = naming::file_output_for(&folder, base, taken)?;
-            (name, path, None)
+            (name, path, None, OutputEntries::Both)
         }
         DraftKind::Torrent { .. } => {
-            let (single, hash) = torrent.expect("种子任务已核对过种子信息");
+            let (entries, hash) = torrent.expect("种子任务已核对过种子信息");
             let (name, path) = naming::torrent_root_for(&folder, base, single, &hash, taken)?;
-            (name, path, None)
+            (name, path, None, entries)
         }
         DraftKind::Cloud { .. } => unreachable!("网盘离线没有本地输出选项"),
     };
@@ -209,5 +238,6 @@ pub(super) fn preview(
         path,
         secondary,
         conflict: numbered != base,
+        entries,
     })
 }

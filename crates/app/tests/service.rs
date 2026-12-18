@@ -1378,6 +1378,17 @@ fn tasks_without_choices_wait_for_confirmation_when_asked_to() {
     assert_eq!(preview.suffix, ".mp4");
     assert_eq!(preview.path, elsewhere.join("课程.mp4"));
     assert_eq!(preview.secondary, Some(elsewhere.join("课程")));
+    assert_eq!(preview.entries, solen_app::OutputEntries::Both);
+    let local = Answer::Hls {
+        preference: Preference::default(),
+        output: OutputKind::Hls,
+        audio_only: false,
+        folder: elsewhere.clone(),
+    };
+    assert_eq!(
+        service.preview_output(hls, &local, None).unwrap().entries,
+        solen_app::OutputEntries::Directory
+    );
     service
         .choose_named(hls, answer, "课程".to_owned())
         .unwrap();

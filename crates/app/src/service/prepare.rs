@@ -966,7 +966,16 @@ impl super::Handle {
                 None
             };
             let base = output::draft_base(&draft, info, rule.as_ref())?;
-            let torrent = info.map(|info| (info.single_file(), info.info_hash.clone()));
+            let torrent = match &draft.kind {
+                DraftKind::Torrent { wanted, .. } => {
+                    let info = info.expect("BT 草稿来自已解析的种子");
+                    Some((
+                        output::OutputEntries::torrent(info, wanted),
+                        info.info_hash.clone(),
+                    ))
+                }
+                _ => None,
+            };
             (draft, base, torrent, store::taken_paths(&tx)?)
         };
         output::preview(&draft, &base, torrent, &taken)

@@ -11,9 +11,8 @@ use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, ParentElement as _, Styled as _, Subscription,
     Task, Window, div, px,
 };
-use solen_app::{Handle, Offer, OutputPreview, Recognized, TaskId};
+use solen_app::{Handle, Offer, OutputEntries, OutputPreview, Recognized, TaskId};
 
-use self::destination::Create;
 use super::Shell;
 use crate::stage::{self, Pick, Picks};
 use crate::widgets::{self, Button, Kind, Size};
@@ -46,11 +45,11 @@ impl Draft {
 fn destination_space(
     folder: &Path,
     category_subdir: bool,
-    create: Create,
+    entries: OutputEntries,
     required: Option<u64>,
 ) -> Result<u64, String> {
     let target =
-        destination::check(folder, category_subdir, create).map_err(|error| {
+        destination::check(folder, category_subdir, entries).map_err(|error| {
             match error.kind() {
                 std::io::ErrorKind::NotFound => {
                     tr!("保存目录不存在", "儲存目錄不存在", "Save folder missing").to_owned()
@@ -61,10 +60,16 @@ fn destination_space(
                     "The destination is not a folder. Choose another folder."
                 )
                 .to_owned(),
+                std::io::ErrorKind::PermissionDenied => tr!(
+                    "无权在此目录保存，请更换目录或检查权限",
+                    "無權在此目錄儲存，請更換目錄或檢查權限",
+                    "Permission denied. Choose another folder or check its permissions."
+                )
+                .to_owned(),
                 _ => tr_format!(
-                    "无法使用此保存目录，请检查权限或更换目录 · {error}",
-                    "無法使用此儲存目錄，請檢查權限或更換目錄 · {error}",
-                    "Cannot use this folder. Check permissions or choose another folder. {error}"
+                    "无法检查保存目录 · {error}",
+                    "無法檢查儲存目錄 · {error}",
+                    "Cannot check the save folder · {error}"
                 ),
             }
         })?;
@@ -224,22 +229,6 @@ impl Shell {
                 .map(|s| s.bytes),
             _ => None,
         };
-        // 文件下载同时需要任务目录。BT 直接写入种子根，本地 HLS 只输出目录。
-        let create = match offer {
-            Offer::Files { info, .. } | Offer::Confirm(Recognized::Torrent(info)) => {
-                if info.single_file() {
-                    Create::File
-                } else {
-                    Create::Directory
-                }
-            }
-            Offer::Quality(_) | Offer::Confirm(Recognized::Hls(_))
-                if draft.picks.output == solen_app::OutputKind::Hls =>
-            {
-                Create::Directory
-            }
-            _ => Create::Both,
-        };
         let folder = draft.picks.folder.clone();
         let category_subdir = draft.picks.folder_source == stage::FolderSource::CategorySubdir;
         let handle = Handle::clone(tasks.service());
@@ -254,7 +243,9 @@ impl Shell {
             }
             let check = cx.background_executor().spawn(async move {
                 let result = handle.preview_output(id, &answer, name.as_deref());
-                let space = destination_space(&folder, category_subdir, create, required);
+                let space = result.as_ref().ok().map(|preview| {
+                    destination_space(&folder, category_subdir, preview.entries, required)
+                });
                 (result.map_err(|e| crate::i18n::error(&e)), space)
             });
             let mut check = std::pin::pin!(check);
@@ -301,7 +292,7 @@ impl Shell {
                         this.focus_output = None;
                     }
                 }
-                draft.free = Some(space);
+                draft.free = space;
                 draft.result = Some(result);
                 if start && draft.ready() && this.selected(cx) == Some(id) {
                     this.start_chosen(id, cx);
