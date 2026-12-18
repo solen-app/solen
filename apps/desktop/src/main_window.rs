@@ -267,8 +267,13 @@ pub fn show(
     if let Some((handle, shell)) = find(cx) {
         return Some(
             handle
-                .update(cx, |_, window, _| window.activate_window())
-                .map(|()| (handle, shell)),
+                .update(cx, |_, window, _| -> gpui_kit::Result<_> {
+                    #[cfg(target_os = "windows")]
+                    solen_webview::set_window_visible(window, true)?;
+                    window.activate_window();
+                    Ok((handle, shell))
+                })
+                .and_then(std::convert::identity),
         );
     }
     let opened = gpui_kit::open_window(options(cx), cx, |window, cx| {
@@ -363,12 +368,22 @@ fn should_close(view: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> 
         return true;
     };
     let departure = tasks.read(cx).departure();
-    if cfg!(target_os = "windows")
-        && Tray::installed(cx)
+    #[cfg(target_os = "windows")]
+    if Tray::installed(cx)
         && tasks.read(cx).quit() == Quit::Staying
         && matches!(departure, Departure::Now | Departure::Busy { .. })
     {
-        return true;
+        if let Err(error) = solen_webview::set_window_visible(window, false) {
+            tell(
+                tr_format!(
+                    "无法隐藏窗口：{error}",
+                    "無法隱藏視窗：{error}",
+                    "Could not hide the window. {error}"
+                ),
+                cx,
+            );
+        }
+        return false;
     }
     let leave = Leave::Window;
     let close = shell.update(cx, |shell, cx| shell.leave(leave, departure, window, cx));

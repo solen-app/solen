@@ -117,7 +117,7 @@ export class DownloadRequests {
   byId = new Map();
 
   // 仅新请求可以消费一次临时放行，重定向沿用发起时的决定。
-  observe({ requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes }, now = Date.now(), altBypass = false) {
+  observe({ requestId, method, url, tabId, type, statusCode, timeStamp, sizeBytes, source }, now = Date.now(), altBypass = false) {
     if (!requestId || !["main_frame", "sub_frame", "other"].includes(type)) return false;
     const prior = this.byId.get(requestId);
     const hosts = prior?.hosts ?? new Set();
@@ -125,6 +125,7 @@ export class DownloadRequests {
     this.byId.set(requestId, {
       hosts,
       requestId,
+      source: prior ? prior.source : source,
       initial: prior?.initial ?? url,
       started: prior?.started ?? Math.floor(timeStamp),
       sizeBytes,

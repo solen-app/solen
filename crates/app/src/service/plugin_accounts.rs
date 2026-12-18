@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -95,14 +95,13 @@ pub(super) struct ActiveLoginFlow {
     runner: Arc<Runner>,
     state_tx: watch::Sender<PluginFlowSnapshot>,
     session: tokio::sync::Mutex<Option<FlowSession>>,
-    op_cancel: Mutex<Option<CancellationToken>>,
     poll_cancel: Mutex<Option<CancellationToken>>,
-    closed: AtomicBool,
+    closed: CancellationToken,
 }
 
 impl ActiveLoginFlow {
     fn is_terminal(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.is_cancelled()
             || matches!(
                 self.state_tx.borrow().phase,
                 PluginFlowPhase::Failed { .. }
@@ -119,18 +118,6 @@ impl ActiveLoginFlow {
         if let Some(token) = lock(&self.poll_cancel).take() {
             token.cancel();
         }
-    }
-
-    fn begin_op_token(&self) -> CancellationToken {
-        let token = CancellationToken::new();
-        if let Some(prev) = lock(&self.op_cancel).replace(token.clone()) {
-            prev.cancel();
-        }
-        token
-    }
-
-    fn clear_op_token(&self) {
-        lock(&self.op_cancel).take();
     }
 }
 
@@ -291,9 +278,8 @@ impl Shared {
                 runner: runner.clone(),
                 state_tx,
                 session: tokio::sync::Mutex::new(None),
-                op_cancel: Mutex::new(None),
                 poll_cancel: Mutex::new(None),
-                closed: AtomicBool::new(false),
+                closed: CancellationToken::new(),
             });
             logins.insert(plugin_id.to_owned(), flow.clone());
             flow
@@ -304,20 +290,21 @@ impl Shared {
         let shared = self.clone();
         self.runtime.spawn(async move {
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 return;
             }
             if let Err(err) = shared.plugins.ensure_runtimes().await {
                 shared.fail_login_flow(&flow, err).await;
                 return;
             }
-            let op_cancel = flow.begin_op_token();
+            if flow.closed.is_cancelled() {
+                return;
+            }
             let opened = flow
                 .runner
-                .open_login(&flow.flow_id, proxy_url.as_ref(), &op_cancel)
+                .open_login(&flow.flow_id, proxy_url.as_ref(), &flow.closed)
                 .await;
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 if let Ok((sess, _)) = opened {
                     let _ = sess.cancel().await;
                 }
@@ -345,7 +332,7 @@ impl Shared {
     }
 
     async fn apply_login_step(self: &Arc<Self>, flow: &Arc<ActiveLoginFlow>, step: LoginStep) {
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.closed.is_cancelled() {
             return;
         }
         match step {
@@ -444,7 +431,7 @@ impl Shared {
                     break;
                 }
                 let mut session_guard = flow.session.lock().await;
-                if poll_token.is_cancelled() || flow.closed.load(Ordering::Acquire) {
+                if poll_token.is_cancelled() || flow.closed.is_cancelled() {
                     return;
                 }
                 let still_same_rev = match &flow.state_tx.borrow().phase {
@@ -462,11 +449,9 @@ impl Shared {
                 let Some(sess) = session_guard.as_mut() else {
                     return;
                 };
-                let op_cancel = flow.begin_op_token();
                 // 切换登录方式和二维码到期只停止后续轮询。已写入的请求必须收完响应，
-                // 以便下一次提交使用同一连接。关闭整个会话时由 op_cancel 终止请求。
-                let polled = sess.poll_login(&op_cancel).await;
-                flow.clear_op_token();
+                // 以便下一次提交使用同一连接。只有关闭整个会话才终止请求。
+                let polled = sess.poll_login(&flow.closed).await;
                 match polled {
                     Ok(LoginStep::Pending) => {
                         drop(session_guard);
@@ -489,7 +474,7 @@ impl Shared {
                 }
             }
 
-            if poll_token.is_cancelled() || flow.closed.load(Ordering::Acquire) {
+            if poll_token.is_cancelled() || flow.closed.is_cancelled() {
                 return;
             }
             let mut marked = false;
@@ -520,7 +505,7 @@ impl Shared {
             .home()
             .discard_ephemeral_login(&flow.plugin_id, &flow.flow_id)
             .await;
-        if flow.closed.load(Ordering::Acquire) {
+        if flow.closed.is_cancelled() {
             return;
         }
         if let PluginError::Broken(reason) = &err {
@@ -618,7 +603,7 @@ impl Shared {
             let mut prepared_to_send =
                 shared.prepare_flow_submission(&flow.state_tx, rev, &action, values)?;
             let mut session_guard = flow.session.lock().await;
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 wipe_submission_values(&mut prepared_to_send);
                 return Ok(());
             }
@@ -631,13 +616,11 @@ impl Shared {
                 return Err(Error::InvalidInput("登录页面已更新，请重新选择".to_owned()));
             }
             flow.stop_polling();
-            let op_cancel = flow.begin_op_token();
             let submitted = sess
-                .submit_login(&action, &prepared_to_send, &op_cancel)
+                .submit_login(&action, &prepared_to_send, &flow.closed)
                 .await;
             wipe_submission_values(&mut prepared_to_send);
-            flow.clear_op_token();
-            if flow.closed.load(Ordering::Acquire) {
+            if flow.closed.is_cancelled() {
                 return Ok(());
             }
             match submitted {
@@ -690,17 +673,14 @@ impl Shared {
             }
         };
         if let Some(flow) = &flow {
-            flow.closed.store(true, Ordering::Release);
+            flow.closed.cancel();
+            flow.stop_polling();
         }
         let shared = self.clone();
         self.runtime.spawn(async move {
             let Some(flow) = flow else {
                 return;
             };
-            flow.stop_polling();
-            if let Some(op) = lock(&flow.op_cancel).take() {
-                op.cancel();
-            }
             flow.state_tx.send_modify(|snap| {
                 snap.phase = PluginFlowPhase::Cancelled { timed_out: false };
             });

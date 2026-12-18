@@ -270,8 +270,9 @@ function consumeTabFeedback(tabId) {
 }
 
 // 只给来源页顶层框架发送用户可见的结果。私密窗口不发送文件名，错误不回显请求参数。
-function reportHandoff(tabId, ctx, filename, text, ok = false) {
-  if (!ctx?.pageUrl || tabId < 0) return;
+function reportHandoff(request, ctx, filename, text, ok = false) {
+  const { tabId, source } = request;
+  if (!ctx?.pageUrl || !source || source !== tabMedia.get(tabId)?.document) return;
   const name = ctx.incognito ? "" : filename.split(/[\\/]/).pop()
     .split(/[?#]/)[0].replace(/[\u0000-\u001f\u202a-\u202e\u2066-\u2069]/gu, "").slice(0, 120);
   const summary = name ? text + " · " + name : text;
@@ -322,6 +323,7 @@ function getTabMediaBucket(tabId, pageUrl = "", incognito = false) {
   let bucket = tabMedia.get(tabId);
   if (!bucket) {
     bucket = {
+      document: Symbol(),
       pageUrl,
       incognito,
       drmDetected: false,
@@ -733,6 +735,7 @@ async function evaluateAndTakeoverDownload(item) {
   const filename = item.filename || "";
   let accepted = false;
   let canceled = false;
+  const unknown = i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again.");
   let ctx;
   try {
     let host;
@@ -780,12 +783,14 @@ async function evaluateAndTakeoverDownload(item) {
       }, headers);
       accepted = reply?.ok === true && reply.accepted === true;
       if (!accepted) {
-        reportHandoff(tabId, ctx, filename, i18nMsg("handoffRejected", "Solen declined. Check browser downloads."));
+        const declined = reply?.accepted === false && !["bridge-error", "create-failed"].includes(reply.code);
+        reportHandoff(request, ctx, filename, declined
+          ? i18nMsg("handoffRejected", "Solen declined. Check browser downloads.") : unknown);
         return;
       }
       await promisify(api.downloads.cancel.bind(api.downloads), item.id);
       canceled = true;
-      reportHandoff(tabId, ctx, filename, i18nMsg("handoffAdded", "Added to Solen"), true);
+      reportHandoff(request, ctx, filename, i18nMsg("handoffAdded", "Added to Solen"), true);
       // cancel 也可能在下载已完成时成功返回，绝不删除已完成的历史。
       await promisify(api.downloads.erase.bind(api.downloads), { id: item.id, state: "interrupted", error: "USER_CANCELED" });
     } finally {
@@ -793,15 +798,12 @@ async function evaluateAndTakeoverDownload(item) {
         await promisify(api.downloads.resume.bind(api.downloads), item.id);
       }
     }
-  } catch (err) {
-    if (canceled) {
+  } catch {
+    if (canceled && request.source === tabMedia.get(tabId)?.document) {
       recordTabFeedback(tabId, i18nMsg("handoffHistory", "Added to Solen. Could not clear browser download history."));
-    } else if (ctx) {
-      reportHandoff(tabId, ctx, filename, accepted
-        ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.")
-        : i18nMsg("handoffUnknown", "Check Solen and browser downloads before trying again."));
     } else {
-      recordTabFeedback(tabId, err instanceof Error ? err.message : String(err));
+      reportHandoff(request, ctx, filename, accepted
+        ? i18nMsg("handoffBoth", "Added to Solen. Check the browser for a duplicate download.") : unknown);
     }
   }
 }
@@ -976,7 +978,8 @@ if (api.webRequest) {
       const targets = altBypassByTab.get(details.tabId);
       const key = targets?.has(details.url) ? details.url : "";
       const bypass = now < (targets?.get(key) ?? 0);
-      if (requests.observe(details, now, bypass) && bypass) targets.delete(key);
+      const source = details.tabId >= 0 ? getTabMediaBucket(details.tabId).document : null;
+      if (requests.observe({ ...details, source }, now, bypass) && bypass) targets.delete(key);
       // Firefox 可能先送达下载项，再通知发起请求。发起时间晚于下载开始时间的请求不能与其关联。
       for (const { item, requestId } of pendingDownloads.values()) {
         if (requestId === undefined && item.url === details.url) matchDownload(item);

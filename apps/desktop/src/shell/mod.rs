@@ -697,7 +697,7 @@ impl Shell {
 
     pub fn show_browser_task(&mut self, id: TaskId, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(
-            self.clipboard_suppression(window, cx),
+            self.input_suppression(window, cx),
             crate::clipboard::ClipboardSuppression::None
         ) {
             self.tell(
@@ -1230,6 +1230,20 @@ impl Shell {
             && self.replace_input.is_some()
             && !self.list.read(cx).is_multi()
             && (!single_column(window) || self.viewing);
+        if replace_stage_visible {
+            return ClipboardSuppression::ConsumedByInput;
+        }
+        self.input_suppression(window, cx)
+    }
+
+    /// 主动交接只保护实际编辑中的换源框。仅显示空框时仍可切到新任务。
+    fn input_suppression(
+        &self,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> crate::clipboard::ClipboardSuppression {
+        use crate::clipboard::ClipboardSuppression;
+
         let batch_input_active = self.has_open_batch_popup()
             || self.batch_stage.as_ref().is_some_and(|st| {
                 st.search_input.read(cx).focus_handle(cx).is_focused(window)
@@ -1256,7 +1270,10 @@ impl Shell {
             .outputs
             .values()
             .any(|d| d.input.read(cx).focus_handle(cx).is_focused(window))
-            || replace_stage_visible
+            || self.replace_input.as_ref().is_some_and(|(_, input)| {
+                let input = input.read(cx);
+                input.focus_handle(cx).is_focused(window) || !input.value().is_empty()
+            })
             || self.editing_headers.is_some()
             || self.task_proxy.is_some()
             || self.stage_login.is_some()
