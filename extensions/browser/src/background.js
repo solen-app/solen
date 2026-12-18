@@ -365,10 +365,16 @@ async function downloadSource(details, now) {
   const claims = new Map();
   for (const [id, targets] of altBypassByTab) {
     if (!opener && id !== tabId) continue;
-    const click = targets.get(url) ?? targets.get("");
+    const exact = targets.get(url);
+    const button = targets.get("");
+    const key = exact && (!button || exact.until >= button.until) ? url : "";
+    const click = targets.get(key);
     if (!click || now >= click.until) continue;
-    click.owner = Promise.all([click.owner, origin]).then(([owner, source]) =>
-      owner ?? (source?.tabId === id ? requestId : null));
+    click.owner = Promise.all([click.owner, origin]).then(([owner, source]) => {
+      if (owner !== null || source?.tabId !== id) return owner;
+      if (targets.get(key) === click) targets.delete(key);
+      return requestId;
+    });
     claims.set(id, click.owner);
   }
   const source = await origin;
